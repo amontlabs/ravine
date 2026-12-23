@@ -359,14 +359,14 @@ import Testing
         let traffic = try Self.code("Workspace/TrafficLensView.swift")
         #expect(traffic.contains("WorkspaceRecordedJSON(line: row.line, font: TrafficInspectorStyle.recordedJSONFont(spec))"))
         #expect(traffic.contains("EpistemicRail(kind: other.kind, alert: alert, tampered: isTampered(other))"))
-        #expect(traffic.contains("WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)"))
+        #expect(traffic.contains("WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)"))
 
         let network = try Self.code("Workspace/NetworkLensView.swift")
-        #expect(network.contains("WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)"))
+        #expect(network.contains("WorkspaceSpanNotices(store: store, span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)"))
         #expect(!network.contains("id: \\.seq"))
 
         let diff = try Self.code("Workspace/DiffPaneView.swift")
-        #expect(diff.contains("WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)"))
+        #expect(diff.contains("WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)"))
         #expect(diff.contains("Text(\"Diff\")"))
     }
 

@@ -25,7 +25,12 @@ public enum ApertureKind: UInt8, CaseIterable, Equatable, Sendable {
             case .modelCall: self = .model
             case .toolCall: self = .tool
             case .fileChange: self = .file
-            case .hostReached: self = line.fields["denied"]?.boolValue == true ? .denied : .host
+            case .hostReached:
+                switch line.hostOutcome {
+                case .reached: self = .host
+                case .refused: self = .denied
+                case .failed: return nil
+                }
             default: return nil
             }
         case .opinion, .unreadable: return nil

@@ -175,6 +175,7 @@ enum WorkspaceRecordText {
                 return true
             }
         }
+        if line.kind == .hostReached, line.hostOutcome != .refused { return false }
         if line.fields["denied"]?.boolValue == true || ModelFactWords.unread(line) != nil { return true }
         if let status = line.fields["status"]?.stringValue?.lowercased(), ["denied", "failed", "refused", "error"].contains(status) {
             return true
@@ -346,9 +347,9 @@ enum WorkbenchRecordFormatter {
                 let p = f["guest_port"].map(WorkspaceRecordText.scalar) ?? ""
                 // The number of its row, by which the lines that follow name it.
                 let row = f["id"].map { " · #\(WorkspaceRecordText.scalar($0))" } ?? ""
-                if line.portKind == .preview { return "Opened the preview\(row)" }
+                if line.portKind == .preview { return "Opening the preview\(row)" }
                 let k = line.portKind.map { portKindWord($0.rawValue) }
-                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
+                return "Opening port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
             case .portClosed:
                 return "Closed \(port?.text ?? "the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")")"
             case .portState:
@@ -367,9 +368,11 @@ enum WorkbenchRecordFormatter {
                 return "Dropped"
             case .linkResolved:
                 switch f["outcome"]?.stringValue {
-                case "approved": return "Opened link in browser"
+                // Whether the browser then opened is not in the line.
+                case "approved": return "Approved link"
                 case "denied": return "Denied link"
-                case "expired": return "Link expired, not answered"
+                // It was not answered, or its port could not be opened.
+                case "expired": return "Link closed without being opened"
                 case "cancelled": return "Link withdrawn, not answered"
                 default: return WorkspaceRecordText.summary(line, on: host)
                 }
@@ -386,8 +389,9 @@ enum WorkbenchRecordFormatter {
     }
 
     /// The words of a row, with the names in them.
-    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
+    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?, takenBack: AskAction? = nil) -> RecordPhrase {
         let line = row.line
+        if let takenBack, let words = RecordLineWords.takenBack(takenBack, by: line, on: host) { return words }
         let f = line.fields
         let words = WorkspaceRecordText.phrase(line, on: host)
         /// ` request 2`, for a line of a model call that says which.
@@ -416,7 +420,7 @@ enum WorkbenchRecordFormatter {
             let old: RecordPhrase = (f["old_path"]?.stringValue).map { "\(name: $0) " } ?? ""
             return "\(f["op"]?.stringValue ?? "change") \(old)\(name: f["path"]?.stringValue ?? "")"
         case .hostReached:
-            return "\(name: line.reachedHost ?? "") \(f["denied"]?.boolValue == true ? "refused" : "reached")"
+            return hostPhrase(line)
         // Lines of these kinds read as the record holds them, by their fields.
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
@@ -429,10 +433,22 @@ enum WorkbenchRecordFormatter {
         }
     }
 
+    /// `api.example.com reached`, `… refused`, or `Did not reach db.example.com: host out of reach`, as the
+    /// boundary's own line says it of a request it let go.
+    private static func hostPhrase(_ line: RecordLine) -> RecordPhrase {
+        let host = line.reachedHost ?? ""
+        return switch line.hostOutcome {
+        case .reached: "\(name: host) reached"
+        case .refused: "\(name: host) refused"
+        case .failed(let why): "Did not reach \(name: host): \(RecordLineWords.plain(why))"
+        }
+    }
+
     static func attributedSummary(
         _ row: PresentedRecordLine,
         on host: HostID = .local,
         port: OpenedPort? = nil,
+        takenBack: AskAction? = nil,
         sans: NSFont,
         sansMedium: NSFont,
         sansItalic: NSFont,
@@ -455,6 +471,11 @@ enum WorkbenchRecordFormatter {
 
         let line = row.line
         let f = line.fields
+
+        if let takenBack, let words = RecordLineWords.takenBack(takenBack, by: line, on: host) {
+            for piece in words.pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+            return out
+        }
 
         /// `text`, with the names in it set as those of files are when it is the line's own words.
         func appendWords(_ text: String) {
@@ -554,8 +575,12 @@ enum WorkbenchRecordFormatter {
                 append(path, font: mono, color: ink)
             }
         case .hostReached:
+            if case .failed = line.hostOutcome {
+                for piece in hostPhrase(line).pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+                break
+            }
             let host = line.reachedHost ?? ""
-            let denied = f["denied"]?.boolValue == true
+            let denied = line.hostOutcome == .refused
             append(host, font: mono, color: ink)
             if denied {
                 append(" ", font: sans, color: ink)
@@ -650,7 +675,9 @@ enum WorkbenchRecordFormatter {
             if let way = f["way"]?.stringValue { items.append(InspectorField(key: "way", value: way)) }
             if let out = f["bytes_out"]?.uint64Value { items.append(InspectorField(key: "↑ out", value: WorkbenchFormat.bytes(out))) }
             if let inc = f["bytes_in"]?.uint64Value { items.append(InspectorField(key: "↓ in", value: WorkbenchFormat.bytes(inc))) }
-            if f["denied"]?.boolValue == true {
+            if case .failed(let why) = line.hostOutcome {
+                items.append(InspectorField(key: "not reached", value: RecordLineWords.plain(why)))
+            } else if f["denied"]?.boolValue == true {
                 let named = f["rule"]?.stringValue ?? ""
                 let rule = named.isEmpty ? RecordLineWords.plain(f["why"]?.stringValue ?? "") : named
                 items.append(InspectorField(key: "refused", value: rule.isEmpty ? "yes" : "yes · \(rule)", isAlert: true))
@@ -852,7 +879,8 @@ struct FlightRecorderView: View {
             RecorderKey(
                 count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
                 shown: span.receiptLines.count,
-                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
+                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
+                history: store.projection?.history,
                 window: span.window, pill: pill, search: effectiveSearch,
                 allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
                 foldEnabled: true, segments: segmentMetadata(for: span.window), host: fleetHost.host)
@@ -870,13 +898,8 @@ struct FlightRecorderView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                if log != nil, let error = span.state?.error {
-                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
-                        Task { await store.loadRecords(computer: computerId, full: true) }
-                    }
-                }
                 WorkspaceSpanNotices(
-                    span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: showingUnreadable,
+                    store: store, span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: showingUnreadable,
                     failure: failure, computerId: computerId)
                     .frame(maxHeight: showingUnreadable ? .infinity : nil, alignment: .top)
                 ZStack {
@@ -938,7 +961,7 @@ struct FlightRecorderView: View {
         }
         .background(palette.e1, ignoresSafeAreaEdges: [])
         .onExitCommand(perform: escape)
-        .onChange(of: span.receiptLines.count, initial: true) { _, count in
+        .onChange(of: span.receiptLines.count + span.unreadable.count, initial: true) { _, count in
             onRecordCountChange?(count)
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in
@@ -961,7 +984,7 @@ struct FlightRecorderView: View {
             }
         }
         .onChange(of: key) {
-            if model.key?.window != key.window || model.key?.epoch != key.epoch {
+            if model.key?.window != key.window || model.key?.history != key.history {
                 unreadableReveal = nil
                 unfoldedKeys.removeAll()
             }
@@ -990,10 +1013,10 @@ struct FlightRecorderView: View {
     }
 
     private func segmentMetadata(for window: WorkspaceWindow) -> [RecorderSegmentMeta] {
-        guard !window.ancestors.isEmpty else { return [] }
+        guard !window.ancestors.isEmpty, case .receipt(let span) = scope else { return [] }
         return RecorderSegmentMeta.of(
             window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)],
-            name: { store.recordName(.computer($0)) },
+            from: span.from, name: { store.recordName(.computer($0)) },
             checkpoint: { checkpointId(atSeq: $1, in: store.recordsByComputer[$0]?.value) },
             forkedAt: { store.projection?.computer($0)?.parentCheckpoint })
     }
@@ -1063,7 +1086,9 @@ struct FlightRecorderView: View {
     private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
         switch request.action {
         case .jump(let seq, let computer):
-            let wanted = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            let wanted = RecorderModel.oldestHeld(
+                RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines),
+                in: span.receiptLines, unreadable: span.unreadable, isCut: span.isCut)
             if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
@@ -1182,10 +1207,11 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     let computerName: String
     let spanDetail: String
 
-    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `checkpoint` is the
-    /// checkpoint a line of a computer says was taken or restored.
+    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `from` is the checkpoint
+    /// the receipt begins at, whose line can be older than those held; `checkpoint` is the checkpoint a
+    /// line of a computer says was taken or restored.
     static func of(
-        _ cut: [ReceiptCut.Segment], name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
+        _ cut: [ReceiptCut.Segment], from: UInt64? = nil, name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
     ) -> [RecorderSegmentMeta] {
         var stretches: [ReceiptCut.Segment] = []
         for segment in cut {
@@ -1201,6 +1227,8 @@ struct RecorderSegmentMeta: Hashable, Sendable {
             let start = if let after = segment.afterSeq,
                 let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1) {
                 "after #\(cp)"
+            } else if at == 0, let from, from != forkedAt(segment.computer) {
+                "after #\(from)"
             } else if let fork = forkedAt(segment.computer) {
                 "from fork at #\(fork)"
             } else {
@@ -1249,6 +1277,41 @@ struct OpenedPorts: Sendable {
     }
 }
 
+/// The lines of the records held whose Deny takes back a yes, by the yes: to use up one that no request
+/// came for, the engine puts a Deny in its line of the ask. It takes no second answer of a person's on a
+/// line unless a request was held on it in between.
+struct AnswersTakenBack: Sendable {
+    private struct Asked: Hashable {
+        let scope: RecordScope
+        let line: UInt64
+    }
+
+    private var answers: [RecordLineID: AskAction] = [:]
+
+    init(_ records: [[RecordLine]]) {
+        var yeses: [Asked: AskAction] = [:]
+        for line in records.joined() where line.is == .fact && line.kind == .event(.askLine) {
+            guard let number = line.fields["line"]?.uint64Value else { continue }
+            let asked = Asked(scope: line.computer, line: number)
+            let yes = yeses.removeValue(forKey: asked)
+            guard let answer = Self.answer(of: line) else { continue }
+            if answer == .deny { answers[line.lineID] = yes }
+            if answer == .allowOnce || answer == .allowAndAdd { yeses[asked] = answer }
+        }
+    }
+
+    private static func answer(of line: RecordLine) -> AskAction? {
+        guard line.fields["status"]?.stringValue == AskLineStatus.answered.rawValue else { return nil }
+        return line.fields["answer"]?.stringValue.flatMap(AskAction.init(rawValue:))
+    }
+
+    static func mayTakeBack(_ line: RecordLine) -> Bool {
+        line.is == .fact && line.kind == .event(.askLine) && answer(of: line) == .deny
+    }
+
+    func yes(takenBackBy line: RecordLine) -> AskAction? { answers[line.lineID] }
+}
+
 /// What the rows on show were worked out from.
 struct RecorderKey: Hashable, Sendable {
     let count: Int
@@ -1258,7 +1321,9 @@ struct RecorderKey: Hashable, Sendable {
     let shown: Int
     /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line read again with other content at the same number counts as a change without the main actor reading every line.
     let versions: [UInt64]
-    let epoch: UInt64
+    /// The engine's history the lines are of: another gives other lines the same numbers. A connection
+    /// that drops and comes back changes none of them.
+    let history: String?
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String
@@ -1270,7 +1335,7 @@ struct RecorderKey: Hashable, Sendable {
 
     init(
         count: Int, firstSeq: UInt64?, lastSeq: UInt64?, shown: Int,
-        versions: [UInt64], epoch: UInt64, window: WorkspaceWindow,
+        versions: [UInt64], history: String? = nil, window: WorkspaceWindow,
         pill: RecordPill, search: String,
         allowedKinds: Set<RecordKindFilter>? = nil,
         unfoldedKeys: Set<String> = [],
@@ -1283,7 +1348,7 @@ struct RecorderKey: Hashable, Sendable {
         self.lastSeq = lastSeq
         self.shown = shown
         self.versions = versions
-        self.epoch = epoch
+        self.history = history
         self.window = window
         self.pill = pill
         self.search = search
@@ -1296,13 +1361,13 @@ struct RecorderKey: Hashable, Sendable {
 
     /// What the rows are chosen by, apart from the lines: rows added at the end under the same context are only more of the same list.
     var context: RecorderContext {
-        RecorderContext(epoch: epoch, window: window, pill: pill, search: search, allowedKinds: allowedKinds)
+        RecorderContext(history: history, window: window, pill: pill, search: search, allowedKinds: allowedKinds)
     }
 }
 
 /// The span, filter and search the table's rows are chosen by.
 struct RecorderContext: Hashable, Sendable {
-    let epoch: UInt64
+    let history: String?
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String
@@ -1321,6 +1386,8 @@ struct RecorderModel: Sendable {
         let host: HostID
         /// The port the line is about, when it names one by its row alone.
         let port: OpenedPort?
+        /// The yes its Deny takes back.
+        let takenBack: AskAction?
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
@@ -1329,7 +1396,7 @@ struct RecorderModel: Sendable {
         var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
         /// Its words, which the filter looks in.
-        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port) }
+        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port, takenBack: takenBack) }
         /// The same as VoiceOver reads them.
         var plainText: String { phrase.text }
 
@@ -1337,14 +1404,15 @@ struct RecorderModel: Sendable {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
 
-        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) {
+        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil, takenBack: AskAction? = nil) {
             self.row = row
             self.host = host
             self.port = port
+            self.takenBack = takenBack
         }
 
         static func == (lhs: DisplayRow, rhs: DisplayRow) -> Bool {
-            lhs.id == rhs.id && lhs.port == rhs.port && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
+            lhs.id == rhs.id && lhs.port == rhs.port && lhs.takenBack == rhs.takenBack && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
         }
     }
 
@@ -1488,6 +1556,17 @@ struct RecorderModel: Sendable {
               let other = lines.last(where: { $0.seq == seq })
         else { return mine }
         return RecordLineID(scope: other.computer, seq: seq)
+    }
+
+    /// `wanted`, or the oldest line held of its computer when it is older than that and `lines` are what is
+    /// left of a longer record: the list then stands at its end, beside the notice that says so.
+    static func oldestHeld(
+        _ wanted: RecordLineID, in lines: [RecordLine], unreadable: [PresentedUnreadableLine], isCut: Bool
+    ) -> RecordLineID {
+        guard isCut, let oldest = lines.first(where: { $0.computer == wanted.scope }), wanted.seq < oldest.seq,
+              !unreadable.contains(where: { $0.scope == wanted.scope && $0.line.seq == wanted.seq })
+        else { return wanted }
+        return oldest.lineID
     }
 
     /// The line `step` rows down from `id`, or up from it, past the headers.
@@ -1709,6 +1788,7 @@ struct RecorderModel: Sendable {
         built.reserveCapacity(lines.count)
         if query.isEmpty, allowedKinds == nil, key.pill == .all { rows.reserveCapacity(lines.count) }
         var openedPorts: OpenedPorts?
+        var answersTakenBack: AnswersTakenBack?
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
@@ -1719,7 +1799,13 @@ struct RecorderModel: Sendable {
                 port = openedPorts?.port(of: line)
                 if port != nil { kept = nil }
             }
-            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
+            var takenBack: AskAction?
+            if AnswersTakenBack.mayTakeBack(line), kept?.takenBack == nil {
+                if answersTakenBack == nil { answersTakenBack = AnswersTakenBack(held.isEmpty ? [lines] : held) }
+                takenBack = answersTakenBack?.yes(takenBackBy: line)
+                if takenBack != nil { kept = nil }
+            }
+            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port, takenBack: takenBack)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
                 if !rawMatches && !display.phrase.holds(query) {
@@ -1773,7 +1859,7 @@ struct RecorderModel: Sendable {
 // MARK: Sub-bar
 
 /// The band under the sub-bar when reading the record again failed and the lines kept are from the last read that worked: it says so, gives the error in full, and offers to read again while the engine is connected.
-private struct RecordStaleBand: View {
+struct RecordStaleBand: View {
     let error: RavineError
     /// A read is under way, so Try again waits for it.
     let isReading: Bool
@@ -2092,7 +2178,8 @@ private struct RecordInspector: View {
         let line = item.line
         // The other lenses list what Ravine saw, never a report.
         let seen = line.is == .fact
-        let diffPath = seen && line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
+        // A path cut to fit names no file of the diff.
+        let diffPath = seen && line.kind == .fileChange && line.fields["path_cut"]?.boolValue != true ? line.fields["path"]?.stringValue : nil
         let netHost = seen && line.kind == .hostReached ? line.reachedHost : nil
         let isCall = seen && (line.kind == .modelCall || line.kind == .toolCall)
         let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)
@@ -2985,7 +3072,7 @@ final class FlightRecorderRowView: NSView {
             WorkbenchFormat.recordMetric(for: item.line)
         }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
-            item.row, on: item.host, port: item.port,
+            item.row, on: item.host, port: item.port, takenBack: item.takenBack,
             sans: Self.summarySansFont,
             sansMedium: Self.summarySansMediumFont,
             sansItalic: Self.summaryReportFont,

@@ -415,6 +415,9 @@ fn runCheck(world: *const World, ssh_target: []const u8, remote_data: ?[]const u
     return .{ .ok = res };
 }
 
+/// What becomes of the computers in a data directory that a server's service is taken off.
+const left_behind = "The computers in {f} stay on disk and are no longer listed.";
+
 fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]const u8, ssh_path_arg: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
     var ssh_buf: sys.PathBuf = undefined;
     const w_opts = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
@@ -451,6 +454,7 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
         try w.writeAll("Installed version: none\n");
     }
     try w.print("Service: {s}\n", .{if (res.service_active) "active" else "inactive"});
+    if (res.left_data_dir) |left| try w.print("Service data directory: {f}\n", .{safeText(left)});
     try w.print("Install paths:\n  {s}\n  {s}\n  {s}\n", .{
         res.install_paths.lib_dir,
         res.install_paths.bin_link,
@@ -460,13 +464,19 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
         try w.print("Root command required before setup:\n  {s}\n", .{cmd});
     }
     if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before. If its engine runs there and does not answer, a newer release takes its place; or uninstall Ravine there with ravine server uninstall <name> and set it up again, which keeps the computers and their data.\n");
-    const refusal: ?[]const u8 = switch (res.outcome) {
-        // An install is the next step there, and the server's service has it refused. One that has this
-        // release in its path is registered with nothing installed.
-        .ready, .older_installed => res.refusal,
-        .installed, .root_needed, .newer_installed, .unsupported_platform, .unreachable_host => null,
+    // Whether an install is the next step there. A server that has this release with the data directory
+    // asked for is registered with nothing installed.
+    const installs = switch (res.outcome) {
+        .ready, .older_installed => true,
+        .installed => !res.serves_data_dir,
+        .root_needed, .newer_installed, .unsupported_platform, .unreachable_host => false,
     };
-    if (refusal) |why| try w.print("{f}\n", .{safeText(why)});
+    const refusal: ?[]const u8 = if (installs) res.refusal else null;
+    if (refusal) |why| {
+        try w.print("{f}\n", .{safeText(why)});
+    } else if (installs) if (res.left_data_dir) |left| {
+        try w.print("ravine server setup has the service use {f} in place of {f}. " ++ left_behind ++ "\n", .{ safeText(res.data_dir), safeText(left), safeText(left) });
+    };
     switch (res.outcome) {
         .newer_installed => try w.writeAll("The server runs a newer Ravine than this machine: update Ravine on this Mac (servers are never downgraded).\n"),
         .unsupported_platform => try w.writeAll("This server platform or architecture is not supported (requires Linux x86_64).\n"),
@@ -479,13 +489,15 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
     };
 }
 
+/// Installs on the server, and says why when it did not. An update puts the same release there again, and
+/// moves nothing: `remote_data` is then only for a server whose service has no data directory.
 fn runInstall(
     world: *const World,
     ssh_target: []const u8,
     remote_data: ?[]const u8,
     bundle: []const u8,
     ssh_path: []const u8,
-    replace_same: bool,
+    is_update: bool,
 ) error{OutOfMemory}!union(enum) {
     ok: server_setup.InstallResult,
     failed: u8,
@@ -493,9 +505,10 @@ fn runInstall(
     var res = server_setup.installServer(world.gpa, .{
         .ssh_target = ssh_target,
         .remote_data_dir = remote_data,
+        .keeps_data = is_update,
         .version = build_info.version,
         .local_protocol = api.version,
-        .replace_same = replace_same,
+        .replace_same = is_update,
         .bundle_dir = bundle,
         .ssh_path = ssh_path,
         .connect_timeout_s = world.client.ssh_connect_timeout_s,
@@ -623,6 +636,10 @@ fn setupServer(
             return @backingInt(Exit.refused);
         },
         .ready, .older_installed, .installed => if (!runs_as_asked) {
+            if (check_res.left_data_dir) |left| {
+                try world.out.print("This has the service on {s} use {s} in place of {f}. " ++ left_behind ++ "\n", .{ ssh_target, remote_data.?, safeText(left), safeText(left) });
+                try world.out.flush();
+            }
             install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path, false)) {
                 .ok => |ir| ir,
                 .failed => |code| return code,
@@ -630,6 +647,11 @@ fn setupServer(
             installed_now = true;
         },
     }
+
+    // With none asked for the service keeps the one it has, and the server is reached by it.
+    const kept_data: ?[]const u8 = if (remote_data != null)
+        null
+    else if (install_res) |*ir| (if (ir.kept_data_dir) |d| (if (d.len > 0) d else null) else null) else check_res.kept_data_dir;
 
     const raw_ravine_path: ?[]const u8 = if (install_res) |*ir|
         ir.remote_ravine_path orelse check_res.installed_ravine_path
@@ -657,7 +679,7 @@ fn setupServer(
     fresh.reg.add(.{
         .name = name,
         .ssh_target = ssh_target,
-        .remote_data_dir = remote_data,
+        .remote_data_dir = remote_data orelse kept_data,
         .remote_ravine_path = remote_ravine_path,
         .added_at_ns = now,
         .os = os_val,
@@ -671,7 +693,7 @@ fn setupServer(
     if (save(world, data, &fresh.reg)) |code| return code;
 
     if (installed_now) {
-        try world.out.print("Installed Ravine {s} on {s} ({s}, {s}, {s}) and registered server {s}.\n", .{
+        try world.out.print("Installed Ravine {s} on {s} ({s}, {s}, {s}) and registered server {s}.", .{
             build_info.version,
             ssh_target,
             check_res.install_paths.lib_dir,
@@ -680,12 +702,18 @@ fn setupServer(
             name,
         });
     } else {
-        try world.out.print("Server {s} already runs Ravine {f}; registered as {s}.\n", .{
+        try world.out.print("Server {s} already runs Ravine {f}; registered as {s}.", .{
             ssh_target,
             safeText(check_res.installed_version orelse build_info.version),
             name,
         });
     }
+    if (kept_data) |dir| {
+        try world.out.print(" Its data is in {f}, as before.", .{safeText(dir)});
+    } else if (installed_now) if (check_res.left_data_dir) |left| {
+        try world.out.print(" Its data is in {s} now. " ++ left_behind, .{ remote_data.?, safeText(left) });
+    };
+    try world.out.writeAll("\n");
 
     const sync_code = try host_ssh.syncSsh(&sync_world, data, &fresh.reg, name);
     try world.out.writeAll("\n");
@@ -718,16 +746,27 @@ fn updateServer(
         .failed => |code| return code,
     };
     defer fresh.deinit();
+    var data_found: ?[]const u8 = null;
     if (fresh.reg.find(name)) |fh| {
+        const arena = fresh.reg.arena.allocator();
         if (install_res.remote_ravine_path) |p| {
-            if (hosts.validRemoteData(p)) {
-                fh.remote_ravine_path = try fresh.reg.arena.allocator().dupe(u8, p);
-            }
+            if (hosts.validRemoteData(p)) fh.remote_ravine_path = try arena.dupe(u8, p);
         }
+        // The service can have another data directory than the one this machine registered: it kept it, and
+        // is reached by no other.
+        if (install_res.kept_data_dir) |kept| if (install_res.remote_data_dir) |dir| {
+            const is_registered = if (fh.remote_data_dir) |d| std.mem.eql(u8, d, dir) else kept.len == 0;
+            if (!is_registered) {
+                fh.remote_data_dir = if (kept.len > 0) try arena.dupe(u8, kept) else null;
+                data_found = dir;
+            }
+        };
         if (save(world, data, &fresh.reg)) |code| return code;
     }
 
-    try world.out.print("Updated server {s} in place to Ravine {s} without stopping running computers.\n", .{ name, build_info.version });
+    try world.out.print("Updated server {s} in place to Ravine {s} without stopping running computers.", .{ name, build_info.version });
+    if (data_found) |dir| try world.out.print(" Its data is in {f}, as before, and {s} is registered with that now.", .{ safeText(dir), name });
+    try world.out.writeAll("\n");
     return host_ssh.syncSsh(&sync_world, data, &fresh.reg, name);
 }
 

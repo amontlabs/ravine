@@ -66,9 +66,16 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     /// Whether an install refuses the server, as which release its service starts cannot be read. It can
     /// be stopped.
     public let engineUnknown: Bool
-    /// Whether the engine the service starts has the data folder that was asked for. One that has another
-    /// does not run what was asked for, though its release be this Mac's.
+    /// Whether the engine the service starts has the data folder that was asked for, or with none asked
+    /// for one it can keep. One that has not does not run what was asked for, though its release be this
+    /// Mac's.
     public let servesDataDir: Bool
+    /// The data folder of the service, when none was asked for and it is not the default one: an install
+    /// keeps it, and the server is reached by it.
+    public let keptDataDir: String?
+    /// The data folder of the service, when another was asked for: its computers stay there, and are no
+    /// longer listed once an install gave the service the other.
+    public let leftDataDir: String?
     /// How the server's release stands to this Mac's; nil when it has none, or one it does not tell.
     public let relation: ServerRelation?
     /// An install was cut there. The next one ends it, or puts back what ran before: until then a
@@ -78,7 +85,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     private enum CodingKeys: String, CodingKey {
         case outcome, platform, os, arch, distro, homeDir, dataDir, kvmOk, kvmDetail, cowOk, cowDetail, lingerOk
         case lingerDetail, installedVersion, installedProtocol, installedRavinePath, serviceActive, libDirExists
-        case rootCommand, installPaths, tellsRunningEngine, engineUnknown, servesDataDir, relation, cutInstall
+        case rootCommand, installPaths, tellsRunningEngine, engineUnknown, servesDataDir, keptDataDir, leftDataDir, relation, cutInstall
     }
 
     public init(from decoder: any Decoder) throws {
@@ -103,6 +110,8 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
             tellsRunningEngine: try c.decodeIfPresent(Bool.self, forKey: .tellsRunningEngine) ?? true,
             engineUnknown: try c.decodeIfPresent(Bool.self, forKey: .engineUnknown) ?? false,
             servesDataDir: try c.decodeIfPresent(Bool.self, forKey: .servesDataDir) ?? true,
+            keptDataDir: try c.decodeIfPresent(String.self, forKey: .keptDataDir),
+            leftDataDir: try c.decodeIfPresent(String.self, forKey: .leftDataDir).map(plain),
             relation: try c.decodeIfPresent(ServerRelation.self, forKey: .relation),
             cutInstall: try c.decodeIfPresent(Bool.self, forKey: .cutInstall) ?? false)
     }
@@ -115,7 +124,8 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         installedVersion: String? = nil, installedProtocol: UInt16? = nil, installedRavinePath: String? = nil,
         serviceActive: Bool = false, libDirExists: Bool = false, rootCommand: String? = nil,
         installPaths: ServerInstallPaths = ServerInstallPaths(libDir: "~/.local/lib/ravine/", binLink: "~/.local/bin/ravine", serviceUnit: "~/.config/systemd/user/ravine-engine.service"),
-        tellsRunningEngine: Bool = true, engineUnknown: Bool = false, servesDataDir: Bool = true, relation: ServerRelation? = nil,
+        tellsRunningEngine: Bool = true, engineUnknown: Bool = false, servesDataDir: Bool = true,
+        keptDataDir: String? = nil, leftDataDir: String? = nil, relation: ServerRelation? = nil,
         cutInstall: Bool = false
     ) {
         self.outcome = outcome; self.platform = platform; self.os = os; self.arch = arch; self.distro = distro
@@ -125,6 +135,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         self.installedRavinePath = installedRavinePath; self.serviceActive = serviceActive
         self.libDirExists = libDirExists; self.rootCommand = rootCommand; self.installPaths = installPaths
         self.tellsRunningEngine = tellsRunningEngine; self.engineUnknown = engineUnknown; self.servesDataDir = servesDataDir
+        self.keptDataDir = keptDataDir; self.leftDataDir = leftDataDir
         self.relation = relation; self.cutInstall = cutInstall
     }
 
@@ -182,8 +193,12 @@ public struct ServerInstallResult: Equatable, Sendable, Decodable {
     public let reason: ServerInstallReason?
     /// The release the server has instead, when the reason is about one.
     public let foundVersion: String?
+    /// The data folder the service had and keeps, as none was asked for: empty for the default one, nil
+    /// when it had none.
+    public let keptDataDir: String?
 
     private enum CodingKeys: String, CodingKey {
+        case keptDataDir
         case outcome, remoteRavinePath, remoteDataDir, failedFile, journalCommand, detail, reason, foundVersion
     }
 
@@ -197,17 +212,18 @@ public struct ServerInstallResult: Equatable, Sendable, Decodable {
             journalCommand: try c.decodeIfPresent(String.self, forKey: .journalCommand),
             detail: try c.decodeIfPresent(String.self, forKey: .detail).map(plain),
             reason: try c.decodeIfPresent(String.self, forKey: .reason).flatMap(ServerInstallReason.init),
-            foundVersion: try c.decodeIfPresent(String.self, forKey: .foundVersion))
+            foundVersion: try c.decodeIfPresent(String.self, forKey: .foundVersion),
+            keptDataDir: try c.decodeIfPresent(String.self, forKey: .keptDataDir))
     }
 
     public init(
         outcome: ServerInstallOutcome, remoteRavinePath: String? = nil, remoteDataDir: String? = nil,
         failedFile: String? = nil, journalCommand: String? = nil, detail: String? = nil,
-        reason: ServerInstallReason? = nil, foundVersion: String? = nil
+        reason: ServerInstallReason? = nil, foundVersion: String? = nil, keptDataDir: String? = nil
     ) {
         self.outcome = outcome; self.remoteRavinePath = remoteRavinePath; self.remoteDataDir = remoteDataDir
         self.failedFile = failedFile; self.journalCommand = journalCommand; self.detail = detail
-        self.reason = reason; self.foundVersion = foundVersion
+        self.reason = reason; self.foundVersion = foundVersion; self.keptDataDir = keptDataDir
     }
 }
 

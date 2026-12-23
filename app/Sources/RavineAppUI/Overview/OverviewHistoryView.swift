@@ -40,13 +40,11 @@ enum HistoryDisplayKind: String, CaseIterable, Hashable, Identifiable, Sendable 
 /// One active filter chip in History's 32pt bar.
 enum HistoryFilterChip: Hashable, Identifiable, Sendable {
     case kind(HistoryDisplayKind)
-    case category(HistoryCategory)
     case computer(UInt64)
 
     var id: String {
         switch self {
         case .kind(let k): "kind-\(k.rawValue)"
-        case .category(let cat): "cat-\(cat.rawValue)"
         case .computer(let c): "comp-\(c)"
         }
     }
@@ -57,7 +55,6 @@ enum HistoryQueryFilter {
     static func filter(
         entries: [HistoryEntry],
         displayKinds: Set<HistoryDisplayKind>,
-        categories: Set<HistoryCategory>,
         computers: Set<UInt64>,
         query: String,
         computerName: (UInt64) -> String
@@ -65,9 +62,6 @@ enum HistoryQueryFilter {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return entries.filter { entry in
             if !displayKinds.isEmpty, !displayKinds.contains(HistoryDisplayKind.of(entry)) {
-                return false
-            }
-            if !categories.isEmpty, !categories.contains(entry.category) {
                 return false
             }
             if !computers.isEmpty, !(entry.computer.map(computers.contains) ?? false) {
@@ -97,6 +91,7 @@ struct OverviewHistoryView: View {
     let isFiltered: Bool
     let selectedEntryId: Binding<HistoryEntry.ID?>
     let confirmingEntryId: Binding<HistoryEntry.ID?>
+    let restoreSent: Binding<Submission?>
     /// The entry whose question to restore can be seen, as the list scrolls.
     let seenQuestion: Binding<HistoryEntry.ID?>
     let sightRequest: HistorySightRequest?
@@ -123,6 +118,7 @@ struct OverviewHistoryView: View {
                                     entry: entry,
                                     selected: selectedEntryId.wrappedValue == entry.id,
                                     confirmingRestore: confirmingEntryId.wrappedValue == entry.id,
+                                    restoreMine: restoreSent,
                                     narrow: narrow,
                                     extraNarrow: extraNarrow,
                                     onSelect: {
@@ -234,6 +230,7 @@ private struct HistoryRow: View {
     let entry: HistoryEntry
     let selected: Bool
     let confirmingRestore: Bool
+    @Binding var restoreMine: Submission?
     let narrow: Bool
     let extraNarrow: Bool
     let onSelect: @MainActor () -> Void
@@ -243,7 +240,6 @@ private struct HistoryRow: View {
     let onQuestionSeen: @MainActor (Bool) -> Void
 
     @State private var hovering = false
-    @State private var restoreMine: Submission?
     @State private var lastTapTime: TimeInterval = 0
     @Environment(\.palette) private var palette
 
@@ -359,10 +355,7 @@ private struct HistoryRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button("Cancel") {
-                    restoreMine = nil
-                    onCancelRestore()
-                }
+                Button("Cancel") { onCancelRestore() }
                 .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
 
                 ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: busy) {
@@ -380,12 +373,6 @@ private struct HistoryRow: View {
         }
         .padding(.top, 6)
         .padding(.leading, timeWidth)
-        .onChange(of: sent?.isDone == true) { _, done in
-            if done {
-                restoreMine = nil
-                onCancelRestore()
-            }
-        }
     }
 
     @ViewBuilder

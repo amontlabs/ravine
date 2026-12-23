@@ -2699,6 +2699,8 @@ pub export fn ravine_server_check(ssh_target: RavineStr, remote_data_dir: Ravine
         .tells_running_engine = res.tells_running_engine,
         .engine_unknown = res.engine_unknown,
         .serves_data_dir = res.serves_data_dir,
+        .kept_data_dir = res.kept_data_dir,
+        .left_data_dir = res.left_data_dir,
         .relation = if (res.relation) |relation| @tagName(relation) else null,
         .cut_install = res.cut_install,
         .install_paths = .{
@@ -2747,6 +2749,7 @@ pub export fn ravine_server_install(ssh_target: RavineStr, remote_data_dir: Ravi
         .outcome = serverOutcomeStr(res.outcome),
         .remote_ravine_path = res.remote_ravine_path,
         .remote_data_dir = res.remote_data_dir,
+        .kept_data_dir = res.kept_data_dir,
         .failed_file = res.failed_file,
         .journal_command = res.journal_command,
         .detail = res.detail,

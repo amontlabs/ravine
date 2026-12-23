@@ -118,7 +118,7 @@ public enum UserAction: Sendable {
 
     public var ghostIntent: GhostIntent? { ghostIntent(closingGuestPort: nil) }
 
-    func ghostIntent(closingGuestPort: UInt16?) -> GhostIntent? {
+    func ghostIntent(closingGuestPort: UInt16?, revokedHost: String? = nil) -> GhostIntent? {
         switch self {
         case .setNetworkMode(_, let mode): .setNetworkMode(mode)
         case .allowHost(_, let host): .allowHost(host)
@@ -142,7 +142,7 @@ public enum UserAction: Sendable {
         case .grantService(_, let port, let name): .grantService(port: port, name: name)
         case .revokeService(_, let port): .revokeService(port: port)
         case .addServiceRule(_, let rule): .addServiceRule(rule)
-        case .removeServiceRule(_, let id): .removeServiceRule(id: id)
+        case .removeServiceRule(_, let id): .removeServiceRule(id: id, host: revokedHost)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
         case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension,
              .disableExtension, .removeExtension, .importFiles: nil

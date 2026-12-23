@@ -259,7 +259,10 @@ pub const Beside = packed struct(u8) {
     /// The inode is free and was not this file's before the transaction either: a file made and freed
     /// within it.
     unused: bool = false,
-    _pad: u2 = 0,
+    /// Blocks said to be no file's that may be one's: the disk source could not wait for the transaction
+    /// that would say so.
+    unsure: bool = false,
+    _pad: u1 = 0,
 };
 
 /// A range of 4 KiB blocks of the partition.
@@ -374,13 +377,23 @@ pub const Moment = struct {
     /// The last transaction the guest began before the moment. A fact of a later commit comes
     /// after the moment, though the disk source may deliver a fact of an earlier one after it.
     commit: Tid,
+    /// The last transaction the disk source had said applied by the moment. Those after it, up to
+    /// `commit`, were under way: they commit after the moment, also in a computer restored to it. Null
+    /// when none was.
+    applied: ?Tid = null,
     /// The boundary's last number at the moment: the boundary sees a packet as it passes.
     boundary: u64,
+
+    /// The last transaction the disk of the checkpoint holds.
+    pub fn held(self: *const Moment) Tid {
+        return self.applied orelse self.commit;
+    }
 };
 
 /// Why a fact is not attributed to a run.
 pub const Reason = enum {
-    /// A kernel gap in the fact's window could have held its report.
+    /// A kernel gap in the fact's window could have held its report, or the report was made before the
+    /// checkpoint the fact's count starts from.
     gap,
     /// No report accounts for it, and the kernel count had no gap in its window: the sign of a
     /// hidden act.
@@ -433,7 +446,8 @@ pub const Silence = enum {
     not_read_from_outside,
     /// Its transaction did not commit before the computer stopped.
     not_committed,
-    /// A kernel gap may have cut the reports of its transaction.
+    /// A kernel gap may have cut the reports of its transaction, or some were made before the checkpoint
+    /// its count starts from.
     kernel_gap,
     /// Created and removed, or never named, within one transaction.
     cancelled_out,

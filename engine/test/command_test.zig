@@ -6795,10 +6795,124 @@ test "ravine server setup installs on a server that runs this release with anoth
     defer setup.deinit();
     try setup.expectCode(2);
     try expectHolds(setup.err, "It is busy.");
-    try testing.expectEqualStrings("", setup.out);
+    // What it was about to change is said before it begins.
+    try testing.expectEqualStrings("This has the service on me@gpu-box use /srv/b in place of /home/me/.local/share/ravine. The computers in /home/me/.local/share/ravine stay on disk and are no longer listed.\n", setup.out);
     const listed = try runProgram(&.{ "host", "list", "--data", data }, null);
     defer listed.deinit();
     try testing.expect(std.mem.indexOf(u8, listed.out, "devbox") == null);
+}
+
+test "ravine server setup keeps the data directory of the server's service, and says what another one leaves" {
+    var tmp = try support.TmpDir.make("cmd-srv-keep");
+    defer tmp.remove();
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for (io.server_setup.payload_files) |payload| try sys.writeFileAtomic(bundle, payload.name, "x");
+    // The server says what the scripts would of a service with its data in /srv/ravine: they are run in the
+    // tests of `io.server_setup`. The install that is asked for no other keeps that one.
+    const left = "The computers in /srv/ravine stay on disk and are no longer listed.";
+    for ([_]struct { served: []const u8, asked: ?[]const u8 = null, check: []const u8, before: []const u8 = "", last: []const u8, registered: []const u8 }{
+        .{ .served = "0.0.0-rc.1", .check = "Data directory: /srv/ravine\n", .last = " and registered server devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
+        .{ .served = "0.0.0", .check = "Data directory: /srv/ravine\n", .last = "Server me@gpu-box already runs Ravine 0.0.0; registered as devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
+        .{
+            .served = "0.0.0",
+            .asked = "/srv/b",
+            .check = "Service data directory: /srv/ravine\n",
+            .before = "This has the service on me@gpu-box use /srv/b in place of /srv/ravine. " ++ left ++ "\nInstalled Ravine ",
+            .last = " and registered server devbox. Its data is in /srv/b now. " ++ left ++ "\n",
+            .registered = "/srv/b",
+        },
+    }, 0..) |row, i| {
+        errdefer std.debug.print("runs {s}, asked for {?s}\n", .{ row.served, row.asked });
+        var name_buf: [16]u8 = undefined;
+        var data_buf: sys.PathBuf = undefined;
+        const data = try tmp.sub(&data_buf, try std.fmt.bufPrint(&name_buf, "data-{d}", .{i}));
+        try sys.mkdirPrivate(data);
+        var body_buf: [2048]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-keep", try std.fmt.bufPrint(&body_buf,
+            \\if [ "$1" != sh ]; then exit 1; fi
+            \\if [ "$4" = 0.0.0 ]; then
+            \\  D=${{5:-/srv/ravine}}
+            \\  if [ -z "$5" ]; then printf 'RAVINE_OWN_DATA /srv/ravine\n'; fi
+            \\  printf 'HOME=/home/me\nDATA=%s\nRAVINE_SEEN yes|yes|yes|no|ravine {0s}, protocol 10|\nRAVINE_READY\n' "$D"
+            \\  while read -r line; do if [ "$line" = END ]; then break; fi; done
+            \\  printf 'RAVINE_STREAM\n'
+            \\  cat >/dev/null
+            \\  printf 'RAVINE_OK\n'
+            \\  exit 0
+            \\fi
+            \\cat >/dev/null
+            \\D=${{4:-/srv/ravine}}
+            \\if [ "$D" = /srv/ravine ]; then same=yes; else same=no; fi
+            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=%s\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version=ravine {0s}, protocol 10\nsame_data=%s\nown_data=/srv/ravine\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n' "$D" "$same"
+        , .{row.served}), &ssh_buf);
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(gpa);
+        try words.appendSlice(gpa, &.{ "server", "check", "me@gpu-box", "--ssh-path", ssh });
+        if (row.asked) |dir| try words.appendSlice(gpa, &.{ "--remote-data", dir });
+        const checked = try runProgram(words.items, null);
+        defer checked.deinit();
+        try checked.expectCode(0);
+        try expectHolds(checked.out, row.check);
+        if (row.asked != null) try expectHolds(checked.out, "ravine server setup has the service use /srv/b in place of /srv/ravine. " ++ left ++ "\n");
+        words.clearRetainingCapacity();
+        try words.appendSlice(gpa, &.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", data, "--ssh-path", ssh });
+        if (row.asked) |dir| try words.appendSlice(gpa, &.{ "--remote-data", dir });
+        const setup = try runProgram(words.items, null);
+        defer setup.deinit();
+        // It lets this machine's key in later, as no `ravine` is behind this ssh.
+        try setup.expectCode(2);
+        try testing.expect(std.mem.startsWith(u8, setup.out, row.before));
+        try expectHolds(setup.out, row.last);
+        try expectRegisteredData(data, row.registered);
+    }
+}
+
+/// The one server that is registered under the data directory `data` is reached by its data directory `want`.
+fn expectRegisteredData(data: [:0]const u8, want: []const u8) !void {
+    var path_buf: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(gpa, try sys.pathZ(&path_buf, "{s}/hosts.json", .{data}), 8192);
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(want, parsed.value.object.get("hosts").?.array.items[0].object.get("remote_data_dir").?.string);
+}
+
+test "ravine server update moves no data, and registers the data directory it finds" {
+    var tmp = try support.TmpDir.make("cmd-srv-found");
+    defer tmp.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try tmp.sub(&data_buf, "data");
+    try sys.mkdirPrivate(data);
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for (io.server_setup.payload_files) |payload| try sys.writeFileAtomic(bundle, payload.name, "x");
+    const add = try runProgram(&.{ "host", "add", "devbox", "me@gpu-box", "--remote-data", "/srv/old", "--data", data }, null);
+    defer add.deinit();
+    try add.expectCode(0);
+    // An update gives the directory that is registered with `keep`, so that it takes the place of none.
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-found",
+        \\if [ "$1" != sh ]; then exit 1; fi
+        \\case "$5 $6" in '/srv/old keep'|'/srv/ravine keep') ;; *) exit 1 ;; esac
+        \\printf 'HOME=/home/me\nDATA=/srv/ravine\nRAVINE_OWN_DATA /srv/ravine\nRAVINE_SEEN yes|yes|yes|yes|ravine 0.0.0, protocol 10|\nRAVINE_READY\n'
+        \\while read -r line; do if [ "$line" = END ]; then break; fi; done
+        \\printf 'RAVINE_STREAM\n'
+        \\cat >/dev/null
+        \\printf 'RAVINE_OK\n'
+        \\exit 0
+    , &ssh_buf);
+    for ([_][]const u8{ " Its data is in /srv/ravine, as before, and devbox is registered with that now.\n", "\n" }) |last| {
+        const update = try runProgram(&.{ "server", "update", "devbox", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
+        defer update.deinit();
+        const done = "without stopping running computers.";
+        const at = std.mem.indexOf(u8, update.out, done) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.startsWith(u8, update.out[at + done.len ..], last));
+        try expectRegisteredData(data, "/srv/ravine");
+    }
 }
 
 test "ravine server setup, update, and uninstall end-to-end with verified push, CA signing, and untouched data dir" {

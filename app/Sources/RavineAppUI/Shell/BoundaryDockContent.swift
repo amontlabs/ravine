@@ -19,7 +19,8 @@ struct BoundaryDockContent: View {
         // The row as the engine has it now: the dock stays open while the computer changes.
         let row = store.projection?.computer(computer.id) ?? computer
         let ports = (store.projection?.ports ?? []).filter { $0.computer == row.id }.sorted { $0.guestPort < $1.guestPort }
-        let ghosts = BoundaryGhosts(actions: store.actions.underWay, computer: row.id, ports: ports)
+        let ghosts = BoundaryGhosts(
+            actions: store.actions.underWay, computer: row.id, ports: ports, operations: store.projection?.operations ?? [])
         let held = store.computerIsHeld(row.id)
         let highlightedHost = shell.highlightedBoundaryHost(for: row.id)
 
@@ -120,10 +121,15 @@ struct BoundaryGhosts: Equatable {
 
     /// The mode asked, while it is under way.
     var mode: NetworkMode?
+    /// What makes the boundary narrower and was not asked here, but with the command or before the app was
+    /// opened. The engine tells its kind, and not the host or the secret.
+    var elsewhere: Set<OperationKind> = []
     /// The mode change may or may not have been carried out.
     var modeIsUnknown = false
     var allowing: [String] = []
     var revoking: [String] = []
+    /// The hosts being revoked by taking back the rule that let them through.
+    var revokedByRule: [String] = []
     var reading: [String] = []
     var unreading: [String] = []
     var opening: [OpenPort] = []
@@ -146,23 +152,34 @@ struct BoundaryGhosts: Equatable {
     /// A host change under way that shows as a pending row of the host list.
     struct PendingHost: Hashable {
         let progress: String
-        let host: String
+        /// Nil for a change that was not asked here.
+        let host: String?
     }
 
     /// The pending rows under the host list: a host being allowed or read that is not on the
     /// list yet; a host being unread that left it, as unread takes the host off the read list
-    /// when it is called, and stays shown until the helper confirms; and a host being revoked
-    /// while it is still allowed.
-    func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
+    /// when it is called, and stays shown until the helper confirms; and a host being revoked, which
+    /// leaves it in the same way. One still listed shows the change on its own row.
+    func pendingHostRows(listed: Set<String>) -> [PendingHost] {
         allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
             + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
             + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
-            + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + Set(revoking + revokedByRule).subtracting(listed).sorted().map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + (elsewhere.contains(.unreadHost) ? [PendingHost(progress: DesignCopy.Progress.unread, host: nil)] : [])
+            + (elsewhere.contains(.revokeHost) ? [PendingHost(progress: DesignCopy.Progress.revoke, host: nil)] : [])
     }
 
+    /// The mode the control shows as on its way. One asked elsewhere shows on the knob: the engine puts a
+    /// narrower mode there at the call, and does not tell where a wider one goes.
+    func pendingMode(on mode: NetworkMode) -> NetworkMode? { self.mode ?? (elsewhere.contains(.setMode) ? mode : nil) }
+
+    /// The secrets being taken from the computer that the engine lists on it no more: one still listed shows
+    /// it on its own row.
+    func pendingDetaches(attached: Set<UInt64>) -> [UInt64] { detaching.filter { !attached.contains($0) } }
+
     /// `ports` are this computer's open ports: a close names its port by the engine's number,
-    /// which only they tie to the computer.
-    init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow]) {
+    /// which only they tie to the computer. `operations` are the engine's, whoever asked for them.
+    init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow], operations: [OperationRow] = []) {
         let portIds = Set(ports.filter { $0.computer == computer }.map(\.id))
         for action in actions {
             let ours: Bool = if case .port(let id) = action.key { portIds.contains(id) } else { action.key.computer == computer }
@@ -182,12 +199,20 @@ struct BoundaryGhosts: Equatable {
             case .detachSecret(let secret): detaching.append(secret)
             case .grantService(let port, let name): granting.append(Granting(port: port, name: name))
             case .revokeService(let port): revokingServices.append(port)
-            case .addServiceRule, .removeServiceRule: continue
+            case .removeServiceRule(_, let host): if let host { revokedByRule.append(host) }
+            case .addServiceRule: continue
             // A pre-grant being removed shows on its own row, which is still listed.
             case .revokePorts, .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint,
                  .lifecycle:
                 continue
             }
+        }
+        let asked: [(OperationKind, Int)] = [
+            (.setMode, mode == nil ? 0 : 1), (.revokeHost, revoking.count), (.unreadHost, unreading.count),
+            (.detachSecret, detaching.count), (.revokeService, revokingServices.count),
+        ]
+        for (kind, own) in asked where operations.count(where: { $0.computer == computer && $0.kind == kind }) > own {
+            elsewhere.insert(kind)
         }
     }
 }
@@ -277,11 +302,6 @@ extension AttachNeeds {
     }
 }
 
-extension Rule {
-    /// Whether it decides every request to its host: it names no service, tool, method or path.
-    var namesWholeHost: Bool { !isServiceRule && !isToolRule && method.isEmpty && path.isEmpty && !host.isEmpty }
-}
-
 extension RavineStore {
     /// Whether one of `steps` is under way, or waits for the one before it.
     func isUnderWay(anyOf steps: [UserAction]) -> Bool {
@@ -314,10 +334,11 @@ struct BoundarySeenHost: Equatable, Identifiable {
 
     var isRefused: Bool { refused > 0 || listedRefused }
 
-    /// `refused 3×`, `reached 2×`, or `refused` or `seen` when the record held has no line of it.
+    /// `refused 3×`, `reached 2×`, both when it was both, or `refused` or `seen` when the record held has no
+    /// line that says either.
     var summary: String {
-        if refused > 0 { return "refused \(refused)×" }
-        if reached > 0 { return "reached \(reached)×" }
+        let counted = [reached > 0 ? "reached \(reached)×" : nil, refused > 0 ? "refused \(refused)×" : nil].compactMap { $0 }
+        if !counted.isEmpty { return counted.joined(separator: " · ") }
         return listedRefused ? "refused" : "seen"
     }
 
@@ -455,7 +476,7 @@ private struct BoundaryModeSection: View {
         VStack(alignment: .leading, spacing: 8) {
             BoundarySectionTitle("Network mode")
             SegmentedGhostControl(
-                options: [.closed, .limited, .open], active: computer.networkMode, pending: ghosts.mode,
+                options: [.closed, .limited, .open], active: computer.networkMode, pending: ghosts.pendingMode(on: computer.networkMode),
                 title: \.rawValue, compact: false,
                 pendingText: ghosts.modeIsUnknown ? "Outcome unknown" : DesignCopy.Progress.mode
             ) { mode in
@@ -546,6 +567,7 @@ private struct BoundaryHostsSection: View {
         let live = store.connectionState.isLive
         let history = store.projection?.history
         let sent = store.sent(mine)
+        let pendingRows = ghosts.pendingHostRows(listed: Set(listed.map(\.host)))
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: DesignCopy.Hosts.title, count: listed.count) {
                 if !listed.isEmpty {
@@ -561,7 +583,7 @@ private struct BoundaryHostsSection: View {
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
-                if listed.isEmpty && ruleRows.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
+                if listed.isEmpty && ruleRows.isEmpty && pendingRows.isEmpty {
                     Text(limited ? DesignCopy.Hosts.emptyLimited : DesignCopy.Hosts.empty)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -625,7 +647,14 @@ private struct BoundaryHostsSection: View {
                                 }
                                 .disabled(!live || underWay != nil || closed)
                             }
-                            if revoke.isEmpty {
+                            if ghosts.revoking.contains(host) || ghosts.revokedByRule.contains(host) {
+                                // The row stays for what else lists it.
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 22, height: 22)
+                                    .help(DesignCopy.Progress.revoke)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(DesignCopy.Progress.revoke)
+                            } else if revoke.isEmpty {
                                 Color.clear.frame(width: 22, height: 22)
                             } else if store.isUnderWay(anyOf: revoke) {
                                 BusySpinner(size: 11, color: palette.ink3)
@@ -657,7 +686,7 @@ private struct BoundaryHostsSection: View {
                 ForEach(ruleRows) { row in
                     ruleRow(row, live: live, history: history)
                 }
-                ForEach(ghosts.pendingHostRows(listed: Set(listed.map(\.host)), allowed: Set(computer.hosts)), id: \.self) { row in
+                ForEach(pendingRows, id: \.self) { row in
                     GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
                 }
@@ -945,6 +974,8 @@ private struct BoundarySecretsSection: View {
         let attachments = (store.projection?.attachments ?? []).filter { $0.computer == computer.id }
         let attachedIds = Set(attachments.map(\.secret))
         let pendingIds = Set(ghosts.attaching.map(\.secretId))
+        let detaching = ghosts.pendingDetaches(attached: attachedIds)
+        let detachedElsewhere = ghosts.elsewhere.contains(.detachSecret)
         let free = secrets.filter { !attachedIds.contains($0.id) && !pendingIds.contains($0.id) }.sorted { $0.name < $1.name }
         let history = store.projection?.history
         let chosen = pick(in: free, history: history)
@@ -963,7 +994,7 @@ private struct BoundarySecretsSection: View {
                 .focusEffectDisabled()
             }
             VStack(alignment: .leading, spacing: 0) {
-                if attachments.isEmpty && ghosts.attaching.isEmpty {
+                if attachments.isEmpty && ghosts.attaching.isEmpty && detaching.isEmpty && !detachedElsewhere {
                     Text("None")
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -1000,8 +1031,13 @@ private struct BoundarySecretsSection: View {
                     GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
                         .padding(.top, 2)
                 }
-                ForEach(ghosts.detaching.filter { attachedIds.contains($0) }, id: \.self) { secret in
+                // The engine takes it off the list at the call, before it is taken from the computer.
+                ForEach(detaching, id: \.self) { secret in
                     GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
+                        .padding(.top, 2)
+                }
+                if detachedElsewhere {
+                    GhostPendingRow(progress: DesignCopy.Progress.detach)
                         .padding(.top, 2)
                 }
                 // The steps before the attach: what is under way of them, in the place the
