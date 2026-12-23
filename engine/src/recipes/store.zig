@@ -611,5 +611,14 @@ pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, ke
     if (info.size == 0 or info.size != meta.disk_bytes) return false;
     if (meta.key.arch != key.arch) return false;
     if (!std.mem.eql(u8, &meta.key.content_hash, &key.content_hash)) return false;
-    return std.mem.eql(u8, meta.baseId(), base_id);
+    return sameBase(meta.baseId(), base_id);
+}
+
+/// Whether `kept`, which a `meta.json` holds, names the base system `asked`: its inode, its size
+/// and its time. One of four parts, as an older Ravine wrote it, has the number of its volume
+/// before those, which is another one once the volume was mounted again.
+fn sameBase(kept: []const u8, asked: []const u8) bool {
+    if (std.mem.eql(u8, kept, asked)) return true;
+    if (std.mem.countScalar(u8, kept, ':') != 3 or std.mem.countScalar(u8, asked, ':') != 2) return false;
+    return std.mem.eql(u8, kept[std.mem.indexOfScalar(u8, kept, ':').? + 1 ..], asked);
 }

@@ -925,7 +925,8 @@ fn locateLocalVmPaths(arena: std.mem.Allocator, world: *const World, data: []con
         error.NotFound => return .{ .failed = .{ .recipe = .recipe_base_missing } },
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .failed = .{ .recipe = .recipe_io_failed } },
     };
-    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+    // Not the number of its volume, which names one only until it is mounted again.
+    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}", .{ info.ino, info.size, info.mtime_ns });
     var data_buf: sys.PathBuf = undefined;
     const data_path = sys.pathZ(&data_buf, "{s}", .{data}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
     var real_buf: sys.PathBuf = undefined;

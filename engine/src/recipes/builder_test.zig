@@ -1606,3 +1606,38 @@ test "two callers at once build a recipe once, and the second finds it kept" {
     const key = try keyOf(plan, &fixtures.packages_only_resolved);
     try testing.expect(try h.published(&key));
 }
+
+test "a kept disk is still there after a restart gave the volume another device number and there is no network" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var ts: TestSys = .{};
+    defer ts.deinit();
+    const s = ts.ops();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    var cfg = h.config(&s, &fake);
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    var build: builder.Report = .{};
+
+    // Kept by a Ravine that wrote the device's number before the rest of what names the base disk.
+    const info = try sys.stat(h.basePath());
+    var before_buf: [store.base_id_max]u8 = undefined;
+    cfg.base_id = try std.fmt.bufPrint(&before_buf, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+    const first = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
+    var now_buf: [store.base_id_max]u8 = undefined;
+    cfg.base_id = try std.fmt.bufPrint(&now_buf, "{x}:{x}:{x}", .{ info.ino, info.size, info.mtime_ns });
+    fake.mode = .cannot_start;
+    const again = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
+    try testing.expect(!again.built);
+    var path_buf: sys.PathBuf = undefined;
+    try testing.expect(store.nonEmptyFile(&sys.real, try h.entry(&path_buf, &first.key, store.disk_file)));
+
+    // Another base disk is another one, whatever part of the four it differs in.
+    for ([_][3]u64{ .{ info.ino + 1, info.size, 1 }, .{ info.ino, info.size + 1, 1 }, .{ info.ino, info.size, 2 } }) |other| {
+        var other_buf: [store.base_id_max]u8 = undefined;
+        const id = try std.fmt.bufPrint(&other_buf, "{x}:{x}:{x}", .{ other[0], other[1], info.mtime_ns + other[2] - 1 });
+        try testing.expect(!try store.published(&sys.real, gpa, h.dataDir(), &first.key, id));
+    }
+}
