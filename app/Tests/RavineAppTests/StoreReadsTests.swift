@@ -361,4 +361,32 @@ import Testing
         h.checkConverged()
         await h.stop()
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Exports
+    // -----------------------------------------------------------------------------------------
+
+    /// An export with a path is written by the engine, on its own disk. A path chosen on this Mac is no
+    /// place of a server: nothing is asked of its engine, and the text of a receipt still comes.
+    @Test func anExportOfAServersReceiptIsWrittenNowhere() async throws {
+        let h = Harness()
+        h.store.host = .remote("devbox")
+        try await h.start()
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("receipt-2.jsonl").path
+        for result in [
+            await h.store.exportReceipt(2, format: .jsonl, destPath: path),
+            await h.store.exportReceiptBetween(computer: 1, from: 1, to: 2, format: .bundle, destPath: path),
+        ] {
+            guard case .failure(let why) = result else {
+                Issue.record("\(result)")
+                continue
+            }
+            #expect(why.userMessage == "Only for computers on this Mac.")
+        }
+        #expect(!h.engine.locked { h.engine.readLog }.contains { $0.key.hasPrefix("export") })
+        #expect(h.store.toasts.items.last?.message == "Only for computers on this Mac.")
+        let text = await h.store.exportReceipt(2, format: .markdown)
+        #expect(text == .success(.inlineText("# Receipt 2\n")))
+        await h.stop()
+    }
 }

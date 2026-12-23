@@ -1967,6 +1967,9 @@ public final class RavineStore {
         case between(computer: UInt64, from: UInt64, to: UInt64)
     }
 
+    /// Whether a receipt of a computer of `host` can be exported to a file chosen on this Mac.
+    public static func exportsToFiles(on host: HostID) -> Bool { !host.isRemote }
+
     public func exportReceipt(
         _ receipt: UInt64, format: ExportFormat, includeRecord: Bool = true, includeDiffs: Bool = true,
         destPath: String? = nil, history: String? = nil
@@ -1990,6 +1993,10 @@ public final class RavineStore {
         }
         if let shownIn, shownIn != history {
             toasts.push(.error, ExportFailure.otherHistory.userMessage); return .failure(.otherHistory)
+        }
+        // The engine writes the file, on the disk of its own machine.
+        if destPath != nil, !Self.exportsToFiles(on: host) {
+            toasts.push(.warning, ExportFailure.onServer.userMessage); return .failure(.onServer)
         }
         let client = c.client
         let answer = await c.calls.submit(.read) { () throws(RavineError) -> ExportAnswer in

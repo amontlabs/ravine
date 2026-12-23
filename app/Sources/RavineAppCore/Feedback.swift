@@ -103,6 +103,8 @@ public enum UserText {
     public static let exportFolderMissing = "The folder for the export does not exist. Choose another one."
     public static let exportFileIsLink = "The export would be written through a link. Choose another file name."
 
+    public static let exportOnServer = "Only for computers on this Mac."
+
     /// A secret was added or attached: what the computer sees in its place.
     public static func placeholderReady(name: String?) -> String {
         if let name {
@@ -146,7 +148,7 @@ public enum UserText {
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied, exportNotAllowed,
-            exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
+            exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink, exportOnServer,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             why(.diskFull), why(.diskFailed),
             paused("web", for: .diskFull, on: .local), paused("web", for: .diskFailed, on: .local),

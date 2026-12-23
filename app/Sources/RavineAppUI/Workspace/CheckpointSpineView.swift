@@ -529,6 +529,7 @@ struct CheckpointSpineView: View {
     ) -> some View {
         let pinnedHistory = history
         let canExport = !offline && store.projection?.history == pinnedHistory
+        let toFiles = RavineStore.exportsToFiles(on: store.host)
 
         MachinedSplitButton(
             copied: receiptCopy.showsCopied(.markdown),
@@ -558,18 +559,20 @@ struct CheckpointSpineView: View {
                 }
                 MachinedMenuRow(
                     title: "Export JSONL…", symbol: "square.and.arrow.down",
-                    isDisabled: !canExport || fileExport.isBusy
+                    isDisabled: !canExport || !toFiles || fileExport.isBusy
                 ) {
                     showsCopyMenu = false
                     saveExport(.jsonl, span: span, history: pinnedHistory)
                 }
+                .help(toFiles ? "" : UserText.exportOnServer)
                 MachinedMenuRow(
                     title: "Export bundle…", symbol: "square.and.arrow.down",
-                    isDisabled: !canExport || fileExport.isBusy
+                    isDisabled: !canExport || !toFiles || fileExport.isBusy
                 ) {
                     showsCopyMenu = false
                     saveExport(.bundle, span: span, history: pinnedHistory)
                 }
+                .help(toFiles ? "" : UserText.exportOnServer)
                 if let copyError {
                     MachinedMenuSeparator()
                     Text(copyError)
