@@ -860,10 +860,14 @@ pub const Link = struct {
             l.rings_laid_out = false;
             l.rings_read = null;
             if (region == null) {
-                // What was not read of them never will be.
-                for (0..l.moments_len) |i| {
-                    l.moments[i].passed = true;
-                    if (!l.moments[i].in and !l.moments[i].due) l.markDue(i, true, null);
+                // What was not read of them never will be. Some of it may be of after the newest
+                // moment, and a gap ends at the first mark after it: one mark goes in for all that wait.
+                const moments = l.moments[0..l.moments_len];
+                for (moments, 0..) |*m, i| {
+                    m.passed = true;
+                    if (i + 1 < moments.len) {
+                        if (!m.in) moments[i + 1].standsFor(m);
+                    } else if (!m.in and !m.due) l.markDue(i, true, null);
                 }
                 l.kernelMarks();
             }
@@ -2957,6 +2961,29 @@ test "what the kernel dropped after its last report, or reserved and never wrote
     try testing.expectEqualStrings("m0, 10@0, ", try kernelSays(link, &out));
     link.readsRings(null);
     try testing.expectEqualStrings("m0, 10@0, gap 4, ", try kernelSays(link, &out));
+}
+
+test "what the rings still hold as nothing reads them any more is one gap up to the mark of the newest checkpoint, however many marks wait" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true, .moment_wait_ms = std.math.maxInt(u32) });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    // A place nobody writes holds up every mark, and three programs start after the last.
+    _ = t.reserve(0);
+    link.diskAt(1);
+    link.diskAt(2);
+    t.read(&reader, link);
+    for (11..14) |pid| t.write(0, t.reserve(0), @intCast(pid));
+    try testing.expectEqualStrings("m0, ", try kernelSays(link, &out));
+    link.readsRings(null);
+    // The four places, and the mark that waited.
+    try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
+    try testing.expectEqual(@as(usize, 0), link.moments_len);
 }
 
 test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {
