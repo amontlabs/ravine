@@ -479,8 +479,9 @@ PORT = 2205
 BRIDGES = 64
 # Connections not yet a bridge: reading their first bytes, or answering SILP.
 HEADS = 8
-# A bridge on which neither side said anything for this long ends: a quiet kept-alive
-# connection never holds its slot for ever.
+# How long a bridge that lost a side, or whose bytes one side does not take, may stay still: a
+# program that never ends its answer never holds its slot for ever. A quiet bridge whose two sides
+# are open lasts as long as they are.
 IDLE_TIMEOUT = 600
 LISTENERS_MAX = 64
 HEAD_TIMEOUT = 5
@@ -574,10 +575,11 @@ def read_exact(conn, n):
 
 
 def pump(conn, up, idle=IDLE_TIMEOUT):
-    # Bytes both ways between the Mac (`conn`) and the program (`up`), until both sides ended or
-    # nothing moved for `idle` seconds. Neither way waits for the other, so what a program says to
-    # an upload it does not take, then or as it closes, is passed on. A side that ends its writing
-    # is told by a half-close, so a request/reply protocol sees its end.
+    # Bytes both ways between the Mac (`conn`) and the program (`up`), until both sides ended or,
+    # once one did or while bytes wait for one, nothing moved for `idle` seconds. Neither way waits
+    # for the other, so what a program says to an upload it does not take, then or as it closes, is
+    # passed on. A side that ends its writing is told by a half-close, so a request/reply protocol
+    # sees its end.
     peer = {conn: up, up: conn}
     waiting = {conn: b"", up: b""}
     hears = {conn: True, up: True}
@@ -587,7 +589,8 @@ def pump(conn, up, idle=IDLE_TIMEOUT):
         # A side is read once the other took all it said before.
         reads = [s for s in (conn, up) if hears[s] and not waiting[peer[s]]]
         writes = [s for s in (conn, up) if waiting[s]]
-        readable, writable, _ = select.select(reads, writes, [], idle)
+        quiet = hears[conn] and hears[up] and not writes
+        readable, writable, _ = select.select(reads, writes, [], None if quiet else idle)
         if not readable and not writable:
             return
         for s in writable:

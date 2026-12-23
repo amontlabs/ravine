@@ -804,6 +804,7 @@ const Forward = struct {
     ///   of its own, and decides. Node's server ends the reply at once; one that goes on is waited for
     ///   while its reply comes, and no longer than `send_timeout_ms` without a byte of it. A client that
     ///   left and one that only ended its writing look the same until something is written to them;
+    /// - neither ended, and the reply goes on: it is waited for as long as both are there, however quiet;
     /// - the program's reply is whole: the body goes on, for as long as the program takes it. A reply
     ///   that says `Connection: close`, which is what each request asks for here, says that no other
     ///   request is taken, not that this one's body is unwanted: only the program's own end, or a
@@ -827,7 +828,9 @@ const Forward = struct {
             }
             const body_owed = up.over == null and (down.head != null or !down.live());
             // The client is owed no more time to go on with its body than it had for its head.
-            const wait: i32 = if (body_owed) @intCast(head_ms) else if (up.client_ended) @intCast(up.send_ms) else if (down.head != null) reply_head_ms else half_open_ms;
+            // Both sides are there and the reply goes on: a stream of events may say nothing for hours.
+            const both_open = down.head == null and down.over == null and !up.refused();
+            const wait: i32 = if (body_owed) @intCast(head_ms) else if (up.client_ended) @intCast(up.send_ms) else if (down.head != null) reply_head_ms else if (both_open) -1 else @intCast(up.half_open_ms);
             if (turn(up, &down, wait)) continue;
             if (down.head != null) return;
             break;
@@ -1700,6 +1703,8 @@ const Lane = struct {
     /// How long `to` may take nothing of what waits, and how long a program may say nothing once its
     /// client ended. Tests only: other than `send_timeout_ms`.
     send_ms: u32 = send_timeout_ms,
+    /// How long nothing may come once a side ended. Tests only: other than `half_open_ms`.
+    half_open_ms: u32 = half_open_ms,
 
     const Over = enum {
         /// The `left` bytes all came.
@@ -3518,6 +3523,8 @@ const Ends = struct {
     server: Fd,
     /// How long the program may take nothing of the body.
     send_ms: u32 = send_timeout_ms,
+    /// How long an exchange one side of which ended may stay quiet.
+    half_open_ms: u32 = half_open_ms,
 
     /// As `make`, the client on TCP as a real one is: what its own side holds comes before its end.
     fn makeTcp() anyerror!Ends {
@@ -3546,6 +3553,7 @@ const Ends = struct {
         var up: Lane = undefined;
         up.setBody(e.mac, e.guest, early, body_len);
         up.send_ms = e.send_ms;
+        up.half_open_ms = e.half_open_ms;
         Forward.finishExchange(&up, head_ms);
         sys.close(e.mac);
         sys.close(e.guest);
@@ -4100,6 +4108,54 @@ test "a page that opens a quiet stream and is reloaded again and again goes on l
         if (try io.socket.pollReadable(agent, 20)) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a stream whose program is quiet for long is not cut while the page that reads it is there" {
+    const body = "ping";
+    // Asked by a `GET`, and by a `POST` whose body the program has.
+    for ([_][]const u8{ "", body }) |early| {
+        var e = try Ends.make();
+        e.half_open_ms = 200;
+        defer sys.close(e.client);
+        const relay = try std.Thread.spawn(.{}, Ends.exchangeFrom, .{ &e, early, early.len, 5000 });
+        var joined = false;
+        defer if (!joined) relay.join();
+        for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
+        var got: [256]u8 = undefined;
+        if (early.len > 0) try testing.expectEqual(early.len, try io.socket.recvFull(e.server, got[0..early.len]));
+        try sendAll(e.server, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        _ = try replyHead(e.client, &got);
+        for ([_][]const u8{ "data: 1\n\n", "data: 2\n\n" }) |event| {
+            // Longer than a connection that lost a side may stay quiet.
+            sys.sleepMs(700);
+            try sendAll(e.server, event);
+            try testing.expectEqual(event.len, try io.socket.recvFull(e.client, got[0..event.len]));
+            try testing.expectEqualStrings(event, got[0..event.len]);
+        }
+        // The program's end is the stream's.
+        sys.close(e.server);
+        try testing.expectEqual(@as(usize, 0), try recvToEnd(e.client, &got));
+        relay.join();
+        joined = true;
+    }
+}
+
+test "a reply that goes on while its request's body does is not cut for being quiet" {
+    var e = try Ends.make();
+    e.half_open_ms = 200;
+    defer sys.close(e.client);
+    const relay = try std.Thread.spawn(.{}, Ends.exchangeFrom, .{ &e, "one", 6, 5000 });
+    defer relay.join();
+    for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
+    var got: [256]u8 = undefined;
+    defer sys.close(e.server);
+    try testing.expectEqual(@as(usize, 3), try io.socket.recvFull(e.server, got[0..3]));
+    try sendAll(e.server, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+    _ = try replyHead(e.client, &got);
+    sys.sleepMs(700);
+    try sendAll(e.client, "two");
+    try testing.expectEqual(@as(usize, 3), try io.socket.recvFull(e.server, got[0..3]));
+    try testing.expectEqualStrings("two", got[0..3]);
 }
 
 /// The other end of `fd` closes within seconds. None of what waits on `fd` is read, which would make
