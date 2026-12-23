@@ -170,6 +170,8 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
+    /// What every diff answers; nil for an engine that has none.
+    var diff: CheckpointDiff?
     /// The lines of each computer's opinions, as their file holds them: an empty one is numbered and
     /// left out of an answer.
     var opinionsByComputer: [UInt64: [String]] = [:]
@@ -1877,8 +1879,11 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.fork(computer, checkpoint, name) }
     }
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] {
-        try engine.read(self, key: "diff:\(computer)") { _ throws(RavineError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff {
+        try engine.read(self, key: "diff:\(computer)") { e throws(RavineError) in
+            guard let diff = e.diff else { throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
+            return diff
+        }
     }
 
     func linksListPending() throws(RavineError) -> [LinkRow] { try notHere() }

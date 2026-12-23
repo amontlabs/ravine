@@ -989,7 +989,7 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult {
         try inner.checkpointsFork(computer: computer, checkpoint: checkpoint, name: name)
     }
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] {
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff {
         try inner.checkpointsDiff(computer: computer, from: from, to: to)
     }
     func linksListPending() throws(RavineError) -> [LinkRow] { try inner.linksListPending() }

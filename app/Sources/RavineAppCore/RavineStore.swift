@@ -184,7 +184,7 @@ public final class RavineStore {
     public private(set) var receiptsByQuery: [ReceiptQueryKey: LoadState<[ReceiptSummary]>] = [:]
     public static let detailCacheCapacity = 64
     public private(set) var receiptDetailCache = LRUCache<ReceiptKey, LoadState<ReceiptDetail>>(capacity: detailCacheCapacity)
-    public private(set) var diffCache = LRUCache<DiffKey, LoadState<[DiffRow]>>(capacity: detailCacheCapacity)
+    public private(set) var diffCache = LRUCache<DiffKey, LoadState<CheckpointDiff>>(capacity: detailCacheCapacity)
     /// Every extension the engine holds, shipped, imported and missing: what the preset pickers
     /// and the Extensions panel show. Where each is installed now is the state shown's.
     public private(set) var extensionList: LoadState<ExtensionList> = .idle
@@ -1410,6 +1410,42 @@ public final class RavineStore {
     @discardableResult public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
     @discardableResult public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
     @discardableResult public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
+
+    /// How long after an answer that waits for lines of the record it is read again: `first`, then
+    /// twice as long each time, up to `most`.
+    struct ReadAgain: Sendable {
+        var first: Duration = .milliseconds(500)
+        var most: Duration = .seconds(60)
+    }
+    @ObservationIgnored var readAgain = ReadAgain()
+
+    /// Reads a diff, and again for as long as it says that lines about its files are on their way:
+    /// until it says so no more, the task ends, or the connection is lost.
+    public func readDiffUntilWhole(_ key: DiffKey) async {
+        await readUntilWhole(.diff(key)) { self.diffCache.peek(key)?.value?.waits ?? false }
+    }
+
+    /// Reads a receipt as `readDiffUntilWhole` reads a diff, and `then`, what is shown beside it, after
+    /// each answer: the lines the receipt waited for are in the record by then.
+    public func readReceiptUntilWhole(_ key: ReceiptKey, then: @MainActor (_ again: Bool) async -> Void) async {
+        await readUntilWhole(.receipt(key), then: then) { self.receiptDetailCache.peek(key)?.value?.waits ?? false }
+    }
+
+    private func readUntilWhole(
+        _ key: ReadKey, then: @MainActor (_ again: Bool) async -> Void = { _ in }, waits: () -> Bool
+    ) async {
+        var wait = readAgain.first, again = false
+        let connection = epoch
+        while !Task.isCancelled, connectionState.isLive, epoch == connection {
+            await read(key)
+            await then(again)
+            // A sign that the lines came could itself come before the answer does: only time is waited for.
+            guard waits() else { return }
+            do { try await Task.sleep(for: wait) } catch { return }
+            wait = min(wait * 2, readAgain.most)
+            again = true
+        }
+    }
     @discardableResult public func loadExtensions() async -> Bool { await read(.extensions) }
     @discardableResult public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
         await read(.extensionInspect(ExtensionInspectKey(id: id, computer: computer)))
@@ -1519,6 +1555,7 @@ public final class RavineStore {
     /// Asks for `key` and waits until the read that answers the ask ends. True when its answer
     /// was kept (a value, an error or "unsupported"); false when the read was refused or
     /// dropped. Every ask returns: a dropped read tells its waiters at once.
+    @discardableResult
     private func read(_ key: ReadKey, full: Bool = false) async -> Bool {
         let kept = await withCheckedContinuation { continuation in
             // Asked and registered in one step on the main actor: no answer can come between.
@@ -1899,7 +1936,7 @@ public final class RavineStore {
              put: { self.retire(self.receiptDetailCache.set(key, $0, protecting: \.isLoading)) })
     }
 
-    private func diffSlot(_ key: DiffKey) -> Slot<[DiffRow]> {
+    private func diffSlot(_ key: DiffKey) -> Slot<CheckpointDiff> {
         Slot(get: { self.diffCache.peek(key) }, put: { self.retire(self.diffCache.set(key, $0, protecting: \.isLoading)) })
     }
 

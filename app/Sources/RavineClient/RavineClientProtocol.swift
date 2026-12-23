@@ -79,7 +79,7 @@ public protocol RavineClientProtocol: Sendable {
     func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow]
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow]
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff
 
     // links
     func linksListPending() throws(RavineError) -> [LinkRow]

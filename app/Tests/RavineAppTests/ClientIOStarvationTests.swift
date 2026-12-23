@@ -386,7 +386,7 @@ private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
     func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] { try inner.checkpointsList(computer: computer) }
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.checkpointsRestore(computer: computer, checkpoint: checkpoint) }
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult { try inner.checkpointsFork(computer: computer, checkpoint: checkpoint, name: name) }
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] { try inner.checkpointsDiff(computer: computer, from: from, to: to) }
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff { try inner.checkpointsDiff(computer: computer, from: from, to: to) }
     func linksListPending() throws(RavineError) -> [LinkRow] { try inner.linksListPending() }
     func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.linksApprove(link: link) }
     func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.linksDeny(link: link) }

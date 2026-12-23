@@ -38,9 +38,9 @@ struct DiffPaneView: View {
     var body: some View {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
-        let facts = recordedFacts(pair: pair)
         let state = key.flatMap { store.diffCache[$0] }
-        let rows = state?.value ?? []
+        let facts = recordedFacts(pair: pair, diff: state?.value)
+        let rows = state?.value?.rows ?? []
         let shownRows = DiffRowText.filter(rows, query: effectiveQuery)
         let resolvedSelection = resolveSelection(rows: shownRows, gaps: facts.gaps)
         let selectedRow: DiffRow? = if case .path(let p)? = resolvedSelection {
@@ -89,7 +89,7 @@ struct DiffPaneView: View {
         .background(palette.e1)
         .task(id: WorkspaceReload(id: key, store: store)) {
             guard let key, store.connectionState.isLive else { return }
-            await store.loadDiff(key)
+            await store.readDiffUntilWhole(key)
         }
         .onChange(of: key) { selection = nil }
         .onChange(of: rows.count, initial: true) { _, count in
@@ -193,7 +193,8 @@ struct DiffPaneView: View {
         /// Pre-indexed newest-first by `path` and `old_path` so file selection in `DiffInspector` is O(1).
         var linesByPath: [String: [PresentedRecordLine]] = [:]
         var receipt: [PresentedFact] = []
-        /// The gaps of the span, newest first: the record's gap lines, then the receipt's.
+        /// The gaps of the span: the record's gap lines, newest first, then those the receipt and the
+        /// diff alone name.
         var gaps: [DiffGapItem] = []
         /// The receipt read holds more facts than the engine sent: how many more.
         var receiptLeftOut: Int?
@@ -202,7 +203,7 @@ struct DiffPaneView: View {
 
     /// The `file_change` facts and the gaps of the span compared: the receipt's span, or in Live
     /// the span between the two checkpoints picked. Cached off `(scope, pair, spanKey, verifyFailure)`.
-    private func recordedFacts(pair: (from: UInt64, to: UInt64)?) -> RecordedFacts {
+    private func recordedFacts(pair: (from: UInt64, to: UInt64)?, diff: CheckpointDiff?) -> RecordedFacts {
         let factScope: ComputerScope
         switch scope {
         case .receipt:
@@ -218,6 +219,8 @@ struct DiffPaneView: View {
             outerScope: scope,
             from: pair?.from,
             to: pair?.to,
+            gaps: diff?.gaps,
+            omittedGaps: diff?.omittedGaps ?? 0,
             verifyFailure: pin)
         return factsCache.value(for: cacheKey) {
             var facts = RecordedFacts()
@@ -249,7 +252,7 @@ struct DiffPaneView: View {
             facts.linesByPath = byPath
             let own = Set((store.checkpointsByComputer[computerId]?.value ?? []).map(\.id))
             facts.gaps = DiffGapItem.of(
-                lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin,
+                lines: span.receiptLines, receiptGaps: receiptGaps, diff: diff, computer: computerId, pin: pin,
                 acrossAFork: DiffGapItem.crossesAFork(
                     window: span.window, from: pair?.from, computer: computerId, own: own,
                     forkedAt: store.projection?.computer(computerId)?.parentCheckpoint),
@@ -271,14 +274,14 @@ struct DiffPaneView: View {
     private func content(
         key: DiffKey?,
         pair: (from: UInt64, to: UInt64)?,
-        state: LoadState<[DiffRow]>?,
+        state: LoadState<CheckpointDiff>?,
         shownRows: [DiffRow],
         facts: RecordedFacts,
         resolvedSelection: Selection?
     ) -> some View {
         if let key, let pair {
-            if let rows = state?.value {
-                if rows.isEmpty && facts.gaps.isEmpty {
+            if let diff = state?.value {
+                if diff.rows.isEmpty && facts.gaps.isEmpty {
                     VStack(spacing: 8) {
                         Text("No changes on disk")
                             .font(.ravine(.body, weight: .medium))
@@ -419,6 +422,9 @@ private struct DiffFactsKey: Equatable {
     let outerScope: ComputerScope
     let from: UInt64?
     let to: UInt64?
+    /// What the engine says the diff is missing.
+    let gaps: [ReceiptFact]?
+    let omittedGaps: UInt32
     let verifyFailure: VerifyPin?
 }
 
@@ -490,9 +496,12 @@ struct DiffGapItem: Identifiable, Equatable {
     /// accounts for one gap, the last that matches it. A fact does not say whose record it is of, and
     /// each computer numbers its counts from one: across a fork a line is known to be among the facts
     /// only when the receipt sent them all.
+    ///
+    /// What the engine says a diff is missing (`diff`) is never left out: some of it no line of the
+    /// record says, and some lines are held by the engine alone. A last row counts what it left out.
     @MainActor
     static func of(
-        lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false,
+        lines: [RecordLine], receiptGaps: [PresentedFact], diff: CheckpointDiff? = nil, computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false,
         receiptIsWhole: Bool = false
     ) -> [DiffGapItem] {
         let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
@@ -510,15 +519,30 @@ struct DiffGapItem: Identifiable, Equatable {
         if !acrossAFork || receiptIsWhole {
             for line in lines where EpistemicClassifier.classify(recordLine: line) == .gap { held[line.fields, default: 0] += 1 }
         }
-        var named: [DiffGapItem] = []
-        for (index, fact) in receiptGaps.enumerated().reversed() {
-            if let fields = fieldsNamingALine(fact.text), let left = held[fields], left > 0 {
-                held[fields] = left - 1
+        // A gap both the receipt and the diff name is one.
+        var inReceipt: [String: Int] = [:]
+        for fact in receiptGaps { inReceipt[fact.text, default: 0] += 1 }
+        var facts = receiptGaps.enumerated().map { (id: "receipt:\($0.offset)", text: $0.element.text) }
+        for (index, gap) in (diff?.gaps ?? []).enumerated() {
+            if let left = inReceipt[gap.text], left > 0 {
+                inReceipt[gap.text] = left - 1
             } else {
-                named.append(DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil))
+                facts.append((id: "diff:\(index)", text: gap.text))
             }
         }
-        return Array(recorded) + named.reversed()
+        var named: [DiffGapItem] = []
+        for (id, text) in facts.reversed() {
+            if let fields = fieldsNamingALine(text), let left = held[fields], left > 0 {
+                held[fields] = left - 1
+            } else {
+                named.append(DiffGapItem(id: id, text: RecordLineWords.gap(named: text) ?? text, time: nil, line: nil))
+            }
+        }
+        var out = Array(recorded) + named.reversed()
+        if let more = diff?.omittedGaps, more > 0 {
+            out.append(DiffGapItem(id: "more", text: more == 1 ? "1 more gap" : "\(more.formatted()) more gaps", time: nil, line: nil))
+        }
+        return out
     }
 
     /// Whether the receipt that begins at `from` holds lines of a computer `computer` was forked from.

@@ -343,8 +343,10 @@ struct ComputerWorkspaceView: View {
         }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
-            await store.loadReceipt(receiptKey)
-            await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computerId, span: span)
+            await store.readReceiptUntilWhole(receiptKey) { again in
+                if again { await WorkspaceScoping.readRecordsOfCutOn(store: store, computer: computerId, span: span) }
+                await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computerId, span: span)
+            }
         }
         .task(id: RecordFollow(
             computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
@@ -569,7 +571,7 @@ final class WorkspaceLensCountCache {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
         let diffRowCount = pair == nil && scope.isLive
-            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
+            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.rows.count }
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
@@ -1126,6 +1128,18 @@ enum WorkspaceScoping {
         while !Task.isCancelled, store.connectionState.isLive,
               case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
               asked.insert(c).inserted {
+            await store.loadRecords(computer: c)
+        }
+    }
+
+    /// Reads on the record of each computer whose lines the receipt holds.
+    static func readRecordsOfCutOn(store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
+        var computers = [computer]
+        if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store) {
+            for segment in cut.segments where !computers.contains(segment.computer) { computers.append(segment.computer) }
+        }
+        for c in computers {
+            guard !Task.isCancelled, store.connectionState.isLive else { return }
             await store.loadRecords(computer: c)
         }
     }

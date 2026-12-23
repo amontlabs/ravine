@@ -106,6 +106,26 @@ import Testing
 
     // MARK: Gaps
 
+    /// What a diff is missing is the engine's to say: gaps no line of the record tells, and those whose
+    /// lines the app does not hold.
+    @Test func aGapTheEngineSaysOfADiffIsListed() {
+        func fact(_ text: String) -> ReceiptFact { Wire.decode(ReceiptFact.self, ["kind": "gap", "text": text]) }
+        let line = Wire.recordLine(
+            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "gap",
+            fields: ["count": ["id": 5], "first": 4, "missing": 2], outside: "recorder")
+        let recorded = #"{"count":{"id":5},"first":4,"missing":2}"#, other = #"{"count":{"id":5},"first":9,"missing":1}"#
+        let diff = CheckpointDiff(rows: [], gaps: [
+            fact(#"{"missing":null,"cause":"not_yet_recorded"}"#), fact(#"{"missing":null,"cause":"source_died"}"#), fact(recorded), fact(other),
+        ], omittedGaps: 3)
+        let receipt = [PresentedFact(kind: .gap, factKind: .gap, text: other)]
+        let items = DiffGapItem.of(lines: [line], receiptGaps: receipt, diff: diff, computer: 1, pin: nil)
+        #expect(items.map(\.text) == [
+            "2 lines missing from the record", "1 line missing from the record", "Changes are still on their way to the record",
+            "Changes may be missing: Ravine stopped seeing the disk", "3 more gaps",
+        ])
+        #expect(items.map(\.seq) == [4, nil, nil, nil, nil])
+    }
+
     /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
     /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
     @Test func aGapOfAReceiptIsListedOnceAndNeverLost() {

@@ -301,7 +301,7 @@ public final class LiveRavineClient: RavineClientProtocol {
     public func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] { try readRows(CheckpointRow.self) { ravine_checkpoints_list($0, computer, $1) } }
     public func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_checkpoints_restore($0, computer, checkpoint, $1) } }
     public func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult { try mutate(name) { ravine_checkpoints_fork($0, computer, checkpoint, $1, $2) } }
-    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] { try readRows(DiffRow.self) { ravine_checkpoints_diff($0, computer, from, to, $1) } }
+    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff { try readDecoded(CheckpointDiff.self) { ravine_checkpoints_diff($0, computer, from, to, $1) } }
 
     // links & ports
     public func linksListPending() throws(RavineError) -> [LinkRow] { try readRows(LinkRow.self) { ravine_links_list_pending($0, $1) } }

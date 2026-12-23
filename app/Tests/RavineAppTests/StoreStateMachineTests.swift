@@ -2283,6 +2283,59 @@ final class Harness {
         await h.stop()
     }
 
+    // MARK: Lines on their way
+
+    static func gapFact(_ text: String) -> ReceiptFact {
+        Wire.decode(ReceiptFact.self, ["kind": "gap", "text": text])
+    }
+    static let onTheirWay = CheckpointDiff(rows: [], gaps: [gapFact(#"{"missing":null,"cause":"not_yet_recorded"}"#)])
+
+    /// The lines about a checkpoint's files come to the record after its own: a diff asked for at once
+    /// is short, and says so. It is read again until it is whole, and no longer than it is shown.
+    @Test func aDiffReadRightAfterACheckpointIsReadAgainUntilItIsWhole() async throws {
+        let h = Harness()
+        h.store.readAgain = .init(first: .milliseconds(1), most: .milliseconds(4))
+        try await h.start()
+        let c = try await h.setUpComputer()
+        let key = DiffKey(computer: c, from: 1, to: 2)
+        func reads() -> Int { h.engine.locked { h.engine.readLog.count { $0.key == "diff:\(c)" } } }
+        let whole = CheckpointDiff(rows: [Wire.decode(DiffRow.self, ["path": "/a", "kind": "added", "size_after": 1])], gaps: [])
+        h.engine.locked { h.engine.diff = Self.onTheirWay }
+
+        // The lines come between two readings.
+        let shown = Task { await h.store.readDiffUntilWhole(key) }
+        try await h.eventually("read again") { reads() >= 3 }
+        h.engine.locked { h.engine.diff = whole }
+        await shown.value
+        #expect(h.store.diffCache[key]?.value == whole)
+        let ended = reads()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(reads() == ended, "a whole diff was read again")
+
+        // Whoever looked at it left.
+        h.engine.locked { h.engine.diff = Self.onTheirWay }
+        let left = Task { await h.store.readDiffUntilWhole(key) }
+        let before = reads()
+        try await h.eventually("read again") { reads() >= before + 2 }
+        left.cancel()
+        await left.value
+        let closed = reads()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(reads() == closed, "a diff nobody looks at was read again")
+
+        // The connection is replaced: the reading ends, and the pane asks again on the new one.
+        let old = h.store.session.activeConnectionId
+        let lost = Task { await h.store.readDiffUntilWhole(key) }
+        try await h.eventually("read again") { reads() >= closed + 2 }
+        h.engine.locked { h.engine.failNextRead["diff:\(c)"] = .failed(.engineUnreachable, message: "") }
+        await lost.value
+        try await h.eventually("another connection") { h.store.isLiveOn(newerThan: old) }
+        h.engine.locked { h.engine.diff = whole }
+        await h.store.readDiffUntilWhole(key)
+        #expect(h.store.diffCache[key]?.value == whole)
+        await h.stop()
+    }
+
     // MARK: Opinions
 
     /// The line of the opinions' file that says the disk's line `n` was made by `run`.
