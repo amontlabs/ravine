@@ -2710,6 +2710,8 @@ const Exchange = struct {
     host_ended: bool = false,
     /// The program takes nothing more of its reply.
     program_lost: bool = false,
+    /// The path `routeOf` reads as a host does. The model a route names may be a part of it.
+    route_path: [rules.request_path_max]u8 = undefined,
 
     fn create(conn: *Connection, applied: *Applied) !*Exchange {
         const gpa = conn.shared.gpa;
@@ -2778,7 +2780,11 @@ const Exchange = struct {
     fn routeOf(self: *Exchange, path: []const u8) ?model.Route {
         if (!self.isModelHost()) return null;
         const d = self.conn.shared.decoders orelse return null;
-        return d.route(path);
+        if (d.route(path)) |route| return route;
+        // The providers read a path before they match it: `/v1//messages` and `/v1/./messages` are
+        // `/v1/messages`, and Google takes a slash after it.
+        const read = rules.normalizePath(path, &self.route_path, .segments) orelse return null;
+        return d.route(std.mem.trimEnd(u8, read, "/"));
     }
 
     fn note(self: *Exchange, comptime fmt: []const u8, args: anytype) void {

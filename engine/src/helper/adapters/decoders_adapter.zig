@@ -1295,3 +1295,16 @@ test "the model that takes a reply over is the one that answered" {
     const last = std.mem.findLast(u8, lines.out.items, "model_answered=") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.startsWith(u8, lines.out.items[last..], "model_answered=B\n"));
 }
+
+test "a model call is read as one however its path is written, where its host reads the same path" {
+    var rb: [16384]u8 = undefined;
+    inline for (.{ "/v1/messages", "//v1/messages", "/v1//messages", "/v1/./messages", "/v1/x/../messages", "/v1/m%65ssages" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        const read = try callOnce("open", "api.anthropic.com", path, "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(std.mem.find(u8, read.record, "model_asked=m") != null);
+        const broken = try callOnce("open", "api.anthropic.com", path, "{\"model\":", &rb);
+        try testing.expect(!broken.sent);
+    }
+    const google = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta//models/gemini-3-pro:generateContent/", "{\"contents\":[]}", &rb);
+    try testing.expect(std.mem.find(u8, google.record, "\"model_asked\":\"gemini-3-pro\"") != null);
+}
