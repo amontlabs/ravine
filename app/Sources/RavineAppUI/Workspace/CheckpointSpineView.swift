@@ -277,6 +277,10 @@ struct CheckpointSpineView: View {
 
         if !scope.isLive {
             let span = WorkspaceScoping.span(store: store, computer: computer.id, scope: scope)
+            if let oldest = SpineBench.oldestHeld(after: timeNs, in: span.receiptLines, isCut: span.isCut) {
+                if case .computer(let id) = oldest.computer { onJumpToLine(oldest.seq, id) }
+                return
+            }
             for line in span.receiptLines where SpineBench.stratum(of: line) == stratum {
                 let d = abs(TimelineAxis.span(line.timeNs, timeNs))
                 if best == nil || d < best!.dist {
@@ -285,7 +289,12 @@ struct CheckpointSpineView: View {
                 }
             }
         } else {
-            for seg in model.lineage {
+            for seg in model.lineage where timeNs >= seg.startNs && seg.endNs.map({ timeNs <= $0 }) ?? true {
+                let log = store.feed(seg.computerId).log
+                guard let oldest = SpineBench.oldestHeld(after: timeNs, in: log.lines, isCut: log.isTruncated) else { continue }
+                best = (seg.computerId, oldest, 0)
+            }
+            for seg in model.lineage where best == nil || best!.dist > 0 {
                 let lines = store.feed(seg.computerId).log.lines
                 for line in lines where SpineBench.stratum(of: line) == stratum {
                     if let endNs = seg.endNs, line.timeNs > endNs { continue }
@@ -1818,6 +1827,13 @@ enum SpineBench {
         if low < lines.count, lines[low].seq == seq { return lines[low].timeNs }
         if low > 0 { return lines[low - 1].timeNs }
         return lines.first?.timeNs
+    }
+
+    /// The oldest of `lines` when they are what is left of a longer record and `timeNs` is before them all:
+    /// the spine draws what every line read counted, and a click there is on lines that were let go.
+    nonisolated static func oldestHeld(after timeNs: Int64, in lines: [RecordLine], isCut: Bool) -> RecordLine? {
+        guard isCut, let first = lines.first, timeNs < first.timeNs else { return nil }
+        return first
     }
 
     /// The stratum of a line, as the bench draws it: models, tools, files, hosts, reports.

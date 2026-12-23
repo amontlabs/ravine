@@ -67,6 +67,17 @@ import Testing
         #expect(held(499, unreadable: [bad]) == 499, "held, and shown apart")
     }
 
+    /// The spine draws activity whose lines were let go: a click on it opens the oldest line held.
+    @Test func aClickOnActivityLetGoOpensTheOldestLineHeld() {
+        let lines = [Self.line(500), Self.line(501)]
+        func opened(_ seconds: Int64, isCut: Bool = true) -> UInt64? {
+            SpineBench.oldestHeld(after: seconds * 1_000_000_000, in: lines, isCut: isCut)?.seq
+        }
+        #expect(opened(10) == 500 && opened(499) == 500)
+        #expect(opened(500) == nil && opened(900) == nil, "the nearest line is held")
+        #expect(opened(10, isCut: false) == nil && SpineBench.oldestHeld(after: 1, in: [], isCut: true) == nil)
+    }
+
     // MARK: Steps
 
     /// Return in the filter field goes to the list: its newest line when none is selected.
