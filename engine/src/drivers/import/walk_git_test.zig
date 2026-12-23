@@ -385,6 +385,12 @@ fn gitIgnoresFor(home: []const u8, top: []const u8, rel: []const u8) !bool {
     return saysIgnored(&.{ "git", "-C", top, "check-ignore", "-q", rel }, home);
 }
 
+/// Whether the Git of this machine reads all of `config`: one before 2.52 takes `:(optional)` for a
+/// part of the path.
+fn knows(config: []const u8) !bool {
+    return std.mem.indexOf(u8, config, ":(optional)") == null or try fixture.gitSince(2, 52);
+}
+
 fn saysIgnored(argv: []const []const u8, home: ?[]const u8) !bool {
     const ran = try fixture.run(testing.allocator, argv, "", home);
     defer testing.allocator.free(ran.out);
@@ -921,7 +927,7 @@ test "files imported: the excludes files a config names in every way Git reads a
             _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file }), try std.fmt.allocPrint(a, "ID-{d}.", .{n}));
         }
         errdefer std.debug.print("case {d}\n", .{i});
-        try testing.expectEqual(case.secret, try gitIgnoresFor(home, repo, "secret.txt"));
+        if (try knows(case.own)) try testing.expectEqual(case.secret, try gitIgnoresFor(home, repo, "secret.txt"));
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
@@ -1333,7 +1339,7 @@ test "files imported: a chosen folder is said to be ignored only when Git itself
         }
         _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/chosen", .{rel}));
         _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/chosen/keep.txt", .{rel}), "ID-1.");
-        try testing.expectEqual(case.ignored, try gitIgnoresFor(home, repo, "chosen"));
+        if (try knows(case.config)) try testing.expectEqual(case.ignored, try gitIgnoresFor(home, repo, "chosen"));
         try expectSaid(try std.fmt.allocPrint(a, "{s}/chosen", .{repo}), home, case.ignored and !case.unsure);
     }
 
@@ -1721,8 +1727,9 @@ test "files imported: a pattern's case counts as the repository's config says, w
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
-        // The disk's own way to match stays whatever the config says, which only adds the other.
-        const by_disk = disk_folds and std.mem.eql(u8, case.patterns, "KEY.txt\n");
+        // The disk's own way to match stays whatever the config says, which only adds the other:
+        // one that folds case ignores by the second list, one that does not by the first.
+        const by_disk = disk_folds == std.mem.eql(u8, case.patterns, "KEY.txt\n");
         if (case.setting != null) try testing.expectEqual(!case.ignored and !by_disk, walked.holds("ID-1."));
     }
 }
@@ -2408,7 +2415,10 @@ const World = struct {
             "[includeIf \"gitdir/i:**/KEY/**\"]\n\tpath = work.cfg\n[core]\n\tprecomposeunicode = true\n",
             "[include]\n\tpath = work.cfg\n[core]\n\tignorecase = true\n",
         };
-        _ = try w.tmp.writeFile("home/.gitconfig", configs[w.r.uintLessThan(usize, configs.len)]);
+        const config = configs[w.r.uintLessThan(usize, configs.len)];
+        // The way to match case it asks for is not the disk's everywhere.
+        const asks_other = !w.disk_folds and std.mem.indexOf(u8, config, "ignorecase") != null;
+        _ = try w.tmp.writeFile("home/.gitconfig", if (w.exact and asks_other) "[include]\n\tpath = work.cfg\n" else config);
     }
 
     /// Every file below `dir`, by what is in it.
