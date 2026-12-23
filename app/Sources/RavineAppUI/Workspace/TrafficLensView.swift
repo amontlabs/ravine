@@ -463,6 +463,27 @@ struct TrafficRequestEntry: Identifiable {
     /// What stands out of how the request or the reply was read, in the words of the Record lens: that
     /// Ravine could not read all of it, before that two readers can read it differently.
     var unread: String? = nil
+
+    /// `reply 200`, `reply` of one whose status is not known, or that no line of it is there.
+    var replyText: String { repLine == nil ? "no reply line" : status.map { "reply \($0)" } ?? "reply" }
+
+    var toolCallsText: String { "\(toolRequestCount) tool call\(toolRequestCount == 1 ? "" : "s")" }
+
+    /// Its tokens and how long it took, as far as they are known.
+    var metric: String {
+        [
+            tokensIn.map { "\(WorkbenchFormat.tokens($0)) in" }, tokensOut.map { "\(WorkbenchFormat.tokens($0)) out" },
+            repLine.flatMap { $0.line.fields["ms"]?.uint64Value ?? $0.line.fields["duration_ms"]?.uint64Value }.map(WorkbenchFormat.durationMs),
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Its row as VoiceOver reads it: all the row shows.
+    var spokenText: String {
+        [
+            "Request \(requestText)", reqLine.map { WorkbenchFormat.clock(ns: $0.line.timeNs) }, replyText, unread, toolCallsText,
+            metric.isEmpty ? nil : metric,
+        ].compactMap { $0 }.joined(separator: ", ")
+    }
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -727,11 +748,7 @@ private struct TrafficRequestRowView: View {
 
     var body: some View {
         let rq = request.reqLine
-        let rp = request.repLine
-        let metric = [
-            request.tokensIn.map { "\(WorkbenchFormat.tokens($0)) in" }, request.tokensOut.map { "\(WorkbenchFormat.tokens($0)) out" },
-            rp.flatMap { $0.line.fields["ms"]?.uint64Value ?? $0.line.fields["duration_ms"]?.uint64Value }.map(WorkbenchFormat.durationMs),
-        ].compactMap { $0 }.joined(separator: " · ")
+        let metric = request.metric
         HStack(spacing: 0) {
             Color.clear.frame(width: 12)
             HStack(spacing: 4) {
@@ -758,21 +775,15 @@ private struct TrafficRequestRowView: View {
             }
 
             HStack(spacing: 0) {
-                if rp != nil {
-                    Text(verbatim: request.status.map { "reply \($0)" } ?? "reply")
-                        .font(RavineFonts.font(size: 12.5))
-                        .foregroundStyle(palette.ink)
-                } else {
-                    Text("no reply line")
-                        .font(RavineFonts.font(size: 12.5))
-                        .foregroundStyle(palette.ink3)
-                }
+                Text(verbatim: request.replyText)
+                    .font(RavineFonts.font(size: 12.5))
+                    .foregroundStyle(request.repLine == nil ? palette.ink3 : palette.ink)
                 if let unread = request.unread {
                     Text(verbatim: " · \(unread)")
                         .font(RavineFonts.font(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.carmine)
                 }
-                Text(verbatim: " · \(request.toolRequestCount) tool call\(request.toolRequestCount == 1 ? "" : "s")")
+                Text(verbatim: " · \(request.toolCallsText)")
                     .font(RavineFonts.font(size: 12.5))
                     .foregroundStyle(palette.ink3)
             }
@@ -797,7 +808,7 @@ private struct TrafficRequestRowView: View {
         .onTapGesture(count: 1) { onSelect() }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls\(request.unread.map { ", \($0)" } ?? "")")
+        .accessibilityLabel(request.spokenText)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

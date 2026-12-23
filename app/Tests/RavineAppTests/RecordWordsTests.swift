@@ -677,6 +677,23 @@ import Testing
         #expect(Self.conversations([Self.call("model_asked=gpt-6", seq: 1, side: "request")]).first?.requests.first?.repLine == nil)
     }
 
+    /// VoiceOver reads the reply of a call, its tokens and its time, as its row shows them.
+    @MainActor
+    @Test func aRowOfTrafficIsReadWithItsReply() throws {
+        func spoken(_ lines: [RecordLine]) throws -> String { try #require(Self.conversations(lines).first?.requests.first).spokenText }
+        let asked = Self.call("model_asked=gpt-6", seq: 1, side: "request")
+        let time = WorkbenchFormat.clock(ns: asked.timeNs)
+        func reply(_ status: Int) -> RecordLine {
+            Self.line("reply", ["status": status, "coding": "", "body": "", "id": 7, "request": 1, "host": "a.example"], seq: 2, outside: "boundary")
+        }
+        #expect(try spoken([asked]) == "Request 7·1, \(time), no reply line, 0 tool calls")
+        #expect(try spoken([asked, reply(529)]) == "Request 7·1, \(time), reply 529, 0 tool calls")
+        #expect(try spoken([
+            asked, reply(200), Self.call("tool_call index=0 runs=program kind=tool_use id=t name=bash", seq: 3),
+            Self.call("tokens.input=1200", seq: 4), Self.call("tokens.output=340", seq: 5),
+        ]) == "Request 7·1, \(time), reply 200, 1 tool call, 1.2k in · 340 out")
+    }
+
     // MARK: Reports
 
     /// A program inside can report a model call of any model: it is not among what Ravine saw.
