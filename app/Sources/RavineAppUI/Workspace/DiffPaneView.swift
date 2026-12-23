@@ -38,9 +38,9 @@ struct DiffPaneView: View {
     var body: some View {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
-        let facts = recordedFacts(pair: pair)
         let state = key.flatMap { store.diffCache[$0] }
-        let rows = state?.value ?? []
+        let facts = recordedFacts(pair: pair, diff: state?.value)
+        let rows = state?.value?.rows ?? []
         let shownRows = DiffRowText.filter(rows, query: effectiveQuery)
         let resolvedSelection = resolveSelection(rows: shownRows, gaps: facts.gaps)
         let selectedRow: DiffRow? = if case .path(let p)? = resolvedSelection {
@@ -76,6 +76,7 @@ struct DiffPaneView: View {
                     gap: selectedGap,
                     linesByPath: facts.linesByPath,
                     span: facts.span,
+                    live: scope.isLive,
                     onClose: {
                         if let onCloseInspector {
                             onCloseInspector()
@@ -89,7 +90,7 @@ struct DiffPaneView: View {
         .background(palette.e1)
         .task(id: WorkspaceReload(id: key, store: store)) {
             guard let key, store.connectionState.isLive else { return }
-            await store.loadDiff(key)
+            await store.readDiffUntilWhole(key)
         }
         .onChange(of: key) { selection = nil }
         .onChange(of: rows.count, initial: true) { _, count in
@@ -193,7 +194,8 @@ struct DiffPaneView: View {
         /// Pre-indexed newest-first by `path` and `old_path` so file selection in `DiffInspector` is O(1).
         var linesByPath: [String: [PresentedRecordLine]] = [:]
         var receipt: [PresentedFact] = []
-        /// The gaps of the span, newest first: the record's gap lines, then the receipt's.
+        /// The gaps of the span: the record's gap lines, newest first, then those the receipt and the
+        /// diff alone name.
         var gaps: [DiffGapItem] = []
         /// The receipt read holds more facts than the engine sent: how many more.
         var receiptLeftOut: Int?
@@ -202,7 +204,7 @@ struct DiffPaneView: View {
 
     /// The `file_change` facts and the gaps of the span compared: the receipt's span, or in Live
     /// the span between the two checkpoints picked. Cached off `(scope, pair, spanKey, verifyFailure)`.
-    private func recordedFacts(pair: (from: UInt64, to: UInt64)?) -> RecordedFacts {
+    private func recordedFacts(pair: (from: UInt64, to: UInt64)?, diff: CheckpointDiff?) -> RecordedFacts {
         let factScope: ComputerScope
         switch scope {
         case .receipt:
@@ -218,6 +220,8 @@ struct DiffPaneView: View {
             outerScope: scope,
             from: pair?.from,
             to: pair?.to,
+            gaps: diff?.gaps,
+            omittedGaps: diff?.omittedGaps ?? 0,
             verifyFailure: pin)
         return factsCache.value(for: cacheKey) {
             var facts = RecordedFacts()
@@ -248,8 +252,14 @@ struct DiffPaneView: View {
             }
             facts.linesByPath = byPath
             let own = Set((store.checkpointsByComputer[computerId]?.value ?? []).map(\.id))
+            // A restore makes several stretches of one computer.
+            let computers = span.window.ancestors.map(\.computer).filter { $0 != computerId }.reduce(into: [UInt64]()) {
+                if $0.last != $1 { $0.append($1) }
+            } + [computerId]
             facts.gaps = DiffGapItem.of(
-                lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin,
+                lines: span.receiptLines, receiptGaps: receiptGaps, diff: diff,
+                fileGaps: computers.flatMap { store.recordsByComputer[$0]?.value?.fileGaps ?? [] },
+                computer: computerId, pin: pin,
                 acrossAFork: DiffGapItem.crossesAFork(
                     window: span.window, from: pair?.from, computer: computerId, own: own,
                     forkedAt: store.projection?.computer(computerId)?.parentCheckpoint),
@@ -271,14 +281,14 @@ struct DiffPaneView: View {
     private func content(
         key: DiffKey?,
         pair: (from: UInt64, to: UInt64)?,
-        state: LoadState<[DiffRow]>?,
+        state: LoadState<CheckpointDiff>?,
         shownRows: [DiffRow],
         facts: RecordedFacts,
         resolvedSelection: Selection?
     ) -> some View {
         if let key, let pair {
-            if let rows = state?.value {
-                if rows.isEmpty && facts.gaps.isEmpty {
+            if let diff = state?.value {
+                if diff.rows.isEmpty && facts.gaps.isEmpty {
                     VStack(spacing: 8) {
                         Text("No changes on disk")
                             .font(.ravine(.body, weight: .medium))
@@ -315,10 +325,10 @@ struct DiffPaneView: View {
                 .workspaceHardScrollTop()
             } else if let error = state?.error {
                 VStack(spacing: 8) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                         .fixedSize()
                     ActionButton(title: "Try again", role: .secondary, size: .compact) {
-                        Task { await store.loadDiff(key) }
+                        store.tryAgain()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -349,7 +359,7 @@ struct DiffPaneView: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if state?.value == nil, let error = state?.error {
             VStack(alignment: .leading, spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadCheckpoints(computer: computerId) }
                 }
@@ -419,6 +429,9 @@ private struct DiffFactsKey: Equatable {
     let outerScope: ComputerScope
     let from: UInt64?
     let to: UInt64?
+    /// What the engine says the diff is missing.
+    let gaps: [ReceiptFact]?
+    let omittedGaps: UInt32
     let verifyFailure: VerifyPin?
 }
 
@@ -490,11 +503,18 @@ struct DiffGapItem: Identifiable, Equatable {
     /// accounts for one gap, the last that matches it. A fact does not say whose record it is of, and
     /// each computer numbers its counts from one: across a fork a line is known to be among the facts
     /// only when the receipt sent them all.
+    ///
+    /// What files a diff is missing is the engine's to say (`diff`): some of it no line of the record
+    /// says, some lines are held by the engine alone, and a line that says it (`fileGaps`, all that are
+    /// held) can stand in the span of another checkpoint than the one it is about. Such a line gives its
+    /// gap a time and a place to jump to. A last row counts the gaps the engine left out.
     @MainActor
     static func of(
-        lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false,
-        receiptIsWhole: Bool = false
+        lines: [RecordLine], receiptGaps: [PresentedFact], diff: CheckpointDiff? = nil, fileGaps: [RecordLine] = [],
+        computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false, receiptIsWhole: Bool = false
     ) -> [DiffGapItem] {
+        let told = Told(diff, held: fileGaps)
+        let lines = told.placed(among: lines)
         let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
             DiffGapItem(
                 id: "line:\(line.computer):\(line.seq)",
@@ -508,17 +528,79 @@ struct DiffGapItem: Identifiable, Equatable {
         }
         var held: [[String: JSONValue]: Int] = [:]
         if !acrossAFork || receiptIsWhole {
-            for line in lines where EpistemicClassifier.classify(recordLine: line) == .gap { held[line.fields, default: 0] += 1 }
-        }
-        var named: [DiffGapItem] = []
-        for (index, fact) in receiptGaps.enumerated().reversed() {
-            if let fields = fieldsNamingALine(fact.text), let left = held[fields], left > 0 {
-                held[fields] = left - 1
-            } else {
-                named.append(DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil))
+            for line in lines where EpistemicClassifier.classify(recordLine: line) == .gap && !told.lines.contains(line.lineID) {
+                held[line.fields, default: 0] += 1
             }
         }
-        return Array(recorded) + named.reversed()
+        // A gap both the receipt and the diff name is one.
+        var inReceipt: [String: Int] = [:]
+        for fact in receiptGaps { inReceipt[fact.text, default: 0] += 1 }
+        var facts = receiptGaps.enumerated().map { (id: "receipt:\($0.offset)", text: $0.element.text) }.filter { !told.texts.contains($0.text) }
+        for (index, gap) in (diff?.gaps ?? []).enumerated() where !told.texts.contains(gap.text) {
+            if let left = inReceipt[gap.text], left > 0 {
+                inReceipt[gap.text] = left - 1
+            } else {
+                facts.append((id: "diff:\(index)", text: gap.text))
+            }
+        }
+        var named: [DiffGapItem] = []
+        for (id, text) in facts.reversed() {
+            if let fields = fieldsNamingALine(text), let left = held[fields], left > 0 {
+                held[fields] = left - 1
+            } else {
+                named.append(DiffGapItem(id: id, text: RecordLineWords.gap(named: text) ?? text, time: nil, line: nil))
+            }
+        }
+        var out = Array(recorded) + named.reversed()
+        if let more = diff?.omittedGaps, more > 0 {
+            out.append(DiffGapItem(id: "more", text: more == 1 ? "1 more gap" : "\(more.formatted()) more gaps", time: nil, line: nil))
+        }
+        return out
+    }
+
+    /// The lines held that say what the engine says a diff is missing.
+    private struct Told {
+        /// They, and the engine's words for each.
+        var lines: Set<RecordLineID> = []
+        var texts: Set<String> = []
+        /// Those held that the engine does not say of this diff.
+        private var others: Set<RecordLineID> = []
+        private let held: [RecordLine]
+
+        init(_ diff: CheckpointDiff?, held: [RecordLine]) {
+            self.held = held
+            guard let diff, let gaps = diff.gaps else { return }
+            var named: [[String: JSONValue]: [RecordLine]] = [:]
+            for line in held { named[line.fields, default: []].append(line) }
+            let times = Dictionary(gaps.map { ($0.text, 1) }, uniquingKeysWith: +)
+            // Two computers can each have a line with these fields: neither is then known to be the one.
+            for gap in gaps where times[gap.text] == 1 {
+                guard let fields = fieldsNamingALine(gap.text), let same = named[fields], same.count == 1 else { continue }
+                lines.insert(same[0].lineID)
+                texts.insert(gap.text)
+            }
+            if diff.omittedGaps == 0 { others = Set(held.map(\.lineID)).subtracting(lines) }
+        }
+
+        /// `span`, the lines of the diff's span by their places, with the lines about its missing files
+        /// in the place of those that stand there, oldest first.
+        func placed(among span: [RecordLine]) -> [RecordLine] {
+            guard !lines.isEmpty || !others.isEmpty else { return span }
+            let own = span.filter { !others.contains($0.lineID) }
+            let there = Set(own.map(\.lineID))
+            let elsewhere = held.filter { lines.contains($0.lineID) && !there.contains($0.lineID) }
+            guard !elsewhere.isEmpty else { return own }
+            var computers: [RecordScope: Int] = [:]
+            for line in own where computers[line.computer] == nil { computers[line.computer] = computers.count }
+            for line in elsewhere where computers[line.computer] == nil { computers[line.computer] = computers.count }
+            return (own + elsewhere).sorted { (computers[$0.computer]!, $0.seq) < (computers[$1.computer]!, $1.seq) }
+        }
+    }
+
+    /// Whether the Record, opened from the list, shows `line`: live, every line of this computer; for a
+    /// receipt, its own lines.
+    static func recordShows(_ line: RecordLineID, live: Bool, computer: UInt64, receiptLines: [RecordLine]) -> Bool {
+        live ? line.scope == .computer(computer) : receiptLines.contains { $0.lineID == line }
     }
 
     /// Whether the receipt that begins at `from` holds lines of a computer `computer` was forked from.
@@ -760,6 +842,7 @@ private struct DiffInspector: View {
     let gap: DiffGapItem?
     let linesByPath: [String: [PresentedRecordLine]]
     let span: WorkspaceSpan?
+    let live: Bool
     let onClose: @MainActor () -> Void
     var onJumpToLine: (@MainActor (RecordLineID) -> Void)?
 
@@ -809,7 +892,8 @@ private struct DiffInspector: View {
             return out
         }()
         WorkbenchKeyValueGrid(items: items)
-        if let line = gap.line {
+        if let line = gap.line,
+           DiffGapItem.recordShows(line, live: live, computer: computerId, receiptLines: span?.receiptLines ?? []) {
             WorkbenchInspectorLinkRow(
                 seq: line.seq,
                 text: "record gap · \(gap.source ?? "disk")",

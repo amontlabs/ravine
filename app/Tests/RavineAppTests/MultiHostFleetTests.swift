@@ -1323,6 +1323,11 @@ final class FleetHarness {
             box.set(.success(installed))
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(installed))
 
+            // Of this release, with another data folder than the one asked for: an install is what is offered.
+            let elsewhere = ServerCheckResult(outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", servesDataDir: false)
+            box.set(.success(elsewhere))
+            #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: "/srv/b") == .versionMismatch(elsewhere))
+
             let older = ServerCheckResult(
                 outcome: .olderInstalled,
                 installedVersion: "0.1.4",
@@ -1485,17 +1490,17 @@ final class FleetHarness {
             #expect(startStage == .failStart(journalCommand: "ssh me@gpu-box journalctl --user -u ravine-engine -n 40"))
             #expect(try registry.load().isEmpty)
 
-            // 2b. Generic install failure (`file_in_way`, `tar_failed`) routes to .failInstall with the real reason.
+            // 2b. An install that stopped before the service is said with its own reason.
             stub.lock.withLock {
-                stub.nextResult = ServerInstallResult(outcome: .failed, detail: "file_in_way")
+                stub.nextResult = ServerInstallResult(
+                    outcome: .failed, detail: "A file is at ~/.local/bin/ravine on this server.", reason: .fileInWay)
             }
             let failInstallStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
             guard case .failInstall(let failTitle, let failDetail) = failInstallStage else {
                 Issue.record("expected .failInstall for file_in_way, got \(failInstallStage)")
                 return
             }
-            #expect(failTitle.contains("File in the way"))
-            #expect(failDetail.contains("~/.local/bin/ravine"))
+            #expect(failTitle == "File in the way on gpu-box" && failDetail == "A file is at ~/.local/bin/ravine on gpu-box.")
             #expect(try registry.load().isEmpty)
 
             // 2c. Missing Linux bundle without custom installer routes to .failInstall (not .failStart).
@@ -1707,7 +1712,7 @@ final class FleetHarness {
     /// runs on after one that succeeded.
     private func updating(
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
-        detail: String? = nil,
+        detail: String? = nil, reason: ServerInstallReason? = nil, foundVersion: String? = nil,
         recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
@@ -1748,7 +1753,8 @@ final class FleetHarness {
                     return end
                 }
                 return ServerInstallResult(
-                    outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail)
+                    outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail,
+                    reason: end == .ok ? nil : reason, foundVersion: end == .ok ? nil : foundVersion)
             },
             localVersion: "0.2.0", recheckAfter: recheckAfter)
         fleet.start()
@@ -1795,6 +1801,23 @@ final class FleetHarness {
             }
         }
 
+        // Another Mac was faster than the files: the install says so, having looked once more.
+        for unsupported in [false, true] {
+            try await updating(
+                [older], unsupported: unsupported, ends: [.failed], detail: "the server runs a newer Ravine", reason: .newerInstalled,
+                foundVersion: "0.3.0", recheckAfter: .seconds(60)
+            ) { fleet, _, _, installs in
+                try await waitUntil("devbox is known newer") {
+                    fleet.remoteVersions[devbox] == "0.3.0" && fleet.reachability(of: devbox)
+                        == (unsupported ? .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0") : .live)
+                }
+                #expect(installs() == 1)
+                let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+                guard case .serverNewer(let shown) = stage else { Issue.record("\(stage)"); return }
+                #expect(shown.installedVersion == "0.3.0" && fleet.remoteHosts.map(\.name) == ["devbox"])
+            }
+        }
+
         // A service that does not say its release is not installed over, whether or not a `ravine` is
         // in the path: the plan says so at once, and offers no install.
         for outcome in [ServerCheckOutcome.ready, .olderInstalled, .rootNeeded] {
@@ -1814,6 +1837,18 @@ final class FleetHarness {
                 #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
             }
         }
+
+        // One that runs this release with another data folder than the one asked for does not run what is
+        // asked for: it is installed, and the plan says what changes.
+        let elsewhere = ServerCheckResult(
+            outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", serviceActive: true, servesDataDir: false, relation: .same)
+        try await updating([elsewhere], ends: [.ok]) { fleet, _, _, installs in
+            let before = installs()
+            let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: "/srv/b", check: elsewhere)
+            #expect(stage == .live(serverName: "gpu-box") && installs() == before + 1)
+        }
+        #expect(OnboardingCopy.otherDataFolder(elsewhere, hostName: "gpu-box")?.contains("After this it uses /srv/b") == true)
+        #expect(OnboardingCopy.otherDataFolder(older, hostName: "gpu-box") == nil)
 
         // A server whose `ravine` no connection can start is not added: it could never connect.
         let spaced = ServerCheckResult(
@@ -1917,7 +1952,7 @@ final class FleetHarness {
     /// each try to connect: once in a while is enough to follow what is done there.
     @Test func aServerThatStaysUnableToConnectIsSeldomAskedAgain() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
-        let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7)
+        let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7, relation: .older)
         let untold = ServerCheckResult(outcome: .ready, tellsRunningEngine: false)
         for (first, asked, installed) in [(older, 2, 1), (rootless, 1, 0), (untold, 1, 0)] {
             let tries = Mutex(0)
@@ -2027,6 +2062,149 @@ final class FleetHarness {
         }
     }
 
+    /// An install that may still be finishing, or whose engine is still starting, is no failed update
+    /// either: the server is asked again, a few times, and then the reason is said.
+    @Test func anInstallWhoseEndIsNotKnownIsAskedAboutAgain() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        for reason in [ServerInstallReason.unfinished, .stillStarting, .busy, .changedMeanwhile] {
+            try await updating([older], unsupported: true, ends: [.failed, .failed, .ok], detail: "x", reason: reason) { fleet, _, _, installs in
+                try await waitUntil("devbox updated and live, after \(reason)") {
+                    #expect(fleet.reachability(of: devbox).badge() != "Update failed")
+                    return fleet.reachability(of: devbox) == .live
+                }
+                #expect(installs() == 3)
+            }
+        }
+        let said = "Ravine 0.2.0 is on this server and its engine started, but it does not answer yet. Check again in a few minutes."
+        try await updating([older], unsupported: true, ends: [.failed], detail: said, reason: .stillStarting) { fleet, _, checks, installs in
+            let why = ServerInstallResult(outcome: .failed, detail: said, reason: .stillStarting)
+            try await waitUntil("the reason is said") {
+                fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0", why: why)
+            }
+            let asked = checks()
+            try await waitUntil("it is asked again") { checks() >= asked + 3 }
+            #expect(installs() == 3)
+            #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: "0.1.0", to: "0.2.0", why: why)
+                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). Ravine 0.2.0 is on devbox and its engine started, "
+                + "but it does not answer yet. Check again in a few minutes. It is tried again when you open Ravine again. ssh still works.")
+            // Add server says so too, and offers to look again.
+            let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+            #expect(stage == .installUnknown(
+                title: "Ravine on gpu-box is still starting",
+                detail: said.replacingOccurrences(of: "this server", with: "gpu-box")))
+            #expect(AddServerView.step(of: stage) == 2)
+        }
+        // The other reasons have words of their own, and the one of an unknown end does not say "failed".
+        let unfinished = FleetStore.installFailureCopy(hostName: "devbox", result: ServerInstallResult(
+            outcome: .failed, detail: "the server stopped answering", reason: .unfinished))
+        #expect(unfinished.title == "The install on devbox may still be finishing" && unfinished.detail == "The server stopped answering.")
+        #expect(OnboardingCopy.installFailure(ServerInstallResult(
+            outcome: .serviceStartFailed, detail: "Ravine 0.2.0 did not start on this server, so 0.1.4 runs there again.", reason: .wentBack), hostName: "devbox")
+            == "Ravine 0.2.0 did not start on devbox, so 0.1.4 runs there again.")
+    }
+
+    /// A reason this Mac knows is said though the sentence that came with it was lost, and a sentence
+    /// is said though this Mac does not know its reason: in Add server and in the Servers panel.
+    @Test func aReasonAndItsSentenceAreEachSaidWithoutTheOther() async throws {
+        let reasons: [(ServerInstallReason, String)] = [
+            (.newerInstalled, "devbox runs a newer Ravine."), (.engineUnknown, "Ravine on devbox is left as it is."),
+            (.changedMeanwhile, "Ravine on devbox changed meanwhile."), (.busy, "Another install is finishing on devbox."),
+            (.noFlock, "flock is missing on devbox."), (.noSystemd, "systemctl --user does not answer on devbox."),
+            (.wrongFiles, "The server files are not of this release."), (.wentBack, "Ravine did not start on devbox."),
+            (.noneRuns, "Ravine did not start on devbox."), (.systemdFailed, "systemd did not do as asked on devbox."),
+            (.stillStarting, "Ravine on devbox is still starting."),
+            (.fileInWay, "File in the way on devbox."), (.diskFull, "The disk of devbox is full."), (.tarFailed, "Could not unpack files on devbox."),
+            (.badManifest, "The list of files did not reach devbox whole."), (.missingArgs, "The home folder on devbox is not known."),
+            (.unfinished, "The install on devbox may still be finishing."), (.puttingBack, "Ravine on devbox is being put back."),
+        ]
+        for (reason, said) in reasons {
+            for outcome in [ServerInstallOutcome.failed, .serviceStartFailed] {
+                let cut = ServerInstallResult(outcome: outcome, reason: reason)
+                let copy = FleetStore.installFailureCopy(hostName: "devbox", result: cut)
+                #expect(copy.title + "." == said && copy.detail == said)
+                #expect(OnboardingCopy.installFailure(cut, hostName: "devbox") == said)
+            }
+        }
+        // A name of the script's that comes alone is no sentence.
+        #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "of_later"), hostName: "devbox")
+            == "Install failed on devbox (of_later).")
+        let later = try JSONDecoder().decode(ServerInstallResult.self, from: Data(
+            #"{"outcome":"service_start_failed","detail":"it is Monday on this server","reason":"of_later"}"#.utf8))
+        #expect(later.reason == nil && OnboardingCopy.installFailure(later, hostName: "devbox") == "It is Monday on devbox.")
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        for (end, reason, detail, stage) in [
+            (.serviceStartFailed, nil, "it is Monday on this server",
+             .failStart(journalCommand: "journalctl --user -u ravine-engine -n 50 --no-pager", detail: "It is Monday on gpu-box.")),
+            (.failed, .stillStarting, nil,
+             .installUnknown(title: "Ravine on gpu-box is still starting", detail: "Ravine on gpu-box is still starting.")),
+            (.failed, .puttingBack, "What ran on this server is being put back.",
+             .installUnknown(title: "Ravine on gpu-box is being put back", detail: "What ran on gpu-box is being put back.")),
+        ] as [(ServerInstallOutcome, ServerInstallReason?, String?, AddServerStage)] {
+            try await updating([older], ends: [end], detail: detail, reason: reason, recheckAfter: .seconds(3600)) { fleet, _, _, _ in
+                #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older) == stage)
+            }
+        }
+    }
+
+    /// An update whose end is not known is asked about again without a new connection and without a
+    /// refused one: once after each wait, and with three installs at most.
+    @Test func anUpdateWhoseEndIsNotKnownIsFollowedUpOnAServerThatStaysConnected() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 9)
+        typealias Case = (
+            what: String, checks: [ServerCheckResult?], ends: [ServerInstallOutcome], reason: ServerInstallReason?,
+            asked: Int, installed: Int, version: String?)
+        let reasons: [Case] = [ServerInstallReason.unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile].map {
+            ("\($0), then done", [older], [.failed, .failed, .ok], $0, 4, 3, "0.2.0")
+        }
+        let others: [Case] = [
+            ("never known", [older], [.failed], .busy, 4, 3, "0.1.4"),
+            ("another Mac updated it", [older, older, newer], [.failed], .busy, 3, 1, "0.3.0"),
+            ("silent for a while", [older, older, nil, ServerCheckResult(outcome: .unreachable), older], [.failed, .ok], .busy, 5, 2, "0.2.0"),
+            ("silent just before the first install", [older, nil, older], [.ok], nil, 3, 1, "0.2.0"),
+            ("not reached by the install", [older], [.unreachable, .ok], nil, 3, 2, "0.2.0"),
+        ]
+        for c in reasons + others {
+            let tries = Mutex(0)
+            try await updating(c.checks, ends: c.ends, reason: c.reason, onTry: { tries.withLock { $0 += 1 } }) { fleet, _, checks, installs in
+                try await waitUntil("it is followed up: \(c.what)") {
+                    checks() == c.asked && installs() == c.installed && fleet.remoteVersions[devbox] == c.version
+                        && fleet.reachability(of: devbox) == .live
+                }
+                try await Task.sleep(for: .milliseconds(60))
+                #expect(checks() == c.asked && installs() == c.installed, "not asked again: \(c.what)")
+                #expect(tries.withLock { $0 } == 1, "\(c.what)")
+            }
+        }
+        // Not before the wait is over.
+        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .seconds(3600)) { _, _, checks, installs in
+            try await waitUntil("the first install") { installs() == 1 }
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(checks() == 2 && installs() == 1)
+        }
+    }
+
+    /// The same of a server that went away meanwhile. Nothing is asked once it is removed, or the
+    /// servers are followed no more.
+    @Test func followingUpAnUpdateNeedsNoConnectionAndEndsWithTheServer() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(300)) { fleet, engine, _, installs in
+            try await waitUntil("the first install") { installs() == 1 }
+            engine.crash()
+            try await waitUntil("it is asked again while it is offline") { installs() == 2 }
+            #expect(!fleet.reachability(of: devbox).isLive)
+        }
+        for removes in [true, false] {
+            try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(100)) { fleet, _, checks, installs in
+                try await waitUntil("the first install") { installs() == 1 }
+                if removes { try await fleet.removeHost("devbox") } else { await fleet.stopRemoteHosts() }
+                let asked = checks()
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(checks() == asked && installs() == 1, "removed: \(removes)")
+            }
+        }
+    }
+
     /// An older server that could not be updated says that, at every later try too: updating this
     /// Mac's app would not help it.
     @Test func anOlderServerThatCouldNotBeUpdatedSaysSo() async throws {
@@ -2044,15 +2222,16 @@ final class FleetHarness {
             #expect(installs() == 1)
         }
         // It says why, in the words Add server has for it, and goes on saying so after later checks.
-        try await updating([older], unsupported: true, ends: [.failed], detail: "file_in_way") { fleet, _, checks, _ in
+        let inWay = "A file is in the way on this server. Move or remove it, then run this again."
+        try await updating([older], unsupported: true, ends: [.failed], detail: inWay, reason: .fileInWay) { fleet, _, checks, _ in
             try await waitUntil("it is asked again since it failed") { checks() >= 6 }
             guard case .updateFailed(let from, let to, nil, let why) = fleet.reachability(of: devbox) else {
                 Issue.record("\(fleet.reachability(of: devbox))")
                 return
             }
             #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: from, to: to, why: why)
-                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). An existing file is in the way on devbox. "
-                + "Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again. "
+                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). A file is in the way on devbox. "
+                + "Move or remove it, then run this again. "
                 + "It is tried again when you open Ravine again. ssh still works.")
         }
         #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "no space left"), hostName: "devbox")
@@ -2075,7 +2254,7 @@ final class FleetHarness {
             ServerCheckResult(
                 outcome: .rootNeeded, kvmOk: kvm == nil, kvmDetail: kvm ?? "kvm group", cowOk: cow == nil, cowDetail: cow ?? "XFS",
                 lingerOk: false, lingerDetail: "User linger off",
-                installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command)
+                installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command, relation: .older)
         }
         let command = "ssh -t me@devbox 'sudo loginctl enable-linger $USER'"
         let denied = rootless(kvm: "/dev/kvm permission denied", command: command)

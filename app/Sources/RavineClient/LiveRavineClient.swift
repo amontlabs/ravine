@@ -301,7 +301,7 @@ public final class LiveRavineClient: RavineClientProtocol {
     public func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] { try readRows(CheckpointRow.self) { ravine_checkpoints_list($0, computer, $1) } }
     public func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_checkpoints_restore($0, computer, checkpoint, $1) } }
     public func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult { try mutate(name) { ravine_checkpoints_fork($0, computer, checkpoint, $1, $2) } }
-    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] { try readRows(DiffRow.self) { ravine_checkpoints_diff($0, computer, from, to, $1) } }
+    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff { try readDecoded(CheckpointDiff.self) { ravine_checkpoints_diff($0, computer, from, to, $1) } }
 
     // links & ports
     public func linksListPending() throws(RavineError) -> [LinkRow] { try readRows(LinkRow.self) { ravine_links_list_pending($0, $1) } }
@@ -346,8 +346,8 @@ public final class LiveRavineClient: RavineClientProtocol {
 
     public func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try readDecoded(RecordHead.self) { ravine_record_head($0, computer ?? 0, $1) } }
     public func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try readDecoded(RecordVerify.self) { ravine_record_verify($0, computer ?? 0, $1) } }
-    public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
-        MatcherOpinion.decodeLines(try read {
+    public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
+        OpinionPage(try read {
             ravine_record_opinions($0, computer, RavineOptU32(present: limit != nil, value: limit ?? 0), RavineOptU64(present: afterLine != nil, value: afterLine ?? 0), $1)
         })
     }

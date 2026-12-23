@@ -451,6 +451,13 @@ fn diskFact(op: @import("matcher").types.FileOp, ino: u64, size: u64) storage.ob
     return .{ .fact = .{ .commit = 7, .fact = .{ .op = op, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
 }
 
+/// `ev`, of the transaction after those `diskFact` is of.
+fn nextCommit(ev: storage.observer.Event) storage.observer.Event {
+    var next = ev;
+    next.fact.commit += 1;
+    return next;
+}
+
 test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints compared by the file changes between them" {
     var b: Bench = .{ .tmp = undefined };
     var d = b.mock.driver();
@@ -489,9 +496,9 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
     _ = link.diskEvent(diskFact(.create, 15, 4), null);
     // Made and gone between the two: no row.
     _ = link.diskEvent(diskFact(.create, 16, 2), null);
-    _ = link.diskEvent(diskFact(.unlink, 16, 0), null);
+    _ = link.diskEvent(nextCommit(diskFact(.unlink, 16, 0)), null);
     // A name linked to a file is a path made.
-    _ = link.diskEvent(diskFact(.link, 18, 6), null);
+    _ = link.diskEvent(nextCommit(diskFact(.link, 18, 6)), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
     // After the second: no row either.
@@ -1768,6 +1775,10 @@ test "a fork's diff from the checkpoint it was made of holds its files whose lin
     const told = try Told.of(&b, arena_state.allocator(), fork, 1, 2);
     try testing.expectEqualSlices(u64, &.{3}, told.added);
     try testing.expectEqual(@as(usize, 0), told.gaps.len);
+}
+
+test "the engine remembers no place of the opinions that their helper can still take back" {
+    try testing.expect(rec.Opinions.append_max <= loop.Engine.OpinionPlaces.apart);
 }
 
 test "an engine whose record socket cannot be made does not start, and leaves no socket of its callers behind" {

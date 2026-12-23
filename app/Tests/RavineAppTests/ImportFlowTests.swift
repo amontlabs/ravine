@@ -288,6 +288,26 @@ import Testing
         #expect(notes.count == ImportWording.notes(ImportReport(Self.ended(.done))).count + 1)
     }
 
+    /// An import that stops over one file of the Mac says which and why, as `ravine` does; one that went
+    /// on without a folder says so. Nothing is said of an end the words are not about.
+    @Test func anImportSaysWhichFileStoppedIt() {
+        let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api")
+        func report(_ outcome: OperationOutcome, _ words: String?) -> ImportReport {
+            ImportReport(FilesImported(computer: 1, op: 9, spec: spec, outcome: outcome, summary: nil, words: words))
+        }
+        let why = "/Users/ana/code/.gitignore says what Git ignores here, and it cannot be read."
+        #expect(ImportWording.failure(report(.failed(.sourceUnreadable), why), home: "/Users/ana")
+            == "~/code/shop-api cannot be read on your Mac: nothing was copied. \(why)")
+        #expect(ImportWording.failure(report(.failed(.sourceUnreadable), nil), home: "/Users/ana")
+            == "~/code/shop-api cannot be read on your Mac: nothing was copied.")
+        #expect(ImportWording.failure(report(.failed(.guestDiskFull), why), home: "/Users/ana")?.contains(why) == false)
+        let above = "Ravine could not open /Users/ana, a folder above what was copied."
+        #expect(ImportWording.failure(report(.done, above)) == nil)
+        #expect(ImportWording.notes(report(.done, above)).map(\.text) == ["A folder above could not be opened"])
+        #expect(ImportWording.notes(report(.done, above)).map(\.help) == [above])
+        #expect(ImportWording.notes(report(.done, nil)).isEmpty)
+    }
+
     /// Never a claim that secrets were filtered: the words name env files and Git-ignored files,
     /// and Git history is said to be copied whole only when a repository was sent.
     @Test func theWordsNameWhatWasLeftNotWhatWasSafe() {

@@ -2784,12 +2784,16 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     rings.syn(.{ 93, 184, 216, 34 }, 443, 77);
+    // A limited computer asks for a placeholder, and Ravine reaches the host elsewhere.
+    rings.syn(.{ 198, 18, 0, 5 }, 443, 78);
     run.r.region = rings.buf;
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     const start = "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":";
     const rest = ",\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20";
     hook.line_fn(hook.ctx, start ++ "1" ++ rest ++ ",\"isn\":77}\n");
     hook.line_fn(hook.ctx, start ++ "2" ++ rest ++ "}\n");
+    hook.line_fn(hook.ctx, start ++ "3" ++ rest ++ ",\"asked\":\"198.18.0.5:443\",\"sport\":50000,\"isn\":78}\n");
+    hook.line_fn(hook.ctx, start ++ "4" ++ rest ++ ",\"sport\":50000,\"isn\":78}\n");
     // As the record does once it let its lock go.
     const after = hook.after_fn orelse return error.TestUnexpectedResult;
     after(hook.ctx);
@@ -2798,6 +2802,12 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     // The process that made it is of no run, which only its report says.
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":3,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
+    // Held against the address asked for: the one reached is no report's.
+    for ([_][]const u8{ "no_run", "no_report" }, 2..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 2, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
     try run.stop();
 }
 
@@ -3543,6 +3553,51 @@ fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
     try run.stop();
 }
 
+/// The next start of a computer whose log waits says a gap only when root moved the journal meanwhile:
+/// nobody followed what is written back then.
+fn caseJournalMovedBetweenStarts(slot: usize) !void {
+    const image = storage.image;
+    const bs = storage.ext4.block_size;
+    for ([_]bool{ false, true }) |moved| {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        {
+            var run: Running = undefined;
+            try run.startIn(slot, &w, 1);
+            defer run.end();
+            try run.stop();
+        }
+        const disk = try gpa.alloc(u8, disk_blocks * bs);
+        defer gpa.free(disk);
+        try image.format(disk, true);
+        const base: u64 = if (moved) 100 else image.journal_block;
+        if (moved) try image.placeJournal(disk, true, base, image.journal_blocks, image.journal_blocks);
+        var touched: std.ArrayList(u64) = .empty;
+        defer touched.deinit(gpa);
+        var j: image.Journal = .{ .base = base };
+        try j.commit(disk, disk, &.{image.inodeBlock(20)}, &touched, gpa);
+        var pb: sys.PathBuf = undefined;
+        {
+            const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
+            defer sys.close(fd);
+            try sys.pwriteAll(fd, disk, 0);
+        }
+        // The start after it says it as well: what a restore brings back may be from before either.
+        for (2..4) |generation| {
+            try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
+            var run: Running = undefined;
+            try run.startIn(slot, &w, generation);
+            defer run.end();
+            const link = run.r.link orelse return error.TestUnexpectedResult;
+            const tap = link.snapshot(.disk_tap);
+            const said = std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null;
+            try testing.expectEqual(moved, said);
+            try testing.expect(run.r.obs != null);
+            try run.stop();
+        }
+    }
+}
+
 test "managed helper scenarios run concurrently across isolated fake machines" {
     const CaseFn = *const fn (usize) anyerror!void;
     const cases = [_]CaseFn{
@@ -3581,6 +3636,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseDiskNobodyCanReadIsOneGap,
+        caseJournalMovedBetweenStarts,
         caseResumeAfterFault,
         caseStatusSaysWhy,
         caseResumeRefusedAfterFault,

@@ -69,8 +69,19 @@ public enum UserText {
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
     /// An answer given on an ask that changed since it was read.
     public static let askChanged = "The ask changed since you read it: read it again and answer."
+    public static let askAnsweredOrBusy = "This request is already answered, or its computer is busy."
+    public static let askWaitsForAnswer = "This request still waits for your answer, or its computer is being dropped."
+    /// Why a call about a secret, a port or an extension was refused while something else is under way.
+    public static let secretBusy = "The secret is being attached, detached or deleted. Wait until that ends."
+    public static let secretOrComputerBusy =
+        "The secret is being attached, detached or deleted, or the computer is busy. Wait until that ends."
+    public static let portBusy = "The port is being opened or closed, or its computer is busy. Wait until that ends."
+    public static let extensionAlreadyEnabled = "This extension is already enabled on this computer."
     /// A secret's value is already on its way with another secret.
     public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
+    /// An export the engine does not write: where to, or what is in it.
+    public static let exportNotAllowed =
+        "Ravine does not write this: the place is in its own data or behind a link, or the text might show a secret's value."
     /// Why a secret could not be attached, found before anything was sent.
     public static let attachUnknownSecret = "This secret no longer exists. Nothing was changed."
     public static let attachUnknownComputer = "This computer no longer exists. Nothing was changed."
@@ -130,10 +141,11 @@ public enum UserText {
     public static var all: [String] {
         [
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
-            askChanged, secretValueInUse,
+            askChanged, askAnsweredOrBusy, askWaitsForAnswer, secretBusy, secretOrComputerBusy, portBusy, extensionAlreadyEnabled,
+            secretValueInUse,
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
-            exportWritten, exportCopied,
+            exportWritten, exportCopied, exportNotAllowed,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             why(.diskFull), why(.diskFailed),

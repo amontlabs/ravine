@@ -133,6 +133,39 @@ import Testing
         await h.stop()
     }
 
+    /// The engine has one code for refusals of several calls: what the person reads is true of the one
+    /// they made, whatever it was refused for.
+    @Test func aRefusalSaysWhatStandsInTheWayOfItsOwnAction() {
+        func text(_ kind: UserAction.Kind, _ code: RavineErrorCode) -> String? {
+            ActionEnded(
+                id: ActionID(value: 1), key: .askLine(computer: 1, line: 1), kind: kind, end: .refused(.failed(code, message: ""))).text
+        }
+        for kind in UserAction.Kind.allCases {
+            let busy = text(kind, .operationUnderWay), enabled = text(kind, .extensionEnabled), expired = text(kind, .expired)
+            switch kind {
+            case .attachSecret, .detachSecret:
+                #expect(busy == "The secret is being attached, detached or deleted, or the computer is busy. Wait until that ends.")
+            case .deleteSecret:
+                #expect(busy == "The secret is being attached, detached or deleted. Wait until that ends.")
+            case .openPort, .closePort:
+                #expect(busy == "The port is being opened or closed, or its computer is busy. Wait until that ends.")
+            case .answerAsk:
+                #expect(busy == "This request is already answered, or its computer is busy.")
+            case .dismissAsk:
+                #expect(busy == "This request still waits for your answer, or its computer is being dropped.")
+            default:
+                #expect(busy == RavineErrorCode.operationUnderWay.userMessage, "\(kind)")
+            }
+            #expect(enabled == (kind == .enableExtension
+                ? "This extension is already enabled on this computer." : RavineErrorCode.extensionEnabled.userMessage), "\(kind)")
+            #expect(expired == (kind == .answerAsk || kind == .dismissAsk
+                ? DesignCopy.Asks.expired : RavineErrorCode.expired.userMessage), "\(kind)")
+        }
+        // Said where the action is not known: of a remove, the change can be on its way still.
+        #expect(RavineErrorCode.extensionEnabled.userMessage
+            == "This extension is enabled on a computer, or being changed there. Disable it there first.")
+    }
+
     /// A request Ravine read can name its port: the method says that it was read, and not the port.
     @Test func aHeldRequestToAnotherPortIsShownAsARequest() async throws {
         let s = try await setup()

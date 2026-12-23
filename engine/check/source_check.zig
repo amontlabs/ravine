@@ -61,7 +61,8 @@
 //! - the command (`src/command/`) never compares tags, not even through `std.meta.eql`, has no
 //!   `else` or `_` prong in a `switch`, never stops with a bare `unreachable` or `@panic`, and
 //!   never prints with `std.debug.print` or `std.log`: what it prints goes through the writers
-//!   it is given;
+//!   it is given. It waits for a session with `remote`, never with `proc.wait` or
+//!   `proc.waitUntil`, which leave what the session said unprinted;
 //! - the loop and the recorder reach the disk and the clock only through the `sys.Sys` they are
 //!   given (`core-and-its-loop-simulated`): no free function of `sys` that calls the system, no
 //!   `std.c`, `std.posix`, `std.DynLib` or `extern` function, no `asm`, no call of a function of
@@ -159,6 +160,9 @@ pub const Rule = enum {
     /// struct of the recorder, whose bytes are what it writes: a layout that depends on the
     /// machine's word (`formats-carry-versions`).
     arch_sized_int_in_wire,
+    /// `proc.wait` and `proc.waitUntil` in the command: what a session's ssh said is printed whole
+    /// only by `remote.wait`, `remote.waitUntil` and `remote.reap`, which wait for it and for that.
+    session_wait_silent,
 };
 
 /// Where a file is, which decides the rules it is held to.
@@ -211,7 +215,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
     };
     return switch (zone) {
         .core => switch (rule) {
-            .direct_os_call, .projection_mutation, .arch_sized_int_in_wire => false,
+            .direct_os_call, .projection_mutation, .arch_sized_int_in_wire, .session_wait_silent => false,
             else => true,
         },
         .protocol => shipped or switch (rule) {
@@ -225,7 +229,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         .drivers => shipped or rule == .tag_comparison,
         .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
         .command => shipped or switch (rule) {
-            .tag_comparison, .meta_eql, .else_prong, .underscore_prong, .bare_unreachable, .panic, .print_or_log => true,
+            .tag_comparison, .meta_eql, .else_prong, .underscore_prong, .bare_unreachable, .panic, .print_or_log, .session_wait_silent => true,
             else => false,
         },
         // The helper prints nothing that could carry a secret: what it writes goes through the
@@ -1617,6 +1621,9 @@ const Checker = struct {
             else
                 std.mem.eql(u8, name, "Wake") and std.mem.eql(u8, c.path, server_file);
             if (!allowed) try c.report(.direct_os_call, at);
+        }
+        if (std.mem.eql(u8, name, "wait") or std.mem.eql(u8, name, "waitUntil")) {
+            if (c.lastName(c.unwrap(lhs))) |owner| if (std.mem.eql(u8, owner, "proc")) try c.report(.session_wait_silent, at);
         }
         for (real_machine_calls) |call| {
             if (!std.mem.eql(u8, name, call[1])) continue;

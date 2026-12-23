@@ -1496,6 +1496,80 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     try r.stop(gpa);
 }
 
+/// A computer's opinions as an engine hands them out, three lines a page, whose file the helper cuts
+/// and writes again once a page was read: what its append could not write whole is taken off.
+const CutOpinions = struct {
+    const before = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"n\":3}", "{\"n\":4}" };
+    const after = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"new\":3}", "{\"new\":4}", "{\"new\":5}", "{\"new\":6}", "{\"new\":7}" };
+    var asks: std.atomic.Value(usize) = .init(0);
+    /// The file is another one each time it is asked for.
+    var restless: bool = false;
+    /// Said for the line the next page starts after, in place of the last one handed out.
+    var says_next: ?u64 = null;
+
+    fn answer(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+        const q = switch (call.*) {
+            .record => |r| switch (r) {
+                .opinions => |q| q,
+                else => return false,
+            },
+            else => return false,
+        };
+        const n = asks.fetchAdd(1, .monotonic);
+        const file: []const []const u8 = if (n == 0 or (restless and n % 2 == 0)) &before else &after;
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const from: usize = @intCast(q.after_line orelse 0);
+        const upto = @min(file.len, from + @min(3, q.limit orelse 3));
+        for (file[from..upto]) |l| w.print("{s}\n", .{l}) catch return false;
+        out.* = .{ .read = .{ .record_opinions = .{ .lines = api.RecordText.init(w.buffered()) catch return false, .next_seq = if (upto < file.len) says_next orelse upto else null } } };
+        return true;
+    }
+};
+
+test "opinions whose file is cut and written again between two pages are read again, never half of each" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-cut-opinions");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    defer fake.stop();
+    fake.answer_read = CutOpinions.answer;
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    const whole = "{\"n\":1}\n{\"n\":2}\n{\"new\":3}\n{\"new\":4}\n{\"new\":5}\n{\"new\":6}\n{\"new\":7}\n";
+    for ([_]struct { limit: ?u32, want: []const u8 }{
+        .{ .limit = null, .want = whole },
+        .{ .limit = 5, .want = whole[0..std.mem.find(u8, whole, "{\"new\":6}").?] },
+        .{ .limit = 3, .want = "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n" },
+    }) |case| {
+        CutOpinions.asks.store(0, .monotonic);
+        var out: ravine.RavineBuf = undefined;
+        try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = case.limit != null, .value = case.limit orelse 0 }, .{ .present = false, .value = 0 }, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try testing.expectEqualStrings(case.want, bufText(&out));
+    }
+    // One that is never the same is read as far as it was, and no further.
+    CutOpinions.restless = true;
+    defer CutOpinions.restless = false;
+    CutOpinions.asks.store(0, .monotonic);
+    var out: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", bufText(&out));
+    try testing.expect(CutOpinions.asks.load(.monotonic) <= 16);
+    // An engine whose pages do not move on is not followed.
+    CutOpinions.restless = false;
+    defer CutOpinions.says_next = null;
+    for ([_]u64{ 0, 2 }) |next| {
+        CutOpinions.says_next = next;
+        CutOpinions.asks.store(1, .monotonic);
+        var none: ravine.RavineBuf = undefined;
+        try expectCode(h.RAVINE_PROTOCOL_VIOLATION, ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = true, .value = 2 }, &none));
+    }
+}
+
 test "a follow says which of the imports it tells copied a folder that Git ignores" {
     try begin();
     defer endChecked();
@@ -1520,9 +1594,11 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         var buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
     }
-    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool, text: []const u8 = "Git ignores this folder. It was copied because you chose it.\n", words: ?[]const u8 = null };
     const cases = [_]Case{
-        .{ .kind = "why", .says = false },
+        // A name of bytes that are no text, as a disk can hold one, is shown and spoils no answer.
+        .{ .kind = "why", .says = false, .text = "/Users/me/caf\xc3\xa9/\xff could not be opened.", .words = "/Users/me/caf\u{e9}/\\xff could not be opened." },
+        .{ .kind = "why", .failed = true, .says = false, .text = "/Users/me/a says what Git ignores here, and it cannot be read.", .words = "/Users/me/a says what Git ignores here, and it cannot be read." },
         .{ .kind = "ignored", .says = true },
         // Nothing was copied.
         .{ .kind = "ignored", .failed = true, .says = false },
@@ -1532,8 +1608,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         for (0..16) |op| {
             var dir_buf: sys.PathBuf = undefined;
             var name_buf: [32]u8 = undefined;
-            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), case.text);
         }
+        defer for (0..16) |op| {
+            var path_buf: sys.PathBuf = undefined;
+            sys.unlink(sys.pathZ(&path_buf, "{s}{s}/{x:0>16}.{s}", .{ tmp.path(), imports, op, case.kind }) catch unreachable) catch {};
+        };
         mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
         gpa.free(try snapshotOf(a));
         const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app/build"), .dest = str("build"), .include_ignored = false, .include_env = false, .https_remotes = false };
@@ -1547,6 +1627,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
             if (f.kind != ravine.follow_events or std.mem.indexOf(u8, bufText(&f.events_json), "\"files_imported\"") == null) continue;
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
             defer parsed.deinit();
+            if (case.words) |words| {
+                const notes = (parsed.value.object.get("import_notes") orelse return error.TestUnexpectedResult).array.items;
+                try testing.expectEqual(@as(usize, 1), notes.len);
+                try testing.expectEqual(@as(i64, @intCast(acc.op)), notes[0].object.get("op").?.integer);
+                try testing.expectEqualStrings(words, notes[0].object.get("words").?.string);
+            } else try testing.expect(parsed.value.object.get("import_notes") == null);
             const copied = parsed.value.object.get("ignored_folders_copied") orelse break false;
             try testing.expectEqual(@as(usize, 1), copied.array.items.len);
             try testing.expectEqual(@as(i64, @intCast(acc.op)), copied.array.items[0].integer);
@@ -4466,8 +4552,8 @@ test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work w
 fn makeServerFakeBundle(root: [:0]const u8, buf: *sys.PathBuf) ![:0]const u8 {
     const bundle = try sys.pathZ(buf, "{s}/server-bundle", .{root});
     try sys.mkdirPrivate(bundle);
-    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
-    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
+    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\nif [ \"$1\" != --version ]; then exec ask-engine; fi\necho 'ravine 0.2.0, protocol 9'\n");
+    try sys.writeFileAtomic(bundle, "ravine-engine", "\x7fELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
     try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_RAVINE_HELPER_BINARY_PAYLOAD_ABCDEFGHIJ");
     try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_SHARED_OBJECT_PAYLOAD_KLMNOPQRST");
     try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_BINARY_PAYLOAD_UVWXYZ0123456789");
@@ -4822,6 +4908,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         try testing.expect(obj.get("cow_ok").?.bool);
         try testing.expect(!obj.get("linger_ok").?.bool);
         try testing.expect(obj.get("root_command").?.string.len > 0);
+        try testing.expect(obj.get("serves_data_dir").?.bool);
         const paths = obj.get("install_paths").?.object;
         try testing.expectEqualStrings("~/.local/lib/ravine/0.2.0/", paths.get("lib_dir").?.string);
         try testing.expectEqualStrings("~/.local/bin/ravine", paths.get("bin_link").?.string);
@@ -4837,11 +4924,10 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     }
 
     // 3. Install with progress callback succeeds, then uninstall leaves kept_data_dir untouched.
-    var sc_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n", &sc_path_buf);
+    try io.server_setup.writeFakeSystemd(fake_bin, root);
     // A Mac has none, and nothing holds a lock here.
     var fl_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
+    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
     const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
@@ -4894,8 +4980,8 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     var tamper_bin_buf: sys.PathBuf = undefined;
     const tamper_bin = try sys.pathZ(&tamper_bin_buf, "{s}/tamper-bin", .{root});
     try sys.mkdirPrivate(tamper_bin);
-    var tamper_sc_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(tamper_bin, "systemctl", "#!/bin/sh\nexit 0\n", &tamper_sc_buf);
+    try io.server_setup.writeFakeSystemd(tamper_bin, root);
+    _ = try writeExecutableFile(tamper_bin, "flock", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
     var tamper_tar_buf: sys.PathBuf = undefined;
     _ = try writeExecutableFile(tamper_bin, "tar",
         \\#!/bin/sh
@@ -4921,6 +5007,34 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         defer _ = ravine.ravine_buf_free(&out);
         try expectHolds(bufText(&out), "\"outcome\":\"hash_mismatch\"");
         try expectHolds(bufText(&out), "\"failed_file\":\"ravine-helper\"");
+    }
+
+    // An install that does not do what it is asked names its reason.
+    for ([_]struct { seen: []const u8, reason: ?[]const u8, found: ?[]const u8 = null }{
+        .{ .seen = "yes|yes|yes|yes|ravine 9.9.9, protocol 9|", .reason = "newer_installed", .found = "9.9.9" },
+        .{ .seen = "yes|yes|no|yes||ravine 0.1.0, protocol 9", .reason = "engine_unknown" },
+        .{ .seen = std.fmt.comptimePrint("yes|yes|yes|yes|ravine 0.2.0, protocol {d}|", .{api.version}), .reason = null },
+    }) |row| {
+        var body_buf: [512]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "printf 'DATA=/d\\nRAVINE_AT /home/me/.local/bin/ravine\\nRAVINE_SEEN {s}\\nRAVINE_READY\\n'\ncat >/dev/null", .{row.seen});
+        var seen_buf: sys.PathBuf = undefined;
+        const seen_ssh = try io.remote.writeFakeSsh(root, "ssh-seen", body, &seen_buf);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_install(str("me@gpu-box"), no_str, str("0.2.0"), str(bundle), str(seen_ssh), null, null, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (row.reason) |reason| {
+            try testing.expectEqualStrings("failed", obj.get("outcome").?.string);
+            try testing.expectEqualStrings(reason, obj.get("reason").?.string);
+            try testing.expect(obj.get("detail").?.string.len > 0);
+        } else {
+            try testing.expectEqualStrings("ok", obj.get("outcome").?.string);
+            try testing.expect(obj.get("reason").? == .null);
+            try testing.expectEqualStrings("/home/me/.local/bin/ravine", obj.get("remote_ravine_path").?.string);
+        }
+        if (row.found) |found| try testing.expectEqualStrings(found, obj.get("found_version").?.string) else try testing.expect(obj.get("found_version").? == .null);
     }
     try expectNoLooseBuffers();
 }

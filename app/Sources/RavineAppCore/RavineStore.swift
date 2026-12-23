@@ -178,13 +178,13 @@ public final class RavineStore {
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
     /// Matcher opinions read from `opinions.jsonl`, kept strictly apart from `recordsByComputer`
     /// (`opinion-stored-apart`).
-    public private(set) var opinionsByComputer: [UInt64: LoadState<[MatcherOpinion]>] = [:]
+    public private(set) var opinionsByComputer: [UInt64: LoadState<OpinionLog>] = [:]
     public private(set) var hostsByComputer: [UInt64: LoadState<HostLists>] = [:]
     public private(set) var sshInfoByComputer: [UInt64: LoadState<SshInfo>] = [:]
     public private(set) var receiptsByQuery: [ReceiptQueryKey: LoadState<[ReceiptSummary]>] = [:]
     public static let detailCacheCapacity = 64
     public private(set) var receiptDetailCache = LRUCache<ReceiptKey, LoadState<ReceiptDetail>>(capacity: detailCacheCapacity)
-    public private(set) var diffCache = LRUCache<DiffKey, LoadState<[DiffRow]>>(capacity: detailCacheCapacity)
+    public private(set) var diffCache = LRUCache<DiffKey, LoadState<CheckpointDiff>>(capacity: detailCacheCapacity)
     /// Every extension the engine holds, shipped, imported and missing: what the preset pickers
     /// and the Extensions panel show. Where each is installed now is the state shown's.
     public private(set) var extensionList: LoadState<ExtensionList> = .idle
@@ -1403,12 +1403,63 @@ public final class RavineStore {
     @discardableResult public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
     @discardableResult public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
     @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
+    /// Reads the opinions on from those held.
     @discardableResult public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
     @discardableResult public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
     @discardableResult public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
     @discardableResult public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
     @discardableResult public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
     @discardableResult public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
+
+    /// How long after an answer that waits for lines of the record it is read again: `first`, then
+    /// twice as long each time, up to `most`.
+    struct ReadAgain: Sendable {
+        var first: Duration = .milliseconds(500)
+        var most: Duration = .seconds(60)
+    }
+    @ObservationIgnored var readAgain = ReadAgain()
+
+    /// Reads a diff, and again for as long as it says that lines about its files are on their way:
+    /// until it says so no more, the task ends, or the connection is lost.
+    public func readDiffUntilWhole(_ key: DiffKey) async {
+        await readUntilWhole(.diff(key)) { self.diffCache.peek(key)?.value?.waits ?? false }
+    }
+
+    /// Reads a receipt as `readDiffUntilWhole` reads a diff, and `then`, what is shown beside it, after
+    /// each answer: the lines the receipt waited for are in the record by then.
+    public func readReceiptUntilWhole(_ key: ReceiptKey, then: @MainActor () async -> Void) async {
+        await readUntilWhole(.receipt(key), then: then) { self.receiptDetailCache.peek(key)?.value?.waits ?? false }
+    }
+
+    /// Reads the opinions of `computer` on, and again for as long as `line`, the one looked at, has
+    /// none and may get one: the matcher decides on a line after the record holds it.
+    public func readOpinions(computer: UInt64, about line: RecordLine?) async {
+        await readUntilWhole(.opinions(computer)) {
+            guard let line, OpinionLog.mayBeAbout(line), let log = self.opinionsByComputer[computer]?.value else { return false }
+            return log.about(line) == nil
+        }
+    }
+
+    /// How many times the person asked to read again what failed: what is on screen and was read once is
+    /// keyed on it, so that it is read, and waited for, as it was at first.
+    public private(set) var triesAgain: UInt64 = 0
+
+    public func tryAgain() { triesAgain += 1 }
+
+    private func readUntilWhole(
+        _ key: ReadKey, then: @MainActor () async -> Void = {}, waits: () -> Bool
+    ) async {
+        var wait = readAgain.first
+        let connection = epoch
+        while !Task.isCancelled, connectionState.isLive, epoch == connection {
+            await read(key)
+            await then()
+            // A sign that the lines came could itself come before the answer does: only time is waited for.
+            guard waits() else { return }
+            do { try await Task.sleep(for: wait) } catch { return }
+            wait = min(wait * 2, readAgain.most)
+        }
+    }
     @discardableResult public func loadExtensions() async -> Bool { await read(.extensions) }
     @discardableResult public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
         await read(.extensionInspect(ExtensionInspectKey(id: id, computer: computer)))
@@ -1518,6 +1569,7 @@ public final class RavineStore {
     /// Asks for `key` and waits until the read that answers the ask ends. True when its answer
     /// was kept (a value, an error or "unsupported"); false when the read was refused or
     /// dropped. Every ask returns: a dropped read tells its waiters at once.
+    @discardableResult
     private func read(_ key: ReadKey, full: Bool = false) async -> Bool {
         let kept = await withCheckedContinuation { continuation in
             // Asked and registered in one step on the main actor: no answer can come between.
@@ -1614,7 +1666,16 @@ public final class RavineStore {
             return step(slot(\.recordVerifyByComputer, id), kept: { self.recordVerifySettled($0, computer: id) }) {
                 c throws(RavineError) in try c.recordVerify(computer: id)
             }
-        case .opinions(let id): return step(slot(\.opinionsByComputer, id)) { c throws(RavineError) in try c.recordOpinions(computer: id, limit: nil, afterLine: nil) }
+        case .opinions(let id):
+            switch action {
+            case .ask(let full, let c):
+                let asked = ask(slot(\.opinionsByComputer, id), full)
+                if case .start(let n, _) = asked { carryOpinions(id, n, on: c) }
+                return asked.number
+            case .run(let n, _, let c):
+                carryOpinions(id, n, on: c)
+                return nil
+            }
         case .hosts(let id): return step(slot(\.hostsByComputer, id)) { c throws(RavineError) in try c.networkListHosts(computer: id) }
         case .sshInfo(let id):
             return step(slot(\.sshInfoByComputer, id), kept: { _ in self.updateFleetSummary() }) { c throws(RavineError) in try c.computersSshInfo(computer: id) }
@@ -1647,6 +1708,37 @@ public final class RavineStore {
             let result = await calls.submit(.read) { () throws(RavineError) -> V in try body(client) }
             self.settle(key, n, c, slot, result) { _ in kept(result) }
         }
+    }
+
+    /// Reads a computer's opinions on from those held, each ask of it a call of its own: other reads
+    /// are answered in between.
+    private func carryOpinions(_ computer: UInt64, _ n: ReadNumber, on c: EngineConnection) {
+        let slot = slot(\.opinionsByComputer, computer)
+        let client = c.client, calls = c.calls
+        var reading = OpinionReading(from: slot.get()?.value)
+        spawn {
+            while let ask = reading.ask {
+                let answer = await calls.submit(.read) { () throws(RavineError) -> OpinionPage in
+                    try client.recordOpinions(computer: computer, limit: ask.limit, afterLine: ask.afterLine)
+                }
+                switch answer {
+                case .success(let page): reading = await Self.taking(page, in: reading)
+                case .failure(let error):
+                    self.settle(.opinions(computer), n, c, slot, .failure(error))
+                    return
+                }
+                // Dropped meanwhile: nobody waits for the rest.
+                guard slot.get()?.reading?.current == n else { return }
+            }
+            self.settle(.opinions(computer), n, c, slot, .success(reading.log))
+        }
+    }
+
+    /// `reading` with `page` taken in, off the main actor.
+    @concurrent private nonisolated static func taking(_ page: OpinionPage, in reading: OpinionReading) async -> OpinionReading {
+        var next = reading
+        next.take(page)
+        return next
     }
 
     /// Reads a record, the engine's own when `computer` is nil, past the lines held now.
@@ -1858,7 +1950,7 @@ public final class RavineStore {
              put: { self.retire(self.receiptDetailCache.set(key, $0, protecting: \.isLoading)) })
     }
 
-    private func diffSlot(_ key: DiffKey) -> Slot<[DiffRow]> {
+    private func diffSlot(_ key: DiffKey) -> Slot<CheckpointDiff> {
         Slot(get: { self.diffCache.peek(key) }, put: { self.retire(self.diffCache.set(key, $0, protecting: \.isLoading)) })
     }
 

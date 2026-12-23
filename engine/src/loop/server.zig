@@ -24,6 +24,7 @@ pub const recording = @import("recording.zig");
 pub const inputs = @import("inputs.zig");
 pub const runtime = @import("runtime.zig");
 pub const PreviewPorts = @import("preview_ports.zig").PreviewPorts;
+const file_tree = @import("file_tree.zig");
 const receipt_index = @import("receipt_index.zig");
 pub const record_server = @import("record_server.zig");
 pub const panels_read = @import("panels_read.zig");
@@ -230,6 +231,9 @@ pub const Engine = struct {
     /// What the engine knows of each computer's record to answer reads of its checkpoints and
     /// receipts, by computer: made at the first such read, and kept up to the record's last line.
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
+    /// Where the lines of each computer's opinions end in their file, by computer: noted as pages
+    /// are read, so that the next one starts near its lines.
+    opinion_places: std.AutoHashMapUnmanaged(u64, OpinionPlaces) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
     /// The rows of the diff asked for last, while pages of it are left to ask for.
@@ -272,6 +276,7 @@ pub const Engine = struct {
         self.now_ns = 0;
         self.accept_paused_until = null;
         self.indexes = .empty;
+        self.opinion_places = .empty;
         self.block_cache = .{};
         self.kept_diff = null;
         self.preview_ports = .{};
@@ -437,7 +442,8 @@ pub const Engine = struct {
         return out[0..value.len];
     }
 
-    /// Frees what the engine knows of each record: a read makes it again from the record.
+    /// Frees what the engine knows of each record and of its opinions: a read makes it again from
+    /// the files.
     fn dropIndexes(self: *Engine) void {
         var it = self.indexes.valueIterator();
         while (it.next()) |index| {
@@ -446,6 +452,10 @@ pub const Engine = struct {
         }
         self.indexes.deinit(self.gpa);
         self.indexes = .empty;
+        var places = self.opinion_places.valueIterator();
+        while (places.next()) |p| p.list.deinit(self.gpa);
+        self.opinion_places.deinit(self.gpa);
+        self.opinion_places = .empty;
         self.dropKeptDiff();
         self.block_cache.deinit(self.gpa);
     }
@@ -2525,11 +2535,31 @@ pub const Engine = struct {
             .directory, .socket, .symlink, .other => return self.refuse(.log_damaged),
         }
 
-        var page: OpinionPage = .{ .eng = self, .limit = q.limit, .after = q.after_line orelse 0, .arena = .init(self.gpa) };
+        const after = q.after_line orelse 0;
+        // With no memory to note places in, every page is read from the top.
+        const places: ?*OpinionPlaces = places: {
+            const got = self.opinion_places.getOrPut(self.gpa, @backingInt(q.computer)) catch |err| switch (err) {
+                error.OutOfMemory => break :places null,
+            };
+            if (!got.found_existing) got.value_ptr.* = .{};
+            break :places got.value_ptr;
+        };
+        var page: OpinionPage = .{ .eng = self, .limit = q.limit, .after = after, .arena = .init(self.gpa), .places = places, .size = info.size };
         defer page.deinit();
+        if (places) |p| if (p.before(after)) |place| {
+            // A place holds as long as a line still ends there.
+            var last: [1]u8 = undefined;
+            const n = ops.preadFull(fd, &last, place.end - 1) catch |err| switch (err) {
+                error.ReadFailed => return self.refuse(.log_damaged),
+            };
+            if (n == 1 and last[0] == '\n') {
+                page.number = place.line;
+                page.at = place.end;
+            } else p.list.clearRetainingCapacity();
+        };
         var chunk: [8192]u8 = undefined;
         while (!page.full) {
-            const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
+            const n = ops.preadFull(fd, &chunk, page.at) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
             const refused = if (n > 0) try page.read(chunk[0..n]) else try page.endFile();
@@ -2550,6 +2580,41 @@ pub const Engine = struct {
         return .reply;
     }
 
+    /// Places in the file of a computer's opinions, in its order: so many lines end at this byte.
+    /// The helper appends to the file, and takes back only what it could not write whole or left
+    /// without a newline, so a place far enough from the end stays one.
+    pub const OpinionPlaces = struct {
+        list: std.ArrayList(Place) = .empty,
+        /// A place is noted only this far from the file's end: more than the helper appends at
+        /// once (`managed_record.Opinions.append_max`), which is the most it takes back.
+        end_kept: u64 = apart,
+
+        /// The least file between two places.
+        pub const apart = 64 * 1024;
+
+        const Place = struct { line: u64, end: u64 };
+
+        /// The last place whose lines are all among the first `after` of the file.
+        fn before(p: *const OpinionPlaces, after: u64) ?Place {
+            const n = std.sort.partitionPoint(Place, p.list.items, after, struct {
+                fn atOrBefore(line: u64, place: Place) bool {
+                    return place.line <= line;
+                }
+            }.atOrBefore);
+            return if (n == 0) null else p.list.items[n - 1];
+        }
+
+        /// Notes that line `line` ends at byte `end` of a file of `size` bytes, where that makes a
+        /// place. One there is no memory for is left out.
+        fn note(p: *OpinionPlaces, gpa: std.mem.Allocator, line: u64, end: u64, size: u64) void {
+            const last = if (p.list.items.len == 0) 0 else p.list.items[p.list.items.len - 1].end;
+            if (end < last +| apart or end +| p.end_kept > size) return;
+            p.list.append(gpa, .{ .line = line, .end = end }) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+        }
+    };
+
     /// A page of a computer's opinions, taken from its file as it is read: the lines after line
     /// `after`, up to `limit` of them and to one answer's text.
     const OpinionPage = struct {
@@ -2567,6 +2632,12 @@ pub const Engine = struct {
         line: std.ArrayList(u8) = .empty,
         line_long: bool = false,
         number: u64 = 0,
+        /// The byte of the file to read next.
+        at: u64 = 0,
+        /// Where to note the places passed, null when there is no memory for them.
+        places: ?*OpinionPlaces,
+        /// The file's size when the page was begun.
+        size: u64,
 
         fn deinit(p: *OpinionPage) void {
             p.out.deinit(p.eng.gpa);
@@ -2576,11 +2647,13 @@ pub const Engine = struct {
 
         /// Takes in the file's next bytes; why the read is refused, or null.
         fn read(p: *OpinionPage, bytes: []const u8) error{OutOfMemory}!?api.ErrorCode {
+            p.at += bytes.len;
             var rest = bytes;
             while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
                 try p.addToLine(rest[0..nl]);
                 rest = rest[nl + 1 ..];
                 if (try p.endLine()) |code| return code;
+                if (p.places) |places| places.note(p.eng.gpa, p.number, p.at - rest.len, p.size);
                 if (p.full) return null;
             }
             try p.addToLine(rest);
@@ -3037,55 +3110,6 @@ pub const Engine = struct {
         return pieces.items;
     }
 
-    fn branchDiffRows(arena: std.mem.Allocator, base: *const DiffFolder, from_side: *const DiffFolder, to_side: *const DiffFolder) error{OutOfMemory}![]const DiffFold {
-        var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (from_side.folds.keys()) |k| try paths.put(arena, k, {});
-        for (to_side.folds.keys()) |k| try paths.put(arena, k, {});
-
-        var out: std.ArrayList(DiffFold) = .empty;
-        for (paths.keys()) |path| {
-            const base_size = base.sizes.get(path);
-            const there = base_size != null or foundThere(from_side, path) or foundThere(to_side, path);
-            const present_from, const size_from = sizeOn(from_side, path, there, base_size);
-            const present_to, const size_to = sizeOn(to_side, path, there, base_size);
-            if (!present_from and !present_to) continue;
-            const kind: api.DiffKind = if (!present_from and present_to)
-                .added
-            else if (present_from and !present_to)
-                .removed
-            else
-                .changed;
-            try out.append(arena, .{
-                .path = path,
-                .kind = kind,
-                .size_before = switch (kind) {
-                    .added => null,
-                    .removed, .changed => size_from,
-                },
-                .size_after = switch (kind) {
-                    .removed => null,
-                    .added, .changed => size_to,
-                },
-            });
-        }
-        return out.items;
-    }
-
-    /// Whether a branch found the file `path` where it leaves the other: its first change of it
-    /// did not make it. A file no line names before, as one of the image, has no size there.
-    fn foundThere(side: *const DiffFolder, path: []const u8) bool {
-        const fold = side.folds.get(path) orelse return false;
-        return !fold.made;
-    }
-
-    /// Whether the file `path` is there at the end of a branch, and its size then, given whether
-    /// it was where the branch leaves the other, and its size there if a line gives it.
-    fn sizeOn(side: *const DiffFolder, path: []const u8, there: bool, base_size: ?u64) struct { bool, ?u64 } {
-        const fold = side.folds.get(path) orelse return .{ there, base_size };
-        if (fold.gone) return .{ false, null };
-        return .{ true, fold.size orelse base_size };
-    }
-
     /// The stretches of the record a diff reads: those up to where the ways to its two checkpoints
     /// part, then those of each way.
     const Between = struct { base: []const Piece, from: []const Piece, to: []const Piece };
@@ -3292,7 +3316,7 @@ pub const Engine = struct {
         const from_pieces = between.from;
         const to_pieces = between.to;
 
-        var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+        var base_fold: DiffFolder = .init(arena, self.gpa);
         defer base_fold.deinit();
         // What came before the span gives no row: no text of it is in the answer.
         _ = try self.foldChanges(base_pieces, &base_fold, .before);
@@ -3301,13 +3325,11 @@ pub const Engine = struct {
             if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return null;
             break :blk try base_fold.rows();
         } else blk: {
-            var from_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+            var from_side = try base_fold.branch();
             defer from_side.deinit();
-            var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
-            defer to_side.deinit();
             if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return null;
-            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return null;
-            break :blk try branchDiffRows(arena, &base_fold, &from_side, &to_side);
+            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return null;
+            break :blk try from_side.rowsAcross(&base_fold);
         };
 
         // Copied out of the arena the lines were folded in, which holds far more than the rows.
@@ -4292,141 +4314,115 @@ const DiffFold = struct {
     size_after: ?u64,
 };
 
-/// What a path did across the span: whether its first change there made it, whether it is gone at
-/// its end, and its size at its end.
-const PathFold = struct {
-    made: bool = false,
-    gone: bool = false,
-    size: ?u64 = null,
-};
-
-/// Folds `file_change` facts into one row a path, each path the key of its name, which is the
-/// name only of a file named by text (`recorder.named`, `Engine.shownRows`): `added` for a path made in
-/// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
-/// `changed` for any other; a path made and gone in the span, that no line shows before it, has
-/// none. The size before is the last the facts before the span gave the path; a rename is its old
-/// path gone and its new one made. Each path is copied in: the line it came from is let go once
-/// folded.
+/// Folds `file_change` facts into one row a path (`file_tree.zig`), each path the key of its name, which is
+/// the name only of a file named by text (`recorder.named`, `Engine.shownRows`): `added` for a path the span
+/// gave a file, `removed` for one gone at its end, `changed` for any other; one that is there on neither side
+/// has none. A file that no line names before its first change in the span was there all along. A rename is
+/// its old path gone and its new one made, and that of a folder so for each file known in it.
 const DiffFolder = struct {
     /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
-    /// What `sizes` and its paths are made in, each path freed when it goes: a path made and
-    /// removed again and again before the span holds memory only while it is there.
-    sizes_gpa: std.mem.Allocator,
-    sizes: std.StringHashMapUnmanaged(u64) = .empty,
-    folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+    /// What the files known are held in: a path made and removed again and again before the span holds
+    /// memory only while it is there.
+    kept: std.mem.Allocator,
+    files: file_tree.Tree,
     /// The names of the fact read last, when they are not text in its line.
     path_buf: std.ArrayList(u8) = .empty,
     old_buf: std.ArrayList(u8) = .empty,
     inode_buf: [32]u8 = undefined,
 
-    fn deinit(f: *DiffFolder) void {
-        var it = f.sizes.keyIterator();
-        while (it.next()) |k| f.sizes_gpa.free(k.*);
-        f.sizes.deinit(f.sizes_gpa);
-        f.path_buf.deinit(f.sizes_gpa);
-        f.old_buf.deinit(f.sizes_gpa);
+    fn init(gpa: std.mem.Allocator, kept: std.mem.Allocator) DiffFolder {
+        return .{ .gpa = gpa, .kept = kept, .files = .init(kept) };
     }
 
-    /// What one fact says of a file. Its names are valid until the next fact is read.
-    const Change = struct { op: []const u8, path: []const u8, old: ?[]const u8, size: ?u64, named: bool };
+    fn deinit(f: *DiffFolder) void {
+        f.files.deinit();
+        f.path_buf.deinit(f.kept);
+        f.old_buf.deinit(f.kept);
+    }
+
+    /// Another that goes on from the facts read up to here.
+    fn branch(f: *DiffFolder) error{OutOfMemory}!DiffFolder {
+        return .{ .gpa = f.gpa, .kept = f.kept, .files = try f.files.branch(f.kept) };
+    }
 
     /// Reads a fact: null for a block no file owns, which is no change of a file. A name that
     /// does not read is said, never left out: the change is then one of `<inode N>`, or of
-    /// `<no name>`, and only that something changed is known of it.
-    fn changeOf(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!?Change {
+    /// `<no name>`, and only that something changed is known of it. Its names are valid until the
+    /// next fact is read.
+    fn lineOf(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!?struct { line: file_tree.Line, named: bool } {
         const op = receipts.strField(l.object, "op") orelse "change";
         if (std.mem.eql(u8, op, "unowned")) return null;
-        const size = receipts.intField(l.object, "size");
-        const path = try recorder.named.keyOf(f.sizes_gpa, &f.path_buf, l.object, "path") orelse {
-            const name = if (receipts.intField(l.object, "ino")) |ino|
-                std.fmt.bufPrint(&f.inode_buf, "<inode {d}>", .{ino}) catch |err| switch (err) {
+        const ino = receipts.intField(l.object, "ino");
+        const path = try recorder.named.keyOf(f.kept, &f.path_buf, l.object, "path") orelse {
+            const name = if (ino) |i|
+                std.fmt.bufPrint(&f.inode_buf, "<inode {d}>", .{i}) catch |err| switch (err) {
                     error.NoSpaceLeft => unreachable, // the digits of a u64 fit
                 }
             else
                 "<no name>";
-            return .{ .op = "change", .path = name, .old = null, .size = null, .named = false };
+            return .{ .line = .{ .op = .change, .path = name }, .named = false };
         };
-        const old = if (std.mem.eql(u8, op, "rename")) try recorder.named.keyOf(f.sizes_gpa, &f.old_buf, l.object, "old_path") else null;
-        return .{ .op = op, .path = path, .old = old, .size = size, .named = true };
-    }
-
-    fn forgetSize(f: *DiffFolder, path: []const u8) void {
-        if (f.sizes.fetchRemove(path)) |kv| f.sizes_gpa.free(kv.key);
+        var line: file_tree.Line = .{ .op = .change, .path = path, .size = receipts.intField(l.object, "size") };
+        // A write of its bytes is a change, and so is what this engine does not know.
+        for ([_]file_tree.Op{ .create, .link, .rename, .unlink }) |named| {
+            if (std.mem.eql(u8, op, @tagName(named))) line.op = named;
+        }
+        if (std.mem.eql(u8, op, "rename")) line.old = try recorder.named.keyOf(f.kept, &f.old_buf, l.object, "old_path");
+        const gen = receipts.intField(l.object, "gen");
+        if (ino) |i| if (gen) |g| {
+            line.id = .{ .ino = i, .gen = g };
+        };
+        // A write in place is of no transaction, and says 0.
+        if (receipts.intField(l.object, "commit")) |tid| if (tid > 0) {
+            const count: u64 = if (l.object.get("count")) |c| switch (c) {
+                .object => |o| receipts.intField(o, "id") orelse 0,
+                .null, .bool, .integer, .float, .number_string, .string, .array => 0,
+            } else 0;
+            line.commit = .{ .count = count, .tid = tid };
+        };
+        return .{ .line = line, .named = true };
     }
 
     /// A fact up to the span's first checkpoint.
     fn before(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const change = try f.changeOf(l) orelse return;
-        if (!change.named) return;
-        const path = change.path;
-        if (change.old) |old| f.forgetSize(old);
-        if (std.mem.eql(u8, change.op, "unlink")) {
-            f.forgetSize(path);
-            return;
-        }
-        const size = change.size orelse return;
-        const g = try f.sizes.getOrPut(f.sizes_gpa, path);
-        if (!g.found_existing) {
-            g.key_ptr.* = f.sizes_gpa.dupe(u8, path) catch |err| {
-                f.sizes.removeByPtr(g.key_ptr);
-                return err;
-            };
-        }
-        g.value_ptr.* = size;
+        const read = try f.lineOf(l) orelse return;
+        if (read.named) try f.files.take(read.line);
     }
 
     /// A fact of the span.
     fn inSpan(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const change = try f.changeOf(l) orelse return;
-        const path = change.path;
-        const op = change.op;
-        if (change.old) |old| {
-            const g = try f.entry(old, false);
-            g.gone = true;
-            g.size = null;
-        }
-        const made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "link") or std.mem.eql(u8, op, "rename");
-        const g = try f.entry(path, made);
-        if (std.mem.eql(u8, op, "unlink")) {
-            g.gone = true;
-            g.size = null;
-            return;
-        }
-        // Made again after it was gone: it was there before the span unless the span made it.
-        g.gone = false;
-        if (change.size) |size| g.size = size;
-    }
-
-    fn entry(f: *DiffFolder, path: []const u8, made: bool) error{OutOfMemory}!*PathFold {
-        const g = try f.folds.getOrPut(f.gpa, path);
-        if (!g.found_existing) {
-            g.key_ptr.* = try f.gpa.dupe(u8, path);
-            g.value_ptr.* = .{ .made = made };
-        }
-        return g.value_ptr;
+        const read = try f.lineOf(l) orelse return;
+        try f.span();
+        try f.files.take(read.line);
     }
 
     fn rows(f: *DiffFolder) error{OutOfMemory}![]const DiffFold {
+        try f.span();
+        return f.rowsOf(&try f.files.changes(f.gpa));
+    }
+
+    /// The rows of the end of `to` against the end of this one, two branches of one.
+    fn rowsAcross(f: *DiffFolder, to: *DiffFolder) error{OutOfMemory}![]const DiffFold {
+        try f.span();
+        try to.span();
+        return f.rowsOf(&try file_tree.Tree.across(f.gpa, &f.files, &to.files));
+    }
+
+    /// The span begins, unless a fact of it did so.
+    fn span(f: *DiffFolder) error{OutOfMemory}!void {
+        if (!f.files.began) try f.files.begin();
+    }
+
+    fn rowsOf(f: *const DiffFolder, changes: *const file_tree.Changes) error{OutOfMemory}![]const DiffFold {
         var out: std.ArrayList(DiffFold) = .empty;
-        var it = f.folds.iterator();
-        while (it.next()) |kv| {
-            const fold = kv.value_ptr.*;
-            const path = kv.key_ptr.*;
-            const was = f.sizes.get(path);
-            if (fold.made and fold.gone and was == null) continue;
-            const kind: api.DiffKind = if (fold.made and was == null) .added else if (fold.gone) .removed else .changed;
+        for (changes.keys(), changes.values()) |path, *e| {
+            if (!e.was and !e.is) continue;
             try out.append(f.gpa, .{
                 .path = path,
-                .kind = kind,
-                .size_before = switch (kind) {
-                    .added => null,
-                    .removed, .changed => was,
-                },
-                .size_after = switch (kind) {
-                    .removed => null,
-                    .added, .changed => fold.size orelse was,
-                },
+                .kind = if (!e.was) .added else if (!e.is) .removed else .changed,
+                .size_before = if (e.was) e.was_size else null,
+                .size_after = if (e.is) e.size else null,
             });
         }
         return out.items;
@@ -4864,6 +4860,7 @@ fn indexOf(list: anytype, id: anytype) ?usize {
 test {
     // The files of this module that are not its root: their tests run with it.
     _ = datadir;
+    _ = file_tree;
     _ = store_mod;
     _ = secret_vault;
     _ = recording;
@@ -5005,6 +5002,7 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
+    e.opinion_places = .empty;
     e.block_cache = .{};
     e.kept_diff = null;
     e.preview_ports = .{};
@@ -7411,7 +7409,8 @@ test "what a diff is missing is said while another reading of it is under way" {
 }
 
 /// The changes of a diff's test, each `op path`, with `old>new` for a rename, and the size after
-/// it, as the disk tap's lines say them, folded into `fold`.
+/// it, as the disk tap's lines say them, folded into `fold`. `@tid ino` after them is the commit of the
+/// line and its file.
 fn foldText(arena: std.mem.Allocator, fold: *DiffFolder, text: []const u8, place: enum { before, in_span }) !void {
     var it = std.mem.tokenizeAny(u8, text, ";");
     while (it.next()) |change| {
@@ -7419,12 +7418,13 @@ fn foldText(arena: std.mem.Allocator, fold: *DiffFolder, text: []const u8, place
         const op = words.next().?;
         const names = words.next().?;
         const size = words.next() orelse "0";
+        const of = if (words.next()) |tid| try std.fmt.allocPrint(arena, ",\"commit\":{s},\"ino\":{s},\"gen\":1", .{ tid[1..], words.next().? }) else "";
         const arrow = std.mem.indexOfScalar(u8, names, '>');
         const old = if (arrow) |a| try std.fmt.allocPrint(arena, ",\"old_path\":\"{s}\"", .{names[0..a]}) else "";
         const path = if (arrow) |a| names[a + 1 ..] else names;
         const line = try std.fmt.allocPrint(arena,
-            \\{{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{{"outside":"disk_tap"}},"is":"fact","kind":"file_change","op":"{s}","path":"{s}"{s},"size":{s}}}
-        , .{ op, path, old, size });
+            \\{{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{{"outside":"disk_tap"}},"is":"fact","kind":"file_change","op":"{s}","path":"{s}"{s},"size":{s}{s}}}
+        , .{ op, path, old, size, of });
         const lines = try receipts.parseLines(arena, line);
         switch (place) {
             .before => try fold.before(&lines[0]),
@@ -7467,7 +7467,7 @@ test "a diff's rows say a file was there before when a change of it says so, tho
         .{ .base = "create /a 3", .span = "rename /a>/b 3", .want = "-/a 3 null;+/b null 3;" },
     };
     for (along) |c| {
-        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var fold: DiffFolder = .init(arena, arena);
         try foldText(arena, &fold, c.base, .before);
         try foldText(arena, &fold, c.span, .in_span);
         const got = try rowsText(arena, try fold.rows());
@@ -7494,15 +7494,83 @@ test "a diff's rows say a file was there before when a change of it says so, tho
         .{ .from = "create /a 5", .to = "create /a 6;unlink /a", .want = "-/a 5 null;" },
     };
     for (across) |c| {
-        var base: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
-        var from: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
-        var to: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var base: DiffFolder = .init(arena, arena);
         try foldText(arena, &base, c.base, .before);
+        var from = try base.branch();
         try foldText(arena, &from, c.from, .in_span);
-        try foldText(arena, &to, c.to, .in_span);
-        const got = try rowsText(arena, try Engine.branchDiffRows(arena, &base, &from, &to));
+        try foldText(arena, &base, c.to, .in_span);
+        const got = try rowsText(arena, try from.rowsAcross(&base));
         std.testing.expectEqualStrings(c.want, got) catch |err| {
             std.debug.print("before: {s}, from: {s}, to: {s}\n", .{ c.base, c.from, c.to });
+            return err;
+        };
+    }
+}
+
+test "a diff has a folder's files where the folder is, and a file renamed as made, whatever order a commit says them in" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { base: []const u8 = "", span: []const u8, want: []const u8 }{
+        // `mv a b`: the inode's change is said first, by the name the commit leaves.
+        .{ .base = "create /a 3 @1 12", .span = "change /b 3 @2 12;rename /a>/b 3 @2 12", .want = "-/a 3 null;+/b null 3;" },
+        // `ln a b`.
+        .{ .base = "create /a 3 @1 12", .span = "change /b 3 @2 12;link /b 3 @2 12", .want = "+/b null 3;" },
+        // `mv a b` over a file.
+        .{ .base = "create /a 3 @1 12;create /b 5 @1 13", .span = "change /b 0 @2 13;change /b 3 @2 12;unlink /b 0 @2 13;rename /a>/b 3 @2 12", .want = "-/a 3 null;~/b 5 3;" },
+        // `mv a b`, then `rm b`.
+        .{ .base = "create /a 3 @1 12", .span = "change /b 3 @2 12;rename /a>/b 3 @2 12;change /b 0 @3 12;unlink /b 0 @3 12", .want = "-/a 3 null;" },
+        // `mv current old; mv next current`, as it is said now and as older helpers said it.
+        .{
+            .base = "create /current 3 @1 12;create /next 4 @1 13",
+            .span = "change /old 3 @2 12;change /current 4 @2 13;unlink /current 0 @2 12;rename /next>/current 4 @2 13;link /old 3 @2 12",
+            .want = "~/current 3 4;-/next 4 null;+/old null 3;",
+        },
+        .{
+            .base = "create /current 3 @1 12;create /next 4 @1 13",
+            .span = "change /old 3 @2 12;change /current 4 @2 13;rename /next>/current 4 @2 13;rename /current>/old 3 @2 12",
+            .want = "~/current 3 4;-/next 4 null;+/old null 3;",
+        },
+        // `tar xzf app.tgz`, then `mv app-1 app`.
+        .{
+            .span = "create /app-1 4096 @1 12;create /app-1/a.js 3 @1 13;create /app-1/lib 4096 @1 14;create /app-1/lib/b.js 5 @1 15;change /app 4096 @2 12;rename /app-1>/app 4096 @2 12",
+            .want = "+/app null 4096;+/app/a.js null 3;+/app/lib null 4096;+/app/lib/b.js null 5;",
+        },
+        // An edit in `src`, then `mv src ui`; and both in one commit.
+        .{
+            .base = "create /src 4096 @1 12;create /src/a.js 3 @1 13;create /src/b.js 4 @1 14",
+            .span = "change /src/a.js 5 @2 13;change /ui 4096 @3 12;rename /src>/ui 4096 @3 12",
+            .want = "-/src 4096 null;-/src/a.js 3 null;-/src/b.js 4 null;+/ui null 4096;+/ui/a.js null 5;+/ui/b.js null 4;",
+        },
+        .{
+            .base = "create /src 4096 @1 12;create /src/a.js 3 @1 13",
+            .span = "change /ui/a.js 5 @3 13;change /ui 4096 @3 12;rename /src>/ui 4096 @3 12",
+            .want = "-/src 4096 null;-/src/a.js 3 null;+/ui null 4096;+/ui/a.js null 5;",
+        },
+        // A folder moved into another, which is said as a name that goes and one that comes, and a file of
+        // the image in it that changes after.
+        .{ .span = "change /w/src 4096 @3 12;unlink /src 0 @3 12;link /w/src 4096 @3 12;change /w/src/a.js 5 @4 13", .want = "-/src null null;-/src/a.js null null;+/w/src null 4096;+/w/src/a.js null 5;" },
+        // `rm -rf dist; mv build dist`: what went with the old folder is named before the commit.
+        .{
+            .base = "create /dist 4096 @1 12;create /dist/a.js 3 @1 13;create /build 4096 @1 14;create /build/a.js 7 @1 15",
+            .span = "change /dist/a.js 0 @2 13;change /dist 0 @2 12;unlink /dist/a.js 0 @2 13;change /dist 4096 @2 14;unlink /dist 0 @2 12;rename /build>/dist 4096 @2 14",
+            .want = "-/build 4096 null;-/build/a.js 7 null;~/dist 4096 4096;~/dist/a.js 3 7;",
+        },
+        // Moved away and back.
+        .{
+            .base = "create /src 4096 @1 12;create /src/a.js 3 @1 13",
+            .span = "rename /src>/ui 4096 @2 12;rename /ui>/src 4096 @3 12",
+            .want = "~/src 4096 4096;",
+        },
+        // Before the span too: the size a file had is found at its new path.
+        .{ .base = "create /src 4096 @1 12;create /src/a.js 3 @1 13;rename /src>/ui 4096 @2 12", .span = "change /ui/a.js 5 @3 13", .want = "~/ui/a.js 3 5;" },
+    }) |c| {
+        var fold: DiffFolder = .init(arena, arena);
+        try foldText(arena, &fold, c.base, .before);
+        try foldText(arena, &fold, c.span, .in_span);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, in the span: {s}\n", .{ c.base, c.span });
             return err;
         };
     }
@@ -7531,7 +7599,7 @@ test "a file whose name is not text is in the diff by its bytes, one of no name 
         .{ .span = "\"op\":\"unowned\",\"size\":0", .want = "" },
     };
     for (cases) |c| {
-        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        var fold: DiffFolder = .init(arena, std.testing.allocator);
         defer fold.deinit();
         if (c.base.len > 0) {
             const lines = try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, c.base, "}" }));
@@ -8280,7 +8348,7 @@ test "two names are one file of a diff only when their bytes are: an escaped nam
         .{ .span = &.{ create ++ cut ++ ",\"size\":4", create ++ "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9001,\"size\":5", create ++ "\"path\":\"/long\",\"size\":6" }, .want = "+/long null 6;+/long\u{2026} null 4;+/long\u{2026} (2) null 5;" },
     });
     for (cases.items, 0..) |c, i| {
-        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        var fold: DiffFolder = .init(arena, std.testing.allocator);
         defer fold.deinit();
         for (c.before) |fields| try fold.before(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
         for (c.span) |fields| try fold.inSpan(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
@@ -8296,7 +8364,7 @@ test "the sizes a diff keeps before its span hold only the paths there: a path m
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var fold: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = counting.allocator() };
+    var fold: DiffFolder = .init(arena.allocator(), counting.allocator());
     defer fold.deinit();
     const made = try receipts.parseLines(arena.allocator(),
         \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/work/a-rather-long-name-for-a-temporary-file.tmp","size":3}
@@ -8310,7 +8378,7 @@ test "the sizes a diff keeps before its span hold only the paths there: a path m
         try fold.before(&made[0]);
         try fold.before(&made[1]);
     }
-    try std.testing.expectEqual(@as(u32, 0), fold.sizes.count());
+    try std.testing.expectEqual(@as(usize, 0), fold.files.count());
     try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
 }
 
@@ -8865,6 +8933,193 @@ test "a computer's opinions page by page are its file's lines, whatever ends a p
     try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = n + 1, .limit = 1 } } }, api.version));
     try std.testing.expectEqualStrings("{\"after\":1}\n", e.reply.read.record_opinions.lines.slice());
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
+}
+
+/// The system's calls with the bytes read counted.
+const CountedReads = struct {
+    inner: sys.Sys,
+    vtable: sys.Sys.VTable,
+    bytes: u64 = 0,
+
+    fn init(inner: sys.Sys) CountedReads {
+        var vtable = inner.vtable.*;
+        vtable.readFull = readFull;
+        vtable.preadFull = preadFull;
+        // The rest go to the machine itself, whose context is the first field's.
+        return .{ .inner = inner, .vtable = vtable };
+    }
+
+    threadlocal var counted: ?*CountedReads = null;
+
+    fn ops(self: *CountedReads) sys.Sys {
+        counted = self;
+        return .{ .ctx = self.inner.ctx, .vtable = &self.vtable };
+    }
+
+    fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+        const n = try counted.?.inner.vtable.readFull(ctx, fd, buf);
+        counted.?.bytes += n;
+        return n;
+    }
+
+    fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+        const n = try counted.?.inner.vtable.preadFull(ctx, fd, buf, offset);
+        counted.?.bytes += n;
+        return n;
+    }
+};
+
+test "opinions read page by page read the file about once" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    var counted: CountedReads = .init(sim.ops());
+    const ops = counted.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    var n: u64 = 0;
+    while (file.items.len < 3 << 20) : (n += 1) {
+        try file.print(gpa, "{{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":{d},\"fact_line\":{d},\"fact_count\":3,\"fact_source\":\"disk_tap\",\"opinion\":{{\"matched\":1}}}}\n", .{ n, n + 1 });
+    }
+    sim.writeDurable("/data/computers/c-0000000000000001/opinions.jsonl", file.items);
+    counted.bytes = 0;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var after: ?u64 = null;
+    var pages: u64 = 0;
+    while (true) : (pages += 1) {
+        try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = after, .limit = null } } }, api.version));
+        switch (e.reply.read) {
+            .record_opinions => |*page| {
+                try got.appendSlice(gpa, page.lines.slice());
+                after = page.next_seq orelse break;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqualStrings(file.items, got.items);
+    // Each page starts at most a place's distance before its lines, and reads a little past them.
+    try std.testing.expect(counted.bytes <= file.items.len + (pages + 1) * 74 * 1024);
+}
+
+/// Runs a random history of a computer's opinions, as their helper writes them and dies, with two
+/// readers and an engine that starts again. Whether every page was the one an engine that knows no
+/// place of the file makes; places are noted `end_kept` bytes from the file's end.
+fn opinionsReadRight(seed: u64, end_kept: u64) !bool {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    const Helper = struct {
+        random: std.Random,
+        file: std.ArrayList(u8) = .empty,
+        lines: u64 = 0,
+        written: u64 = 0,
+
+        /// Appends whole lines, as many as one append of the helper holds. Lengths that share a
+        /// measure end lines at the same bytes though their numbers differ.
+        fn append(h: *@This(), most: usize) !void {
+            const end = h.file.items.len + most;
+            while (true) {
+                const len = @as(usize, 64) << h.random.uintLessThan(u3, 4);
+                if (h.file.items.len + len > end) return;
+                const from = h.file.items.len;
+                h.written += 1;
+                try h.file.print(gpa, "{{\"n\":{d},\"x\":\"", .{h.written});
+                try h.file.appendNTimes(gpa, 'x', from + len - 3 - h.file.items.len);
+                try h.file.appendSlice(gpa, "\"}\n");
+                h.lines += 1;
+            }
+        }
+    };
+    var h: Helper = .{ .random = random };
+    defer h.file.deinit(gpa);
+    // An append is bounded by the helper's own room for it.
+    const append_max = 8 * 1024;
+    while (h.file.items.len < 60 * 1024) try h.append(append_max);
+    var readers = [2]u64{ 0, 0 };
+    for (0..60) |_| {
+        const before = h.file.items.len;
+        const lines_before = h.lines;
+        const was: enum { whole, cut, torn } = switch (random.uintLessThan(u8, 8)) {
+            0, 1, 2 => .cut,
+            3 => .torn,
+            else => .whole,
+        };
+        try h.append(append_max);
+        switch (was) {
+            .whole, .cut => {},
+            // Part of the last line is there when the helper dies at it.
+            .torn => h.file.items.len -= random.uintLessThan(usize, 60) + 1,
+        }
+        if (random.uintLessThan(u8, 20) == 0) e.dropIndexes();
+        sim.writeDurable("/data/computers/c-0000000000000001/opinions.jsonl", h.file.items);
+        for (&readers) |*at| {
+            const places = try e.opinion_places.getOrPut(gpa, 1);
+            if (!places.found_existing) places.value_ptr.* = .{};
+            places.value_ptr.end_kept = end_kept;
+            // Reads on from where it is, or from somewhere near the end.
+            if (random.boolean()) at.* = h.lines -| random.uintLessThan(u64, 200);
+            const call: api.ReadCall = .{ .record = .{ .opinions = .{ .computer = @fromBackingInt(1), .after_line = at.*, .limit = if (random.boolean()) null else random.intRangeAtMost(u32, 1, 60) } } };
+            const kept = try answerBytes(e, &call);
+            defer gpa.free(kept);
+            const next = e.reply.read.record_opinions.next_seq;
+            const held = e.opinion_places;
+            e.opinion_places = .empty;
+            const anew = answerBytes(e, &call);
+            e.opinion_places.getPtr(1).?.list.deinit(gpa);
+            e.opinion_places.deinit(gpa);
+            e.opinion_places = held;
+            const want = try anew;
+            defer gpa.free(want);
+            if (!std.mem.eql(u8, want, kept)) return false;
+            at.* = next orelse 0;
+        }
+        switch (was) {
+            .whole => {},
+            // Cut back, then written again with what else came meanwhile.
+            .cut => {
+                h.file.items.len = before;
+                h.lines = lines_before;
+            },
+            // The next helper takes off the line without its newline.
+            .torn => {
+                h.file.items.len = std.mem.lastIndexOfScalar(u8, h.file.items, '\n').? + 1;
+                h.lines = std.mem.countScalar(u8, h.file.items, '\n');
+            },
+        }
+    }
+    return true;
+}
+
+test "opinions stay right while the helper appends, fails and dies" {
+    for (0..6) |seed| try std.testing.expect(try opinionsReadRight(seed, Engine.OpinionPlaces.apart));
+    // Planted fault `place_near_the_end`: a place that the helper can still take back.
+    for (0..40) |seed| {
+        if (!try opinionsReadRight(seed, 0)) return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "opinions whose last line was cut short read up to it, page by page, and the line is handed out once it is whole" {

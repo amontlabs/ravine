@@ -51,6 +51,46 @@ import Testing
             add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(parent), "taken": taken])
         }
 
+        /// A line of a helper's source or of the recorder, as a helper's link has them written.
+        mutating func outside(_ source: String, _ kind: String, _ fields: [String: Any]) {
+            let seq = UInt64(lines.count + 1)
+            let inside = ["kernel_ring", "cli_report"].contains(source)
+            var line = Wire.recordLine(
+                seq: seq, history: ReceiptCutTests.h, eventSeq: 0, computer: computer,
+                timeNs: 1_764_000_000_000_000_000 + Int64(seq), kind: kind, is: inside ? "report" : "fact", fields: fields, outside: source)
+            // A program inside is named so, in lines of the second version.
+            if inside {
+                let raw = line.raw.replacingOccurrences(of: "\"outside\"", with: "\"inside\"").replacingOccurrences(of: "\"v\":1", with: "\"v\":2")
+                line = try! RecordLine.decode(line: raw)
+            }
+            lines.append(line)
+        }
+
+        /// A count of `source` opens, in a helper of the process `process`.
+        mutating func opens(_ source: String, _ count: Int, process: Int, version: Int = 2) {
+            let named = ["kernel_ring", "cli_report"].contains(source) ? "inside" : "outside"
+            outside("recorder", "mark", ["mark": "count_open", "count": ["id": count, "source": [named: source]], "process": process, "source_version": version])
+        }
+
+        /// A helper's count of the disk tap opens: its process names the helper.
+        mutating func tapOpens(_ count: Int, process: Int, version: Int = 2) {
+            opens("disk_tap", count, process: process, version: version)
+        }
+
+        /// The mark of the moment checkpoint `since` was taken.
+        mutating func moment(_ since: UInt64, count: Int, n: Int) {
+            outside("disk_tap", "control", ["control": "checkpoint_moment", "since": since, "count": ["id": count, "n": n]])
+        }
+
+        /// A file changed after checkpoint `since`, or, from an older helper, that names none.
+        mutating func file(_ path: String, since: UInt64?, count: Int, n: Int) {
+            var fields: [String: Any] = ["op": "create", "path": path, "count": ["id": count, "n": n]]
+            fields["since"] = since
+            outside("disk_tap", "file_change", fields)
+        }
+
+        mutating func state(_ state: String) { add("computer_state", ["state": state]) }
+
         private static let zeros64 = String(repeating: "0", count: 64)
         private static let computerStateKind = RecordLineKind.event(.computerState)
 
@@ -71,6 +111,165 @@ import Testing
 
         var log: RecordLog { RecordLog(lines: lines) }
         var lastSeq: UInt64 { UInt64(lines.count) }
+    }
+
+    /// The files whose lines a receipt of one computer holds, in the order of the record.
+    static func files(_ span: ReceiptSpan, _ log: RecordLog) -> [String]? {
+        guard case .cut(let cut) = cut(span, of: 1, logs: [1: log], origins: [1: .setUp]) else { return nil }
+        return cut.segments.flatMap { log.lines(in: $0) }.filter { $0.kind == .fileChange }.compactMap { $0.fields["path"]?.stringValue }
+    }
+
+    /// A file's line comes to the record after the line of the checkpoint that holds the file: it is
+    /// in the receipt of the checkpoint it names, and in no other.
+    @Test func aFilesLineIsInTheReceiptOfTheCheckpointItNames() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.file("/a", since: 0, count: 7, n: 2)
+        b.taken(1)
+        b.file("/late", since: 0, count: 7, n: 3)
+        b.moment(1, count: 7, n: 4)
+        b.file("/b", since: 1, count: 7, n: 5)
+        b.taken(2)
+        b.file("/later", since: 1, count: 7, n: 6)
+        b.moment(2, count: 7, n: 7)
+        b.file("/c", since: 2, count: 7, n: 8)
+        b.taken(3)
+        #expect(Self.files(.init(endingAt: 1), b.log) == ["/a", "/late"])
+        #expect(Self.files(.init(from: 1, to: 2), b.log) == ["/b", "/later"])
+        #expect(Self.files(.init(from: 1, to: 3), b.log) == ["/b", "/later", "/c"])
+        #expect(Self.files(.init(endingAt: 3), b.log) == ["/c"])
+    }
+
+    /// So is a line of any source of the helper's: a host reached and a program started just before a
+    /// checkpoint are of that checkpoint's receipt, though their lines come after its own.
+    @Test func aLineOfEachSourceIsInTheReceiptOfTheCheckpointItNames() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        let sources = [("boundary", "request", 7), ("kernel_ring", "exec", 8), ("cli_report", "program_account", 9)]
+        for (source, _, count) in sources {
+            b.opens(source, count, process: 70)
+            b.outside(source, "control", ["control": "checkpoint_moment", "since": 0, "count": ["id": count, "n": 1]])
+        }
+        b.taken(1)
+        for (source, kind, count) in sources {
+            b.outside(source, kind, ["what": "late", "since": 0, "count": ["id": count, "n": 2]])
+            b.outside(source, "control", ["control": "checkpoint_moment", "since": 1, "count": ["id": count, "n": 3]])
+            b.outside(source, kind, ["what": "next", "since": 1, "count": ["id": count, "n": 4]])
+            // Lost and sent again: the record holds it.
+            b.opens(source, count + 10, process: 70)
+            b.outside(source, kind, ["what": "late", "since": 0, "count": ["id": count + 10, "n": 1]])
+        }
+        b.taken(2)
+        let log = b.log
+        func held(_ span: ReceiptSpan) -> [String] {
+            guard case .cut(let cut) = Self.cut(span, of: 1, logs: [1: log], origins: [1: .setUp]) else { return ["not cut"] }
+            return ReceiptCut.lines(of: cut.segments) { _ in log }.compactMap { line in
+                line.fields["what"]?.stringValue.map { "\(line.kind.rawValue) \($0)" }
+            }
+        }
+        #expect(held(.init(endingAt: 1)) == ["request late", "exec late", "program_account late"])
+        #expect(held(.init(from: 1, to: 2)) == ["request next", "exec next", "program_account next"])
+    }
+
+    /// Lines an older helper wrote name no checkpoint, and are placed by where they are.
+    @Test func aFilesLineThatNamesNoCheckpointIsPlacedByWhereItIs() {
+        var b = Builder(1)
+        b.added()
+        b.tapOpens(7, process: 70, version: 1)
+        b.file("/a", since: nil, count: 7, n: 1)
+        b.taken(1)
+        b.file("/late", since: nil, count: 7, n: 2)
+        b.taken(2)
+        #expect(Self.files(.init(endingAt: 1), b.log) == ["/a"])
+        #expect(Self.files(.init(from: 1, to: 2), b.log) == ["/late"])
+    }
+
+    /// A count lost has its lines sent again in another: one the record held is listed once. And what
+    /// a helper wrote after the save a restore took was put away with its disk.
+    @Test func aFileSentAgainOrPutAwayIsInNoReceipt() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.file("/a", since: 0, count: 7, n: 2)
+        b.taken(1)
+        b.moment(1, count: 7, n: 3)
+        b.file("/b", since: 1, count: 7, n: 4)
+        // The same helper, in another count, with what was not acknowledged.
+        b.tapOpens(8, process: 70)
+        b.file("/a", since: 0, count: 8, n: 1)
+        b.moment(1, count: 8, n: 2)
+        b.file("/b2", since: 1, count: 8, n: 3)
+        // A restore to 1: the save is checkpoint 2, and the files after it go with the disk.
+        b.outside("recorder", "note", [:])
+        b.taken(2)
+        b.moment(2, count: 8, n: 4)
+        b.file("/gone", since: 2, count: 8, n: 5)
+        b.wentBack(1)
+        b.tapOpens(9, process: 71)
+        b.moment(2, count: 9, n: 1)
+        b.file("/new", since: 2, count: 9, n: 2)
+        b.taken(3)
+        #expect(Self.files(.init(endingAt: 1), b.log) == ["/a"])
+        #expect(Self.files(.init(from: 1, to: 2), b.log) == ["/b", "/b2"])
+        #expect(Self.files(.init(from: 1, to: 3), b.log) == ["/new"])
+        // Read page by page, and with older lines let go, the lines held are placed the same.
+        var paged = RecordLog()
+        for line in b.lines { paged.merge([line]) }
+        #expect(Self.files(.init(from: 1, to: 3), paged) == ["/new"])
+    }
+
+    /// Rows are found by their line numbers: a computer's lines stay in the order of its record though
+    /// one of a stretch before a restore came after lines of the stretch behind it.
+    @Test func theLinesOfAReceiptAcrossARestoreStayInOrder() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.taken(1)
+        b.moment(1, count: 7, n: 2)
+        b.taken(2)
+        b.taken(3)
+        b.wentBack(2)
+        b.file("/late", since: 1, count: 7, n: 3)
+        b.work()
+        b.taken(4)
+        let log = b.log
+        guard case .cut(let cut) = Self.cut(.init(from: 1, to: 4), of: 1, logs: [1: log], origins: [1: .setUp]) else {
+            Issue.record("not cut")
+            return
+        }
+        #expect(cut.segments.count == 2)
+        let seqs = ReceiptCut.lines(of: cut.segments) { _ in log }.map(\.seq)
+        #expect(seqs == seqs.sorted() && Set(seqs).count == seqs.count)
+        #expect(Self.files(.init(from: 1, to: 4), log) == ["/late"])
+    }
+
+    /// A receipt can hold every checkpoint of a long record: each file is in it once.
+    @Test func aReceiptOverManyCheckpointsHoldsEachOfTheirFiles() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(1, process: 7)
+        b.moment(0, count: 1, n: 1)
+        for cp in 1...300 as ClosedRange<UInt64> {
+            for file in 0..<30 { b.file("/\(cp)/\(file)", since: cp - 1, count: 1, n: Int(cp) * 40 + file) }
+            b.taken(cp)
+            b.moment(cp, count: 1, n: Int(cp) * 40 + 35)
+        }
+        let log = b.log
+        guard case .cut(let cut) = Self.cut(.init(from: 1, to: 300), of: 1, logs: [1: log], origins: [1: .setUp]) else {
+            Issue.record("not cut")
+            return
+        }
+        let held = ReceiptCut.lines(of: cut.segments) { _ in log }
+        #expect(held.count { $0.kind == .fileChange } == 299 * 30)
     }
 
     static func cut(

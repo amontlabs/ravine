@@ -202,6 +202,13 @@ pub const registry = [_]Artifact{
         .purpose = "Seed of the boundary's authority, so the computer trusts one authority on every start",
     },
     .{
+        .pattern = "computers/<id>/journal.place",
+        .kind = .internal_state,
+        .writer = "src/helper/runner/managed.zig (keepPlace)",
+        .consumer = "src/helper/runner/managed.zig (firstPlace), src/helper/storage/observer.zig",
+        .purpose = "Where the disk's journal was at its first start, so that the log of one moved since is said as followed by nobody",
+    },
+    .{
         .pattern = "computers/<id>/opinions.jsonl",
         .kind = .api_consumed,
         .writer = "src/helper/runner/managed_record.zig",
