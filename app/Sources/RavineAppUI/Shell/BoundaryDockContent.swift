@@ -267,6 +267,16 @@ struct BoundaryRuleRow: Equatable, Identifiable {
     }
 }
 
+extension AttachNeeds {
+    /// The same with the hosts a rule of the computer lets through whole counted as allowed.
+    init(secret: SecretRow, computer: ComputerRow, rules: [RuleRow]) {
+        self.init(
+            secretHosts: secret.hosts, mode: computer.networkMode,
+            allowed: BoundaryHostRow.rows(of: computer, rules: rules).filter(\.isAllowed).map(\.host),
+            readHosts: computer.readHosts)
+    }
+}
+
 extension Rule {
     /// Whether it decides every request to its host: it names no service, tool, method or path.
     var namesWholeHost: Bool { !isServiceRule && !isToolRule && method.isEmpty && path.isEmpty && !host.isEmpty }
@@ -939,7 +949,7 @@ private struct BoundarySecretsSection: View {
         let history = store.projection?.history
         let chosen = pick(in: free, history: history)
         let sent = mine.flatMap { store.sequences[$0] }
-        let needs = chosen.flatMap { id in secrets.first { $0.id == id } }.map { AttachNeeds(secret: $0, computer: computer) }
+        let needs = chosen.flatMap { id in secrets.first { $0.id == id } }.map { AttachNeeds(secret: $0, computer: computer, rules: store.projection?.rules ?? []) }
         let name: (UInt64) -> String = { id in secrets.first { $0.id == id }?.name ?? "#\(id)" }
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: "Secrets attached", count: attachments.count) {

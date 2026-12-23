@@ -168,4 +168,19 @@ import Testing
         h.engine.finishAll()
         await h.stop()
     }
+
+    /// A host let in with Allow & add is not one that "limited mode refuses": attaching a secret of it
+    /// asks for no more than reading it.
+    @Test func attachingASecretAsksForNoHostARuleLetsThrough() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        try await answer(h, c, host: "api.github.com", .allowAndAdd)
+        let p = try #require(h.store.projection)
+        let secret = Wire.decode(SecretRow.self, ["id": 1, "name": "github", "hosts": ["api.github.com", "uploads.github.com"]] as [String: Any])
+        let needs = AttachNeeds(secret: secret, computer: try #require(p.computer(c)), rules: p.rules)
+        #expect(needs.allow == ["uploads.github.com"] && needs.read == ["api.github.com", "uploads.github.com"])
+        await h.stop()
+    }
 }

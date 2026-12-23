@@ -769,7 +769,8 @@ private struct SecretRowView: View {
                     .onDisappear { ShellState.releaseOrphanedResponder() }
                 if let computer = attachTo.value(in: history).flatMap({ id in free.first { $0.id == id } }) {
                     AttachNeedsBlock(
-                        needs: AttachNeeds(secret: secret, computer: computer), allow: $allowTicked, read: $readTicked)
+                        needs: AttachNeeds(secret: secret, computer: computer, rules: store.projection?.rules ?? []),
+                        allow: $allowTicked, read: $readTicked)
                 }
             }
 
