@@ -208,6 +208,18 @@ import Testing
         #expect(queue.items.map(\.message) == ["b", "d"])
     }
 
+    /// The notice of a pause asks for something, and stays while there is another to take away.
+    @Test func noticesThatOnlySayWhatHappenedGoFirst() {
+        var queue = ToastQueue()
+        queue.push(.warning, "work", about: .paused(computer: 1))
+        for i in 0..<9 { queue.push(.info, "notice \(i)") }
+        #expect(queue.items.map(\.message) == ["work", "notice 5", "notice 6", "notice 7", "notice 8"])
+        for c in UInt64(2)...6 { queue.push(.warning, "computer \(c)", about: .paused(computer: c)) }
+        #expect(queue.items.map(\.message) == (2...6).map { "computer \($0)" })
+        queue.push(.error, "failed")
+        #expect(queue.items.map(\.message) == (3...6).map { "computer \($0)" } + ["failed"])
+    }
+
     /// Beside its mark, the cause is read whole in the narrowest cap the workspace has.
     @Test func theCauseFitsBesideItsMarkInTheWorkspace() {
         let font = RavineFonts.nsFont(size: SpineCapText.size, weight: .medium)
