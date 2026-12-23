@@ -5184,18 +5184,45 @@ test "a secret attached after the boundary started is swapped on the connections
     try h.apply(
         \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", 2000);
-    // A connection the new secret gives nothing it held is kept: it is not given the value.
-    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
+    // A connection that holds no value of the new secret's is not searched for it: it is cut.
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().live);
+    try testing.expect(try before.program.ended());
     var hb: [4096]u8 = undefined;
     var pb: [4096]u8 = undefined;
-    const old = try before.once(request_k, &hb, &pb);
-    try testing.expect(std.mem.find(u8, old.host, "x-api-key: PH-k-0123456789abcdef") != null);
     // A connection opened after is decided by the new policy, and swaps it.
     const after = try TestConn.open(h, "api.example.com");
     defer after.close();
     const new = try after.once(request_k, &hb, &pb);
     try testing.expect(std.mem.find(u8, new.host, "x-api-key: VAL-k-0123456789abcdef") != null);
     try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
+}
+
+test "a connection opened before a secret was attached to its host is not sent the value" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    const before = try TestConn.open(h, "api.example.com");
+    defer before.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    _ = try before.once(request_k, &hb, &pb);
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", 2000);
+    // The host learns the value on a connection opened since, and shows it on both.
+    const after = try TestConn.open(h, "api.example.com");
+    defer after.close();
+    const shows = "HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nVAL-k-0123456789abcdef";
+    try after.program.write(request_k);
+    try testing.expect(std.mem.find(u8, try after.host.message(&hb), "x-api-key: VAL-k-0123456789abcdef") != null);
+    try after.host.write(shows);
+    try testing.expect(std.mem.find(u8, try after.program.message(&pb), "VAL-k") == null);
+    // The older one was cut, or is searched too.
+    before.program.write(request_k) catch return;
+    if ((try before.host.message(&hb)).len == 0) return;
+    try before.host.write(shows);
+    try testing.expect(std.mem.find(u8, try before.program.message(&pb), "VAL-k") == null);
 }
 
 test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
