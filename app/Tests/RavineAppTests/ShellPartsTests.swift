@@ -1,4 +1,5 @@
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -45,6 +46,40 @@ import Testing
         })
         hosted.close()
         #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "no checkpoint #9")
+        await h.stop()
+    }
+
+    /// Programs choose how many requests wait: their strip takes no more of the window than its share, and
+    /// what was unfolded can be folded back.
+    @Test func theStripOfWhatWaitsLeavesTheScreenUnderIt() async throws {
+        let h = Harness()
+        try await h.start()
+        for name in ["web", "api"] {
+            let c = try await h.setUpComputer(name, mode: .limited)
+            h.engine.autoFinish = true
+            await h.store.submitAnswered(.start(computer: c))
+            try await h.converge("running")
+            for n in 1...5 { _ = h.engine.holdRequest(c, host: String(repeating: "h", count: n) + ".example") }
+        }
+        try await h.converge("held")
+        #expect(h.store.projection?.askLines.count == 10)
+        func height(_ most: CGFloat) -> CGFloat {
+            NSHostingController(rootView: ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: most))
+                .sizeThatFits(in: CGSize(width: 900, height: 2_000)).height
+        }
+        let whole = height(1_000), moreRow: CGFloat = 40
+        #expect(whole > 120 + moreRow, "three rows and the one that says how many more")
+        #expect(height(120) <= 120 + moreRow)
+        #expect(ShellWaitingAsksStrip.maxHeight(window: 760) == 253)
+
+        let hosted = HostedView(ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: 200), width: 900, height: 700)
+        await hosted.settle { hosted.reads("7 more waiting") }
+        #expect(hosted.press("7 more waiting"))
+        await hosted.settle { hosted.reads("Show fewer") }
+        #expect(hosted.press("Show fewer"))
+        await hosted.settle { hosted.reads("7 more waiting") }
+        #expect(hosted.reads("7 more waiting"))
+        hosted.close()
         await h.stop()
     }
 
