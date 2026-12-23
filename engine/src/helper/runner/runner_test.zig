@@ -3543,6 +3543,51 @@ fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
     try run.stop();
 }
 
+/// The next start of a computer whose log waits says a gap only when root moved the journal meanwhile:
+/// nobody followed what is written back then.
+fn caseJournalMovedBetweenStarts(slot: usize) !void {
+    const image = storage.image;
+    const bs = storage.ext4.block_size;
+    for ([_]bool{ false, true }) |moved| {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        {
+            var run: Running = undefined;
+            try run.startIn(slot, &w, 1);
+            defer run.end();
+            try run.stop();
+        }
+        const disk = try gpa.alloc(u8, disk_blocks * bs);
+        defer gpa.free(disk);
+        try image.format(disk, true);
+        const base: u64 = if (moved) 100 else image.journal_block;
+        if (moved) try image.placeJournal(disk, true, base, image.journal_blocks, image.journal_blocks);
+        var touched: std.ArrayList(u64) = .empty;
+        defer touched.deinit(gpa);
+        var j: image.Journal = .{ .base = base };
+        try j.commit(disk, disk, &.{image.inodeBlock(20)}, &touched, gpa);
+        var pb: sys.PathBuf = undefined;
+        {
+            const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
+            defer sys.close(fd);
+            try sys.pwriteAll(fd, disk, 0);
+        }
+        // The start after it says it as well: what a restore brings back may be from before either.
+        for (2..4) |generation| {
+            try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
+            var run: Running = undefined;
+            try run.startIn(slot, &w, generation);
+            defer run.end();
+            const link = run.r.link orelse return error.TestUnexpectedResult;
+            const tap = link.snapshot(.disk_tap);
+            const said = std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null;
+            try testing.expectEqual(moved, said);
+            try testing.expect(run.r.obs != null);
+            try run.stop();
+        }
+    }
+}
+
 test "managed helper scenarios run concurrently across isolated fake machines" {
     const CaseFn = *const fn (usize) anyerror!void;
     const cases = [_]CaseFn{
@@ -3581,6 +3626,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseDiskNobodyCanReadIsOneGap,
+        caseJournalMovedBetweenStarts,
         caseResumeAfterFault,
         caseStatusSaysWhy,
         caseResumeRefusedAfterFault,
