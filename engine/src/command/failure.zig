@@ -406,6 +406,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
         .computers_setup = words(.{ .invalid_input = not_taken ++ "Check the name, and the paths of an import." }),
         .secrets_attach = words(.{
             .invalid_input = not_taken ++ "Check the variable given.",
+            .table_full = std.fmt.comptimePrint("There is no room for it: a computer holds at most {d} secrets, and all the computers of one engine {d}. Detach one with ravine secrets detach{{server}}. If the computers hold fewer, too much is under way at once: try again in a moment.", .{ engine.core.limits.secrets_per_computer, engine.core.limits.secret_attachments }),
         }),
         .secrets_detach = words(.{
             .invalid_input = "The secret is not attached to this computer.",

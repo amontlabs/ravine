@@ -2044,6 +2044,28 @@ fn addSecret(ctx: *Ctx, a: *const input.SecretMeta) Error!api.Reply {
     return accept(.{ .secret = .{ .secret = id, .name = a.name, .allowed_hosts = a.allowed_hosts } });
 }
 
+/// Whether `a`, a call not answered yet that names a secret and a computer there are, asks for one
+/// secret more than a computer holds (`limits.secrets_per_computer`), those being attached counted.
+/// The engine refuses it before it reaches the log, and `attachSecret` does not: a log may hold one
+/// that an earlier build took, and is replayed to the state that build had.
+pub fn attachPastShare(state: *const State, a: *const api.Attach) bool {
+    if (state_mod.indexOf(&state.secrets, a.secret) == null or state_mod.indexOf(&state.computers, a.computer) == null) return false;
+    var n: usize = 0;
+    for (state.attachments.constSlice()) |*row| {
+        if (row.computer != a.computer) continue;
+        // Refused for that, whatever the computer holds.
+        if (row.secret == a.secret or row.env_var.eql(&a.env_var)) return false;
+        n += 1;
+    }
+    for (state.operations.constSlice()) |*op| switch (state_mod.touches(&op.work)) {
+        .attach => |w| if (w.computer == a.computer) {
+            n += 1;
+        },
+        .computer, .fork, .network_mode, .host, .read, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
+    };
+    return n >= limits.secrets_per_computer;
+}
+
 fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.secrets, a.secret) == null) return refuse(.unknown_secret);

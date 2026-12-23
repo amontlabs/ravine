@@ -107,6 +107,20 @@ pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.I
     return false;
 }
 
+/// The refusal of a validated request that asks for more than one computer holds, given before the
+/// call reaches the log. Only a call the core has not answered yet is held to it.
+pub fn pastShare(state: *const core.State, in: *const input.Input) ?api.ErrorCode {
+    if (!isFreshRequest(state, in)) return null;
+    const call = switch (in.body) {
+        .request => |*r| &r.call,
+        .register, .driver, .clock, .observation, .extension_part => return null,
+    };
+    return switch (call.*) {
+        .secrets_attach => |*a| if (core.attachPastShare(state, a)) .table_full else null,
+        else => null,
+    };
+}
+
 pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     const r = switch (in.body) {
         .request => |*req| req,

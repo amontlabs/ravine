@@ -577,7 +577,7 @@ pub const specs = [_]Spec{
             on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached, or right after when another change of secrets is under way."),
         },
         .shape = .accepted,
-        .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input },
+        .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input, .table_full },
     },
     .{
         .action = .secrets_detach,
