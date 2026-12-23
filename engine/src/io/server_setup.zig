@@ -269,6 +269,7 @@ pub const CheckResult = struct {
     arch: []u8 = &.{},
     distro: []u8 = &.{},
     home_dir: []u8 = &.{},
+    /// The data directory of an install with the options of this check.
     data_dir: []u8 = &.{},
     kvm_ok: bool = false,
     kvm_detail: []u8 = &.{},
@@ -288,12 +289,18 @@ pub const CheckResult = struct {
     tells_running_engine: bool = true,
     /// Whether an install refuses this server as `Reason.engine_unknown`.
     engine_unknown: bool = false,
-    /// What an install says as it refuses it so, or for a drop-in that names the engine; null when it does
-    /// not, or first ends an install that was cut.
+    /// What an install says as it refuses it so, or for a drop-in that names the engine, or for its data
+    /// directory; null when it does not, or first ends an install that was cut.
     refusal: ?[]u8 = null,
-    /// Whether the engine the service starts has the data directory asked for. One that tells no
-    /// release is not known to have another.
+    /// Whether the engine the service starts has the data directory asked for, or with none asked for
+    /// one that it can keep. True when no such engine is known.
     serves_data_dir: bool = true,
+    /// The data directory of the service, when none was asked for and it is not the default one: an
+    /// install keeps it, and the server is reached by it.
+    kept_data_dir: ?[]u8 = null,
+    /// The data directory of the service, when another was asked for: an install takes the server off
+    /// it, and its computers stay there and are no longer listed.
+    left_data_dir: ?[]u8 = null,
     /// How the server's release stands to this machine's; null when it has none, or an engine runs
     /// there that does not tell its own.
     relation: ?VersionRelation = null,
@@ -318,6 +325,8 @@ pub const CheckResult = struct {
         if (self.installed_ravine_path) |s| gpa.free(s);
         if (self.root_command) |s| gpa.free(s);
         if (self.refusal) |s| gpa.free(s);
+        if (self.kept_data_dir) |s| gpa.free(s);
+        if (self.left_data_dir) |s| gpa.free(s);
         self.install_paths.deinit(gpa);
     }
 };
@@ -348,7 +357,11 @@ pub const payload_files = [_]PayloadFile{
 
 pub const InstallOptions = struct {
     ssh_target: []const u8,
+    /// The data directory that takes the place of the one the server's service has. With none given the
+    /// service keeps its own, and one that has none is given the default one.
     remote_data_dir: ?[]const u8 = null,
+    /// Whether the service keeps its own also when one is given, which is then for a server that has none.
+    keeps_data: bool = false,
     version: []const u8,
     bundle_dir: []const u8,
     /// The wire protocols this machine speaks: they and `version` judge what the server has.
@@ -386,6 +399,9 @@ pub const unfinished_detail = "the server stopped answering before it said how t
 const engine_unknown_stopped_detail = "Which release ravine-engine.service starts on this server could not be read, so nothing was installed. If it is older than {s}, remove ~/.config/systemd/user/ravine-engine.service there, then run this again. The computers and their data are kept.";
 const engine_unknown_detail = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed. If it is older than {s}, stop it there with systemctl --user stop ravine-engine.service, then run this again.";
 
+/// The detail of one refused over the data directory of the service, which no command can be given.
+const data_unusable_detail = "The data folder of ravine-engine.service on this server is {s}, and Ravine can use only an absolute path of letters, digits, ., _, - and /. Nothing was installed. Give the data folder to use instead, then run this again: the computers of that one stay on disk and are no longer listed.";
+
 /// What follows the path of a drop-in that has the service start an engine of its own.
 const drop_in_detail = " on this server names the engine that ravine-engine.service starts, so a new release would not run there. Nothing was installed. Take its ExecStart out, run systemctl --user daemon-reload there, then run this again.";
 
@@ -405,8 +421,8 @@ pub const InstallOutcome = enum {
 pub const Reason = enum {
     /// The server has a newer release than this one: nothing was installed.
     newer_installed,
-    /// Which release the service starts there cannot be read, or a drop-in names its engine: nothing was
-    /// installed.
+    /// Which release the service starts there cannot be read, a drop-in names its engine, or its data
+    /// directory is one that no command can be given: nothing was installed.
     engine_unknown,
     /// The server has another release than the one seen before the files were sent: nothing was
     /// installed.
@@ -501,6 +517,9 @@ pub const InstallResult = struct {
     outcome: InstallOutcome,
     remote_ravine_path: ?[]u8 = null,
     remote_data_dir: ?[]u8 = null,
+    /// The data directory that the service had before and keeps, by which the server is reached: empty
+    /// for the default one. Null when it had none, or the one asked for took its place.
+    kept_data_dir: ?[]u8 = null,
     failed_file: ?[]u8 = null,
     journal_command: ?[]u8 = null,
     detail: ?[]u8 = null,
@@ -512,6 +531,7 @@ pub const InstallResult = struct {
         if (self.found_version) |s| gpa.free(s);
         if (self.remote_ravine_path) |s| gpa.free(s);
         if (self.remote_data_dir) |s| gpa.free(s);
+        if (self.kept_data_dir) |s| gpa.free(s);
         if (self.failed_file) |s| gpa.free(s);
         if (self.journal_command) |s| gpa.free(s);
         if (self.detail) |s| gpa.free(s);
@@ -679,16 +699,28 @@ const release_lib: []const u8 =
     \\  one_place() {
     \\    [ "$1" = "$2" ] || [ "$(readlink -f "$1" 2>/dev/null || printf 1)" = "$(readlink -f "$2" 2>/dev/null || printf 2)" ]
     \\  }
-    \\  # Leaves in ITS_DATA the data directory of the engine the service starts, and in SAME_DATA whether
-    \\  # it is $1. A service that tells no release has none that is known.
+    \\  # Leaves in ITS_DATA the data directory of the engine the service starts: the one its unit names, and
+    \\  # else the default one. KNOWN is whether it starts one that is known here, though its files can be
+    \\  # gone: OWN_DATA is then that directory when it is not the default one, and SAME_DATA whether it is $1.
     \\  see_data() {
-    \\    ITS_DATA=$(show_service -p ExecStart --value)
+    \\    ITS_DATA=$(show_service -p ExecStart -p Environment --value)
+    \\    KNOWN=no
+    \\    if [ -n "$SERVED_PATH" ]; then KNOWN=yes; fi
+    \\    case "$ITS_DATA" in *"/ravine-engine ; argv[]="*) KNOWN=yes ;; esac
+    \\    DEFAULT_DATA="${HOME%/}/.local/share/ravine"
+    \\    # A path with a space in it is read whole: cut there, it would be another directory.
     \\    case "$ITS_DATA" in
-    \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%[ \;]*} ;;
-    \\      *) ITS_DATA="${HOME%/}/.local/share/ravine" ;;
+    \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%" --"*}; ITS_DATA=${ITS_DATA%%" ; "*} ;;
+    \\      *'"RAVINE_DATA=/'*) ITS_DATA=${ITS_DATA#*RAVINE_DATA=}; ITS_DATA=${ITS_DATA%%'"'*} ;;
+    \\      *RAVINE_DATA=/*) ITS_DATA=${ITS_DATA#*RAVINE_DATA=}; ITS_DATA=${ITS_DATA%%" "*}; ITS_DATA=${ITS_DATA%%"$NL"*} ;;
+    \\      *) ITS_DATA="$DEFAULT_DATA" ;;
     \\    esac
+    \\    OWN_DATA=""
     \\    SAME_DATA=yes
-    \\    if [ -n "$SERVED" ] && ! one_place "$ITS_DATA" "$1"; then SAME_DATA=no; fi
+    \\    if [ "$KNOWN" = yes ]; then
+    \\      if ! one_place "$ITS_DATA" "$DEFAULT_DATA"; then OWN_DATA="$ITS_DATA"; fi
+    \\      if [ -n "$1" ] && ! one_place "$ITS_DATA" "$1"; then SAME_DATA=no; fi
+    \\    fi
     \\  }
     \\  # Leaves in FOUND_PATH the first `ravine` in the path, and in FOUND what it says of its release.
     \\  see_found() {
@@ -739,8 +771,15 @@ pub const check_script: []const u8 =
     \\    ver=$(sw_vers -productVersion 2>/dev/null || true)
     \\    if [ -n "$ver" ]; then distro="macOS $ver"; fi
     \\  fi
+    \\  see_found
+    \\  see_served
+    \\  see_data "$DATA_ARG"
+    \\  see_drop_in
+    \\  # With none asked for it is the one an install keeps.
     \\  if [ -n "$DATA_ARG" ]; then
     \\    data_dir="$DATA_ARG"
+    \\  elif [ -n "$OWN_DATA" ]; then
+    \\    data_dir="$OWN_DATA"
     \\  elif [ "$os" = "Darwin" ]; then
     \\    data_dir="$HOME/Library/Application Support/Ravine"
     \\  else
@@ -835,10 +874,6 @@ pub const check_script: []const u8 =
     \\      fi
     \\    fi
     \\  fi
-    \\  see_found
-    \\  see_served
-    \\  see_data "$data_dir"
-    \\  see_drop_in
     \\  service_active="no"
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    if systemctl --user is-active --quiet ravine-engine.service 2>/dev/null; then
@@ -875,6 +910,7 @@ pub const check_script: []const u8 =
     \\  printf 'served_path=%s\n' "$(printf '%s\n' "$SERVED_AT" | one_line 4000)"
     \\  printf 'served_version=%s\n' "$SERVED"
     \\  printf 'same_data=%s\n' "$SAME_DATA"
+    \\  printf 'own_data=%s\n' "$OWN_DATA"
     \\  printf 'drop_in=%s\n' "$(printf '%s\n' "$DROP_IN" | one_line 1000)"
     \\  printf 'service_active=%s\n' "$service_active"
     \\  printf 'lib_exists=%s\n' "$lib_exists"
@@ -1356,9 +1392,24 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # any mark, and the unit in place, when systemd does not do as asked: the engine of that unit may
     \\  # have answered since it was cut, and then nothing older may take its place.
     \\  WAITED=""
+    \\  # Whether the unit in place is the one from before.
+    \\  is_before() { same "$UNIT" "$KEPT/unit" || { [ -e "$KEPT/elsewhere" ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; }; }
+    \\  # Whether the engine of the new unit runs all the same. Systemd can still have had that unit, and then
+    \\  # whatever starts the service, which need be no install, starts it: it may have answered. The unit in
+    \\  # place is read first, so that nothing starts the new one once this has looked.
+    \\  new_one_runs() {
+    \\    if ! is_before || ! service daemon-reload >/dev/null 2>&1; then return 1; fi
+    \\    named_by "$KEPT/unit"
+    \\    FORMER="$NAMED"
+    \\    named_by "$KEPT/tried"
+    \\    see_main
+    \\    whose "$LIB/$NAMED/ravine-engine"
+    \\    if [ "$ITS" != yes ] || [ "$NAMED" = "$FORMER" ]; then return 1; fi
+    \\    true 2>/dev/null >"$KEPT/started" || true
+    \\  }
     \\  settle() {
     \\    WENT=""
-    \\    if same "$UNIT" "$KEPT/tried"; then
+    \\    if same "$UNIT" "$KEPT/tried" || new_one_runs; then
     \\      # It may have been cut before its unit was on the disk, or its link was there.
     \\      flush "$UNIT"
     \\      place tried tried-link || stop "the link to the programs could not be written, so the install that was cut on this server could not be ended"
@@ -1374,7 +1425,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\        refused) systemd_failed "$STEP" "$RELEASE" ;;
     \\        *) go_back restart ;;
     \\      esac
-    \\    elif same "$UNIT" "$KEPT/unit" || { [ -e "$KEPT/elsewhere" ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; }; then
+    \\    elif is_before; then
     \\      go_back look
     \\    else
     \\      # An uninstall, or somebody, took its unit away.
@@ -1386,7 +1437,10 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    fi
     \\  }
     \\  VER="$1"
-    \\  DATA_ARG="${2:-}"
+    \\  # The data directory that takes the place of the one the service has, or with `keep` after it only of
+    \\  # none.
+    \\  DATA_ASKED="${2:-}"
+    \\  KEEP="${3:-}"
     \\  if [ -z "$VER" ]; then refuse missing_args "The release to install was not named, so nothing was changed. Run this again."; fi
     \\  # What an install cannot do without is asked for before it makes anything.
     \\  no_flock() {
@@ -1413,7 +1467,21 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    stop "~/.local/lib/ravine could not be written on this server, so nothing was installed. Look there for what is at that place, and for whether this user may write there. Then run this again."
     \\  }
     \\  WHY=$(mkdir -p "$LIB" 2>&1) || cannot_write
-    \\  DATA_DIR="${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
+    \\  # Leaves in DATA_ARG the data directory that the new unit names, nothing for the default one, and in
+    \\  # DATA_DIR where it is. The computers of the one the service has are listed by an engine on it alone,
+    \\  # so it stays unless another was asked for.
+    \\  KEPT_DATA=no
+    \\  choose_data() {
+    \\    DATA_ARG="$DATA_ASKED"
+    \\    if [ -z "$DATA_ASKED" ] || [ "$KEEP" = keep ]; then
+    \\      see_served 9>&-
+    \\      see_data "" 9>&-
+    \\      KEPT_DATA="$KNOWN"
+    \\      if [ "$KNOWN" = yes ]; then DATA_ARG="$OWN_DATA"; fi
+    \\    fi
+    \\    DATA_DIR="${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
+    \\  }
+    \\  choose_data
     \\  look "$DATA_DIR"
     \\  # An install that was cut between its two renames left the version it was to replace under
     \\  # another name.
@@ -1459,7 +1527,6 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    if passes "$UNIT_REAL"; then stop "the way to the data directory goes through $UNIT, which an install replaces"; fi
     \\  }
     \\  check_data
-    \\  printf 'HOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\  # An install that was cut is settled first, and the server judged by what it has then. While
     \\  # another one runs its mark is there too, and it has the lock.
     \\  if [ -d "$KEPT" ]; then
@@ -1471,7 +1538,12 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\      trap - HUP PIPE
     \\    fi
     \\    exec 9>&-
+    \\    # The service can be another one now, with a data directory of its own.
+    \\    choose_data
+    \\    check_data
     \\  fi
+    \\  printf 'HOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
+    \\  if [ "$KEPT_DATA" = yes ]; then printf 'RAVINE_OWN_DATA %s\n' "$DATA_ARG"; fi
     \\  see
     \\  WAS="$SERVED|$ITS_DATA"
     \\  WAS_FOUND="$FOUND"
@@ -1921,8 +1993,8 @@ pub fn checkServer(gpa: std.mem.Allocator, opts: CheckOptions) CheckError!CheckR
 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
-    var words: [5][]const u8 = undefined;
-    const ran = try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir), .{
+    var words: [script_words_max][]const u8 = undefined;
+    const ran = try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir, false), .{
         .connect_timeout_s = opts.connect_timeout_s,
         .input = check_script,
         .stdout_max = output_max,
@@ -1939,11 +2011,13 @@ pub fn checkServer(gpa: std.mem.Allocator, opts: CheckOptions) CheckError!CheckR
     return res;
 }
 
+const script_words_max = 6;
+
 /// The command that runs a script given on its standard input with the arguments given.
-fn scriptCommand(buf: *[5][]const u8, version: ?[]const u8, data_dir: ?[]const u8) []const []const u8 {
+fn scriptCommand(buf: *[script_words_max][]const u8, version: ?[]const u8, data_dir: ?[]const u8, keeps_data: bool) []const []const u8 {
     buf[0..3].* = .{ "sh", "-s", "--" };
     var n: usize = 3;
-    for ([_]?[]const u8{ version, data_dir }) |given| {
+    for ([_]?[]const u8{ version, data_dir, if (keeps_data and data_dir != null) "keep" else null }) |given| {
         buf[n] = given orelse continue;
         n += 1;
     }
@@ -1966,6 +2040,7 @@ const CheckSaid = struct {
     served_path: []const u8 = "",
     served_version: []const u8 = "",
     same_data: []const u8 = "",
+    own_data: []const u8 = "",
     drop_in: []const u8 = "",
     service_active: []const u8 = "",
     lib_exists: []const u8 = "",
@@ -2016,6 +2091,17 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     const ravine_path = if (of_served or said.ravine_path.len == 0) said.served_path else said.ravine_path;
     if (ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, ravine_path);
     res.serves_data_dir = !is(u8, said.same_data, "no");
+    var data_unusable = false;
+    if (opts.remote_data_dir == null and said.own_data.len > 0) {
+        data_unusable = !hosts.validRemoteData(said.own_data);
+        res.serves_data_dir = !data_unusable;
+        if (!data_unusable) res.kept_data_dir = try gpa.dupe(u8, said.own_data);
+    } else if (!res.serves_data_dir) {
+        res.left_data_dir = if (said.own_data.len > 0)
+            try gpa.dupe(u8, said.own_data)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/.local/share/ravine", .{std.mem.trimEnd(u8, said.home, "/")});
+    }
     res.tells_running_engine = res.platform != .linux or seen.served != null;
     res.relation = judged.relation();
     res.engine_unknown = judged == .hidden;
@@ -2050,11 +2136,13 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
         res.refusal = try std.fmt.allocPrint(gpa, "The file {s}{s}", .{ said.drop_in, drop_in_detail });
     } else if (res.engine_unknown and !res.cut_install) {
         res.refusal = try unknownDetail(gpa, res.service_active, opts.local_version);
+    } else if (data_unusable and !res.cut_install) {
+        res.refusal = try std.fmt.allocPrint(gpa, data_unusable_detail, .{said.own_data});
     }
     if (res.cut_install and (res.outcome == .installed or res.outcome == .newer_installed)) res.outcome = .older_installed;
     // Turning virtualization on is done where the server is set up, by no command run on it.
     if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {
-        res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
+        res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir orelse res.kept_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
     }
 }
 
@@ -2237,8 +2325,8 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
-    var words: [5][]const u8 = undefined;
-    const session = remote.spawn(ssh_z, opts.ssh_target, scriptCommand(&words, opts.version, opts.remote_data_dir), opts.connect_timeout_s) catch |err| switch (err) {
+    var words: [script_words_max][]const u8 = undefined;
+    const session = remote.spawn(ssh_z, opts.ssh_target, scriptCommand(&words, opts.version, opts.remote_data_dir, opts.keeps_data), opts.connect_timeout_s) catch |err| switch (err) {
         error.BadWord => return error.InvalidTarget,
         error.SpawnFailed => return .{ .outcome = .unreachable_host },
     };
@@ -2287,6 +2375,8 @@ const Push = struct {
     mismatch: ?[]u8 = null,
     home: ?[]u8 = null,
     data: ?[]u8 = null,
+    /// The data directory of the service, which this install keeps: empty for the default one.
+    own_data: ?[]u8 = null,
     detail: ?[]u8 = null,
     /// What the script saw last of the releases there, and where the `ravine` of the engine is that the
     /// service starts.
@@ -2294,7 +2384,7 @@ const Push = struct {
     at: ?[]u8 = null,
 
     fn deinit(self: *Push) void {
-        for ([_]?[]u8{ self.mismatch, self.home, self.data, self.detail, self.seen, self.at }) |text| {
+        for ([_]?[]u8{ self.mismatch, self.home, self.data, self.own_data, self.detail, self.seen, self.at }) |text| {
             if (text) |s| self.gpa.free(s);
         }
     }
@@ -2311,7 +2401,7 @@ const Push = struct {
         self.send(install_script);
         self.ready = try self.reaches("RAVINE_READY");
         if (self.ready) {
-            if (self.settledBySight()) {
+            if (try self.settledBySight()) {
                 // The script ends as nothing comes, and what it says of that is of no use.
                 _ = c.shutdown(self.fd, c.SHUT.WR);
                 return self.within(@min(limits.finish_ms, end_ms));
@@ -2336,19 +2426,36 @@ const Push = struct {
     }
 
     /// Judges what the script saw. True when that ends the install: the server has a release that is
-    /// not replaced, or runs this one already, with the data directory asked for.
-    fn settledBySight(self: *Push) bool {
+    /// not replaced, or runs this one already, with the data directory asked for, or keeps one that
+    /// cannot be used.
+    fn settledBySight(self: *Push) error{OutOfMemory}!bool {
         const seen = self.lastSeen() orelse return false;
         switch (judge(seen.releases, self.mine())) {
-            .newer => self.reason = .newer_installed,
-            .hidden => self.reason = .engine_unknown,
-            .same => {
+            .newer => {
+                const found = seen.releases.shown(.newer).?.version;
+                self.refuse(.newer_installed, try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version }));
+            },
+            .hidden => self.refuse(.engine_unknown, try unknownDetail(self.gpa, seen.releases.active, self.opts.version)),
+            .none, .older, .same => |judged| {
+                if (self.own_data) |dir| if (dir.len > 0 and !hosts.validRemoteData(dir)) {
+                    self.refuse(.engine_unknown, try std.fmt.allocPrint(self.gpa, data_unusable_detail, .{dir}));
+                    return true;
+                };
+                if (judged != .same) return false;
                 if (self.opts.replace_same or !seen.settled or !seen.answers or !seen.asked_data) return false;
                 self.there = true;
             },
-            .none, .older => return false,
         }
         return true;
+    }
+
+    /// Why nothing is installed, and the sentence that says it, which this takes over: one is never set
+    /// without the other, or the words of one reason would be said for another. Without a sentence it is
+    /// `Reason.sentence`.
+    fn refuse(self: *Push, reason: Reason, detail: ?[]u8) void {
+        if (self.detail) |old| self.gpa.free(old);
+        self.reason = reason;
+        self.detail = detail;
     }
 
     fn mine(self: *const Push) Release {
@@ -2447,10 +2554,8 @@ const Push = struct {
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
                 // It is what a second look found, after the one this machine judged.
-                .changed_meanwhile => if (self.looks > 1) {
-                    self.reason = reason;
-                },
-                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
+                .changed_meanwhile => if (self.looks > 1) self.refuse(reason, null),
+                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.refuse(reason, null),
                 // This machine finds these, and not the script.
                 .newer_installed, .unfinished, .putting_back => {},
             };
@@ -2460,6 +2565,7 @@ const Push = struct {
             .{ mismatch_prefix, &self.mismatch },
             .{ "HOME=", &self.home },
             .{ "DATA=", &self.data },
+            .{ "RAVINE_OWN_DATA ", &self.own_data },
             .{ error_prefix, &self.detail },
             .{ "RAVINE_SEEN ", &self.seen },
             .{ "RAVINE_AT ", &self.at },
@@ -2521,7 +2627,7 @@ const Push = struct {
         };
         // Another Mac was faster. What it put there is judged as what was there before.
         if (self.reason == .changed_meanwhile) {
-            _ = self.settledBySight();
+            _ = try self.settledBySight();
             if (self.there) self.reason = null;
         }
         var res: InstallResult = .{ .outcome = if (self.there)
@@ -2541,6 +2647,7 @@ const Push = struct {
         else
             .failed };
         errdefer res.deinit(self.gpa);
+        res.kept_data_dir = handOver(&self.own_data);
         switch (res.outcome) {
             .hash_mismatch => {
                 res.failed_file = handOver(&self.mismatch);
@@ -2563,21 +2670,9 @@ const Push = struct {
             },
             .unreachable_host, .failed => {
                 res.reason = self.reason;
-                if (self.reason) |reason| switch (reason) {
-                    .newer_installed => {
-                        const seen = self.lastSeen().?.releases;
-                        const found = seen.shown(.newer).?.version;
-                        res.found_version = try self.gpa.dupe(u8, found);
-                        res.detail = try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version });
-                        return res;
-                    },
-                    // Without a sentence of the script's it is what this machine found.
-                    .engine_unknown => if (self.detail == null and self.lastSeen() != null) {
-                        res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
-                        return res;
-                    },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => {},
-                };
+                if (self.reason == .newer_installed) {
+                    res.found_version = try self.gpa.dupe(u8, self.lastSeen().?.releases.shown(.newer).?.version);
+                }
                 res.detail = handOver(&self.detail);
                 if (res.detail == null) {
                     if (self.reason) |reason| {
@@ -2668,8 +2763,8 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
 
-    var words: [5][]const u8 = undefined;
-    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir), .{
+    var words: [script_words_max][]const u8 = undefined;
+    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir, false), .{
         .connect_timeout_s = opts.connect_timeout_s,
         .total_timeout_ms = opts.limit_ms,
         .input = uninstall_script,
@@ -3332,6 +3427,7 @@ const fake_systemd =
     \\        FragmentPath) if [ -f "$UNIT" ]; then echo "$UNIT"; fi ;;
     \\        DropInPaths) echo "$UNIT.d"/*.conf | grep -v '[*]' ;;
     \\        MainPID) echo "MainPID=$(cat "$T/main" 2>/dev/null || echo 0)" ;;
+    \\        Environment) sed -n 's/^Environment=//p' "$T/loaded" 2>/dev/null ;;
     \\        ExecStart) if [ -n "$RUNS" ]; then echo "{{ path=${{RUNS%% *}} ; argv[]=$RUNS ; ignore_errors=no ; start_time=[n/a] ; pid=0 }}"; fi ;;
     \\      esac
     \\    done
@@ -4317,6 +4413,149 @@ test "an install is done only with the data directory it was asked for" {
     }
 }
 
+test "an install that is given no data directory keeps the one the service has" {
+    // `@` stands for the home. An update names the directory the server was registered with, which another
+    // Mac may have changed since.
+    const Row = struct { version: []const u8 = "0.1.4", unit: []const u8, stopped: bool = false, gone: bool = false, update: ?[]const u8 = null, keeps: []const u8, ours: bool = true };
+    const rows = [_]Row{
+        .{ .unit = "--data @/srv --helper x", .keeps = "@/srv" },
+        .{ .unit = "--driver helper --data @/srv", .keeps = "@/srv" },
+        .{ .unit = "--data @/srv", .stopped = true, .keeps = "@/srv" },
+        // Its files are gone: the computers are where its unit says.
+        .{ .unit = "--data @/srv", .stopped = true, .gone = true, .keeps = "@/srv" },
+        .{ .unit = "--driver helper\nEnvironment=RAVINE_DATA=@/srv LANG=C", .keeps = "@/srv" },
+        .{ .unit = "--driver helper\nEnvironment=\"RAVINE_DATA=@/srv\" LANG=C", .keeps = "@/srv" },
+        .{ .version = "0.2.0", .unit = "--data @/srv", .keeps = "@/srv", .ours = false },
+        .{ .version = "0.2.0", .unit = "--data @/srv", .stopped = true, .keeps = "@/srv" },
+        .{ .unit = "--data @/srv", .update = "@/registered", .keeps = "@/srv" },
+        .{ .unit = "--driver helper", .update = "@/registered", .keeps = "@/" ++ data_path },
+        .{ .unit = "--driver helper", .keeps = "@/" ++ data_path },
+    };
+    try testdir.runCasesParallel(rows.len, {}, struct {
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) !void {
+            const row = rows[idx];
+            errdefer std.debug.print("has {s} by {s}, stopped: {}, an update: {?s}\n", .{ row.version, row.unit, row.stopped, row.update });
+            var rig: Rig = undefined;
+            try rig.make();
+            defer rig.remove();
+            try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+            for ([_][]const u8{ "srv", "registered" }) |dir| try rig.mkdirs(dir);
+            var unit_buf: [1024]u8 = undefined;
+            const unit = try serveIn(&rig, &unit_buf, row.version, row.unit, row.stopped);
+            if (row.gone) try rig.shell("rm -r \"$HOME/" ++ lib_path ++ "\"", .{});
+            var keeps_buf: [sys.path_max]u8 = undefined;
+            const keeps = try atHome(&keeps_buf, &rig, row.keeps);
+            var asked_buf: [sys.path_max]u8 = undefined;
+            const asked = try atHome(&asked_buf, &rig, row.update orelse "@/registered");
+            const is_default = std.mem.endsWith(u8, row.keeps, data_path);
+
+            // The check says the same of it, and what another one asked for would leave behind.
+            for ([_]?[]const u8{ null, asked }) |dir| {
+                var check = try checkServer(gpa, .{ .ssh_target = "me@gpu-box", .remote_data_dir = dir, .local_version = "0.2.0", .local_protocol = 9, .ssh_path = rig.ssh });
+                defer check.deinit(gpa);
+                try testing.expectEqualStrings(dir orelse keeps, check.data_dir);
+                try testing.expectEqual(dir == null, check.serves_data_dir);
+                if (dir != null) try testing.expectEqualStrings(keeps, check.left_data_dir.?) else try testing.expectEqual(null, check.left_data_dir);
+                if (dir == null and !is_default) try testing.expectEqualStrings(keeps, check.kept_data_dir.?) else try testing.expectEqual(null, check.kept_data_dir);
+            }
+
+            var res = try installServer(gpa, .{
+                .ssh_target = "me@gpu-box",
+                .remote_data_dir = if (row.update != null) asked else null,
+                .keeps_data = row.update != null,
+                .version = "0.2.0",
+                .local_protocol = 9,
+                .bundle_dir = rig.bundle,
+                .ssh_path = rig.ssh,
+            });
+            defer res.deinit(gpa);
+            try testing.expectEqual(null, res.reason);
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            try testing.expectEqualStrings(keeps, res.remote_data_dir.?);
+            try testing.expectEqualStrings(if (is_default) "" else keeps, res.kept_data_dir.?);
+            const systemctl = try rig.log("systemctl.log");
+            defer testing.allocator.free(systemctl);
+            try testing.expectEqual(row.ours, std.mem.indexOf(u8, systemctl, "restart") != null);
+            const now = try readHome(&rig, unit_path);
+            defer testing.allocator.free(now);
+            if (!row.ours) return testing.expectEqualStrings(unit, now);
+            var line_buf: [1024]u8 = undefined;
+            const names = std.mem.indexOf(u8, now, try std.fmt.bufPrint(&line_buf, " --data {s} ", .{keeps})) != null;
+            try testing.expectEqual(!is_default, names);
+            try testing.expectEqual(!is_default, std.mem.indexOf(u8, now, "--data ") != null);
+            const base = try std.fmt.bufPrint(&line_buf, "--base-disk {s}/base/disk.raw\n", .{if (is_default) "%h/" ++ data_path else keeps});
+            try testing.expect(std.mem.indexOf(u8, now, base) != null);
+        }
+    }.run);
+}
+
+test "a data directory of the service that no command can be given is told, and nothing is installed" {
+    const gpa = testing.allocator;
+    for ([_]struct { version: []const u8, unit: []const u8, dir: []const u8 }{
+        .{ .version = "0.1.4", .unit = "--data @/my data --helper x", .dir = "@/my data" },
+        // This very release is not said to be there: it could not be reached.
+        .{ .version = "0.2.0", .unit = "--driver helper\nEnvironment=\"RAVINE_DATA=@/my data\" LANG=C", .dir = "@/my data" },
+    }) |row| {
+        errdefer std.debug.print("has {s} by {s}\n", .{ row.version, row.unit });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        var unit_buf: [1024]u8 = undefined;
+        const unit = try serveIn(&rig, &unit_buf, row.version, row.unit, false);
+        var check = try rig.check(gpa);
+        defer check.deinit(gpa);
+        try testing.expect(!check.serves_data_dir and check.kept_data_dir == null);
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(Reason.engine_unknown, res.reason.?);
+        try testing.expectEqualStrings(check.refusal.?, res.detail.?);
+        var dir_buf: [sys.path_max]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, res.detail.?, try atHome(&dir_buf, &rig, row.dir)) != null);
+        try rig.expectFile(unit_path, unit);
+        const systemctl = try rig.log("systemctl.log");
+        defer gpa.free(systemctl);
+        try testing.expect(std.mem.indexOf(u8, systemctl, "restart") == null);
+
+        // Another one that is asked for takes its place.
+        var asked_buf: [sys.path_max]u8 = undefined;
+        const asked = try atHome(&asked_buf, &rig, "@/asked");
+        var moved = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .remote_data_dir = asked, .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
+        defer moved.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.ok, moved.outcome);
+        try testing.expectEqualStrings(asked, moved.remote_data_dir.?);
+        try testing.expectEqual(null, moved.kept_data_dir);
+    }
+}
+
+/// Has the service of `rig` be an install's of the release `version`, whose engine is started with `words`,
+/// and returns its unit, in `buf`. Nothing is in the log of systemctl then.
+fn serveIn(rig: *const Rig, buf: []u8, version: []const u8, words: []const u8, stopped: bool) ![]const u8 {
+    try rig.serveRelease(version, true);
+    var unit: std.Io.Writer = .fixed(buf);
+    try unit.print("[Service]\nExecStart=%h/" ++ lib_path ++ "/{s}/ravine-engine ", .{version});
+    try writeAt(&unit, rig.home, words);
+    try unit.writeAll("\n");
+    try rig.write(".config/systemd/user", "ravine-engine.service", unit.buffered());
+    try rig.shell("systemctl --user daemon-reload; if ! {}; then systemctl --user restart ravine-engine.service; fi; rm '{s}/systemctl.log'", .{ stopped, rig.td.path() });
+    return unit.buffered();
+}
+
+/// `text`, in `buf`, with the home of `rig` for each `@`.
+fn atHome(buf: []u8, rig: *const Rig, text: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try writeAt(&w, rig.home, text);
+    return w.buffered();
+}
+
+/// Writes `text`, with `home` for each `@`.
+fn writeAt(w: *std.Io.Writer, home: []const u8, text: []const u8) !void {
+    var rest = std.mem.splitScalar(u8, text, '@');
+    try w.writeAll(rest.first());
+    while (rest.next()) |after| try w.print("{s}{s}", .{ home, after });
+}
+
 test "a server that has the release already is reached by the `ravine` of the engine that runs" {
     const gpa = testing.allocator;
     for ([_]bool{ false, true }) |linked| {
@@ -4831,6 +5070,44 @@ test "an install that was cut stays as it is while systemd refuses to settle it"
         var next = try rig.install(gpa);
         defer next.deinit(gpa);
         try testing.expectEqual(InstallOutcome.ok, next.outcome);
+        try rig.expectNone(kept_path);
+    }
+}
+
+test "an engine that something else than an install started is not set back by the next one" {
+    const gpa = testing.allocator;
+    for ([_]struct { version: []const u8, reason: ?Reason = null }{
+        .{ .version = "0.2.0" },
+        .{ .version = "0.1.4", .reason = .newer_installed },
+    }) |row| {
+        errdefer std.debug.print("the next one is of {s}\n", .{row.version});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        // Systemd goes silent once it read the new unit. The one from before is put back, unread.
+        try rig.onSystemctl("if [ \"$2\" = enable ]; then : > \"$T/silent\"; fi\nif [ -e \"$T/silent\" ]; then exit 1; fi\n");
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(Reason.systemd_failed, res.reason.?);
+        try rig.expectFile(unit_path, unit);
+        try rig.onSystemctl("");
+        try rig.shell("systemctl --user restart ravine-engine.service; cp '{0s}/main' '{0s}/started-by-hand'", .{rig.td.path()});
+        var runs_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+
+        try rig.bundleOf(row.version);
+        var next = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = row.version, .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
+        defer next.deinit(gpa);
+        try testing.expectEqual(row.reason, next.reason);
+        try testing.expectEqual(if (row.reason == null) InstallOutcome.ok else .failed, next.outcome);
+        // It is the very engine that was started then, and what the machine starts next.
+        try rig.shell("cmp '{0s}/main' '{0s}/started-by-hand'", .{rig.td.path()});
+        try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+        var named_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try unitNames(&rig, &named_buf));
         try rig.expectNone(kept_path);
     }
 }
@@ -6479,6 +6756,12 @@ test "a reason is told in a sentence though the connection was cut before the se
         // It was, and something else was cut.
         .{ .body = "printf 'RAVINE_STEP\\nRAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "'", .reason = null, .outcome = .unreachable_host },
         .{ .body = sent ++ "printf 'RAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "RAVINE_PHASE service\\n'", .reason = .unfinished, .outcome = .unfinished, .says = unfinished_detail },
+        // The second look finds what this machine refuses for another reason than the script, whose
+        // sentence is of its own.
+        .{ .body = sent ++ "printf 'RAVINE_SEEN yes|yes|no|yes||\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR Another Mac.\\n'", .reason = .engine_unknown, .says = "ravine-engine.service runs on this server, and which release it starts could not be read" },
+        .{ .body = sent ++ "printf 'RAVINE_SEEN yes|yes|yes|yes|ravine 0.3.0, protocol 9|\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR Another Mac.\\n'", .reason = .newer_installed, .says = "the server runs a newer Ravine (0.3.0) than this machine (0.2.0)" },
+        // A sentence before a reason is of none, or of another.
+        .{ .body = sent ++ "printf 'RAVINE_ERR Another.\\nRAVINE_WHY busy\\n'", .reason = .busy, .says = "Another install or uninstall is still finishing on this server." },
         // A reason this machine does not know keeps the sentence that came with it.
         .{ .body = sent ++ "printf 'RAVINE_SERVICE_FAILED\\nRAVINE_WHY of_later\\nRAVINE_ERR It is Monday.\\n'", .reason = null, .outcome = .service_start_failed, .says = "It is Monday." },
     };

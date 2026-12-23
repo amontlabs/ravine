@@ -654,18 +654,24 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * service tells none; "tells_running_engine" is false in that last case, and what is installed is
  * then no ground to update the server. "installed_ravine_path" is where the ravine of that release
  * is. "engine_unknown" is true when that release cannot be read, of an engine that runs or of one
- * that says something else of itself: an install then refuses. "serves_data_dir" is false when the service's engine has another data directory than
- * remote_data_dir, or than the default when that is empty: a server that is "installed" does not then
- * run what is asked for, and an install has it do so. "relation" is "older", "same" or "newer" than this library,
+ * that says something else of itself: an install then refuses.
+ * An install with an empty remote_data_dir keeps the data directory the service has: "data_dir" is
+ * that one, and "kept_data_dir" too, or null when it is the default one or there is none. With one
+ * given the service is taken off its own, which is "left_data_dir", null when it is the same:
+ * "serves_data_dir" is then false, and a server that is "installed" does not run what is asked for
+ * until an install. It is false too when the service has a data directory that no command can be given,
+ * which an install refuses. "relation" is "older", "same" or "newer" than this library,
  * or null when nothing is installed or the engine that runs tells no release. "cut_install" is true
  * when an install was cut there: the next one ends it, or puts back what ran before, and until then a
  * server that is "installed" or "newer_installed" is said to be "older_installed".
  *
  * ravine_server_install installs nothing over a newer release, judged before the files are sent and
  * once more before they are put in place. "outcome" is "ok" also when the server runs this release
- * already, with remote_data_dir. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
+ * already, with remote_data_dir. "kept_data_dir" is the data directory the service had and keeps, as none
+ * was given: "" for the default one, null when it had none. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
  * it: "newer_installed" ("found_version" is that release), "engine_unknown" (which release
- * the service starts cannot be read, or a drop-in names its engine), "changed_meanwhile" (the server has another release than before the files were sent),
+ * the service starts cannot be read, a drop-in names its engine, or its data directory is one that no
+ * command can be given), "changed_meanwhile" (the server has another release than before the files were sent),
  * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
  * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
  * "file_in_way" (something no install made is at ~/.local/bin/ravine), "disk_full", "tar_failed" (the files did not
