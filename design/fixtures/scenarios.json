@@ -337,7 +337,7 @@
       ],
       "localName": "This Mac",
       "sshCopy": { "computer": "api", "command": "ssh api.devbox" },
-      "growStore": "ssh -t me@devbox ravine store grow",
+      "growStore": "ssh -t me@devbox 'sudo \"$HOME/.local/bin/ravine\" store grow SIZE_IN_GIB --data \"$HOME/.local/share/ravine\"'",
       "rootDisclosure": "Root on devbox can read these secrets.",
       "versions": { "local": "0.2.0", "localProtocol": 9, "remote": "0.2.0", "remoteProtocol": 9, "older": "0.1.4", "olderProtocol": 8, "newer": "0.3.0", "newerProtocol": 10 },
       "views": [

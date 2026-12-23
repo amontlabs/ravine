@@ -1166,6 +1166,17 @@ fn caseCheckpointAndFork(slot: usize) !void {
     for (token[0..16]) |ch| try testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch));
     // A fork never lands over a disk that is there.
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest } }));
+    // Nobody followed the log of this disk: the fork's first start has to know, and one of a disk whose log
+    // was followed has nothing to.
+    var place_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&place_buf, "{s}/journal.place", .{dest})));
+    try sys.writeFileAtomic(w.dir(), "journal.place", "nobody\n");
+    var doubted_buf: sys.PathBuf = undefined;
+    const doubted = try sys.pathZ(&doubted_buf, "{s}/computers/c-00000000000f0e03", .{w.data()});
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = doubted, .fork_id = 6 } }));
+    const unfollowed = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&place_buf, "{s}/journal.place", .{doubted}), 4096);
+    defer testing.allocator.free(unfollowed);
+    try testing.expectEqualStrings(storage.journal_place.forked_unfollowed, unfollowed);
     // A checkpoint that was never taken forks nothing.
     var dest2_buf: sys.PathBuf = undefined;
     const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-00000000000f0e02", .{w.data()});
@@ -3680,14 +3691,24 @@ fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     try expectDiskUnread(&run);
+    // Whatever the guest writes meanwhile, nobody follows.
+    try expectPlace(&w, "nobody\n");
     try run.stop();
 }
 
+fn expectPlace(w: *const World, want: []const u8) !void {
+    var pb: sys.PathBuf = undefined;
+    const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.journal_place }), 4096);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings(want, kept);
+}
+
 /// The next start of a computer whose log waits says a gap only when root moved the journal meanwhile:
-/// nobody followed what is written back then.
+/// nobody followed what is written back then. Once it was, the starts after say none.
 fn caseJournalMovedBetweenStarts(slot: usize) !void {
     const image = storage.image;
     const bs = storage.ext4.block_size;
+    const fake = fakeOf(slot);
     for ([_]bool{ false, true }) |moved| {
         var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
         defer w.remove();
@@ -3697,6 +3718,9 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer run.end();
             try run.stop();
         }
+        // The blocks themselves, and no number made of them.
+        const at_first = std.fmt.comptimePrint("{d}+{d} since 0\n", .{ image.journal_block, image.journal_blocks });
+        try expectPlace(&w, at_first);
         const disk = try gpa.alloc(u8, disk_blocks * bs);
         defer gpa.free(disk);
         try image.format(disk, true);
@@ -3712,8 +3736,9 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer sys.close(fd);
             try sys.pwriteAll(fd, disk, 0);
         }
-        // The start after it says it as well: what a restore brings back may be from before either.
-        for (2..4) |generation| {
+        // The first of these starts ends before its kernel wrote the log back; the second writes it back, and
+        // leaves one of its own.
+        for (2..5) |generation| {
             try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
             var run: Running = undefined;
             try run.startIn(slot, &w, generation);
@@ -3721,8 +3746,16 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             const link = run.r.link orelse return error.TestUnexpectedResult;
             const tap = link.snapshot(.disk_tap);
             const said = std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null;
-            try testing.expectEqual(moved, said);
+            try testing.expectEqual(moved and generation < 4, said);
             try testing.expect(run.r.obs != null);
+            if (generation == 3) {
+                const js = disk[@intCast(base * bs)..][0..bs];
+                std.mem.writeInt(u32, js[0x18..0x1C], j.seq, .big);
+                std.mem.writeInt(u32, js[0x1C..0x20], j.head, .big);
+                image.sealJournal(js);
+                try fake.guestWrite(base * bs, js);
+            }
+            try expectPlace(&w, if (!moved) at_first else if (generation == 2) "nobody\n" else "100+16 since 0\n");
             try run.stop();
         }
     }

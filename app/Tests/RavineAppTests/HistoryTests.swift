@@ -164,8 +164,28 @@ import Testing
 
     /// A state change whose state before is not known makes no entry.
     @Test func aStateChangeWithoutItsStateBeforeSaysNothing() {
-        let entries = Self.build([Self.state(1, "running"), Self.state(1, "stopped")])
-        #expect(entries.isEmpty)
+        #expect(Self.build([Self.state(1, "running")]).isEmpty)
+        #expect(Self.build([Self.state(1, "stopped")]).isEmpty)
+    }
+
+    /// A computer that ran and is stopped with no stop asked has an entry, which does not say that
+    /// anybody stopped it. One found stopped after Ravine lost sight of it is the same.
+    @Test func aStopNobodyAskedForIsTold() {
+        let run = [Self.state(1, "starting"), Self.state(1, "running")]
+        func titles(_ after: [(RavineEventKind, [String: Any])]) -> [String] {
+            Array(Self.build([Self.added(1, "web", state: "stopped")] + run + after).map(\.title).dropFirst(2))
+        }
+        #expect(titles([Self.state(1, "stopped")]) == ["web stopped"])
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "paused"), Self.state(1, "stopped")]) == ["Paused web", "web stopped"])
+        #expect(titles([Self.state(1, "not_observed"), Self.state(1, "stopped")]) == ["Lost sight of web", "web stopped"])
+        // It went while a pause or a resume of it was under way.
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "stopped")]) == ["web stopped"])
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "paused"), Self.state(1, "resuming"), Self.state(1, "stopped")])
+            == ["Paused web", "web stopped"])
+        #expect(titles([Self.state(1, "stopping"), Self.state(1, "stopped")]) == ["Stopped web"])
+        // A start that failed ran nothing, and says so where it was asked.
+        #expect(Self.build([Self.added(1, "web", state: "stopped"), Self.state(1, "starting"), Self.state(1, "stopped")]).map(\.title)
+            == ["Set up web"])
     }
 
     /// A computer that goes before its setup finished failed to be set up; it was not dropped.

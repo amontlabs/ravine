@@ -162,6 +162,7 @@ struct NewComputerPanel: View {
         .onExitCommand { escape() }
         .onAppear {
             nameFocused = true
+            recipeRun.isShown = true
             // Read before the first frame, so the choice is there when the dialog is.
             recipes = recipeService.catalog.recipes()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
@@ -173,6 +174,8 @@ struct NewComputerPanel: View {
         }
         .onDisappear {
             mine = nil
+            // It goes on, kept by the fleet, which says how it failed from here on.
+            recipeRun.isShown = false
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
         }
@@ -418,7 +421,12 @@ struct NewComputerPanel: View {
         asked = (name, history)
         if let recipe = pickedRecipe {
             mine = nil
-            recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            if let fleet {
+                fleet.makeFromRecipe(
+                    recipeRun, computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            } else {
+                recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            }
             return
         }
         if copyIn.source != nil {
