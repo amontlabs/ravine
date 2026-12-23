@@ -1282,3 +1282,16 @@ test "an error OpenAI sends as an event with its code inside is told" {
     }, &lines);
     try testing.expectEqualStrings("reply failure=usage_limit_reached\n", lines.out.items);
 }
+
+test "the model that takes a reply over is the one that answered" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/messages", &.{
+        \\{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"A","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"A"},"to":{"model":"B"},"trigger":{"type":"refusal","category":null}}}
+        ,
+    }, &lines);
+    const last = std.mem.findLast(u8, lines.out.items, "model_answered=") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, lines.out.items[last..], "model_answered=B\n"));
+}

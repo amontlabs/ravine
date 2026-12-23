@@ -267,6 +267,8 @@ reply {
   }
 
   on string model { whole { fact model_answered text } }
+  # A `fallback` block hands the rest of the reply to another model, which is the one that answers.
+  on string content_block.to.model, content.to.model { whole { fact model_answered text } }
   on string id { whole { fact reply_id text } }
   on string stop_reason, delta.stop_reason { whole { fact stop text } }
   on string usage.service_tier { whole { fact tier_answered text } }
