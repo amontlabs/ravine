@@ -1170,7 +1170,7 @@ public final class FleetStore {
         if skipsLinuxInstall {
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: check, remoteRavinePath: check.installedRavinePath,
+                    candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
                     remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
                 return addServerStage
             } catch {
@@ -1213,7 +1213,7 @@ public final class FleetStore {
         case .installed where now.runsAsAsked:
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: now, remoteRavinePath: now.installedRavinePath,
+                    candidate: candidate, check: now, keptDataDir: now.keptDataDir, remoteRavinePath: now.installedRavinePath,
                     remoteVersion: now.installedVersion, markAutoUpdated: false, generation: gen)
             } catch {
                 guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
@@ -1248,7 +1248,7 @@ public final class FleetStore {
         case .ok:
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: check,
+                    candidate: candidate, check: check, keptDataDir: result.keptDataDir,
                     remoteRavinePath: result.remoteRavinePath ?? check.installedRavinePath,
                     remoteVersion: version, markAutoUpdated: true, generation: gen)
                 return addServerStage
@@ -1290,16 +1290,18 @@ public final class FleetStore {
         addServerLastCheck = check
         let candidate = try validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir).get()
         try await finishAddHost(
-            candidate: candidate, check: check, remoteRavinePath: check.installedRavinePath,
+            candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
             remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
     }
 
     private func finishAddHost(
-        candidate: HostEntry, check: ServerCheckResult, remoteRavinePath: String?,
+        candidate: HostEntry, check: ServerCheckResult, keptDataDir: String?, remoteRavinePath: String?,
         remoteVersion: String?, markAutoUpdated: Bool, generation gen: UInt64
     ) async throws(HostRegistryError) {
+        // With none asked for the service keeps the data folder it has, and is reached by no other.
+        let kept = keptDataDir.flatMap { $0.isEmpty ? nil : $0 }
         try await addHost(HostEntry(
-            name: candidate.name, sshTarget: candidate.sshTarget, remoteDataDir: candidate.remoteDataDir,
+            name: candidate.name, sshTarget: candidate.sshTarget, remoteDataDir: candidate.remoteDataDir ?? kept,
             remoteRavinePath: remoteRavinePath, arch: check.arch.isEmpty ? nil : check.arch, os: check.os.isEmpty ? nil : check.os))
         let host = HostID.remote(candidate.name)
         if let remoteVersion { remoteVersions[host] = remoteVersion }
@@ -1495,8 +1497,11 @@ public final class FleetStore {
         serverUpdateState[host] = .updating(from: check.installedVersion, to: targetVersion)
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
         let sent = Mutex(false)
+        // Nobody asked for the service to be moved: one that has another data folder than the one this Mac
+        // knows keeps it.
+        let dataDir = check.servesDataDir ? hostEntry.remoteDataDir : nil
         let result = await Self.runBlockingIO {
-            try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { progress in
+            try? installer(hostEntry.sshTarget, dataDir, targetVersion, bundlePath) { progress in
                 if progress.bytesSent > 0 { sent.withLock { $0 = true } }
             }
         }
