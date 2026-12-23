@@ -905,20 +905,19 @@ test "no byte of the computer's reply reaches the browser: not its page, its coo
     try testing.expectEqualStrings(answers.received_page, answer.text());
 }
 
-test "a refusal is not answered as a sign-in, and a redirect goes on to a public https address alone" {
+test "a refusal is not answered as a sign-in, and no redirect of the computer's sends the browser anywhere" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nno", answers.refused_page },
         .{ "HTTP/1.0 500 x\r\n\r\n", answers.refused_page },
         .{ "", answers.unclear_page },
         .{ "<h1>Signed in</h1>\n", answers.unclear_page },
         // Where Claude Code ends its sign-in, and what else its head could carry.
-        .{
-            "HTTP/1.1 302 Found\r\nSet-Cookie: a=b\r\nLocation: https://platform.claude.com/oauth/code/success?app=claude-code\r\nCache-Control: max-age=9\r\n\r\n<script>",
-            "HTTP/1.1 303 See Other\r\nLocation: https://platform.claude.com/oauth/code/success?app=claude-code\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        },
-        // Codex's goes on to its own port, which answers nothing more.
+        .{ "HTTP/1.1 302 Found\r\nSet-Cookie: a=b\r\nLocation: https://platform.claude.com/oauth/code/success?app=claude-code\r\nCache-Control: max-age=9\r\n\r\n<script>", answers.received_page },
+        // An address that would carry data out of a computer with no network, and one made to be
+        // taken for the provider's.
+        .{ "HTTP/1.1 302 Found\r\nLocation: https://evil.example/?data=c2VjcmV0\r\n\r\n", answers.received_page },
+        .{ "HTTP/1.1 303 See Other\r\nLocation: https://accounts.google.com.signin-check.example/\r\n\r\n", answers.received_page },
         .{ "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1455/success?id_token=x\r\n\r\n", answers.received_page },
-        .{ "HTTP/1.1 302 Found\r\nLocation: https://192.168.1.1/\r\n\r\n", answers.received_page },
     };
     for (cases) |case| {
         var l: Listener = .{};
@@ -928,6 +927,7 @@ test "a refusal is not answered as a sign-in, and a redirect goes on to a public
         var buf: [512]u8 = undefined;
         const got = try roundTrip(&l, false, port, callback(&buf, port, "/cb", "code=1&state=st"));
         try testing.expectEqualStrings(case[1], got.text());
+        try testing.expect(!contains(got.text(), "Location:"));
     }
 }
 

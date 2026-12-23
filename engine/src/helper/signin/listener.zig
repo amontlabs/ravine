@@ -19,9 +19,8 @@
 //! - **`AtomicTake`:** the check that the one forward is still free and the mark that it is
 //!   taken are one step, in the one thread that serves the port: two requests that arrive
 //!   together are served one after the other, and the second finds it taken.
-//! - **The browser's answer is Ravine's.** Of the computer's reply only its status is read, and where
-//!   a redirect leads: the browser gets a page of Ravine's, or a redirect to a public `https` address,
-//!   and no byte of the reply besides (`answer`).
+//! - **The browser's answer is Ravine's.** Of the computer's reply only its status is read: the
+//!   browser gets a page of Ravine's, no byte of the reply, and no redirect (`answer`).
 //! - **`Linger`:** after the forward the sockets stay bound and answer every request with a
 //!   static 410, forwarding nothing, until `close`, which the engine asks for once it has it that the
 //!   sign-in is done. Until then a browser's retry with the same code reaches no other program, and
@@ -617,12 +616,10 @@ const Sink = struct {
     fn send(self: *Sink, what: answer.Answer) void {
         std.debug.assert(!self.answered);
         self.answered = true;
-        var buf: [answer.redirect_max]u8 = undefined;
         sendStatic(self.fd, switch (what) {
             .received => answer.received_page,
             .refused => answer.refused_page,
             .unclear => answer.unclear_page,
-            .onward => |to| answer.redirect(&buf, to),
         }, self.timeout_ms);
     }
 };

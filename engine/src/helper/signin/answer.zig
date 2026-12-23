@@ -7,30 +7,25 @@
 //! callback, and the browser gets one of the pages below, each whole in itself: no script, no
 //! address, never kept, and a policy that allows its own style and nothing else.
 //!
-//! The one thing taken from the reply is where a redirect leads, when it leads to an `https`
-//! address of a public host (`url.checkOuter`): many programs end a sign-in on a page of their
-//! provider's. It is written again in a redirect of Ravine's, which a public page the browser could
-//! open by itself is reached by, and nothing of the reply besides.
+//! A redirect is not followed either, wherever it leads. Its address is the computer's choice: it
+//! could carry data out of a computer that has no network, or lead to a page made to be taken for
+//! the provider's.
 
 const std = @import("std");
-const url = @import("url.zig");
 const http = @import("listener.zig");
 
 /// What the computer's reply says of the callback.
-pub const Answer = union(enum) {
-    /// The program took it: a status of 200 to 399. It says nothing of whether the sign-in then
-    /// succeeded, which the program learns from its provider.
+pub const Answer = enum {
+    /// The program took it: a status of 200 to 399, so a redirect too. It says nothing of whether
+    /// the sign-in then succeeded, which the program learns from its provider.
     received,
     /// The program answered with an error: a status of 400 or more.
     refused,
     /// No reply, or one with no status that can be read.
     unclear,
-    /// The program took it, and sends the browser on to this public `https` address.
-    onward: []const u8,
 };
 
-/// Bytes of a reply's head that are read for where a redirect leads. The status line alone counts
-/// when the head is longer.
+/// Bytes held of a reply: the most an interim head, or the line of the status, may take.
 pub const head_max = 16 * 1024;
 
 /// Reads a reply as it comes, up to what tells the answer.
@@ -39,7 +34,7 @@ pub const ReplyReader = struct {
     len: usize = 0,
 
     /// Takes the next bytes of the reply. Returns the answer once they tell it, and null while
-    /// they do not. `onward` points into the reader.
+    /// they do not.
     pub fn take(self: *ReplyReader, bytes: []const u8) ?Answer {
         var rest = bytes;
         while (true) {
@@ -53,7 +48,7 @@ pub const ReplyReader = struct {
         }
     }
 
-    /// The answer of a reply that ended, or whose head is longer than what is read of it.
+    /// The answer of a reply that ended, or that fills the reader before it tells one.
     pub fn end(self: *const ReplyReader) Answer {
         const line_end = std.mem.indexOfScalar(u8, self.buf[0..self.len], '\n') orelse return .unclear;
         const status = statusOf(self.buf[0..line_end]) orelse return .unclear;
@@ -79,10 +74,6 @@ pub const ReplyReader = struct {
                     const head_end = headEnd(held) orelse return null;
                     std.mem.copyForwards(u8, self.buf[0..], held[head_end..]);
                     self.len -= head_end;
-                },
-                301, 302, 303, 307, 308 => {
-                    const head_end = headEnd(held) orelse return null;
-                    return if (locationOf(held[line_end + 1 .. head_end])) |to| .{ .onward = to } else .received;
                 },
                 else => return ofStatus(status),
             }
@@ -119,39 +110,6 @@ fn headEnd(bytes: []const u8) ?usize {
         from = at + 1;
     }
     return null;
-}
-
-/// The one `Location` of a redirect's headers, when it is an `https` address of a public host.
-/// Its bytes are all printable (`url.checkOuter`), so it cannot end its line.
-fn locationOf(headers: []const u8) ?[]const u8 {
-    var found: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, headers, '\n');
-    while (lines.next()) |raw| {
-        const header = http.parseHttpHeaderLine(std.mem.trimEnd(u8, raw, "\r")) orelse continue;
-        if (!std.ascii.eqlIgnoreCase(header.name, "location")) continue;
-        if (found != null) return null;
-        found = header.value;
-    }
-    const to = found orelse return null;
-    _ = url.checkOuter(to) catch return null;
-    return to;
-}
-
-/// The longest redirect `redirect` writes.
-pub const redirect_max = redirect_before.len + url.link_len_max + redirect_after.len;
-/// 303, whatever the program's redirect was: the browser asks the address with a `GET`, and never
-/// sends a posted callback, with its code, to it a second time.
-const redirect_before = "HTTP/1.1 303 See Other\r\nLocation: ";
-const redirect_after = "\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-/// The redirect to an address `ReplyReader` gave as `onward`.
-pub fn redirect(buf: *[redirect_max]u8, to: []const u8) []const u8 {
-    std.debug.assert(to.len <= url.link_len_max);
-    const len = redirect_before.len + to.len + redirect_after.len;
-    @memcpy(buf[0..redirect_before.len], redirect_before);
-    @memcpy(buf[redirect_before.len..][0..to.len], to);
-    @memcpy(buf[redirect_before.len + to.len ..][0..redirect_after.len], redirect_after);
-    return buf[0..len];
 }
 
 pub const received_page = page(
