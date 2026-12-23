@@ -2881,12 +2881,11 @@ pub const HelperDriver = struct {
     fn connectTo(self: *HelperDriver, id: u64) ?sys.Fd {
         var buf: [socket.path_len_max + 1]u8 = undefined;
         const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
-        const fd = socket.connect(path) catch return null;
+        const fd = socket.connectTimeout(path, self.config.cmd_timeout_ms) catch return null;
         if (!socket.peerIs(fd, sys.geteuid())) {
             sys.close(fd);
             return null;
         }
-        socket.setTimeouts(fd, self.config.cmd_timeout_ms);
         // After `ping`, the helper tells again of every request it holds: asks are raised again
         // whenever the monitor comes back.
         socket.sendAll(fd, "{\"ping\":{}}\n{\"ask_again\":{}}\n") catch {

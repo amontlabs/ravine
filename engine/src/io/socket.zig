@@ -96,7 +96,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
 /// Connects to `path` with `SO_SNDTIMEO` and `SO_RCVTIMEO` set to `timeout_ms` before `connect`:
 /// on Linux a blocking Unix-socket `connect(2)` against a full listen queue waits at most
 /// `SO_SNDTIMEO` instead of blocking without bound, and both timeouts hold for every read and
-/// write that follows.
+/// write that follows. Passing `0` disables timeouts (waits without bound).
 pub fn connectTimeout(path: []const u8, timeout_ms: u32) ConnectError!Fd {
     return connectWithOptionalTimeout(path, timeout_ms);
 }

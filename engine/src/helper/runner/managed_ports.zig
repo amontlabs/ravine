@@ -435,9 +435,8 @@ pub const Ports = struct {
     }
 
     fn askListeners(p: *Ports, out: *[listeners_max]Listener) error{Unreachable}![]const Listener {
-        const fd = io.socket.connect(p.agentPath()) catch return error.Unreachable;
+        const fd = io.socket.connectTimeout(p.agentPath(), agent_timeout_ms) catch return error.Unreachable;
         defer sys.close(fd);
-        io.socket.setTimeouts(fd, agent_timeout_ms);
         io.socket.sendAll(fd, "SILP") catch return error.Unreachable;
         var buf: [2 + 3 * listeners_max + 1]u8 = undefined;
         var got: usize = 0;
@@ -470,8 +469,7 @@ pub const Ports = struct {
     /// A new connection to guest port `port`, through the agent; null when the agent cannot be
     /// reached or nothing listens there.
     fn dialGuest(p: *Ports, port: u16) ?Fd {
-        const fd = io.socket.connect(p.agentPath()) catch return null;
-        io.socket.setTimeouts(fd, agent_timeout_ms);
+        const fd = io.socket.connectTimeout(p.agentPath(), agent_timeout_ms) catch return null;
         var head: [6]u8 = .{ 'S', 'I', 'L', 'T', 0, 0 };
         std.mem.writeInt(u16, head[4..6], port, .big);
         io.socket.sendAll(fd, &head) catch {

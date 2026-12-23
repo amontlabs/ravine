@@ -46,7 +46,10 @@ pub const Helpers = struct {
         const self: *const Helpers = @ptrCast(@alignCast(ctx));
         var path_buf: [socket.path_len_max + 1]u8 = undefined;
         const path = socket.helperSocketPath(&path_buf, self.data_dir, computer) catch return error.Unreachable;
-        const sock = socket.connect(path) catch |err| switch (err) {
+        const sock = (if (self.timeout_ms > 0)
+            socket.connectTimeout(path, @intCast(self.timeout_ms))
+        else
+            socket.connect(path)) catch |err| switch (err) {
             error.SocketPathTooLong, error.EngineUnreachable => return error.Unreachable,
         };
         defer sys.close(sock);

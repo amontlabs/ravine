@@ -147,9 +147,8 @@ pub const Port = struct {
         const p: *Port = @ptrCast(@alignCast(ctx));
         const start_ns = sys.tryAwakeNs() catch return error.UpstreamFailed;
         const deadline_ns = start_ns + exchange_total_ms * std.time.ns_per_ms;
-        const fd = io.socket.connect(p.ports.callbackPath()) catch return error.UpstreamFailed;
+        const fd = io.socket.connectTimeout(p.ports.callbackPath(), exchange_timeout_ms) catch return error.UpstreamFailed;
         defer sys.close(fd);
-        io.socket.setTimeouts(fd, exchange_timeout_ms);
         var head: [6]u8 = undefined;
         @memcpy(head[0..4], "SILC");
         std.mem.writeInt(u16, head[4..6], p.port.port, .big);
