@@ -61,8 +61,9 @@ pub const Shown = struct {
     last_content: ?u32 = null,
     /// The last that cut the file or removed its last name.
     cut: Ended,
-    /// Whether the rest of a write can land in it, once asked for its facts with the mark `mark`.
-    rest: ?struct { mark: Number, lands: bool } = null,
+    /// Whether the rest of a write can land in it, once asked for its facts with the mark `mark`, of data
+    /// written in place or not.
+    rest: ?struct { mark: Number, in_place: bool, lands: bool } = null,
     /// What accounts for those of its facts asked for, the last asked for first.
     answers: u32 = nil,
 

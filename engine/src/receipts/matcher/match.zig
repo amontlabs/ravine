@@ -182,6 +182,8 @@ pub const Planted = enum {
     rest_is_hidden,
     /// The block a file is cut in, whose rest the kernel zeroes, is of nobody.
     zeroed_is_hidden,
+    /// Data written in place is dated by the commit it is counted with.
+    landing_waits_for_commit,
 };
 
 pub const Size = types.Size;
@@ -196,8 +198,9 @@ const never: Tid = std.math.maxInt(Tid);
 const unmarked: Number = std.math.maxInt(Number);
 
 /// A commit the disk source delivered, with the helper's mark and its time, on a clock that never
-/// goes back, when the helper read one.
-const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64 };
+/// goes back, when the helper read one. `landed` is when the first of the data written in place that is
+/// counted with it landed: no transaction has to run for that, so the commit can come any time later.
+const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64, landed: ?u64 = null };
 
 /// What a change of an inode can change: each part has its own report.
 const Parts = packed struct(u8) {
@@ -456,6 +459,8 @@ pub const KeptFact = struct {
     mark: Number = unmarked,
     /// Its commit; 0 for a connection, and for data written in place until a commit follows.
     commit: Tid = 0,
+    /// It was given with no commit.
+    in_place: bool = false,
     next: u32 = nil,
     opinion: ?FactOpinion = null,
     /// It has its opinion before its turn: a fact given before it asked for it.
@@ -694,7 +699,7 @@ const Answered = struct {
     sum: Summary,
 
     /// All that an answer hangs on beside the file and the commit.
-    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u16, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
+    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u16, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool, in_place: bool };
 };
 
 /// What writes of one file that lie together, in the order of their transactions, have in common: a
@@ -831,6 +836,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         current: Count,
         /// The latest time given in it: the comparer gives a commit back after later ones.
         clock: ?u64,
+        /// When the first data written in place since the last commit landed.
+        landed_at: ?u64,
         /// What was reported in it lately, and what was before the checkpoint it starts from.
         recent: past_mod.Recent,
         past: past_mod.Past,
@@ -844,7 +851,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// matcher: it is what no guest can know of where its tables put a key.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64, secret: u128) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 57);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 58);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 8);
             // A last row for each source.
             comptime std.debug.assert(size.skips >= 2);
@@ -893,6 +900,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.current = 0;
             self.finished = false;
             self.clock = null;
+            self.landed_at = null;
             self.recent.begin(null, 0);
             self.past.clear();
             self.current = try self.counts.open(null, 0, 0);
@@ -1424,9 +1432,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             // The end of the table is kept for the rows of facts left out.
             if (self.fact_len + self.pending >= size.facts - size.skips or self.past_rows[1]) return self.leaveOut(c, line, tid, true);
-            self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .body = .{ .file = .of(f) } };
+            self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .in_place = tid == 0, .body = .{ .file = .of(f) } };
             if (line > 0) self.last_line[1] = line;
             self.pending += 1;
+        }
+
+        /// Data is being written in place at `time`, on the clock of `flush`: the facts of it come next, with
+        /// no transaction. The earliest since the last commit counts, for all that the next is the first to hold.
+        pub fn landsAt(self: *Self, time: ?u64) void {
+            if (planted != .landing_waits_for_commit) self.landed_at = self.landed_at orelse time;
         }
 
         /// Notes the line of a fact there is no room for. It joins the last row of the same source
@@ -1463,6 +1477,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// before it is on the disk by it.
         pub fn applied(self: *Self, c: Count, tid: Tid) Error!void {
             try self.counts.applied(c, tid);
+            const at_place = self.landed_at;
+            self.landed_at = null;
             for (self.pending_closed..self.pending) |i| {
                 const f = &self.facts[size.facts - 1 - i];
                 if (f.commit == 0) f.commit = tid;
@@ -1484,10 +1500,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const at = self.commitPlace(c, tid);
             if (at < self.commit_len and self.commits[at].count == c and self.commits[at].commit == tid) {
                 self.commits[at].mark = unmarked;
+                if (at_place) |t| self.commits[at].landed = @min(self.commits[at].landed orelse t, t);
                 return;
             }
             std.mem.copyBackwards(CommitSeen, self.commits[at + 1 .. self.commit_len + 1], self.commits[at..self.commit_len]);
-            self.commits[at] = .{ .count = c, .commit = tid, .mark = unmarked, .time = null };
+            self.commits[at] = .{ .count = c, .commit = tid, .mark = unmarked, .time = null, .landed = at_place };
             self.commit_len += 1;
         }
 
@@ -1743,6 +1760,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             _ = try self.decide();
             self.current = try self.counts.openAt(to);
             self.clock = null;
+            self.landed_at = null;
             if (self.counts.pastOf(&to)) |p| self.past = p.* else {
                 self.past.setUnknown();
                 self.forgotten[self.current].room = true;
@@ -1836,6 +1854,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// The time of commit `tid` of count `c`, when it is known.
         fn timeOf(self: *const Self, c: Count, tid: Tid) ?u64 {
             return (self.commitSeen(c, tid) orelse return null).time;
+        }
+
+        /// When what fact `f` shows was done, at the latest, when that is known.
+        fn timeOfFact(self: *const Self, f: *const KeptFact) ?u64 {
+            const s = self.commitSeen(f.count, f.commit) orelse return null;
+            return if (f.in_place) s.landed orelse s.time else s.time;
         }
 
         /// Whether a landing in commit `c` is within a write's reach from its transaction `tid`
@@ -2005,9 +2029,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (planted == .rest_is_hidden or !landedBy(h).covers(sum.needs) or !self.canLand(i)) return false;
             const l = self.listOf(f.count, key);
             const here = self.lists.inCommit(l, f.commit).?;
-            if (here.rest) |x| if (x.mark == f.mark) return x.lands;
+            if (here.rest) |x| if (x.mark == f.mark and x.in_place == f.in_place) return x.lands;
             const lands = self.restLands(l, f);
-            here.rest = .{ .mark = f.mark, .lands = lands };
+            here.rest = .{ .mark = f.mark, .in_place = f.in_place, .lands = lands };
             return lands;
         }
 
@@ -2034,7 +2058,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.joinSyncs(l, f.mark);
             const reach = @min(x.reach, self.lists.leastPast(l, x.n) orelse never);
             if (reach != never) return c <= reach;
-            return self.inWriteReach(l.count, x.tid, x.time, c, self.timeOf(l.count, c));
+            return self.inWriteReach(l.count, x.tid, x.time, c, self.timeOfFact(f));
         }
 
         /// Report `j` as a write whose data can land; null when it is none, or names a transaction that the
@@ -2064,7 +2088,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const names = if (self.lists.upTo(l, c)) |x| x.known else files_mod.Names{};
                 if (names.whole and names.made_at > begun) return false;
             }
-            if (self.inWriteReach(f.count, begun, time, c, self.timeOf(f.count, c))) return true;
+            if (self.inWriteReach(f.count, begun, time, c, self.timeOfFact(f))) return true;
             // Later, a sync brings what was still waiting, once.
             const key = of orelse return false;
             const l = self.listOf(f.count, key);
@@ -2089,7 +2113,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Whether a report let go for want of room could have accounted for the fact.
         fn couldBeForgotten(self: *const Self, f: *const KeptFact) bool {
             const r = self.forgotten[f.count].file orelse return false;
-            return f.commit +| 1 >= r.lo and (f.commit < r.tid or self.inWriteReach(f.count, r.tid, r.time, f.commit, self.timeOf(f.count, f.commit)));
+            return f.commit +| 1 >= r.lo and (f.commit < r.tid or self.inWriteReach(f.count, r.tid, r.time, f.commit, self.timeOfFact(f)));
         }
 
         /// Report `j` accounts for `covers` of the fact being decided, when it is of what the fact
@@ -2190,6 +2214,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // was made with: which are said matters.
                 .told = !h.is.name or !(self.forgotten[f.count].blocks or here.made) or self.isNameTold(f, key),
                 .nameless = h.change.isNone(),
+                .in_place = f.in_place,
             };
             var answers = self.lists.answersOf(here);
             while (answers.next()) |x| {
@@ -2220,7 +2245,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (h.is.freed) return self.accountsFreeing(i, l, sum);
             const ended = self.lists.endedBefore(l, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
-            const c_time = self.timeOf(f.count, c);
+            const c_time = self.timeOfFact(f);
             if (h.is.name or data) for (self.within(l.names, if (data) c -| create_window else c, c)) |j| {
                 const r = &self.kept[j];
                 if (!inWindow(r, f)) continue;

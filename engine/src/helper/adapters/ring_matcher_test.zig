@@ -1349,6 +1349,25 @@ test "a write's data that lands 20 s later is the writer's, however many commits
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
 }
 
+test "data written back in place after 33 s is its writer's, when the next commit comes minutes later" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    // Programs come and go for two minutes, and change no file.
+    try databaseSyncs(&r, 5, 100 * second);
+    for (0..24) |k| {
+        const i: u32 = @intCast(k);
+        r.k.emit(proc, .{ .kind = kind(.fork), .ts = (105 + 5 * k) * second, .pser = 900 + i, .tid = 100 });
+        r.drain();
+        if (i == 6) r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    }
+    try databaseSyncs(&r, 6, 225 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
 test "a computer paused for an hour does not end the account of what was written before" {
     var r: Rig = undefined;
     try r.init();

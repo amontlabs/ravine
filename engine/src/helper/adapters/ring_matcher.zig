@@ -56,7 +56,7 @@
 //! yet stands in the ring's head, and is told lost at that moment, once.
 //!
 //! A commit's time is the computer's own as the kernel's records tell it, for the bound on how long
-//! after a write its data can land. A pause of the computer moves its clock on at once, with
+//! after a write its data can land, and so is the time that data written in place lands at. A pause of the computer moves its clock on at once, with
 //! nothing written meanwhile: a step from one record to the next counts for at most `step_max_ns`.
 //!
 //! A record reserved before the last restore or fork (`stale`) is not fed to the new count; the
@@ -620,6 +620,8 @@ pub const Bridge = struct {
             .fact => |*f| {
                 self.stats.disk_facts += 1;
                 if (f.checksum_unchecked) self.stats.disk_unchecked += 1;
+                // The clock is that of the last record read, so no later than now.
+                if (f.commit == 0) self.m.landsAt(self.clock);
                 self.m.fact(self.count, f.commit, line, &f.fact) catch |err| switch (err) {
                     error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
                 };

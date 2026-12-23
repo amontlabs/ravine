@@ -3512,6 +3512,39 @@ test "the rest of a write some of whose data landed a commit before is a gap, ne
     };
 }
 
+test "data written in place is dated by its landing, however late the next commit comes" {
+    for ([_]bool{ false, true }) |late| {
+        var w = try W.init();
+        defer w.deinit();
+        const c = w.m.count();
+        // A writes over a page in a transaction another program's sync commits at once.
+        try w.rep(100, write(notes, 20));
+        try w.expect(try w.commitAt(20, 100 * second, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), .{ .matched = run_a });
+        // It is written back, which asks for no transaction, and the next one commits five minutes later.
+        const at = w.m.nextFact();
+        w.m.landsAt(if (late) 161 * second else 133 * second);
+        try w.m.fact(c, 0, w.line, &wfact(notes, 5000));
+        // Data that lands later in the same time is no later for that, and a commit's own facts have its time.
+        w.m.landsAt(390 * second);
+        try w.m.fact(c, 0, w.line + 1, &wfact(notes, 5007));
+        try w.m.fact(c, 21, w.line + 2, &blocksFact(notes, 9000, 5000, 3));
+        w.line += 3;
+        try w.m.applied(c, 21);
+        try w.m.flush(c, w.n, 400 * second, 21);
+        try w.m.delivered(c, 21);
+        _ = try w.m.decide();
+        for (0..2) |k| try w.expect(at + k, if (late) hidden_said else .{ .matched = run_a });
+        try w.expect(at + 2, hidden_said);
+        // The next commit has none of that time.
+        try w.rep(100, write(notes, 22));
+        _ = try w.commitAt(22, 410 * second, &.{inodeChange(notes, .{ .mtime = true }, 9000)});
+        try w.m.commitTimed(c, 23, 480 * second, w.n, w.line, &.{wfact(notes, 5000)});
+        try w.m.delivered(c, 23);
+        _ = try w.m.decide();
+        try w.expect(at + 4, hidden_said);
+    }
+}
+
 test "a size set inside a block accounts for the one block the kernel zeroes the rest of" {
     var w = try W.init();
     defer w.deinit();

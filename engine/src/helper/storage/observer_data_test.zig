@@ -52,6 +52,8 @@ const Guest = struct {
     obs: observer.Observer,
     m: *matcher.Matcher,
     events: std.ArrayList(observer.Event) = .empty,
+    /// The second each was said.
+    said_at: std.ArrayList(u64) = .empty,
     /// The opinion of each event that is a fact.
     fed: usize = 0,
     omit_data_fact: bool = false,
@@ -82,6 +84,9 @@ const Guest = struct {
             .commit, .gap => {},
         };
         g.events.append(gpa, e) catch {
+            g.missed = true;
+        };
+        g.said_at.append(gpa, g.second) catch {
             g.missed = true;
         };
     }
@@ -136,6 +141,7 @@ const Guest = struct {
         gpa.destroy(g.m);
         for ([_][]u8{ g.disk, g.seen, g.now, g.closed }) |x| gpa.free(x);
         g.events.deinit(gpa);
+        g.said_at.deinit(gpa);
         g.given.deinit(gpa);
         g.touched.deinit(gpa);
         g.closing.deinit(gpa);
@@ -323,6 +329,8 @@ const Guest = struct {
         var last: ?types.Tid = null;
         while (g.fed < g.events.items.len) : (g.fed += 1) switch (g.events.items[g.fed]) {
             .fact => |*f| {
+                if (g.missed) return error.OutOfMemory;
+                if (f.commit == 0) g.m.landsAt(g.said_at.items[g.fed] * std.time.ns_per_s);
                 try g.m.fact(0, f.commit, g.given.items.len + 1, &f.fact);
                 try g.given.append(gpa, g.fed);
             },
@@ -514,6 +522,8 @@ fn history(seed: u64, steps: usize) !void {
     var commits: usize = 0;
     for (0..steps) |_| {
         g.second += 1;
+        // Linux writes back what has waited for half a minute.
+        for (&g.files, 0..) |*x, k| if (x.there and g.second - x.written >= 30) try g.writeBack(k, 1 + r.uintLessThan(u16, 3));
         const i = r.uintLessThan(usize, 12);
         const f = &g.files[i];
         switch (r.uintLessThan(u8, 12)) {

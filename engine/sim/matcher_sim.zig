@@ -69,6 +69,7 @@ pub const Planted = enum {
     ahead_is_hidden,
     rest_is_hidden,
     zeroed_is_hidden,
+    landing_waits_for_commit,
     /// The disk source does not say of a transaction in the middle of a freeing that it is one.
     going_unsaid,
 
@@ -84,6 +85,7 @@ pub const Planted = enum {
             .ahead_is_hidden => .ahead_is_hidden,
             .rest_is_hidden => .rest_is_hidden,
             .zeroed_is_hidden => .zeroed_is_hidden,
+            .landing_waits_for_commit => .landing_waits_for_commit,
             .window_at_line => .window_at_line,
             .one_count_across_restore => .one_count_across_restore,
             .opinion_before_drain => .opinion_before_drain,
@@ -104,7 +106,7 @@ pub const Planted = enum {
         return switch (p) {
             .nothing_is_sure => .attributed_if_no_fault,
             .fact_before_checkpoint_line => .receipts_stable,
-            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .rest_is_hidden, .zeroed_is_hidden, .going_unsaid => null,
+            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .rest_is_hidden, .zeroed_is_hidden, .landing_waits_for_commit, .going_unsaid => null,
         };
     }
 
@@ -186,6 +188,7 @@ pub fn catchers(p: Planted) []const Law {
         .ahead_is_hidden => &.{ .epistemic_separation, .innocent_not_framed },
         .rest_is_hidden => &.{.epistemic_separation},
         .zeroed_is_hidden => &.{.epistemic_separation},
+        .landing_waits_for_commit => &.{.epistemic_separation},
         .going_unsaid => &.{ .epistemic_separation, .freeing_follows, .attributed_if_no_fault },
     };
 }
@@ -942,8 +945,14 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             }
             const w = last orelse return null;
             const act = &self.acts[w];
-            if (act.hidden or self.synced.isSet(w) or self.timeOf(self.tx) - self.timeOf(act.tid) > matcher.match.write_window_ns) return null;
+            if (act.hidden or self.synced.isSet(w) or self.landsAt(self.tx) -| self.timeOf(act.tid) > matcher.match.write_window_ns) return null;
             return w;
+        }
+
+        /// When the data that lands with transaction `tid` does: soon after the commit before it, for which no
+        /// transaction has to run.
+        fn landsAt(self: *const Self, tid: T.Tid) u64 {
+            return self.timeOf(tid -| 1);
         }
 
         /// Whether data of the file act `i` made waits, and none for longer than the kernel keeps it.
@@ -952,7 +961,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const set = self.waiting(self.acts[i].key);
             var it = set.iterator(.{});
             while (it.next()) |w| {
-                if (self.timeOf(self.tx) - self.timeOf(self.acts[w].tid) > matcher.match.write_window_ns) return false;
+                if (self.landsAt(self.tx) -| self.timeOf(self.acts[w].tid) > matcher.match.write_window_ns) return false;
             }
             return set.count() > 0;
         }
@@ -1430,9 +1439,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         }
 
         /// How far the account of a report naming `tid` reaches: the commits within a write's
-        /// window by their times, and a create's.
+        /// window by their times, one more whose data landed within it, and a create's.
         fn reachOf(self: *const Self, tid: T.Tid) T.Tid {
-            return tid + @as(T.Tid, @intCast(matcher.match.write_window_ns / self.opts.commit_ns)) + matcher.match.create_window;
+            return tid + @as(T.Tid, @intCast(matcher.match.write_window_ns / self.opts.commit_ns)) + 1 + matcher.match.create_window;
         }
 
         /// When commit `tid` committed: a restore takes transactions back, and their times with
@@ -1554,7 +1563,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     var f: T.FileFact = .{ .op = .write, .file = key };
                     f.ranges[0] = .{ .start = act.key, .len = 1 };
                     f.range_count = 1;
-                    try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
+                    inline for (.{ self.m, self.once }) |x| x.landsAt(self.landsAt(act.tid));
+                    try self.both("fact", .{ self.m.count(), 0, line, &f });
+                    try self.both("applied", .{ self.m.count(), act.tid });
+                    try self.both("flush", .{ self.m.count(), self.kq, self.timeOf(act.tid), act.tid });
                 },
                 .create, .unnamed => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .links = links, .mode = 0o644, .entry = if (act.unseen or act.kind == .unnamed) null else try self.nameOf(a) }} }),
                 .slot => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .links = links, .what = .{ .mode = true, .mtime = true }, .beside = .{ .freed = true, .unused = true, .time = true } }} }),
@@ -2147,7 +2159,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return switch (act.kind) {
                 .udp => true,
                 .tcp => restored and act.boundary_n <= (x.packets_to orelse return true),
-                .write, .share, .land, .raw => self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
+                .write, .share, .land, .raw => self.landsAt(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
                     (self.isSynced(a) and !self.landedSince(a, x.begun)),
                 .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
             };
@@ -2907,6 +2919,8 @@ pub fn script(p: Planted) []const Action {
         .rest_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .rest = 0 }, .emit_fact, .decide },
         // A syncs its file, then cuts it inside a block.
         .zeroed_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .sync = 0 }, .drain, .{ .trim = .{ .run = run_a, .target = 0 } }, .drain, .emit_fact, .decide },
+        // A writes a file again; what it wrote lands within a minute, and is counted with a commit after it.
+        .landing_waits_for_commit => &.{ a_file, .drain, .emit_fact, a_writes, .drain, .emit_fact, a_file, .drain, .emit_fact, .{ .land = 0 }, .emit_fact, .decide },
         // A removes a big file, freed over three transactions.
         .going_unsaid => &.{
             .{ .create = run_a },                          .drain,                                         .{ .unlink = .{ .run = run_a, .target = 0, .first = true } }, .drain,
@@ -2920,6 +2934,8 @@ pub fn runScript(comptime planted: Planted, gpa: std.mem.Allocator) !?Violation 
     const w = try World(planted, comptime planted.size()).init(gpa, switch (planted) {
         .nothing_is_sure => .{ .ring = max_ring, .no_fault = true },
         .names_left_ignored => .{ .ring = 1, .max_forgets = 1 },
+        // Two commits are more than a write's minute apart, and one is not.
+        .landing_waits_for_commit => .{ .ring = 1, .commit_ns = 35 * std.time.ns_per_s },
         // A page's write and its sync.
         .ahead_is_hidden => .{ .ring = 2 },
         else => .{ .ring = 1 },
