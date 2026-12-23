@@ -1316,7 +1316,7 @@ private struct HeldRequestRow: View {
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(DesignCopy.Asks.title): \(heldHost) from \(name)")
-        .help(AskAnswers.whole(row, from: heldHost) + (row.isServiceCall ? "\n\(DesignCopy.Asks.serviceOnceOnly)" : ""))
+        .help(AskAnswers.whole(row, from: heldHost) + (row.isAnsweredOnce ? "\n\(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : DesignCopy.Asks.hostOnceOnly)" : ""))
     }
 
     private func amberTag(_ text: String) -> some View {
@@ -1342,12 +1342,15 @@ enum AskAnswers {
     /// The whole of what is held on `host`, to read before it is allowed: the row cuts what does not
     /// fit its width.
     static func whole(_ row: AskLineRow, from host: String) -> String {
-        row.isConnection ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(row.path)"
+        // A path starts with a slash. What the request asks for besides comes before it, in brackets.
+        let gap = row.path.hasPrefix("(") ? " " : ""
+        return row.isConnection ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(gap)\(row.path)"
     }
 
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
-        // A held call to a service is answered once: Allow once or Deny, never a rule.
-        if row.isServiceCall {
+        // A held call to a service, or to a host no rule can name, is answered once: Allow once or
+        // Deny, never a rule.
+        if row.isAnsweredOnce {
             return [(.deny, DesignCopy.Asks.denyWhy), (.allowOnce, DesignCopy.Asks.allowOnceWhy)]
         }
         var out: [(action: AskAction, why: String)] = [

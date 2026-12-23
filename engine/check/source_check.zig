@@ -2474,6 +2474,7 @@ const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/drivers/helper_test.zig", .reason = "launches a helper, which the driver starts itself only on a Mac and on Linux, and launchctl, which only a Mac has: each skipped where it cannot run only" },
     .{ .path = "src/drivers/download.zig", .reason = "takes one port on both loopback addresses: skipped only where the machine has no IPv6" },
     .{ .path = "src/drivers/import/walk_git_test.zig", .reason = "makes a file whose name is over 255 bytes, which only a Mac's disk takes: skipped off a Mac only" },
+    .{ .path = "src/helper/boundary/service.zig", .reason = "dials a service that answers nothing, where a Mac's own loopback answers at once: skipped on a Mac only" },
     .{ .path = "src/helper/storage/scrub_pem_test.zig", .reason = "makes and reads a database with the sqlite3 program, which every Mac has: skipped only off a Mac, where it is missing" },
 };
 

@@ -42,6 +42,7 @@
 //! where the rings stand, a report belongs before the moment when its place in its ring does, and
 //! the kernel's mark waits until the rings were read up to there (`Link.ringsRead`), or until
 //! `Options.moment_wait_ms` has passed: a guest that never finishes a report holds up no receipt.
+//! Such a mark says that reports from before the moment may still come (`unread`).
 //!
 //! What the matcher decides of each fact is an opinion, kept apart from the record
 //! (`opinion-stored-apart`): `Opinions` appends it to `{computer}/opinions.jsonl`, outside
@@ -822,7 +823,7 @@ pub const Link = struct {
             .late => true,
         };
         const since = l.disk_at orelse return;
-        if (!l.putMark(s, since, late)) {
+        if (!l.putMark(s, since, late, false)) {
             state.* = .late;
             return;
         }
@@ -834,10 +835,11 @@ pub const Link = struct {
     }
 
     /// The mark of checkpoint `since` among the lines of source `s`; false with no room for it.
-    fn putMark(l: *Link, s: Stream, since: u64, late: bool) bool {
+    /// `unread`: lines from before the moment may still come after it.
+    fn putMark(l: *Link, s: Stream, since: u64, late: bool, unread: bool) bool {
         var buf: [96]u8 = undefined;
         const says = late and !l.opts.planted.late_unsaid;
-        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}}}", .{ since, if (says) ",\"late\":true" else "" }) catch |err| switch (err) {
+        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}{s}}}", .{ since, if (says) ",\"late\":true" else "", if (unread) ",\"unread\":true" else "" }) catch |err| switch (err) {
             // A number of 64 bits fits: with none that did, the mark would stay owed.
             error.NoSpaceLeft => return false,
         };
@@ -860,10 +862,14 @@ pub const Link = struct {
             l.rings_laid_out = false;
             l.rings_read = null;
             if (region == null) {
-                // What was not read of them never will be.
-                for (0..l.moments_len) |i| {
-                    l.moments[i].passed = true;
-                    if (!l.moments[i].in and !l.moments[i].due) l.markDue(i, true, null);
+                // What was not read of them never will be. Some of it may be of after the newest
+                // moment, and a gap ends at the first mark after it: one mark goes in for all that wait.
+                const moments = l.moments[0..l.moments_len];
+                for (moments, 0..) |*m, i| {
+                    m.passed = true;
+                    if (i + 1 < moments.len) {
+                        if (!m.in) moments[i + 1].standsFor(m);
+                    } else if (!m.in and !m.due) l.markDue(i, true, null);
                 }
                 l.kernelMarks();
             }
@@ -1027,7 +1033,7 @@ pub const Link = struct {
     }
 
     fn putOwed(l: *Link, m: *Moment) void {
-        if (l.putMark(.kernel_ring, m.id, m.late)) m.in = true else m.late = true;
+        if (l.putMark(.kernel_ring, m.id, m.late, !m.passed)) m.in = true else m.late = true;
     }
 
     /// Puts in the mark there was no room for, and lets go of the moments that are over: under the
@@ -1074,7 +1080,8 @@ pub const Link = struct {
     /// came after, last.
     fn withSince(l: *Link, fields: []const u8, since: ?u64) []const u8 {
         const id = since orelse return fields;
-        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], ",\"since\":{d}}}", .{id}) catch |err| switch (err) {
+        const after = if (fields.len > "{}".len) "," else "";
+        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], "{s}\"since\":{d}}}", .{ after, id }) catch |err| switch (err) {
             // `kept_line_max` holds any: a line that named none would be put by its number.
             error.NoSpaceLeft => return fields,
         };
@@ -2890,8 +2897,8 @@ const TestRings = struct {
     }
 };
 
-/// The kernel's lines `link` holds: `m` and the checkpoint of a mark, `late` after it, or the pid of
-/// a report and the checkpoint it names; and for each gap, how many numbers it takes.
+/// The kernel's lines `link` holds: `m` and the checkpoint of a mark, `late` and `unread` after it, or
+/// the pid of a report and the checkpoint it names; and for each gap, how many numbers it takes.
 fn kernelSays(link: *Link, out: *std.ArrayList(u8)) ![]const u8 {
     out.clearRetainingCapacity();
     const s = &link.streams[indexOf(.kernel_ring)];
@@ -2907,7 +2914,7 @@ fn kernelSays(link: *Link, out: *std.ArrayList(u8)) ![]const u8 {
         const o = parsed.value.object;
         const since = if (o.get("since")) |v| v.integer else -1;
         if (o.get("control") != null) {
-            try out.print(testing.allocator, "m{d}{s}, ", .{ since, if (o.get("late") != null) " late" else "" });
+            try out.print(testing.allocator, "m{d}{s}{s}, ", .{ since, if (o.get("late") != null) " late" else "", if (o.get("unread") != null) " unread" else "" });
         } else try out.print(testing.allocator, "{d}@{d}, ", .{ if (o.get("pid")) |v| v.integer else -1, since });
     }
     if (s.next_n > n) try out.print(testing.allocator, "gap {d}, ", .{s.next_n - n});
@@ -2959,6 +2966,29 @@ test "what the kernel dropped after its last report, or reserved and never wrote
     try testing.expectEqualStrings("m0, 10@0, gap 4, ", try kernelSays(link, &out));
 }
 
+test "what the rings still hold as nothing reads them any more is one gap up to the mark of the newest checkpoint, however many marks wait" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true, .moment_wait_ms = std.math.maxInt(u32) });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    // A place nobody writes holds up every mark, and three programs start after the last.
+    _ = t.reserve(0);
+    link.diskAt(1);
+    link.diskAt(2);
+    t.read(&reader, link);
+    for (11..14) |pid| t.write(0, t.reserve(0), @intCast(pid));
+    try testing.expectEqualStrings("m0, ", try kernelSays(link, &out));
+    link.readsRings(null);
+    // The four places, and the mark that waited.
+    try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
+    try testing.expectEqual(@as(usize, 0), link.moments_len);
+}
+
 test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
@@ -2998,13 +3028,13 @@ test "a guest that never writes a report it reserved, says its ring is further o
         // Its time is up.
         link.opts.moment_wait_ms = 0;
         if (reader) |*r| t.read(r, link) else link.ringsRead(null);
-        try testing.expectEqualStrings("m0, gap 1, m1 late, ", try kernelSays(link, &out));
+        try testing.expectEqualStrings("m0, gap 1, m1 late unread, ", try kernelSays(link, &out));
         // Once written it still came before the checkpoint, and one after it did not.
         if (how == .unwritten) {
             t.write(0, held, 10);
             t.write(0, t.reserve(0), 11);
             t.read(&reader.?, link);
-            try testing.expectEqualStrings("m0, gap 1, m1 late, 10@0, 11@1, ", try kernelSays(link, &out));
+            try testing.expectEqualStrings("m0, gap 1, m1 late unread, 10@0, 11@1, ", try kernelSays(link, &out));
         }
         link.readsRings(null);
         try testing.expectEqual(@as(usize, 0), link.moments_len);
@@ -3083,6 +3113,21 @@ test "a line as long as a source gives still names its checkpoint, and is kept" 
     const s = &link.streams[indexOf(.boundary)];
     try testing.expectEqual(@as(usize, 2), s.len);
     try testing.expect(std.mem.endsWith(u8, s.body(s.at(1)), "nnn\",\"since\":18446744073709551615}"));
+}
+
+test "a line of the boundary's with no field of its own reads, and names its checkpoint" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
+    defer link.destroy();
+    const hook = link.boundaryHook();
+    const s = &link.streams[indexOf(.boundary)];
+    // Its kind, and the fields every line of the boundary has, which the record says itself.
+    const line = "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\"}";
+    hook.line_fn(hook.ctx, line);
+    link.diskAt(3);
+    hook.line_fn(hook.ctx, line);
+    try testing.expectEqual(@as(usize, 3), s.len);
+    try testing.expectEqualStrings("\x06lookup{}", s.body(s.at(0)));
+    try testing.expectEqualStrings("\x06lookup{\"since\":3}", s.body(s.at(2)));
 }
 
 test "an opinion is one line naming the matcher, the fact and what it decided" {

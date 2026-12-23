@@ -58,6 +58,14 @@ pub const Finder = struct {
         return f.step != 0;
     }
 
+    /// Whether two characters or more of what may be a stretch were taken. One alone is taken again
+    /// with the rest of its stretch: far enough before the next block that fills one (`feed`).
+    fn underWay(f: *const Finder) bool {
+        return for (f.runs) |r| {
+            if (r.chars >= 2) break true;
+        } else false;
+    }
+
     /// Takes the next bytes. Of each stretch, `out.wideFrom(at)` is told where it starts,
     /// `out.wideText(bytes)` is given it, in as many parts as it comes in, and `out.wideEnd()` is told
     /// that it ended.
@@ -72,7 +80,8 @@ pub const Finder = struct {
                 until = @max(until, @min(bytes.len, i + tail_max));
                 continue;
             }
-            if (i == until) {
+            // A stretch under way goes on byte by byte: what it has so far is not looked for again.
+            if (i >= until and !f.underWay()) {
                 const next = @min(nextBlock(bytes, i), bytes.len);
                 // Nothing of a stretch comes more than so far before the first block it fills.
                 const from = @max(i, next -| tail_max);
@@ -179,6 +188,27 @@ const Seen = struct {
         s.open = false;
     }
 };
+
+test "a stretch under way where the finder would step over text is found" {
+    const gpa = testing.allocator;
+    const min = 12;
+    // Each place a stretch may start around the first such place, in each width.
+    for ([_]usize{ 2, 4 }) |width| for (0..Finder.tail_max + 32) |from| {
+        errdefer std.debug.print("from {d}, {d} bytes to a character\n", .{ from, width });
+        var text: [700]u8 = @splat('x');
+        for (0..min) |k| {
+            @memset(text[from + width * k ..][0..width], 0);
+            text[from + width * k] = 'A' + @as(u8, @intCast(k));
+        }
+        const in = try gpa.alloc(bool, text.len);
+        defer gpa.free(in);
+        @memset(in, false);
+        var seen: Seen = .{ .in = in, .text = &text };
+        var f: Finder = .{ .min = min };
+        f.feed(&text, &seen);
+        try testing.expect(in[from]);
+    };
+}
 
 test "every stretch of characters in UTF-16 or UTF-32 is found, however the text is cut, and nothing else is" {
     const gpa = testing.allocator;

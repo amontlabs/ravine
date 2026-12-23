@@ -1251,13 +1251,14 @@ pub const Runner = struct {
         var key_hex: [64]u8 = undefined;
         var body_hex: [64]u8 = undefined;
         const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
+        var shown: [boundary.hold.path_shown_max]u8 = undefined;
         owed.heldAgain(&r.owed_ends, fp.key);
         r.server.push(.{ .held = .{
             .fingerprint = hexOf(&key_hex, fp.key),
             .host = fp.host(),
             .port = fp.port,
             .method = fp.method(),
-            .path = fp.path(),
+            .path = fp.shownTarget(&shown),
             .body_sha256 = body,
             .rule_version = version,
             .copies = copies,

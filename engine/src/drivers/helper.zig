@@ -369,6 +369,7 @@ const SecretCopy = struct {
 };
 
 const NameCopy = struct { id: u64, name: api.ComputerName };
+const Names = api.List(NameCopy, core.limits.computers);
 
 /// What a restore leaves its computer as.
 const Restart = enum { none, run, pause };
@@ -380,8 +381,7 @@ const Snapshot = struct {
     secrets: []SecretCopy = &.{},
     /// Every computer the engine holds, for the SSH entries.
     names: ?[]NameCopy = null,
-    /// The order of the snapshot among those of the SSH entries: an older one never overwrites
-    /// the file a newer one wrote.
+    /// The order of the copy among those of the names: an older one never takes the place of a newer.
     names_seq: u64 = 0,
     link_url: ?api.Url = null,
     restart: Restart = .none,
@@ -630,8 +630,17 @@ pub const HelperDriver = struct {
     /// Guards the places of `computer_locks`, not the locks in them.
     computer_locks_mutex: sys.Mutex = .{},
     computer_locks: [computer_locks_max]ComputerLock = @splat(.{}),
+    /// Held while the SSH entries are written, and guards the two after it.
     ssh_mutex: sys.Mutex = .{},
-    ssh_written: u64 = 0,
+    /// The last copy handed in of the computers' names, and its number: the entries are of these.
+    ssh_names: Names = .{},
+    ssh_names_seq: u64 = 0,
+    /// The thread that writes the entries once the engine gave its view.
+    ssh_writer: ?std.Thread = null,
+    /// The computers whose entry is set aside (`writeSsh`), as the entries were last written. Its
+    /// lock is held for no input or output: a list of computers asks for each of them.
+    ssh_aside_mutex: sys.Mutex = .{},
+    ssh_aside: api.List(u64, core.limits.computers) = .{},
 
     exec: signin.opener.Exec = .{},
 
@@ -639,7 +648,8 @@ pub const HelperDriver = struct {
     dropped: std.atomic.Value(u64) = .init(0),
     /// Things the helpers said unasked that the sink had no room for, or that did not read.
     events_dropped: std.atomic.Value(u64) = .init(0),
-    /// Writes of the SSH entries that failed: the next change of the computers writes them again.
+    /// Times the SSH entries were not written, or not each under its computer's name: the next change
+    /// of the computers writes them again.
     ssh_failures: std.atomic.Value(u64) = .init(0),
     /// Attached secrets a start could not hand its helper: the vault held no value of them.
     secrets_missing: std.atomic.Value(u64) = .init(0),
@@ -667,31 +677,41 @@ pub const HelperDriver = struct {
         return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .taken_fn = engineHas, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .preview_key_fn = previewKey, .supports_diff = true };
     }
 
-    /// The alias of the computer named `name`, its name when ssh takes it as a host: a
-    /// computer whose name ssh cannot take has no entry (`writeSsh`).
+    /// The alias `ssh` takes for the computer named `name`: its name. None when ssh cannot take that
+    /// as a host, and none when its entry is set aside: `ssh <name>` then reaches a host of the user's.
     fn sshAlias(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias {
-        _ = ctx;
-        _ = computer;
-        if (!ssh.names.validAlias(name)) return null;
+        if (!ssh.names.validAlias(name) or of(ctx).isSetAside(@backingInt(computer))) return null;
         return api.SshAlias.init(name) catch null;
     }
 
+    /// Whether the entry of `computer` is set aside.
+    fn isSetAside(self: *HelperDriver, computer: u64) bool {
+        self.ssh_aside_mutex.lock();
+        defer self.ssh_aside_mutex.unlock();
+        return std.mem.indexOfScalar(u64, self.ssh_aside.constSlice(), computer) != null;
+    }
+
     /// How a Mac reaches the computer named `name`: its alias, its user, and the command, which
-    /// names Ravine's entries file unless the user's settings include it first.
+    /// names Ravine's entries file unless the user's settings include it first. For one whose entry is
+    /// set aside it names the file that holds it, whatever those settings include. Another machine
+    /// writes its own entry of the computer from this, under a name that is no host of this one's.
     fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
-        const self: *HelperDriver = @ptrCast(@alignCast(ctx));
-        const alias = sshAlias(ctx, computer, name) orelse return null;
+        const self = of(ctx);
+        if (!ssh.names.validAlias(name)) return null;
+        const aside = self.isSetAside(@backingInt(computer));
         const data_dir = std.mem.trimEnd(u8, self.config.data_dir, "/");
         var entries_buf: sys.PathBuf = undefined;
         const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
             error.NameTooLong => return null,
         };
-        const installed = self.includesEntries(entries);
+        const installed = !aside and self.includesEntries(entries);
         var ravine_buf: sys.PathBuf = undefined;
         const fallback: [:0]const u8 = blk: {
-            const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_dir, ssh.include.ravine_conf_name }) catch |err| switch (err) {
-                error.NameTooLong => break :blk entries,
+            const file = if (aside) ssh.include.aside_conf_name else ssh.include.ravine_conf_name;
+            const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_dir, file }) catch |err| switch (err) {
+                error.NameTooLong => if (aside) return null else break :blk entries,
             };
+            if (aside) break :blk ravine_conf;
             const info = sys.stat(ravine_conf) catch |err| switch (err) {
                 error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => break :blk entries,
             };
@@ -708,7 +728,7 @@ pub const HelperDriver = struct {
             error.NoSpaceLeft => return null,
         };
         return .{
-            .ssh_alias = alias,
+            .ssh_alias = api.SshAlias.init(name) catch return null,
             .user = api.SshUser.init(self.config.ssh_user) catch return null,
             .config_installed = installed,
             .ssh_command = api.SshCommand.init(cmd) catch return null,
@@ -855,6 +875,7 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        self.finishSshStart();
         // The monitor started them, and nobody else does. Each wakes the monitor as it ends: what
         // wakes it is closed after the last one.
         for (&self.stoppers) |*slot| self.joinStopper(slot);
@@ -888,6 +909,7 @@ pub const HelperDriver = struct {
     /// seen gone.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
     /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
+    /// The SSH entries are written of the computers it holds.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
         self.view = view;
@@ -903,6 +925,7 @@ pub const HelperDriver = struct {
             self.watch(@backingInt(row.id), row.helper_gen, null, null);
             self.staleOnAdoption(st, row);
         }
+        self.startSshWriter(st);
     }
 
     /// Marks computer `row` stale when its lease is behind the engine's state: below the last
@@ -1153,8 +1176,7 @@ pub const HelperDriver = struct {
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => {},
             .import_files => job.snap.history = @backingInt(st.history),
-            .setup_computer => try self.snapNames(job, st, null),
-            .drop_computer => |e| try self.snapNames(job, st, e.computer),
+            .setup_computer, .drop_computer => try self.snapNames(job, st),
             .start_computer => |e| {
                 job.snap.policy = policyOf(st, e.computer);
                 try self.snapSecrets(job, v, st, e.computer);
@@ -1188,7 +1210,7 @@ pub const HelperDriver = struct {
             },
             .fork_computer => |e| {
                 job.snap.policy = policyOf(st, e.fork) orelse policyOf(st, e.source);
-                try self.snapNames(job, st, null);
+                try self.snapNames(job, st);
             },
             .open_port => job.snap.link_url = linkOf(st, row.op),
             .close_port => |e| job.snap.port_computer = portComputer(st, row.op, e.port),
@@ -1196,20 +1218,19 @@ pub const HelperDriver = struct {
         return job;
     }
 
-    /// Every computer the engine holds, but `without`, one being dropped.
-    fn snapNames(self: *HelperDriver, job: *Job, st: *const core.State, without: ?core.ids.ComputerId) SnapError!void {
-        var n: usize = 0;
-        const names = try self.gpa.alloc(NameCopy, st.computers.len);
-        // Held whole until it is cut to its length, so that it is freed whole.
-        job.snap.names = names;
-        for (st.computers.constSlice()) |*row| {
-            if (without) |w| if (row.id == w) continue;
-            names[n] = .{ .id = @backingInt(row.id), .name = row.name };
-            n += 1;
-        }
-        if (n != names.len) job.snap.names = try self.gpa.realloc(names, n);
+    /// Every computer the engine holds, those being made or dropped with them.
+    fn snapNames(self: *HelperDriver, job: *Job, st: *const core.State) SnapError!void {
+        var names: Names = .{};
+        const seq = self.copyNames(&names, st);
+        job.snap.names = try self.gpa.dupe(NameCopy, names.constSlice());
+        job.snap.names_seq = seq;
+    }
+
+    /// Copies into `names` every computer `st` holds, and numbers the copy.
+    fn copyNames(self: *HelperDriver, names: *Names, st: *const core.State) u64 {
+        for (st.computers.constSlice()) |*row| names.appendAssumeCapacity(.{ .id = @backingInt(row.id), .name = row.name });
         self.names_seq += 1;
-        job.snap.names_seq = self.names_seq;
+        return self.names_seq;
     }
 
     fn snapSecrets(self: *HelperDriver, job: *Job, v: EngineView, st: *const core.State, computer: core.ids.ComputerId) SnapError!void {
@@ -1606,54 +1627,148 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Writes the SSH entries of the computers the job saw, unless a later job wrote them.
+    /// Writes the SSH entries at the end of `job`, which made a computer, dropped one, or could not.
     fn refreshSsh(self: *HelperDriver, job: *const Job) void {
-        const names = job.snap.names orelse return;
+        self.refreshNames(job.snap.names orelse return, job.snap.names_seq);
+    }
+
+    /// Writes the SSH entries of the computers of the last copy of the names, which is `names` unless
+    /// one numbered above `seq` was handed in: the jobs end in any order.
+    fn refreshNames(self: *HelperDriver, names: []const NameCopy, seq: u64) void {
         self.ssh_mutex.lock();
         defer self.ssh_mutex.unlock();
-        if (job.snap.names_seq <= self.ssh_written) return;
-        self.writeSsh(names) catch |err| switch (err) {
-            else => {
+        if (seq > self.ssh_names_seq) {
+            self.ssh_names_seq = seq;
+            self.ssh_names = .{};
+            for (names) |*one| self.ssh_names.appendAssumeCapacity(one.*);
+        }
+        // Some are being made or dropped, and it is not known which will be there: the folder of each
+        // says which are now, and the end of its job has the entries written again.
+        var there: Names = .{};
+        for (self.ssh_names.constSlice()) |*one| {
+            var dir_buf: sys.PathBuf = undefined;
+            if (exists(self.computerDir(&dir_buf, one.id) orelse continue)) there.appendAssumeCapacity(one.*);
+        }
+        self.writeSsh(there.constSlice()) catch |err| switch (err) {
+            else => _ = self.ssh_failures.fetchAdd(1, .monotonic),
+        };
+    }
+
+    /// Writes the SSH entries as the engine starts, of the computers `st` holds: an entry names the
+    /// program of the Ravine that wrote it, which may have been moved since, and one that could not be
+    /// written then, or was set aside for a name now free, is written. On a thread of its own: the
+    /// engine's waits for no drive.
+    fn startSshWriter(self: *HelperDriver, st: *const core.State) void {
+        self.finishSshStart();
+        var names: Names = .{};
+        const seq = self.copyNames(&names, st);
+        self.ssh_writer = std.Thread.spawn(.{}, writeSshAtStart, .{ self, names, seq }) catch |err| switch (err) {
+            // The next change of the computers writes them.
+            error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => {
                 _ = self.ssh_failures.fetchAdd(1, .monotonic);
                 return;
             },
         };
-        self.ssh_written = job.snap.names_seq;
     }
 
+    fn writeSshAtStart(self: *HelperDriver, names: Names, seq: u64) void {
+        self.refreshNames(names.constSlice(), seq);
+    }
+
+    /// Waits until the entries `setView` has written are written.
+    pub fn finishSshStart(self: *HelperDriver) void {
+        if (self.ssh_writer) |t| t.join();
+        self.ssh_writer = null;
+    }
+
+    /// Writes the entries of the computers of `names`: those the user's settings include, and in a
+    /// file of its own that no settings include, for `ssh -F`, each whose name a `Host` line of the
+    /// user's or the address of a server takes. Its entry is set aside: `ssh <name>`, the user's and
+    /// Ravine's own to the server, goes on reaching that host, and the other computers keep their
+    /// entries. When the user's settings cannot be read as safe, no name is known to be free: every
+    /// entry is set aside, and the file they include stays as it is.
     fn writeSsh(self: *HelperDriver, names: []const NameCopy) !void {
+        std.debug.assert(names.len <= core.limits.computers);
+        var aliases: [core.limits.computers][]const u8 = undefined;
+        for (names, aliases[0..names.len]) |*name, *alias| alias.* = name.name.slice();
+        var taken: [core.limits.computers]bool = @splat(false);
+        const unread = if (self.config.user_ssh_config) |user_cfg| unread: {
+            var user_cfg_buf: sys.PathBuf = undefined;
+            const path = try sys.pathZ(&user_cfg_buf, "{s}", .{user_cfg});
+            ssh.include.aliasCollisions(self.gpa, path, aliases[0..names.len], taken[0..names.len]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :unread true,
+            };
+            break :unread false;
+        } else false;
+        try self.takenByServers(aliases[0..names.len], taken[0..names.len]);
+
         const paths = try self.gpa.alloc([2]sys.PathBuf, names.len);
         defer self.gpa.free(paths);
         const entries = try self.gpa.alloc(ssh.config.Entry, names.len);
         defer self.gpa.free(entries);
+        // The entries set aside are the last of `entries`, the others the first.
         var n: usize = 0;
-        for (names) |*name| {
-            const alias = name.name.slice();
+        var aside_from: usize = names.len;
+        var aside: api.List(u64, core.limits.computers) = .{};
+        for (names, aliases[0..names.len], taken[0..names.len], paths) |*name, alias, is_taken, *path| {
             // A computer whose name ssh cannot take as a host has no entry.
             if (!ssh.names.validAlias(alias)) continue;
             var dir_buf: sys.PathBuf = undefined;
             const dir = self.computerDir(&dir_buf, name.id) orelse return error.NameTooLong;
-            entries[n] = .{
+            const at = if (is_taken or unread) at: {
+                aside.appendAssumeCapacity(name.id);
+                aside_from -= 1;
+                break :at aside_from;
+            } else at: {
+                n += 1;
+                break :at n - 1;
+            };
+            entries[at] = .{
                 .alias = alias,
                 .user = self.config.ssh_user,
-                .identity_file = try sys.pathZ(&paths[n][0], "{s}/ssh/id_ed25519", .{dir}),
-                .known_hosts_file = try sys.pathZ(&paths[n][1], "{s}/ssh/known_hosts", .{dir}),
+                .identity_file = try sys.pathZ(&path[0], "{s}/ssh/id_ed25519", .{dir}),
+                .known_hosts_file = try sys.pathZ(&path[1], "{s}/ssh/known_hosts", .{dir}),
                 .computer = name.id,
             };
-            n += 1;
         }
         var ssh_buf: sys.PathBuf = undefined;
         const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{self.config.data_dir});
         const text = try self.gpa.alloc(u8, ssh.config.text_max);
         defer self.gpa.free(text);
-        var user_cfg_buf: sys.PathBuf = undefined;
-        const user_cfg: ?[:0]const u8 = if (self.config.user_ssh_config) |u|
-            sys.pathZ(&user_cfg_buf, "{s}", .{u}) catch return error.NameTooLong
-        else
-            null;
-        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir }, entries[0..n], user_cfg);
+        const opts: ssh.config.Options = .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir };
+        // First, so that a computer whose entry leaves the other file has one at every moment.
+        var aside_buf: sys.PathBuf = undefined;
+        if (aside.len > 0 or exists(try sys.pathZ(&aside_buf, "{s}/{s}", .{ ssh_dir, ssh.include.aside_conf_name }))) {
+            try ssh.config.writeManaged(self.gpa, ssh_dir, ssh.include.aside_conf_name, text, opts, entries[aside_from..], null);
+        }
+        if (!unread) try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, opts, entries[0..n], null);
+        {
+            self.ssh_aside_mutex.lock();
+            defer self.ssh_aside_mutex.unlock();
+            self.ssh_aside = aside;
+        }
+        if (aside.len > 0) _ = self.ssh_failures.fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
             try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
+        }
+    }
+
+    /// Marks in `taken` each of `aliases` that is the address of a registered server.
+    fn takenByServers(self: *HelperDriver, aliases: []const []const u8, taken: []bool) error{OutOfMemory}!void {
+        var servers = io.hosts.Registry.load(self.gpa, self.config.data_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // No server is reached from a list that does not read.
+            error.Damaged, error.ReadFailed, error.NameTooLong => return,
+        };
+        defer servers.deinit();
+        for (servers.hosts.items) |*h| {
+            const at = std.mem.indexOfScalar(u8, h.ssh_target, '@');
+            const address = if (at) |i| h.ssh_target[i + 1 ..] else h.ssh_target;
+            // ssh compares a host with a pattern in any case.
+            for (aliases, taken) |alias, *one| if (std.ascii.eqlIgnoreCase(alias, address)) {
+                one.* = true;
+            };
         }
     }
 
@@ -1722,6 +1837,7 @@ pub const HelperDriver = struct {
             .failed, .gave_up => self.removeUnmade(id, @backingInt(job.row.id)),
             .ok => {},
         }
+        self.refreshSsh(job);
         return outcome;
     }
 
@@ -1785,7 +1901,12 @@ pub const HelperDriver = struct {
             }
             var tmp_buf: sys.PathBuf = undefined;
             const tmp = sys.pathZ(&tmp_buf, "{s}/disk.raw.tmp", .{dir}) catch return failed;
-            cloneFile(base, tmp) catch |err| return switch (err) {
+            // The base disk may be a link to one on another drive, which a copy does not follow.
+            var real_buf: [sys.path_max]u8 = undefined;
+            const real = sys.realpath(base, &real_buf) catch return failed;
+            var from_buf: sys.PathBuf = undefined;
+            const from = sys.pathZ(&from_buf, "{s}", .{real}) catch return failed;
+            cloneFile(from, tmp) catch |err| return switch (err) {
                 error.NoSpace => .{ .failed = .disk_too_small },
                 error.Failed => failed,
             };
@@ -1806,7 +1927,6 @@ pub const HelperDriver = struct {
         var token_buf: sys.PathBuf = undefined;
         const own_identity = exists(sys.pathZ(&token_buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return failed);
         self.provideSsh(dir, null, if (own_identity) null else id) catch return failed;
-        self.refreshSsh(job);
         return .ok;
     }
 
@@ -1858,7 +1978,8 @@ pub const HelperDriver = struct {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
-        const outcome = try self.dropLocked(client, job, id);
+        const outcome = try self.dropLocked(client, id);
+        self.refreshSsh(job);
         switch (outcome) {
             .failed => self.sayStopped(id, ended),
             .ok, .gave_up => {},
@@ -1866,7 +1987,7 @@ pub const HelperDriver = struct {
         return outcome;
     }
 
-    fn dropLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
+    fn dropLocked(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -1883,7 +2004,6 @@ pub const HelperDriver = struct {
         } else |err| switch (err) {
             error.PathTooLong, error.BadPath => {},
         }
-        self.refreshSsh(job);
         return .ok;
     }
 
@@ -2580,6 +2700,7 @@ pub const HelperDriver = struct {
             .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
             .ok => {},
         }
+        self.refreshSsh(job);
         return outcome;
     }
 
@@ -2619,7 +2740,6 @@ pub const HelperDriver = struct {
             },
             error.Damaged, error.VersionNewer => return failed,
         }
-        self.refreshSsh(job);
         return .ok;
     }
 

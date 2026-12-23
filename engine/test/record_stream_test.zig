@@ -1499,6 +1499,14 @@ const Paper = struct {
         p.lossy = p.lossy or p.droppedLines() > dropped;
     }
 
+    /// The last report of `ring` is not written yet: its place alone is reserved.
+    fn holdLast(p: *Paper, ring: usize) void {
+        const at = ring_drain.data_off_min + (ring * nslots + (p.next[ring] - 1) % nslots) * ring_drain.rec_size;
+        const slot = p.region[at..][0..ring_drain.rec_size];
+        p.unwritten = .{ .at = at, .rec = slot.* };
+        @memset(slot, 0);
+    }
+
     /// The report whose place was reserved is written, however late.
     fn writeLate(p: *Paper) void {
         const u = p.unwritten orelse return;
@@ -1714,6 +1722,49 @@ const Paper = struct {
         try p.check(true);
     }
 };
+
+test "a program the kernel reports after its checkpoint's mark had to go in without it is in that checkpoint's receipt, once, though the recorder lost the count in between" {
+    // Whether the recorder said it holds the lines from before that: those it did not come again.
+    for ([_]bool{ true, false }) |says| {
+        errdefer std.debug.print("lines acknowledged: {}\n", .{says});
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var prng: std.Random.DefaultPrng = .init(1);
+        const region = try gpa.alignedAlloc(u8, .@"8", Paper.region_len);
+        defer gpa.free(region);
+        var p: Paper = .{ .arena = arena, .random = prng.random(), .planted = .{}, .region = region, .calm = true };
+        defer if (p.link) |l| l.destroy();
+        const kernel = @backingInt(rec.Stream.kernel_ring);
+        try p.start();
+        try p.hear();
+        // Program 0 is reported, and program 1 has its place in the ring alone.
+        try p.act(.process);
+        p.readRings(true);
+        try p.act(.process);
+        p.holdLast(0);
+        while (p.given < 1) try p.checkpoint();
+        // The mark's time is up.
+        p.link.?.opts.moment_wait_ms = 0;
+        p.link.?.ringsRead(.of(&p.reader.?));
+        try p.deliver(kernel, 1000, says);
+        try p.countsDie();
+        try p.hear();
+        p.writeLate();
+        p.readRings(true);
+        try p.act(.process);
+        p.readRings(true);
+        try p.deliver(kernel, 1000, true);
+        while (p.given < 2) try p.checkpoint();
+        for ([_][]const u8{ "01", "2" }, 1..) |want, id| {
+            const lines = try receipts.parseLines(arena, p.text.items);
+            const r = try receipts.receiptAlongOf(arena, "c1", lines, try receipts.causalMarks(arena, lines), null, id, true);
+            var got: std.ArrayList(u8) = .empty;
+            for (r.lines) |*l| if (std.mem.eql(u8, l.kind, "process")) try got.print(arena, "{d}", .{receipts.intField(l.object, "pid").?});
+            try testing.expectEqualStrings(want, got.items);
+        }
+    }
+}
 
 test "random acts of every kind, a ring that wraps, places never written, no room, links that break and power-offs: no receipt shows an effect without its cause unless it says what it lacks" {
     for (0..150) |seed| {

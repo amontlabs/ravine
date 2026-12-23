@@ -35,6 +35,12 @@ request {
   body slot tool.env 32
   body slot tool.envc 0
   declared name tool.name reset tool.kind, tool.name, tool.env, tool.envc
+  # The item of the input being read. Whether it lists a tool with no type while its own type may
+  # still say that this is history, and the type of the element of its `tools` being read,
+  # which may be a namespace that holds tools of its own.
+  doc slot item.kind 40
+  doc flag untyped
+  doc slot holder.kind 64
 
   # Who runs a `shell`: the program, when it names no environment or the `local` one; OpenAI, in
   # the container it hosts. Anything else, or anything written unclearly, is unknown.
@@ -48,6 +54,17 @@ request {
     == "shell" -> shell
     == "function" "custom" "local_shell" "apply_patch" "computer_use_preview" -> program
     starts "web_search" "file_search" "mcp" "code_interpreter" "image_generation" -> provider
+    else -> unknown
+  }
+  classify holder_kind of holder.kind {
+    == "shell" -> shell
+    == "function" "custom" "local_shell" "apply_patch" "computer_use_preview" -> program
+    starts "web_search" "file_search" "mcp" "code_interpreter" "image_generation" -> provider
+    else -> unknown
+  }
+  # A namespace holds functions and custom tools alone.
+  classify held_kind of tool.kind {
+    == "function" "custom" -> program
     else -> unknown
   }
   classify plugin of tool.kind {
@@ -66,6 +83,35 @@ request {
   on begin string number bool null tools.environment { other tool.envc }
   on string begin number bool null tools.environment.type { take tool.env }
   on string tools.name, tools.server_label { add tool.name piece }
+
+  on string input.type { take item.kind  add kind piece }
+  on begin number bool null input.type { take item.kind }
+
+  # Tools given inside the conversation: an item of the input, `additional_tools` or
+  # `tool_search_output`, has a `tools` of its own, and OpenAI turns on what it lists as it does
+  # the request's. A namespace there is a list of tools and no tool itself. `mcp_list_tools` says
+  # what a server listed before: its tools have no type, and it turns none on.
+  on begin input.tools if object and at(2) { reset holder.kind, tool.kind, tool.name, tool.env, tool.envc }
+  on begin input.tools if at(2) or object { declare unknown "" }
+  on end input.tools if object and at(2) {
+    if not holder.kind absent {
+      if not holder.kind == "namespace" { declare holder_kind holder.kind }
+    } else if item.kind absent or item.kind == "mcp_list_tools" { set untyped }
+    else { declare unknown "" }
+  }
+  on string input.tools, input.tools.tools if last { declare unknown "" }
+  on number bool input.tools, input.tools.tools { declare unknown "" }
+  on null input.tools if at(2) { declare unknown "" }
+  on string begin number bool null input.tools.type { take holder.kind }
+  on begin input.tools.tools if object and at(3) { reset tool.kind, tool.name, tool.env, tool.envc }
+  on begin input.tools.tools if at(3) or object { declare unknown "" }
+  on end input.tools.tools if object and at(3) { declare held_kind tool.kind }
+  on null input.tools.tools if at(3) { declare unknown "" }
+  on string begin number bool null input.tools.tools.type { take tool.kind }
+  on begin input.tools.environment if object { mark tool.envc }
+  on begin string number bool null input.tools.environment { other tool.envc }
+  on string begin number bool null input.tools.environment.type { take tool.env }
+  on string input.tools.name, input.tools.server_label, input.tools.tools.name { add tool.name piece }
 
   on begin plugins if object and at(1) { reset tool.kind, tool.name, tool.env, tool.envc }
   on begin plugins if at(1) or object { declare unknown "plugin" }
@@ -117,11 +163,12 @@ request {
 
   on begin input if at(1) {
     add items 1
-    if object { reset kind, id, bytes }
+    if object { reset kind, id, bytes, item.kind, untyped }
   }
   on begin input.output { capture }
-  on end input if object and at(1) {
-    if kind ends "_output" { account tool_result id=id bytes=bytes cut=id.cut }
+  on end input if object {
+    if at(1) and kind ends "_output" { account tool_result id=id bytes=bytes cut=id.cut }
+    if untyped and not item.kind == "mcp_list_tools" { declare unknown "" }
   }
 
   on string begin number bool null ^type { take message.type }
@@ -139,7 +186,6 @@ request {
   on string previous_response_id { whole { account previous_reply text } }
   on string conversation, conversation.id { whole { account conversation text } }
   on string prompt_cache_key { whole { account client_tag text } }
-  on string input.type { add kind piece }
   on string input.call_id { add id piece }
   on string input.output { add bytes len }
   on number max_output_tokens { fact max_output count }
@@ -224,14 +270,16 @@ reply {
 
   on begin ^item if item and object { reset item_kind, item_id, call_id, name, told }
   on begin ^output if item and object { reset output_kind, item_id, call_id, name, told }
+  # A call is told at its input only when its kind, its id and its name came before it. OpenAI writes
+  # the name after the input, and the end of the item tells what was not told.
   on begin ^item.action if item {
     set i = output_index or at_root(1) or 0
-    do tell_item
+    if item_kind one and call_id.set { do tell_item }
     capture
   }
   on begin ^output.action if item {
     set i = output_index or at_root(1) or 0
-    do tell_output
+    if output_kind one and call_id.set { do tell_output }
     capture
   }
   on end ^output if item and object and (output_kind ends "_call" or output_kind unclear or output_kind cut) {
@@ -246,12 +294,12 @@ reply {
   on string ^(item|output).name if item { add name piece }
   on string ^item.(arguments|input) if item {
     set i = output_index or at_root(1) or 0
-    do tell_item
+    if item_kind one and call_id.set and name.set { do tell_item }
     if not empty { fact tool_input i piece }
   }
   on string ^output.(arguments|input) if item {
     set i = output_index or at_root(1) or 0
-    do tell_output
+    if output_kind one and call_id.set and name.set { do tell_output }
     if not empty { fact tool_input i piece }
   }
   on string ^(item|output).encrypted_content if item { add reasoning len }
@@ -297,7 +345,9 @@ reply {
   on string service_tier if whole_response {
     whole { if not wrapped or event == "response.completed" { fact tier_answered text } }
   }
-  on string error.(code|type) if whole_response { whole { fact failure text } }
+  # An error is in a reply read whole, in the response an event wraps, or in an event of its own,
+  # which is all a WebSocket gives when a plan's limit is reached.
+  on string error.(code|type) if whole_response or not wrapped and event == "error" { whole { fact failure text } }
   on string ^code if not wrapped and event == "error" { whole { fact failure text } }
 
   on number ^output_index { set output_index = count }

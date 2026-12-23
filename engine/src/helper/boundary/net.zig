@@ -384,7 +384,12 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
 /// neither the deny list nor the default route: those are the network's, which never reaches
 /// this Mac, and a service's channel is not the network.
 pub fn connectLoopback(port: u16, timeout_ms: i32, cancel: Fd) DialError!Fd {
-    return openTcp(Address.loopback(port), timeout_ms, .{ .cancel = cancel }, false);
+    return connectLoopbackOr(port, timeout_ms, cancel, -1);
+}
+
+/// `connectLoopback`, whose wait `also` ends as `cancel` does; -1 for none.
+pub fn connectLoopbackOr(port: u16, timeout_ms: i32, cancel: Fd, also: Fd) DialError!Fd {
+    return openTcp(Address.loopback(port), timeout_ms, .{ .cancel = cancel, .also = also }, false);
 }
 
 fn openTcp(address: Address, timeout_ms: i32, dial: Dial, bind_default: bool) DialError!Fd {
@@ -775,6 +780,24 @@ pub const Resolved = union(enum) {
     refused,
     /// The resolver could not be reached, or did not answer.
     no_answer,
+    /// A resolver dial was refused by the default route check.
+    not_dialed: NotDialed,
+};
+
+/// Why nothing of a computer leaves this Mac now.
+pub const NotDialed = enum {
+    /// Its default route leaves by a tunnel, a VPN's.
+    tunnel_default,
+    /// It has no default route.
+    no_route,
+
+    /// The record's word for it.
+    pub fn word(n: NotDialed) []const u8 {
+        return switch (n) {
+            .tunnel_default => "default-route-is-a-tunnel",
+            .no_route => "no-default-route",
+        };
+    }
 };
 
 /// Waits until `fd` can be read, or written.
