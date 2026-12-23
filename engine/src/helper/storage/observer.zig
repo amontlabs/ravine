@@ -3434,6 +3434,8 @@ const Rig = struct {
     /// The computer's folder, for a start that is one of several (`next`).
     folder: io.SimStorageIo,
     keeper: journal_place.Keeper = undefined,
+    /// The computer's newest checkpoint.
+    newest: u64 = 0,
 
     fn emit(ctx: *anyopaque, e: Event) void {
         const r: *Rig = @ptrCast(@alignCast(ctx));
@@ -3492,7 +3494,7 @@ const Rig = struct {
     /// The computer starts, once more or for the first time, and only what is said from then on counts.
     fn next(r: *Rig) !Observer {
         r.rec.events.clearRetainingCapacity();
-        r.keeper = .{ .s = r.folder.storage(), .ctx = r, .failed = journal_place.quiet };
+        r.keeper = .{ .s = r.folder.storage(), .newest = &r.newest, .ctx = r, .failed = journal_place.quiet };
         return r.observer(.{ .place = &r.keeper });
     }
 
@@ -7520,6 +7522,48 @@ test "a journal moved away and back: the log written into its first place meanwh
     }
 }
 
+test "a disk restored from a time when nobody followed its log is one nobody followed, wherever its journal is" {
+    const r = try movableRig();
+    defer r.deinit();
+    const jb = image.journal_block;
+    const gpa = testing.allocator;
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try r.readNames(&obs);
+        r.disk[1024 + 0xE0] = 12;
+        try plantJournal(r, &obs, 40, true, .free_counts);
+        r.land(&obs, 0);
+        try plantJournal(r, &obs, jb, false, .free_counts);
+        r.disk[1024 + 0xE0] = image.journal_ino;
+        r.land(&obs, 0);
+    }
+    // Checkpoint 1 holds the log nobody followed, in the journal's first place.
+    r.newest = 1;
+    const one = try gpa.dupe(u8, r.disk);
+    defer gpa.free(one);
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try r.readNames(&obs);
+        writePlantedBack(r, &obs, jb);
+    }
+    // Checkpoint 2 holds a log the run before followed.
+    r.newest = 2;
+    r.sync();
+    var j: image.Journal = .{ .base = jb, .seq = 2 };
+    try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+    const two = try gpa.dupe(u8, r.disk);
+    defer gpa.free(two);
+    for ([_][]const u8{ two, one }, [_]u64{ 2, 1 }, 0..) |disk, checkpoint, want| {
+        try journal_place.restoring(r.folder.storage(), checkpoint);
+        @memcpy(r.disk, disk);
+        var obs = try r.next();
+        defer obs.deinit();
+        try testing.expectEqual(want, r.gapsOf(.journal));
+    }
+}
+
 test "a journal moved by a write the helper was killed before it saw: the log there is one nobody followed" {
     const r = try movableRig();
     defer r.deinit();
@@ -7567,12 +7611,12 @@ test "a place that cannot be read, or kept, is a gap at that start, and the next
         }
         switch (what) {
             .unread => {
-                try s.writeDurable("journal.place", "7+16\n");
+                try s.writeDurable("journal.place", "7+16 since 0\n");
                 s.unreadable = .{ .name = "journal.place", .off = 0, .len = 1 };
             },
             .first => s.fault = .{ .at = 1, .op = .rename, .effect = .no_space },
             .later => {
-                try s.writeDurable("journal.place", "40+16\n");
+                try s.writeDurable("journal.place", "40+16 since 0\n");
                 s.fault = .{ .at = 1, .op = .rename, .effect = .no_space };
             },
             .moved => {},
@@ -7616,7 +7660,7 @@ test "the place kept is the journal's runs in the order of its log" {
     r.disk[60 * block_size ..][0..block_size].* = r.disk[image.journal_block * block_size ..][0..block_size].*;
     var obs = try r.next();
     defer obs.deinit();
-    try testing.expectEqualStrings("60+8 50+8\n", r.folder.contents("journal.place").?);
+    try testing.expectEqualStrings("60+8 50+8 since 0\n", r.folder.contents("journal.place").?);
 }
 
 test "once the block of a file's inode is written in place, no block is told as the file's until its inode changes" {

@@ -8,7 +8,7 @@
 //! - `restore.tmp` and `restore.marker`: a restore under way (`restore.zig`).
 //! - `fork-ID.tmp` and `fork-ID.raw`: a fork's disk being made, and made (`fork.zig`).
 //! - `journal.place`, and `journal.tmp` as it is written: whether the log on the disk was followed
-//!   (`journal_place.zig`). A restore keeps it, and a fork begins with an empty log and one of its own.
+//!   (`journal_place.zig`). A fork begins with an empty log and one of its own.
 //!
 //! Checkpoint k reads as its segment's disk (the base that ends the segment, or `disk.raw` for the
 //! last) with every delta of the segment from k on laid over it, the oldest winning for each block.

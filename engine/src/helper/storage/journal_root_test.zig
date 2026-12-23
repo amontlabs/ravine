@@ -170,6 +170,7 @@ const World = struct {
     /// The computer's folder.
     folder: io.SimStorageIo,
     keeper: journal_place.Keeper = undefined,
+    newest: u64 = 0,
     /// The transactions the log keeps, and for each block the newest that gave it and was not
     /// written in place.
     txns: std.ArrayList(Txn) = .empty,
@@ -411,7 +412,7 @@ const World = struct {
     fn start(w: *World) !void {
         w.held = true;
         errdefer w.held = false;
-        w.keeper = .{ .s = w.folder.storage(), .ctx = w, .failed = journal_place.quiet };
+        w.keeper = .{ .s = w.folder.storage(), .newest = &w.newest, .ctx = w, .failed = journal_place.quiet };
         w.obs = try observer.Observer.init(gpa, .{ .ctx = w, .read = read }, .{ .ctx = w, .emit = emit }, 1, .{
             .journal_blocks = w.room,
             .shadows = @intCast(1 + w.rand.uintLessThan(usize, 6)),

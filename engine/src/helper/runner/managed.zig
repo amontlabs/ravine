@@ -542,7 +542,7 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        r.place = .{ .s = s, .ctx = r, .failed = placeFailed };
+        r.place = .{ .s = s, .newest = &st.newest, .ctx = r, .failed = placeFailed };
         const place = if (r.place) |*p| p else return error.NoStorage;
         if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .place = place })) |o| {
             obs.* = o;

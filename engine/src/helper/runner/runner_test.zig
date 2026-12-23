@@ -3578,7 +3578,7 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             try run.stop();
         }
         // The blocks themselves, and no number made of them.
-        const at_first = std.fmt.comptimePrint("{d}+{d}\n", .{ image.journal_block, image.journal_blocks });
+        const at_first = std.fmt.comptimePrint("{d}+{d} since 0\n", .{ image.journal_block, image.journal_blocks });
         try expectPlace(&w, at_first);
         const disk = try gpa.alloc(u8, disk_blocks * bs);
         defer gpa.free(disk);
@@ -3614,7 +3614,7 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
                 image.sealJournal(js);
                 try fake.guestWrite(base * bs, js);
             }
-            try expectPlace(&w, if (!moved) at_first else if (generation == 2) "nobody\n" else "100+16\n");
+            try expectPlace(&w, if (!moved) at_first else if (generation == 2) "nobody\n" else "100+16 since 0\n");
             try run.stop();
         }
     }
