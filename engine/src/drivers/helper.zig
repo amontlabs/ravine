@@ -1683,9 +1683,10 @@ pub const HelperDriver = struct {
 
     /// Writes the entries of the computers of `names`: those the user's settings include, and in a
     /// file of its own that no settings include, for `ssh -F`, each whose name a `Host` line of the
-    /// user's takes. Its entry is set aside: `ssh <name>` goes on reaching the user's host, and the
-    /// other computers keep their entries. When the user's settings cannot be read as safe, no name is
-    /// known to be free: every entry is set aside, and the file they include stays as it is.
+    /// user's or the address of a server takes. Its entry is set aside: `ssh <name>`, the user's and
+    /// Ravine's own to the server, goes on reaching that host, and the other computers keep their
+    /// entries. When the user's settings cannot be read as safe, no name is known to be free: every
+    /// entry is set aside, and the file they include stays as it is.
     fn writeSsh(self: *HelperDriver, names: []const NameCopy) !void {
         std.debug.assert(names.len <= core.limits.computers);
         var aliases: [core.limits.computers][]const u8 = undefined;
@@ -1700,6 +1701,7 @@ pub const HelperDriver = struct {
             };
             break :unread false;
         } else false;
+        try self.takenByServers(aliases[0..names.len], taken[0..names.len]);
 
         const paths = try self.gpa.alloc([2]sys.PathBuf, names.len);
         defer self.gpa.free(paths);
@@ -1749,6 +1751,24 @@ pub const HelperDriver = struct {
         if (aside.len > 0) _ = self.ssh_failures.fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
             try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
+        }
+    }
+
+    /// Marks in `taken` each of `aliases` that is the address of a registered server.
+    fn takenByServers(self: *HelperDriver, aliases: []const []const u8, taken: []bool) error{OutOfMemory}!void {
+        var servers = io.hosts.Registry.load(self.gpa, self.config.data_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // No server is reached from a list that does not read.
+            error.Damaged, error.ReadFailed, error.NameTooLong => return,
+        };
+        defer servers.deinit();
+        for (servers.hosts.items) |*h| {
+            const at = std.mem.indexOfScalar(u8, h.ssh_target, '@');
+            const address = if (at) |i| h.ssh_target[i + 1 ..] else h.ssh_target;
+            // ssh compares a host with a pattern in any case.
+            for (aliases, taken) |alias, *one| if (std.ascii.eqlIgnoreCase(alias, address)) {
+                one.* = true;
+            };
         }
     }
 

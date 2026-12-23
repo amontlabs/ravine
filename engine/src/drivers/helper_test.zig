@@ -1659,6 +1659,23 @@ test "a computer named as a host of the user costs no other its entry, and is no
     try testing.expect(!holds(aside, "\nHost "));
 }
 
+test "a computer named as the address of a server leaves that name to the server" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "mini", .limited);
+    try expectEntry(&b, 2, "mini", .included);
+    var list: io.hosts.Registry = .init(testing.allocator);
+    defer list.deinit();
+    try list.add(.{ .name = "studio", .ssh_target = "me@Mini", .added_at_ns = 1 });
+    try list.add(.{ .name = "main", .ssh_target = "main.example.com", .added_at_ns = 2 });
+    try list.save(testing.allocator, b.tmp.path());
+    try writeEntriesAgain(&b);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "mini", .aside);
+}
+
 test "SSH settings others can write take no name, and every computer has an entry to be reached by" {
     var b: Bench = undefined;
     try b.make(.{});
