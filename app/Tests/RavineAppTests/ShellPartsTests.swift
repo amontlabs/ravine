@@ -47,6 +47,16 @@ import Testing
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
     }
 
+    /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached.
+    @Test func aLongMenuScrolls() {
+        func size(_ n: Int, title: String = "secret") -> CGSize {
+            let items = (0..<n).map { MachinedMenuPicker<Int>.Item(value: $0, title: "\(title)-\($0)") }
+            return NSHostingView(rootView: MachinedMenuList(items: items, selection: nil, onPick: { _ in }, onClose: {})).fittingSize
+        }
+        #expect(size(3).height < size(12).height && size(45).height == size(12).height)
+        #expect(size(3, title: String(repeating: "long", count: 20)).width > 400, "as wide as its longest row")
+    }
+
     /// A recipe that allows ten hosts shows the ten, as the computer made from it allows them all.
     @Test func newComputerShowsEveryHostARecipeAllows() {
         func height(_ hosts: Int) -> CGFloat {
