@@ -154,8 +154,8 @@ test "a frame that claims another origin is refused, and a socket of computers r
         // the header's nonce, which is then not the one the welcome gave.
         const body = "";
         var header: [api.header_size]u8 = undefined;
-        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
-        header[32] = @backingInt(api.CallerOrigin.computer);
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0, .nonce = raw.nonce }, &header);
+        header[32] = raw.nonce[0] ^ (@backingInt(api.CallerOrigin.computer) | 0x80);
         try socket.sendAll(raw.fd, &header);
         try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try raw.errorThenClose());
         try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
@@ -398,7 +398,7 @@ const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversiz
 fn sendMalformed(raw: *Raw, which: Malformed) !void {
     const body = "\x02\x01";
     var header: [api.header_size]u8 = undefined;
-    api.encodeHeader(.{ .version = api.version, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+    api.encodeHeader(.{ .version = api.version, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0, .nonce = raw.nonce }, &header);
     var send_body: []const u8 = body;
     switch (which) {
         .bad_magic => header[0] = 'X',
@@ -406,7 +406,7 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
         .later_version => std.mem.writeInt(u16, header[4..6], api.version + 1, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
-        // A nonce that is not the one the welcome gave, or a frame before any welcome.
+        // The welcome's nonce but for one bit, its last, or a frame before any welcome.
         .nonce_not_echoed => header[63] ^= 1,
         .unknown_kind => std.mem.writeInt(u16, header[6..8], 99, .little),
         .short_body => send_body = body[0..1],
