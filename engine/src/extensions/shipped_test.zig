@@ -686,3 +686,33 @@ test "the calls of one WebSocket are counted one by one, each with its model, it
         }
     }
 }
+
+test "two texts that begin with the same 64 bytes are two rows, and a cut text says so" {
+    const dir = "/work/node_modules/@babel/plugin-transform-modules-commonjs/node_modules/";
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    for ([_][]const u8{ "a/index.js", "b/package.json", "a/index.js" }) |name| {
+        try lines.print(gpa, "{{\"kind\":\"file_change\",\"path\":\"{s}{s}\"}}\n", .{ dir, name });
+    }
+    try lines.appendSlice(gpa, "{\"kind\":\"file_change\",\"path\":\"/work/short.js\"}\n");
+    const got = try shownBy(
+        \\{"id":"f","title":"Files","where":"traffic","rows":"lines","from":{"kind":"file_change"},"widgets":[{"kind":"table","group_by":"path","order_by":{"column":"n","dir":"desc"},"columns":[
+        \\ {"id":"p","label":"Path","value":{"op":"key"}},{"id":"n","label":"Changes","value":{"op":"count"}}]}]}
+    , lines.items);
+    defer gpa.free(got);
+    errdefer std.debug.print("{s}\n", .{got});
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, got, .{});
+    defer parsed.deinit();
+    const w = parsed.value.object.get("widgets").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 3), w.get("groups").?.integer);
+    const rows = w.get("rows").?.array.items;
+    for ([_]i64{ 2, 1, 1 }, rows) |n, r| try testing.expectEqual(n, r.array.items[1].integer);
+    var cut: usize = 0;
+    for (rows) |r| {
+        const path = r.array.items[0].string;
+        if (std.mem.eql(u8, path, "/work/short.js")) continue;
+        try testing.expectEqualStrings(dir[0..64] ++ "\u{2026}", path);
+        cut += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), cut);
+}

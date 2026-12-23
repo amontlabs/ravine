@@ -79,6 +79,8 @@ pub const requests_max = 256;
 pub const folded_max = 256;
 /// The fields of a fact's text, past its name.
 const fact_pairs_max = 8;
+/// What follows a text that was cut to what is kept of one, where it is shown.
+const cut_sign = "\u{2026}";
 
 /// What one value holds while rows are folded into it.
 const Acc = struct {
@@ -896,7 +898,12 @@ pub const Evaluator = struct {
         switch (s) {
             .null => try jw.write(null),
             .bool => |b| try jw.write(b),
-            .str => |*t| try jw.write(t.slice()),
+            .str => |*t| if (t.cut) {
+                var buf: [spec.str_max + cut_sign.len]u8 = undefined;
+                @memcpy(buf[0..t.len], t.slice());
+                @memcpy(buf[t.len..][0..cut_sign.len], cut_sign);
+                try jw.write(buf[0 .. t.len + cut_sign.len]);
+            } else try jw.write(t.slice()),
             .num => |n| {
                 if (!std.math.isFinite(n)) return jw.write(null);
                 // A whole number is written as one, the same on every machine.
