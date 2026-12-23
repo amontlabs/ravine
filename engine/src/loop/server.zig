@@ -2760,12 +2760,33 @@ pub const Engine = struct {
             return p.index.taken.items;
         }
 
+        /// The checkpoint `mark` was taken after, when the record shows it taken (`beforeOf` says
+        /// why it may not).
         fn parentOfTaken(p: *const Indexed, mark: receipt_index.Taken) ?receipt_index.Taken {
             const parent = mark.parent orelse return null;
             const at = p.index.takenOf(parent) orelse return null;
             return p.taken()[at];
         }
     };
+
+    /// What comes before a checkpoint on its computer.
+    const Before = union(enum) {
+        /// Nothing: the computer began there, or was forked there from another.
+        start,
+        taken: receipt_index.Taken,
+        /// The checkpoint of this number, whose line the record lost.
+        lost: u64,
+    };
+
+    /// What comes before `mark`, a checkpoint `p`, the record of `computer`, shows taken. A fork
+    /// holds the checkpoints of the computer it was made from up to the one it was made at, and
+    /// checkpoints are numbered in the order they are taken: one after that is its own.
+    fn beforeOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, p: *const Indexed, mark: receipt_index.Taken) RecordError!Before {
+        if (p.parentOfTaken(mark)) |parent| return .{ .taken = parent };
+        const parent = mark.parent orelse return .start;
+        if (try self.originOf(arena, loaded, computer, p)) |fork| if (parent <= fork.checkpoint) return .start;
+        return .{ .lost = parent };
+    }
 
     const no_record: receipt_index.Index = .{};
 
@@ -3022,6 +3043,8 @@ pub const Engine = struct {
         computer_id: u64,
         p: Indexed,
         mark: receipt_index.Taken,
+        /// The checkpoint before this one is lost from the record: the way to it is not known.
+        after_lost: bool = false,
     };
 
     const ForkParent = struct { computer: api.ComputerId, indexed: Indexed, held: u64 };
@@ -3085,9 +3108,11 @@ pub const Engine = struct {
                         }
                         steps += 1;
                         if (steps > step.indexed.taken().len) return error.Damaged;
-                        const prev = step.indexed.parentOfTaken(m);
-                        if (prev) |pv| if (pv.at.seq >= m.at.seq) return error.Damaged;
-                        cur = prev;
+                        cur = switch (try self.beforeOf(arena, loaded, step.computer, &step.indexed, m)) {
+                            .start => null,
+                            .taken => |pv| if (pv.at.seq >= m.at.seq) return error.Damaged else pv,
+                            .lost => return error.Damaged,
+                        };
                     }
                     if (found) |m| {
                         holder_id = step.computer;
@@ -3122,9 +3147,14 @@ pub const Engine = struct {
                     try rev.append(arena, .{ .computer_id = @backingInt(cur_id), .p = cur_p, .mark = node });
                     steps += 1;
                     if (steps > cur_p.taken().len) return error.Damaged;
-                    const prev = cur_p.parentOfTaken(node);
-                    if (prev) |pv| if (pv.at.seq >= node.at.seq) return error.Damaged;
-                    m = prev;
+                    m = switch (try self.beforeOf(arena, loaded, cur_id, &cur_p, node)) {
+                        .start => null,
+                        .taken => |pv| if (pv.at.seq >= node.at.seq) return error.Damaged else pv,
+                        .lost => blk: {
+                            rev.items[rev.items.len - 1].after_lost = true;
+                            break :blk null;
+                        },
+                    };
                 }
             }
             const step = try self.stepForkParent(arena, loaded, &origin_walked, cur_id, &cur_p, through, error.Damaged) orelse break;
@@ -3222,6 +3252,11 @@ pub const Engine = struct {
         {
             lca_len += 1;
         }
+        // Where the two ways part may be among the checkpoints lost: compared from another place,
+        // files made before it would be told as removed.
+        for ([_][]const LineageNode{ from_chain[lca_len..], to_chain[lca_len..] }) |way| for (way) |*node| {
+            if (node.after_lost) return error.Damaged;
+        };
         return .{
             .base = try piecesForRange(arena, from_chain, 0, lca_len),
             .from = try piecesForRange(arena, from_chain, lca_len, from_chain.len),
@@ -3474,10 +3509,7 @@ pub const Engine = struct {
             // if a crafted record repeated an earlier checkpoint id.
             const at = if (strictly_new) idx else p.index.takenOf(m.checkpoint).?;
             const to = taken[at];
-            const from: ?receipt_index.Taken = if (to.parent) |parent|
-                (if (at > 0 and taken[at - 1].checkpoint == parent) taken[at - 1] else p.parentOfTaken(to))
-            else
-                null;
+            const before: Before = if (at > 0 and to.parent == taken[at - 1].checkpoint) .{ .taken = taken[at - 1] } else try self.beforeOf(arena.allocator(), &loaded, l.computer, &p, to);
             if (l.since_ns) |since| if (to.time_ns < since) continue;
             if (l.until_ns) |until| if (to.time_ns >= until) continue;
             if (out.rows.isFull()) {
@@ -3491,9 +3523,18 @@ pub const Engine = struct {
             out.rows.append(try self.titled(summaryOfSpan(.{
                 .id = to.checkpoint,
                 .computer = l.computer,
-                .from = if (from) |f| f.checkpoint else null,
+                .from = switch (before) {
+                    .start => null,
+                    .taken => |f| f.checkpoint,
+                    .lost => |f| f,
+                },
                 .to = to.checkpoint,
-                .started_ns = if (from) |f| f.time_ns else p.index.first_time_ns.?,
+                .started_ns = switch (before) {
+                    .start => p.index.first_time_ns.?,
+                    .taken => |f| f.time_ns,
+                    // When it began is lost with the line.
+                    .lost => to.time_ns,
+                },
                 .ended_ns = to.time_ns,
                 .label = labelOf(line),
             }))) catch |err| switch (err) {
@@ -3539,9 +3580,37 @@ pub const Engine = struct {
             const p = try self.indexed(arena, @fromBackingInt(computer));
             const at = p.index.takenOf(@backingInt(id)) orelse continue;
             const taken = p.taken();
-            return self.receiptOfSpan(arena, loaded, &p, p.parentOfTaken(taken[at]), taken[at], @fromBackingInt(computer), wanted);
+            const from: ?receipt_index.Taken = switch (try self.beforeOf(arena, loaded, @fromBackingInt(computer), &p, taken[at])) {
+                .start => null,
+                .taken => |parent| parent,
+                .lost => |parent| return self.receiptAfterLoss(arena, loaded, &p, parent, taken[at], @fromBackingInt(computer), wanted),
+            };
+            return self.receiptOfSpan(arena, loaded, &p, from, taken[at], @fromBackingInt(computer), wanted);
         }
         return error.UnknownReceipt;
+    }
+
+    /// The receipt that ends at `to`, taken after the checkpoint `lost`, whose line the record lost:
+    /// what the record holds from the line on that says so.
+    fn receiptAfterLoss(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, lost: u64, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) RecordError!Resolved {
+        const taps = &p.index.taps;
+        const after = (taps.lossBefore(to.at.seq) orelse 1) - 1;
+        const pieces = try arena.dupe(Piece, try causalPieces(arena, p, null, to));
+        for (pieces) |*pc| {
+            pc.after = @max(pc.after, after);
+            if (pc.cut) |*c| c.look_after = @max(c.look_after, after);
+            if (pc.named) |*d| {
+                // The lines that name a checkpoint from before `lost` are of others.
+                d.stretch.before = @max(d.stretch.before, lost);
+                const w = taps.window(&d.stretch, null) orelse .{ pc.after, pc.after };
+                d.after = w[0];
+                d.upto = w[1];
+            }
+        }
+        var r = try self.receiptOf(arena, loaded, p, null, p, to, computer, pieces, wanted);
+        r.receipt.from_checkpoint = lost;
+        r.receipt.from_lost = true;
+        return r;
     }
 
     fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) RecordError!Resolved {
@@ -4574,8 +4643,9 @@ fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.Re
         .computer = computer,
         .from = r.from_checkpoint,
         .to = r.to_checkpoint,
-        // A receipt with no checkpoint before it starts at its first line.
-        .started_ns = if (r.from_time_ns) |t| t else if (r.lines.len > 0) r.lines[0].time_ns else ended,
+        // A receipt with no checkpoint before it starts at its first line. When one began whose
+        // checkpoint before it is lost is not known.
+        .started_ns = if (r.from_time_ns) |t| t else if (r.lines.len > 0 and !r.from_lost) r.lines[0].time_ns else ended,
         .ended_ns = ended,
         .label = if (r.lines.len > 0) labelOf(&r.lines[r.lines.len - 1]) else null,
     });
@@ -9492,4 +9562,46 @@ test "each checkpoint written again after lines were lost, and the next one, say
             return err;
         };
     }
+}
+
+test "a diff across a checkpoint whose line is lost says of no file that it was removed, and its receipt says what is missing" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("mark", .{ .outside_fact = .recorder }, "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=2");
+    try a.checkpoint();
+    try a.line("file_change", .{ .outside_fact = .disk_tap }, "count={\"id\":9,\"n\":1};op=\"create\";path=\"/project/a.js\";size=3;since=1");
+    try a.checkpoint();
+    // Checkpoints 3 to 29 are among the lines lost; 30 and 31 were written again.
+    try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+    try a.line("computer_checkpoint", engineSource(a.e), "checkpoint=30;parent=29;taken=true;label=null");
+    try a.line("computer_checkpoint", engineSource(a.e), "checkpoint=31;parent=30;taken=true;label=null");
+    // The way from 2 to 31 is not in the record: it is refused, as the receipt of it is.
+    try std.testing.expectError(error.Damaged, a.e.checkpointDiff(&.{ .computer = RecordOfOne.id, .from = @fromBackingInt(2), .to = @fromBackingInt(31), .after = null }));
+    // Its receipt says which checkpoint it comes after, and begins where the record says that lines
+    // are missing.
+    {
+        const how = try a.e.answerFor(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(30) } } }, api.version);
+        try expectReply(how);
+        const r = &a.e.reply.read.receipts_get;
+        try std.testing.expectEqual(29, @backingInt(r.summary.from.?));
+        try std.testing.expect(r.summary.started_ns <= r.summary.ended_ns);
+        try std.testing.expectEqual(1, r.facts.len);
+        try std.testing.expect(std.mem.indexOf(u8, r.facts.items[0].text.slice(), "\"missing\":412") != null);
+        try expectReply(try a.e.answerFor(&.{ .receipts = .{ .list = .{ .computer = RecordOfOne.id, .since_ns = null, .until_ns = null, .after = null } } }, api.version));
+        const rows = a.e.reply.read.receipts_list.rows.constSlice();
+        try std.testing.expectEqual(4, rows.len);
+        try std.testing.expectEqual(null, rows[0].from);
+        try std.testing.expectEqual(29, @backingInt(rows[2].from.?));
+        try std.testing.expectEqual(30, @backingInt(rows[3].from.?));
+        const text = switch (try a.e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(30) }, .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }, api.version)) {
+            .chunks => |ch| ch.bytes,
+            .reply, .snapshot => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "- From checkpoint 29, whose line the record lost\n") != null);
+    }
+    // One that does not cross what is missing is as it was.
+    _ = try a.diff(30, 31, null);
+    _ = try a.diff(1, 2, null);
 }

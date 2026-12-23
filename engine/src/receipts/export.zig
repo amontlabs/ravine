@@ -132,6 +132,9 @@ pub const Receipt = struct {
     id: u64,
     computer: []const u8,
     from_checkpoint: ?u64,
+    /// The record lost the line of `from_checkpoint`, and with it its time. The receipt begins where
+    /// the record says so.
+    from_lost: bool = false,
     to_checkpoint: u64,
     from_time: ?[]const u8,
     to_time: []const u8,
@@ -1307,7 +1310,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try w.writeAll("\n");
     if (r.from_checkpoint) |f| {
         try w.print("- From checkpoint {d}, ", .{f});
-        try writeProse(w, r.from_time orelse "");
+        if (r.from_lost) try w.writeAll("whose line the record lost") else try writeProse(w, r.from_time orelse "");
         try w.writeAll("\n");
     } else {
         try w.writeAll("- From the start of the record\n");
