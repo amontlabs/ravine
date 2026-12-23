@@ -453,11 +453,12 @@ pub const Rules = struct {
     }
 };
 
-/// A host name as a lease holds it: 1 to 253 bytes of lowercase letters, digits, `-` and `.`.
+/// A host name as a lease holds it: 1 to 253 bytes of lowercase letters, digits, `-`, `_`
+/// and `.`.
 pub fn validHost(name: []const u8) bool {
     if (name.len == 0 or name.len > host_len_max) return false;
     for (name) |b| {
-        const ok = (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-' or b == '.';
+        const ok = (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == '.';
         if (!ok) return false;
     }
     return true;
@@ -1299,6 +1300,13 @@ test "a policy's rules and its asking on unlisted hosts read back, and bad rules
     try testing.expectEqualStrings("/v1/charges", back.policy.rules.items[1].path());
     try testing.expectEqualStrings("money moves", back.policy.rules.items[1].reason());
     try testing.expect(samePayload(&back.policy, &l.policy));
+    // The core takes `_` in the name of a host, on the list and in a rule.
+    l.policy.rules = .{};
+    try l.policy.hosts.add("my_app.example.com");
+    try l.policy.rules.add(try Rule.init(.hold, "app", "my_app.example.com", "", "", ""));
+    const named = try decode(encode(&l, &buf));
+    try testing.expect(named.policy.hosts.contains("my_app.example.com"));
+    try testing.expectEqualStrings("my_app.example.com", named.policy.rules.items[0].host());
     // A rule whose text cannot be written as it is, or out of bounds.
     for ([_][4][]const u8{
         .{ "", "a.example", "", "" },

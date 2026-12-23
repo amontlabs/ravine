@@ -251,7 +251,7 @@ fn printable(text: []const u8) bool {
 
 fn hostLike(text: []const u8) bool {
     for (text) |ch| {
-        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '.' or ch == '-')) return false;
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '.' or ch == '-' or ch == '_')) return false;
     }
     return true;
 }
@@ -1559,6 +1559,8 @@ test "a rule is valid only with an id, a lowercase host, an uppercase method and
     try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .tool = .{ .equals = &long } }).valid());
     try testing.expect((Rule{ .id = "r1", .action = .deny, .host = "x.com", .method = "POST", .path_prefix = "/a" }).valid());
     try testing.expect(!(Rule{ .id = "", .action = .deny, .host = "x.com" }).valid());
+    try testing.expect((Rule{ .id = "r1", .action = .hold, .host = "my_app.example.com" }).valid());
+    try testing.expect(!(Rule{ .id = "r1", .action = .hold, .host = "my app.example.com" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "X.com" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "x.com", .method = "post" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "x.com", .path_prefix = "a" }).valid());

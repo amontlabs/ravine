@@ -68,10 +68,11 @@ pub const Rules = struct {
     /// The mode a fork made by the input starts in.
     forks: ForkMode,
     /// Whether these hold, which came with version 9 of a slot: a pre-granted port that a sign-in waits
-    /// for is not opened (`realise`), a yes to a sign-in started again closes the port of the one given
-    /// up (`approveLink`), the port of a sign-in has its whole time from its bind (`bindOf`), and a
-    /// request that a rule decided closes its line (`holdEnded`). Each asks `newRule` where what it makes
-    /// of an input differs.
+    /// for is not opened (`realise`), a yes to a sign-in closes the port of the one given up, or a
+    /// forward a pre-grant opened, at its port (`approveLink`), the port of a sign-in has its whole time
+    /// from its bind (`bindOf`), a request that a rule decided closes its line (`holdEnded`), the
+    /// oldest yes no request used makes room for a new line (`heldSeen`), and an answer adds a rule for a
+    /// host with `_` in its name (`answerAsk`). Each asks `newRule` where what it makes of an input differs.
     since_v9: bool,
 
     pub const today: Rules = .{ .forks = .never_open, .since_v9 = true };
@@ -158,6 +159,12 @@ fn deadline(state: *const State) ?u64 {
     for (state.ask_times.constSlice()) |*t| {
         if (t.shown) continue;
         const due = checked.addClamped(t.first_ns, state.ask_gather_ns);
+        next = if (next) |n| @min(n, due) else due;
+    }
+    // A yes of a computer whose lines are all taken can make room for a new one once its time passed.
+    for (state.ask_lines.constSlice(), 0..) |*l, at| {
+        const due = yesUnusedFrom(state, at) orelse continue;
+        if (due <= state.awake_ns or askLinesOf(state, l.computer) < limits.ask_lines_per_computer) continue;
         next = if (next) |n| @min(n, due) else due;
     }
     // A port whose time passed waits for room for its close: an operation's end makes it, and
@@ -1402,6 +1409,37 @@ fn oldestNotAnswered(state: *const State, computer: ids.ComputerId) ?usize {
     return oldest;
 }
 
+/// When the yes of a line may first be taken for one no request used (`limits.ask_yes_unused_ns`); null
+/// for a line that holds no Allow once, or whose answer is on its way. An Allow & add closes with its
+/// rule.
+fn yesUnusedFrom(state: *const State, at: usize) ?u64 {
+    const line = &state.ask_lines.items[at];
+    switch (line.status) {
+        .answered => {},
+        .held, .not_answered => return null,
+    }
+    switch (line.answer orelse return null) {
+        .allow_once => {},
+        .allow_and_add, .deny, .always_deny => return null,
+    }
+    if (answerUnderWay(state, line.computer, line.line)) return null;
+    return checked.addClamped(state.ask_times.items[at].last_ns, limits.ask_yes_unused_ns);
+}
+
+/// The oldest line of `computer` answered Allow once whose yes no request used.
+fn oldestUnusedYes(state: *const State, computer: ids.ComputerId) ?usize {
+    var oldest: ?usize = null;
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice(), 0..) |*l, *t, i| {
+        if (l.computer != computer) continue;
+        if ((yesUnusedFrom(state, i) orelse continue) > state.awake_ns) continue;
+        if (oldest) |o| {
+            if (t.last_ns >= state.ask_times.items[o].last_ns) continue;
+        }
+        oldest = i;
+    }
+    return oldest;
+}
+
 /// Whether an answer to `line` of `computer` is on its way to the helper now.
 fn answerUnderWay(state: *const State, computer: ids.ComputerId, line: u32) bool {
     for (state.operations.constSlice()) |*op| switch (op.work) {
@@ -1527,12 +1565,20 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         // copy opens a new one.
         try closeLine(ctx, at);
     }
-    // A computer holding its share makes room with its oldest line not answered; one whose lines
-    // all wait shows no new line. A helper that is told `taken` says the request again until there
-    // is room (`fateOf`); one of an older helper ends at Ravine's limit.
+    // A computer holding its share makes room with its oldest line not answered, or else with its
+    // oldest yes no request used, which is taken back at the helper: the same request sent again is
+    // asked about again. One whose lines all wait shows no new line. A helper that is told `taken` says
+    // the request again until there is room (`fateOf`); one of an older helper ends at Ravine's limit.
+    var taken_back: ?Work = null;
     if (askLinesOf(state, h.computer) >= limits.ask_lines_per_computer) {
         if (oldestNotAnswered(state, h.computer)) |oldest| {
             try closeLine(ctx, oldest);
+        } else if (oldestUnusedYes(state, h.computer)) |unused| {
+            if (!roomForOperation(ctx) or !newRule(ctx)) return;
+            const line = &state.ask_lines.items[unused];
+            state.ask_times.items[unused].answer_version = answerVersion(state, h.computer, line);
+            taken_back = answerAgain(state, unused, .deny);
+            try closeLine(ctx, unused);
         } else {
             return;
         }
@@ -1564,6 +1610,8 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
     // Shown at once when nothing is gathered; else once the burst's time passed (`showGathered`).
     state.ask_times.appendAssumeCapacity(.{ .computer = h.computer, .line = line_no, .first_ns = state.awake_ns, .last_ns = state.awake_ns, .shown = state.ask_gather_ns == 0 });
     try emitLine(ctx, state.ask_lines.len - 1);
+    // Should this Deny never reach the helper, the yes it keeps lets one exact copy through, as you said.
+    if (taken_back) |*work| _ = try startOperation(ctx, work);
 }
 
 /// The yes of a line was spent, or a deny used it up: the line is done and closes.
@@ -1674,10 +1722,14 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     }
     // A held call to a service is answered once: no rule is added from it
     // (`operation-of-a-request`), and none from a host whose name no rule can hold.
-    if (state.ask_lines.items[at].service != 0 or !input.validHost(state.ask_lines.items[at].host.slice())) switch (a.action) {
-        .allow_and_add, .always_deny => return refuse(.once_only),
+    switch (a.action) {
+        .allow_and_add, .always_deny => {
+            const host = state.ask_lines.items[at].host.slice();
+            if (state.ask_lines.items[at].service != 0 or !input.validHost(host)) return refuse(.once_only);
+            if (!input.olderTakesHost(host) and !newRule(ctx)) return refuse(.once_only);
+        },
         .allow_once, .deny => {},
-    };
+    }
     // Allow & add lists a host that asking on unlisted hosts held. On a line a rule holds, the
     // allow it adds would never win over that hold (`deny-beats-hold-beats-allow`): refused.
     switch (a.action) {
@@ -2405,6 +2457,14 @@ fn hostPortTaken(state: *const State, host_port: u16) bool {
     return false;
 }
 
+/// Whether a port other than `but`, or a service, holds `host_port` on your Mac.
+fn hostPortHeldBesides(state: *const State, host_port: u16, but: ids.PortId) bool {
+    for (state.ports.constSlice()) |*p| {
+        if (p.host_port == host_port and p.id != but) return true;
+    }
+    return servicePortTaken(state, host_port);
+}
+
 /// Whether any computer is granted `port` of your Mac as a service, or has a grant or a revoke
 /// of it under way: the boundary still dials it until a revoke is cut, so a port opened there
 /// would be what the computer reaches.
@@ -2505,11 +2565,12 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
     // the callback port is that same port on your Mac, held by one computer at a time.
     if (link.callback_port) |port| {
-        if (openCallback(state, link.computer, port)) |given_up| if (newRule(ctx)) {
+        if (openCallback(state, link.computer, port)) |in_the_way| if (!hostPortHeldBesides(state, port, in_the_way) and newRule(ctx)) {
             // Only one program of a computer waits on a port at a time: a new link for it says that the
-            // sign-in before is over. Its port closes first, whatever becomes of the new link.
+            // sign-in before is over, and that a forward opened there in advance leads to that program.
+            // The port closes first, whatever becomes of the new link.
             if (!roomForOperation(ctx)) return refuse(.table_full);
-            const op = try startClose(ctx, given_up, .{ .must = true, .then = id });
+            const op = try startClose(ctx, in_the_way, .{ .must = true, .then = id });
             return accept(.{ .link = .{ .op = op, .link = id } });
         };
         if (portBusy(state, link.computer, port) or hostPortTaken(state, port) or servicePortTaken(state, port)) return refuse(.port_busy);
@@ -2549,7 +2610,9 @@ fn bindOf(ctx: *Ctx, link: *const api.LinkRow, callback: u16) Error!state_mod.Bi
 
 /// What follows the close `w`, its port's row gone: the bind of the link it made room for, while that
 /// link waits, its time has not passed, and the run that asked goes on, not closed. Null for a close
-/// that made room for none, and for a link that ended meanwhile.
+/// that made room for none, for a link that ended meanwhile, and for one whose port of your Mac another
+/// took meanwhile: a forward holds another number there than its own, so its close keeps none for the
+/// link. That link waits for your next yes.
 fn bindAfter(ctx: *Ctx, w: *const state_mod.ClosingPort) Error!?Work {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.links, w.then orelse return null) orelse return null;
@@ -2560,7 +2623,9 @@ fn bindAfter(ctx: *Ctx, w: *const state_mod.ClosingPort) Error!?Work {
         .closed => return null,
         .open, .limited => {},
     }
-    return .{ .bind_callback = try bindOf(ctx, link, link.callback_port orelse return null) };
+    const callback = link.callback_port orelse return null;
+    if (hostPortTaken(state, callback) or servicePortTaken(state, callback)) return null;
+    return .{ .bind_callback = try bindOf(ctx, link, callback) };
 }
 
 /// Whether you said yes to link `link`: its callback port is being bound, or the port of the sign-in
@@ -2575,14 +2640,15 @@ fn answered(state: *const State, link: ids.LinkId) bool {
     return false;
 }
 
-/// The open callback port of a sign-in of `computer` at `port`: its browser was sent, and has not come
-/// back.
+/// The open port of `computer` at `port` that a yes to a new sign-in there closes: the callback port of a
+/// sign-in whose browser was sent and has not come back, or a forward a pre-grant opened. One you opened
+/// yourself stays.
 fn openCallback(state: *const State, computer: ids.ComputerId, port: u16) ?ids.PortId {
     for (state.ports.constSlice()) |*p| {
         if (p.computer != computer or p.guest_port != port) continue;
-        switch (p.kind) {
-            .oneshot_callback => {},
-            .forward, .preview => continue,
+        switch (p.granted_by) {
+            .link, .pre_grant => {},
+            .you => continue,
         }
         switch (p.state) {
             .open => return p.id,
@@ -3875,9 +3941,12 @@ fn fateInRun(c: *const api.ComputerRow, gen: u32) Fate {
 }
 
 /// Whether a held request of `computer` can have a line of its own (`heldSeen`): one is left of its
-/// share and of the table, or its oldest line not answered makes room.
+/// share and of the table, or its oldest line not answered or its oldest yes no request used makes room.
 fn roomForLine(state: *const State, computer: ids.ComputerId) bool {
-    if (askLinesOf(state, computer) >= limits.ask_lines_per_computer) return oldestNotAnswered(state, computer) != null;
+    if (askLinesOf(state, computer) >= limits.ask_lines_per_computer) {
+        if (oldestNotAnswered(state, computer) != null) return true;
+        return !state.operations.isFull() and oldestUnusedYes(state, computer) != null;
+    }
     return !state.ask_lines.isFull();
 }
 

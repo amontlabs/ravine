@@ -1421,15 +1421,17 @@ test "a fork in the log starts in the mode the engine that wrote its slot gave i
 // ---------------------------------------------------------------------------------------------
 
 test "hosts: public DNS names pass, local/internal names and bare IP addresses are refused" {
-    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org" }) |host| {
+    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org", "my_app.example.com", "a_b.c__d-e.example.com" }) |host| {
         try testing.expect(input.validHost(host));
     }
     for ([_][]const u8{
-        "",            "localhost",   "printer.local", "a.localhost", "127.0.0.1",  "10.1.2.3",
-        "172.16.0.1",  "192.168.1.1", "169.254.1.1",   "0.0.0.0",     "100.64.0.1", "224.0.0.1",
-        "Example.com", "a..b",        "-a.com",        "a.com.",      "*.a.com",    "a.com:443",
-        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",  "8.8.8.8",
-        "1.1.1.1",     "a.home.arpa", "home.arpa",     "a.internal",  "internal",
+        "",            "localhost",     "printer.local", "a.localhost", "127.0.0.1",    "10.1.2.3",
+        "172.16.0.1",  "192.168.1.1",   "169.254.1.1",   "0.0.0.0",     "100.64.0.1",   "224.0.0.1",
+        "Example.com", "a..b",          "-a.com",        "a.com.",      "*.a.com",      "a.com:443",
+        "1.2.3",       "1.2.3.4.5",     "01.2.3.4",      "a.123",       "256.1.1.1",    "8.8.8.8",
+        "1.1.1.1",     "a.home.arpa",   "home.arpa",     "a.internal",  "internal",     "my_app",
+        "_app.a.com",  "app_.a.com",    "_.a.com",       "a.b_c",       "my_app.local", "my_app..com",
+        "my app.com",  "my_app.a.com ", "my\x00_a.com",  "1_1.1.1.1",   "1.1.1.1_1",
     }) |host| {
         try testing.expect(!input.validHost(host));
     }
@@ -1437,6 +1439,8 @@ test "hosts: public DNS names pass, local/internal names and bare IP addresses a
     for ([_][]const u8{ "8.8.8.8", "1.1.1.1" }) |host| {
         try testing.expect(input.validUrlHost(host));
     }
+    // A sign-in's link names a host as `signin/url.zig` reads one, without `_`.
+    try testing.expect(!input.validUrlHost("my_app.example.com"));
 }
 
 test "AUDIT-A: an address written in hex, in octal or in fewer parts is refused as a host" {
@@ -4611,20 +4615,67 @@ test "a held connection to a host no rule can name is answered Allow once or Den
         .computer = m.base,
         .helper_gen = genOf(&h, m.base),
         .fingerprint = @splat(3),
-        .host = try api.Host.init("my_app.example.com"),
+        .host = try api.Host.init("_app.example.com"),
         .port = 443,
         .method = .{},
         .path = .{},
         .body_sha256 = null,
         .rule_version = h.state.computers.items[state_index(&h, m.base)].policy_epoch,
     } } });
-    try testing.expectEqualStrings("my_app.example.com", (lineAt(&h, m.base, 3) orelse return error.TestUnexpectedResult).host.slice());
+    try testing.expectEqualStrings("_app.example.com", (lineAt(&h, m.base, 3) orelse return error.TestUnexpectedResult).host.slice());
     const rules = h.state.rules.len;
     try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next, m.base, 3, .allow_and_add));
     try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 1, m.base, 3, .always_deny));
     _ = try acceptedOf(try answerLine(&h, m.session, m.next + 2, m.base, 3, .allow_once));
     try testing.expectEqual(rules, h.state.rules.len);
     try h.follow();
+}
+
+test "a held connection to a host with an underscore in its name takes a rule from Allow & add, and from Always deny" {
+    for ([_]api.AskAction{ .allow_and_add, .always_deny }) |action| {
+        errdefer std.debug.print("{t}\n", .{action});
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 3, "my_app.example.com", 0, 1));
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 3, action));
+        const rules_row = rulesRow(&h) orelse return error.TestUnexpectedResult;
+        const answer_row = answerRow(&h) orelse return error.TestUnexpectedResult;
+        try h.finish(rules_row, .ok);
+        try h.finish(answer_row, .ok);
+        const rule = &h.state.rules.items[h.state.rules.len - 1].rule;
+        try testing.expectEqualStrings("my_app.example.com", rule.host.slice());
+        try testing.expectEqual(@as(api.RuleAction, if (action == .always_deny) .deny else .allow), rule.action);
+        try h.follow();
+    }
+}
+
+test "a request that names a host with an underscore is a slot of the newest format, which the build before refuses whole" {
+    const computer = ids.make(ids.ComputerId, 1);
+    const rule: api.Rule = .{ .id = try api.RuleId.init("r1"), .action = .hold, .host = try api.Host.init("my_app.example.com"), .method = .{}, .path = .{}, .reason = .{} };
+    const change: api.HostChange = .{ .computer = computer, .host = rule.host };
+    const plain: api.HostChange = .{ .computer = computer, .host = try api.Host.init("my-app.example.com") };
+    for ([_]input.Call{
+        .{ .network_allow_host = change },
+        .{ .network_revoke_host = change },
+        .{ .network_read_host = change },
+        .{ .network_unread_host = change },
+        .{ .network_add_rule = .{ .computer = computer, .rule = rule } },
+        .{ .network_allow_host = plain },
+    }) |call| {
+        errdefer std.debug.print("{t}\n", .{call});
+        const body: input.Body = .{ .request = .{ .origin = .host, .history = ids.make(ids.HistoryId, 7), .session = ids.make(ids.SessionId, 1), .number = 1, .content_hash = @splat(0), .call = call } };
+        _ = try input.fromLog(&body);
+        const older = std.meta.activeTag(call) == .network_allow_host and call.network_allow_host.host.eql(&plain.host);
+        try testing.expectEqual(if (older) codec.slot_format_plain else codec.slot_format_version, codec.slotFormatOf(&body, false));
+    }
+    const id = try api.ExtensionId.init("acme");
+    for ([_]input.ExtensionItem{ .{ .host = change.host }, .{ .read_host = change.host } }) |item| {
+        const body: input.Body = .{ .extension_part = .{ .computer = computer, .id = id, .digest = @splat(4), .total = 1, .index = 0, .item = item } };
+        _ = try input.fromLog(&body);
+        try testing.expectEqual(codec.slot_format_version, codec.slotFormatOf(&body, false));
+    }
 }
 
 test "a rule names a host or a service, never both; a field is a service rule's, and a tool never is" {
@@ -5714,7 +5765,7 @@ fn playedAs(h: *const Harness, saved: []const u8, format: u16, out: *State) !voi
 }
 
 test "an input that a newer rule decides is a slot of the newest format, and in an older one it is played by the older rules" {
-    const Case = enum { granted_port_left, sign_in_again, whole_time, ruled };
+    const Case = enum { granted_port_left, granted_port_closed, sign_in_again, whole_time, ruled, unused_yes, underscore };
     const back = try testing.allocator.create(State);
     defer testing.allocator.destroy(back);
     const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
@@ -5731,6 +5782,12 @@ test "an input that a newer rule decides is a slot of the newest format, and in 
                 _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
                 try h.run(try asked(m.base, signin_link ++ "first"));
             },
+            .granted_port_closed => {
+                _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+                try h.run(listening(m.base, 1, &.{1455}));
+                try h.driverOk();
+                try h.run(try asked(m.base, signin_link ++ "first"));
+            },
             .sign_in_again => {
                 try h.run(try asked(m.base, signin_link ++ "first"));
                 _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
@@ -5743,28 +5800,35 @@ test "an input that a newer rule decides is a slot of the newest format, and in 
                 try h.run(.{ .clock = .{ .awake_ns = yes } });
             },
             .ruled => try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", 0, 1)),
+            .unused_yes => {
+                _ = try leaveUnusedYeses(&h, m.session, m.next, m.base);
+                try h.run(.{ .clock = .{ .awake_ns = 2 * limits.ask_yes_unused_ns } });
+            },
+            .underscore => try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "my_app.example.com", 0, 1)),
         }
         const saved = try codec.encodeState(h.state, 1, saved_buf);
         switch (case) {
             .granted_port_left => try h.run(listening(m.base, 1, &.{1455})),
-            .sign_in_again => _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 1)),
+            .granted_port_closed, .sign_in_again => _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 1)),
             .whole_time => _ = try acceptedOf(try approveFirst(&h, m.session, m.next)),
             .ruled => try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = genOf(&h, m.base), .fingerprint = @splat(1), .how = .rule } } }),
+            .unused_yes => try h.run(try heldOf(m.base, genOf(&h, m.base), limits.ask_lines_per_computer + 1, "api.example.com", 0, 1)),
+            .underscore => _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .always_deny)),
         }
         try testing.expect(h.out.by_new_rule);
         try testing.expectEqual(codec.slot_format_version, codec.slotFormatOf(&h.last, h.out.by_new_rule));
         try playedAs(&h, saved, codec.slot_format_version, back);
         try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
         for ([_]u16{ 6, 7, 8 }) |format| {
-            // Format 6 has no listeners.
-            if (format == 6 and case == .granted_port_left) continue;
+            // Format 6 has no listeners, and no pre-grant.
+            if (format == 6 and (case == .granted_port_left or case == .granted_port_closed)) continue;
             try playedAs(&h, saved, format, back);
             switch (case) {
                 .granted_port_left => {
                     try testing.expectEqual(api.PortKind.forward, back.ports.items[0].kind);
                     try testing.expectEqual(h.state.next.operation + 1, back.next.operation);
                 },
-                .sign_in_again => {
+                .granted_port_closed, .sign_in_again => {
                     try testing.expectEqual(api.PortState.open, back.ports.items[0].state);
                     try testing.expectEqual(@as(usize, 0), back.operations.len);
                 },
@@ -5775,6 +5839,15 @@ test "an input that a newer rule decides is a slot of the newest format, and in 
                 .ruled => {
                     try testing.expectEqual(.held, back.ask_lines.items[0].status);
                     try testing.expectEqual(@as(usize, 0), h.state.ask_lines.len);
+                },
+                .unused_yes => {
+                    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &back.ask_lines.items[0].fingerprint);
+                    try testing.expectEqual(@as(usize, 0), back.operations.len);
+                    try testing.expectEqual(h.state.next_ask_line, back.next_ask_line + 1);
+                },
+                .underscore => {
+                    try testing.expectEqual(.held, back.ask_lines.items[0].status);
+                    try testing.expectEqual(h.state.rules.len, back.rules.len + 1);
                 },
             }
         }
@@ -5932,5 +6005,189 @@ test "a pre-grant opens no port a sign-in waits for, before your yes and after i
         }
         try testing.expectEqual(api.PortKind.forward, portOf(&h, m.base, 1455).?.kind);
         try testing.expectEqual(core.codec.state_format_uncaused, core.codec.formatOf(h.state));
+    }
+}
+
+/// A computer whose listener on 1455 a pre-grant opened to your Mac, or you did, before its program asked
+/// for a sign-in that comes back there.
+fn withForwardFirst(h: *Harness, granted_by: api.PortGrantedBy) !struct { session: ids.SessionId, base: ids.ComputerId, next: u64, forward: ids.PortId, link: ids.LinkId } {
+    const m = try withRunning(h);
+    switch (granted_by) {
+        .pre_grant => {
+            _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+            try h.run(listening(m.base, 1, &.{1455}));
+        },
+        .you => _ = try acceptedOf(try h.call(m.session, m.next, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 1455, .kind = .forward } } })),
+        .link => return error.TestUnexpectedResult,
+    }
+    try h.driverOk();
+    const row = portOf(h, m.base, 1455).?;
+    try testing.expectEqual(granted_by, row.granted_by);
+    try testing.expectEqual(api.PortState.open, row.state);
+    const forward = row.id;
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    return .{ .session = m.session, .base = m.base, .next = m.next + 1, .forward = forward, .link = h.state.links.items[0].id };
+}
+
+test "a yes to a sign-in closes the forward a pre-grant opened at its port, binds its own, and the forward comes back after it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withForwardFirst(&h, .pre_grant);
+    const said = (try acceptedOf(try approveFirst(&h, m.session, m.next))).link;
+    try testing.expectEqual(m.link, said.link);
+    try testing.expect(h.out.by_new_rule);
+    const close = h.lastEffect();
+    try testing.expectEqual(m.forward, close.effect.close_port.port);
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+    try expectReadAtNextStart(&h);
+    // It is answered: a second yes changes nothing.
+    try testing.expectEqual(refused(.operation_under_way), try approveFirst(&h, m.session, m.next + 1));
+    try h.finish(close, .ok);
+    const bind = h.lastEffect().effect.open_port;
+    try testing.expectEqual(@as(u16, 1455), bind.host_port);
+    try testing.expectEqual(api.PortKind.oneshot_callback, bind.kind);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try h.driverOk();
+    try testing.expect(std.mem.endsWith(u8, h.lastEffect().effect.open_link.url.slice(), "state=first"));
+    try h.driverOk();
+    // The sign-in is done: what you allowed in advance is open again.
+    const callback = portOf(&h, m.base, 1455).?.id;
+    try h.run(.{ .observation = .{ .port_finished = .{ .port = callback } } });
+    while (h.state.operations.len > 0) try h.finish(h.state.operations.items[0].effectRow(), .ok);
+    try testing.expectEqual(api.PortGrantedBy.pre_grant, portOf(&h, m.base, 1455).?.granted_by);
+    try h.follow();
+}
+
+test "a yes to a sign-in leaves a forward you opened at its port, and is refused" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withForwardFirst(&h, .you);
+    try testing.expectEqual(refused(.port_busy), try approveFirst(&h, m.session, m.next));
+    try testing.expect(!h.out.by_new_rule);
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try testing.expectEqual(m.forward, portOf(&h, m.base, 1455).?.id);
+}
+
+test "a pre-granted forward stays open when the sign-in's port of your Mac is another's, and nothing is bound where one took it meanwhile" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withForwardFirst(&h, .pre_grant);
+    const other = (try acceptedOf(try h.call(m.session, m.next, try setupCall("other")))).computer.computer;
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = other } } }));
+    try h.driverOk();
+    try h.run(try asked(other, signin_link ++ "other"));
+    const theirs = h.state.links.items[1].id;
+    // The forward closes, and the other computer's sign-in takes port 1455 of your Mac before it has.
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 2));
+    const close = h.lastEffect();
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, .{ .links = .{ .approve = .{ .link = theirs } } }));
+    try h.finish(close, .ok);
+    try testing.expect(portOf(&h, m.base, 1455) == null);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    // Your yes says so when you give it again, and the link still waits.
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 4, .{ .links = .{ .approve = .{ .link = m.link } } }));
+    try h.follow();
+
+    // Taken before your yes: nothing is closed for a sign-in that cannot be bound.
+    var g = try Harness.init();
+    defer g.deinit();
+    const n = try withForwardFirst(&g, .pre_grant);
+    const second = (try acceptedOf(try g.call(n.session, n.next, try setupCall("other")))).computer.computer;
+    try g.driverOk();
+    _ = try acceptedOf(try g.call(n.session, n.next + 1, .{ .computers = .{ .start = .{ .computer = second } } }));
+    try g.driverOk();
+    try g.run(try asked(second, signin_link ++ "other"));
+    _ = try acceptedOf(try g.call(n.session, n.next + 2, .{ .links = .{ .approve = .{ .link = g.state.links.items[1].id } } }));
+    try testing.expectEqual(refused(.port_busy), try approveFirst(&g, n.session, n.next + 3));
+    try testing.expectEqual(api.PortState.open, portOf(&g, n.base, 1455).?.state);
+}
+
+/// Has `computer`, which runs, hold a request for each of its lines, each answered Allow once after its
+/// program gave up: each yes waits at the helper for a copy that never comes. Returns the number of the
+/// next call of `session`.
+fn leaveUnusedYeses(h: *Harness, session: ids.SessionId, first_number: u64, computer: ids.ComputerId) !u64 {
+    const gen = genOf(h, computer);
+    var number = first_number;
+    for (0..limits.ask_lines_per_computer) |i| {
+        const fp: u8 = @intCast(i + 1);
+        try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + 1 } });
+        try h.run(try heldOf(computer, gen, fp, "api.example.com", 0, 1));
+        try h.run(.{ .observation = .{ .hold_ended = .{ .computer = computer, .helper_gen = gen, .fingerprint = @splat(fp), .how = .closed } } });
+        _ = try acceptedOf(try answerLine(h, session, number, computer, fp, .allow_once));
+        number += 1;
+        try h.finish(answerRow(h).?, .ok);
+    }
+    return number;
+}
+
+test "the oldest Allow once no request used makes room for a new request, and is taken back at the helper" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    _ = try leaveUnusedYeses(&h, m.session, m.next, m.base);
+    const gen = genOf(&h, m.base);
+    const share = limits.ask_lines_per_computer;
+    const extra = try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1);
+    const oldest = lineAt(&h, m.base, 1).?.line;
+    const seen = h.state.ask_times.items[0].last_ns;
+    // A yes given just now may be letting its request through: it is left, and the clock is asked for.
+    try testing.expectEqual(core.Fate.later, core.fateOf(h.state, &(try input.validate(&extra)).body.observation));
+    try h.run(extra);
+    try testing.expect(lineAt(&h, m.base, share + 1) == null);
+    try testing.expectEqual(seen + limits.ask_yes_unused_ns, h.out.deadline_awake_ns.?);
+    try h.run(.{ .clock = .{ .awake_ns = seen + limits.ask_yes_unused_ns } });
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &(try input.validate(&extra)).body.observation));
+    try h.run(extra);
+    try testing.expect(h.out.by_new_rule);
+    try testing.expectEqual(api.AskLineStatus.held, lineAt(&h, m.base, share + 1).?.status);
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try testing.expect(lineAt(&h, m.base, 2) != null);
+    try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
+    // The helper keeps the yes no longer: the same request sent again is asked about again.
+    const taken_back = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.deny, taken_back.action);
+    try testing.expectEqual(oldest, taken_back.line);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &taken_back.fingerprint);
+    try expectReadAtNextStart(&h);
+    try h.finish(answerRow(&h).?, .ok);
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = oldest } } });
+    try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
+    try testing.expectEqual(@as(usize, 0), h.state.operations.len);
+    try h.follow();
+}
+
+test "a request that waits, an answer on its way and an Allow & add make no room for a new request" {
+    const Line = enum { held, on_its_way, added };
+    for (std.enums.values(Line)) |kind| {
+        errdefer std.debug.print("case {t}\n", .{kind});
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        const gen = genOf(&h, m.base);
+        const share = limits.ask_lines_per_computer;
+        for (0..share) |i| {
+            const fp: u8 = @intCast(i + 1);
+            try h.run(try heldOf(m.base, gen, fp, "api.example.com", 0, 1));
+            // Each host is another's: an Allow & add of one names no other.
+            h.state.ask_lines.items[i].host = try api.Host.init(if (i == 0) "a.example.com" else "b.example.com");
+            switch (kind) {
+                .held => {},
+                .on_its_way => _ = try acceptedOf(try answerLine(&h, m.session, m.next + i, m.base, fp, .allow_once)),
+                .added => if (i == 0) {
+                    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, fp, .allow_and_add));
+                    while (h.state.operations.len > 0) try h.finish(h.state.operations.items[0].effectRow(), .ok);
+                },
+            }
+        }
+        try h.run(.{ .clock = .{ .awake_ns = 2 * limits.ask_yes_unused_ns } });
+        const extra = try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1);
+        try testing.expectEqual(core.Fate.later, core.fateOf(h.state, &(try input.validate(&extra)).body.observation));
+        try h.run(extra);
+        try testing.expect(!h.out.by_new_rule);
+        try testing.expect(lineAt(&h, m.base, share + 1) == null);
+        try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
     }
 }

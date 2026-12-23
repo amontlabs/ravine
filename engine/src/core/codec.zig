@@ -45,7 +45,8 @@ pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// needs nothing of version 9 is written in version 8.
 /// Version 9: the observation of a computer its helper holds paused, a driver that says the
 /// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can,
-/// a held request no rule can name (`heldPastARule`), and any input that a rule the build before does
+/// a held request no rule can name (`heldPastARule`), a change that names a host with `_`
+/// (`namesUnderscore`), and any input that a rule the build before does
 /// not have decided (`core.Outputs.by_new_rule`). A slot before it is played by the rules it was
 /// written with (`rulesOf`).
 /// Version 8 has the layout of version 7: a fork of an open computer starts limited, and in a slot
@@ -593,17 +594,38 @@ pub fn slotFormatOf(body: *const input.Body, by_new_rule: bool) u16 {
 
 /// Whether the build before reads `body` from a log.
 fn olderReads(body: *const input.Body) bool {
-    return slotBodyIsV7(body) and !heldPastARule(body);
+    return slotBodyIsV7(body) and !heldPastARule(body) and !namesUnderscore(body);
 }
 
-/// Whether `body` is a held request whose host, method or path no rule can name: the build before
-/// refuses a log that holds one. This build reads it in every format, since builds that had no
+/// Whether `body` asks for a change that names a host the build before refuses, one with `_`.
+fn namesUnderscore(body: *const input.Body) bool {
+    const host = switch (body.*) {
+        .register, .clock, .driver, .observation => return false,
+        .extension_part => |*p| switch (p.item) {
+            .host, .read_host => |*h| h,
+            .rule => |*r| &r.host,
+        },
+        .request => |*req| switch (req.call) {
+            .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*a| &a.host,
+            .network_add_rule => |*a| &a.rule.host,
+            .secrets_add => |*a| {
+                for (a.allowed_hosts.constSlice()) |*h| if (!input.olderTakesHost(h.slice())) return true;
+                return false;
+            },
+            .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import, .network_set_mode, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_grant_service, .network_revoke_service, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .ports_grant, .ports_revoke, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+        },
+    };
+    return !input.olderTakesHost(host.slice());
+}
+
+/// Whether `body` is a held request whose host, method or path the build before takes for one no rule
+/// can name: it refuses a log that holds one. This build reads it in every format, since builds that had no
 /// version 9 wrote it in theirs.
 fn heldPastARule(body: *const input.Body) bool {
     return switch (body.*) {
         .register, .request, .clock, .extension_part, .driver => false,
         .observation => |*obs| switch (obs.*) {
-            .held => |*h| (h.service == 0 and !input.validHost(h.host.slice())) or
+            .held => |*h| (h.service == 0 and (!input.validHost(h.host.slice()) or !input.olderTakesHost(h.host.slice()))) or
                 !input.validMethod(h.method.slice(), true) or !input.validRuleText(h.path.slice()),
             .link_requested, .port_finished, .computer_exited, .computer_paused, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
         },

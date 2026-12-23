@@ -110,6 +110,10 @@ pub const ask_gather_ns: u64 = 2 * 1_000_000_000;
 /// How long a line not answered stays open for the same request sent again: past it, the next
 /// copy opens a new line.
 pub const ask_rejoin_ns: u64 = 120 * 1_000_000_000;
+/// How long after its request was held an Allow once is taken for one no request used, whose line can
+/// make room for a new one: longer than a hold lasts (90 s) with the time the request it lets go then
+/// takes to reach its host.
+pub const ask_yes_unused_ns: u64 = 120 * 1_000_000_000;
 /// The most things one extension's install or enable adds to a computer: hosts allowed, hosts
 /// read and rules, together. Each is staged as an input of its own before the change is asked
 /// for, and taken in at once when it is done (`importing-an-extension`).

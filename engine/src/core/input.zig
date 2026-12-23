@@ -649,7 +649,7 @@ pub fn validRulePath(path: []const u8) bool {
 }
 
 /// The host of a held request as the boundary reads one: any name a program can connect to, in
-/// lowercase, `my_app.example.com` among them. No rule may name every one of them (`validHost`).
+/// lowercase, `_app.example.com` among them. No rule may name every one of them (`validHost`).
 pub fn validHeldHost(host: []const u8) bool {
     if (host.len == 0 or host.len > api.Host.capacity) return false;
     var labels = std.mem.splitScalar(u8, host, '.');
@@ -964,7 +964,8 @@ fn percentDecode(text_in: []const u8, buf: []u8) ?[]const u8 {
 }
 
 /// A host a computer may reach on its allowlist or secret host list (`network-modes-v3`,
-/// `boundary/policy.zig`): a lowercase public DNS name with at least two labels. Bare IP
+/// `boundary/policy.zig`): a lowercase public DNS name with at least two labels, which may hold `_`
+/// inside a label other than the last, `my_app.example.com` among them. Bare IP
 /// addresses, single-label names, `.localhost`, `.local`, `.home.arpa`, `.internal`, ports,
 /// wildcards and trailing dots are refused to match limited mode at the boundary.
 pub fn validHost(host: []const u8) bool {
@@ -976,10 +977,10 @@ pub fn validHost(host: []const u8) bool {
     while (it.next()) |label| {
         labels += 1;
         if (label.len == 0 or label.len > 63) return false;
-        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        for ([_]u8{ label[0], label[label.len - 1] }) |c| if (c == '-' or c == '_') return false;
         var numeric = true;
         for (label) |c| {
-            if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+            if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-' or c == '_')) return false;
             if (!std.ascii.isDigit(c)) numeric = false;
         }
         if (!numeric) all_numeric = false;
@@ -990,7 +991,12 @@ pub fn validHost(host: []const u8) bool {
     // built on it, in decimal, octal or hex: the name would be an address no check above saw.
     // Every label has a first byte: an empty one is refused above.
     const last_start = if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| dot + 1 else 0;
-    return std.ascii.isLower(host[last_start]);
+    return std.ascii.isLower(host[last_start]) and std.mem.indexOfScalar(u8, host[last_start..], '_') == null;
+}
+
+/// Whether the builds before version 9 of a slot take `host`, which `validHost` takes: they take no `_`.
+pub fn olderTakesHost(host: []const u8) bool {
+    return std.mem.indexOfScalar(u8, host, '_') == null;
 }
 
 /// A host allowed in a sign-in link URL (`link-channel-rule`, aligned with `signin/url.zig`):
@@ -1007,7 +1013,8 @@ pub fn validUrlHost(host: []const u8) bool {
     var lower_buf: [api.Host.capacity]u8 = undefined;
     const lower = std.ascii.lowerString(&lower_buf, host);
     if (publicIpv4(lower)) return true;
-    if (!validHost(lower)) return false;
+    // `signin/url.zig` reads no name with `_`.
+    if (!validHost(lower) or std.mem.indexOfScalar(u8, lower, '_') != null) return false;
     const last_start = if (std.mem.lastIndexOfScalar(u8, lower, '.')) |dot| dot + 1 else 0;
     const last = lower[last_start..];
     for ([_][]const u8{ "localdomain", "lan", "home", "corp", "intranet", "arpa" }) |tail| {

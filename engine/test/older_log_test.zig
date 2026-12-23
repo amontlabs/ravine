@@ -280,6 +280,11 @@ const Caller = struct {
     fn send(c: *Caller, kind: api.Kind, body: []const u8) !void {
         try c.rt.call(.host, .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = c.session, .number = c.number }, body, c);
         c.number += 1;
+        try c.drive();
+    }
+
+    /// The driver answers every operation on its way.
+    fn drive(c: *Caller) !void {
         while (c.rt.state().operations.len > 0) {
             const row = c.rt.state().operations.items[0].effectRow();
             try c.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok, .summary = null } }, c);
@@ -322,7 +327,7 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
                 .computer_paused => return false,
                 .held => |*h| {
                     const input = core.input;
-                    if (h.service == 0 and !input.validHost(h.host.slice())) return false;
+                    if (h.service == 0 and !hostBefore(h.host.slice())) return false;
                     if (!input.validMethod(h.method.slice(), true) or !input.validRuleText(h.path.slice())) return false;
                 },
                 .link_requested, .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
@@ -331,10 +336,19 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
                 .failed => |why| if (why == .cannot_save or why == .checkpoints_full) return false,
                 .ok, .gave_up => {},
             },
-            .register, .request, .clock, .extension_part => {},
+            .request => |*asked| switch (asked.call) {
+                .network_allow_host => |*change| if (!hostBefore(change.host.slice())) return false,
+                else => {},
+            },
+            .register, .clock, .extension_part => {},
         }
     }
     return true;
+}
+
+/// Whether the build before takes `host` in a rule, which takes no `_`.
+fn hostBefore(host: []const u8) bool {
+    return core.input.validHost(host) and std.mem.indexOfScalar(u8, host, '_') == null;
 }
 
 test "the build before opens the directory unless a computer is paused for its disk, and again once it goes on" {
@@ -386,7 +400,7 @@ test "the build before opens the directory unless a computer is paused for its d
 }
 
 /// What this build decides by a rule the build before does not have, or takes in where that build refuses.
-const Newer = enum { granted_port_left, sign_in_again, whole_time, ruled, held_past_a_rule };
+const Newer = enum { granted_port_left, sign_in_again, granted_port_closed, whole_time, ruled, unused_yes, held_past_a_rule, underscore };
 
 /// A sign-in of the computer `id`, whose browser comes back at port 1455.
 fn asksForSignIn(c: *Caller, id: api.ComputerId, comptime state: []const u8) !void {
@@ -395,7 +409,22 @@ fn asksForSignIn(c: *Caller, id: api.ComputerId, comptime state: []const u8) !vo
 }
 
 fn heldRequest(c: *Caller, id: api.ComputerId, host: []const u8) !void {
-    try c.rt.fromDriver(.{ .observation = .{ .held = .{ .computer = id, .helper_gen = 1, .fingerprint = @splat(1), .host = try api.Host.init(host), .port = 443, .method = .{}, .path = .{}, .body_sha256 = null, .rule_version = 0 } } }, c);
+    try heldAs(c, id, host, 1);
+}
+
+fn heldAs(c: *Caller, id: api.ComputerId, host: []const u8, fingerprint: u8) !void {
+    try c.rt.fromDriver(.{ .observation = .{ .held = .{ .computer = id, .helper_gen = 1, .fingerprint = @splat(fingerprint), .host = try api.Host.init(host), .port = 443, .method = .{}, .path = .{}, .body_sha256 = null, .rule_version = 0 } } }, c);
+}
+
+fn listensAtSignInPort(c: *Caller, id: api.ComputerId) !void {
+    var seen: core.input.ListenersSeen = .{ .computer = id, .helper_gen = 1, .listeners = .{} };
+    try seen.listeners.append(.{ .port = 1455, .loopback_only = true });
+    try c.rt.fromDriver(.{ .observation = .{ .listeners_seen = seen } }, c);
+}
+
+fn later(c: *Caller, sim: *SimSys, ns: u64) !void {
+    sim.advance(ns);
+    try c.rt.tick(try sim.ops().awakeNs(), c);
 }
 
 /// What `newer` needs to have come first, all of it as the build before decides it.
@@ -410,29 +439,42 @@ fn before(c: *Caller, sim: *SimSys, id: api.ComputerId, newer: Newer) !void {
             try c.call(.{ .links = .{ .approve = .{ .link = c.rt.state().links.items[0].id } } });
             try asksForSignIn(c, id, "second");
         },
+        .granted_port_closed => {
+            try c.call(.{ .ports = .{ .grant = .{ .computer = id, .first = 1024, .last = 65535 } } });
+            try listensAtSignInPort(c, id);
+            try c.drive();
+            try testing.expectEqual(@as(usize, 1), c.rt.state().ports.len);
+            try asksForSignIn(c, id, "first");
+        },
         .whole_time => {
             try asksForSignIn(c, id, "first");
             // The clock of a line to show takes the time to the core.
             sim.advance(core.limits.link_ttl_ns / 2);
             try heldRequest(c, id, "api.example.com");
-            sim.advance(3 * std.time.ns_per_s);
-            try c.rt.tick(try sim.ops().awakeNs(), c);
+            try later(c, sim, 3 * std.time.ns_per_s);
         },
         .ruled => try heldRequest(c, id, "api.example.com"),
-        .held_past_a_rule => {},
+        .unused_yes => {
+            for (0..core.limits.ask_lines_per_computer) |i| {
+                try heldAs(c, id, "api.example.com", @intCast(i + 2));
+                try later(c, sim, 3 * std.time.ns_per_s);
+                const line = c.rt.state().ask_lines.items[i];
+                try c.call(.{ .network = .{ .answer_ask = .{ .computer = id, .fingerprint = line.fingerprint, .line = line.line, .action = .allow_once, .revision = c.rt.state().computers.items[0].ask_revision } } });
+            }
+            try later(c, sim, core.limits.ask_yes_unused_ns);
+        },
+        .held_past_a_rule, .underscore => {},
     }
 }
 
 fn decide(c: *Caller, id: api.ComputerId, newer: Newer) !void {
     switch (newer) {
-        .granted_port_left => {
-            var seen: core.input.ListenersSeen = .{ .computer = id, .helper_gen = 1, .listeners = .{} };
-            try seen.listeners.append(.{ .port = 1455, .loopback_only = true });
-            try c.rt.fromDriver(.{ .observation = .{ .listeners_seen = seen } }, c);
-        },
-        .sign_in_again, .whole_time => try c.call(.{ .links = .{ .approve = .{ .link = c.rt.state().links.items[0].id } } }),
+        .granted_port_left => try listensAtSignInPort(c, id),
+        .sign_in_again, .granted_port_closed, .whole_time => try c.call(.{ .links = .{ .approve = .{ .link = c.rt.state().links.items[0].id } } }),
         .ruled => try c.rt.fromDriver(.{ .observation = .{ .hold_ended = .{ .computer = id, .helper_gen = 1, .fingerprint = @splat(1), .how = .rule } } }, c),
-        .held_past_a_rule => try heldRequest(c, id, "my_app.example.com"),
+        .unused_yes => try heldRequest(c, id, "api.example.com"),
+        .held_past_a_rule => try heldRequest(c, id, "_app.example.com"),
+        .underscore => try c.call(.{ .network = .{ .allow_host = .{ .computer = id, .host = try api.Host.init("my_app.example.com") } } }),
     }
 }
 
@@ -472,13 +514,13 @@ test "the build before never plays again what a newer rule decided: it refuses t
         try testing.expectEqualSlices(u8, &held, &core.codec.keptDigest(rt.state()));
         switch (newer) {
             // What waits on the sign-in is itself of the newest format, until its link is gone.
-            .granted_port_left, .sign_in_again => {
+            .granted_port_left, .sign_in_again, .granted_port_closed => {
                 try testing.expect(!try buildBeforeOpens(&sim));
                 c.* = .{ .rt = rt };
                 try c.send(.register, "");
                 try c.call(.{ .links = .{ .deny = .{ .link = rt.state().links.items[0].id } } });
             },
-            .whole_time, .ruled, .held_past_a_rule => {},
+            .whole_time, .ruled, .unused_yes, .held_past_a_rule, .underscore => {},
         }
         try testing.expect(try buildBeforeOpens(&sim));
     }

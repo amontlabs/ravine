@@ -2670,7 +2670,17 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
                     },
                     .held, .not_answered => {},
                 },
-                .none, .stale => {},
+                // The yes a new line takes the place of is taken back at the helper.
+                .none => if (yesMakingRoom(t.before, h.computer)) |line| {
+                    c.started = .{ .answer_ask = .{
+                        .computer = h.computer,
+                        .fingerprint = line.fingerprint,
+                        .line = line.line,
+                        .action = .deny,
+                        .version = answerVersionOf(t.before, h.computer, line),
+                    } };
+                },
+                .stale => {},
             }
         },
         // An older helper's word says nothing of the run there is now.
@@ -4751,6 +4761,32 @@ fn joinsLine(before: *const Before, h: *const input.Held) Joins {
     return .none;
 }
 
+/// The line whose yes a new request of `computer` takes the place of: the computer holds its share of
+/// lines and none is not answered, an operation has room to take the yes back, and of its lines
+/// answered Allow once, with no answer on its way, it was seen longest ago, `limits.ask_yes_unused_ns`
+/// or more.
+fn yesMakingRoom(before: *const Before, computer: ids.ComputerId) ?*const api.AskLineRow {
+    if (before.operations.isFull()) return null;
+    var share: usize = 0;
+    var oldest: ?*const api.AskLineRow = null;
+    var oldest_ns: u64 = 0;
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
+        if (l.computer != computer) continue;
+        share += 1;
+        switch (l.status) {
+            .not_answered => return null,
+            .held => continue,
+            .answered => {},
+        }
+        if (l.answer != .allow_once or answerUnderWayBefore(before, computer, l.line)) continue;
+        if (before.awake_ns -| t.last_ns < limits.ask_yes_unused_ns) continue;
+        if (oldest != null and t.last_ns >= oldest_ns) continue;
+        oldest = l;
+        oldest_ns = t.last_ns;
+    }
+    return if (share >= limits.ask_lines_per_computer) oldest else null;
+}
+
 fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
     same.copyTable(&m.lines, &t.before.ask_lines);
     same.copyTable(&m.times, &t.before.ask_times);
@@ -4811,8 +4847,11 @@ fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
                 .stale => m.close(at),
             };
             if (m.linesOf(id) >= limits.ask_lines_per_computer) {
-                const oldest = m.oldestNotAnswered(id) orelse return;
-                m.close(oldest);
+                const makes_room = m.oldestNotAnswered(id) orelse at: {
+                    const line = yesMakingRoom(t.before, id) orelse return;
+                    break :at m.index(id, &line.fingerprint) orelse return;
+                };
+                m.close(makes_room);
             }
             if (m.lines.isFull()) return;
             m.lines.appendAssumeCapacity(.{
@@ -6020,12 +6059,23 @@ fn bindsLink(before: *const Before, c: *Change, link: *const api.LinkRow, callba
     return port;
 }
 
-/// The open port of `computer` that waits at `callback` for the browser of a sign-in.
+/// The open port of `computer` that a yes to a sign-in at `callback` closes first: one that waits there for
+/// the browser of a sign-in, or a forward a pre-grant opened there. None when another port or a service
+/// holds `callback` on your Mac: the sign-in could not be bound after it.
 fn openCallbackBefore(before: *const Before, computer: ids.ComputerId, callback: u16) ?ids.PortId {
     for (before.ports.constSlice()) |*p| {
-        if (p.computer == computer and p.guest_port == callback and p.kind == .oneshot_callback and p.state == .open) return p.id;
+        if (p.computer != computer or p.guest_port != callback or p.state != .open or p.granted_by == .you) continue;
+        return if (macPortHeldBesides(before, callback, p.id)) null else p.id;
     }
     return null;
+}
+
+/// Whether a port other than `but`, or a service, holds `host_port` on your Mac.
+fn macPortHeldBesides(before: *const Before, host_port: u16, but: ids.PortId) bool {
+    for (before.ports.constSlice()) |*p| {
+        if (p.id != but and p.host_port == host_port) return true;
+    }
+    return servicePortHeld(before, host_port);
 }
 
 /// The row of a port being opened as `port` says.
@@ -6365,7 +6415,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             // A callback takes its own number on your Mac; its link waits until it is bound.
             if (link.callback_port) |callback| {
                 const owner = rowOf(&before.computers, link.computer) orelse return null;
-                // The port of a sign-in of this computer given up closes first.
+                // The port of a sign-in of this computer given up, or a pre-granted forward, closes first.
                 if (openCallbackBefore(before, link.computer, callback)) |given_up| {
                     c.port_state = .{ .port = given_up, .state = .closing, .computer = link.computer };
                     c.started = .{ .close_port = .{ .port = given_up, .computer = link.computer, .port_finished = false, .helper_gen = owner.helper_gen, .must = true, .then = link.id } };
@@ -6915,10 +6965,12 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             const listening = if (rowOf(&before.computers, w.computer)) |row| row.helper_gen == w.helper_gen and moves.listens(row.state) else false;
             if (done or w.port_finished or !listening) {
                 c.port_closed = .{ .port = w.port, .computer = w.computer };
-                // The link it made room for has its port bound now, while it waits and the run goes on.
+                // The link it made room for has its port bound now, while it waits, the run goes on and no
+                // other took its port of your Mac.
                 if (w.then) |then| if (rowOf(&before.links, then)) |link| {
                     const open = if (rowOf(&before.computers, w.computer)) |row| row.network_mode != .closed else false;
-                    if (listening and open and !due(before.awake_ns, link)) _ = bindsLink(before, c, link, link.callback_port orelse return false, w.helper_gen);
+                    const callback = link.callback_port orelse return false;
+                    if (listening and open and !due(before.awake_ns, link) and !macPortHeldBesides(before, callback, w.port)) _ = bindsLink(before, c, link, callback, w.helper_gen);
                 };
             } else {
                 c.port_state = .{ .port = w.port, .state = .open, .computer = w.computer };
@@ -8284,6 +8336,102 @@ test "a port of your Mac refused as busy moves the next open to another, and eve
     _ = try b.call(open);
     try testing.expect(b.check() == null);
     try testing.expectEqual(limits.host_port_first + 1, b.state.ports.items[0].host_port);
+}
+
+test "a yes to a sign-in closes the forward a pre-grant opened at its port and then binds, or binds nothing where another took the port of your Mac, and every law holds" {
+    const Way = enum { bound, taken_meanwhile, taken_before, opened_by_you };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("way {t}\n", .{way});
+        var b = try Bench.init(testing.allocator);
+        defer b.deinit();
+        const every_law = struct {
+            fn hold(bench: *Bench) !void {
+                const violation = bench.check() orelse return;
+                std.debug.print("{t}: {s}\n", .{ violation.law, violation.detail });
+                return error.TestUnexpectedResult;
+            }
+        }.hold;
+        const callback_url = "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb";
+        var both: [2]ids.ComputerId = undefined;
+        for (&both, [_][]const u8{ "main", "other" }, 0..) |*computer, name, i| {
+            _ = try b.call(.{ .computers_setup = .{ .name = try api.ComputerName.init(name), .network_mode = .limited } });
+            try b.drive(.ok);
+            computer.* = b.state.computers.items[i].id;
+            _ = try b.call(.{ .computers_start = .{ .computer = computer.* } });
+            try b.drive(.ok);
+        }
+        if (way == .opened_by_you) {
+            _ = try b.call(.{ .ports_open = .{ .computer = both[0], .guest_port = 8085, .kind = .forward } });
+        } else {
+            _ = try b.call(.{ .ports_grant = .{ .computer = both[0], .first = 8080, .last = 8090 } });
+            var seen: input.ListenersSeen = .{ .computer = both[0], .helper_gen = 1, .listeners = .{} };
+            seen.listeners.appendAssumeCapacity(.{ .port = 8085, .loopback_only = true });
+            try b.observe(.{ .listeners_seen = seen });
+        }
+        try b.drive(.ok);
+        for (both) |computer| {
+            try b.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = try api.Url.init(callback_url) } });
+            try every_law(&b);
+        }
+        const mine = b.state.links.items[0].id;
+        const theirs = b.state.links.items[1].id;
+        if (way == .taken_before) {
+            _ = try b.call(.{ .links_approve = .{ .link = theirs } });
+            try every_law(&b);
+        }
+        const said = try b.call(.{ .links_approve = .{ .link = mine } });
+        try every_law(&b);
+        switch (way) {
+            .taken_before, .opened_by_you => {
+                try testing.expectEqual(api.ErrorCode.port_busy, said.refused);
+                continue;
+            },
+            .bound, .taken_meanwhile => _ = try reachAccepted(said),
+        }
+        const close = b.state.operations.items[0].effectRow();
+        if (way == .taken_meanwhile) {
+            _ = try b.call(.{ .links_approve = .{ .link = theirs } });
+            try every_law(&b);
+        }
+        try b.apply(&.{ .driver = .{ .effect = close.id, .op = close.op, .outcome = .ok } });
+        try every_law(&b);
+        try testing.expectEqual(@as(usize, 1), b.state.ports.len);
+        try testing.expectEqual(if (way == .bound) both[0] else both[1], b.state.ports.items[0].computer);
+        try testing.expectEqual(api.PortKind.oneshot_callback, b.state.ports.items[0].kind);
+    }
+}
+
+test "a new request takes the place of the oldest Allow once no request used, which is taken back at the helper, and every law holds" {
+    for ([_]bool{ false, true }) |unused_long| {
+        errdefer std.debug.print("unused long {}\n", .{unused_long});
+        var b = try Bench.init(testing.allocator);
+        defer b.deinit();
+        _ = try b.call(.{ .computers_setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } });
+        try b.drive(.ok);
+        const computer = b.state.computers.items[0].id;
+        _ = try b.call(.{ .computers_start = .{ .computer = computer } });
+        try b.drive(.ok);
+        for (0..limits.ask_lines_per_computer + 1) |i| {
+            const newest = i == limits.ask_lines_per_computer;
+            if (newest and unused_long) try b.tick(b.state.awake_ns + limits.ask_yes_unused_ns);
+            var name_buf: [32]u8 = undefined;
+            var held = heldOf(computer, try api.Host.init(try std.fmt.bufPrint(&name_buf, "host-{d}.example.com", .{i})));
+            held.fingerprint = @splat(@intCast(i + 1));
+            try b.observe(.{ .held = held });
+            if (b.check()) |violation| {
+                std.debug.print("{t}: {s}\n", .{ violation.law, violation.detail });
+                return error.TestUnexpectedResult;
+            }
+            if (newest) break;
+            try b.tick(b.state.awake_ns + b.state.ask_gather_ns);
+            const line = b.state.ask_lines.items[i];
+            _ = try b.call(.{ .network_answer_ask = .{ .computer = computer, .fingerprint = line.fingerprint, .line = line.line, .action = .allow_once, .revision = b.state.computers.items[0].ask_revision } });
+            try b.drive(.ok);
+        }
+        try testing.expectEqual(@as(usize, limits.ask_lines_per_computer), b.state.ask_lines.len);
+        try testing.expectEqual(@as(usize, @intFromBool(unused_long)), b.state.operations.len);
+        try testing.expectEqual(@as(u8, if (unused_long) 2 else 1), b.state.ask_lines.items[0].fingerprint[0]);
+    }
 }
 
 test "a tick that expires all the links it may also ends a waiting bind, whose link expires with it, and every law holds" {
