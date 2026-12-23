@@ -308,7 +308,7 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         .remote_forward => try w.print("the connection asks for a remote forward ({s} {s}), which would let the computer use your Mac's network. Run it without -R.", .{ r.key, r.value }),
         .tunnel => try w.print("the connection asks for a tunnel device ({s} {s}). Run it without -w.", .{ r.key, r.value }),
         .control_master, .control_path => try w.print("the connection is shared with others ({s} {s}). Run it with ControlMaster no and ControlPath none, without -M and -S.", .{ r.key, r.value }),
-        .send_env => try w.print("the connection sends the variable {s} to the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are sent, and what you allow with --allow-env. Remove it from SendEnv.", .{ r.value, r.key }),
+        .send_env => try w.print("the connection sends the variable {s} to the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are sent, and what you allow with --allow-env. Remove it from SendEnv, or, where /etc/ssh/ssh_config sends it, leave that file out: ssh -F with ssh/ravine.conf of Ravine's data directory.", .{ r.value, r.key }),
         .set_env => try w.print("the connection sets the variable {s} in the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are set, and what you allow with --allow-env. Remove it from SetEnv.", .{ r.value, r.key }),
         // An ssh before 9.2 has the command line on and stops at the option that turns it off.
         .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with {s}.", .{ r.key, r.value, if (same(r.key, "escapechar")) "EscapeChar none" else "EnableEscapeCommandline no" }),
@@ -1141,6 +1141,17 @@ test "the proxy command must run the proxy of the machine the computer is on" {
             .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
             .allowed => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "a variable the system's own ssh settings send is refused with a way that works there" {
+    // The line of `/etc/ssh/ssh_config` on Debian 13 and Ubuntu 26.04, which no setting of the user's
+    // takes back: theirs is read first.
+    for ([_][]const u8{ "sendenv COLORTERM\n", "setenv COLORTERM=truecolor\n" }, [_]bool{ true, false }) |line, sent| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try describe(&w, judge(with(line), .{ .computer = 1 }).refused);
+        try testing.expectEqual(sent, std.mem.indexOf(u8, w.buffered(), "ssh -F") != null);
     }
 }
 
