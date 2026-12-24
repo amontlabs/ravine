@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import RavineClient
 
@@ -60,17 +59,6 @@ public struct HostEntry: Hashable, Sendable, Codable {
     public var arch: String?
     public var os: String?
 
-    enum CodingKeys: String, CodingKey {
-        case name
-        case sshTarget = "ssh_target"
-        case remoteDataDir = "remote_data_dir"
-        case remoteRavinePath = "remote_ravine_path"
-        case addedAtNs = "added_at_ns"
-        case lastSeenNs = "last_seen_ns"
-        case arch
-        case os
-    }
-
     public init(
         name: String,
         sshTarget: String,
@@ -89,18 +77,6 @@ public struct HostEntry: Hashable, Sendable, Codable {
         self.lastSeenNs = lastSeenNs
         self.arch = arch
         self.os = os
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(name, forKey: .name)
-        try container.encode(sshTarget, forKey: .sshTarget)
-        try container.encode(remoteDataDir, forKey: .remoteDataDir)
-        try container.encodeIfPresent(remoteRavinePath, forKey: .remoteRavinePath)
-        try container.encode(addedAtNs ?? 0, forKey: .addedAtNs)
-        try container.encode(lastSeenNs, forKey: .lastSeenNs)
-        try container.encode(arch, forKey: .arch)
-        try container.encode(os, forKey: .os)
     }
 
     public var id: HostID { .remote(name) }
@@ -130,6 +106,10 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
     case writeFailed(String)
     /// The list holds as many servers as `ravine` reads.
     case full
+    /// Domains end in this name, and the server's computers would hide them from `ssh`.
+    case domainEnding(String)
+    /// The server's address is the name of a computer of this Mac, which `ssh` would reach instead.
+    case computerHere(String)
 
     public var errorDescription: String? {
         switch self {
@@ -141,52 +121,33 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
         case .unknown(let n): "No server \(n)."
         case .unreadable(let why): "hosts.json is unreadable: \(why)"
         case .writeFailed(let why): "hosts.json was not written: \(why)"
+        case .domainEnding(let n):
+            "Domains end in .\(n): ssh alice.\(n) would reach the server's computer alice, not the domain. "
+                + "Give the server another name, such as \(n)-box."
+        case .computerHere(let address):
+            "\(address) is a computer of this Mac, and ssh would reach it instead of the server. "
+                + "Give the server's full name or its IP address."
         case .full: "Ravine keeps at most \(HostRegistry.hostsMax) servers. Remove one, then try again."
         }
     }
 }
 
-/// The remote hosts the app and `ravine` share, in `{data}/hosts.json`:
-/// `{"v":1,"hosts":[{"name":…,"ssh_target":…,"remote_data_dir":…,"added_at_ns":…,"last_seen_ns":…}]}`.
-/// Every write replaces the file whole (`rename`), mode 0600, its bytes on the disk first: a reader
-/// never sees half of it, and a power cut leaves the old list or the new one.
+/// The remote hosts the app and `ravine` share, in `{data}/hosts.json`. The engine's client library
+/// reads, checks and writes the file for both (`engine/src/io/hosts.zig`).
 public struct HostRegistry: Sendable {
-    public let fileURL: URL
-
-    /// Puts what was written in an open file, or the entries of an open directory, on the disk; false
-    /// when it could not. A test puts one that fails in its place.
-    var flush: @Sendable (Int32) -> Bool = { fd in
-        // Plain `fsync` hands the bytes to the drive, which may keep them in its own cache.
-        while fcntl(fd, F_FULLFSYNC) == -1 {
-            if errno != EINTR { return false }
-        }
-        return true
-    }
+    private let dataDirectory: String
 
     public init(dataDirectory: String) {
-        fileURL = URL(fileURLWithPath: dataDirectory).appendingPathComponent("hosts.json")
+        self.dataDirectory = dataDirectory
     }
 
-    public init(fileURL: URL) {
-        self.fileURL = fileURL
-    }
+    public var fileURL: URL { URL(fileURLWithPath: dataDirectory).appendingPathComponent("hosts.json") }
 
-    /// The longest host name, in bytes: as a computer's alias (`engine/src/ssh/names.zig`).
-    public static let nameMax = 32
+    /// The longest host name, in bytes.
+    private static let nameMax = 32
 
-    /// A host name as `validAlias` takes an alias: 1 to 32 bytes of lowercase letters, digits and
-    /// `-`, starting with a letter, so `name.host` holds exactly one dot and no wildcard. Never
-    /// `local` or `localhost`, which name this Mac.
-    public static func validName(_ s: String) -> Bool {
-        let bytes = Array(s.utf8)
-        guard !bytes.isEmpty, bytes.count <= nameMax, bytes[0] >= 0x61, bytes[0] <= 0x7A else { return false }
-        return bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == UInt8(ascii: "-") }
-    }
-
-    /// The most servers `ravine` reads: it refuses a file that names more.
-    public static let hostsMax = 64
-
-    public static let reservedNames: Set<String> = ["local", "localhost"]
+    /// The most servers `ravine` reads.
+    static let hostsMax = 64
 
     /// Infers a server name from an SSH destination (`me@devbox.tail.ts.net` -> `devbox`).
     public static func inferName(from target: String) -> String {
@@ -206,177 +167,37 @@ public struct HostRegistry: Sendable {
         return String(stripped.prefix(nameMax))
     }
 
-    /// The entry as given when it may be registered.
-    public static func validate(_ entry: HostEntry) throws(HostRegistryError) {
-        if reservedNames.contains(entry.name) { throw .reservedName(entry.name) }
-        guard validName(entry.name) else { throw .invalidName(entry.name) }
-        guard SSHEndpoint.validTarget(entry.sshTarget) else { throw .invalidSSHTarget(entry.sshTarget) }
-        if let dir = entry.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) { throw .invalidRemoteDataDir(dir) }
-        if let path = entry.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) { throw .invalidRemoteDataDir(path) }
-    }
-
-    /// Whether `ravine` reads `word` as what a server says it is, such as `x86_64` (`validMeta` in
-    /// `engine/src/io/hosts.zig`): it refuses the whole file for any other.
-    static func validMeta(_ word: String) -> Bool {
-        (1...32).contains(word.utf8.count) && word.utf8.allSatisfy {
-            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
-                || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-")
-        }
-    }
-
-    private struct File: Codable {
-        var v: Int
-        var hosts: [HostEntry]
-    }
-
-    /// Every host, by name. No file is no host; an entry that is not valid is left out.
-    /// The servers of the file, without those Ravine does not take.
+    /// The servers of the file, by name, without those Ravine does not take. No file is no server.
     public func load() throws(HostRegistryError) -> [HostEntry] { try read().hosts }
-
-    /// The servers of the file, to be written again. A file that names one Ravine does not take is
-    /// refused, as `ravine` refuses it: written again without it, what was typed there would be lost.
-    private func loadToChange() throws(HostRegistryError) -> [HostEntry] {
-        let (hosts, whole) = try read()
-        guard whole else { throw .unreadable("it names a server twice, or one that is not a server") }
-        return hosts
-    }
 
     /// The servers of the file, by name, and whether they are all it names.
     func read() throws(HostRegistryError) -> (hosts: [HostEntry], whole: Bool) {
-        let data: Data
+        let list: List
         do {
-            data = try Data(contentsOf: fileURL)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return ([], true)
+            list = try readHostsFile(List.self, dataDirectory: dataDirectory)
         } catch {
-            throw .unreadable(error.localizedDescription)
+            throw .unreadable(error.userMessage)
         }
-        let file: File
-        do {
-            file = try JSONDecoder().decode(File.self, from: data)
-        } catch {
-            throw .unreadable("it is not a list of servers Ravine can read")
-        }
-        guard file.v == 1 else { throw .unreadable("version \(file.v)") }
-        var seen = Set<String>()
-        let taken = file.hosts.filter { (try? Self.validate($0)) != nil && seen.insert($0.name).inserted }
-        return (taken.sorted { $0.name < $1.name }, taken.count == file.hosts.count)
-    }
-
-    public func save(_ hosts: [HostEntry]) throws(HostRegistryError) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data: Data
-        let kept = hosts.sorted { $0.name < $1.name }.map { host in
-            var host = host
-            host.arch = host.arch.flatMap { Self.validMeta($0) ? $0 : nil }
-            host.os = host.os.flatMap { Self.validMeta($0) ? $0 : nil }
-            return host
-        }
-        do {
-            data = try encoder.encode(File(v: 1, hosts: kept))
-        } catch {
-            throw .writeFailed("encode")
-        }
-        let dir = fileURL.deletingLastPathComponent()
-        let temp = dir.appendingPathComponent(".hosts.json.\(UUID().uuidString)").path
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            throw .writeFailed(error.localizedDescription)
-        }
-        func why() -> String { String(cString: strerror(errno)) }
-        let fd = Darwin.open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw .writeFailed(why()) }
-        var failure = Self.write(data, to: fd) && flush(fd) ? nil : why()
-        if Darwin.close(fd) != 0, failure == nil { failure = why() }
-        if failure == nil, rename(temp, fileURL.path) != 0 { failure = why() }
-        if let failure {
-            unlink(temp)
-            throw .writeFailed(failure)
-        }
-        // The list is the new one from here on, for the app and for `ravine`. Its name is an entry of
-        // the directory: when that cannot be put on the disk the save is done all the same, a power
-        // cut can bring the old list back, and the next save flushes the directory again.
-        let folder = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard folder >= 0 else { return }
-        defer { _ = Darwin.close(folder) }
-        _ = flush(folder)
-    }
-
-    private static func write(_ data: Data, to fd: Int32) -> Bool {
-        data.withUnsafeBytes { bytes in
-            var rest = UnsafeRawBufferPointer(rebasing: bytes[...])
-            while !rest.isEmpty {
-                let n = Darwin.write(fd, rest.baseAddress, rest.count)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                rest = UnsafeRawBufferPointer(rebasing: rest.dropFirst(n))
-            }
-            return true
-        }
-    }
-
-    /// Holds an exclusive advisory lock on `{dir}/.hosts.json.lock`, shared with `ravine`
-    /// (`engine/src/io/hosts.zig`), so concurrent load-modify-save cycles never overwrite one another.
-    private func withFileLock<T>(_ body: () throws(HostRegistryError) -> T) throws(HostRegistryError) -> T {
-        let dir = fileURL.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            throw .writeFailed(error.localizedDescription)
-        }
-        let lockPath = dir.appendingPathComponent(".hosts.json.lock").path
-        let fd = Darwin.open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw .writeFailed("lock open") }
-        defer { _ = Darwin.close(fd) }
-        while true {
-            if flock(fd, LOCK_EX) == 0 { break }
-            if errno == EINTR { continue }
-            throw .writeFailed("lock")
-        }
-        return try body()
-    }
-
-    /// Whether `entry` can be registered beside `hosts`.
-    private static func admit(_ entry: HostEntry, beside hosts: [HostEntry]) throws(HostRegistryError) {
-        if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
-        guard hosts.count < hostsMax else { throw .full }
+        if let refusal = list.error { throw refusal.error(for: HostEntry(name: "", sshTarget: "")) }
+        return (list.hosts.sorted { $0.name < $1.name }, list.whole)
     }
 
     /// Throws what `add` would now, so that it is known before anything is done on the server.
     public func checkAdding(_ entry: HostEntry) throws(HostRegistryError) {
-        try Self.validate(entry)
-        try Self.admit(entry, beside: try loadToChange())
+        try change(.check, entry)
     }
 
-    /// Registers `entry`, stamped `addedAtNs` when it has none.
+    /// Registers `entry`, stamped `nowNs` when it has no `addedAtNs`, and returns it as registered.
     @discardableResult
-    public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> [HostEntry] {
-        try Self.validate(entry)
-        return try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
-            var hosts = try loadToChange()
-            try Self.admit(entry, beside: hosts)
-            var stamped = entry
-            if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
-            hosts.append(stamped)
-            hosts.sort { $0.name < $1.name }
-            try save(hosts)
-            return hosts
-        }
+    public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> HostEntry {
+        var stamped = entry
+        stamped.addedAtNs = entry.addedAtNs ?? nowNs
+        try change(.add, stamped)
+        return stamped
     }
 
-    @discardableResult
-    public func remove(name: String) throws(HostRegistryError) -> [HostEntry] {
-        try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
-            var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
-            hosts.remove(at: index)
-            try save(hosts)
-            return hosts
-        }
+    public func remove(name: String) throws(HostRegistryError) {
+        try change(.remove, HostEntry(name: name, sshTarget: ""))
     }
 
     /// Records that `name`, at `sshTarget`, was reached at `nowNs`, and optionally its
@@ -391,29 +212,96 @@ public struct HostRegistry: Sendable {
         os: String? = nil,
         arch: String? = nil
     ) throws(HostRegistryError) -> Bool {
-        try withFileLock { () throws(HostRegistryError) -> Bool in
-            var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return false }
-            hosts[index].lastSeenNs = nowNs
-            if let os, Self.validMeta(os), hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
-            if let arch, Self.validMeta(arch) { hosts[index].arch = arch }
-            try save(hosts)
+        try changeIfKnown(.seen, HostEntry(name: name, sshTarget: sshTarget, lastSeenNs: nowNs, arch: arch, os: os))
+    }
+
+    /// Keeps what an install said of `name`, at `sshTarget`: where its `ravine` is, and the data
+    /// folder its service kept, "" for the default one. What is nil stays as it is. An unknown host,
+    /// or another that has taken the name since, is left alone. Whether the file was written.
+    @discardableResult
+    public func updatePaths(
+        name: String, sshTarget: String, ravinePath: String?, keptDataDir: String?
+    ) throws(HostRegistryError) -> Bool {
+        try changeIfKnown(
+            .updatePath, HostEntry(name: name, sshTarget: sshTarget, remoteDataDir: keptDataDir, remoteRavinePath: ravinePath))
+    }
+
+    private func changeIfKnown(_ what: Change.What, _ host: HostEntry) throws(HostRegistryError) -> Bool {
+        do throws(HostRegistryError) {
+            try change(what, host)
             return true
+        } catch .unknown {
+            return false
         }
     }
 
-    /// Updates `remoteRavinePath` for `name`, at `sshTarget`, in `hosts.json` under the registry
-    /// lock. An unknown host, or another that has taken the name since, is left alone. Whether the
-    /// file was written.
-    @discardableResult
-    public func updateRemoteRavinePath(name: String, sshTarget: String, path: String) throws(HostRegistryError) -> Bool {
-        guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
-        return try withFileLock { () throws(HostRegistryError) -> Bool in
-            var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return false }
-            hosts[index].remoteRavinePath = path
-            try save(hosts)
-            return true
+    private func change(_ what: Change.What, _ host: HostEntry) throws(HostRegistryError) {
+        let outcome: Outcome
+        do {
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            outcome = try changeHostsFile(
+                Outcome.self, dataDirectory: dataDirectory, change: try encoder.encode(Change(change: what, host: host)))
+        } catch {
+            throw .writeFailed((error as? RavineError)?.userMessage ?? error.localizedDescription)
+        }
+        if let refusal = outcome.error { throw refusal.error(for: host) }
+    }
+
+    /// What `ravine_hosts_read` answers.
+    private struct List: Decodable {
+        let whole: Bool
+        let hosts: [HostEntry]
+        let error: Refusal?
+    }
+
+    /// What `ravine_hosts_change` takes, and what it answers.
+    private struct Change: Encodable {
+        enum What: String, Encodable {
+            case check, add, remove, seen
+            case updatePath = "update_path"
+        }
+
+        let change: What
+        let host: HostEntry
+    }
+
+    private struct Outcome: Decodable {
+        let error: Refusal?
+    }
+
+    /// Why the list was not read or not changed, as the library names it.
+    private enum Refusal: String, Decodable {
+        case reservedName = "reserved_name"
+        case invalidName = "invalid_name"
+        case invalidSSHTarget = "invalid_ssh_target"
+        case invalidRemoteDataDir = "invalid_remote_data_dir"
+        case invalidRemoteRavinePath = "invalid_remote_ravine_path"
+        case duplicate, full, unknown
+        case domainEnding = "domain_ending"
+        case computerHere = "computer_here"
+        case damaged
+        case notWhole = "not_whole"
+        case readFailed = "read_failed"
+        case writeFailed = "write_failed"
+
+        func error(for host: HostEntry) -> HostRegistryError {
+            switch self {
+            case .reservedName: .reservedName(host.name)
+            case .invalidName: .invalidName(host.name)
+            case .invalidSSHTarget: .invalidSSHTarget(host.sshTarget)
+            case .invalidRemoteDataDir: .invalidRemoteDataDir(host.remoteDataDir ?? "")
+            case .invalidRemoteRavinePath: .invalidRemoteDataDir(host.remoteRavinePath ?? "")
+            case .duplicate: .duplicate(host.name)
+            case .full: .full
+            case .unknown: .unknown(host.name)
+            case .domainEnding: .domainEnding(host.name)
+            case .computerHere: .computerHere(host.sshTarget.split(separator: "@").last.map(String.init) ?? "")
+            case .damaged: .unreadable("it is not a list of servers Ravine can read")
+            case .notWhole: .unreadable("it names a server twice, or one that is not a server")
+            case .readFailed: .unreadable("the file could not be opened")
+            case .writeFailed: .writeFailed("the save failed")
+            }
         }
     }
 }

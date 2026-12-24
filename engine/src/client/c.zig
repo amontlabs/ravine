@@ -2644,6 +2644,113 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     return looseJsonOut(gpa, a.o, DropAnswer{ .ok = conf.err_tag == null, .entries = conf.entries, .@"error" = conf.err_tag, .message = conf.message });
 }
 
+/// What `ravine_hosts_read` answers.
+const HostsAnswer = struct {
+    v: u16 = json.form_version,
+    /// Whether `hosts` are all the hosts the file names.
+    whole: bool = false,
+    hosts: []const io.hosts.Host = &.{},
+    @"error": ?[]const u8 = null,
+};
+
+/// What `ravine_hosts_change` answers.
+const HostsChangeAnswer = struct { v: u16 = json.form_version, @"error": ?[]const u8 = null };
+
+/// The answer, of type `Answer`, when the list could not be read.
+fn hostsUnread(comptime Answer: type, gpa: std.mem.Allocator, o: *RavineBuf, err: io.hosts.LoadError) RavineStatus {
+    return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseJsonOut(gpa, o, Answer{ .@"error" = "damaged" }),
+        error.ReadFailed, error.NameTooLong => looseJsonOut(gpa, o, Answer{ .@"error" = "read_failed" }),
+    };
+}
+
+pub export fn ravine_hosts_read(data_dir: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    var registry = io.hosts.Registry.read(gpa, data) catch |err| return hostsUnread(HostsAnswer, gpa, o, err);
+    defer registry.deinit();
+    return looseJsonOut(gpa, o, HostsAnswer{ .whole = registry.whole, .hosts = registry.hosts.items });
+}
+
+/// The host `asked` names, unless another one has taken its name since: what was learned of the one
+/// before is not that one's.
+fn sameHost(registry: *const io.hosts.Registry, asked: *const io.hosts.Host) ?*io.hosts.Host {
+    const held = registry.find(asked.name) orelse return null;
+    return if (std.mem.eql(u8, held.ssh_target, asked.ssh_target)) held else null;
+}
+
+/// Carries out `change` on `registry`, which borrows its texts. Null once done, else the name the
+/// answer gives what refuses it, and `registry` is then not to be saved.
+fn changeHosts(gpa: std.mem.Allocator, data: []const u8, registry: *io.hosts.Registry, change: *const io.hosts.Change) error{ Damaged, OutOfMemory }!?[]const u8 {
+    const asked = &change.host;
+    switch (change.what) {
+        .check, .add => {
+            if (asked.fault()) |fault| return @tagName(fault);
+            registry.add(asked.*) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Invalid => error.Damaged,
+                error.Duplicate => "duplicate",
+                error.Full => "full",
+            };
+            if (try ssh.shadowing.check(gpa, data, asked.name, asked.ssh_target)) |shadowing| return @tagName(shadowing);
+        },
+        .remove => if (!registry.remove(asked.name)) return "unknown",
+        .seen => {
+            if (sameHost(registry, asked) == null) return "unknown";
+            try registry.seen(asked.name, asked.last_seen_ns orelse return error.Damaged, asked.os, asked.arch);
+        },
+        .update_path => {
+            const held = sameHost(registry, asked) orelse return "unknown";
+            if (asked.remote_ravine_path) |path| held.remote_ravine_path = path;
+            if (asked.remote_data_dir) |dir| held.remote_data_dir = if (dir.len > 0) dir else null;
+            if (held.fault()) |fault| return @tagName(fault);
+        },
+    }
+    return null;
+}
+
+pub export fn ravine_hosts_change(data_dir: RavineStr, change_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const text = strOf(change_json) orelse return looseArg(gpa, "change_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const change = io.hosts.Change.parse(arena.allocator(), text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged => return looseArg(gpa, "change_json"),
+    };
+    const writes = switch (change.what) {
+        .check => false,
+        .add, .remove, .seen, .update_path => true,
+    };
+    const lock: ?io.hosts.Lock = if (writes) io.hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
+    } else null;
+    defer if (lock) |held| held.release();
+    var registry = io.hosts.Registry.read(gpa, data) catch |err| return hostsUnread(HostsChangeAnswer, gpa, o, err);
+    defer registry.deinit();
+    if (!registry.whole) return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "not_whole" });
+
+    const refusal = changeHosts(gpa, data, &registry, &change) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged => return looseArg(gpa, "change_json"),
+    };
+    if (refusal == null and writes) registry.save(gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        // The list is the new one, and the next save flushes the directory again.
+        error.NotFlushed => {},
+        error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
+    };
+    return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = refusal });
+}
+
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");

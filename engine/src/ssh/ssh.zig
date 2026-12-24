@@ -21,6 +21,7 @@ pub const cert = @import("cert.zig");
 pub const clients = @import("clients.zig");
 pub const fleet = @import("fleet.zig");
 pub const sync = @import("sync.zig");
+pub const shadowing = @import("shadowing.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;

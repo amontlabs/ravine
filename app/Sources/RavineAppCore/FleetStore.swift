@@ -805,7 +805,6 @@ public final class FleetStore {
     /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
     /// were stopped before it was written.
     public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
-        try HostRegistry.validate(entry)
         if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
         hostChanges.enter()
         defer { hostChanges.leave() }
@@ -819,8 +818,7 @@ public final class FleetStore {
         var stamped = entry
         if let registry {
             let now = nowNs()
-            let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
-            stamped = saved.first { $0.name == entry.name } ?? entry
+            stamped = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
         } else if stamped.addedAtNs == nil {
             stamped.addedAtNs = nowNs()
         }
@@ -911,7 +909,7 @@ public final class FleetStore {
         defer { hostChanges.leave() }
         if let registry, isInFile {
             do throws(HostRegistryError) {
-                _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+                try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
             } catch .unknown {
                 // `ravine` took it out of the file while the app followed it.
             }
@@ -1251,11 +1249,8 @@ public final class FleetStore {
         let resolvedName = (trimmedName?.isEmpty == false ? trimmedName! : HostRegistry.inferName(from: trimmedTarget))
         let trimmedDir = remoteDataDir?.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = HostEntry(name: resolvedName, sshTarget: trimmedTarget, remoteDataDir: trimmedDir?.isEmpty == false ? trimmedDir : nil)
-        do throws(HostRegistryError) {
-            try HostRegistry.validate(candidate)
-            if remoteHosts.contains(where: { $0.name == resolvedName }) { throw .duplicate(resolvedName) }
-            return .success(candidate)
-        } catch { return .failure(error) }
+        if remoteHosts.contains(where: { $0.name == resolvedName }) { return .failure(.duplicate(resolvedName)) }
+        return .success(candidate)
     }
 
     /// Why `hosts.json` would not take `entry`, as it is now: `ravine` writes it too. Asked before
@@ -1808,21 +1803,8 @@ public final class FleetStore {
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {
-            if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
-                if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }), remoteHosts[idx].remoteRavinePath != newPath {
-                    remoteHosts[idx].remoteRavinePath = newPath
-                }
-                transports[hostName]?.updateRemoteRavinePath(newPath)
-                if let registry {
-                    do throws(HostRegistryError) {
-                        let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
-                            try registry.updateRemoteRavinePath(name: hostName, sshTarget: hostEntry.sshTarget, path: newPath)
-                        }
-                        if written { noteRegistryWritten() }
-                    } catch { registryError = error }
-                }
-                guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
-            }
+            await keepPaths(of: hostEntry, ravinePath: result?.remoteRavinePath, keptDataDir: result?.keptDataDir)
+            guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
             remoteVersions[host] = targetVersion
             failedUpdates[host] = nil
             cutUpdates.remove(host)
@@ -1838,6 +1820,27 @@ public final class FleetStore {
             failedUpdates[host] = ServerUpdateFailure(from: check.installedVersion, to: targetVersion, needs: nil, why: result)
             cutUpdates.remove(host)
         }
+    }
+
+    /// Reaches `host` from now on by what an install said of it, and writes that in `hosts.json`: where
+    /// its `ravine` is, and the data folder its service kept, "" for the default one.
+    private func keepPaths(of host: HostEntry, ravinePath: String?, keptDataDir: String?) async {
+        let ravinePath = ravinePath?.isEmpty == false ? ravinePath : nil
+        guard ravinePath != nil || keptDataDir != nil, let index = remoteHosts.firstIndex(where: { $0.name == host.name }) else { return }
+        var kept = remoteHosts[index]
+        if let ravinePath { kept.remoteRavinePath = ravinePath }
+        if let keptDataDir { kept.remoteDataDir = keptDataDir.isEmpty ? nil : keptDataDir }
+        // A read of `hosts.json` under way has the folder from before, and would take the server for another one.
+        if kept.remoteDataDir != remoteHosts[index].remoteDataDir { registryChanges += 1 }
+        if kept != remoteHosts[index] { remoteHosts[index] = kept }
+        transports[host.name]?.updateEndpoint(kept.endpoint)
+        guard let registry else { return }
+        do throws(HostRegistryError) {
+            let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
+                try registry.updatePaths(name: host.name, sshTarget: host.sshTarget, ravinePath: ravinePath, keptDataDir: keptDataDir)
+            }
+            if written { noteRegistryWritten() }
+        } catch { registryError = error }
     }
 
     /// `path` was read or changed: it says how this Mac stands.

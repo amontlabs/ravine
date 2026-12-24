@@ -2561,6 +2561,7 @@ const exported = [_][]const u8{
     "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
     "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
+    "ravine_hosts_read",                   "ravine_hosts_change",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2585,7 +2586,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 96), exported.len);
+    try testing.expectEqual(@as(usize, 98), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3670,6 +3671,14 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_host_drop_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &drop_out));
     defer _ = lib("ravine_buf_free")(&drop_out);
     try expectHolds(bufText(&drop_out), "\"ok\":true");
+    var hosts_change_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_change")(str(data), str("{\"change\":\"remove\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"\"}}"), &hosts_change_out));
+    defer _ = lib("ravine_buf_free")(&hosts_change_out);
+    try expectHolds(bufText(&hosts_change_out), "\"error\":\"unknown\"");
+    var hosts_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_read")(str(data), &hosts_out));
+    defer _ = lib("ravine_buf_free")(&hosts_out);
+    try expectHolds(bufText(&hosts_out), "\"whole\":true,\"hosts\":[]");
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4481,6 +4490,176 @@ test "ravine_ssh_include_state reports local and remote include states and safet
         try expectOk(ravine.ravine_buf_free(&st.message));
     }
     try expectNoLooseBuffers();
+}
+
+/// Asks for the change `what` of the host whose entry is `entry`, and fails unless the answer names `want`.
+fn expectHostsChange(data: []const u8, what: []const u8, entry: []const u8, want: ?[]const u8) !void {
+    errdefer note("{s} {s}\n", .{ what, entry });
+    var change_buf: [512]u8 = undefined;
+    const change = try std.fmt.bufPrint(&change_buf, "{{\"change\":\"{s}\",\"host\":{{{s}}}}}", .{ what, entry });
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_hosts_change(str(data), str(change), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    var want_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        if (want) |tag| try std.fmt.bufPrint(&want_buf, "{{\"v\":10,\"error\":\"{s}\"}}", .{tag}) else "{\"v\":10,\"error\":null}",
+        bufText(&out),
+    );
+}
+
+/// Fails unless the list of `data` reads as `want`, all after the answer's `"v"`.
+fn expectHosts(data: []const u8, want: []const u8) !void {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_hosts_read(str(data), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":10,"));
+    try testing.expectEqualStrings(want, bufText(&out)["{\"v\":10,".len..]);
+}
+
+test "ravine_hosts_change writes the list ravine_hosts_read gives, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts");
+    defer tmp.remove();
+    const data = tmp.path();
+    const devbox = "\"name\":\"devbox\",\"ssh_target\":\"me@devbox\"";
+    const empty = "\"whole\":true,\"hosts\":[],\"error\":null}";
+    try expectHosts(data, empty);
+
+    // A check answers as an add does and writes nothing, not even the lock's file.
+    try expectHostsChange(data, "check", devbox, null);
+    {
+        const left = try sys.listDir(gpa, data);
+        defer sys.freeNames(gpa, left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+    }
+    // A word of what the host is that does not read is not kept.
+    try expectHostsChange(data, "add", devbox ++ ",\"added_at_ns\":5,\"arch\":\"x86;64\",\"os\":\"linux\"", null);
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null,\"remote_ravine_path\":null,\"added_at_ns\":5,\"last_seen_ns\":null,\"arch\":null,\"os\":\"linux\"}],\"error\":null}");
+
+    // What an update learned: a field left out stays, and the empty data directory is the default one.
+    try expectHostsChange(data, "seen", devbox ++ ",\"last_seen_ns\":9,\"arch\":\"arm64\"", null);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"/srv/ravine\"", null);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_ravine_path\":\"/opt/ravine\"", null);
+    const seen = ",\"remote_ravine_path\":\"/opt/ravine\",\"added_at_ns\":5,\"last_seen_ns\":9,\"arch\":\"arm64\",\"os\":\"linux\"}],\"error\":null}";
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":\"/srv/ravine\"" ++ seen);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"\"", null);
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null" ++ seen);
+
+    // Refused, and nothing is written: another host has the name, or a path is none.
+    const other = "\"name\":\"devbox\",\"ssh_target\":\"me@other\"";
+    try expectHostsChange(data, "seen", other ++ ",\"last_seen_ns\":10", "unknown");
+    try expectHostsChange(data, "update_path", other ++ ",\"remote_ravine_path\":\"/r\"", "unknown");
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_ravine_path\":\"r\"", "invalid_remote_ravine_path");
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"/a b\"", "invalid_remote_data_dir");
+    try expectHostsChange(data, "remove", "\"name\":\"mini\",\"ssh_target\":\"\"", "unknown");
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null" ++ seen);
+
+    try expectHostsChange(data, "remove", "\"name\":\"devbox\",\"ssh_target\":\"\"", null);
+    try expectHosts(data, empty);
+}
+
+test "ravine_hosts_change refuses the servers ravine refuses, by name, on a check and on an add" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-refused");
+    defer tmp.remove();
+    const data = tmp.path();
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    try sys.mkdirPrivate(ssh_dir);
+    try sys.writeFileAtomic(ssh_dir, "config", "Host web\n");
+    // Registered before its name was refused: it stays, and is changed as any other.
+    try sys.writeFileAtomic(data, io.hosts.file_name, "{\"v\":1,\"hosts\":[{\"name\":\"dev\",\"ssh_target\":\"h\",\"added_at_ns\":1}]}");
+    try expectHostsChange(data, "seen", "\"name\":\"dev\",\"ssh_target\":\"h\",\"last_seen_ns\":2", null);
+
+    const cases = [_][2][]const u8{
+        .{ "\"name\":\"local\",\"ssh_target\":\"h\"", "reserved_name" },
+        .{ "\"name\":\"localhost\",\"ssh_target\":\"h\"", "reserved_name" },
+        .{ "\"name\":\"Dev box\",\"ssh_target\":\"h\"", "invalid_name" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"-oProxyCommand=x\"", "invalid_ssh_target" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"h\",\"remote_data_dir\":\"\"", "invalid_remote_data_dir" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"h\",\"remote_ravine_path\":\"/a;id\"", "invalid_remote_ravine_path" },
+        .{ "\"name\":\"dev\",\"ssh_target\":\"h\"", "duplicate" },
+        .{ "\"name\":\"io\",\"ssh_target\":\"h\"", "domain_ending" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"me@WEB\"", "computer_here" },
+    };
+    for ([_][]const u8{ "check", "add" }) |what| {
+        for (cases) |case| try expectHostsChange(data, what, case[0], case[1]);
+    }
+    var name_buf: [64]u8 = undefined;
+    for (1..io.hosts.hosts_max) |i| {
+        try expectHostsChange(data, "add", try std.fmt.bufPrint(&name_buf, "\"name\":\"h{d}\",\"ssh_target\":\"h\"", .{i}), null);
+    }
+    for ([_][]const u8{ "check", "add" }) |what| try expectHostsChange(data, what, "\"name\":\"last\",\"ssh_target\":\"h\"", "full");
+}
+
+test "a hosts.json with a server not taken is read without it and never written, and one that is no list is damaged" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-damaged");
+    defer tmp.remove();
+    const data = tmp.path();
+    const devbox = "\"name\":\"devbox\",\"ssh_target\":\"me@devbox\"";
+    const change = devbox ++ ",\"last_seen_ns\":2,\"remote_ravine_path\":\"/r\"";
+    const files = [_][3][]const u8{
+        .{
+            "{\"v\":1,\"hosts\":[{" ++ devbox ++ "},{\"name\":\"My Box\",\"ssh_target\":\"h\"}]}",
+            "\"whole\":false,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null,\"remote_ravine_path\":null,\"added_at_ns\":0,\"last_seen_ns\":null,\"arch\":null,\"os\":null}],\"error\":null}",
+            "not_whole",
+        },
+        .{ "not json", "\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}", "damaged" },
+        .{ "{\"v\":2,\"hosts\":[]}", "\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}", "damaged" },
+    };
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/{s}", .{ data, io.hosts.file_name });
+    for (files) |file| {
+        try sys.writeFileAtomic(data, io.hosts.file_name, file[0]);
+        try expectHosts(data, file[1]);
+        for ([_][]const u8{ "check", "add", "remove", "seen", "update_path" }) |what| try expectHostsChange(data, what, change, file[2]);
+        const kept = try sys.readFileAlloc(gpa, path, 4096);
+        defer gpa.free(kept);
+        try testing.expectEqualStrings(file[0], kept);
+    }
+    // A directory in the file's place cannot be read, and one that is not there takes no lock.
+    try sys.unlink(path);
+    try sys.mkdirPrivate(path);
+    try expectHosts(data, "\"whole\":false,\"hosts\":[],\"error\":\"read_failed\"}");
+    try expectHostsChange("/nonexistent/ravine/data", "add", devbox, "write_failed");
+}
+
+test "ravine_hosts_read and ravine_hosts_change refuse NULL and what is no change, with a message to free" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-args");
+    defer tmp.remove();
+    const data = str(tmp.path());
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    const add = str("{\"change\":\"add\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}");
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectCode(invalid, ravine.ravine_hosts_read(data, null));
+    try expectCode(invalid, ravine.ravine_hosts_change(data, add, null));
+    for ([_]ravine.RavineStr{ nowhere, no_str }) |bad| {
+        try expectCode(invalid, ravine.ravine_hosts_read(bad, &out));
+        try expectCode(invalid, ravine.ravine_hosts_change(bad, add, &out));
+    }
+    try expectCode(invalid, ravine.ravine_hosts_change(data, nowhere, &out));
+    for ([_][]const u8{
+        "",
+        "[]",
+        "{\"change\":\"add\"}",
+        "{\"change\":\"add\",\"host\":[]}",
+        "{\"change\":\"add\",\"host\":{\"name\":\"devbox\"}}",
+        "{\"change\":\"rename\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+        "{\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+    }) |bad| try expectCode(invalid, ravine.ravine_hosts_change(data, str(bad), &out));
+    // Seen, and not when.
+    try expectOk(ravine.ravine_hosts_change(data, add, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectCode(invalid, ravine.ravine_hosts_change(data, str("{\"change\":\"seen\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}"), &out));
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
 test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work without a started library and surface AliasCollision" {

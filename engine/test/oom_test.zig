@@ -14,8 +14,8 @@
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
-//! interface opened with no engine; a client's call, read of the whole state and read against a
-//! live engine, after which the same client must carry on as if nothing had failed; and the
+//! interface opened with no engine; the list of hosts read and changed through the C interface; a
+//! client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
 //! one folded over a computer's record, and a mutating call,
@@ -525,6 +525,30 @@ fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
 
 test "the C interface's open with no engine, every allocation failed" {
     try failEach(cInterfaceWithNoEngine, .{});
+}
+
+/// The list of hosts through the C interface: read, and changed in every way a change is asked for.
+fn hostsOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("oom-hosts");
+    defer tmp.remove();
+    const data: ravine.RavineStr = .{ .ptr = tmp.path().ptr, .len = tmp.path().len };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    for ([_][]const u8{ "check", "add", "seen", "update_path", "remove" }) |what| {
+        var buf: [256]u8 = undefined;
+        const change = try std.fmt.bufPrint(&buf, "{{\"change\":\"{s}\",\"host\":{{\"name\":\"devbox\",\"ssh_target\":\"me@devbox\",\"remote_data_dir\":\"/srv/ravine\",\"last_seen_ns\":1,\"os\":\"linux\"}}}}", .{what});
+        try statusOf(ravine.ravine_hosts_change(data, .{ .ptr = change.ptr, .len = change.len }, &out));
+        errdefer _ = ravine.ravine_buf_free(&out);
+        try testing.expectEqualStrings("{\"v\":10,\"error\":null}", out.ptr.?[0..out.len]);
+        try statusOf(ravine.ravine_buf_free(&out));
+        try statusOf(ravine.ravine_hosts_read(data, &out));
+        try statusOf(ravine.ravine_buf_free(&out));
+    }
+}
+
+test "the list of hosts read and changed through the C interface, every allocation failed" {
+    try failEach(hostsOverC, .{});
 }
 
 /// A call, a read of the whole state and a read, each answered as it should be.

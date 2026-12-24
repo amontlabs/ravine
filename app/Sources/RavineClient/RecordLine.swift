@@ -312,6 +312,21 @@ extension RecordLine {
         default: return false
         }
     }
+
+    /// The kind a query asks for this line by, as the engine sorts it (`StoredKind.queryKind` in
+    /// `engine/src/protocol/api.zig`): every fact that is not one of the six kinds a query names is
+    /// `control`, the boundary's own kinds among them.
+    var queryKind: RecordQueryKind {
+        if self.is == .report { return .report }
+        return switch kind {
+        case .modelCall: .modelCall
+        case .toolCall: .toolCall
+        case .fileChange: .fileChange
+        case .hostReached: .hostReached
+        case .gap, .diskGap, .silence: isLoss ? .gap : .control
+        default: .control
+        }
+    }
 }
 
 public struct RecordLine: Hashable, Sendable {

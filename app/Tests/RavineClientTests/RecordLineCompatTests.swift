@@ -41,6 +41,24 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect(RavineJSON.version == 10)
     }
 
+    /// A line is asked for by the kind the engine's `StoredKind.queryKind` gives it, whoever filters.
+    @Test func aLineIsAskedForByTheKindTheEngineSortsItUnder() throws {
+        func queryKind(_ kind: String, is isText: String = "fact", fields: String = "") throws -> RecordQueryKind? {
+            let text = Self.line(source: #"{"outside":"boundary"}"#, is: isText, kind: kind, fields: fields)
+            return try RecordLine.decodeLines(Data(text.utf8)).first?.queryKind
+        }
+        let own: [RecordLineKind: RecordQueryKind] = [
+            .modelCall: .modelCall, .toolCall: .toolCall, .fileChange: .fileChange, .hostReached: .hostReached,
+            .gap: .gap, .diskGap: .gap, .silence: .gap,
+        ]
+        for kind in RecordLineKind.named + [.other("later")] {
+            #expect(try queryKind(kind.rawValue) == own[kind] ?? .control, "\(kind)")
+            #expect(try queryKind(kind.rawValue, is: "report") == .report, "\(kind)")
+        }
+        // The log a kernel wrote back at its start is no loss.
+        #expect(try queryKind("disk_gap", fields: #","reason":"written_back""#) == .control)
+    }
+
     @Test func theFrozenFirstVersionStillReads() throws {
         let lines = try RecordLine.decodeLines(Data(Self.frozenV1.utf8))
         #expect(lines.map(\.seq) == [1, 2, 3, 4])

@@ -651,6 +651,29 @@ RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, Ravin
  * to the end. On RAVINE_OK, out_json holds {"v":10,"ok":bool,"entries":N,"error":null|"<tag>",
  * "message":null|"..."}; "error" is "write_failed" also when that lock could not be taken. */
 RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
+/* the list of servers, {data_dir}/hosts.json, which `ravine` keeps too. Needs no engine, no handle and
+ * no ravine_client_init. An entry is {"name":"...","ssh_target":"...","remote_data_dir":null|"...",
+ * "remote_ravine_path":null|"...","added_at_ns":N,"last_seen_ns":null|N,"arch":null|"...","os":null|"..."}.
+ *
+ * ravine_hosts_read: on RAVINE_OK, out_json holds {"v":10,"whole":bool,"hosts":[<entry>,...],
+ * "error":null|"damaged"|"read_failed"}. No file is no host. "whole" is false when the file also names
+ * hosts that no list takes, which "hosts" leaves out.
+ *
+ * ravine_hosts_change: change_json is {"change":"<what>","host":<entry>}, where an entry may leave out
+ * all but "name" and "ssh_target", and an "arch" or "os" that is no plain word is not kept. "add"
+ * registers the entry; "check" answers what "add" would, and writes nothing; "remove" reads the name
+ * alone; "seen" keeps "last_seen_ns", which it needs, and the "os" and "arch" given; "update_path" keeps
+ * the "remote_ravine_path" and "remote_data_dir" given, "" being the default data directory. The last two
+ * change only a host of that name and that ssh_target. Every one but "check" waits for the lock of
+ * hosts.json. On RAVINE_OK, out_json holds {"v":10,"error":null|"<tag>"}, and the file is as it was unless
+ * "error" is null. The tag is "reserved_name", "invalid_name", "invalid_ssh_target",
+ * "invalid_remote_data_dir", "invalid_remote_ravine_path", "duplicate", "full", "domain_ending" (domains
+ * end in that name, and its computers would hide them from ssh), "computer_here" (the address is the name
+ * of a computer of this machine, which ssh would reach instead), "unknown", "damaged", "read_failed",
+ * "not_whole" (the file is written only when all it names is read) or "write_failed". A change_json that
+ * is no change is RAVINE_INVALID_ARGUMENT. */
+RavineStatus ravine_hosts_read(RavineStr data_dir, RavineBuf *out_json);
+RavineStatus ravine_hosts_change(RavineStr data_dir, RavineStr change_json, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);
