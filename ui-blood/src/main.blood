@@ -1,0 +1,25 @@
+/// Ravine's window in Blood: one empty page in the dark palette.
+namespace ravine
+
+@derive(Copy, Eq)
+priv enum Msg { Quit }
+
+@derive(Copy)
+priv struct App { dark: bool = true }
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    let p = ravine.theme.palette(app.dark)
+    v.col("page", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+        v.text("name", "Ravine", v.style(ui.Style { color: .Some(p.ink) }))
+    }
+}
+
+priv fn on(mut _app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg { Msg.Quit => cmds.quit() }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run("Ravine", ravine.theme.LAYOUT_MIN_WINDOW_WIDTH, 640.0, App {}, draw, on)
+    }
+}

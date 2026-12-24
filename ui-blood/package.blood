@@ -1,0 +1,26 @@
+/// `ravine`: Ravine's interface in Blood. The `ui` packages come from Ravine's fork of Blood, at the
+/// commit `PIN` names. `bump.sh` writes `toolchain` and every `url` and `rev`: do not edit them by hand.
+Package {
+    name: "ravine"
+    entry: "ravine.main"
+    toolchain: "0.0.22"
+    caps: []
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "282edccc2bf5eefef2ff7e9730d62da60562282c", path: "pkg/ui" }
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep {
+            name: "ui.app"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "282edccc2bf5eefef2ff7e9730d62da60562282c", path: "pkg/ui/app" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "ui.desktop"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "282edccc2bf5eefef2ff7e9730d62da60562282c", path: "pkg/ui/desktop" }
+            allow_ffi: true
+        }
+    ]
+}

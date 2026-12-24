@@ -1,0 +1,82 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "abi"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:312b4968254e3d5e8ca731e3d5bc7c20abc4da9557480c115cb0d52ce17968bb"
+      path: "pkg/abi"
+    }
+    LockedDep {
+      name: "ui"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:60cd57ef607e55c96e53a88a2a5e58269317af57df6d9eebfc2055e9a4555536"
+      path: "pkg/ui"
+      deps: ["abi", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
+      allow_ffi: true
+      allow_callbacks: ["blood_ui_live_relayout_cb"]
+    }
+    LockedDep {
+      name: "ui.app"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:308e2721851ba27ea15db0874dd728a662dcab517394e41745a8cd4e109850ab"
+      path: "pkg/ui/app"
+      deps: ["ui", "ui.tokens"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ui.authority"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:becf2daec2b004e53ab3c192eceb6ccd186e99515ea31cfb2519bf11d78dea8c"
+      path: "pkg/ui/authority"
+    }
+    LockedDep {
+      name: "ui.desktop"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:2e40b7a18d05f0eaf05881089c48c27fbe8acf0a0873dac5a87cbd9e904417fc"
+      path: "pkg/ui/desktop"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ui.doc"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:0dbb4f3193e540d100b5ef969e1eb0adecd66db6d2004607a497e573d5a4e837"
+      path: "pkg/ui/doc"
+    }
+    LockedDep {
+      name: "ui.handoff"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:587d1706c34fe18da6a54e8c5f68017e59aaa67fbb9d8fd216711550058095f8"
+      path: "pkg/ui/handoff"
+    }
+    LockedDep {
+      name: "ui.render_plan"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:4b6e58bd06858e69097c89c2047d7648c92327e117e91db5b689b6c8e53baf9d"
+      path: "pkg/ui/render_plan"
+    }
+    LockedDep {
+      name: "ui.tokens"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "282edccc2bf5eefef2ff7e9730d62da60562282c"
+      hash: "blake3:723173bbf1b93c0a4665cfe7a8caa41bebd74c4e9836442203e5ff59861bde12"
+      path: "pkg/ui/tokens"
+    }
+  ]
+}

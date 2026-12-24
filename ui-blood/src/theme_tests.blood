@@ -1,0 +1,66 @@
+/// Checks the colors `tools/design/sync.mjs` writes into `theme.blood` against Blood's own tables.
+namespace ravine.theme_tests
+
+/// Every color of `p`. Blood accepts a pattern that leaves fields out, so the first test below compares
+/// sizes: it fails while a color of `Palette` is not listed here.
+priv fn colors(p: ravine.theme.Palette) -> [ui.Color; 39] {
+    let ravine.theme.Palette {
+        stage, stage_ink, stage_ink2, stage_sel, e0, e1, e2, e3, e4, ink, ink2, ink3, line, line2,
+        clay, clay_wash, amber, amber_wash, bad, carmine_wash, danger_bg, emerald, muted_ring, inv, inv_ink,
+        line_on_e0, line_on_e2, line_on_e3, line2_on_e2, line2_on_e3, line2_on_e4,
+        clay_wash_on_e2, amber_wash_on_e2, amber_wash_on_e3, carmine_wash_on_e2,
+        spec_on_e2, spec_on_e3, lip_on_e1, lip_on_e2,
+    } = p
+    [
+        stage, stage_ink, stage_ink2, stage_sel, e0, e1, e2, e3, e4, ink, ink2, ink3, line, line2,
+        clay, clay_wash, amber, amber_wash, bad, carmine_wash, danger_bg, emerald, muted_ring, inv, inv_ink,
+        line_on_e0, line_on_e2, line_on_e3, line2_on_e2, line2_on_e3, line2_on_e4,
+        clay_wash_on_e2, amber_wash_on_e2, amber_wash_on_e3, carmine_wash_on_e2,
+        spec_on_e2, spec_on_e3, lip_on_e1, lip_on_e2,
+    ]
+}
+
+/// Whether `channel` is, bit for bit, the value Blood's own table gives one sRGB byte.
+priv fn is_srgb_byte(channel: f32) -> bool {
+    ui.srgb_u8_to_linear(ui.linear_to_srgb_u8(channel)).to_bits() == channel.to_bits()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn palettes_zero_alloc() -> (ravine.theme.Palette, ravine.theme.Palette) {
+    (ravine.theme.palette(true), ravine.theme.palette(false))
+}
+
+test "colors() lists every color of Palette" {
+    assert std.mem.size_of<ravine.theme.Palette>() == std.mem.size_of<[ui.Color; 39]>()
+}
+
+test "palette(dark) returns each appearance without a heap allocation" {
+    let (dark, light) = palettes_zero_alloc()
+    assert dark.e1 == ravine.theme.DARK.e1 && light.e1 == ravine.theme.LIGHT.e1
+    assert dark.e1 != light.e1
+}
+
+test "every palette color is opaque and holds Blood's own linear value of an sRGB byte" {
+    for p in [ravine.theme.DARK, ravine.theme.LIGHT] {
+        for c in colors(p) {
+            assert c.a == 1.0
+            assert is_srgb_byte(c.r) && is_srgb_byte(c.g) && is_srgb_byte(c.b)
+        }
+    }
+}
+
+test "a translucent token is blended in encoded sRGB over its surface" {
+    let dark = ravine.theme.DARK
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    assert dark.line == ui.Color.from_rgb(0x25272au32, 1.0)
+    assert dark.line == ui.Color.over_srgb(dark.e1, white, 0.08)
+    assert dark.line_on_e3 == ui.Color.over_srgb(dark.e3, white, 0.08)
+    assert dark.line_on_e3 != dark.line
+}
+
+test "geometry and copy keep their types and text" {
+    assert ravine.geometry.APERTURE_STRATUM_BAR_OFFSETS[0] == -0.46
+    assert ravine.geometry.GRAIN_BENCH_STRATA_COUNT == ravine.copy.STRATA.len()
+    assert ravine.copy.KINDS_GAP_STRATUM == -1
+    assert ravine.copy.STATE_WORDS_STARTING == "Starting…"
+}

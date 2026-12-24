@@ -1,0 +1,767 @@
+// Ravine Optical Hardware v4 design constants (pre-blended sRGB -> linear ui.Color, geometry, copy).
+
+/// Colors, sizes and motion from `design/tokens.json`. Lengths are in points.
+///
+/// Every color is opaque. Blood blends alpha in linear light, which renders a translucent token
+/// lighter than the browser and AppKit do, so each one is already blended in encoded sRGB over the
+/// surface it is drawn on. Use the `_on_<surface>` color on any surface other than `e1`.
+namespace ravine.theme
+
+/// The colors of one appearance, as linear-light `ui.Color` values.
+@derive(Copy)
+pub struct Palette {
+    pub stage: ui.Color
+    pub stage_ink: ui.Color
+    pub stage_ink2: ui.Color
+    pub stage_sel: ui.Color
+    pub e0: ui.Color
+    pub e1: ui.Color
+    pub e2: ui.Color
+    pub e3: ui.Color
+    pub e4: ui.Color
+    pub ink: ui.Color
+    pub ink2: ui.Color
+    pub ink3: ui.Color
+    /// `line` over `e1`.
+    pub line: ui.Color
+    /// `line2` over `e1`.
+    pub line2: ui.Color
+    pub clay: ui.Color
+    /// `clay_wash` over `e1`.
+    pub clay_wash: ui.Color
+    pub amber: ui.Color
+    /// `amber_wash` over `e1`.
+    pub amber_wash: ui.Color
+    pub bad: ui.Color
+    /// `carmine_wash` over `e1`.
+    pub carmine_wash: ui.Color
+    pub danger_bg: ui.Color
+    pub emerald: ui.Color
+    pub muted_ring: ui.Color
+    pub inv: ui.Color
+    pub inv_ink: ui.Color
+    /// `line` over `e0`.
+    pub line_on_e0: ui.Color
+    /// `line` over `e2`.
+    pub line_on_e2: ui.Color
+    /// `line` over `e3`.
+    pub line_on_e3: ui.Color
+    /// `line2` over `e2`.
+    pub line2_on_e2: ui.Color
+    /// `line2` over `e3`.
+    pub line2_on_e3: ui.Color
+    /// `line2` over `e4`.
+    pub line2_on_e4: ui.Color
+    /// `clay_wash` over `e2`.
+    pub clay_wash_on_e2: ui.Color
+    /// `amber_wash` over `e2`.
+    pub amber_wash_on_e2: ui.Color
+    /// `amber_wash` over `e3`.
+    pub amber_wash_on_e3: ui.Color
+    /// `carmine_wash` over `e2`.
+    pub carmine_wash_on_e2: ui.Color
+    /// The 1 pt edge of the `spec` shadow over `e2`.
+    pub spec_on_e2: ui.Color
+    /// The 1 pt edge of the `spec` shadow over `e3`.
+    pub spec_on_e3: ui.Color
+    /// The 1 pt edge of the `lip` shadow over `e1`.
+    pub lip_on_e1: ui.Color
+    /// The 1 pt edge of the `lip` shadow over `e2`.
+    pub lip_on_e2: ui.Color
+}
+
+pub const DARK: Palette = Palette {
+    stage: ui.Color { r: 0.001517635, g: 0.001517635, b: 0.001821162, a: 1.0 }, // #050506
+    stage_ink: ui.Color { r: 0.26635566, g: 0.27467737, b: 0.29613832, a: 1.0 }, // #8d8f94
+    stage_ink2: ui.Color { r: 0.5840785, g: 0.6038274, b: 0.64447975, a: 1.0 }, // #c9ccd2
+    stage_sel: ui.Color { r: 0.010329823, g: 0.011612245, b: 0.014443844, a: 1.0 }, // #1a1c20
+    e0: ui.Color { r: 0.0033465356, g: 0.003676507, b: 0.004391442, a: 1.0 }, // #0b0c0e
+    e1: ui.Color { r: 0.0060488326, g: 0.00699541, b: 0.009134057, a: 1.0 }, // #121418
+    e2: ui.Color { r: 0.009721218, g: 0.011612245, b: 0.015996292, a: 1.0 }, // #191c22
+    e3: ui.Color { r: 0.015208514, g: 0.018500218, b: 0.026241222, a: 1.0 }, // #21252d
+    e4: ui.Color { r: 0.023153365, g: 0.028426038, b: 0.04231141, a: 1.0 }, // #2a2f3a
+    ink: ui.Color { r: 0.8962694, g: 0.9130987, b: 0.9386859, a: 1.0 }, // #f3f5f8
+    ink2: ui.Color { r: 0.35640025, g: 0.39157256, b: 0.46207705, a: 1.0 }, // #a1a8b5
+    ink3: ui.Color { r: 0.23074007, g: 0.26225072, b: 0.32777813, a: 1.0 }, // #848c9b
+    line: ui.Color { r: 0.018500218, g: 0.020288562, b: 0.023153365, a: 1.0 }, // #25272a: #ffffff at 0.08 over e1
+    line2: ui.Color { r: 0.033104762, g: 0.035601314, b: 0.039546236, a: 1.0 }, // #333538: #ffffff at 0.14 over e1
+    clay: ui.Color { r: 0.8713672, g: 0.18116423, b: 0.06301003, a: 1.0 }, // #f07647
+    clay_wash: ui.Color { r: 0.026241222, g: 0.014443844, b: 0.012983031, a: 1.0 }, // #2d201e: #f07647 at 0.12 over e1
+    amber: ui.Color { r: 0.7835379, g: 0.39157256, b: 0.035601314, a: 1.0 }, // #e5a835
+    amber_wash: ui.Color { r: 0.020288562, g: 0.016807375, b: 0.010960094, a: 1.0 }, // #27231b: #e5a835 at 0.1 over e1
+    bad: ui.Color { r: 0.8713672, g: 0.1221388, b: 0.18782076, a: 1.0 }, // #f06278
+    carmine_wash: ui.Color { r: 0.02121901, g: 0.011612245, b: 0.015996292, a: 1.0 }, // #281c22: #f06278 at 0.1 over e1
+    danger_bg: ui.Color { r: 0.5394796, g: 0.018500218, b: 0.046665084, a: 1.0 }, // #c2253d
+    emerald: ui.Color { r: 0.046665084, g: 0.6724432, b: 0.26225072, a: 1.0 }, // #3dd68c
+    muted_ring: ui.Color { r: 0.25415218, g: 0.27889434, b: 0.33245158, a: 1.0 }, // #8a909c
+    inv: ui.Color { r: 0.8962694, g: 0.9130987, b: 0.9386859, a: 1.0 }, // #f3f5f8
+    inv_ink: ui.Color { r: 0.0060488326, g: 0.00699541, b: 0.009134057, a: 1.0 }, // #121418
+    line_on_e0: ui.Color { r: 0.013702081, g: 0.013702081, b: 0.015208514, a: 1.0 }, // #1f1f21: #ffffff at 0.08 over e0
+    line_on_e2: ui.Color { r: 0.02415763, g: 0.027320892, b: 0.034339808, a: 1.0 }, // #2b2e34: #ffffff at 0.08 over e2
+    line_on_e3: ui.Color { r: 0.033104762, g: 0.036889445, b: 0.048171822, a: 1.0 }, // #33363e: #ffffff at 0.08 over e3
+    line2_on_e2: ui.Color { r: 0.0409152, g: 0.045186203, b: 0.052860655, a: 1.0 }, // #393c41: #ffffff at 0.14 over e2
+    line2_on_e3: ui.Color { r: 0.051269468, g: 0.057805434, b: 0.06847818, a: 1.0 }, // #40444a: #ffffff at 0.14 over e3
+    line2_on_e4: ui.Color { r: 0.06480328, g: 0.07227186, b: 0.09305898, a: 1.0 }, // #484c56: #ffffff at 0.14 over e4
+    clay_wash_on_e2: ui.Color { r: 0.033104762, g: 0.020288562, b: 0.019382361, a: 1.0 }, // #332726: #f07647 at 0.12 over e2
+    amber_wash_on_e2: ui.Color { r: 0.026241222, g: 0.023153365, b: 0.017641952, a: 1.0 }, // #2d2a24: #e5a835 at 0.1 over e2
+    amber_wash_on_e3: ui.Color { r: 0.035601314, g: 0.03189603, b: 0.027320892, a: 1.0 }, // #35322e: #e5a835 at 0.1 over e3
+    carmine_wash_on_e2: ui.Color { r: 0.028426038, g: 0.016807375, b: 0.02415763, a: 1.0 }, // #2f232b: #f06278 at 0.1 over e2
+    spec_on_e2: ui.Color { r: 0.022173883, g: 0.025186857, b: 0.03071344, a: 1.0 }, // #292c31: #ffffff at 0.07 over e2
+    spec_on_e3: ui.Color { r: 0.03071344, g: 0.034339808, b: 0.045186203, a: 1.0 }, // #31343c: #ffffff at 0.07 over e3
+    lip_on_e1: ui.Color { r: 0.014443844, g: 0.015996292, b: 0.019382361, a: 1.0 }, // #202226: #ffffff at 0.06 over e1
+    lip_on_e2: ui.Color { r: 0.020288562, g: 0.023153365, b: 0.028426038, a: 1.0 }, // #272a2f: #ffffff at 0.06 over e2
+}
+
+pub const LIGHT: Palette = Palette {
+    stage: ui.Color { r: 0.68668544, g: 0.6938719, b: 0.6724432, a: 1.0 }, // #d8d9d6
+    stage_ink: ui.Color { r: 0.10946172, g: 0.12477184, b: 0.15292616, a: 1.0 }, // #5d636d
+    stage_ink2: ui.Color { r: 0.015996292, g: 0.018500218, b: 0.02415763, a: 1.0 }, // #22252b
+    stage_sel: ui.Color { r: 0.5711249, g: 0.5840785, b: 0.56471163, a: 1.0 }, // #c7c9c6
+    e0: ui.Color { r: 0.82278585, g: 0.83076996, b: 0.80695236, a: 1.0 }, // #eaebe8
+    e1: ui.Color { r: 0.9130987, g: 0.9130987, b: 0.8962694, a: 1.0 }, // #f5f5f3
+    e2: ui.Color { r: 0.9559735, g: 0.9559735, b: 0.9386859, a: 1.0 }, // #fafaf8
+    e3: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
+    e4: ui.Color { r: 0.8549927, g: 0.8713672, b: 0.8962694, a: 1.0 }, // #eef0f3
+    ink: ui.Color { r: 0.0056053917, g: 0.006512091, b: 0.009134057, a: 1.0 }, // #111318
+    ink2: ui.Color { r: 0.084376216, g: 0.09989874, b: 0.13013649, a: 1.0 }, // #525965
+    ink3: ui.Color { r: 0.119538434, g: 0.1412633, b: 0.18116423, a: 1.0 }, // #616976
+    line: ui.Color { r: 0.7304609, g: 0.7304609, b: 0.72305524, a: 1.0 }, // #dededd: #111318 at 0.1 over e1
+    line2: ui.Color { r: 0.6038274, g: 0.6038274, b: 0.6038274, a: 1.0 }, // #cccccc: #111318 at 0.18 over e1
+    clay: ui.Color { r: 0.5775805, g: 0.07818743, b: 0.015996292, a: 1.0 }, // #c84f22
+    clay_wash: ui.Color { r: 0.8713672, g: 0.7529423, b: 0.701102, a: 1.0 }, // #f0e1da: #c84f22 at 0.12 over e1
+    amber: ui.Color { r: 0.27467737, g: 0.111932434, b: 0.0, a: 1.0 }, // #8f5e00
+    amber_wash: ui.Color { r: 0.83076996, g: 0.79129803, b: 0.70837593, a: 1.0 }, // #ebe6db: #8f5e00 at 0.1 over e1
+    bad: ui.Color { r: 0.47932023, g: 0.018500218, b: 0.04231141, a: 1.0 }, // #b8253a
+    carmine_wash: ui.Color { r: 0.8713672, g: 0.77582234, b: 0.77582234, a: 1.0 }, // #f0e4e4: #b8253a at 0.08 over e1
+    danger_bg: ui.Color { r: 0.47932023, g: 0.018500218, b: 0.04231141, a: 1.0 }, // #b8253a
+    emerald: ui.Color { r: 0.0060488326, g: 0.15592647, b: 0.048171822, a: 1.0 }, // #126e3e
+    muted_ring: ui.Color { r: 0.13843162, g: 0.1620294, b: 0.21586053, a: 1.0 }, // #687080
+    inv: ui.Color { r: 0.0056053917, g: 0.006512091, b: 0.009134057, a: 1.0 }, // #111318
+    inv_ink: ui.Color { r: 0.9559735, g: 0.9559735, b: 0.9386859, a: 1.0 }, // #fafaf8
+    line_on_e0: ui.Color { r: 0.65837485, g: 0.66538733, b: 0.6514057, a: 1.0 }, // #d4d5d3: #111318 at 0.1 over e0
+    line_on_e2: ui.Color { r: 0.7681513, g: 0.7681513, b: 0.76052463, a: 1.0 }, // #e3e3e2: #111318 at 0.1 over e2
+    line_on_e3: ui.Color { r: 0.79910284, g: 0.79910284, b: 0.80695236, a: 1.0 }, // #e7e7e8: #111318 at 0.1 over e3
+    line2_on_e2: ui.Color { r: 0.6307572, g: 0.6307572, b: 0.6307572, a: 1.0 }, // #d0d0d0: #111318 at 0.18 over e2
+    line2_on_e3: ui.Color { r: 0.65837485, g: 0.66538733, b: 0.66538733, a: 1.0 }, // #d4d5d5: #111318 at 0.18 over e3
+    line2_on_e4: ui.Color { r: 0.56471163, g: 0.5775805, b: 0.6038274, a: 1.0 }, // #c6c8cc: #111318 at 0.18 over e4
+    clay_wash_on_e2: ui.Color { r: 0.90466136, g: 0.7835379, b: 0.7304609, a: 1.0 }, // #f4e5de: #c84f22 at 0.12 over e2
+    amber_wash_on_e2: ui.Color { r: 0.8631573, g: 0.82278585, b: 0.73791057, a: 1.0 }, // #efeadf: #8f5e00 at 0.1 over e2
+    amber_wash_on_e3: ui.Color { r: 0.90466136, g: 0.8631573, b: 0.79129803, a: 1.0 }, // #f4efe6: #8f5e00 at 0.1 over e3
+    carmine_wash_on_e2: ui.Color { r: 0.9130987, g: 0.8148467, b: 0.8148467, a: 1.0 }, // #f5e9e9: #b8253a at 0.08 over e2
+    spec_on_e2: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
+    spec_on_e3: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
+    lip_on_e1: ui.Color { r: 0.7304609, g: 0.7304609, b: 0.72305524, a: 1.0 }, // #dededd: #111318 at 0.1 over e1
+    lip_on_e2: ui.Color { r: 0.7681513, g: 0.7681513, b: 0.76052463, a: 1.0 }, // #e3e3e2: #111318 at 0.1 over e2
+}
+
+/// The palette of the dark appearance, or of the light one.
+pub fn palette(dark: bool) -> Palette { if dark { DARK } else { LIGHT } }
+
+pub const LAYOUT_TITLEBAR_HEIGHT: f32 = 40.0
+pub const LAYOUT_SPINE_HEIGHT: f32 = 58.0
+pub const LAYOUT_LENSBAR_HEIGHT: f32 = 36.0
+pub const LAYOUT_OVERVIEW_LANE_HEIGHT: f32 = 48.0
+pub const LAYOUT_ROW_HEIGHT: f32 = 28.0
+pub const LAYOUT_DOCK_WIDTH: f32 = 360.0
+pub const LAYOUT_INSPECTOR_WIDTH: f32 = 340.0
+pub const LAYOUT_SPINE_LEFT_CAP_WIDTH: f32 = 158.0
+pub const LAYOUT_SPINE_LEFT_CAP_NARROW_WIDTH: f32 = 142.0
+pub const LAYOUT_SPINE_RIGHT_CAP_MIN_WIDTH: f32 = 420.0
+pub const LAYOUT_SPINE_NOW_WIDTH: f32 = 56.0
+pub const LAYOUT_OVERVIEW_LABEL_WIDTH: f32 = 216.0
+pub const LAYOUT_OVERVIEW_LABEL_NARROW_WIDTH: f32 = 188.0
+pub const LAYOUT_NARROW_BREAKPOINT: f32 = 1120.0
+pub const LAYOUT_EXTRA_NARROW_BREAKPOINT: f32 = 1024.0
+pub const LAYOUT_NARROW_DOCK_BREAKPOINT: f32 = 1360.0
+pub const LAYOUT_MIN_WINDOW_WIDTH: f32 = 960.0
+
+pub const RADIUS_BADGE: f32 = 4.0
+pub const RADIUS_CONTROL: f32 = 6.0
+pub const RADIUS_APERTURE_BUTTON: f32 = 8.0
+pub const RADIUS_WINDOW: f32 = 10.0
+pub const RADIUS_POPOVER: f32 = 10.0
+
+pub const FONT_SIZE_MICRO: f32 = 10.5
+pub const FONT_SIZE_CAPTION: f32 = 11.5
+pub const FONT_SIZE_SMALL: f32 = 12.0
+pub const FONT_SIZE_BODY: f32 = 13.0
+pub const FONT_SIZE_TITLE: f32 = 15.0
+pub const FONT_SIZE_DISPLAY: f32 = 17.0
+
+pub const SANS_FAMILIES: [str; 5] = ["Ravine Sans", "IBM Plex Sans", "system", "Helvetica Neue", "Arial"]
+
+pub const MONO_FAMILIES: [str; 6] = ["Ravine Mono", "IBM Plex Mono", "system", "SF Mono", "Menlo", "Consolas"]
+
+pub const MOTION_HOVER_MS: u64 = 120
+pub const MOTION_SELECT_MS: u64 = 180
+pub const MOTION_DOCK_MS: u64 = 240
+pub const MOTION_EASE_CUBIC: [f32; 4] = [0.22, 1.0, 0.36, 1.0]
+
+/// Shared optical geometry from `design/geometry.json`. Lengths are in points.
+namespace ravine.geometry
+
+pub const BRAND_MARK_VIEW_BOX: f32 = 64.0
+pub const BRAND_MARK_HOOD_PATH: str = "M11.2 29.2C11.2 16.8 19.6 10.4 32 10.4H50.8C51.8 10.4 52.4 11 52.4 12V20.4C52.4 21.4 51.8 22 50.8 22H33.2C26.4 22 22.8 25.2 22.8 31.6V52C22.8 53 22.2 53.6 21.2 53.6H12.8C11.8 53.6 11.2 53 11.2 52V29.2Z"
+pub const BRAND_MARK_CORE_PATH: str = "M30 35.2C30 31.6 32.4 29.2 36 29.2H50.8C51.8 29.2 52.4 29.8 52.4 30.8V52C52.4 53 51.8 53.6 50.8 53.6H31.6C30.6 53.6 30 53 30 52V35.2Z"
+
+pub const APERTURE_SIZES_TITLEBAR: f32 = 18.0
+pub const APERTURE_SIZES_OVERVIEW_LANE: f32 = 32.0
+pub const APERTURE_SIZES_SPINE_CAP: f32 = 34.0
+pub const APERTURE_SIZES_POPOVER: f32 = 96.0
+pub const APERTURE_LOD_THRESHOLDS_SMALL_MAX: f32 = 20.0
+pub const APERTURE_LOD_THRESHOLDS_LARGE_MIN: f32 = 60.0
+pub const APERTURE_GATE_ANGLES_DEG_CLOSED: f32 = 0.0
+pub const APERTURE_GATE_ANGLES_DEG_LIMITED: f32 = 32.0
+pub const APERTURE_GATE_ANGLES_DEG_OPEN: f32 = 84.0
+pub const APERTURE_GAP_ARC_DEG_START: f32 = 136.0
+pub const APERTURE_GAP_ARC_DEG_END: f32 = 164.0
+pub const APERTURE_STRATUM_BAR_OFFSETS: [f32; 3] = [-0.46, 0.0, 0.46]
+pub const APERTURE_RETICLE_OFFSETS_MODEL: f32 = -0.5
+pub const APERTURE_RETICLE_OFFSETS_TOOL: f32 = 0.02
+pub const APERTURE_RETICLE_OFFSETS_FILE: f32 = 0.54
+pub const APERTURE_WINDOWS_MS_ACTIVITY: u64 = 300000
+pub const APERTURE_WINDOWS_MS_IDLE: u64 = 120000
+pub const APERTURE_WINDOWS_MS_PULSE: u64 = 620
+pub const APERTURE_WINDOWS_MS_DENIAL_FLASH: u64 = 900
+pub const APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY: u64 = 110
+pub const APERTURE_WINDOWS_MS_HOVER_CLOSE_GRACE: u64 = 180
+pub const APERTURE_RECEIPT_MAX_SLOTS: u64 = 12
+
+pub const GRAIN_BENCH_HEIGHT: f32 = 58.0
+pub const GRAIN_BENCH_PAD_LEFT: f32 = 6.0
+pub const GRAIN_BENCH_PAD_RIGHT: f32 = 3.0
+pub const GRAIN_BENCH_RAIL_BOTTOM: f32 = 16.0
+pub const GRAIN_BENCH_RAIL_BASELINE: f32 = 11.0
+pub const GRAIN_BENCH_STRATA_TOP: f32 = 17.0
+pub const GRAIN_BENCH_STRATA_COUNT: u64 = 5
+pub const GRAIN_BENCH_STRATUM_PITCH: f32 = 6.0
+pub const GRAIN_BENCH_SCALE_TOP: f32 = 47.0
+
+pub const OVERVIEW_TIMELINE_LANE_HEIGHT: f32 = 48.0
+pub const OVERVIEW_TIMELINE_RAIL_OFFSET: f32 = 33.0
+pub const OVERVIEW_TIMELINE_RIDGE_TOP_INSET: f32 = 5.0
+pub const OVERVIEW_TIMELINE_RIDGE_BIN_WIDTH: f32 = 1.9
+pub const OVERVIEW_TIMELINE_RIDGE_SMOOTH_RADIUS: u64 = 5
+pub const OVERVIEW_TIMELINE_RIDGE_SMOOTH_WEIGHT: f32 = 0.79
+pub const OVERVIEW_TIMELINE_RIDGE_PEAK_FLOOR: f32 = 0.4
+pub const OVERVIEW_TIMELINE_RIDGE_EXPONENT: f32 = 0.86
+pub const OVERVIEW_TIMELINE_RIDGE_CONTOUR_COUNT: u64 = 8
+pub const OVERVIEW_TIMELINE_RIDGE_FILL_OPACITY: f32 = 0.09
+pub const OVERVIEW_TIMELINE_RIDGE_CREST_OPACITY: f32 = 0.96
+pub const OVERVIEW_TIMELINE_RIDGE_INNER_BASE_OPACITY: f32 = 0.32
+pub const OVERVIEW_TIMELINE_RIDGE_INNER_STEP_OPACITY: f32 = 0.056
+pub const OVERVIEW_TIMELINE_RIDGE_STROKE_WIDTH: f32 = 0.92
+pub const OVERVIEW_TIMELINE_RAIL_STROKE_WIDTH: f32 = 1.25
+pub const OVERVIEW_TIMELINE_FORK_HALO_WIDTH: f32 = 4.5
+pub const OVERVIEW_TIMELINE_FORK_STROKE_WIDTH: f32 = 1.35
+pub const OVERVIEW_TIMELINE_FORK_MAX_ELBOW: f32 = 18.0
+pub const OVERVIEW_TIMELINE_CHECKPOINT_HIT_MIN_Y: f32 = 27.0
+
+pub const EPISTEMIC_RAIL_COLUMN_WIDTH: f32 = 12.0
+pub const EPISTEMIC_RAIL_LINE_WIDTH: f32 = 2.0
+pub const EPISTEMIC_RAIL_DOT_SIZE: f32 = 2.0
+pub const EPISTEMIC_RAIL_DOT_PITCH: f32 = 6.0
+pub const EPISTEMIC_RAIL_GAP_BREAK: f32 = 8.0
+pub const EPISTEMIC_RAIL_DIAMOND_SIZE: f32 = 6.0
+pub const EPISTEMIC_RAIL_DIAMOND_STROKE: f32 = 1.25
+pub const EPISTEMIC_RAIL_STEM_WIDTH: f32 = 1.0
+pub const EPISTEMIC_RAIL_STEM_GAP: f32 = 2.5
+
+/// Interface text from `design/copy.json`. `{name}` marks a value the caller fills in.
+namespace ravine.copy
+
+pub const CONSEQUENCES_STOP: str = "Programs running in it end, and work held only in memory is lost."
+pub const CONSEQUENCES_RESTORE: str = "Programs running in it end, and its disk goes back to the checkpoint."
+pub const CONSEQUENCES_DROP: str = "This cannot be undone."
+pub const CONSEQUENCES_DELETE_SECRET: str = "This cannot be undone."
+
+pub const FORK_LIMITED: str = "The fork starts in limited mode with no hosts, rules, services or secrets."
+pub const FORK_CLOSED: str = "The fork starts in closed mode with no hosts, rules, services or secrets."
+
+pub const PROGRESS_SET_UP: str = "Setting up computer"
+pub const PROGRESS_START: str = "Starting"
+pub const PROGRESS_STOP: str = "Stopping"
+pub const PROGRESS_PAUSE: str = "Pausing"
+pub const PROGRESS_RESUME: str = "Resuming"
+pub const PROGRESS_DROP: str = "Dropping"
+pub const PROGRESS_MODE: str = "Changing network mode"
+pub const PROGRESS_ALLOW: str = "Allowing host"
+pub const PROGRESS_REVOKE: str = "Revoking host"
+pub const PROGRESS_READ: str = "Turning reading on"
+pub const PROGRESS_UNREAD: str = "Turning reading off"
+pub const PROGRESS_ADD_SECRET: str = "Adding secret"
+pub const PROGRESS_ATTACH: str = "Attaching secret"
+pub const PROGRESS_DETACH: str = "Detaching secret"
+pub const PROGRESS_DELETE_SECRET: str = "Deleting secret"
+pub const PROGRESS_CHECKPOINT: str = "Taking checkpoint"
+pub const PROGRESS_RESTORE: str = "Restoring checkpoint"
+pub const PROGRESS_FORK: str = "Forking"
+pub const PROGRESS_APPROVE: str = "Opening link in browser"
+pub const PROGRESS_DENY: str = "Denying link"
+pub const PROGRESS_OPEN_PORT: str = "Opening port"
+pub const PROGRESS_CLOSE_PORT: str = "Closing port"
+pub const PROGRESS_GRANT_PORTS: str = "Pre-granting"
+pub const PROGRESS_REVOKE_PORTS: str = "Removing pre-grant"
+pub const PROGRESS_ASK_UNLISTED: str = "Changing asking"
+pub const PROGRESS_ANSWER_ASK: str = "Answering"
+pub const PROGRESS_DISMISS_ASK: str = "Setting aside"
+pub const PROGRESS_INSTALL: str = "Installing"
+pub const PROGRESS_ENABLE: str = "Enabling"
+pub const PROGRESS_DISABLE: str = "Disabling"
+pub const PROGRESS_REMOVE: str = "Removing"
+pub const PROGRESS_IMPORT_EXTENSION: str = "Importing"
+pub const PROGRESS_IMPORT_FILES: str = "Copying from your Mac"
+pub const PROGRESS_GRANT_SERVICE: str = "Granting service"
+pub const PROGRESS_REVOKE_SERVICE: str = "Revoking service"
+pub const PROGRESS_ADD_SERVICE_RULE: str = "Adding rule"
+pub const PROGRESS_REMOVE_SERVICE_RULE: str = "Removing rule"
+
+pub const STATE_WORDS_RUNNING: str = "Running"
+pub const STATE_WORDS_PAUSED: str = "Paused"
+pub const STATE_WORDS_PAUSED_DISK_FULL: str = "Paused: disk full"
+pub const STATE_WORDS_PAUSED_DISK_FAILED: str = "Paused: disk error"
+pub const STATE_WORDS_DISK_FULL: str = "Disk full"
+pub const STATE_WORDS_DISK_FAILED: str = "Disk error"
+pub const STATE_WORDS_STOPPED: str = "Stopped"
+pub const STATE_WORDS_SETTING_UP: str = "Setting up…"
+pub const STATE_WORDS_STARTING: str = "Starting…"
+pub const STATE_WORDS_RESTORING: str = "Restoring…"
+pub const STATE_WORDS_STOPPING: str = "Stopping…"
+pub const STATE_WORDS_DROPPING: str = "Dropping…"
+pub const STATE_WORDS_NOT_OBSERVED: str = "Not observed"
+
+pub const HOSTS_TITLE: str = "Hosts"
+pub const HOSTS_READ_COLUMN: str = "Read traffic"
+pub const HOSTS_READ_TOGGLE: str = "Read traffic for"
+pub const HOSTS_READ_CLOSED: str = "Closed: no traffic to read"
+pub const HOSTS_NOT_ALLOWED: str = "not allowed"
+pub const HOSTS_ALWAYS_DENIED: str = "always denied"
+pub const HOSTS_REMOVE_DENY: str = "Remove the rule that denies {what}"
+pub const HOSTS_EVERY_TOOL: str = "every tool"
+pub const HOSTS_ALLOW: str = "Allow"
+pub const HOSTS_ALLOW_HOST: str = "Allow host"
+pub const HOSTS_READ_HOST: str = "Read traffic"
+pub const HOSTS_EMPTY_LIMITED: str = "None: the computer reaches no host"
+pub const HOSTS_MODE_SERVICES_ONE: str = "{n} Mac service granted"
+pub const HOSTS_MODE_SERVICES_MANY: str = "{n} Mac services granted"
+pub const HOSTS_EMPTY: str = "None"
+pub const HOSTS_ATTACH_READ: str = "Read traffic on"
+pub const HOSTS_SECRET_LINES: str = "A secret's value is one line. What you pasted has several, so Ravine left it out."
+pub const HOSTS_ATTACH_READ_WHY: str = "Ravine swaps the secret in only on traffic it reads."
+pub const HOSTS_ATTACH_ALLOW: str = "Allow"
+pub const HOSTS_ATTACH_ALLOW_WHY: str = "Limited mode refuses every host not on the list."
+pub const HOSTS_ATTACH_CLOSED: str = "The network is closed, so the secret reaches no host until you change the mode."
+pub const HOSTS_SERVICE_TITLE: str = "Services on this Mac"
+pub const HOSTS_SERVICE_WHY: str = "Off until you grant it. A granted port is reached in every network mode, closed included, and the rules below decide each call."
+pub const HOSTS_SERVICE_NONE: str = "None: the computer reaches no program on this Mac"
+pub const HOSTS_SERVICE_PORT: str = "Port"
+pub const HOSTS_SERVICE_NAME: str = "Name"
+pub const HOSTS_SERVICE_ADD: str = "Add a service"
+pub const HOSTS_SERVICE_GRANT: str = "Grant"
+pub const HOSTS_SERVICE_CANCEL: str = "Cancel"
+pub const HOSTS_SERVICE_CONFIRM: str = "Let {computer} reach port {port} on this Mac"
+pub const HOSTS_SERVICE_REVOKE: str = "Revoke"
+pub const HOSTS_SERVICE_REVOKE_WHY: str = "The computer stops reaching this port on your Mac, and calls in flight are cut."
+pub const HOSTS_SERVICE_MORE: str = "More"
+pub const HOSTS_SERVICE_RULES_ONE: str = "1 rule"
+pub const HOSTS_SERVICE_RULES_MANY: str = "{n} rules"
+pub const HOSTS_SERVICE_ALL_CALLS: str = "All calls"
+pub const HOSTS_SERVICE_ONLY_RULES: str = "Only the calls its rules allow"
+pub const HOSTS_SERVICE_ALL_CALLS_WARNING: str = "The computer can ask this service to do anything it supports, including sending your data on, for example through a model that runs in the cloud."
+pub const HOSTS_SERVICE_RULES_KEPT: str = "Rules for this port are here already: {rules}."
+pub const HOSTS_SERVICE_NO_RULES: str = "No rule allows a call yet, so every call is refused."
+pub const HOSTS_SERVICE_ADD_RULE: str = "Add a rule"
+pub const HOSTS_SERVICE_METHOD: str = "Method"
+pub const HOSTS_SERVICE_PATH: str = "Path starts with"
+pub const HOSTS_SERVICE_FIELD: str = "Field of the body"
+pub const HOSTS_SERVICE_VALUES: str = "Values, separated by commas"
+pub const HOSTS_SERVICE_ACTION_ALLOW: str = "Allow"
+pub const HOSTS_SERVICE_ACTION_HOLD: str = "Hold for my answer"
+pub const HOSTS_SERVICE_ACTION_DENY: str = "Deny"
+pub const HOSTS_SERVICE_OP_EQUALS: str = "is"
+pub const HOSTS_SERVICE_OP_PREFIX: str = "starts with"
+pub const HOSTS_SERVICE_OP_SUFFIX: str = "ends with"
+pub const HOSTS_SERVICE_REMOVE_RULE: str = "Remove rule"
+pub const HOSTS_SERVICE_CALL_VERDICT_ALLOWED: str = "allowed"
+pub const HOSTS_SERVICE_CALL_VERDICT_DENIED: str = "refused"
+pub const HOSTS_SERVICE_CALL_VERDICT_HELD: str = "held"
+pub const HOSTS_SERVICE_NOTE_HOST: str = "Host sent as {host}"
+pub const HOSTS_SERVICE_NOTE_ORIGIN: str = "Origin removed"
+
+pub const ASKS_TOGGLE: str = "Ask on unlisted hosts"
+pub const ASKS_TOGGLE_WHY: str = "A request to a host not on the list waits for your answer instead of being refused."
+pub const ASKS_TOGGLE_LIMITED_ONLY: str = "Only in limited mode: open reaches every host and closed reaches none."
+pub const ASKS_TITLE: str = "Held for your answer"
+pub const ASKS_HELD: str = "waiting"
+pub const ASKS_NOT_ANSWERED: str = "ended unanswered: allow it, and the same request passes when sent again"
+pub const ASKS_ANSWERED: str = "answer sent"
+pub const ASKS_CONNECTION: str = "connection"
+pub const ASKS_ALLOW_ONCE: str = "Allow once"
+pub const ASKS_ALLOW_ONCE_WHY: str = "Lets this request through, once."
+pub const ASKS_ALLOW_AND_ADD: str = "Allow & add"
+pub const ASKS_ALLOW_AND_ADD_WHY: str = "Lets it through and adds the host to the list."
+pub const ASKS_DENY: str = "Deny"
+pub const ASKS_DENY_WHY: str = "Refuses this request."
+pub const ASKS_ALWAYS_DENY: str = "Always deny"
+pub const ASKS_ALWAYS_DENY_WHY: str = "Refuses it and every later request to the host."
+pub const ASKS_EXPIRED: str = "The ask changed since you read it: read it again and answer."
+pub const ASKS_DISMISS: str = "Set aside"
+pub const ASKS_DISMISS_WHY: str = "Closes this line. The same request sent again asks again."
+pub const ASKS_TOOL_ALWAYS_DENY_WHY: str = "Refuses it and every later call that turns on this tool."
+pub const ASKS_ANY_TOOL_ALWAYS_DENY_WHY: str = "Deny every tool on this host."
+pub const ASKS_TOOL: str = "tool"
+pub const ASKS_RULE: str = "held by rule"
+pub const ASKS_RULE_WHY: str = "A rule holds it, so Allow & add is not offered."
+pub const ASKS_SERVICE_CALL: str = "call"
+pub const ASKS_SERVICE_ONCE_ONLY: str = "A call to a service is answered once, Allow once or Deny. Add a rule to decide more than one."
+pub const ASKS_HOST_ONCE_ONLY: str = "No rule can hold a host with a name like this, so it is answered once, Allow once or Deny."
+
+pub const PRESETS_PICK: str = "Presets"
+pub const PRESETS_PICK_WHY: str = "Fill the form from an extension"
+pub const PRESETS_LOADING: str = "Reading presets"
+pub const PRESETS_NONE: str = "No presets"
+pub const PRESETS_IMPORTED: str = "imported"
+pub const PRESETS_ADD_HOSTS: str = "Add hosts"
+pub const PRESETS_CLEAR: str = "Clear"
+pub const PRESETS_LISTED: str = "on the list"
+pub const PRESETS_SIGN_IN_WARNING: str = "A subscription sign-in: reading it can get the account suspended."
+pub const PRESETS_ENV_VAR: str = "Read as"
+pub const PRESETS_PREFIX: str = "Begins with"
+pub const PRESETS_READ_ANYWAY: str = "Read anyway"
+pub const PRESETS_KEEP_UNREAD: str = "Keep unread"
+pub const PRESETS_ADD_UNREAD: str = "Add unread"
+
+pub const EXTENSIONS_TITLE: str = "Extensions"
+pub const EXTENSIONS_OPEN: str = "Extensions"
+pub const EXTENSIONS_OPEN_WHY: str = "See every extension Ravine holds"
+pub const EXTENSIONS_IMPORT_FILE: str = "Import…"
+pub const EXTENSIONS_IMPORT_WHY: str = "Changes no computer until installed"
+pub const EXTENSIONS_IMPORTED: str = "Imported. Nothing changes until you install it."
+pub const EXTENSIONS_REFUSED: str = "Refused"
+pub const EXTENSIONS_SHIPPED: str = "shipped"
+pub const EXTENSIONS_IMPORTED_ORIGIN: str = "imported"
+pub const EXTENSIONS_MISSING: str = "missing"
+pub const EXTENSIONS_INSTALLED: str = "Installed"
+pub const EXTENSIONS_DISABLED: str = "Disabled"
+pub const EXTENSIONS_NOT_INSTALLED: str = "Not installed"
+pub const EXTENSIONS_INSTALL: str = "Install"
+pub const EXTENSIONS_ENABLE: str = "Enable"
+pub const EXTENSIONS_DISABLE: str = "Disable"
+pub const EXTENSIONS_REMOVE: str = "Remove"
+pub const EXTENSIONS_INSTALL_WHY: str = "Adds its hosts and rules here"
+pub const EXTENSIONS_ENABLE_WHY: str = "Puts its rules back on this computer"
+pub const EXTENSIONS_DISABLE_WHY: str = "Takes its rules off this computer; its hosts stay"
+pub const EXTENSIONS_REMOVE_WHY: str = "Deletes the imported extension"
+pub const EXTENSIONS_NO_COMPUTER: str = "Makes no computer"
+pub const EXTENSIONS_ON: str = "On"
+pub const EXTENSIONS_GRANTS: str = "Grants"
+pub const EXTENSIONS_CHANGES: str = "Changes on"
+pub const EXTENSIONS_NOTHING_CHANGES: str = "Nothing to change"
+pub const EXTENSIONS_HOSTS_TO_ALLOW: str = "Hosts allowed"
+pub const EXTENSIONS_HOSTS_TO_READ: str = "Hosts read"
+pub const EXTENSIONS_SECRET_TEMPLATES: str = "Secret templates"
+pub const EXTENSIONS_RULES: str = "Rules"
+pub const EXTENSIONS_REPLACES: str = "replaces"
+pub const EXTENSIONS_DECODERS: str = "Reading maps"
+pub const EXTENSIONS_PANELS: str = "Panels"
+pub const EXTENSIONS_FILES: str = "Files"
+pub const EXTENSIONS_NONE: str = "none"
+pub const EXTENSIONS_EMPTY: str = "No extensions"
+pub const EXTENSIONS_LOADING: str = "Reading extensions"
+pub const EXTENSIONS_NOT_READ: str = "Extensions were not read"
+pub const EXTENSIONS_STORE_REFUSED: str = "Imported extensions were not read"
+pub const EXTENSIONS_MISSING_WHY: str = "Its manifest left Ravine; computers still have it"
+pub const EXTENSIONS_CHANGED_SINCE_SHOWN: str = "It changed since you read it. Read it again, then confirm."
+pub const EXTENSIONS_PICK_COMPUTER: str = "Pick a computer to install on"
+pub const EXTENSIONS_OPEN_ALL: str = "All extensions"
+pub const EXTENSIONS_READ_AGAIN: str = "Read again"
+pub const EXTENSIONS_STALE: str = "Not read again"
+pub const EXTENSIONS_UNREADABLE: str = "File not read"
+pub const EXTENSIONS_SERVICE_PRESET: str = "Asks to reach port {port} on your Mac ({name})"
+pub const EXTENSIONS_SERVICE_GRANT_STEP: str = "Let {computer} reach port {port} on this Mac"
+pub const EXTENSIONS_SERVICE_GRANT_STEP_WHY: str = "Enabling does not give this access. You grant it here, as a step of its own."
+pub const EXTENSIONS_SERVICE_GRANTED_ALREADY: str = "Granted"
+pub const EXTENSIONS_SERVICES: str = "Services"
+
+pub const IMPORTS_COPY_IN: str = "Copy in"
+pub const IMPORTS_CHOOSE: str = "Choose…"
+pub const IMPORTS_CHOOSE_WHY: str = "File or folder from your Mac"
+pub const IMPORTS_ON_SERVER: str = "Ravine copies files in only for a computer on this Mac."
+pub const IMPORTS_CHANGE: str = "Change…"
+pub const IMPORTS_REMOVE: str = "Remove"
+pub const IMPORTS_REMOVE_WHY: str = "Set up with nothing copied"
+pub const IMPORTS_IGNORED: str = "Git-ignored files"
+pub const IMPORTS_IGNORED_WHY: str = "Send what .gitignore leaves out"
+pub const IMPORTS_ENV: str = "Env files"
+pub const IMPORTS_ENV_WHY: str = "Send .env, .env.* and .envrc"
+pub const IMPORTS_HTTPS: str = "SSH remotes to HTTPS"
+pub const IMPORTS_HTTPS_WHY: str = "The computer holds no SSH key"
+pub const IMPORTS_OPEN: str = "Import…"
+pub const IMPORTS_OPEN_WHY: str = "Copy from your Mac, once"
+pub const IMPORTS_OPEN_NOT_RUNNING: str = "Start the computer to import"
+pub const IMPORTS_TITLE: str = "Import from your Mac"
+pub const IMPORTS_FROM: str = "From"
+pub const IMPORTS_TO: str = "To"
+pub const IMPORTS_HOME: str = "~/"
+pub const IMPORTS_SUBMIT: str = "Import"
+pub const IMPORTS_DEST_EMPTY: str = "Name where it lands in the home."
+pub const IMPORTS_DEST_BAD_NAME: str = "Use names separated by /, none of them . or .., none starting with -."
+pub const IMPORTS_DEST_ABSOLUTE: str = "Give a path inside the home, without a leading /."
+pub const IMPORTS_DEST_TOO_LONG: str = "At most 255 bytes."
+pub const IMPORTS_DEST_RESERVED: str = ".ravine is the import's own folder."
+pub const IMPORTS_COPYING: str = "Copying from your Mac"
+pub const IMPORTS_IN_PLACE: str = "in place"
+pub const IMPORTS_IN_PLACE_WHY: str = "As the computer reports it"
+pub const IMPORTS_SENT_WHY: str = "Counted by your Mac"
+pub const IMPORTS_FILE_ONE: str = "file"
+pub const IMPORTS_FILE_MANY: str = "files"
+pub const IMPORTS_FOLDER_ONE: str = "folder"
+pub const IMPORTS_FOLDER_MANY: str = "folders"
+pub const IMPORTS_LINK_ONE: str = "link"
+pub const IMPORTS_LINK_MANY: str = "links"
+pub const IMPORTS_NOTHING_SENT: str = "nothing"
+pub const IMPORTS_LEFT_ON_MAC: str = "Left on your Mac"
+pub const IMPORTS_LEFT_ENV_ONE: str = "env file"
+pub const IMPORTS_LEFT_ENV_MANY: str = "env files"
+pub const IMPORTS_LEFT_ENV_WHY: str = "Turn on Env files to send"
+pub const IMPORTS_LEFT_IGNORED_ONE: str = "Git-ignored"
+pub const IMPORTS_LEFT_IGNORED_MANY: str = "Git-ignored"
+pub const IMPORTS_LEFT_IGNORED_WHY: str = "Turn on Git-ignored files to send"
+pub const IMPORTS_LEFT_LINKS_ONE: str = "link to outside"
+pub const IMPORTS_LEFT_LINKS_MANY: str = "links to outside"
+pub const IMPORTS_LEFT_LINKS_WHY: str = "Targets outside the copied folder"
+pub const IMPORTS_LEFT_SPECIAL_ONE: str = "special file"
+pub const IMPORTS_LEFT_SPECIAL_MANY: str = "special files"
+pub const IMPORTS_LEFT_SPECIAL_WHY: str = "Pipes, sockets, devices, other disks"
+pub const IMPORTS_LEFT_UNREADABLE_ONE: str = "unreadable"
+pub const IMPORTS_LEFT_UNREADABLE_MANY: str = "unreadable"
+pub const IMPORTS_LEFT_UNREADABLE_WHY: str = "Your Mac could not read them"
+pub const IMPORTS_IGNORED_FOLDER: str = "Git ignores this folder"
+pub const IMPORTS_IGNORED_FOLDER_WHY: str = "Copied because you chose it"
+pub const IMPORTS_FOLDER_NOT_OPENED: str = "A folder above could not be opened"
+pub const IMPORTS_GIT_ONE: str = "{n} Git repository"
+pub const IMPORTS_GIT_MANY: str = "{n} Git repositories"
+pub const IMPORTS_GIT_WHY: str = "Its history (.git) is copied whole"
+pub const IMPORTS_CREDENTIALS_ONE: str = "{n} credential removed"
+pub const IMPORTS_CREDENTIALS_MANY: str = "{n} credentials removed"
+pub const IMPORTS_CREDENTIALS_WHY: str = "Taken out of copied Git config"
+pub const IMPORTS_SSH_KEPT_ONE: str = "{n} SSH remote"
+pub const IMPORTS_SSH_KEPT_MANY: str = "{n} SSH remotes"
+pub const IMPORTS_SSH_KEPT_WHY: str = "No SSH key in the computer"
+pub const IMPORTS_REWRITTEN_ONE: str = "{n} remote to HTTPS"
+pub const IMPORTS_REWRITTEN_MANY: str = "{n} remotes to HTTPS"
+pub const IMPORTS_REWRITTEN_WHY: str = "Rewritten in the copy only"
+pub const IMPORTS_ATTEMPTS: str = "sent {n} times"
+pub const IMPORTS_ATTEMPTS_WHY: str = "An earlier try was cut"
+pub const IMPORTS_FAIL_DESTINATION_EXISTS: str = "{dest} already exists in the computer: nothing was replaced."
+pub const IMPORTS_FAIL_SOURCE_CHANGED: str = "A file changed on your Mac while it was copied: nothing was placed at {dest}. Import again."
+pub const IMPORTS_FAIL_SOURCE_UNREADABLE: str = "{source} cannot be read on your Mac: nothing was copied."
+pub const IMPORTS_FAIL_TOO_LARGE: str = "{source} holds too much to copy: an import takes at most 200,000 items and 16 GiB."
+pub const IMPORTS_FAIL_DISK_FULL: str = "The computer's disk has too little room for {source}: nothing was placed."
+pub const IMPORTS_FAIL_NOTHING_TO_IMPORT: str = "{source} is itself an env file or Git-ignored: turn on Env files or Git-ignored files to send it."
+pub const IMPORTS_FAIL_UNKNOWN: str = "Whether the copy is in place at {dest} is not known: look in the computer before you import again."
+pub const IMPORTS_FAIL_NOT_RUNNING: str = "The computer's setup or start did not leave it running, so nothing was copied."
+pub const IMPORTS_UNSEEN: str = "Whether the last copy is in place is not known: look in the computer before you import again."
+pub const IMPORTS_FAIL_COPY: str = "The copy into {dest} failed: nothing was placed."
+pub const IMPORTS_FAIL_SETUP: str = "Nothing was copied: the computer's setup or start failed."
+pub const IMPORTS_DISMISS: str = "Hide"
+pub const IMPORTS_DISMISS_WHY: str = "Hide this line"
+
+pub const PANELS_LOADING: str = "Reading panel"
+pub const PANELS_EMPTY: str = "No calls yet"
+pub const PANELS_NOT_READ: str = "Panel not read"
+pub const PANELS_MORE: str = "more"
+pub const PANELS_MORE_WHY: str = "More groups than shown"
+pub const PANELS_MORE_CAPPED: str = "More not shown"
+pub const PANELS_NOT_PRICED: str = "not priced"
+pub const PANELS_STALE: str = "Not read again"
+
+pub const PORT_KINDS_FORWARD: str = "forward"
+pub const PORT_KINDS_ONESHOT_CALLBACK: str = "callback"
+pub const PORT_KINDS_PREVIEW: str = "preview"
+
+pub const PORTS_TITLE: str = "Ports"
+pub const PORTS_LISTENING: str = "Listening"
+pub const PORTS_UNVERIFIED: str = "Unverified"
+pub const PORTS_UNVERIFIED_WHY: str = "Told by the computer"
+pub const PORTS_PRE_GRANTED: str = "Pre-granted"
+pub const PORTS_PRE_GRANT: str = "Pre-grant"
+pub const PORTS_PRE_GRANT_WHY: str = "Opens a listener with no click"
+pub const PORTS_PRE_GRANT_REMOVE: str = "Remove pre-grant"
+pub const PORTS_NONE: str = "None open"
+pub const PORTS_NONE_LISTENING: str = "Nothing listening"
+pub const PORTS_STOPPED: str = "Stopped: nothing listed"
+pub const PORTS_PAUSED: str = "Paused: connections refused"
+pub const PORTS_OPEN: str = "Open"
+pub const PORTS_OPEN_WHY: str = "Open to your Mac"
+pub const PORTS_ON_SERVER: str = "Open on {host}, port {port}"
+pub const PORTS_ON_SERVER_WHY: str = "This port is open on {host}, not on your Mac"
+pub const PORTS_OPEN_ON_SERVER_WHY: str = "Open on {host}"
+pub const PORTS_CLOSE: str = "Close port"
+pub const PORTS_COPY: str = "Copy address"
+pub const PORTS_BROWSER: str = "Open in browser"
+pub const PORTS_PREVIEW: str = "Preview in Ravine"
+pub const PORTS_PREVIEW_WHY: str = "Preview through the computer's rules"
+pub const PORTS_PREVIEW_BUSY: str = "Preview opening or closing"
+pub const PORTS_PREVIEW_UNGUARDED: str = "Some lookups may skip this computer's rules"
+pub const PORTS_PREVIEW_SHARED: str = "Other programs on this Mac can use this preview until the computer restarts"
+pub const PORTS_PREVIEW_NOT_LOADED: str = "Not loaded"
+pub const PORTS_PREVIEW_RULES_FAILED_SHORT: str = "Not loaded: content rules failed"
+pub const PORTS_PREVIEW_NO_ANSWER_SHORT: str = "Not loaded: nothing answers"
+pub const PORTS_PREVIEW_NO_LISTENER: str = "Not loaded: nothing answers on port {port}"
+pub const PORTS_PREVIEW_FAILED_TITLE: str = "The page didn't load"
+pub const PORTS_PREVIEW_NO_ANSWER: str = "{host} didn't answer. Check that its server is still running in the computer."
+pub const PORTS_PREVIEW_EMPTY_ANSWER: str = "The server answered {status} with an empty page."
+pub const PORTS_PREVIEW_OUTSIDE: str = "The page goes to {host}. Preview only opens ports of this computer."
+pub const PORTS_PREVIEW_NOT_APAGE: str = "The server sent a file Preview can't show."
+pub const PORTS_PREVIEW_STOPPED: str = "The page stopped unexpectedly."
+pub const PORTS_PREVIEW_RULES_FAILED: str = "Ravine couldn't set up the rules that keep this page inside the computer."
+pub const PORTS_PREVIEW_RETRY: str = "Try again"
+pub const PORTS_LOOPBACK: str = "loopback"
+pub const PORTS_LOOPBACK_WHY: str = "Loopback only; bridged once open"
+pub const PORTS_GONE: str = "no listener"
+pub const PORTS_GONE_WHY: str = "Nothing listens now; still open"
+pub const PORTS_BY_PRE_GRANT: str = "pre-granted"
+pub const PORTS_BY_PRE_GRANT_WHY: str = "Opened by your pre-grant"
+pub const PORTS_BY_LINK: str = "sign-in"
+pub const PORTS_BY_LINK_WHY: str = "Opened by a sign-in link"
+pub const PORTS_CALLBACK_WHY: str = "Waits for one sign-in"
+pub const PORTS_MORE: str = "more"
+pub const PORTS_FEWER: str = "Fewer"
+pub const PORTS_RANGE_PLACEHOLDER: str = "3000 or 5170–5180"
+pub const PORTS_REFUSED: str = "Refused: ports are 1024–65535"
+pub const PORTS_OVERLAP: str = "Refused: already pre-granted"
+pub const PORTS_PROXY_WHY: str = "Carries previews through the computer's rules"
+
+pub const ONBOARDING_HOSTS_TITLE: str = "Servers"
+pub const ONBOARDING_BACK: str = "Servers"
+pub const ONBOARDING_THIS_MAC: str = "This Mac"
+pub const ONBOARDING_ADD_HOST: str = "Add server"
+pub const ONBOARDING_LIST_UNREAD: str = "Ravine cannot read its list of servers."
+pub const ONBOARDING_LIST_UNREAD_FIX: str = "{why}. No server can be added or removed until you correct {path} or move it away. Then quit Ravine and open it again. If you moved the file, add your servers again."
+pub const ONBOARDING_LIST_UNSAVED: str = "Ravine could not save its list of servers."
+pub const ONBOARDING_LIST_UNSAVED_FIX: str = "{why}. Check that the disk is not full and that you can write in {folder}."
+pub const ONBOARDING_HOSTS_EMPTY: str = "Add a Linux server or Mac over SSH."
+pub const ONBOARDING_UPDATING_BADGE: str = "Updating…"
+pub const ONBOARDING_UPDATE_MAC_BADGE: str = "Update Mac app"
+pub const ONBOARDING_ROW_ADDRESS: str = "Address"
+pub const ONBOARDING_ROW_SYSTEM: str = "System"
+pub const ONBOARDING_ROW_RAVINE: str = "Ravine"
+pub const ONBOARDING_ROW_SECRETS: str = "Secrets"
+pub const ONBOARDING_ROW_ACCESS: str = "Access"
+pub const ONBOARDING_ACCESS_NOTE: str = "Any SSH key allowed on {target}."
+pub const ONBOARDING_SECRETS_ROOT: str = "Stored on {host}. Root there can read them."
+pub const ONBOARDING_SECRETS_KEYCHAIN: str = "Stored in {host}'s Keychain."
+pub const ONBOARDING_UPDATING_NOTE: str = "Updating to {version}. Running computers stay up."
+pub const ONBOARDING_HOST_NEWER: str = "Update Ravine on this Mac ({localVersion} → {remoteVersion}). ssh still works."
+pub const ONBOARDING_HOST_UNREACHABLE: str = "ssh {target} failed or refused your key."
+pub const ONBOARDING_OUTSIDE_RAVINE_HINT: str = "Check that ssh {target} works from your terminal."
+pub const ONBOARDING_GROW_STORE: str = "Grow store"
+pub const ONBOARDING_GROW_STORE_WHY: str = "Run in your terminal:"
+pub const ONBOARDING_REMOVE_HOST: str = "Remove server"
+pub const ONBOARDING_REMOVE_HOST_ASK: str = "Remove {host}?"
+pub const ONBOARDING_REMOVE_HOST_WHY: str = "Remove from this Mac leaves Ravine and its computers on {host}. Uninstall also removes Ravine's programs and service on {host} (keeps data)."
+pub const ONBOARDING_REMOVE_FROM_MAC: str = "Remove from this Mac"
+pub const ONBOARDING_REMOVE_AND_UNINSTALL: str = "Uninstall and remove"
+pub const ONBOARDING_UNINSTALLING: str = "Uninstalling Ravine on {host}…"
+pub const ONBOARDING_CANCEL: str = "Cancel"
+pub const ONBOARDING_COPY: str = "Copy"
+pub const ONBOARDING_COPIED: str = "Copied"
+pub const ONBOARDING_STEP_ADDRESS: str = "Address"
+pub const ONBOARDING_STEP_CHECK: str = "Check"
+pub const ONBOARDING_STEP_INSTALL: str = "Install"
+pub const ONBOARDING_STEP_READY: str = "Ready"
+pub const ONBOARDING_TARGET_FIELD: str = "SSH address"
+pub const ONBOARDING_TARGET_PLACEHOLDER: str = "user@server"
+pub const ONBOARDING_NAME_FIELD: str = "Name"
+pub const ONBOARDING_DATA_FOLDER_FIELD: str = "Data folder"
+pub const ONBOARDING_DATA_FOLDER_PLACEHOLDER: str = "Default (~/.local/share/ravine)"
+pub const ONBOARDING_OPTIONS: str = "Options"
+pub const ONBOARDING_CHECK_CHANGES_NOTHING: str = "Read-only check."
+pub const ONBOARDING_CHECK_HOST: str = "Check"
+pub const ONBOARDING_CHECK_AGAIN: str = "Check again"
+pub const ONBOARDING_EDIT_ADDRESS: str = "Back"
+pub const ONBOARDING_CHECKING_HOST: str = "Checking {target}…"
+pub const ONBOARDING_PLAN_READY_TITLE: str = "{host} is ready"
+pub const ONBOARDING_PLAN_READY_DETAIL: str = "Sends Ravine {version} and the VM runtime from this Mac to ~/.local. No root, no downloads on {host}."
+pub const ONBOARDING_PLAN_CHECKED: str = "Checked"
+pub const ONBOARDING_PLAN_ADDS: str = "Files"
+pub const ONBOARDING_INSTALL_AND_ADD: str = "Install and add"
+pub const ONBOARDING_ROOT_STEP_TITLE: str = "Root needed on {host}"
+pub const ONBOARDING_ROOT_STEP_WHY: str = "Run as root on {host}, then check again."
+pub const ONBOARDING_CHANGE_STEP_TITLE: str = "{host} needs a change first"
+pub const ONBOARDING_CHANGE_STEP_THEN: str = "Then check again."
+pub const ONBOARDING_PLAN_INSTALLED_TITLE: str = "Ravine {version} is on {host}"
+pub const ONBOARDING_PLAN_INSTALLED_DETAIL: str = "Signs this Mac's key so ssh reaches existing computers."
+pub const ONBOARDING_ADD_HOST_ONLY: str = "Add server"
+pub const ONBOARDING_PLAN_OTHER_VERSION_TITLE: str = "{host} runs Ravine {remoteVersion}"
+pub const ONBOARDING_PLAN_OTHER_VERSION_DETAIL: str = "Updates {host} to {localVersion} in place. Running computers stay up."
+pub const ONBOARDING_UPDATE_AND_ADD: str = "Update and add"
+pub const ONBOARDING_PLAN_NEWER_TITLE: str = "{host} runs Ravine {remoteVersion}"
+pub const ONBOARDING_SENDING_TITLE: str = "Installing on {host}"
+pub const ONBOARDING_SENDING_PROGRAMS: str = "Programs"
+pub const ONBOARDING_SENDING_RUNTIME: str = "VM runtime"
+pub const ONBOARDING_SENDING_START: str = "User service"
+pub const ONBOARDING_FAIL_HASH_TITLE: str = "SHA-256 mismatch"
+pub const ONBOARDING_FAIL_HASH_DETAIL: str = "{file} failed verification. Nothing installed on {host}."
+pub const ONBOARDING_FAIL_START_TITLE: str = "Engine failed to start"
+pub const ONBOARDING_FAIL_START_DETAIL: str = "Read the service log on {host}:"
+pub const ONBOARDING_TRY_AGAIN: str = "Try again"
+pub const ONBOARDING_HOST_LIVE_TITLE: str = "{host} is live"
+pub const ONBOARDING_HOST_LIVE_DETAIL: str = "Secrets on {host} are stored there; root on {host} can read them."
+pub const ONBOARDING_OPEN_HOST: str = "Open {host}"
+pub const ONBOARDING_DONE: str = "Done"
+pub const ONBOARDING_SSH_TITLE: str = "SSH"
+pub const ONBOARDING_ENABLE_SSH: str = "Enable SSH"
+pub const ONBOARDING_ENABLE_SSH_WHY: str = "Adds one Include line to ~/.ssh/config."
+pub const ONBOARDING_SSH_ENABLED: str = "Enabled"
+pub const ONBOARDING_SSH_TURN_OFF: str = "Turn off"
+pub const ONBOARDING_SSH_ABSENT: str = "Off"
+pub const ONBOARDING_SSH_MANUAL_TITLE: str = "Edit ~/.ssh/config"
+pub const ONBOARDING_SSH_MANUAL_WHY: str = "~/.ssh/config is a symlink. Add this line at the top:"
+pub const ONBOARDING_SSH_FALLBACK: str = "Command without enabling"
+pub const ONBOARDING_SSH_DETAILS: str = "SSH details"
+pub const ONBOARDING_CLI_TITLE: str = "Command line"
+pub const ONBOARDING_INSTALL_CLI: str = "Install CLI"
+pub const ONBOARDING_CLI_ABSENT: str = "Not linked"
+pub const ONBOARDING_CLI_WHY: str = "Links /opt/homebrew/bin/ravine to Ravine.app."
+pub const ONBOARDING_CLI_LINKED: str = "Linked at /opt/homebrew/bin/ravine"
+pub const ONBOARDING_CLI_REMOVE: str = "Remove link"
+pub const ONBOARDING_CLI_FILE_IN_WAY: str = "/opt/homebrew/bin/ravine already exists. Left untouched."
+
+pub const STRATA: [str; 5] = ["Model", "Tool", "File", "Host", "Report"]
+
+pub const KINDS_MODEL_CALL_LABEL: str = "Model"
+pub const KINDS_MODEL_CALL_STRATUM: i64 = 0
+pub const KINDS_TOOL_CALL_LABEL: str = "Tool"
+pub const KINDS_TOOL_CALL_STRATUM: i64 = 1
+pub const KINDS_FILE_CHANGE_LABEL: str = "File"
+pub const KINDS_FILE_CHANGE_STRATUM: i64 = 2
+pub const KINDS_HOST_REACHED_LABEL: str = "Host"
+pub const KINDS_HOST_REACHED_STRATUM: i64 = 3
+pub const KINDS_REPORT_LABEL: str = "Report"
+pub const KINDS_REPORT_STRATUM: i64 = 4
+pub const KINDS_CONTROL_LABEL: str = "Control"
+pub const KINDS_CONTROL_STRATUM: i64 = -1
+pub const KINDS_GAP_LABEL: str = "Gap"
+pub const KINDS_GAP_STRATUM: i64 = -1
+pub const KINDS_UNREADABLE_LABEL: str = "—"
+pub const KINDS_UNREADABLE_STRATUM: i64 = -1
+
+pub const EPISTEMIC_BADGES_REPORT: str = "UNVERIFIED REPORT"
+pub const EPISTEMIC_BADGES_GAP: str = "RECORD GAP"
+pub const EPISTEMIC_BADGES_UNREADABLE: str = "UNREADABLE LINE"
+pub const EPISTEMIC_BADGES_VERIFY_FAILED: str = "VERIFY FAILED"
+pub const EPISTEMIC_BADGES_NO_PLAIN_HOST: str = "NO PLAIN HOST"
+
+pub const SHORTCUTS_JUMP_TO: str = "⌘K"
+pub const SHORTCUTS_SECRETS: str = "⌘5"
+pub const SHORTCUTS_RECORD_LENS: str = "1"
+pub const SHORTCUTS_DIFF_LENS: str = "2"
+pub const SHORTCUTS_NETWORK_LENS: str = "3"
+pub const SHORTCUTS_TRAFFIC_LENS: str = "4"
+pub const SHORTCUTS_BOUNDARY: str = "B"
+pub const SHORTCUTS_TOGGLE_RECEIPT: str = "R"
+pub const SHORTCUTS_TAKE_CHECKPOINT: str = "T"
+pub const SHORTCUTS_FILTER: str = "F"
+pub const SHORTCUTS_JUMP_LATEST: str = "G"

@@ -1,0 +1,7 @@
+# Pinned Ravine fork of Blood (https://github.com/amontlabs/blood).
+# Updated by ui-blood/bump.sh <tag>.
+BLOOD_TOOLCHAIN_VERSION=0.0.22
+BLOOD_FORK_REPO=amontlabs/blood
+BLOOD_UPSTREAM_TAG=v0.0.22
+BLOOD_FORK_TAG=ravine-v0.0.22-r1
+BLOOD_FORK_COMMIT=282edccc2bf5eefef2ff7e9730d62da60562282c
