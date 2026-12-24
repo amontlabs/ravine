@@ -1,0 +1,12 @@
+{
+  "name": "OpenCode as a client of Ravine",
+  "what": "OpenCode is a first-class client of Ravine, installed as an OpenCode plugin or upstream integration where OpenCode supports it, and forked only if required. It reads computer state and boundary mode from Ravine on your Mac and connects to OpenCode sessions inside computers over Ravine's SSH entries, so you work across computers in OpenCode with Mac-side visual identity per computer and boundary mode.",
+  "needs": [
+    "agent-programs-reach-every-computer",
+    "engine-program-and-clients"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "OpenCode already splits its client from its remote agent process over SSH and supports plugins, so a first-class integration can bring Ravine's computers, asks and boundary state into a user's own OpenCode without maintaining a fork."
+  }
+}
