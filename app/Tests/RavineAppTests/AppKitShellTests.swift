@@ -1,0 +1,747 @@
+import AppKit
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+// The window of the app as AppKit has it: real views in real windows far from every screen, driven by
+// the events AppKit would send.
+
+/// The window of a test is not the key one of the Mac, and one that is not gets keys and first clicks
+/// otherwise.
+private final class KeyWindow: NSWindow {
+    var isKey = true
+    override var isKeyWindow: Bool { isKey }
+}
+
+/// A window over a fake engine, its stage, docks and panels plain views that say which they are.
+@MainActor
+private final class Shell {
+    let fleet: FleetHarness
+    let model: ShellModel
+    let controller: AppKitMainWindowController
+    var receipts: [ShellSlots.ReceiptCommand] = []
+
+    /// A view of a slot with a field in it.
+    final class Part: NSView {
+        let name: String
+        let field = NSTextField(string: "")
+
+        init(_ name: String) {
+            self.name = name
+            super.init(frame: .zero)
+            field.pinShell(in: self, insets: NSEdgeInsets(top: 60, left: 20, bottom: 60, right: 20))
+        }
+
+        required init?(coder: NSCoder) { nil }
+    }
+
+    init(computers: [String] = [], remotes: [String: RemotePlatform?] = [:]) async throws {
+        fleet = try FleetHarness(remotes: remotes)
+        model = ShellModel(fleet: fleet.fleet, shell: ShellState())
+        final class Late { weak var shell: Shell? }
+        let late = Late()
+        controller = AppKitMainWindowController(model, slots: ShellSlots(
+            overview: { Part("overview") }, workspace: { Part("computer \($0)") },
+            dock: { _, content in Part(content.traceName) },
+            panel: { panel in
+                let part = Part(panel.traceName)
+                return OverlayPanel(
+                    view: part, focus: part.field, title: panel.traceName, id: panel.accessibilityIdentifier, width: 400)
+            },
+            receipt: { command, _ in
+                late.shell?.receipts.append(command)
+                return true
+            }), window: KeyWindow(), autosaveName: nil)
+        late.shell = self
+        fleet.fleet.start()
+        try await fleet.settle(.local, fleet.localEngine, "this Mac live")
+        for name in computers {
+            try await fleet.run(.setUpComputer(name: name, networkMode: .limited), on: .local, fleet.localEngine)
+            try await fleet.run(.start(computer: id(name)), on: .local, fleet.localEngine)
+            fleet.localEngine.locked { fleet.localEngine.sshInfoByComputer[id(name)] = MultiHostFleetTests.sshInfo(name) }
+        }
+        window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1260, height: 760), display: false)
+        controller.fill(window)
+        try await shows("the stage") { self.root.stage != nil && self.root.topBar.overview.frame.width > 0 }
+    }
+
+    var window: NSWindow { controller.window! }
+    var root: AppKitRootView { controller.root! }
+    var topBar: AppKitTopBar { root.topBar }
+    var store: RavineStore { model.store }
+    var shell: ShellState { model.shell }
+    var engine: FakeEngine { fleet.localEngine }
+    func id(_ name: String) -> UInt64 { store.projection!.computers.first { $0.name == name }!.id }
+
+    /// Waits until the window, laid out as before each frame, shows what `condition` asks.
+    func shows(_ what: String, _ condition: @escaping () -> Bool) async throws {
+        try await waitUntil(what, timeout: .seconds(3)) {
+            self.window.layoutIfNeeded()
+            return condition()
+        }
+    }
+
+    func views<View: NSView>(_ type: View.Type, in root: NSView? = nil) -> [View] {
+        let root = root ?? self.root
+        return ((root as? View).map { [$0] } ?? []) + root.subviews.flatMap { views(type, in: $0) }
+    }
+
+    func text(in view: NSView) -> String {
+        views(NSTextField.self, in: view).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue).joined(separator: " ")
+    }
+
+    func button(_ words: String, in view: NSView? = nil) -> ShellButton? {
+        views(ShellButton.self, in: view).first { $0.accessibilityLabel() == words && !$0.isHiddenOrHasHiddenAncestor }
+    }
+
+    /// The view a click at `point` of `view` is sent to.
+    func hit(_ view: NSView, at point: NSPoint? = nil) -> NSView? {
+        let point = point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        return root.superview?.hitTest(view.convert(point, to: nil))
+    }
+
+    func key(_ code: UInt16, _ characters: String, _ modifiers: NSEvent.ModifierFlags = [], repeats: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: repeats, keyCode: code)!
+    }
+
+    func close() async {
+        window.close()
+        await fleet.cleanUp()
+    }
+}
+
+@Suite(.serialized) @MainActor struct AppKitShellTests {
+    // MARK: The overlay
+
+    @Test func nothingOpenIsNotThereForAClickAndClosingGivesTheKeyboardBack() async throws {
+        let s = try await Shell()
+        let overlay = s.root.overlay, middle = NSPoint(x: 600, y: 300)
+        #expect(overlay.hitTest(middle) == nil)
+        #expect(s.hit(s.root, at: middle)?.isDescendant(of: overlay) == false)
+
+        s.shell.open(.newComputer)
+        try await s.shows("the panel") { overlay.shown == .panel(.newComputer) && overlay.plate?.frame.width == 400 }
+        let field = try #require(s.views(Shell.Part.self, in: overlay).first).field
+        #expect(field.currentEditor() != nil, "the panel's field has the keyboard")
+        #expect(overlay.hitTest(NSPoint(x: 20, y: 700)) === overlay)
+        #expect(overlay.plate?.accessibilityIdentifier() == "ravine.panel.newComputer")
+        #expect(overlay.accessibilityIdentifier().isEmpty)
+
+        s.shell.close()
+        s.root.showOverlay()
+        // At once, not after a fade: no view is left for a click, nor for the keyboard.
+        #expect(overlay.hitTest(middle) == nil)
+        #expect(overlay.subviews.isEmpty)
+        #expect(s.window.firstResponder === s.window)
+        #expect(field.window == nil)
+        await s.close()
+    }
+
+    @Test func aClickBesideThePanelClosesItAndOneOnItDoesNot() async throws {
+        let s = try await Shell()
+        s.shell.open(.jumpTo)
+        try await s.shows("the panel") { s.root.overlay.plate?.frame.width == 400 }
+        let plate = try #require(s.root.overlay.plate)
+        func click(_ point: NSPoint) {
+            s.root.superview?.hitTest(point)?.mouseDown(with: NSEvent.mouseEvent(
+                with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: s.window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        click(plate.convert(NSPoint(x: 5, y: 5), to: nil))
+        #expect(s.shell.panel == .jumpTo)
+        click(NSPoint(x: 60, y: 300))
+        #expect(s.shell.overlay == .none)
+        await s.close()
+    }
+
+    @Test func onePanelTakesThePlaceOfAnother() async throws {
+        let s = try await Shell()
+        s.shell.open(.newComputer)
+        try await s.shows("the first") { s.root.overlay.shown == .panel(.newComputer) }
+        s.shell.open(.hosts)
+        try await s.shows("the second") { s.root.overlay.shown == .panel(.hosts) }
+        #expect(s.views(Shell.Part.self, in: s.root.overlay).map(\.name) == ["hosts"])
+        #expect(s.root.overlay.subviews.count == 1)
+        await s.close()
+    }
+
+    // MARK: The top bar
+
+    @Test(arguments: [1400.0, 1000])
+    func everyControlOfTheTopBarTakesItsOwnClicks(width: CGFloat) async throws {
+        let s = try await Shell(computers: ["api", "web"])
+        s.window.setContentSize(NSSize(width: width, height: 700))
+        _ = try #require(s.engine.requestLink(s.id("web")))
+        #expect(Set(s.topBar.controls.map { $0.accessibilityIdentifier() }) == [
+            "ravine.topBar.overview", "ravine.topBar.switcher", "ravine.topBar.waiting", "ravine.topBar.sshCopy",
+            "ravine.topBar.jumpTo", "ravine.topBar.secrets", "ravine.topBar.newComputer",
+        ])
+        #expect(s.topBar.accessibilityIdentifier() == "ravine.topBar")
+
+        func shown() -> [String] { s.topBar.controls.filter { !$0.isHidden }.map { $0.accessibilityIdentifier() } }
+        func checkClicks() {
+            var last: CGFloat = 0
+            for control in s.topBar.controls.filter({ !$0.isHidden }).sorted(by: { $0.frame.minX < $1.frame.minX }) {
+                #expect(control.frame.minX >= last, "\(control.accessibilityIdentifier()) covers the one before it")
+                last = control.frame.maxX
+                for x in [2, control.bounds.midX, control.bounds.maxX - 2] {
+                    #expect(s.hit(control, at: NSPoint(x: x, y: control.bounds.midY)) === control, "\(control.accessibilityIdentifier())")
+                }
+            }
+            #expect(last <= s.topBar.bounds.maxX)
+        }
+        try await s.shows("Overview's controls") { shown().contains("ravine.topBar.newComputer") && s.topBar.bounds.width == width }
+        #expect(Set(shown()) == ["ravine.topBar.overview", "ravine.topBar.newComputer", "ravine.topBar.jumpTo", "ravine.topBar.secrets"])
+        checkClicks()
+
+        s.store.openComputer(s.id("api"))
+        try await s.shows("a computer's controls") { shown().contains("ravine.topBar.waiting") && shown().contains("ravine.topBar.sshCopy") }
+        #expect(!shown().contains("ravine.topBar.newComputer"))
+        #expect(s.topBar.switcher.accessibilityValue() as? String == "api")
+        #expect(s.topBar.waiting.accessibilityLabel() == "1 other computer needs you")
+        checkClicks()
+
+        // Between two controls is the bar, which a drag moves the window by.
+        let gap = NSPoint(x: (s.topBar.ssh.frame.maxX + s.topBar.jumpTo.frame.minX) / 2, y: 20)
+        #expect(s.hit(s.topBar, at: gap) === s.topBar)
+        await s.close()
+    }
+
+    @Test func theTrafficLightsAreCenteredOnTheBarAndLeaveItsControlsAlone() async throws {
+        let s = try await Shell()
+        #expect(s.topBar.bounds.height == 40)
+        #expect(s.window.titlebarAccessoryViewControllers.isEmpty)
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            let light = try #require(s.window.standardWindowButton(button))
+            let frame = s.topBar.convert(light.bounds, from: light)
+            #expect(frame.midY == 20)
+            #expect(frame.maxX < s.topBar.overview.frame.minX)
+        }
+        await s.close()
+    }
+
+    @Test func theTopBarOpensWhatItsControlsName() async throws {
+        let s = try await Shell(computers: ["api"])
+        s.topBar.newComputer.performClick(nil)
+        #expect(s.shell.panel == .newComputer)
+        s.topBar.jumpTo.performClick(nil)
+        #expect(s.shell.panel == .jumpTo)
+        s.shell.close()
+        s.topBar.secrets.performClick(nil)
+        try await s.shows("the secrets") { s.root.dock?.content.isSecrets == true && s.topBar.secrets.isOn }
+        s.store.openComputer(s.id("api"))
+        s.topBar.switcher.performClick(nil)
+        #expect(s.shell.showsSwitcher)
+        s.topBar.overview.performClick(nil)
+        #expect(s.shell.overlay == .none && s.store.activeView == .overview)
+        await s.close()
+    }
+
+    // MARK: Keys
+
+    @Test func escapeUnwindsOneThingAtATimeAlsoFromAField() async throws {
+        let s = try await Shell(computers: ["api"])
+        s.shell.toggleSecrets(for: .overview)
+        s.shell.open(.jumpTo)
+        try await s.shows("the panel over the dock") { s.root.overlay.plate != nil && s.root.dock != nil }
+        #expect(s.window.firstResponder is NSTextView, "the panel's field has the keyboard")
+        s.window.orderFrontRegardless()
+        s.window.sendEvent(s.key(53, "\u{1b}"))
+        #expect(s.shell.overlay == .none)
+        #expect(s.shell.dock(for: .overview) != nil)
+        try await s.shows("no panel") { s.root.overlay.plate == nil }
+        #expect(s.window.firstResponder === s.window)
+        s.window.sendEvent(s.key(53, "\u{1b}"))
+        #expect(s.shell.dock(for: .overview) == nil)
+        try await s.shows("no dock") { s.root.dock == nil }
+        await s.close()
+    }
+
+    /// The digits are signs on AZERTY: the place of the key counts, not what it types.
+    @Test func theRowOfDigitsPicksALensOnAnyKeyboard() async throws {
+        let s = try await Shell(computers: ["api"])
+        let id = s.id("api")
+        s.store.openComputer(id)
+        try await s.shows("the computer") { s.views(Shell.Part.self).map(\.name) == ["computer \(id)"] }
+        for (code, typed, lens) in [(19, "é", ComputerLens.diff), (20, "\"", .network), (21, "'", .traffic), (18, "&", .record)] {
+            s.window.sendEvent(s.key(UInt16(code), typed))
+            #expect(s.store.lens(of: id) == lens)
+        }
+        s.window.sendEvent(s.key(19, "2", .command))
+        #expect(s.store.lens(of: id) == .record, "a digit with Command is a menu's")
+        s.shell.open(.jumpTo)
+        s.window.sendEvent(s.key(19, "2"))
+        #expect(s.store.lens(of: id) == .record, "a panel is open")
+        await s.close()
+    }
+
+    @Test func commandReturnConfirmsAndTheReceiptKeysReachTheStage() async throws {
+        let s = try await Shell(computers: ["api"])
+        let id = s.id("api")
+        s.store.openComputer(id)
+        s.shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: s.store.projection?.history))
+        try await s.shows("the question") { s.button("Stop") != nil && s.text(in: s.root).contains("Stop api?") }
+        #expect(s.root.performKeyEquivalent(with: s.key(36, "\r", .command)))
+        #expect(s.shell.pendingConfirmation == nil)
+        #expect(s.store.actions[.computer(id)]?.kind == .stop)
+        try await s.shows("no question") { s.button("Stop") == nil }
+
+        #expect(s.root.performKeyEquivalent(with: s.key(8, "C", [.command, .shift])))
+        #expect(s.root.performKeyEquivalent(with: s.key(14, "E", [.command, .shift])))
+        #expect(s.receipts == [.copy, .export])
+        let field = try #require(s.views(Shell.Part.self).first).field
+        s.window.makeFirstResponder(field)
+        #expect(!s.root.performKeyEquivalent(with: s.key(8, "C", [.command, .shift])), "a field keeps its keys")
+        await s.close()
+    }
+
+    @Test func aHeldKeyMovesAndTypesButActsOnce() async throws {
+        let s = try await Shell()
+        let keys = AppKitKeyboardFocusTracker.shared
+        func passes(_ code: UInt16, _ typed: String, _ modifiers: NSEvent.ModifierFlags = [], repeats: Bool = true) -> Bool {
+            keys.passes(KeyRepeat.Press(s.key(code, typed, modifiers, repeats: repeats)), in: s.window)
+        }
+        #expect(passes(15, "r", repeats: false) && !passes(15, "r"))
+        #expect(!passes(36, "\r") && !passes(53, "\u{1b}") && !passes(40, "k", .command))
+        #expect(passes(125, "\u{F701}"), "an arrow moves for as long as it is held")
+        #expect(keys.isKeyboardNavigating)
+        #expect(keys.passes(nil, in: s.window) && !keys.isKeyboardNavigating, "a press of the mouse")
+
+        s.shell.open(.jumpTo)
+        try await s.shows("the field") { s.window.firstResponder is NSTextView }
+        #expect(passes(15, "r") && passes(51, "\u{7f}"))
+        #expect(!passes(36, "\r"))
+        await s.close()
+    }
+
+    // MARK: The window
+
+    @Test func aClosedWindowHoldsNothingAndOpensAgainAsItWas() async throws {
+        let s = try await Shell(computers: ["api"])
+        s.shell.toggleSecrets(for: .overview)
+        s.shell.open(.jumpTo)
+        try await s.shows("the panel and the dock") { s.root.overlay.plate != nil && s.root.dock != nil }
+        weak let before = s.controller.root
+        autoreleasepool { s.window.close() }
+        try await waitUntil("the content is gone") { before == nil }
+        #expect(s.controller.root == nil && RavineMainWindow.current !== s.window)
+        #expect(s.shell.panel == .jumpTo && s.shell.dock(for: .overview) != nil)
+
+        s.controller.fill(s.window)
+        try await s.shows("both again") { s.root.overlay.shown == .panel(.jumpTo) && s.root.dock != nil && s.root.stage != nil }
+        let panel = try #require(s.views(Shell.Part.self, in: s.root.overlay).first)
+        #expect(panel.field.currentEditor() != nil, "the panel has the keyboard again")
+        await s.close()
+    }
+
+    @Test func theDockSitsBesideOverviewAndUnderTheSpineOfAComputer() async throws {
+        let s = try await Shell(computers: ["api"])
+        let id = s.id("api")
+        s.shell.toggleSecrets(for: .overview)
+        try await s.shows("the secrets") { s.root.dock?.view.frame.width == 360 }
+        var dock = try #require(s.root.dock?.view), stage = try #require(s.root.stage)
+        #expect(dock.accessibilityIdentifier() == "ravine.dock.secrets")
+        #expect(dock.frame.height == stage.frame.height && stage.frame.width == 1260)
+        #expect(stage.additionalSafeAreaInsets.right == 360)
+
+        s.store.openComputer(id)
+        try await s.shows("no dock") { s.root.dock == nil && s.views(Shell.Part.self).map(\.name) == ["computer \(id)"] }
+        #expect(s.root.stage?.additionalSafeAreaInsets.right == 0)
+        s.shell.openBoundary(for: id)
+        try await s.shows("the boundary") {
+            s.root.dock?.view.accessibilityIdentifier() == "ravine.dock.boundary" && s.root.dock?.view.frame.width == 360
+        }
+        dock = try #require(s.root.dock?.view)
+        stage = try #require(s.root.stage)
+        #expect(stage.frame.height - dock.frame.height == 58)
+
+        let field = try #require(dock as? Shell.Part).field
+        s.window.makeFirstResponder(field)
+        s.shell.closeDock(for: .computer(id))
+        s.root.showDock()
+        #expect(field.window == nil && field.currentEditor() == nil)
+        #expect(s.window.firstResponder === s.window || s.window.firstResponder === s.root)
+        await s.close()
+    }
+
+    // MARK: Strips
+
+    @Test func damageToTheRecordKeepsACarmineRowThatLeadsToTheLine() async throws {
+        let s = try await Shell(computers: ["api"])
+        let id = s.id("api")
+        s.store.openComputer(id)
+        #expect(HealthRow.rows(s.model).isEmpty)
+        s.store.feed(id).settleVerify(.success(Wire.decode(
+            RecordVerify.self, ["ok": false, "checked_lines": 16, "first_bad_seq": 9] as [String: Any])))
+        try await s.shows("the strip") { s.text(in: s.root).contains("Record damaged at line 9") }
+        #expect(HealthRow.rows(s.model).map(\.tone) == [.bad])
+        s.store.selectLens(.traffic, computer: id)
+        s.button("Show")?.performClick(nil)
+        #expect(s.store.lens(of: id) == .record)
+        #expect(s.shell.consumeRecordNavigation(for: id)?.action == .jump(9))
+
+        s.engine.pauseForDisk(id, .diskFull)
+        try await s.shows("why it is paused") { s.text(in: s.root).contains("api was paused: this Mac's disk was full.") }
+        s.views(ShellButton.self, in: s.views(HealthStrip.self)[0]).first { $0.accessibilityLabel() == "Resume" }?.performClick(nil)
+        #expect(s.store.actions[.computer(id)]?.kind == .resume)
+
+        s.engine.crash()
+        try await s.shows("the lost connection") { s.button("Reconnect now") != nil && HealthRow.rows(s.model).count > 1 }
+        #expect(HealthRow.rows(s.model).first?.act == .reconnect)
+        await s.close()
+    }
+
+    @Test func whatWaitsTakesAClickOnceItStoodStill() async throws {
+        let s = try await Shell(computers: ["api"])
+        let id = s.id("api")
+        let link = try #require(s.engine.requestLink(id))
+        _ = s.engine.holdRequest(id, host: "registry.npmjs.org", path: "/left-pad")
+        let strip = try #require(s.views(WaitingStrip.self).first)
+        try await s.shows("both") {
+            s.button("Deny", in: strip) != nil && s.views(ShellButton.self, in: strip).contains { $0.accessibilityIdentifier() == "ask.1.deny" }
+        }
+        func deny() -> ShellButton { s.views(ShellButton.self, in: strip).first { $0.accessibilityIdentifier() == "ask.1.deny" }! }
+        #expect(s.text(in: strip).contains("registry.npmjs.org"))
+        #expect(s.hit(deny())?.isDescendant(of: deny()) != true, "it has only just come")
+        try await s.shows("a click taken") { s.hit(deny()) === deny() }
+
+        // The link above it goes: the row moves up, and what was aimed at the link lands on nothing.
+        let before = deny().convert(NSPoint.zero, to: s.root).y
+        _ = try s.engine.locked { try s.engine.resolveLink(link, .denied) }
+        try await s.shows("the row moved") { deny().convert(NSPoint.zero, to: s.root).y < before }
+        #expect(s.hit(deny())?.isDescendant(of: deny()) != true)
+        // The keyboard and VoiceOver do not wait.
+        deny().performClick(nil)
+        #expect(s.store.actions[.askLine(computer: id, line: 1)]?.kind == .answerAsk)
+        await s.close()
+    }
+
+    @Test func threeWaitUntilTheRestIsAskedFor() async throws {
+        let s = try await Shell(computers: ["api"])
+        for n in 0..<5 { _ = s.engine.holdRequest(s.id("api"), host: "example.com", path: "/" + String(repeating: "x", count: n)) }
+        let strip = try #require(s.views(WaitingStrip.self).first)
+        try await s.shows("three and the rest") { s.button("2 more waiting", in: strip) != nil }
+        #expect(s.views(StandingControls.self, in: strip).count == 3)
+        s.button("2 more waiting", in: strip)?.performClick(nil)
+        try await s.shows("all") { s.views(StandingControls.self, in: strip).count == 5 && s.button("Show fewer", in: strip) != nil }
+        #expect(strip.frame.height <= (s.root.bounds.height / 3).rounded() + 28)
+        await s.close()
+    }
+
+    // MARK: Notices, the switcher, the servers
+
+    @Test func onlyTheNoticesTakeAClick() async throws {
+        let s = try await Shell()
+        let toasts = try #require(s.views(Toasts.self).first)
+        #expect(toasts.accessibilityIdentifier() == "ravine.toast.overlay")
+        s.store.recipeFailed(computer: "web", recipe: "dev", "No disk.")
+        try await s.shows("the notice") { s.text(in: toasts).contains("No disk.") && toasts.frame.height > 40 }
+        let message = try #require(s.views(NSTextField.self, in: toasts).first { $0.stringValue.contains("No disk.") })
+        #expect(message.isSelectable)
+        #expect(s.hit(toasts, at: NSPoint(x: 3, y: 3))?.isDescendant(of: toasts) == false, "beside it is the stage")
+        let close = try #require(s.button("Close", in: toasts))
+        #expect(s.hit(close) === close)
+        close.performClick(nil)
+        try await s.shows("no notice") { s.views(ShellPlate.self, in: toasts).isEmpty }
+        await s.close()
+    }
+
+    @Test func theSwitcherListsWhoNeedsYouFirstAndFollowsTheArrows() async throws {
+        let s = try await Shell(computers: ["api", "web", "db"])
+        s.store.openComputer(s.id("api"))
+        _ = s.engine.holdRequest(s.id("db"), host: "example.com")
+        s.shell.openSwitcher()
+        try await s.shows("the list") { (s.root.overlay.plate?.frame.height ?? 0) > 100 }
+        let list = try #require(s.views(Switcher.self).first)
+        #expect(s.root.overlay.plate?.accessibilityIdentifier() == "ravine.switcher.list")
+        #expect(s.window.firstResponder === list)
+        try await s.shows("the held request") { s.views(ShellButton.self, in: list).first?.accessibilityLabel()?.hasPrefix("db") == true }
+        #expect(s.views(ShellButton.self, in: list).map { $0.accessibilityLabel()!.prefix(3) } == ["db,", "api", "web", "New"])
+        #expect(s.views(ShellButton.self, in: list)[0].accessibilityLabel()?.contains("1 held request") == true)
+        #expect(s.root.overlay.plate!.frame.minX == s.topBar.switcher.frame.minX)
+
+        #expect(list.cursor == .computer(s.id("api")))
+        s.window.sendEvent(s.key(125, "\u{F701}"))
+        #expect(list.cursor == .computer(s.id("web")))
+        s.window.sendEvent(s.key(36, "\r"))
+        #expect(s.store.activeView == .computer(s.id("web")) && s.shell.overlay == .none)
+        await s.close()
+    }
+
+    @Test func theServersShowOnceThereIsOne() async throws {
+        let alone = try await Shell()
+        #expect(alone.views(HostSidebar.self).first?.isHidden == true)
+        await alone.close()
+
+        let s = try await Shell(computers: ["api"], remotes: ["devbox": .linux])
+        try await s.shows("the servers") { s.views(HostSidebar.self).first?.frame.width == 208 && s.button("This Mac, Live") != nil }
+        let sidebar = try #require(s.views(HostSidebar.self).first)
+        #expect(!sidebar.isHidden && sidebar.accessibilityIdentifier() == "ravine.hosts.sidebar")
+        #expect(s.root.stage?.superview?.frame.minX == 208)
+        let manage = try #require(s.views(ShellButton.self, in: sidebar).first { $0.accessibilityIdentifier() == "ravine.hosts.sidebar.manage" })
+        manage.performClick(nil)
+        #expect(s.shell.panel == .hosts)
+        s.views(ShellButton.self, in: sidebar).first { $0.accessibilityLabel()?.hasPrefix("devbox") == true }?.performClick(nil)
+        #expect(s.model.host == .remote("devbox"))
+        await s.close()
+    }
+
+    // MARK: The menus
+
+    @Test func theMenusHoldEveryCommandAndItsKey() async throws {
+        let s = try await Shell(computers: ["api", "web", "db", "ci"])
+        var quits: [QuitBehavior?] = [], shown = 0
+        let menu = MainMenu(s.model, app: MainMenu.App(
+            showWindow: { shown += 1 }, quit: { quits.append($0) }, showSettings: {}, windowWidth: { 1260 }, isWindowShown: { true }))
+        #expect(menu.menu.items.map(\.title) == ["Ravine", "File", "Edit", "View", "Go", "Window"])
+        func items(_ title: String) -> [NSMenuItem] {
+            menu.menu.items.first { $0.title == title }!.submenu!.items.filter { !$0.isSeparatorItem }
+        }
+        func keys(_ title: String) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: items(title).filter { !$0.keyEquivalent.isEmpty }.map { item in
+                let extra = item.keyEquivalentModifierMask.subtracting(.command)
+                return (item.title, (extra.contains(.option) ? "⌥" : "") + (extra.contains(.shift) ? "⇧" : "") + item.keyEquivalent)
+            })
+        }
+        #expect(keys("Ravine")["Quit Ravine"] == "q" && items("Ravine").last?.keyEquivalentModifierMask == [.command, .option])
+        #expect(keys("File") == ["New Computer…": "n", "Close": "w"])
+        #expect(items("File").contains { $0.title == "Servers…" })
+        #expect(keys("Edit") == ["Undo": "z", "Redo": "⇧z", "Cut": "x", "Copy": "c", "Paste": "v", "Select All": "a"])
+        #expect(items("Edit").allSatisfy { $0.target == nil }, "the field that has the keyboard answers them")
+        #expect(keys("View")["Toggle Inspector"] == "i")
+        #expect(items("View").first { $0.title == "Appearance" }?.submenu?.items.map(\.title) == ["System", "Dark", "Light"])
+        #expect(keys("Go") == [
+            "Overview": "1", "api": "2", "web": "3", "db": "4", "ci": "6", "Secrets": "5", "Jump To…": "k", "Reconnect Now": "r",
+        ])
+
+        // A computer made since the menu was opened last is found by its key.
+        try await s.fleet.run(.setUpComputer(name: "new", networkMode: .limited), on: .local, s.engine)
+        #expect(menu.menu.performKeyEquivalent(with: s.key(26, "7", .command)))
+        #expect(s.store.activeView == .computer(s.id("new")))
+        #expect(shown == 1)
+        #expect(menu.menu.performKeyEquivalent(with: s.key(12, "q", [.command, .option])))
+        #expect(quits.count == 1 && quits[0] != nil)
+        let reconnect = try #require(items("Go").last)
+        #expect(!menu.validateMenuItem(reconnect), "there is nothing to reconnect")
+        await s.close()
+    }
+
+    // MARK: The menu bar
+
+    @Test func theDeckHoldsNothingOnceItIsClosed() async throws {
+        let s = try await Shell(computers: ["api"])
+        weak var last: Deck?
+        var opened = 0
+        let panel = DeckPanel { close in
+            opened += 1
+            let deck = Deck(s.model, showWindow: { close() }, quit: {})
+            last = deck
+            return deck
+        }
+        #expect(panel.contentView == nil && opened == 0)
+        let item = NSRect(x: -20_000, y: -20_000, width: 30, height: 24)
+        autoreleasepool { panel.toggle(under: item) }
+        try await waitUntil("the deck lists the computer") {
+            panel.layoutIfNeeded()
+            return last.map { s.text(in: $0).contains("Connected") && s.button("Pause api", in: $0) != nil } ?? false
+        }
+        #expect(last?.accessibilityIdentifier() == "ravine.menuBar.deck")
+        #expect(panel.styleMask.contains(.nonactivatingPanel) && panel.frame.width == 340 && panel.frame.maxY == item.minY - 4)
+
+        // It grows down with what it shows.
+        let height = panel.frame.height
+        _ = s.engine.requestLink(s.id("api"))
+        try await waitUntil("the link, by the panel's own frames") {
+            last.map { s.button("Open in browser", in: $0) != nil } == true && panel.frame.height > height + 60
+        }
+        #expect(panel.frame.maxY == item.minY - 4)
+
+        autoreleasepool { panel.toggle(under: item) }
+        #expect(!panel.isVisible && panel.contentView == nil)
+        try await waitUntil("nothing of it is left") { last == nil }
+        autoreleasepool { panel.toggle(under: item) }
+        #expect(opened == 2)
+        panel.close()
+        await s.close()
+    }
+
+    // MARK: The tracer
+
+    private func traced(_ body: @MainActor (Shell, AppKitTracer, AppTracer, _ lines: @MainActor () -> String) async throws -> Void) async throws {
+        var lines: [String] = []
+        let trace = AppTracer(
+            config: TracerConfig(enabled: true, categories: .all, enableValidation: true, enableStepCapture: true, ringBufferCapacity: 512),
+            sink: { lines.append($0) })
+        let tracer = AppKitTracer.shared
+        tracer.install(tracer: trace, answersSignal: false)
+        // The window of a test is not on screen, nor its process the active one.
+        (tracer.windowIsShown, tracer.appIsActive, tracer.secureInputIsOn) = ({ _ in true }, { false }, { false })
+        defer {
+            tracer.uninstall()
+            (tracer.windowIsShown, tracer.appIsActive) = ({ $0.isVisible }, { NSApp?.isActive ?? false })
+        }
+        let s = try await Shell(computers: ["api", "web"])
+        try await body(s, tracer, trace, { lines.joined() })
+        await s.close()
+    }
+
+    private func settled(_ s: Shell) async throws {
+        try await s.shows("the change rests") { s.root.overlay.shown == s.shell.overlay }
+        try await Task.sleep(for: AppKitTracer.settleDelay + .milliseconds(80))
+    }
+
+    @Test func aWholeVisitOfTheWindowBreaksNoRule() async throws {
+        try await traced { s, tracer, trace, _ in
+            @MainActor func clickEveryControl() {
+                for control in s.topBar.controls where !control.isHidden {
+                    tracer.check(trigger: "mouseDown", click: control.convert(NSPoint(x: control.bounds.midX, y: 13), to: nil))
+                }
+            }
+            clickEveryControl()
+            for panel in [ShellPanel.newComputer, .jumpTo, .hosts] {
+                s.shell.open(panel)
+                try await settled(s)
+                s.window.sendEvent(s.key(53, "\u{1b}"))
+                try await settled(s)
+                clickEveryControl()
+            }
+            s.store.openComputer(s.id("api"))
+            s.shell.openSwitcher()
+            try await settled(s)
+            s.shell.closeSwitcher()
+            s.shell.openBoundary(for: s.id("api"))
+            try await settled(s)
+            s.shell.toggleSecrets(for: .computer(s.id("api")))
+            try await settled(s)
+            s.store.showOverview()
+            try await settled(s)
+            clickEveryControl()
+            #expect(trace.eventCount > 20)
+            #expect(trace.failures.isEmpty, "\(trace.failures)")
+        }
+    }
+
+    /// A view that says it is hidden while it has the keyboard, as a broken window would have it.
+    private final class Lost: NSView {
+        override var acceptsFirstResponder: Bool { true }
+        override var isHiddenOrHasHiddenAncestor: Bool { true }
+    }
+
+    @Test func eachBrokenRuleIsCaughtAndNamed() async throws {
+        try await traced { s, tracer, trace, _ in
+            @MainActor func caught(_ act: @MainActor () -> Void) -> [TraceFailureKind] {
+                trace.reset()
+                act()
+                defer { trace.reset() }
+                return trace.failures.map(\.kind)
+            }
+            let part = Shell.Part("left")
+            s.root.overlay.show(.panel(.jumpTo), OverlayPanel(view: part, title: "left", id: "left", width: 400))
+            #expect(caught { tracer.check(trigger: "settle") } == [.panelLifecycleMismatch])
+            #expect(caught { tracer.check(trigger: "mouseDown", click: NSPoint(x: 60, y: 300)) } == [.staleOverlayHit])
+            #expect(caught { tracer.noteBackdropClick() } == [.staleOverlayHit])
+            s.root.overlay.hide()
+            #expect(caught { tracer.check(trigger: "settle") } == [])
+
+            let cover = NSView(frame: s.topBar.bounds)
+            s.topBar.addSubview(cover)
+            let secrets = s.topBar.secrets
+            let point = secrets.convert(NSPoint(x: secrets.bounds.midX, y: secrets.bounds.midY), to: nil)
+            #expect(caught { tracer.check(trigger: "mouseDown", click: point) } == [.topBarClickIntercepted])
+            cover.removeFromSuperview()
+            #expect(caught { tracer.check(trigger: "mouseDown", click: point) } == [])
+
+            let lost = Lost()
+            s.root.addSubview(lost)
+            #expect(caught { s.window.makeFirstResponder(lost); tracer.check(trigger: "settle") } == [.orphanedFirstResponder])
+            lost.leaveShell()
+
+            tracer.appIsActive = { true }
+            (s.window as? KeyWindow)?.isKey = false
+            #expect(caught {
+                tracer.noteEscape(before: .switcher, after: .none)
+                tracer.check(trigger: "settle")
+            } == [.keyWindowLost])
+            tracer.appIsActive = { false }
+
+            let secret = NSSecureTextField(string: "")
+            secret.frame = NSRect(x: 0, y: 200, width: 100, height: 22)
+            s.root.addSubview(secret)
+            s.window.makeFirstResponder(secret)
+            #expect(caught { tracer.check(trigger: "settle") } == [])
+            #expect(caught { trace.setSecretFieldActive(false); tracer.check(trigger: "settle") } == [.secretRedactionViolation])
+            secret.leaveShell()
+
+            s.shell.toggleSecrets(for: .overview)
+            try await s.shows("the dock") { s.root.dock != nil }
+            s.shell.closeDock(for: .overview)
+            #expect(caught { tracer.check(trigger: "settle") } == [.assertion])
+        }
+    }
+
+    @Test func aSecretNeverReachesTheTrace() async throws {
+        try await traced { s, tracer, trace, lines in
+            let secret = NSSecureTextField(string: "")
+            secret.frame = NSRect(x: 0, y: 200, width: 300, height: 22)
+            s.root.addSubview(secret)
+            s.window.makeFirstResponder(secret)
+            #expect(trace.isSecretFieldActive)
+            secret.currentEditor()?.insertText("hunter2-hunter2")
+            for typed in ["h", "u", "n"] { tracer.observe(s.key(4, typed)) }
+            tracer.observe(s.key(49, " ", .shift))
+            tracer.observe(s.key(48, "\t", .shift))
+            tracer.dumpOnSignal()
+            let all = lines()
+            #expect(!all.contains("hunter2"))
+            #expect(all.components(separatedBy: "input.secretInput").count - 1 <= 2, "once as an event, once in the dump's ring")
+            #expect(!all.contains("\"printable\"") && !all.contains("\"space\""))
+            #expect(all.contains("\"keyName\":\"tab\"") && !all.contains("shift"))
+            // The editor is as wide as what is typed: neither it nor its frame is told.
+            let tree = AppKitTracer.tree(s.root, most: 10_000)
+            let at = try #require(tree.firstIndex { $0.contains("NSSecureTextField ") })
+            #expect(tree.count == at + 1 || !tree[at + 1].hasPrefix("\(Int(tree[at].prefix { $0 != " " })! + 1) "))
+            #expect(AppKitTracer.describe(s.window.firstResponder).contains("frame=<redacted>"))
+
+            secret.leaveShell()
+            #expect(!trace.isSecretFieldActive)
+            tracer.observe(s.key(4, "h"))
+            #expect(lines().contains("\"keyName\":\"printable\""))
+        }
+    }
+
+    @Test func aDumpHoldsTheWindowTheShellAndTheTopBar() async throws {
+        try await traced { s, tracer, trace, lines in
+            s.shell.open(.jumpTo)
+            try await settled(s)
+            let before = lines().count
+            tracer.dumpOnSignal()
+            let dump = String(lines().dropFirst(before))
+            for part in ["sigusr1", "viewTree.00", "\"panel\":\"jumpTo\"", "\"mountedPanels\":\"jumpTo\"", "firstResponder"] {
+                #expect(dump.contains(part), "\(part)")
+            }
+            for control in s.topBar.controls where !control.isHidden { #expect(dump.contains("\(control.accessibilityIdentifier()) ")) }
+            let once = lines().count
+            tracer.dumpOnSignal()
+            #expect(lines().count == once, "at most one a second")
+        }
+    }
+
+    @Test func offTheTracerAddsNothingAndOnItGivesTheSignalBack() {
+        func handler() -> Int {
+            var now = sigaction()
+            sigaction(SIGUSR1, nil, &now)
+            return unsafeBitCast(now.__sigaction_u.__sa_handler, to: Int.self)
+        }
+        let before = handler(), tracer = AppKitTracer()
+        tracer.install(tracer: AppTracer(config: .disabled))
+        #expect(!tracer.isInstalled && handler() == before)
+        tracer.install(tracer: AppTracer(config: .debug))
+        #expect(tracer.isInstalled && handler() == unsafeBitCast(SIG_IGN, to: Int.self))
+        tracer.uninstall()
+        #expect(!tracer.isInstalled && handler() == before)
+    }
+}

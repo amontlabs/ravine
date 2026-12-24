@@ -1,0 +1,560 @@
+import AppKit
+import RavineAppCore
+import RavineClient
+
+/// Every checkpoint, fork, restore and change of a computer or its boundary, the newest first, with what
+/// narrows them and a way to undo each one that can be undone.
+final class HistoryPane: Pane, NSTableViewDataSource, NSTableViewDelegate {
+    enum Row: Equatable {
+        case entry(HistoryEntry)
+        /// The heading over what the record holds of earlier histories of the engine.
+        case earlier
+
+        var id: String { if case .entry(let entry) = self { entry.id } else { "earlier" } }
+    }
+
+    /// Another entry is picked, or none.
+    var onSelect: (() -> Void)?
+    var onFold: (() -> Void)?
+    /// Shows the bar alone.
+    var isFolded = false { didSet { if isFolded != oldValue { fold() } } }
+    /// Whether it has the whole of Overview, whose switch then stands at the start of its bar.
+    var isWhole = false { didSet { if isWhole != oldValue { fold() } } }
+    var switchWidth: CGFloat = 0 { didSet { if switchWidth != oldValue { fold() } } }
+
+    let table = HistoryTable()
+    let search = OpticalField("Filter by kind, computer or text", id: "ravine.overview.history.search", compact: true, symbol: "magnifyingglass")
+    let filter = OpticalButton("Filter", symbol: "line.3.horizontal.decrease", style: .subtle, compact: true, id: "ravine.overview.history.filter")
+    let pills = Stack.row(spacing: 4)
+    let partial = OpticalBadge("May be incomplete", .attention, face: .sans)
+    let damaged = OpticalBadge("Record damaged", .alert, face: .sans, dot: true)
+    private(set) var rows: [Row] = []
+    private(set) var selected: HistoryEntry.ID?
+    /// The entry whose row asks whether to restore its checkpoint, and the restore sent from there.
+    private(set) var asking: HistoryEntry.ID? { didSet { if asking != oldValue { sent = nil } } }
+    private(set) var sent: Submission?
+    private(set) var empty: (state: HistoryEmptyState, view: EmptyStateView)?
+
+    private let store: RavineStore
+    private let shell: ShellState
+    private let bar = Pane()
+    private lazy var scroll = NSScrollView(over: table)
+    private let folds = [("chevron.down", "Fold History"), ("chevron.right", "Show History")].map { symbol, label in
+        OpticalButton(symbol: symbol, style: .subtle, compact: true, id: "ravine.overview.history.fold", label: label)
+    }
+    private let title = OpticalLabel("History", weight: .semibold)
+    private let count = OpticalLabel("", .ink3, face: .mono, size: 12)
+    private let summary = OpticalLabel("", .ink3, size: Plex.Size.small)
+    private let line = Stack.row(), rule = OpticalDivider()
+    private lazy var start = line.leadingAnchor.constraint(equalTo: bar.leadingAnchor)
+    private var next: [Row] = []
+    /// Since when the rows in view stand where they are.
+    private var standing = RowStanding(now: .now - RowStanding.wait)
+    private var isSyncing = false
+    /// The entry whose row has room for its question.
+    private var roomy: HistoryEntry.ID?
+
+    init(store: RavineStore, shell: ShellState) {
+        self.store = store
+        self.shell = shell
+        super.init(background: .e1)
+        frame.size = NSSize(width: 960, height: 320)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        for label in [title, count] { label.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        (folds + [title, count, damaged, partial, summary, spacer, pills, filter, search]).forEach(line.addArrangedSubview)
+        line.distribution = .fill
+        line.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(line)
+        bar.addSubview(rule)
+        let wide = search.widthAnchor.constraint(equalToConstant: 220)
+        // Without room for all of the bar the field narrows first, then pills go, then words are cut.
+        wide.priority = .init(50)
+        NSLayoutConstraint.activate([
+            start, line.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            line.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
+            wide, search.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+        ])
+        partial.toolTip = "History may be missing some entries"
+
+        let column = NSTableColumn(identifier: .init("entry"))
+        table.addTableColumn(column)
+        table.style = .plain
+        table.headerView = nil
+        table.rowSizeStyle = .custom
+        table.intercellSpacing = .zero
+        table.focusRingType = .none
+        table.allowsTypeSelect = false
+        table.backgroundColor = Paint.e1.color
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(openClicked)
+        table.setAccessibilityLabel("History")
+        table.setAccessibilityIdentifier("ravine.overview.history")
+        addSubview(scroll)
+        addSubview(bar)
+
+        for button in folds { button.onPress = { [weak self] in self?.onFold?() } }
+        filter.onPress = { [weak self] in
+            guard let self else { return }
+            MenuSurface.open(filters(), from: filter, label: "Filter History")
+        }
+        search.onChange = { [store] in store.historySearch = $0 }
+        search.onSubmit = { [weak self] in self?.openSelected() }
+        search.onArrow = { [weak self] in self?.move(by: $0) }
+        search.onDeleteWhenEmpty = { [weak self] in
+            if let self, let last = chips.last { remove(last) }
+        }
+        search.onEscape = { [weak self] in
+            self?.search.blur()
+            return true
+        }
+        fold()
+    }
+
+    // MARK: What it shows
+
+    /// The filters in force, as their pills show them.
+    private var chips: [HistoryFilterChip] {
+        HistoryDisplayKind.allCases.filter(store.historyDisplayKinds.contains).map(HistoryFilterChip.kind)
+            + store.historyComputers.sorted().map(HistoryFilterChip.computer)
+    }
+
+    override func update() {
+        let all = store.visibleHistory, chips = chips
+        let shown = HistoryQueryFilter.filter(
+            entries: all, displayKinds: store.historyDisplayKinds, computers: store.historyComputers, query: store.historySearch,
+            computerName: store.historyName)
+        let isFiltered = !chips.isEmpty || store.historyFilter != nil || !store.historySearch.allSatisfy(\.isWhitespace)
+
+        next = Self.rows(shown, in: store.projection?.history)
+        if let selected, !all.contains(where: { $0.id == selected }) { select(nil) }
+        // A restore that is done answers its question; one that failed is asked again, with why.
+        if OverviewInlineRestore.isAnswered(store.sent(sent)) || !all.contains(where: { $0.id == asking }) { asking = nil }
+
+        count.text = shown.count == all.count ? "\(all.count)" : "\(shown.count) of \(all.count)"
+        partial.isHidden = !store.historyIsPartial || hidesRows
+        damaged.isHidden = store.engineIntegrityFailure.map(\.couldNotCheck) ?? true
+        summary.text = all.first.map(said) ?? ""
+        search.text = store.historySearch
+        pills.sync(chips, make: { [store] chip in
+            let name = switch chip {
+            case .kind(let kind): kind.rawValue
+            case .computer(let id): store.historyName(id)
+            }
+            return OpticalPill(name, removeLabel: "Remove \(name)") { [weak self] in self?.remove(chip) }
+        }, update: { _, _ in })
+        pills.givesUpItsLast()
+        filter.title = chips.isEmpty ? "Filter" : "Filter · \(chips.count)"
+        filter.setAccessibilityLabel(filter.title)
+        say(shown.isEmpty ? HistoryEmptyState(reading: isReading, filtered: isFiltered, partial: store.historyIsPartial) : nil)
+        needsLayout = true
+    }
+
+    /// The entries of `history` come first: the first one that is not of it opens the earlier histories.
+    static func rows(_ entries: [HistoryEntry], in history: String?) -> [Row] {
+        let first = entries.firstIndex { $0.source != .liveEvent && !$0.id.hasPrefix("\(history ?? ""):") }
+        var rows = entries.map(Row.entry)
+        if let first { rows.insert(.earlier, at: first) }
+        return rows
+    }
+
+    private var isReading: Bool {
+        store.connectionState.isLive && (store.projection?.computers ?? []).contains { computer in
+            let record = store.recordsByComputer[computer.id]
+            return record?.value == nil && record?.error == nil && record?.unsupportedReason == nil
+        }
+    }
+
+    /// The newest entry in a line, for the bar of a folded History.
+    private func said(_ entry: HistoryEntry) -> String {
+        let time = entry.time.map { "last \(WorkbenchFormat.moment(ns: TimelineTime.ns($0)))" } ?? "recent"
+        return ([time] + [entry.computer.map(store.historyName), entry.title].compactMap { $0 }).joined(separator: " · ")
+    }
+
+    private func say(_ state: HistoryEmptyState?) {
+        guard state != empty?.state else { return }
+        empty?.view.removeFromSuperview()
+        empty = state.map { state in
+            let clears = state == .noMatch || state == .filteredPartial
+            let clear = OpticalButton("Clear filters", compact: true) { [weak self] in self?.clearFilters() }
+            return (state, EmptyStateView(state.text, isReading: state == .reading, action: clears ? clear : nil))
+        }
+        guard let view = empty?.view else { return }
+        view.frame = scroll.frame
+        addSubview(view, positioned: .below, relativeTo: bar)
+    }
+
+    private var hidesRows: Bool { isFolded && !isWhole }
+
+    private func fold() {
+        if hidesRows { search.blur() }
+        for view in [scroll, pills, filter, search] { view.isHidden = hidesRows }
+        folds[0].isHidden = isWhole || hidesRows
+        folds[1].isHidden = !hidesRows
+        title.isHidden = isWhole
+        summary.isHidden = !hidesRows
+        start.constant = isWhole ? switchWidth : 6
+        needsUpdateConstraints = true
+    }
+
+    override func layout() {
+        super.layout()
+        bar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: OverviewSplit.barHeight)
+        let list = NSRect(x: 0, y: bar.frame.maxY, width: bounds.width, height: max(0, bounds.height - bar.frame.maxY))
+        scroll.frame = list
+        empty?.view.frame = list
+        empty?.view.isHidden = scroll.isHidden
+        rule.frame = NSRect(x: 0, y: bar.bounds.maxY - 1 / pixelScale, width: bounds.width, height: 1 / pixelScale)
+        showRows()
+        // A Mac that always shows scroll bars takes the room of one from the rows.
+        table.sizeLastColumnToFit()
+    }
+
+    // MARK: Filters
+
+    private func filters() -> [MenuSurface.Item] {
+        let kinds = store.historyDisplayKinds, computers = store.historyComputers
+        return [.heading("Kind")] + HistoryDisplayKind.allCases.map { kind in
+            .init(id: "kind.\(kind.rawValue)", title: kind.rawValue, isChecked: kinds.contains(kind)) { [store] in
+                store.historyDisplayKinds.formSymmetricDifference([kind])
+            }
+        } + [.heading("Computer")] + store.historyFilterComputers.map { computer in
+            .init(
+                id: "computer.\(computer.id)", title: computer.name, detail: computer.state == nil ? "dropped" : nil,
+                isChecked: computers.contains(computer.id)
+            ) { [store] in store.historyComputers.formSymmetricDifference([computer.id]) }
+        }
+    }
+
+    private func remove(_ chip: HistoryFilterChip) {
+        switch chip {
+        case .kind(let kind): store.historyDisplayKinds.remove(kind)
+        case .computer(let id): store.historyComputers.remove(id)
+        }
+    }
+
+    func clearFilters() {
+        store.historyDisplayKinds = []
+        store.historyComputers = []
+        store.historySearch = ""
+        store.historyFilter = nil
+    }
+
+    // MARK: Rows
+
+    /// Puts the rows read last in the table. The newest stays in view while it is; once the person has
+    /// scrolled away, the rows in view stay where they are.
+    private func showRows() {
+        let isNew = next != rows
+        guard isNew || roomy != asking else { return }
+        let clip = scroll.contentView, y = clip.bounds.minY, top = table.row(at: NSPoint(x: 0, y: y))
+        let kept = rows.indices.contains(top) ? (id: rows[top].id, past: y - table.rect(ofRow: top).minY) : nil
+        rows = next
+        roomy = asking
+        syncing {
+            table.reloadData()
+            table.tile()
+            let at = y <= 4 ? nil : kept.flatMap { kept in rows.firstIndex { $0.id == kept.id } }
+            clip.scroll(to: NSPoint(x: 0, y: at.map { table.rect(ofRow: $0).minY + (kept?.past ?? 0) } ?? 0))
+            scroll.reflectScrolledClipView(clip)
+            table.selectRowIndexes(selectedIndex, byExtendingSelection: false)
+        }
+        if isNew { standing = RowStanding() }
+    }
+
+    /// Whether a press on a row was aimed at it: not a click in the moment after the rows moved. The
+    /// keyboard and VoiceOver act on the row they are on, wherever it moved.
+    fileprivate var takesPress: Bool { NSApp.currentEvent?.type != .leftMouseUp || standing.takesClicks() }
+
+    private var selectedIndex: IndexSet { IndexSet(rows.indices.filter { rows[$0].id == selected }) }
+
+    private func syncing(_ work: () -> Void) {
+        isSyncing = true
+        work()
+        isSyncing = false
+    }
+
+    /// The entry picked, also while a filter hides its row.
+    var selectedEntry: HistoryEntry? { selected.flatMap { id in store.visibleHistory.first { $0.id == id } } }
+
+    func select(_ id: HistoryEntry.ID?) {
+        guard id != selected else { return }
+        selected = id
+        syncing { table.selectRowIndexes(selectedIndex, byExtendingSelection: false) }
+        if table.selectedRow >= 0 { table.scrollRowToVisible(table.selectedRow) }
+        onSelect?()
+    }
+
+    /// Picks the entry `step` rows further down, held at both ends.
+    func move(by step: Int) {
+        let entries = rows.filter { $0 != .earlier }
+        guard let last = entries.indices.last else { return }
+        let at = entries.firstIndex { $0.id == selected }.map { min(max($0 + step, 0), last) }
+        select(entries[at ?? (step > 0 ? 0 : last)].id)
+    }
+
+    // MARK: Restoring
+
+    /// Asks in the entry's row whether to restore, or no longer asks.
+    func ask(_ id: HistoryEntry.ID?) {
+        asking = id
+        if let id { select(id) }
+        needsLayout = true
+        table.enumerateAvailableRowViews { row, _ in (row as? HistoryEntryRow)?.needsUpdateConstraints = true }
+    }
+
+    fileprivate func restore(_ revert: HistoryRevertAction, history: String) {
+        guard store.actions[revert.action.key] == nil else { return }
+        sent.record(store.submit(revert.action, history: history))
+        needsUpdateConstraints = true
+    }
+
+    /// Answers the question asked when its row is in view, since the row names what is restored, and else
+    /// brings it there. Whether there was one.
+    func answer() -> Bool {
+        let all = store.visibleHistory, shown = rows.compactMap { if case .entry(let entry) = $0 { entry } else { nil } }
+        let row = rows.firstIndex { $0.id == asking }
+        let isSeen = !scroll.isHidden && row.map { table.visibleRect.contains(table.rect(ofRow: $0)) } == true
+        switch OverviewInlineRestore.answer(asking, in: all, shown: shown, seen: isSeen ? asking : nil) {
+        case .nothing: return false
+        case .restore(let computer, _, let revert):
+            if store.connectionState.isLive, !store.computerIsHeld(computer) { restore(revert, history: revert.history) }
+        case .bringIntoSight:
+            if row == nil { clearFilters() }
+            if isFolded { onFold?() }
+            layoutSubtreeIfNeeded()
+            rows.firstIndex { $0.id == asking }.map(table.scrollRowToVisible)
+        }
+        return true
+    }
+
+    /// Opens the receipt that ends at the entry's checkpoint, or its line in the record.
+    func openSelected() { selectedEntry.map { HistoryRowOpen.open($0, in: store, shell: shell) } }
+
+    @objc private func openClicked() { if rows.indices.contains(table.clickedRow) { openSelected() } }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        rows[row].id == asking ? HistoryEntryRow.height + HistoryEntryRow.questionHeight : HistoryEntryRow.height
+    }
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? { nil }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { rows[row] != .earlier }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        guard case .entry(let entry) = rows[row] else { return HistoryHeading() }
+        let view = table.makeView(withIdentifier: HistoryEntryRow.reuse, owner: nil) as? HistoryEntryRow ?? HistoryEntryRow(self, store: store)
+        view.entry = entry
+        return view
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isSyncing else { return }
+        selected = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
+        onSelect?()
+    }
+}
+
+/// The keys of the list are Overview's, which moves through History and the timeline alike.
+final class HistoryTable: NSTableView {
+    override func keyDown(with event: NSEvent) { nextResponder?.keyDown(with: event) }
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool { responder is Pressable }
+}
+
+private final class HistoryHeading: NSTableRowView {
+    init() {
+        super.init(frame: .zero)
+        center(OpticalLabel.heading("Earlier histories of the engine"))
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        Paint.e2.color.setFill()
+        bounds.fill()
+    }
+}
+
+/// One entry: when, on which computer, of which kind, what changed and what undoes it.
+final class HistoryEntryRow: NSTableRowView {
+    static let reuse = NSUserInterfaceItemIdentifier("history.entry")
+    static let height: CGFloat = 30, questionHeight: CGFloat = 46
+
+    var entry: HistoryEntry? { didSet { if entry != oldValue { needsUpdateConstraints = true } } }
+    let undo = OpticalButton("Undo", style: .subtle, compact: true)
+    private(set) var isHovered = false { didSet { if isHovered != oldValue { needsDisplay = true } } }
+
+    private weak var pane: HistoryPane?
+    private let store: RavineStore
+    private let time = OpticalLabel("", .ink2, face: .mono, size: 12)
+    private let computer = OpticalLabel("", size: Plex.Size.small, weight: .medium)
+    private let kind = OpticalLabel()
+    private let title = OpticalLabel()
+    private let badge = OpticalBadge("", face: .sans)
+    private let question = OpticalLabel("", .ink2, size: Plex.Size.small, lines: 3)
+    let cancel = OpticalButton("Cancel", compact: true), restore = OpticalButton("Restore", style: .primary, compact: true)
+    private lazy var ask = Stack.row([question, cancel, restore])
+
+    init(_ pane: HistoryPane, store: RavineStore) {
+        self.pane = pane
+        self.store = store
+        super.init(frame: NSRect(x: 0, y: 0, width: 960, height: Self.height))
+        identifier = Self.reuse
+        time.fix(width: 76)
+        computer.fix(width: 96)
+        kind.fix(width: 84)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let line = Stack.row([time, computer, kind, title, badge, spacer, undo], spacing: 6)
+        line.distribution = .fill
+        question.setContentHuggingPriority(.init(1), for: .horizontal)
+        ask.distribution = .fill
+        for part in [line, ask] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
+        NSLayoutConstraint.activate([
+            line.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            line.centerYAnchor.constraint(equalTo: topAnchor, constant: Self.height / 2),
+            ask.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 96), ask.trailingAnchor.constraint(equalTo: line.trailingAnchor),
+            ask.centerYAnchor.constraint(equalTo: topAnchor, constant: Self.height + Self.questionHeight / 2 - 3),
+        ])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override class var requiresConstraintBasedLayout: Bool { true }
+
+    override func updateConstraints() {
+        update()
+        super.updateConstraints()
+    }
+
+    private func update() {
+        guard let entry else { return }
+        let spec = EpistemicVisualSpec.of(entry.kind)
+        let ns = entry.source == .liveEvent ? nil : entry.time.map(TimelineTime.ns)
+        let isToday = entry.time.map(WorkbenchFormat.calendar().isDateInToday) ?? false
+        time.text = ns.map { isToday ? WorkbenchFormat.clock(ns: $0) : WorkbenchFormat.date(ns: $0) } ?? "Recent"
+        time.toolTip = ns.map { WorkbenchFormat.fullMoment(ns: $0) } ?? "Not yet in the record"
+
+        let name = entry.computer.map(store.historyName) ?? "", isGone = entry.computer.map { store.projection?.computer($0) == nil } ?? false
+        computer.attributedStringValue = NSAttributedString(string: name, attributes: [
+            .font: Plex.sans(Plex.Size.small, isGone ? .regular : .medium), .foregroundColor: (isGone ? Paint.ink3 : .ink).color,
+            .strikethroughStyle: isGone ? NSUnderlineStyle.single.rawValue : 0,
+        ])
+        computer.toolTip = isGone ? "\(name), dropped" : name
+        kind.attributedStringValue = OpticalLabel.heading(HistoryDisplayKind.of(entry).rawValue).attributedStringValue
+        kind.isHidden = isNarrow
+
+        title.text = entry.title
+        title.toolTip = entry.title
+        title.font = Plex.sans(italic: spec.usesItalicText)
+        title.paint = spec.isVerifiedFact ? .ink : .ink2
+        badge.isHidden = spec.badgeText == nil
+        badge.text = spec.badgeText ?? ""
+        badge.tone = switch entry.kind {
+        case .fact, .report: .neutral
+        case .opinion: .opinion
+        case .gap: .attention
+        case .unreadable: .alert
+        }
+        setAccessibilityLabel(spec.accessibilityText(entry.title))
+        offer(entry.revert)
+    }
+
+    /// What undoes the entry, sent in the history the entry was read in. A restore asks first, in the row.
+    private func offer(_ revert: HistoryRevertAction?) {
+        let isAsked = pane?.asking == entry?.id
+        undo.isHidden = revert == nil || isAsked
+        ask.isHidden = !isAsked
+        // While a restore runs its entry offers none, and the question shows how the one sent stands.
+        let key = revert?.action.key, isSent = isAsked && store.sent(pane?.sent)?.isBusy == true
+        let isBusy = isSent || key.map { store.actions[$0] != nil } == true
+        let isHeld = if case .computer(let id)? = key { store.computerIsHeld(id) } else { key == nil }
+        for button in [undo, restore] {
+            button.isBusy = isBusy
+            button.isEnabled = isBusy || (store.connectionState.isLive && !isHeld)
+        }
+        guard let revert, let id = entry?.id else { return }
+        let history = revert.history
+        guard case .restoreCheckpoint(let computer, let checkpoint) = revert.call else {
+            undo.title = revert.title
+            undo.setAccessibilityLabel(undo.title)
+            return undo.onPress = { [weak self] in
+                if let self, pane?.takesPress == true { store.submit(revert.action, history: history) }
+            }
+        }
+        undo.title = "\(revert.title)…"
+        undo.setAccessibilityLabel(undo.title)
+        undo.onPress = { [weak self] in if self?.pane?.takesPress == true { self?.pane?.ask(id) } }
+        cancel.onPress = { [weak self] in self?.pane?.ask(nil) }
+        restore.onPress = { [weak self] in if self?.pane?.takesPress == true { self?.pane?.restore(revert, history: history) } }
+
+        let words = NSMutableAttributedString(
+            string: "Restore \(store.historyName(computer)) to #\(checkpoint)? ",
+            attributes: [.font: Plex.sans(Plex.Size.small, .semibold), .foregroundColor: Paint.ink.color])
+        words.append(NSAttributedString(
+            string: "\(DesignCopy.Consequence.restore) Ravine takes a before-restore checkpoint first.",
+            attributes: [.font: Plex.sans(Plex.Size.small), .foregroundColor: Paint.ink2.color]))
+        if isAsked, let problem = store.sent(pane?.sent)?.text {
+            words.append(NSAttributedString(
+                string: "\n\(problem)", attributes: [.font: Plex.sans(Plex.Size.small), .foregroundColor: Paint.carmine.color]))
+        }
+        question.attributedStringValue = words
+    }
+
+    /// Without room for every column, the kind goes: the title says it too.
+    private var isNarrow = false { didSet { if isNarrow != oldValue { needsUpdateConstraints = true } } }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        isNarrow = size.width < 760
+    }
+
+    // MARK: Pointer and background
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovered = false
+    }
+
+    override var isSelected: Bool { didSet { needsDisplay = true } }
+    override func drawSelection(in dirtyRect: NSRect) {}
+    override func drawBackground(in dirtyRect: NSRect) {
+        (isSelected ? Paint.e3 : isHovered ? .e2 : .e1).color.setFill()
+        bounds.fill()
+        Paint.line.color.setFill()
+        NSRect(x: 0, y: bounds.height - 1 / pixelScale, width: bounds.width, height: 1 / pixelScale).fill(using: .sourceOver)
+    }
+}
+
+extension NSScrollView {
+    /// A list that scrolls up and down, with no ground of its own.
+    convenience init(over list: NSView) {
+        self.init()
+        documentView = list
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        horizontalScrollElasticity = .none
+        automaticallyAdjustsContentInsets = false
+    }
+}
+
+extension Stack {
+    /// Without room for all its views it leaves out the last ones, each whole.
+    func givesUpItsLast() {
+        setClippingResistancePriority(.init(100), for: .horizontal)
+        for (index, view) in arrangedSubviews.enumerated() {
+            setVisibilityPriority(.init(max(1, 900 - Float(index))), for: view)
+        }
+    }
+}
