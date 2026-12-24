@@ -499,7 +499,6 @@
     "boundary": "B",
     "toggleReceipt": "R",
     "takeCheckpoint": "T",
-    "verifyRecord": "V",
     "filter": "F",
     "jumpLatest": "G"
   }

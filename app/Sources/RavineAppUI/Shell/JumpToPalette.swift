@@ -549,18 +549,7 @@ struct JumpToPalette: View {
 
         // 4. Actions (mutating actions LAST)
         if let id = store.activeComputerId, let computer = store.projection?.computer(id) {
-            let live = store.connectionState.isLive
-            out.append(JumpItem(
-                id: "verify",
-                title: "Verify record",
-                section: .actions,
-                shortcut: DesignCopy.Shortcut.verifyRecord,
-                isDisabled: !live
-            ) {
-                shell.close(.jumpTo)
-                Task { await store.checkRecord(computer: id) }
-            })
-            out += actions(on: computer, live: live)
+            out += actions(on: computer, live: store.connectionState.isLive)
         }
         out.append(JumpItem(
             id: "panel-new",

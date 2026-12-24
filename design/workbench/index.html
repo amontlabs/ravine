@@ -2760,7 +2760,7 @@ function laneAlertChips(id) {
   if (n) out.push(`<span class="achip amb" title="${n} link${n > 1 ? 's' : ''} waiting"><i></i>${n} link${n > 1 ? 's' : ''}</span>`);
   if (ref) out.push(`<span class="achip red" title="${ref} host${ref > 1 ? 's' : ''} refused in last 5 min"><i></i>${ref} refused</span>`);
   if (recentEndGap(c)) out.push(`<span class="achip amb" title="Record gap near the end"><i></i>gap</span>`);
-  if (w && w.verify && w.verify.state === 'fail') out.push(`<span class="achip red" title="Verify record failed"><i></i>verify</span>`);
+  if (w && w.verify && w.verify.state === 'fail') out.push(`<span class="achip red" title="Record damaged"><i></i>damaged</span>`);
   return out.join('');
 }
 function laneFlags(id) {
@@ -2769,7 +2769,7 @@ function laneFlags(id) {
   let s = '';
   if (n) s += `<span class="flag w" title="${n} link${n > 1 ? 's' : ''} waiting">${n}</span>`;
   if (recentEndGap(c)) s += `<span class="flag g" title="Record gap near the end">gap</span>`;
-  if (w && w.verify && w.verify.state === 'fail') s += `<span class="flag f" title="Verify record failed">!</span>`;
+  if (w && w.verify && w.verify.state === 'fail') s += `<span class="flag f" title="Record damaged">!</span>`;
   return s;
 }
 function recentEndGap(c) { for (let i = c.lines.length - 1; i >= Math.max(0, c.lines.length - 40); i--) if (c.lines[i].is === 'gap') return true; return false; }
@@ -3485,9 +3485,31 @@ function renderHealth() {
   if (S.edge.disc) h.push(`<div class="health neu" role="status"><span class="dot"></span><span class="msg"><b>Not connected to Ravine's engine.</b> Actions are off until it answers. Trying again.</span><button class="btn sm" data-act="reconnect">Reconnect now</button></div>`);
   else if (S.edge.rstop) h.push(`<div class="health bad" role="status"><span class="dot"></span><span class="msg"><b>The recorder stopped.</b> What computers do now is not recorded. Last line written: event ${fmtN(S.rec.stopN || totalLines())}.</span></div>`);
   if (S.edge.unknown && S.edge.unknownCid && comp(S.edge.unknownCid)) h.push(`<div class="health neu" role="status"><span class="qm" aria-hidden="true">?</span><span class="msg"><b>Outcome unknown:</b> Take checkpoint on ${esc(S.edge.unknownCid)}. It shows here once the engine's state says how it ended.</span></div>`);
-  // a failed verify stays in view for its computer until the record is verified again
+  // an integrity failure stays in view until the record is verified intact again
   const w = S.view === 'computer' && S.cid ? ws(S.cid) : null;
-  if (w && w.verify && w.verify.state === 'fail') h.push(`<div class="health bad" role="alert"><span class="dot"></span><span class="msg"><b>Verify failed at line ${fmtN(w.verify.seq)}</b></span><button class="btn sm" data-act="verify-show">Show</button></div>`);
+  if (w && w.verify && w.verify.state === 'fail') {
+    const msg = w.verify.seq != null ? `<b>Record damaged at line ${fmtN(w.verify.seq)}</b>` : `<b>Record damaged.</b>`;
+    const btn = w.verify.seq != null ? `<button class="btn sm" data-act="verify-show">Show</button>` : '';
+    h.push(`<div class="health bad" role="alert"><span class="dot"></span><span class="msg">${msg}</span>${btn}</div>`);
+  }
+  if (S.view === 'computer' && S.cid && comp(S.cid)) {
+    let cur = comp(S.cid);
+    const seen = new Set([S.cid]);
+    while (cur && cur.parent && !seen.has(cur.parent.cid)) {
+      const pid = cur.parent.cid;
+      seen.add(pid);
+      const pv = S.ws[pid]?.verify;
+      if (pv && pv.state === 'fail') {
+        const msg = pv.seq != null
+          ? `<b>The record of ${esc(pid)}, which this was forked from, is damaged at line ${fmtN(pv.seq)}</b>`
+          : `<b>The record of ${esc(pid)}, which this was forked from, is damaged.</b>`;
+        const btn = pv.seq != null && comp(pid) ? `<button class="btn sm" data-act="verify-show" data-cid="${esc(pid)}">Show</button>` : '';
+        h.push(`<div class="health bad" role="alert"><span class="dot"></span><span class="msg">${msg}</span>${btn}</div>`);
+        break;
+      }
+      cur = comp(pid);
+    }
+  }
   setStrip('#healthWrap', el, h.join(''));
 }
 // One held line of a computer's ask: its host, what was held, the copies a burst grouped on it,
@@ -3592,7 +3614,7 @@ function renderLensbar() {
   if (keepFocus) { updateLensCounts(n); return; }
   el._key = lensbarKey();
   const vf = w.verify && w.verify.state === 'fail';
-  const tab = (k, label) => `<button class="tab" role="tab" data-act="lens" data-lens="${k}" aria-selected="${w.lens === k}" title="${label} (${['record', 'diff', 'network', 'traffic'].indexOf(k) + 1})">${label}<span class="n" data-n="${k}">${fmtN(n[k])}</span>${k === 'record' && vf ? '<i class="vf" title="Verify record failed"></i>' : ''}</button>`;
+  const tab = (k, label) => `<button class="tab" role="tab" data-act="lens" data-lens="${k}" aria-selected="${w.lens === k}" title="${label} (${['record', 'diff', 'network', 'traffic'].indexOf(k) + 1})">${label}<span class="n" data-n="${k}">${fmtN(n[k])}</span>${k === 'record' && vf ? '<i class="vf" title="Record damaged"></i>' : ''}</button>`;
   const inspOpen = w.insp[w.lens] && !(narrowDock() && w.dock);
   let repCount = 0; for (const sg of spanSegs(cid)) { const L = comp(sg.cid).lines, end = Math.min(L.length, sg.through); for (let i = sg.after; i < end; i++) if (L[i].is === 'report') repCount++; }
   el.innerHTML = `<div role="tablist" style="display:flex;gap:2px">${tab('record', 'Record')}${tab('diff', 'Diff')}${tab('network', 'Network')}${tab('traffic', 'Traffic')}</div><span class="grow"></span>
@@ -3823,17 +3845,12 @@ function menuHTML(m) {
   const cid = S.cid, c = comp(cid), w = cid ? ws(cid) : null;
   switch (m.kind) {
     case 'more': {
-      const v = w.verify;
-      const vrow = !v ? `<button class="mi" data-act="verify">${ic('shield')}Verify record<span class="k">V</span></button>`
-        : v.state === 'running' ? `<div class="mi vrow">${'<span class="spin"></span>'}Verifying ${fmtN(c.lines.length)} lines…</div>`
-          : v.state === 'ok' ? `<button class="mi vrow" data-act="verify" title="Head ${v.head}"><span class="ok">${ic('check')}</span><span class="ok">Intact · ${fmtN(v.n)} lines</span><span class="k mono" title="Head hash">${v.head.slice(0, 8)}…</span></button>`
-            : `<button class="mi vrow" data-act="verify-show"><span class="bad">${ic('x')}</span><span class="bad">Failed at line ${fmtN(v.seq)}</span><span class="k" style="color:var(--ink)">Show</span></button>`;
       const last = c.cps.slice(-1)[0];
       return `<div class="menu" role="menu" style="min-width:250px">
         <button class="mi" data-act="ssh-copy" ${c.state !== 'running' ? 'disabled class="mi dis"' : ''}>${ic('term')}Copy SSH command</button>
         <button class="mi" data-act="ssh-details">${ic('doc')}SSH details…</button>
         <button class="mi${isOffline() || c.state !== 'running' ? ' dis' : ''}" data-act="imp-open" title="${c.state === 'running' ? IMP.openWhy : IMP.openNotRunning}">${ic('dl')}${IMP.open}</button>
-        ${vrow}<div class="msep"></div>
+        <div class="msep"></div>
         ${w.mode === 'receipt' ? `<button class="mi" data-act="boundary">${ic('gate')}Boundary<span class="k">B</span></button>` : (last ? `<button class="mi${isOffline() ? ' dis' : ''}" data-act="fork-latest">${ic('fork')}Fork from #${last.n}…</button>` : '')}
         ${c.state === 'stopped' ? `<button class="mi${isOffline() ? ' dis' : ''}" data-act="start">${ic('play')}Start</button>` : `<button class="mi${isOffline() || TRANSITIONAL.has(c.state) ? ' dis' : ''}" data-act="stop">${ic('stop')}Stop…</button>`}
         <div class="msep"></div><button class="mi danger${isOffline() || TRANSITIONAL.has(c.state) ? ' dis' : ''}" data-act="drop">${ic('trash')}Drop…</button></div>`;
@@ -4056,8 +4073,7 @@ function palItems(q) {
   out.push(...cpItems.slice(0, ql ? 24 : 6));
   if (S.view === 'computer') {
     const c = comp(S.cid);
-    const acts = [{ label: 'Verify record', kbd: 'V', run: () => runVerify(true) },
-      { label: 'Take checkpoint', kbd: 'T', run: () => ACT.checkpoint(), dis: !(c.state === 'running' || c.state === 'paused') || isOffline() }];
+    const acts = [{ label: 'Take checkpoint', kbd: 'T', run: () => ACT.checkpoint(), dis: !(c.state === 'running' || c.state === 'paused') || isOffline() }];
     for (const it of acts) if (hit(it.label)) out.push({ sec: 'Actions', ...it });
   }
   return out;
@@ -4605,25 +4621,26 @@ function linkAct(id, kind) {
     later(200, () => { S.W.links = S.W.links.filter(x => x !== L); appendLine(L.cid, 'control', { action: kind === 'approve' ? 'link_opened' : 'link_denied', host: L.host, by: 'you' }); renderAll(); });
   });
 }
-function runVerify(openIt) {
-  if (S.view !== 'computer') return;
-  const cid = S.cid, c = comp(cid), w = ws(cid);
-  if (openIt && !(S.ui.menu && S.ui.menu.kind === 'more')) openMenu('more', $('#rcap [data-act="more"]'), { anchorSel: '#rcap [data-act="more"]', align: 'right' });
-  if (w.verify && w.verify.state === 'running') return;
-  w.verify = { state: 'running' }; renderMenu({ soft: true });
-  later(900 + Math.min(1200, c.lines.length / 60), () => {
-    if (S.tamper) { const seq = Math.max(2, Math.round(c.lines.length * .62)); w.verify = { state: 'fail', seq, firstBadSeq: seq }; }
-    else w.verify = { state: 'ok', n: c.lines.length, head: hex64(hash32(cid) ^ c.lines.length) };
+function applyTamper() {
+  if (!S.tamper) {
+    for (const ow of Object.values(S.ws)) ow.verify = null;
     REC.key = '';
-    if (S.cid === cid && S.view === 'computer') { renderMenu({ soft: true }); renderLensbar(); renderLens(true); renderInspector(); spDraw(); renderTitlebar(); renderHealth(); }
-  });
+    renderAll();
+    return;
+  }
+  const cid = S.cid || S.W.order[0];
+  if (!cid || !comp(cid)) return;
+  const c = comp(cid), w = ws(cid);
+  const seq = Math.max(2, Math.round(c.lines.length * .62));
+  w.verify = { state: 'fail', seq, firstBadSeq: seq };
+  REC.key = '';
+  renderAll();
 }
 // What a receipt says about its record's chain, in Copy and in every export.
 function verifyText(w) {
   const v = w.verify;
-  if (!v || v.state === 'running') return 'Verify: not run';
-  if (v.state === 'ok') return `Verify: intact · ${fmtN(v.n)} lines · head ${v.head.slice(0, 16)}`;
-  return `Verify: FAILED at line ${fmtN(v.seq)} · lines from ${fmtN(v.seq)} on are not verified`;
+  if (v && v.state === 'fail') return `Record: DAMAGED at line ${fmtN(v.seq)} · lines from ${fmtN(v.seq)} on are not verified`;
+  return 'Record: verified on read';
 }
 function receiptMarkdown() {
   const cid = S.cid, w = ws(cid), segs = spanSegs(cid); let n = 0, gaps = 0, reports = 0, refused = 0, unr = 0;
@@ -4751,8 +4768,14 @@ const ACT = {
   'ep-to': a => { const w = ws(S.cid); const n = +a.dataset.n; if (validSpan(S.cid, w.span.from, n)) enterReceipt(S.cid, { from: w.span.from, to: n }); },
   'to-live': () => toLive(),
   more: a => S.ui.menu && S.ui.menu.kind === 'more' ? closeMenu() : openMenu('more', a, { align: 'right', anchorSel: '#rcap [data-act="more"]' }),
-  verify: () => runVerify(false),
-  'verify-show': () => { const w = ws(S.cid); closeMenu(); jumpToLine(S.cid, w.verify.seq); },
+  'verify-show': a => {
+    const cid = a?.dataset?.cid || S.cid;
+    const w = ws(cid);
+    closeMenu();
+    if (!w?.verify?.seq) return;
+    if (S.view !== 'computer' || S.cid !== cid) { S.view = 'computer'; S.cid = cid; }
+    jumpToLine(cid, w.verify.seq);
+  },
   checkpoint: () => takeCheckpoint(S.cid),
   pause: () => setPaused(S.cid, true),
   resume: () => setPaused(S.cid, false),
@@ -4773,8 +4796,8 @@ const ACT = {
     const w = ws(S.cid), fmt = a.dataset.fmt; S.ui.menu.status = `<span class="spin"></span> Exporting…`; renderMenu({ soft: true });
     later(800, () => {
       if (!(S.ui.menu && S.ui.menu.kind === 'copy')) return;
-      // the export carries the record's verify status with it, a failure most of all
-      const v = w.verify, vs = v && v.state === 'fail' ? `<span style="color:var(--carmine);font-weight:500">Verify failed at line ${fmtN(v.seq)}</span>` : v && v.state === 'ok' ? 'Verify: intact' : 'Verify: not run';
+      // the export carries the record's integrity status with it, a failure most of all
+      const v = w.verify, vs = v && v.state === 'fail' ? `<span style="color:var(--carmine);font-weight:500">Record damaged at line ${fmtN(v.seq)}</span>` : 'Record verified on read';
       S.ui.menu.status = `Written to <span class="mono">~/Downloads/${S.cid}-${w.span.from == null ? 'start' : w.span.from}-${w.span.to}.${fmt === 'jsonl' ? 'jsonl' : 'ravine'}</span><br>${vs}`; renderMenu({ soft: true });
     });
   },
@@ -5029,7 +5052,6 @@ document.addEventListener('keydown', e => {
     case 'b': e.preventDefault(); openDock('boundary'); break;
     case 'r': e.preventDefault(); toggleReceipt(); break;
     case 't': e.preventDefault(); takeCheckpoint(S.cid); break;
-    case 'v': e.preventDefault(); runVerify(true); break;
     case 'f': e.preventDefault(); $('#filt')?.focus(); break;
     case 'g': e.preventDefault(); if (VL) { const first = VL.rows.findIndex(r => r.t !== 'S' && r.t !== 'C'); if (first >= 0) { if (ws(S.cid).lens === 'record') selectRecord(first); else { const w = ws(S.cid); w.sel[w.lens] = first; VL.setSel(first); renderInspector(); spDraw(); } } VL.el.scrollTop = 0; } break;
   }
@@ -6047,7 +6069,7 @@ function svcState(id) {
 }
 function setScenario(n) {
   S.fleet = fleetInit(n); $('#layer .hostsp-host')?.remove();
-  S.sc = n; S.W = buildWorld(n); S.ws = {}; S.busy = {}; S.ovDock = null;
+  S.sc = n; S.W = buildWorld(n); S.ws = {}; S.busy = {}; S.ovDock = null; S.tamper = false;
   S.ov = { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, conf: null, msg: null, stepIdx: -1 };
   S.ui = { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false, delConf: null, secGhost: null, secHosts: [], secErr: {}, secPick: {}, attGhosts: [], needs: {}, forked: null };
   S.edge = { behind: n === 6, disc: false, rstop: false, unknown: false, empty: false, unknownCid: null };
@@ -6160,7 +6182,7 @@ function initHarness() {
     if (b.dataset.tel === 'burst') fireBurst();
     if (b.dataset.tel === 'deny') fireDeny();
     if (b.dataset.tel === 'gap') fireGap();
-    if (b.dataset.tel === 'tamper') { S.tamper = !S.tamper; syncHarness(); }
+    if (b.dataset.tel === 'tamper') { S.tamper = !S.tamper; syncHarness(); applyTamper(); }
     if (b.dataset.xv) { extHarness(b.dataset.xv); syncHarness(); }
     if (b.dataset.iv) { impHarness(b.dataset.iv); syncHarness(); }
     if (b.dataset.svs) { svcState(b.dataset.svs); syncHarness(); renderAll(); }

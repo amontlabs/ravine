@@ -103,6 +103,15 @@ public final class ComputerFeed {
         }
     }
 
+    /// Surfaces an integrity failure observed on a live read (e.g. `log_damaged`), upgrading any
+    /// prior `couldNotCheck` state while preserving a line number already located by `record.verify`.
+    func noteIntegrityFailure(_ error: RavineError) {
+        setVerifyFailure(VerifyPin(
+            seq: verifyFailure?.seq,
+            message: error.userMessage,
+            checkedLines: verifyFailure?.checkedLines))
+    }
+
     /// Whether a check found something wrong, and not only that it could not run.
     var recordFailedVerify: Bool { verifyFailure?.couldNotCheck == false }
 

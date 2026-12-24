@@ -137,7 +137,7 @@ import Testing
         }
         #expect(LensKeyMonitor.resolve(keyCode: 11, characters: "B", modifiers: [.capsLock]) == .boundary)
         #expect(LensKeyMonitor.resolve(keyCode: 11, characters: "B", modifiers: [.shift]) == nil)
-        #expect(LensKeyMonitor.resolve(keyCode: 9, characters: "v", modifiers: []) == .verify)
+        #expect(LensKeyMonitor.resolve(keyCode: 9, characters: "v", modifiers: []) == nil)
         #expect(LensKeyMonitor.resolve(keyCode: 15, characters: "r", modifiers: []) == .receipt)
         #expect(LensKeyMonitor.resolve(keyCode: 17, characters: "t", modifiers: []) == .takeCheckpoint)
         #expect(LensKeyMonitor.resolve(keyCode: 17, characters: "T", modifiers: [.capsLock]) == .takeCheckpoint)

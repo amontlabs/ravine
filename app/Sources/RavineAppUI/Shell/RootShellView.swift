@@ -898,8 +898,18 @@ struct ShellHealthStrip: View {
             rows.append(.outcomeUnknown(Self.unknownSummary(first, more: unknown.count - 1, store: store)))
         }
 
-        if let activeId = store.activeComputerId, let pin = store.feed(activeId).verifyFailure {
-            rows.append(.verifyFailed(computer: activeId, pin))
+        if let pin = store.engineIntegrityFailure {
+            rows.append(.engineIntegrityFailed(pin))
+        }
+
+        if let activeId = store.activeComputerId {
+            if let pin = store.feed(activeId).verifyFailure {
+                rows.append(.verifyFailed(computer: activeId, pin))
+            }
+            if let ancestor = store.damagedAncestor(of: activeId) {
+                let name = store.computerName(ancestor.computer) ?? "computer #\(ancestor.computer)"
+                rows.append(.ancestorVerifyFailed(ancestor: ancestor.computer, name: name, pin: ancestor.pin))
+            }
         }
 
         return rows
@@ -970,6 +980,55 @@ struct ShellHealthStrip: View {
                 EmptyView()
             }
 
+        case .engineIntegrityFailed(let pin):
+            HealthStripRow(tone: pin.couldNotCheck ? .attention : .bad) {
+                Circle().fill(pin.couldNotCheck ? palette.amber : palette.carmine).frame(width: 7, height: 7)
+            } message: {
+                let says = Self.engineVerifyText(pin)
+                let lead = Text(says.lead).fontWeight(.semibold)
+                Text("\(lead)\(says.why.map { " \($0)" } ?? "")")
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                if store.engineRecordVerify.isLoading {
+                    BusySpinner(size: 11, color: palette.ink2)
+                } else if pin.seq == nil {
+                    Button(pin.couldNotCheck ? "Try again" : "Recheck") {
+                        Task { await store.verifyEngineRecord() }
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                } else {
+                    EmptyView()
+                }
+            }
+
+        case .ancestorVerifyFailed(let ancestor, let name, let pin):
+            HealthStripRow(tone: .bad) {
+                Circle().fill(palette.carmine).frame(width: 7, height: 7)
+            } message: {
+                let says = Self.ancestorVerifyText(name: name, pin: pin)
+                let lead = Text(says.lead).fontWeight(.semibold)
+                Text("\(lead)\(says.why.map { " \($0)" } ?? "")")
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                if let seq = pin.seq, store.projection?.computer(ancestor) != nil {
+                    Button("Show") {
+                        store.openComputer(ancestor)
+                        shell.requestRecordNavigation(computer: ancestor, action: .jump(seq))
+                        store.selectLens(.record, computer: ancestor)
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                } else if store.recordVerifyByComputer[ancestor]?.isLoading == true {
+                    BusySpinner(size: 11, color: palette.ink2)
+                } else if pin.seq == nil {
+                    Button("Recheck") {
+                        Task { await store.verifyRecord(computer: ancestor) }
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                } else {
+                    EmptyView()
+                }
+            }
+
         case .verifyFailed(let computer, let pin):
             HealthStripRow(tone: pin.couldNotCheck ? .attention : .bad) {
                 Circle().fill(pin.couldNotCheck ? palette.amber : palette.carmine).frame(width: 7, height: 7)
@@ -985,19 +1044,36 @@ struct ShellHealthStrip: View {
                         store.selectLens(.record, computer: computer)
                     }
                     .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
-                } else if pin.couldNotCheck {
-                    Button("Try again") { Task { await store.checkRecord(computer: computer) } }
-                        .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                } else if store.recordVerifyByComputer[computer]?.isLoading == true {
+                    BusySpinner(size: 11, color: palette.ink2)
+                } else {
+                    Button(pin.couldNotCheck ? "Try again" : "Recheck") {
+                        Task { await store.verifyRecord(computer: computer) }
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
                 }
             }
         }
     }
 
-    /// What the row of a check says: the line it failed at, or why there is none, or why it could not run.
+    /// What the strip says when integrity fails: the damaged line, or why the record could not be read.
     static func verifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
         if pin.couldNotCheck { return ("Could not check the record.", pin.message) }
-        guard let seq = pin.seq else { return ("Verify failed.", pin.message) }
-        return ("Verify failed at line \(WorkbenchFormat.number(seq))", nil)
+        guard let seq = pin.seq else { return ("Record damaged.", pin.message) }
+        return ("Record damaged at line \(WorkbenchFormat.number(seq))", nil)
+    }
+
+    static func engineVerifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        if pin.couldNotCheck { return ("Could not check the engine record.", pin.message) }
+        guard let seq = pin.seq else { return ("Engine record damaged.", pin.message) }
+        return ("Engine record damaged at line \(WorkbenchFormat.number(seq))", nil)
+    }
+
+    static func ancestorVerifyText(name: String, pin: VerifyPin) -> (lead: String, why: String?) {
+        guard let seq = pin.seq else {
+            return ("The record of \(name), which this was forked from, is damaged.", pin.message)
+        }
+        return ("The record of \(name), which this was forked from, is damaged at line \(WorkbenchFormat.number(seq))", nil)
     }
 
     static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
@@ -1016,7 +1092,9 @@ private enum HealthRowModel: Equatable, Identifiable {
     case syncing(String)
     case recorderStopped(lastSeq: UInt64?)
     case outcomeUnknown(String)
+    case engineIntegrityFailed(VerifyPin)
     case verifyFailed(computer: UInt64, VerifyPin)
+    case ancestorVerifyFailed(ancestor: UInt64, name: String, pin: VerifyPin)
 
     var id: String {
         switch self {
@@ -1024,7 +1102,9 @@ private enum HealthRowModel: Equatable, Identifiable {
         case .syncing: "syncing"
         case .recorderStopped: "recorderStopped"
         case .outcomeUnknown: "outcomeUnknown"
+        case .engineIntegrityFailed: "engineIntegrityFailed"
         case .verifyFailed(let computer, _): "verifyFailed-\(computer)"
+        case .ancestorVerifyFailed(let ancestor, _, _): "ancestorVerifyFailed-\(ancestor)"
         }
     }
 }

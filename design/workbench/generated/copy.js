@@ -530,7 +530,6 @@ window.RAVINE_COPY = Object.freeze({
     "boundary": "B",
     "toggleReceipt": "R",
     "takeCheckpoint": "T",
-    "verifyRecord": "V",
     "filter": "F",
     "jumpLatest": "G"
   }

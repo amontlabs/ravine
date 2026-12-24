@@ -40,6 +40,7 @@ enum ReadKey: Hashable, Sendable {
     case engineStatus
     /// The engine's own record.
     case engineRecord
+    case engineRecordVerify
     case checkpoints(UInt64)
     case records(UInt64)
     case recordHead(UInt64)
@@ -63,7 +64,7 @@ enum ReadKey: Hashable, Sendable {
     /// computer's reads. Nil for a read of the engine as a whole.
     var computer: UInt64? {
         switch self {
-        case .engineStatus, .engineRecord, .extensions, .secrets, .trafficPanels: nil
+        case .engineStatus, .engineRecord, .engineRecordVerify, .extensions, .secrets, .trafficPanels: nil
         case .extensionInspect(let key): key.computer
         case .panel(let key): key.computer
         case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .opinions(let c), .hosts(let c), .sshInfo(let c): c
@@ -78,7 +79,7 @@ enum ReadKey: Hashable, Sendable {
     var feedsHistory: Bool {
         switch self {
         case .engineRecord, .records: true
-        case .engineStatus, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff,
+        case .engineStatus, .engineRecordVerify, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff,
              .extensions, .secrets, .extensionInspect, .trafficPanels, .panel: false
         }
     }
@@ -86,6 +87,7 @@ enum ReadKey: Hashable, Sendable {
     var traceName: String {
         switch self {
         case .engineStatus: "engineStatus"; case .engineRecord: "engineRecord"
+        case .engineRecordVerify: "engineRecordVerify"
         case .checkpoints: "checkpoints"; case .records: "records"
         case .recordHead: "recordHead"; case .recordVerify: "recordVerify"
         case .opinions: "opinions"; case .hosts: "hosts"; case .sshInfo: "sshInfo"
@@ -178,8 +180,29 @@ public final class RavineStore {
     /// The engine's own record, which holds every event: the secrets' too, and those of
     /// computers dropped before the app started.
     public private(set) var engineRecord: LoadState<RecordLog> = .idle
+    public private(set) var engineRecordVerify: LoadState<RecordVerify> = .idle
+    /// Set automatically when an engine-wide record check or read finds `log_damaged`.
+    public private(set) var engineIntegrityFailure: VerifyPin?
     public private(set) var recordVerifyByComputer: [UInt64: LoadState<RecordVerify>] = [:]
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
+    /// Per-connection dedupe for automatic `record.verify` probes/locates; kept across `ok: true`
+    /// so repeated failing index/diff reads on an intact chain do not rescan on every read.
+    @ObservationIgnored private var integrityVerifyAttempted: Set<UInt64> = []
+    /// Per-episode dedupe for locating `firstBadSeq` after a direct chain read (`records`/`browse`) failed.
+    @ObservationIgnored private var integrityChainLocateAttempted: Set<UInt64> = []
+    /// Currently in-flight `record.verify` calls launched silently from indirect reads (without pre-pinning),
+    /// so a non-integrity failure does not flash an amber "Could not check" banner on an unpinned computer.
+    @ObservationIgnored private var silentVerifyProbes: Set<UInt64> = []
+    /// Computers whose integrity probe came from a cross-fork read (`diff`/`receipt`/`export`),
+    /// so an intact check walks up the fork lineage (including dropped ancestors) to find the damaged record.
+    /// Kept across transient disconnects (`abandonAll`) so reconnect finishes an interrupted walk.
+    @ObservationIgnored private var integrityCheckAncestors: Set<UInt64> = []
+    /// Dropped ancestors that verified intact while walking up a fork lineage, waiting for their own
+    /// record (`computer_added`) to load so the walk can continue to their parent.
+    @ObservationIgnored private var integrityAwaitingOrigin: Set<UInt64> = []
+    @ObservationIgnored private var engineIntegrityVerifyAttempted = false
+    @ObservationIgnored private var engineIntegrityChainLocateAttempted = false
+    @ObservationIgnored private var engineSilentVerifyProbe = false
     /// Matcher opinions read from `opinions.jsonl`, kept strictly apart from `recordsByComputer`
     /// (`opinion-stored-apart`).
     public private(set) var opinionsByComputer: [UInt64: LoadState<OpinionLog>] = [:]
@@ -642,8 +665,30 @@ public final class RavineStore {
             // a list a view asked for is read again with the state.
             if hostsByComputer[computer.id] != nil { refresh(.hosts(computer.id)) }
         }
+        // Re-verify automatically after a reconnect only for computers (and dropped ancestors) that
+        // already surfaced damage or had a cross-fork walk interrupted, so healthy computers pay zero cost.
+        let presentIds = Set(snapshot.computers.map(\.id))
+        let keptIds = presentIds.union(ancestorsOfPresent(presentIds))
+        for id in keptIds.sorted() {
+            if feeds[id]?.verifyFailure != nil {
+                integrityVerifyAttempted.insert(id)
+                integrityChainLocateAttempted.insert(id)
+                refresh(.recordVerify(id))
+            } else if integrityCheckAncestors.contains(id) {
+                integrityVerifyAttempted.insert(id)
+                silentVerifyProbes.insert(id)
+                refresh(.recordVerify(id))
+            } else if integrityAwaitingOrigin.contains(id) {
+                refresh(.records(id))
+            }
+        }
         rereadSshInfo()
         refresh(.engineRecord)
+        if engineIntegrityFailure != nil {
+            engineIntegrityVerifyAttempted = true
+            engineIntegrityChainLocateAttempted = true
+            refresh(.engineRecordVerify)
+        }
     }
 
     /// Forgets how the last action ended on each key whose thing `next` changed from `previous`,
@@ -769,9 +814,9 @@ public final class RavineStore {
             if d.keys.contains(where: { !kept.contains($0) }) { d = d.filter { kept.contains($0.key) } }
         }
         let recordsKept = present.union(ancestorsOfPresent(present))
-        for id in Array(feeds.keys) where !present.contains(id) {
+        for id in Array(feeds.keys) where !recordsKept.contains(id) {
             feeds[id]?.setVerifyFailure(nil)
-            if !recordsKept.contains(id) { feeds.removeValue(forKey: id)?.clearRecord() }
+            feeds.removeValue(forKey: id)?.clearRecord()
         }
         let absent: (UInt64) -> Bool = { !present.contains($0) }
         drop(&checkpointsByComputer, where: absent)
@@ -780,7 +825,13 @@ public final class RavineStore {
         recordReadIn = recordReadIn.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         keep(&recordVersionByComputer, recordsKept)
         keep(&recordStatsByComputer, recordsKept)
-        drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
+        drop(&recordVerifyByComputer) { !recordsKept.contains($0) }
+        drop(&recordHeadByComputer, where: absent)
+        if !integrityVerifyAttempted.isEmpty { integrityVerifyAttempted = integrityVerifyAttempted.filter { recordsKept.contains($0) } }
+        if !integrityChainLocateAttempted.isEmpty { integrityChainLocateAttempted = integrityChainLocateAttempted.filter { recordsKept.contains($0) } }
+        if !silentVerifyProbes.isEmpty { silentVerifyProbes = silentVerifyProbes.filter { recordsKept.contains($0) } }
+        if !integrityCheckAncestors.isEmpty { integrityCheckAncestors = integrityCheckAncestors.filter { recordsKept.contains($0) } }
+        if !integrityAwaitingOrigin.isEmpty { integrityAwaitingOrigin = integrityAwaitingOrigin.filter { recordsKept.contains($0) } }
         drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
         keep(&scopeByComputer); keep(&lensByComputer); keep(&importsByComputer)
         drop(&receiptsByQuery) { !present.contains($0.computer) }
@@ -833,9 +884,13 @@ public final class RavineStore {
         for feed in feeds.values { feed.setVerifyFailure(nil); feed.clearRecord() }
         fleetRecorderStatus = nil
         checkpointsByComputer = [:]; recordsByComputer = [:]; recordVersionByComputer = [:]; recordStatsByComputer = [:]
-        engineRecord = .idle; engineStatus = .idle; extensionList = .idle; trafficPanels = .idle
+        engineRecord = .idle; engineRecordVerify = .idle; engineIntegrityFailure = nil
+        engineStatus = .idle; extensionList = .idle; trafficPanels = .idle
         secretList = .idle
         recordVerifyByComputer = [:]; recordHeadByComputer = [:]; opinionsByComputer = [:]
+        integrityVerifyAttempted.removeAll(); integrityChainLocateAttempted.removeAll()
+        silentVerifyProbes.removeAll(); integrityCheckAncestors.removeAll(); integrityAwaitingOrigin.removeAll()
+        engineIntegrityVerifyAttempted = false; engineIntegrityChainLocateAttempted = false; engineSilentVerifyProbe = false
         hostsByComputer = [:]; sshInfoByComputer = [:]; receiptsByQuery = [:]
         receiptDetailCache.removeAll(); diffCache.removeAll()
         extensionInspects = [:]; panelViews = [:]
@@ -859,8 +914,14 @@ public final class RavineStore {
         func idle<K: Hashable, V>(_ c: inout LRUCache<K, LoadState<V>>) {
             if c.keys.contains(where: { c.peek($0)?.isLoading == true }) { c.modifyAll { _ = $0.abandon() } }
         }
-        idle(&engineStatus); idle(&engineRecord); idle(&extensionList); idle(&trafficPanels); idle(&secretList)
+        idle(&engineStatus); idle(&engineRecord); idle(&engineRecordVerify); idle(&extensionList); idle(&trafficPanels); idle(&secretList)
         idle(&checkpointsByComputer); idle(&recordsByComputer); idle(&recordVerifyByComputer); idle(&recordHeadByComputer)
+        integrityVerifyAttempted.removeAll(keepingCapacity: true)
+        integrityChainLocateAttempted.removeAll(keepingCapacity: true)
+        silentVerifyProbes.removeAll(keepingCapacity: true)
+        engineIntegrityVerifyAttempted = false
+        engineIntegrityChainLocateAttempted = false
+        engineSilentVerifyProbe = false
         idle(&opinionsByComputer); idle(&hostsByComputer); idle(&sshInfoByComputer)
         idle(&receiptsByQuery); idle(&extensionInspects); idle(&panelViews)
         idle(&receiptDetailCache); idle(&diffCache)
@@ -1444,11 +1505,14 @@ public final class RavineStore {
         let computers = peerTabOrder.compactMap { id -> FleetComputerSummary? in
             guard let row = rows[id] else { return nil }
             let feed = feeds[id]
+            let hasDroppedAncestorFailure = forkAncestors(of: id).contains { ancestor in
+                rows[ancestor] == nil && feeds[ancestor]?.recordFailedVerify == true
+            }
             return FleetComputerSummary(
                 id: id, name: row.name, state: row.state, networkMode: row.networkMode,
                 sshAlias: sshInfoByComputer[id]?.value?.sshAlias, waitingLinkCount: waiting[id, default: 0],
                 recentRefusedCount: feed?.aperture.refusedCount ?? 0, hasRecentGap: feed?.aperture.hasRecentGap ?? false,
-                hasVerifyFailure: feed?.recordFailedVerify == true, pauseCause: row.pauseCause)
+                hasVerifyFailure: feed?.recordFailedVerify == true || hasDroppedAncestorFailure, pauseCause: row.pauseCause)
         }
         let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
         let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
@@ -1457,11 +1521,247 @@ public final class RavineStore {
         if fleetSummary != next { fleetSummary = next }
     }
 
+    private func forkParent(of computer: UInt64) -> UInt64? {
+        if let parent = projection?.computer(computer)?.parentComputer { return parent }
+        if case .fork(let parent, _) = ReceiptCut.origin(of: computer, store: self) { return parent }
+        return nil
+    }
+
+    /// Fork ancestors of `computer`, nearest first, stepping through both present and dropped
+    /// ancestors whose loaded record names their own parent.
+    public func forkAncestors(of computer: UInt64) -> [UInt64] {
+        var out: [UInt64] = []
+        var seen: Set<UInt64> = [computer]
+        var at = computer
+        while let parent = forkParent(of: at), seen.insert(parent).inserted {
+            out.append(parent)
+            at = parent
+        }
+        return out
+    }
+
+    /// The nearest fork ancestor of `computer` (present or dropped) whose record has a confirmed
+    /// integrity failure, if any. Accesses each ancestor's `@Observable` feed so SwiftUI updates
+    /// when damage is discovered or cleared.
+    public func damagedAncestor(of computer: UInt64) -> (computer: UInt64, pin: VerifyPin)? {
+        for ancestor in forkAncestors(of: computer) {
+            if let pin = feed(ancestor).verifyFailure, !pin.couldNotCheck {
+                return (ancestor, pin)
+            }
+        }
+        return nil
+    }
+
+    private func continueAncestorWalk(above computer: UInt64, visited: Set<UInt64>) {
+        guard let parent = forkParent(of: computer) else {
+            // If a dropped ancestor verified intact before its own record was loaded, fetch its
+            // record once so `ReceiptCut.origin` can reveal whether it was forked from a grandparent.
+            if projection?.computer(computer) == nil,
+               recordsByComputer[computer]?.value == nil,
+               keeps(.records(computer)) {
+                integrityAwaitingOrigin.insert(computer)
+                refresh(.records(computer))
+            }
+            return
+        }
+        var nextVisited = visited
+        guard nextVisited.insert(parent).inserted else { return }
+        guard keeps(.recordVerify(parent)) else { return }
+        // Mark `parent` for continuation BEFORE checking `isLoading` so an already in-flight verify
+        // on `parent` will keep walking to its own parent if it passes.
+        integrityCheckAncestors.insert(parent)
+        if recordVerifyByComputer[parent]?.isLoading == true { return }
+        if feeds[parent]?.recordFailedVerify == true {
+            integrityCheckAncestors.remove(parent)
+            if projection?.computer(parent) == nil { updateFleetSummary() }
+            return
+        }
+        if integrityVerifyAttempted.insert(parent).inserted {
+            if feeds[parent]?.verifyFailure == nil { silentVerifyProbes.insert(parent) }
+            refresh(.recordVerify(parent))
+        } else {
+            integrityCheckAncestors.remove(parent)
+            // Only skip past `parent` if it actually verified intact on this connection (not after an
+            // unrun/refused check).
+            if recordVerifyByComputer[parent]?.value?.ok == true, recordVerifyByComputer[parent]?.error == nil {
+                continueAncestorWalk(above: parent, visited: nextVisited)
+            }
+        }
+    }
+
     private func recordVerifySettled(_ result: Result<RecordVerify, RavineError>, computer: UInt64) {
+        let wasSilent = silentVerifyProbes.remove(computer) != nil
         let feed = feed(computer)
+        if case .failure(let error) = result, error.code != .logDamaged, wasSilent, feed.verifyFailure == nil {
+            integrityVerifyAttempted.remove(computer)
+            if !Self.readLostItsConnection(error) { integrityCheckAncestors.remove(computer) }
+            return
+        }
         let hadFailure = feed.recordFailedVerify
         feed.settleVerify(result)
         if hadFailure != feed.recordFailedVerify { updateFleetSummary() }
+        switch result {
+        case .success(let verdict) where verdict.ok:
+            integrityVerifyAttempted.insert(computer)
+            integrityChainLocateAttempted.remove(computer)
+            if integrityCheckAncestors.remove(computer) != nil {
+                continueAncestorWalk(above: computer, visited: [computer])
+            }
+        case .success:
+            integrityCheckAncestors.remove(computer)
+        case .failure(let error):
+            if error.code == .logDamaged || !Self.readLostItsConnection(error) {
+                integrityCheckAncestors.remove(computer)
+            }
+        }
+    }
+
+    private func engineRecordVerifySettled(_ result: Result<RecordVerify, RavineError>) {
+        let wasSilent = engineSilentVerifyProbe
+        engineSilentVerifyProbe = false
+        if case .failure(let error) = result, error.code != .logDamaged, wasSilent, engineIntegrityFailure == nil {
+            engineIntegrityVerifyAttempted = false
+            return
+        }
+        let next: VerifyPin? = switch result {
+        case .success(let verdict) where verdict.ok:
+            nil
+        case .success(let verdict):
+            VerifyPin(
+                seq: verdict.firstBadSeq,
+                message: verdict.firstBadSeq.map { "Failed at seq \($0)" } ?? "Engine record failed verification",
+                checkedLines: verdict.checkedLines)
+        case .failure(let error) where error.code != .logDamaged:
+            engineIntegrityFailure?.couldNotCheck != false
+                ? VerifyPin(seq: nil, message: error.userMessage, checkedLines: nil, couldNotCheck: true)
+                : engineIntegrityFailure
+        case .failure(let error):
+            VerifyPin(
+                seq: engineIntegrityFailure?.seq,
+                message: error.userMessage,
+                checkedLines: engineIntegrityFailure?.checkedLines)
+        }
+        if case .success(let verdict) = result, verdict.ok {
+            engineIntegrityVerifyAttempted = true
+            engineIntegrityChainLocateAttempted = false
+        }
+        if engineIntegrityFailure != next { engineIntegrityFailure = next }
+    }
+
+    private func noteIntegrityDamage(
+        computer id: UInt64, error: RavineError, pinImmediately: Bool, mayBeAncestor: Bool
+    ) {
+        guard keeps(.recordVerify(id)) else { return }
+        let feed = feed(id)
+        if pinImmediately {
+            let hadFailure = feed.recordFailedVerify
+            feed.noteIntegrityFailure(error)
+            if hadFailure != feed.recordFailedVerify { updateFleetSummary() }
+            silentVerifyProbes.remove(id)
+            if mayBeAncestor { integrityCheckAncestors.insert(id) }
+            if feed.verifyFailure?.seq == nil,
+               integrityChainLocateAttempted.insert(id).inserted {
+                integrityVerifyAttempted.insert(id)
+                if recordVerifyByComputer[id]?.isLoading != true {
+                    refresh(.recordVerify(id))
+                }
+            }
+            return
+        }
+        if feed.recordFailedVerify {
+            if feed.verifyFailure?.seq == nil,
+               integrityChainLocateAttempted.insert(id).inserted {
+                integrityVerifyAttempted.insert(id)
+                silentVerifyProbes.remove(id)
+                if recordVerifyByComputer[id]?.isLoading != true {
+                    refresh(.recordVerify(id))
+                }
+            }
+            return
+        }
+        if mayBeAncestor { integrityCheckAncestors.insert(id) }
+        if recordVerifyByComputer[id]?.isLoading == true { return }
+        if integrityVerifyAttempted.insert(id).inserted {
+            if feed.verifyFailure == nil { silentVerifyProbes.insert(id) }
+            refresh(.recordVerify(id))
+        } else if mayBeAncestor {
+            integrityCheckAncestors.remove(id)
+            continueAncestorWalk(above: id, visited: [id])
+        }
+    }
+
+    private func noteEngineIntegrityDamage(_ error: RavineError, pinImmediately: Bool) {
+        if pinImmediately {
+            let next = VerifyPin(
+                seq: engineIntegrityFailure?.seq,
+                message: error.userMessage,
+                checkedLines: engineIntegrityFailure?.checkedLines)
+            if engineIntegrityFailure != next { engineIntegrityFailure = next }
+            engineSilentVerifyProbe = false
+            if engineIntegrityFailure?.seq == nil, !engineIntegrityChainLocateAttempted {
+                engineIntegrityChainLocateAttempted = true
+                engineIntegrityVerifyAttempted = true
+                if !engineRecordVerify.isLoading { refresh(.engineRecordVerify) }
+            }
+            return
+        }
+        if engineIntegrityFailure?.couldNotCheck == false {
+            if engineIntegrityFailure?.seq == nil, !engineIntegrityChainLocateAttempted {
+                engineIntegrityChainLocateAttempted = true
+                engineIntegrityVerifyAttempted = true
+                engineSilentVerifyProbe = false
+                if !engineRecordVerify.isLoading { refresh(.engineRecordVerify) }
+            }
+            return
+        }
+        if engineRecordVerify.isLoading { return }
+        if !engineIntegrityVerifyAttempted {
+            engineIntegrityVerifyAttempted = true
+            if engineIntegrityFailure == nil { engineSilentVerifyProbe = true }
+            refresh(.engineRecordVerify)
+        }
+    }
+
+    private func receiptComputer(for receiptId: UInt64) -> UInt64? {
+        if let detail = receiptDetailCache.peek(.receipt(receiptId))?.value { return detail.summary.computer }
+        for state in receiptsByQuery.values {
+            if let match = state.value?.first(where: { $0.id == receiptId }) { return match.computer }
+        }
+        return nil
+    }
+
+    private func noteReadIntegrityDamage(for key: ReadKey, error: RavineError) {
+        guard error.code == .logDamaged else { return }
+        switch key {
+        case .recordVerify, .engineRecordVerify, .opinions:
+            return
+        case .records(let id):
+            noteIntegrityDamage(computer: id, error: error, pinImmediately: true, mayBeAncestor: false)
+        case .engineRecord:
+            noteEngineIntegrityDamage(error, pinImmediately: true)
+        case .recordHead(let id), .checkpoints(let id), .hosts(let id), .sshInfo(let id):
+            noteIntegrityDamage(computer: id, error: error, pinImmediately: false, mayBeAncestor: false)
+        case .panel(let k):
+            noteIntegrityDamage(computer: k.computer, error: error, pinImmediately: false, mayBeAncestor: false)
+        case .receipts(let q):
+            noteIntegrityDamage(computer: q.computer, error: error, pinImmediately: false, mayBeAncestor: false)
+        case .extensionInspect(let k):
+            if let id = k.computer {
+                noteIntegrityDamage(computer: id, error: error, pinImmediately: false, mayBeAncestor: false)
+            } else {
+                noteEngineIntegrityDamage(error, pinImmediately: false)
+            }
+        case .diff(let d):
+            noteIntegrityDamage(computer: d.computer, error: error, pinImmediately: false, mayBeAncestor: true)
+        case .receipt(.between(let id, _, _)):
+            noteIntegrityDamage(computer: id, error: error, pinImmediately: false, mayBeAncestor: true)
+        case .receipt(.receipt(let rid)):
+            if let id = receiptComputer(for: rid) {
+                noteIntegrityDamage(computer: id, error: error, pinImmediately: false, mayBeAncestor: true)
+            }
+        case .engineStatus, .extensions, .secrets, .trafficPanels:
+            noteEngineIntegrityDamage(error, pinImmediately: false)
+        }
     }
 
     /// Reads the engine's own record as `loadRecords` reads a computer's.
@@ -1482,6 +1782,12 @@ public final class RavineStore {
         if case .success(let page) = result, let computer = query.computer {
             let stats = RecordDiskStats(totalLines: page.totalLines, reportCount: page.reportCount)
             if recordStatsByComputer[computer] != stats { recordStatsByComputer[computer] = stats }
+        } else if case .failure(let error) = result, error.code == .logDamaged {
+            if let computer = query.computer {
+                noteIntegrityDamage(computer: computer, error: error, pinImmediately: true, mayBeAncestor: false)
+            } else {
+                noteEngineIntegrityDamage(error, pinImmediately: true)
+            }
         }
         return result
     }
@@ -1490,7 +1796,14 @@ public final class RavineStore {
         _ = await browseRecord(RecordBrowseQuery(computer: c, limit: 0))
     }
     @discardableResult public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
-    @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
+    @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool {
+        silentVerifyProbes.remove(c)
+        return await read(.recordVerify(c))
+    }
+    @discardableResult public func verifyEngineRecord() async -> Bool {
+        engineSilentVerifyProbe = false
+        return await read(.engineRecordVerify)
+    }
     /// Reads the opinions on from those held.
     @discardableResult public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
     @discardableResult public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
@@ -1724,13 +2037,17 @@ public final class RavineStore {
     }
 
     /// Whether the store keeps what is read for `key`: a computer's reads only while it is
-    /// present, its record also while a present computer was forked from it.
+    /// present, its record and verification also while a present computer was forked from it.
     private func keeps(_ key: ReadKey) -> Bool {
         guard let p = projection else { return false }
         guard let c = key.computer else { return true }
         if p.computer(c) != nil { return true }
-        guard case .records = key else { return false }
-        return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
+        switch key {
+        case .records, .recordVerify:
+            return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
+        default:
+            return false
+        }
     }
 
     /// Single source mapping each `ReadKey` to its `Slot`, fetch closure, and post-settle hook,
@@ -1768,6 +2085,10 @@ public final class RavineStore {
                 if case .success(let status) = result { self.fleetRecorderStatus = status; self.updateFleetSummary() }
             }) { c throws(RavineError) in try c.engineStatus() }
         case .engineRecord: return stepRecord(nil)
+        case .engineRecordVerify:
+            return step(slot(\.engineRecordVerify), kept: { self.engineRecordVerifySettled($0) }) {
+                c throws(RavineError) in try c.recordVerify(computer: nil)
+            }
         case .checkpoints(let id): return step(slot(\.checkpointsByComputer, id)) { c throws(RavineError) in try c.checkpointsList(computer: id) }
         case .records(let id): return stepRecord(id)
         case .recordHead(let id): return step(slot(\.recordHeadByComputer, id)) { c throws(RavineError) in try c.recordHead(computer: id) }
@@ -1917,6 +2238,9 @@ public final class RavineStore {
                 }
             }
             if settled && ended.historyDirty { self.rebuildHistory() }
+            if settled, let computer, self.integrityAwaitingOrigin.remove(computer) != nil {
+                self.continueAncestorWalk(above: computer, visited: [computer])
+            }
         }
     }
 
@@ -1928,6 +2252,7 @@ public final class RavineStore {
         let held = slot.get()?.value != nil
         var droppedLines = false
         let settled = settle(key, n, c, slot, .failure(error)) { state in
+            if let computer { self.integrityAwaitingOrigin.remove(computer) }
             guard held, state.value == nil else { return }
             droppedLines = true
             self.recordReadings[key] = nil
@@ -1965,6 +2290,7 @@ public final class RavineStore {
         if case .failure(let e) = result, Self.readLostItsConnection(e) {
             traceReadAnswer(key, n, c, taken: "lostConnection")
             if case .recordVerify(let id) = key { recordVerifySettled(.failure(e), computer: id) }
+            if case .engineRecordVerify = key { engineRecordVerifySettled(.failure(e)) }
             let dropped = state.abandon()
             slot.put(state)
             resume(dropped, kept: false)
@@ -1979,7 +2305,10 @@ public final class RavineStore {
         slot.put(state)
         kept(state)
         // `not_allowed` is also what the engine answers while it lacks the value of a secret: the list says so.
-        if case .failure(let e) = result, e.code == .notAllowed, key != .secrets { refresh(.secrets) }
+        if case .failure(let e) = result {
+            if e.code == .notAllowed, key != .secrets { refresh(.secrets) }
+            if e.code == .logDamaged { noteReadIntegrityDamage(for: key, error: e) }
+        }
         resume([n], kept: true)
         if case .startNext(let m, let full) = settled { route(key, .run(m, full: full, on: c)) }
         return true
@@ -2008,7 +2337,7 @@ public final class RavineStore {
         }
         func noteAll<K, V>(_ prefix: String, _ d: [K: LoadState<V>]) { for (k, s) in d { note("\(prefix):\(k)", s) } }
         func noteCache<K, V>(_ prefix: String, _ c: LRUCache<K, LoadState<V>>) { for k in c.keys { note("\(prefix):\(k)", c.peek(k)) } }
-        note("engineStatus", engineStatus); note("engineRecord", engineRecord)
+        note("engineStatus", engineStatus); note("engineRecord", engineRecord); note("engineRecordVerify", engineRecordVerify)
         note("extensions", extensionList); note("trafficPanels", trafficPanels); note("secrets", secretList)
         noteAll("checkpoints", checkpointsByComputer); noteAll("records", recordsByComputer)
         noteAll("verify", recordVerifyByComputer); noteAll("head", recordHeadByComputer)
@@ -2142,7 +2471,18 @@ public final class RavineStore {
         case .success(.refused(let f)): result = .failure(f)
         case .failure(let e) where e.code == .historyChanged:
             replaceConnection(c.id, reason: .historyMismatch); result = .failure(.otherHistory)
-        case .failure(let e): result = .failure(.engine(e))
+        case .failure(let e):
+            if e.code == .logDamaged, phase.connection?.id == c.id, projection?.history == history {
+                switch target {
+                case .between(let computer, _, _):
+                    noteIntegrityDamage(computer: computer, error: e, pinImmediately: false, mayBeAncestor: true)
+                case .receipt(let receiptId):
+                    if let computer = receiptComputer(for: receiptId) {
+                        noteIntegrityDamage(computer: computer, error: e, pinImmediately: false, mayBeAncestor: true)
+                    }
+                }
+            }
+            result = .failure(.engine(e))
         }
         switch result {
         case .success(.written): toasts.push(.success, UserText.exportWritten)

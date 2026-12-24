@@ -18,14 +18,12 @@ struct CheckpointSpineView: View {
     /// Toggles the Boundary dock (`B`).
     var onToggleBoundary: (@MainActor () -> Void)? = nil
     /// Opens a line of the record by its number, and of the computer named when the click says which:
-    /// from the aperture chamber, a stratum click, or Verify Show.
+    /// from the aperture chamber or a stratum click.
     var onJumpToLine: (@MainActor (UInt64, UInt64?) -> Void)? = nil
     /// Narrows the record to a kind, from the aperture chamber.
     var onFilterKind: (@MainActor (ApertureParticleKind) -> Void)? = nil
     /// Takes a checkpoint immediately from the keyboard (`T`).
     var takeCheckpointTrigger: UUID? = nil
-    /// Opens the More menu and verifies the record from the keyboard (`V`).
-    var verifyTrigger: UUID? = nil
     /// Copies the active receipt as Markdown from the keyboard (`⌘⇧C`).
     var copyReceiptTrigger: UUID? = nil
     /// Opens the Copy/Export receipt menu from the keyboard (`⌘⇧E`).
@@ -112,12 +110,6 @@ struct CheckpointSpineView: View {
             guard trigger != nil else { return }
             takeCheckpointImmediately(history: history)
         }
-        .onChange(of: verifyTrigger) { _, trigger in
-            guard trigger != nil else { return }
-            morePage = .menu
-            showsMore = true
-            runVerify()
-        }
         .onChange(of: copyReceiptTrigger) { _, trigger in
             guard trigger != nil, case .receipt(let span) = scope else { return }
             copyReceiptMarkdown(span: span, history: history)
@@ -161,12 +153,6 @@ struct CheckpointSpineView: View {
               store.underWay(.computer(computer.id), kind: .createCheckpoint) == nil
         else { return }
         _ = store.submit(.createCheckpoint(computer: computer.id, name: nil), history: pinnedHistory)
-    }
-
-    private func runVerify() {
-        guard store.recordVerifyByComputer[computer.id]?.isLoading != true else { return }
-        let id = computer.id
-        Task { await store.checkRecord(computer: id) }
     }
 
     private func resetReceiptTransfer() {
@@ -690,12 +676,6 @@ struct CheckpointSpineView: View {
                 store: store, computer: computer, scope: scope,
                 checkpoints: checkpoints, history: pinnedHistory,
                 page: $morePage,
-                onVerify: runVerify,
-                onShowVerifyFailure: { seq in
-                    showsMore = false
-                    if !scope.isLive { store.returnToLive(computer: computer.id) }
-                    onJumpToLine?(seq, computer.id)
-                },
                 onToggleBoundary: {
                     showsMore = false
                     onToggleBoundary?()
@@ -1220,8 +1200,6 @@ struct SpineMorePopover: View {
     let checkpoints: [CheckpointRow]
     let history: String?
     @Binding var page: SpineMorePage
-    let onVerify: @MainActor () -> Void
-    let onShowVerifyFailure: @MainActor (UInt64) -> Void
     let onToggleBoundary: @MainActor () -> Void
     let onForked: @MainActor (String) -> Void
     let onClose: @MainActor () -> Void
@@ -1277,7 +1255,6 @@ struct SpineMorePopover: View {
                 !NewComputerPanel.takesCopyIn(on: store.host) ? "Only for computers on this Mac"
                     : computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
             .accessibilityIdentifier(RavineAccessibilityID.panelImportOpen)
-            verifyRow
 
             MachinedMenuSeparator()
 
@@ -1322,52 +1299,6 @@ struct SpineMorePopover: View {
                 onClose()
                 shell?.askConfirmation(DestructiveConfirmation(
                     kind: .drop, computer: computer.id, history: pinnedHistory))
-            }
-        }
-    }
-
-    /// The check reads the whole record, not the lines held: a record numbers its lines from one.
-    static func verifying(_ log: RecordLog) -> String {
-        log.lastSeq.map { "Verifying \(WorkbenchFormat.number($0)) \($0 == 1 ? "line" : "lines")…" } ?? "Verifying…"
-    }
-
-    @ViewBuilder
-    private var verifyRow: some View {
-        let verify = store.recordVerifyByComputer[computer.id]
-        let feed = store.feed(computer.id)
-        let status = RecordVerifyStatus.of(
-            verify, head: store.recordHeadByComputer[computer.id]?.value, pin: feed.verifyFailure)
-
-        if verify?.isLoading == true {
-            HStack(spacing: 9) {
-                BusySpinner(size: 11, color: palette.ink2)
-                    .frame(width: 14)
-                Text(verbatim: Self.verifying(feed.log))
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: DesignTokens.Layout.rowHeight)
-        } else if case .failed(let text, let seq)? = status {
-            MachinedMenuRow(title: text, symbol: "xmark", shortcut: seq != nil ? "Show" : nil, tone: .bad) {
-                if let seq {
-                    onShowVerifyFailure(seq)
-                } else {
-                    onVerify()
-                }
-            }
-        } else if status == .notChecked {
-            MachinedMenuRow(title: "Could not check the record. Try again", symbol: "exclamationmark.triangle", tone: .attention) {
-                onVerify()
-            }
-        } else if case .intact(let text, let head)? = status {
-            MachinedMenuRow(title: text, symbol: "checkmark", shortcut: head, tone: .ok) {
-                onVerify()
-            }
-        } else {
-            MachinedMenuRow(title: "Verify record", symbol: "checkmark.shield", shortcut: "V") {
-                onVerify()
             }
         }
     }

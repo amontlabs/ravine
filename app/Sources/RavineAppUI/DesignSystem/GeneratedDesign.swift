@@ -779,7 +779,6 @@ enum DesignCopy {
         static let boundary = "B"
         static let toggleReceipt = "R"
         static let takeCheckpoint = "T"
-        static let verifyRecord = "V"
         static let filter = "F"
         static let jumpLatest = "G"
     }

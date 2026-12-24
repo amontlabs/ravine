@@ -104,12 +104,6 @@ extension RavineStore {
         (projection?.askLines ?? []).heldByComputer
     }
 
-    /// Checks the record of `computer`, then reads its last line's hash, which the check's result shows.
-    func checkRecord(computer: UInt64) async {
-        await verifyRecord(computer: computer)
-        await loadRecordHead(computer: computer)
-    }
-
     /// What waits for the owner on each computer: the requests it holds and its links.
     var waitingByComputer: [UInt64: Int] {
         (projection?.links ?? []).reduce(into: heldRequests) { $0[$1.computer, default: 0] += 1 }

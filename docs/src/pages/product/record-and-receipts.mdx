@@ -15,7 +15,7 @@ When an agent finishes a turn and says *"All tests pass,"* you normally have onl
 
 Ravine never mixes what it saw itself from outside the computer with what a program inside the computer claimed:
 
-- **Fact:** Observed directly from outside the computer (file writes on the virtual disk, hosts reached, decoded model calls on read hosts, boundary decisions and Ravine control events). Written append-only and hash-chained (`ravine record verify`).
+- **Fact:** Observed directly from outside the computer (file writes on the virtual disk, hosts reached, decoded model calls on read hosts, boundary decisions and Ravine control events). Written append-only and hash-chained. On startup the engine verifies every segment—setting aside lines that are cut short, changed or missing and recording an explicit gap, or refusing to start when it cannot; while running it verifies every block it reads and surfaces damage in the app automatically (run `ravine record verify` from the CLI for a full on-disk scan).
 - **Report (`UNVERIFIED REPORT`):** Sent from inside the computer (for example process launches and listening ports). Always badged unverified because an agent with full access inside the computer can alter or spoof anything inside.
 - **Opinion:** A judgment from the matcher, a classifier or you comparing reports against facts (such as `matched` or `mismatch`). Stored apart from the record; even when matched to a fact, a report stays unverified.
 - **Gap:** Written explicitly whenever Ravine missed data or could not observe a window.

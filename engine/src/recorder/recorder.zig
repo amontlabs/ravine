@@ -197,6 +197,22 @@ const Chain = struct {
             .bytes = bytes,
         };
     }
+
+    /// Checks one line's JSON head, sequence number, hash-chain link, scope name and RFC 3339
+    /// timestamp without classifying `StoredKind`/`Section` (unused by full-record verification).
+    /// Returns whether `arena` may have been written to (true only on the non-canonical fallback).
+    fn verifyLine(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!bool {
+        const lh = try segment.parseLineHead(arena, bytes);
+        const prev_hex = segment.hexOf(&c.prev);
+        if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, c.name())) {
+            return error.Damaged;
+        }
+        if (json.parseRfc3339(lh.time) == null) return error.Damaged;
+        c.prev = segment.lineHash(bytes);
+        c.next_seq += 1;
+        c.lines += 1;
+        return !lh.clean_json;
+    }
 };
 
 /// Whether a start goes on when lines the head names are there and changed, or their file was taken
@@ -537,10 +553,14 @@ const Missing = struct {
 /// What only a line that says lines are missing (`Missing`) holds, as JSON.
 pub const mended_mark = "\"named\":{";
 
+fn isMendedGapCandidate(line: *const Line) bool {
+    return !line.is_report and std.mem.eql(u8, line.kind_name, "gap") and std.mem.indexOf(u8, line.bytes, mended_mark) != null;
+}
+
 /// What `line` says of a record mended before it, if it is a line that says lines are missing
 /// (`Missing`): the first of them, and the hash of the line the head named then.
 fn mendedFrom(arena: std.mem.Allocator, line: *const Line) error{OutOfMemory}!?struct { first: u64, hash: [32]u8 } {
-    if (line.is_report or !std.mem.eql(u8, line.kind_name, "gap") or std.mem.indexOf(u8, line.bytes, mended_mark) == null) return null;
+    if (!isMendedGapCandidate(line)) return null;
     const Said = struct { first_line: u64, named: struct { hash: []const u8 } };
     const said = std.json.parseFromSliceLeaky(Said, arena, line.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1018,8 +1038,15 @@ pub const Scope = struct {
         };
         if (!next) return .not_next;
         var end: u64 = segment.header_size;
-        while (true) {
+        var arena_dirty = false;
+        defer if (arena_dirty) {
             _ = r.arena.reset(.retain_capacity);
+        };
+        while (true) {
+            if (arena_dirty) {
+                _ = r.arena.reset(.retain_capacity);
+                arena_dirty = false;
+            }
             switch (try stream.next(self.gpa)) {
                 .line => |l| {
                     const prev = r.chain.prev;
@@ -1030,18 +1057,25 @@ pub const Scope = struct {
                     // acknowledged, that followed one taken back since; at the end of a closed
                     // segment the next one follows, it is none. The record ends before it.
                     const line = r.chain.line(r.arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
-                        error.Damaged => return .{ .cut = end },
+                        error.Damaged => {
+                            _ = r.arena.reset(.retain_capacity);
+                            return .{ .cut = end };
+                        },
                         error.VersionUnsupported, error.OutOfMemory => |e| return e,
                     };
+                    if (!line.clean_json) arena_dirty = true;
                     self.noteLine(&line, prev);
                     end = l.offset + segment.frame_header_size + l.bytes.len;
                     r.last_time_ns = line.time_ns;
                     r.last_line_segment = n;
                     if (r.chain.last_engine_event != engine_event) self.mended_last = false;
-                    if (try mendedFrom(r.arena.allocator(), &line)) |said| {
-                        self.mended_last = true;
-                        r.mended = .{ .seq = line.at.seq, .first = said.first };
-                        if (r.head) |h| r.mended_head = r.mended_head or std.mem.eql(u8, &h.hash, &said.hash);
+                    if (isMendedGapCandidate(&line)) {
+                        arena_dirty = true;
+                        if (try mendedFrom(r.arena.allocator(), &line)) |said| {
+                            self.mended_last = true;
+                            r.mended = .{ .seq = line.at.seq, .first = said.first };
+                            if (r.head) |h| r.mended_head = r.mended_head or std.mem.eql(u8, &h.hash, &said.hash);
+                        }
                     }
                     if (r.chain.lines == r.committed) {
                         r.committed_segment = n;
@@ -2266,17 +2300,17 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
             // What the writer took back, or a part of a line it could not write, is no line: it
             // cuts it before its next.
             if (writer) |w| if (w.cut_due and n == w.segment and stream.file_offset + stream.pos == w.size) break;
-            _ = arena.reset(.retain_capacity);
             switch (try stream.next(gpa)) {
                 .line => |l| {
-                    const line = chain.line(arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
+                    const used_arena = chain.verifyLine(arena.allocator(), l.bytes) catch |err| switch (err) {
                         error.Damaged => return fail(&report, .damaged, n, l.offset),
                         error.VersionUnsupported => return fail(&report, .version_unsupported, n, l.offset),
                         error.OutOfMemory => return error.OutOfMemory,
                     };
+                    if (used_arena) _ = arena.reset(.retain_capacity);
                     report.lines += 1;
-                    report.head = .{ .seq = line.at.seq, .hash = line.at.hash, .segment = n };
-                    if (head_file) |hf| if (matchesHead(report.head, hf)) {
+                    report.head = .{ .seq = chain.lines, .hash = chain.prev, .segment = n };
+                    if (head_file) |hf| if (chain.lines == hf.seq and n == hf.segment and std.mem.eql(u8, &chain.prev, &hf.hash)) {
                         head_read = true;
                     };
                 },
@@ -5362,4 +5396,58 @@ test "browse pages newest-first across blocks, skips non-matching blocks, search
     try testing.expectError(error.WriteFailed, scope.commit());
     sim.fault = null;
     try testing.expectEqual(@as(u64, expected_reports), scope.report_count);
+}
+
+test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and unsupported lines" {
+    const gpa = testing.allocator;
+    var arena_line: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_line.deinit();
+    var arena_verify: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_verify.deinit();
+
+    const zero_hex = segment.hexOf(&zero_hash);
+    const l1 = try std.fmt.allocPrint(
+        gpa,
+        "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"api.github.com\"}}",
+        .{zero_hex},
+    );
+    defer gpa.free(l1);
+    const h1_hex = segment.hexOf(&segment.lineHash(l1));
+    // Non-canonical line with escaped string (exercises slow parser + arena_dirty path).
+    const l2 = try std.fmt.allocPrint(
+        gpa,
+        "{{\"v\":2,\"seq\":2,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{{\"inside\":\"probe\"}},\"is\":\"report\",\"kind\":\"file\",\"path\":\"a\\nb\"}}",
+        .{h1_hex},
+    );
+    defer gpa.free(l2);
+    const h2_hex = segment.hexOf(&segment.lineHash(l2));
+
+    var c_line = Chain.init(1);
+    var c_verify = Chain.init(1);
+
+    const parsed1 = try c_line.line(arena_line.allocator(), 1, segment.header_size, l1);
+    const used1 = try c_verify.verifyLine(arena_verify.allocator(), l1);
+    try testing.expect(!used1);
+    try testing.expectEqual(parsed1.at.seq, c_verify.lines);
+    try testing.expectEqualSlices(u8, &parsed1.at.hash, &c_verify.prev);
+
+    const parsed2 = try c_line.line(arena_line.allocator(), 1, segment.header_size + 100, l2);
+    const used2 = try c_verify.verifyLine(arena_verify.allocator(), l2);
+    try testing.expect(used2);
+    try testing.expectEqual(parsed2.at.seq, c_verify.lines);
+    try testing.expectEqualSlices(u8, &parsed2.at.hash, &c_verify.prev);
+
+    const bad_cases = [_]struct { bytes: []const u8, err: ChainError }{
+        .{ .bytes = try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":99,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:02.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{h2_hex}), .err = error.Damaged },
+        .{ .bytes = try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":3,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:02.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{zero_hex}), .err = error.Damaged },
+        .{ .bytes = try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":3,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:02.000000000Z\",\"computer\":\"c2\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{h2_hex}), .err = error.Damaged },
+        .{ .bytes = try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":3,\"prev\":\"{s}\",\"time\":\"not-a-timestamp\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{h2_hex}), .err = error.Damaged },
+        .{ .bytes = try std.fmt.allocPrint(gpa, "{{\"v\":9,\"seq\":3,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:02.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{h2_hex}), .err = error.VersionUnsupported },
+    };
+    defer for (bad_cases) |bc| gpa.free(bc.bytes);
+
+    for (bad_cases) |bc| {
+        try testing.expectError(bc.err, c_line.line(arena_line.allocator(), 1, 0, bc.bytes));
+        try testing.expectError(bc.err, c_verify.verifyLine(arena_verify.allocator(), bc.bytes));
+    }
 }

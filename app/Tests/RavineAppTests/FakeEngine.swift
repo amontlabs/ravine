@@ -252,6 +252,8 @@ final class FakeEngine: @unchecked Sendable {
     var numberlessRecordLines: ((UInt64) -> Bool)?
     /// Reads of every computer's own record fail.
     var failComputerRecords = false
+    /// Custom `record.verify` replies keyed by computer id (`0` for the engine's own record).
+    var verifyReplyByComputer: [UInt64: RecordVerify] = [:]
     /// A record read page by page hands out this many lines a page; nil is one page.
     var recordPageLines: Int?
     /// A record read page by page fails after handing out this many pages.
@@ -2027,7 +2029,10 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         try engine.read(self, key: "head:\(computer ?? 0)", slow: true) { $0.recordHeadRow() }
     }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify {
-        try engine.read(self, key: "verify:\(computer ?? 0)") { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
+        try engine.read(self, key: "verify:\(computer ?? 0)") { e in
+            if let custom = e.verifyReplyByComputer[computer ?? 0] { return custom }
+            return Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any])
+        }
     }
     func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
         try engine.read(self, key: "opinions:\(computer)") { e in

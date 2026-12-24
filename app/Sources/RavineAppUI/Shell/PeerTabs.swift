@@ -120,8 +120,8 @@ struct SwitcherFlagBadges: View {
                     .padding(.horizontal, 4)
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.carmineWash))
-                    .help("Verify record failed")
-                    .accessibilityLabel("Verify record failed")
+                    .help("Record damaged")
+                    .accessibilityLabel("Record damaged")
             }
         }
     }

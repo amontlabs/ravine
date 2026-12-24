@@ -2263,7 +2263,7 @@ struct OverviewLaneAlerts: Equatable {
             list.append(Alert(tone: .amber, text: "gap"))
         }
         if summary.hasVerifyFailure {
-            list.append(Alert(tone: .carmine, text: "verify"))
+            list.append(Alert(tone: .carmine, text: "damaged"))
         }
         alerts = list
     }

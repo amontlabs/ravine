@@ -268,14 +268,15 @@ fn consumeLiteral(s: []const u8, pos: *usize, lit: []const u8) bool {
 }
 
 fn isEnvelopeKey(k: []const u8) bool {
-    return std.mem.eql(u8, k, "v") or
-        std.mem.eql(u8, k, "seq") or
-        std.mem.eql(u8, k, "prev") or
-        std.mem.eql(u8, k, "time") or
-        std.mem.eql(u8, k, "computer") or
-        std.mem.eql(u8, k, "source") or
-        std.mem.eql(u8, k, "is") or
-        std.mem.eql(u8, k, "kind");
+    return switch (k.len) {
+        1 => k[0] == 'v',
+        2 => k[0] == 'i' and k[1] == 's',
+        3 => std.mem.eql(u8, k, "seq"),
+        4 => std.mem.eql(u8, k, "prev") or std.mem.eql(u8, k, "time") or std.mem.eql(u8, k, "kind"),
+        6 => std.mem.eql(u8, k, "source"),
+        8 => std.mem.eql(u8, k, "computer"),
+        else => false,
+    };
 }
 
 /// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no escapes, whitespace,

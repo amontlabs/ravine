@@ -20,49 +20,35 @@ import Testing
 
     // MARK: Check of the chain
 
-    static func verify(ok: Bool, lines: UInt64, bad: UInt64? = nil) -> RecordVerify {
-        Wire.decode(RecordVerify.self, ["ok": ok, "checked_lines": lines, "first_bad_seq": Wire.null(bad)])
-    }
-
-    static func head(_ seq: UInt64) -> RecordHead {
-        Wire.decode(RecordHead.self, ["seq": seq, "hash": String(repeating: "ab", count: 32), "time_ns": 1])
-    }
-
-    /// A check that could not be made is never read as one that found the record whole, even over the
-    /// older answer its state still holds.
-    @Test func aFailedRecheckIsNotShownAsIntact() {
-        let error = RavineError.decodingFailed("log_damaged")
-        let state = LoadState(answer: .failed(error, kept: Self.verify(ok: true, lines: 12)))
-        #expect(RecordVerifyStatus.of(state, head: Self.head(12), pin: nil) == nil)
+    /// A damage pin with no located line still explains why the record could not be read.
+    @Test func aDamagePinWithoutALineSaysWhy() {
+        let error = RavineError.failed(.logDamaged, message: "log_damaged")
         let pin = VerifyPin(seq: nil, message: error.userMessage, checkedLines: nil)
-        #expect(RecordVerifyStatus.of(state, head: Self.head(12), pin: pin) == .failed(text: error.userMessage, seq: nil))
         let strip = ShellHealthStrip.verifyText(pin)
-        #expect(strip.lead == "Verify failed." && strip.why == error.userMessage, "the strip says why as the menu does")
+        #expect(strip.lead == "Record damaged." && strip.why == error.userMessage)
+        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        #expect(engineStrip.lead == "Engine record damaged." && engineStrip.why == error.userMessage)
+        let ancestorStrip = ShellHealthStrip.ancestorVerifyText(name: "parent", pin: pin)
+        #expect(ancestorStrip.lead == "The record of parent, which this was forked from, is damaged." && ancestorStrip.why == error.userMessage)
+        let locatedPin = VerifyPin(seq: 12, message: "Failed at seq 12", checkedLines: 20)
+        let ancestorLocated = ShellHealthStrip.ancestorVerifyText(name: "parent", pin: locatedPin)
+        #expect(ancestorLocated.lead == "The record of parent, which this was forked from, is damaged at line 12" && ancestorLocated.why == nil)
     }
 
     @Test func aCheckThatCouldNotRunSaysSoAndNotThatItFailed() {
         let pin = VerifyPin(seq: nil, message: "The engine did not answer.", checkedLines: nil, couldNotCheck: true)
-        #expect(RecordVerifyStatus.of(nil, head: nil, pin: pin) == .notChecked)
         let strip = ShellHealthStrip.verifyText(pin)
         #expect(strip.lead == "Could not check the record." && strip.why == "The engine did not answer.")
-    }
-
-    /// The head is read after the check, so a computer that writes in between has another one.
-    @Test func theHeadIsNamedOnlyWhenTheCheckEndedAtIt() {
-        let intact = LoadState(value: Self.verify(ok: true, lines: 12))
-        #expect(RecordVerifyStatus.of(intact, head: Self.head(12), pin: nil) == .intact(text: "Intact · 12 lines", head: "abababab…"))
-        #expect(RecordVerifyStatus.of(intact, head: Self.head(13), pin: nil) == .intact(text: "Intact · 12 lines", head: nil))
-        #expect(RecordVerifyStatus.of(LoadState(value: Self.verify(ok: true, lines: 1)), head: nil, pin: nil)
-            == .intact(text: "Intact · 1 line", head: nil))
+        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        #expect(engineStrip.lead == "Could not check the engine record." && engineStrip.why == "The engine did not answer.")
     }
 
     @Test func aFailedCheckNamesItsLine() {
-        let state = LoadState(value: Self.verify(ok: false, lines: 1_200, bad: 1_007))
         let pin = VerifyPin(seq: 1_007, message: "", checkedLines: 1_200)
-        #expect(RecordVerifyStatus.of(state, head: nil, pin: pin) == .failed(text: "Failed at line \(WorkbenchFormat.number(1_007))", seq: 1_007))
         let strip = ShellHealthStrip.verifyText(pin)
-        #expect(strip.lead == "Verify failed at line \(WorkbenchFormat.number(1_007))" && strip.why == nil)
-        #expect(RecordVerifyStatus.of(nil, head: nil, pin: nil) == nil)
+        #expect(strip.lead == "Record damaged at line \(WorkbenchFormat.number(1_007))" && strip.why == nil)
+        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        #expect(engineStrip.lead == "Engine record damaged at line \(WorkbenchFormat.number(1_007))" && engineStrip.why == nil)
     }
 
     // MARK: Record rows

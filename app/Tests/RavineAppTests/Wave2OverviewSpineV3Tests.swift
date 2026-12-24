@@ -146,7 +146,7 @@ import Testing
             id: 1, name: "agent", state: .running, networkMode: .limited, sshAlias: nil, waitingLinkCount: 2,
             recentRefusedCount: 3, hasRecentGap: true, hasVerifyFailure: true)
         let alerts = OverviewLaneAlerts(summary: summary).alerts
-        #expect(alerts.map(\.text) == ["2 links", "3 refused", "gap", "verify"])
+        #expect(alerts.map(\.text) == ["2 links", "3 refused", "gap", "damaged"])
         #expect(alerts.map(\.tone) == [.amber, .carmine, .amber, .carmine])
         #expect(!alerts.contains { $0.text.localizedCaseInsensitiveContains("running") || $0.text.contains("limited") })
         let quiet = FleetComputerSummary(

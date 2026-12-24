@@ -25,7 +25,6 @@ struct ComputerWorkspaceView: View {
     @State private var lensStepEvent: LensStepEvent?
     @State private var lastReceipt: ReceiptSpan?
     @State private var takeCheckpointTrigger: UUID?
-    @State private var verifyTrigger: UUID?
     @State private var copyReceiptTrigger: UUID?
     @State private var exportReceiptTrigger: UUID?
     @State private var filterFocusTrigger: UUID?
@@ -129,7 +128,6 @@ struct ComputerWorkspaceView: View {
                     store.selectLens(.record, computer: computerId)
                 },
                 takeCheckpointTrigger: takeCheckpointTrigger,
-                verifyTrigger: verifyTrigger,
                 copyReceiptTrigger: copyReceiptTrigger,
                 exportReceiptTrigger: exportReceiptTrigger)
 
@@ -438,8 +436,6 @@ struct ComputerWorkspaceView: View {
         case .boundary:
             guard let shell else { return false }
             shell.toggleBoundary(for: computerId)
-        case .verify:
-            verifyTrigger = UUID()
         case .receipt:
             toggleReceipt()
         case .takeCheckpoint:
@@ -672,7 +668,7 @@ enum WorkspaceShortcut: Equatable {
     enum NudgeTarget: Equatable { case start, end, both }
 
     case lens(ComputerLens)
-    case boundary, verify, receipt, takeCheckpoint, focusFilter, newest
+    case boundary, receipt, takeCheckpoint, focusFilter, newest
     case step(Int)
     case peer(Int)
     case nudge(NudgeTarget, Int)
@@ -741,7 +737,6 @@ struct LensKeyMonitor: View {
 
         switch lower {
         case "b": return .boundary
-        case "v": return .verify
         case "r": return .receipt
         case "t": return .takeCheckpoint
         case "f": return .focusFilter
@@ -1074,7 +1069,7 @@ private struct LensTabButton: View {
                     Circle()
                         .fill(palette.carmine)
                         .frame(width: 6, height: 6)
-                        .help("Verify record failed")
+                        .help("Record damaged")
                 }
             }
             .padding(.horizontal, 9)
@@ -1098,28 +1093,6 @@ private struct LensTabButton: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { hovering = $0 }
         .ravineAnimation(Motion.hover, value: hovering || isSelected)
-    }
-}
-
-/// What the last check of a record's chain of hashes says, as the More menu words it.
-enum RecordVerifyStatus: Equatable {
-    /// `head` is how the hash of the last line begins, when the check ended at that line.
-    case intact(text: String, head: String?)
-    /// The line it failed at, or why there is none.
-    case failed(text: String, seq: UInt64?)
-    /// The check could not run, so it says nothing of the record.
-    case notChecked
-
-    /// Nil for a record not checked, and while its first check runs.
-    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?, pin: VerifyPin?) -> RecordVerifyStatus? {
-        if pin?.couldNotCheck == true { return .notChecked }
-        if let pin {
-            return .failed(text: pin.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? pin.message, seq: pin.seq)
-        }
-        guard verify?.error == nil, let result = verify?.value, result.ok else { return nil }
-        let lines = "\(WorkbenchFormat.number(result.checkedLines)) \(result.checkedLines == 1 ? "line" : "lines")"
-        // The head is read after the check: lines written in between make it another line's.
-        return .intact(text: "Intact · \(lines)", head: head.flatMap { $0.seq == result.checkedLines ? "\($0.hash.prefix(8))…" : nil })
     }
 }
 
