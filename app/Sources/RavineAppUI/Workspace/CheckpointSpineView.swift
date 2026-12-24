@@ -922,7 +922,7 @@ private struct SpineLeftCap: View {
                     .fill(hoveringAperture ? palette.e3 : .clear)
                 SpineApertureCapView(
                     store: store, computer: computer, scope: scope,
-                    onJumpToLine: onJumpToLine.map { jump in { jump($0, nil) } }, onFilterKind: onFilterKind)
+                    onJumpToLine: onJumpToLine.map { jump in { @MainActor in jump($0, nil) } }, onFilterKind: onFilterKind)
             }
             .frame(width: SpineCapText.markSide, height: SpineCapText.markSide)
             .onHover { hoveringAperture = $0 }

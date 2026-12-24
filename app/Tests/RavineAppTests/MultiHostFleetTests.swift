@@ -251,7 +251,9 @@ final class FleetHarness {
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
             guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return false }
             return lock.withLock {
-                paths.append(URL(fileURLWithPath: String(cString: buffer)).lastPathComponent)
+                let end = buffer.firstIndex(of: 0) ?? buffer.count
+                let path = String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                paths.append(URL(fileURLWithPath: path).lastPathComponent)
                 return paths.count != failing
             }
         }
@@ -2623,8 +2625,8 @@ final class FleetHarness {
         typealias Case = (
             what: String, checks: [ServerCheckResult?], ends: [ServerInstallOutcome], reason: ServerInstallReason?,
             asked: Int, installed: Int, version: String?)
-        let reasons: [Case] = [ServerInstallReason.unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile].map {
-            ("\($0), then done", [older], [.failed, .failed, .ok], $0, 4, 3, "0.2.0")
+        let reasons: [Case] = [ServerInstallReason.unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile].map { reason in
+            ("\(String(describing: reason)), then done", [older], [.failed, .failed, .ok], reason, 4, 3, "0.2.0")
         }
         let others: [Case] = [
             ("never known", [older], [.failed], .busy, 4, 3, "0.1.4"),

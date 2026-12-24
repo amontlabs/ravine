@@ -11,7 +11,10 @@ final class HostedView {
 
     init<Content: View>(_ content: Content, width: CGFloat = 640, height: CGFloat = 720) {
         // SwiftUI makes what VoiceOver reads only once something asks for it, as VoiceOver does by this.
-        NSApplication.shared.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let setAttr = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        if NSApplication.shared.responds(to: setAttr) {
+            _ = NSApplication.shared.perform(setAttr, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        }
         window = NSWindow(
             contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height), styleMask: [.borderless],
             backing: .buffered, defer: false)
@@ -63,7 +66,7 @@ final class HostedView {
 
     /// Presses the button that reads `label`; false when there is none.
     func press(_ label: String) -> Bool {
-        let press = Selector(("accessibilityPerformPress"))
+        let press = NSSelectorFromString("accessibilityPerformPress")
         guard let button = button(label), button.responds(to: press) else { return false }
         typealias Press = @convention(c) (NSObject, Selector) -> Bool
         return unsafeBitCast(button.method(for: press), to: Press.self)(button, press)
@@ -83,7 +86,7 @@ final class HostedView {
 
     /// Where the middle of the button that reads `label` is, from the view's top left corner.
     func middle(ofButton label: String) -> CGPoint? {
-        guard let button = button(label), button.responds(to: Selector(("accessibilityFrame"))),
+        guard let button = button(label), button.responds(to: NSSelectorFromString("accessibilityFrame")),
             let frame = button.value(forKey: "accessibilityFrame") as? NSRect
         else { return nil }
         let place = window.convertFromScreen(frame)

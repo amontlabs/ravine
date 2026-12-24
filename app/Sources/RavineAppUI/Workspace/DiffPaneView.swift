@@ -308,7 +308,7 @@ struct DiffPaneView: View {
         facts: RecordedFacts,
         resolvedSelection: Selection?
     ) -> some View {
-        if let key, let pair {
+        if key != nil, let pair {
             if let diff = state?.value {
                 if diff.rows.isEmpty && facts.gaps.isEmpty {
                     VStack(spacing: 8) {
