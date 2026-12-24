@@ -5182,3 +5182,77 @@ test "a sync of a removed host that ends after ravine registered its name again,
     try expectHolds(listing, new_key);
     try testing.expect(!failed);
 }
+
+test "ravine_record_browse refuses pre-v10 negotiated engines with not_supported_in_mvp without sending a browse read" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-browse-v9");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    const listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path()));
+    defer sys.close(listen_fd);
+
+    const V9Server = struct {
+        fd: sys.Fd,
+        fn serve(self: *@This()) void {
+            const buf = gpa.create(io.socket.FrameBuf) catch return;
+            defer gpa.destroy(buf);
+            // Accept both the client's main connection and its read connection (2 welcomes at v9).
+            for (0..2) |_| {
+                if (!(io.socket.pollReadable(self.fd, 5000) catch return)) return;
+                const c = (io.socket.acceptNext(self.fd) catch return) orelse return;
+                io.socket.setTimeouts(c, 5000);
+                defer sys.close(c);
+                var count: u64 = 0;
+                switch (io.socket.readFrame(c, buf, &count)) {
+                    .message => |m| if (m.header.kind != .hello) return,
+                    .closed, .bad, .refuse => return,
+                }
+                const w: api.Welcome = .{ .version = 9, .history = @fromBackingInt(0x1234), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+                io.socket.sendMessageVersioned(c, buf, 9, .welcome, 0, 0, &io.socket.no_nonce, &w) catch return;
+                // Keep reading until the client closes; if it ever sends a `.read` we would see it.
+                switch (io.socket.readFrameVersioned(c, buf, 9, &count)) {
+                    .message => |m| if (m.header.kind == .register) {
+                        const r: api.Registered = .{ .session = @fromBackingInt(1) };
+                        io.socket.sendMessageVersioned(c, buf, 9, .registered, 1, 0, &io.socket.no_nonce, &r) catch return;
+                        _ = io.socket.readFrameVersioned(c, buf, 9, &count);
+                    },
+                    .closed, .bad, .refuse => {},
+                }
+            }
+        }
+    };
+    var srv: V9Server = .{ .fd = listen_fd };
+    const thread = try std.Thread.spawn(.{}, V9Server.serve, .{&srv});
+    defer thread.join();
+
+    var cl: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+    defer _ = ravine.ravine_client_close(cl);
+    try testing.expectEqual(@as(u16, 9), ravine.ravine_client_protocol_version(cl));
+
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var next_before: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+    var total_lines: u64 = 0;
+    var report_count: u64 = 0;
+    try expectCode(
+        @backingInt(api.ErrorCode.not_supported_in_mvp),
+        ravine.ravine_record_browse(
+            cl,
+            1,
+            .{ .present = false, .value = 0 },
+            .{ .present = false, .value = 0 },
+            .{ .present = false, .value = 0 },
+            h.RAVINE_RECORD_ALL,
+            .{ .present = true, .value = 10 },
+            .{ .present = false, .value = 0 },
+            .{ .present = false, .value = 0 },
+            str(""),
+            &out,
+            &next_before,
+            &total_lines,
+            &report_count,
+        ),
+    );
+}

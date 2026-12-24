@@ -318,8 +318,11 @@ public struct RecordLog: Equatable, Sendable {
     public var isTruncated: Bool { leftOut != nil }
     /// The bytes of every line held, as stored, kept as lines come and go.
     public private(set) var byteCount = 0
-    /// How many of `lines` are reports, and their bytes as stored.
-    public private(set) var heldReportCount = 0
+    /// How many of `lines` are reports, and their bytes as stored (used for eviction share).
+    private var reportCount = 0
+    /// How many visible (non-`checkpoint_moment`) reports are currently held in memory.
+    public private(set) var visibleReportCount = 0
+    public var heldReportCount: Int { visibleReportCount }
     private var reportBytes = 0
     /// The highest seq read: a read that goes on from here asks for the lines past it. It stays
     /// when the line itself was left out to stay within the bounds.
@@ -510,7 +513,7 @@ public struct RecordLog: Equatable, Sendable {
             }
         }
 
-        lines = []; unreadable = []; byteCount = 0; heldReportCount = 0; reportBytes = 0
+        lines = []; unreadable = []; byteCount = 0; reportCount = 0; visibleReportCount = 0; reportBytes = 0
         lines.reserveCapacity(merged.count)
         for entry in merged { append(entry) }
         leaveOutPastBounds()
@@ -529,7 +532,11 @@ public struct RecordLog: Equatable, Sendable {
         byteCount += entry.byteCount
         switch entry {
         case .line(let line):
-            if line.is == .report { heldReportCount += 1; reportBytes += entry.byteCount }
+            if line.is == .report {
+                reportCount += 1
+                if !line.isMomentMark { visibleReportCount += 1 }
+                reportBytes += entry.byteCount
+            }
             lines.append(line)
         case .unreadable(let u): unreadable.append(u)
         }
@@ -549,11 +556,12 @@ public struct RecordLog: Equatable, Sendable {
             while nextFact < lines.count, lines[nextFact].is == .report { nextFact += 1 }
             let reportsPastShare = byteCount > Self.byteCapacity
                 ? reportBytes > Self.byteCapacity / Self.reportShare
-                : heldReportCount > Self.capacity / Self.reportShare
+                : reportCount > Self.capacity / Self.reportShare
             let factsLeft = nextFact < lines.count || nextUnreadable < unreadable.count
             if nextReport < lines.count, reportsPastShare || !factsLeft {
                 let line = lines[nextReport], bytes = line.raw.utf8.count
-                byteCount -= bytes; reportBytes -= bytes; heldReportCount -= 1
+                byteCount -= bytes; reportBytes -= bytes; reportCount -= 1
+                if !line.isMomentMark { visibleReportCount -= 1 }
                 noteLeftOut(line)
                 nextReport += 1
             } else if nextUnreadable < unreadable.count,

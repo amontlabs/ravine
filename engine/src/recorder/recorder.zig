@@ -1506,11 +1506,19 @@ pub const Scope = struct {
         return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.head_segment };
     }
 
+    fn isMomentMarkLine(line: *const Line) bool {
+        if (!line.is_report) return false;
+        if (std.mem.indexOf(u8, line.bytes, "\"kind\":\"control\"") == null) return false;
+        if (std.mem.indexOf(u8, line.bytes, "\"control\":\"checkpoint_moment\"") == null) return false;
+        return std.mem.indexOf(u8, line.bytes, "\"inside\":\"kernel_ring\"") != null or
+            std.mem.indexOf(u8, line.bytes, "\"inside\":\"cli_report\"") != null;
+    }
+
     /// Notes where `line`, which follows the line of hash `prev`, is: in the last block, when it
     /// follows that block's last line in the same segment and the block is not full, or else
     /// first in a block of its own. Room for one block more is made before.
     fn noteLine(self: *Scope, line: *const Line, prev: [32]u8) void {
-        if (line.is_report) self.report_count += 1;
+        if (line.is_report and !isMomentMarkLine(line)) self.report_count += 1;
         const frame_len = segment.frame_header_size + @as(u64, line.at.len);
         const kinds = kindBit(line.kind);
         const sections = sectionBit(line.section);
@@ -1764,6 +1772,8 @@ pub const Scope = struct {
         const cache = cache_opt orelse &own_cache;
         var own_seg_fd: SegmentFd = .{};
         defer own_seg_fd.close();
+        var redact_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer redact_arena.deinit();
 
         var used: usize = 0;
         var blocks_scanned: usize = 0;
@@ -1780,7 +1790,26 @@ pub const Scope = struct {
                     if (line.at.seq >= hi_seq) continue;
                     if (line.at.seq < lo_seq) break :outer;
                     if (!filter.lets(line)) continue;
-                    if (needle.len > 0 and !containsAsciiIgnoreCase(line.bytes, needle)) continue;
+                    if (needle.len > 0) {
+                        // Redact own-field names and verify leak status BEFORE matching `needle` so
+                        // search can neither match a redacted secret nor act as a boolean oracle.
+                        var match_bytes = line.bytes;
+                        if (q.guard) |g| {
+                            if (own_fields.mayChange(line.bytes)) {
+                                _ = redact_arena.reset(.retain_capacity);
+                                if (try own_fields.handedOut(redact_arena.allocator(), line.bytes, g)) |redacted| {
+                                    match_bytes = redacted;
+                                }
+                            }
+                        }
+                        if (q.leak_check) |check| {
+                            if (try check(q.leak_ctx.?, match_bytes, line.clean_json)) {
+                                page.leaked = true;
+                                break :outer;
+                            }
+                        }
+                        if (!containsAsciiIgnoreCase(match_bytes, needle)) continue;
+                    }
                     const full = if (q.limit) |lim| picked.items.len >= lim else false;
                     const over = if (q.byte_budget) |budget| used + line.bytes.len + 1 > budget else false;
                     if (full or over) {
@@ -2339,6 +2368,12 @@ pub const BrowseQuery = struct {
     /// Maximum blocks read from disk per call (0 = unlimited). Keeps rare searches from stalling
     /// the single-threaded engine loop while guaranteeing strictly decreasing `next_before_seq`.
     block_budget: usize = 64,
+    /// Optional secret guard applied to own-field names before matching `search`.
+    guard: ?*const search.Guard = null,
+    /// Optional leak predicate checked on every scanned line before matching `search` so a
+    /// non-matching search cannot distinguish a leaking line from a non-leaking one.
+    leak_check: ?*const fn (ctx: *const anyopaque, raw: []const u8, clean_json: bool) error{OutOfMemory}!bool = null,
+    leak_ctx: ?*const anyopaque = null,
 };
 
 pub const BrowsePage = struct {
@@ -2347,10 +2382,12 @@ pub const BrowsePage = struct {
     next_before_seq: ?u64 = null,
     /// Total lines currently stored in this scope (`next_seq - 1`).
     total_lines: u64 = 0,
-    /// Total report lines (`is_report`) currently stored in this scope.
+    /// Total visible report lines (`is_report`, excluding internal `checkpoint_moment` marks).
     report_count: u64 = 0,
     /// True when a single matching line exceeded `byte_budget` with no earlier line emitted.
     oversized: bool = false,
+    /// True when `leak_check` refused a scanned line during search.
+    leaked: bool = false,
     all_clean_json: bool = true,
 };
 
@@ -5306,4 +5343,23 @@ test "browse pages newest-first across blocks, skips non-matching blocks, search
     const bounded = try scope.browse(gpa, .{ .after_seq = 10, .before_seq = 20, .search = "alpha" }, &out);
     try testing.expectEqual(@as(u64, 1), bounded.lines);
     try testing.expectEqual(@as(?u64, null), bounded.next_before_seq);
+
+    // Internal `checkpoint_moment` marks from `kernel_ring` do not inflate `report_count`, and
+    // failed-flush rollback (`goBack`) restores `report_count` to its last committed value.
+    const MarkFields = struct {
+        pub fn writeFields(_: @This(), jw: *json.Stringify) json.Error!void {
+            try jw.objectField("control");
+            try jw.write("checkpoint_moment");
+        }
+    };
+    try scope.append(2_000_000, "control", .{ .inside_report = .kernel_ring }, MarkFields{});
+    try scope.commit();
+    try testing.expectEqual(@as(u64, expected_reports), scope.report_count);
+
+    try scope.append(2_000_001, "file", .{ .inside_report = .kernel_ring }, TextFields{ .label = "rolled-back-report" });
+    try testing.expectEqual(@as(u64, expected_reports + 1), scope.report_count);
+    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+    try testing.expectError(error.WriteFailed, scope.commit());
+    sim.fault = null;
+    try testing.expectEqual(@as(u64, expected_reports), scope.report_count);
 }

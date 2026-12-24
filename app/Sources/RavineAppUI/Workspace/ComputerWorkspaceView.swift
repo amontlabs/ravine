@@ -106,7 +106,8 @@ struct ComputerWorkspaceView: View {
         let activeSelectedSpan = lens == .record ? recordSelectedSpan : lensSelectedSpan
         let workspaceSpan = spanCache.resolve(store: store, computerId: computerId, scope: scope)
         let displayCounts = resolvedLensCounts(scope: scope, lens: lens, span: workspaceSpan, includeReports: selectedKinds.contains(.report))
-        let exactReportCount = resolvedReportCount(scope: scope, span: workspaceSpan)
+        let reportInfo = resolvedReportCount(scope: scope, span: workspaceSpan)
+        let exactReportCount = reportInfo.count
         let receiptKey: ReceiptKey? = if case .receipt(let span) = scope {
             WorkspaceScoping.receiptKey(computer: computerId, span: span)
         } else {
@@ -250,6 +251,7 @@ struct ComputerWorkspaceView: View {
                         failure: failure,
                         narrow: narrow,
                         reportCount: exactReportCount,
+                        reportCountApproximate: reportInfo.approximate,
                         filterText: $filterText,
                         selectedKinds: $selectedKinds,
                         filterFocusTrigger: filterFocusTrigger,
@@ -379,14 +381,18 @@ struct ComputerWorkspaceView: View {
         let epoch: UInt64
     }
 
-    private func resolvedReportCount(scope: ComputerScope, span: WorkspaceSpan) -> UInt64 {
+    private func resolvedReportCount(scope: ComputerScope, span: WorkspaceSpan) -> (count: UInt64, approximate: Bool) {
         if scope.isLive, let log = span.state?.value {
-            if log.reportsLeftOut != nil, let stats = store.recordStatsByComputer[computerId] {
-                return stats.reportCount
+            if log.reportsLeftOut != nil {
+                if let stats = store.recordStatsByComputer[computerId] {
+                    return (stats.reportCount, false)
+                }
+                return (UInt64(log.visibleReportCount), true)
             }
-            return UInt64(log.heldReportCount)
+            return (UInt64(log.visibleReportCount), false)
         }
-        return UInt64(span.receiptLines.reduce(0) { $0 + ($1.is == .report ? 1 : 0) })
+        let count = UInt64(span.receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .report ? 1 : 0) })
+        return (count, span.isCut)
     }
 
     static func suppressesInspector(width: CGFloat, dockOpen: Bool) -> Bool {
@@ -792,6 +798,7 @@ struct WorkspaceLensBar: View {
     let failure: VerifyPin?
     let narrow: Bool
     let reportCount: UInt64
+    var reportCountApproximate: Bool = false
     @Binding var filterText: String
     @Binding var selectedKinds: Set<RecordKindFilter>
     let filterFocusTrigger: UUID?
@@ -868,7 +875,8 @@ struct WorkspaceLensBar: View {
                         .font(RavineFonts.font(size: 12.5, weight: reportsIncluded ? .medium : .regular))
                 }
                 if reportCount > 0 {
-                    Text(verbatim: narrow ? WorkbenchFormat.tokens(reportCount) : WorkbenchFormat.number(reportCount))
+                    let countText = narrow ? WorkbenchFormat.tokens(reportCount) : WorkbenchFormat.number(reportCount)
+                    Text(verbatim: reportCountApproximate ? "≥\(countText)" : countText)
                         .font(.ravineMono(.small))
                         .foregroundStyle(reportsIncluded ? palette.ink2 : palette.ink3)
                 }
@@ -1497,24 +1505,26 @@ struct WorkspaceSpanNotices: View {
     let computerId: UInt64
     var diskBrowser: RecordDiskBrowser? = nil
     var showsStaticCutNotice: Bool? = nil
+    var unreadableOverride: [PresentedUnreadableLine]? = nil
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         // One being read for the first time says so by its totals alone.
         let missing = span.notRead.flatMap { above in store.recordsByComputer[above]?.error.map { (above, $0) } }
+        let unreadable = unreadableOverride ?? span.unreadable
         let showStaticCut = showsStaticCutNotice ?? span.isCut
-        let showDiskBar = diskBrowser.map { $0.isSearchingDisk || $0.isLoadingOlder || $0.canLoadMore || $0.error != nil } ?? false
-        if span.gapCount > 0 || showStaticCut || showDiskBar || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
+        let showDiskBar = diskBrowser.map { $0.isSearchingDisk || $0.isLoadingOlder || $0.canLoadMore || $0.atCap || $0.error != nil } ?? false
+        if span.gapCount > 0 || showStaticCut || showDiskBar || !unreadable.isEmpty || span.staleError != nil || missing != nil {
             VStack(spacing: 0) {
                 if let error = span.staleError {
                     RecordStaleBand(reason: store.readText(error), isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
                         Task { await store.loadRecords(computer: computerId, full: true) }
                     }
                 }
-                if !span.unreadable.isEmpty {
+                if !unreadable.isEmpty {
                     UnreadableLinesNotice(
-                        lines: span.unreadable, reveal: unreadableReveal, autoExpand: unreadableAutoExpand,
+                        lines: unreadable, reveal: unreadableReveal, autoExpand: unreadableAutoExpand,
                         failedFrom: failure?.seq, computerId: computerId)
                 }
                 if span.gapCount > 0 {
@@ -1573,6 +1583,15 @@ struct WorkspaceSpanNotices: View {
                                     browser.loadOlder(using: store)
                                 }
                             }
+                        } else if browser.atCap {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.ink3)
+                                .frame(width: EpistemicRailGeometry.width)
+                                .accessibilityHidden(true)
+                            Text("Showing \(WorkbenchFormat.number(browser.extraLines.count + browser.extraUnreadable.count)) older lines from disk. Narrow the search or kind filter to load more.")
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink2)
                         } else if browser.canLoadMore {
                             Image(systemName: "internaldrive")
                                 .font(.system(size: 10, weight: .medium))

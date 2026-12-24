@@ -2224,13 +2224,62 @@ function lineMetric(l) {
     default: return '';
   }
 }
-const fileFoldBucket = p => {
+const fileDirParts = p => {
   if (!p) return null;
   const abs = p.startsWith('/'), trimmed = p.length > 1 ? p.replace(/\/+$/, '') : p;
   const parts = trimmed.split('/').filter(Boolean);
-  if (parts.length < 2) return 'exact|' + p;
-  const dirs = parts.slice(0, -1), pre = abs ? '/' : '';
-  return dirs.length === 1 ? 'dir1|' + pre + dirs[0] : 'dir2|' + pre + dirs[0] + '/' + dirs[1];
+  return parts.length >= 2 ? { abs, dirs: parts.slice(0, -1) } : null;
+};
+const fileFoldBucket = p => {
+  if (!p) return null;
+  const info = fileDirParts(p);
+  if (!info) return 'exact|' + p;
+  const pre = info.abs ? '/' : '';
+  return info.dirs.length === 1 ? 'dir1|' + pre + info.dirs[0] : 'dir2|' + pre + info.dirs[0] + '/' + info.dirs[1];
+};
+const commonFilePrefix = paths => {
+  if (!paths.length || !paths[0]) return null;
+  if (paths.every(p => p === paths[0])) return { text: paths[0], single: true };
+  const first = fileDirParts(paths[0]); if (!first) return { text: paths[0], single: false };
+  let common = first.dirs.slice();
+  for (let i = 1; i < paths.length; i++) {
+    const next = fileDirParts(paths[i]); if (!next || next.abs !== first.abs) return null;
+    let k = 0; while (k < common.length && k < next.dirs.length && common[k] === next.dirs[k]) k++;
+    if (!k) return null;
+    common = common.slice(0, k);
+  }
+  return { text: (first.abs ? '/' : '') + common.join('/') + '/…', single: false };
+};
+const opBreakdown = (L, i, j, limit = 3) => {
+  const counts = new Map();
+  for (let x = i; x < j; x++) { const op = L[x].f && L[x].f.op; if (op) counts.set(op, (counts.get(op) || 0) + 1); }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, limit).map(([op, n]) => `${fmtN(n)} ${op}`).join(', ');
+};
+const foldRunSummary = (L, i, j) => {
+  const newest = L[j - 1], n = j - i;
+  if (newest.is === 'report') {
+    const ops = opBreakdown(L, i, j, 3);
+    return { text: ops ? `${fmtN(n)} reports · ${ops}` : `${fmtN(n)} reports`, uniform: false, mx: '' };
+  }
+  if (newest.k === 'file_change') {
+    const paths = []; const opsSet = new Set();
+    for (let x = i; x < j; x++) { if (L[x].f && L[x].f.path) paths.push(L[x].f.path); if (L[x].f && L[x].f.op) opsSet.add(L[x].f.op); }
+    const common = commonFilePrefix(paths);
+    if (common && !common.single) {
+      const ops = opBreakdown(L, i, j, 3);
+      return { text: ops ? `${common.text} · ${ops}` : common.text, uniform: false, mx: `${fmtN(new Set(paths).size)} files` };
+    }
+    if (common && common.single && opsSet.size > 1) {
+      const ops = opBreakdown(L, i, j, 3);
+      return { text: ops ? `${common.text} · ${ops}` : common.text, uniform: false, mx: lineMetric(newest) };
+    }
+    return { text: lineText(newest), uniform: true, mx: lineMetric(newest) };
+  }
+  if (newest.k === 'host_reached') {
+    let o = 0, inc = 0; for (let x = i; x < j; x++) { o += L[x].f.bytes_out; inc += L[x].f.bytes_in; }
+    return { text: lineText(newest), uniform: true, mx: newest.f.denied ? '' : '↑ ' + fmtB(o) + ' ↓ ' + fmtB(inc) };
+  }
+  return { text: lineText(newest), uniform: true, mx: lineMetric(newest) };
 };
 const foldKey = l => l.is === 'report' ? 'r|report' : l.k === 'host_reached' ? 'h|' + l.f.host + '|' + l.f.denied : l.k === 'tool_call' ? 't|' + l.f.tool + '|' + l.f.side + '|' + (l.f.command || l.f.path) : l.k === 'file_change' && l.f.path ? 'f|' + fileFoldBucket(l.f.path) : null;
 const lineKey = (cid, l) => cid + ':' + l.seq;
@@ -2289,13 +2338,13 @@ function recRow(r, i, sel) {
   // the fold control sits outside the text, so an ellipsis never hides it
   const fb = fold ? `<span class="foldb" data-fold="1" title="Unfold (Space)">×${r.n}</span>`
     : r.br === 'top' ? `<span class="foldb" data-fold="1" title="Fold back (Space)">×${r.n}${ic('chevd')}</span>` : '';
-  let mx = lineMetric(l);
+  let mx = lineMetric(l), summaryHTML = lineHTML(l);
   if (fold) {
-    const L = c.lines;
-    if (l.k === 'host_reached') { let o = 0, n = 0; for (let x = r.i; x < r.j; x++) { o += L[x].f.bytes_out; n += L[x].f.bytes_in; } mx = l.f.denied ? '' : '↑ ' + fmtB(o) + ' ↓ ' + fmtB(n); }
-    else if (l.k === 'file_change') mx = fmtB(L[r.j - 1].f.size);
+    const run = foldRunSummary(c.lines, r.i, r.j);
+    mx = run.mx;
+    if (!run.uniform) summaryHTML = (l.is === 'report' ? `<span class="tag rep">UNVERIFIED REPORT</span>` : '') + esc(run.text);
   }
-  return `<div class="r${sel ? ' sel' : ''}${l.is === 'report' ? ' report' : ''}" data-i="${i}" role="option" aria-selected="${sel}">${vf ? '<span class="vfmark"></span>' : ''}<span class="bk ${r.br || ''}"${r.br ? ' data-fold="1" title="Fold back"' : ''}></span><span class="rl ${l.is}${vb}"></span><span class="sq">${fmtN(l.seq)}</span><span class="tm">${fmtT(l.t, true)}</span><span class="kd">${KIND[l.k].label}</span><span class="sm">${lineHTML(l)}${vf ? '<span class="tag vf" style="margin-left:8px">VERIFY FAILED</span>' : ''}</span>${fb}<span class="mx">${mx}</span></div>`;
+  return `<div class="r${sel ? ' sel' : ''}${l.is === 'report' ? ' report' : ''}" data-i="${i}" role="option" aria-selected="${sel}">${vf ? '<span class="vfmark"></span>' : ''}<span class="bk ${r.br || ''}"${r.br ? ' data-fold="1" title="Fold back"' : ''}></span><span class="rl ${l.is}${vb}"></span><span class="sq">${fmtN(l.seq)}</span><span class="tm">${fmtT(l.t, true)}</span><span class="kd">${KIND[l.k].label}</span><span class="sm">${summaryHTML}${vf ? '<span class="tag vf" style="margin-left:8px">VERIFY FAILED</span>' : ''}</span>${fb}<span class="mx">${mx}</span></div>`;
 }
 function recSelIndex(cid) {
   const w = ws(cid), rows = REC.rows, k = w.sel.record;
@@ -2582,10 +2631,10 @@ function renderInspector() {
     const r = REC.rows && REC.rows[REC.selIdx];
     if (!r || r.t === 'S') { title = 'Inspector'; body = `<div class="note" style="color:var(--ink3)">No line selected</div>`; }
     else if (r.t === 'F') {
-      const L = comp(r.cid).lines, l = L[r.i]; ikey += '|F' + r.cid + ':' + l.seq;
+      const L = comp(r.cid).lines, l = L[r.j - 1], run = foldRunSummary(L, r.i, r.j); ikey += '|F' + r.cid + ':' + L[r.i].seq;
       title = `${KIND[l.k].label} <span class="m">×${r.n} folded</span>`;
       let list = ''; for (let x = r.j - 1; x >= Math.max(r.i, r.j - 40); x--) list += lk(r.cid, x, esc(lineText(L[x])), lineMetric(L[x]) || fmtT(L[x].t));
-      body = `<div class="sec">${kvRows([['lines', fmtN(L[r.i].seq) + ' – ' + fmtN(L[r.j - 1].seq)], ['from', fmtT(L[r.i].t, true)], ['to', fmtT(L[r.j - 1].t, true)], ['same', esc(lineText(l))]])}</div>
+      body = `<div class="sec">${kvRows([['lines', fmtN(L[r.i].seq) + ' – ' + fmtN(L[r.j - 1].seq)], ['from', fmtT(L[r.i].t, true)], ['to', fmtT(L[r.j - 1].t, true)], [run.uniform ? 'same' : 'group', esc(run.text)]])}</div>
         <div class="sec"><div class="sh">Lines <span class="n">${r.n}</span><span class="grow"></span><button class="btn sm" data-act="unfold">Unfold <span class="kbd">Space</span></button></div>${list}</div>`;
     } else {
       const c = comp(r.cid), l = c.lines[r.i]; ikey += '|L' + r.cid + ':' + l.seq;
@@ -3542,8 +3591,9 @@ function renderLensbar() {
   const vf = w.verify && w.verify.state === 'fail';
   const tab = (k, label) => `<button class="tab" role="tab" data-act="lens" data-lens="${k}" aria-selected="${w.lens === k}" title="${label} (${['record', 'diff', 'network', 'traffic'].indexOf(k) + 1})">${label}<span class="n" data-n="${k}">${fmtN(n[k])}</span>${k === 'record' && vf ? '<i class="vf" title="Verify record failed"></i>' : ''}</button>`;
   const inspOpen = w.insp[w.lens] && !(narrowDock() && w.dock);
+  let repCount = 0; for (const sg of spanSegs(cid)) { const L = comp(sg.cid).lines, end = Math.min(L.length, sg.through); for (let i = sg.after; i < end; i++) if (L[i].is === 'report') repCount++; }
   el.innerHTML = `<div role="tablist" style="display:flex;gap:2px">${tab('record', 'Record')}${tab('diff', 'Diff')}${tab('network', 'Network')}${tab('traffic', 'Traffic')}</div><span class="grow"></span>
-    ${w.lens === 'record' ? `<button class="tool" data-act="toggle-reports" aria-pressed="${!w.kinds || w.kinds.has('report')}" title="Show or hide unverified inside reports"><span class="lbl">Reports</span></button><button class="tool" data-act="kinds" aria-haspopup="menu" aria-expanded="${!!(S.ui.menu && S.ui.menu.kind === 'kinds')}">${ic('kinds')}<span class="lbl">${!isDefaultKinds(w.kinds) && !isAllKinds(w.kinds) ? w.kinds.size + ' kind' + (w.kinds.size === 1 ? '' : 's') : 'Kinds'}</span>${ic('chevd', 's12')}</button>` : ''}
+    ${w.lens === 'record' ? `<button class="tool" data-act="toggle-reports" aria-pressed="${!w.kinds || w.kinds.has('report')}" title="Show or hide unverified inside reports"><span class="lbl">Reports</span>${repCount ? `<span class="n">${fmtN(repCount)}</span>` : ''}</button><button class="tool" data-act="kinds" aria-haspopup="menu" aria-expanded="${!!(S.ui.menu && S.ui.menu.kind === 'kinds')}">${ic('kinds')}<span class="lbl">${!isDefaultKinds(w.kinds) && !isAllKinds(w.kinds) ? w.kinds.size + ' kind' + (w.kinds.size === 1 ? '' : 's') : 'Kinds'}</span>${ic('chevd', 's12')}</button>` : ''}
     <label class="filt">${ic('filter', 's12')}<input id="filt" placeholder="Filter…" value="${esc(w.filter)}" autocomplete="off" spellcheck="false" aria-label="Filter"></label>
     <button class="tool" data-act="insp-toggle" aria-pressed="${inspOpen}" title="Inspector ⌘I" aria-label="Inspector">${ic('insp')}</button>`;
   const f = $('#filt'); let tm = 0;

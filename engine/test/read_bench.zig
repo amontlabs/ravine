@@ -244,6 +244,7 @@ const Bench = struct {
             .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
                 .refused => std.fmt.bufPrint(&buf, "refused {t}", .{api.caseOf(api.ReadReply, "refused", r).*}) catch "",
                 .record_query => std.fmt.bufPrint(&buf, "{d} lines", .{std.mem.count(u8, api.caseOf(api.ReadReply, "record_query", r).lines.slice(), "\n")}) catch "",
+                .record_browse => std.fmt.bufPrint(&buf, "{d} lines", .{std.mem.count(u8, api.caseOf(api.ReadReply, "record_browse", r).lines.slice(), "\n")}) catch "",
                 .checkpoints_list => std.fmt.bufPrint(&buf, "{d} rows", .{api.caseOf(api.ReadReply, "checkpoints_list", r).rows.len}) catch "",
                 .receipts_list => std.fmt.bufPrint(&buf, "{d} rows", .{api.caseOf(api.ReadReply, "receipts_list", r).rows.len}) catch "",
                 .receipts_get => std.fmt.bufPrint(&buf, "{d} facts, {d} more", .{ api.caseOf(api.ReadReply, "receipts_get", r).facts.len, api.caseOf(api.ReadReply, "receipts_get", r).omitted_facts }) catch "",

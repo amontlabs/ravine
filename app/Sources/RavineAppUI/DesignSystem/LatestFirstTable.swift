@@ -209,6 +209,7 @@ private struct Table: NSViewRepresentable {
         private var publishedCount = 0
         private var isSyncing = false
         private var revealPending = false
+        private var nearBottomArmed = true
         private weak var table: RecorderTableView?
         private weak var scroll: NSScrollView?
 
@@ -312,14 +313,23 @@ private struct Table: NSViewRepresentable {
         }
 
         @objc private func boundsChanged() {
-            guard !isSyncing, let scroll else { return }
+            guard !isSyncing else { return }
+            updateViewportAtTop()
+            guard let scroll, let table, !shown.entries.isEmpty else { return }
+            let maxY = scroll.documentVisibleRect.maxY
+            if maxY < table.bounds.height - table.rowHeight * 8 {
+                nearBottomArmed = true
+            } else if nearBottomArmed, maxY >= table.bounds.height - table.rowHeight * 6 {
+                nearBottomArmed = false
+                configuration?.onNearBottom?()
+            }
+        }
+
+        private func updateViewportAtTop() {
+            guard let scroll else { return }
             if LatestFirstViewport.isAtTop(originY: scroll.contentView.bounds.minY, inset: scroll.contentInsets.top) {
                 viewport.clear()
                 publishCount()
-            }
-            if let table, !shown.entries.isEmpty,
-               scroll.documentVisibleRect.maxY >= table.bounds.height - table.rowHeight * 6 {
-                configuration?.onNearBottom?()
             }
         }
 
@@ -338,7 +348,10 @@ private struct Table: NSViewRepresentable {
             table.sizeLastColumnToFit()
         }
 
-        @objc private func liveScrollStarted() { updates.beginScroll() }
+        @objc private func liveScrollStarted() {
+            updates.beginScroll()
+            nearBottomArmed = true
+        }
 
         @objc private func liveScrollEnded() {
             if let incoming = updates.endScroll() { apply(incoming) }
@@ -403,7 +416,8 @@ private struct Table: NSViewRepresentable {
                     }
                 }
             }
-            boundsChanged()
+            if !sameContext { nearBottomArmed = true }
+            updateViewportAtTop()
             syncColumnWidth()
             publishCount()
             refreshVisibleRows()

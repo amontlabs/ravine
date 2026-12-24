@@ -2679,6 +2679,14 @@ pub const Engine = struct {
             const slice = s.checkedSlice() orelse return self.refuse(.invalid_input);
             break :blk if (slice.len > 0) slice else null;
         } else null;
+        const g = self.guard();
+        const leakCheck = struct {
+            fn check(ctx: *const anyopaque, raw: []const u8, clean_json: bool) error{OutOfMemory}!bool {
+                const eng: *const Engine = @ptrCast(@alignCast(ctx));
+                if (clean_json and eng.clearOfSecrets(raw)) return false;
+                return eng.textLeaks(raw);
+            }
+        }.check;
         var page = try scope.browseCached(self.gpa, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
@@ -2693,7 +2701,11 @@ pub const Engine = struct {
             .before_seq = q.before_seq,
             .search = search,
             .byte_budget = api.RecordText.capacity,
+            .guard = if (g) |*gp| gp else null,
+            .leak_check = if (search != null and !self.rt.vault.isEmpty()) leakCheck else null,
+            .leak_ctx = self,
         }, &self.block_cache, &out);
+        if (page.leaked) return self.refuse(.not_allowed);
         try self.handOut(&out);
         var slice: []const u8 = out.items;
         if (slice.len > api.RecordText.capacity) {
@@ -7254,6 +7266,106 @@ test "record.browse pages newest-first, searches case-insensitively, reports exa
     } } }, api.version));
     try std.testing.expect(std.mem.indexOf(u8, e.reply.read.record_browse.lines.slice(), "\"is\":\"report\"") == null);
     try std.testing.expect(e.reply.read.record_browse.next_before_seq != null);
+
+    // A single matching line over `api.RecordText.capacity` is refused with `source_full`.
+    const huge = try gpa.alloc(u8, api.RecordText.capacity + 256);
+    defer gpa.free(huge);
+    @memset(huge, 'z');
+    const HugeFields = struct {
+        blob: []const u8,
+        pub fn writeFields(self: @This(), jw: *std.json.Stringify) io.json.Error!void {
+            try jw.objectField("blob");
+            try jw.write(self.blob);
+        }
+    };
+    const saved_max = scope.source_line_max;
+    scope.source_line_max = api.RecordText.capacity + 1024;
+    defer scope.source_line_max = saved_max;
+    try scope.append(1_800_000_000_000_000_200, "file_change", .{ .outside_fact = .disk_tap }, HugeFields{ .blob = huge });
+    scope.source_line_max = saved_max;
+    try scope.commit();
+    const huge_seq = scope.next_seq - 1;
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 1,
+        .after_seq = huge_seq - 1,
+        .before_seq = huge_seq + 1,
+        .search = null,
+    } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.source_full, e.reply.read.refused);
+
+    // Add a secret, then append both a `file_change` whose path `handOut` redacts and an
+    // unredacted line containing the secret value directly to the scope:
+    // 1. Searching for the secret in the redacted path does NOT match (matched post-redaction).
+    // 2. Searching with an unrelated needle across the leaked line still refuses `.not_allowed`
+    //    (no boolean oracle distinguishing matching vs non-matching guesses).
+    const secret_val = "sk_secret_browse_oracle_9999";
+    var hosts_list: api.SecretHosts = .{};
+    try hosts_list.append(try api.Host.init("api.example.com"));
+    try host.run(.{ .secrets = .{ .add = .{
+        .name = try api.SecretName.init("browse-tok"),
+        .allowed_hosts = hosts_list,
+        .value = try api.SecretValue.init(secret_val),
+    } } });
+
+    const PathFields = struct {
+        path: []const u8,
+        pub fn writeFields(self: @This(), jw: *std.json.Stringify) io.json.Error!void {
+            try jw.objectField("op");
+            try jw.write("write");
+            try jw.objectField("path");
+            try jw.write(self.path);
+            try jw.objectField("path_escaped");
+            try jw.write(true);
+        }
+    };
+    try scope.append(1_800_000_000_000_000_300, "file_change", .{ .outside_fact = .disk_tap }, PathFields{ .path = "\\x01" ++ secret_val });
+    const redacted_seq = scope.next_seq - 1;
+    try scope.append(1_800_000_000_000_000_301, "host_reached", .{ .outside_fact = .boundary }, HugeFields{ .blob = secret_val });
+    const leaked_seq = scope.next_seq - 1;
+    try scope.commit();
+
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 10,
+        .after_seq = redacted_seq - 1,
+        .before_seq = redacted_seq + 1,
+        .search = try api.RecordSearchText.init("browse_oracle_9999"),
+    } } }, api.version));
+    try std.testing.expectEqual(@as(usize, 0), e.reply.read.record_browse.lines.slice().len);
+
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 10,
+        .after_seq = leaked_seq - 1,
+        .before_seq = leaked_seq + 1,
+        .search = try api.RecordSearchText.init("totally-unrelated-needle"),
+    } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 10,
+        .after_seq = leaked_seq - 1,
+        .before_seq = leaked_seq + 1,
+        .search = null,
+    } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
 }
 
 test "a half-close during a frame drains replies owed for earlier requests" {

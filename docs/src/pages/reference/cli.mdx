@@ -145,7 +145,7 @@ Read and verify the outside record, inspect matcher opinions, and export receipt
 | `ravine record opinions <computer> [--limit <n>] [--after <seq>]` | Print matcher opinions linking reports to facts (stored apart from the record). |
 | `ravine receipts list <computer> [--since <t>] [--until <t>]` | List checkpoint-to-checkpoint receipts for a computer. |
 | `ravine receipts get [receipt] [--computer <c> --from <ck1> --to <ck2>]` | Show outside facts and gaps between two checkpoints (including across forks). |
-| `ravine receipts export [receipt] [--computer <c> --from <ck1> --to <ck2>] [--format markdown\|jsonl\|bundle] [--include-record] [--include-diffs] [--dest-path <path>]` | Export a receipt. Matches `Ravine.app`'s Copy / Export bytes when given the same options (the app always includes `--include-record` and `--include-diffs`). |
+| `ravine receipts export [receipt] [--computer <c> --from <ck1> --to <ck2>] [--format markdown\|jsonl\|bundle] [--include-record] [--include-diffs] [--dest-path <path>]` | Export a receipt. Matches `Ravine.app`'s **Copy as Markdown** when run with `--format markdown`, and matches **Export Markdown…** / **Export JSONL…** / **Export bundle…** when run with `--include-record --include-diffs`. |
 
 ### `extensions` and `panels`
 

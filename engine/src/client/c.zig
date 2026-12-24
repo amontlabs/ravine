@@ -1834,6 +1834,7 @@ pub export fn ravine_record_browse(
     var st: RavineStatus = undefined;
     const call = Call.begin(h, &st) orelse return st;
     defer call.end();
+    if (call.client.reads.negotiatedVersion() < 10) return refused(.not_supported_in_mvp);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
     const search_slice = strOf(search) orelse return invalidArg("search is NULL with non-zero length");
     const search_opt: ?api.RecordSearchText = if (search_slice.len > 0)

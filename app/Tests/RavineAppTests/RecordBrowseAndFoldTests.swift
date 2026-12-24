@@ -217,4 +217,145 @@ import Testing
         #expect(!browser.canLoadMore)
         browser.cancel()
     }
+
+    // MARK: Regression tests for Opus review findings (M1, M5, M6, S2, S8, S11)
+
+    @MainActor
+    @Test func singleFileWithDifferentOpsShowsOpBreakdownAndIsNotUniform() async throws {
+        let baseNs: Int64 = 1_764_000_000_000_000_000
+        let lines: [RecordLine] = [
+            Wire.recordLine(seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: baseNs + 1,
+                            kind: "file_change", fields: ["op": "create", "path": "/tmp/x", "size": 10]),
+            Wire.recordLine(seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: baseNs + 2,
+                            kind: "file_change", fields: ["op": "write", "path": "/tmp/x", "size": 20]),
+            Wire.recordLine(seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: baseNs + 3,
+                            kind: "file_change", fields: ["op": "delete", "path": "/tmp/x"]),
+        ]
+        let model = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 1))
+        #expect(model.entries.count == 1)
+        guard case .folded(let run) = model.entries[0] else {
+            Issue.record("expected folded run for 3 ops on /tmp/x")
+            return
+        }
+        #expect(!run.isUniform, "create/write/delete on the same path must never be marked uniform")
+        #expect(run.summaryText.contains("/tmp/x"))
+        #expect(run.summaryText.contains("1 create"))
+        #expect(run.summaryText.contains("1 write"))
+        #expect(run.summaryText.contains("1 delete"))
+    }
+
+    @MainActor
+    @Test func unfoldedRunStaysUnfoldedWhenOlderDiskLinesExtendIt() async throws {
+        let baseNs: Int64 = 1_764_000_000_000_000_000
+        let initial: [RecordLine] = (10...12).map { seq in
+            Wire.recordLine(seq: UInt64(seq), history: Wire.historyHex(1), eventSeq: UInt64(seq), computer: 1,
+                            timeNs: baseNs + Int64(seq), kind: "file_change",
+                            fields: ["op": "write", "path": "/tmp/a.log", "size": 5])
+        }
+        let key1 = RecorderKey(
+            count: initial.count, firstSeq: initial.first?.seq, lastSeq: initial.last?.seq, shown: initial.count,
+            versions: [1], window: .live, pill: .all, search: "", unfoldedKeys: ["c1:10"])
+        let m1 = try #require(await RecorderModel.build(lines: initial, key: key1, version: 1))
+        #expect(m1.entries.count == 3)
+
+        // Older page adds seqs 7..9 to the same run: oldest seq changes from 10 to 7, but run stays unfolded.
+        let extended: [RecordLine] = (7...12).map { seq in
+            Wire.recordLine(seq: UInt64(seq), history: Wire.historyHex(1), eventSeq: UInt64(seq), computer: 1,
+                            timeNs: baseNs + Int64(seq), kind: "file_change",
+                            fields: ["op": "write", "path": "/tmp/a.log", "size": 5])
+        }
+        let key2 = RecorderKey(
+            count: extended.count, firstSeq: extended.first?.seq, lastSeq: extended.last?.seq, shown: extended.count,
+            versions: [2], window: .live, pill: .all, search: "", unfoldedKeys: ["c1:10"])
+        let m2 = try #require(await RecorderModel.build(lines: extended, key: key2, version: 2))
+        #expect(m2.entries.count == 6, "unfolded run must stay unfolded when older lines extend it")
+    }
+
+    @Test func diskFilterPreservesKindsWhenUnreadableIsChecked() {
+        let withoutFiles = RecordKindFilter.defaultKinds.subtracting([.fileChange])
+        #expect(withoutFiles.contains(.unreadable))
+        let mapped = RecordKindFilter.diskFilter(for: withoutFiles)
+        #expect(mapped.filter == .facts)
+        #expect(mapped.kinds != nil)
+        #expect(mapped.kinds?.contains(.fileChange) == false)
+        #expect(mapped.kinds?.contains(.hostReached) == true)
+
+        // Unreadable alone leaves kinds nil so disk scans every kind for unreadable lines.
+        let unreadableOnly = RecordKindFilter.diskFilter(for: [.unreadable])
+        #expect(unreadableOnly.kinds == nil)
+    }
+
+    @Test func checkpointMomentReportsDoNotInflateVisibleReportCount() {
+        let moment = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 100,
+            kind: "control", is: "report", fields: ["control": "checkpoint_moment"], inside: "kernel_ring")
+        let real = Wire.recordLine(
+            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: 200,
+            kind: "file", is: "report", fields: ["op": "write"], inside: "kernel_ring")
+        let log = RecordLog(lines: [moment, real])
+        #expect(moment.isMomentMark)
+        #expect(log.visibleReportCount == 1)
+    }
+
+    @MainActor
+    @Test func diskBrowserTracksAdvancingEvictionGapsAndClearsOnContextChangeOffline() async throws {
+        let h = Harness()
+        try await h.start()
+        defer { Task { await h.stop() } }
+        let c = try await h.setUpComputer()
+
+        var seeded: [RecordLine] = []
+        for i in 1...40 {
+            let seq = UInt64(10_000 + i)
+            let timeNs = Int64(seq) * 1_000_000
+            seeded.append(Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq,
+                computer: c, timeNs: timeNs,
+                kind: "host_reached", is: "fact", fields: ["host": "h-\(i).example:443"], outside: "boundary"))
+        }
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = seeded
+            h.engine.unreadableRecordLineAt = 10_005
+        }
+
+        let browser = RecordDiskBrowser()
+        let liveCtx = RecordDiskBrowser.Context(
+            computerId: c, history: h.store.projection?.history,
+            afterSeq: nil, throughSeq: nil, sinceNs: nil, untilNs: nil,
+            filter: .facts, kinds: nil, search: "")
+
+        // First eviction at seq 10_010, then eviction advances to 10_020 BEFORE paging starts.
+        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_011, store: h.store, debounceMs: 0)
+        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_021, store: h.store, debounceMs: 0)
+        #expect(browser.nextBeforeSeq == 10_021)
+
+        // Page all the way down to start (loads 19 readable + 1 unreadable across 10_001..10_020, plus setup lines).
+        browser.loadOlder(using: h.store, pageSize: 50)
+        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(browser.extraLines.filter { $0.seq > 10_000 }.count == 19)
+        #expect(browser.extraLines.allSatisfy { $0.seq < 10_021 })
+        #expect(browser.extraUnreadable.count == 1)
+        #expect(browser.extraUnreadable.first?.seq == 10_005)
+        #expect(browser.reachedStart)
+        #expect(!browser.canLoadMore)
+
+        // Live eviction advances further to 10_030 AFTER reaching start: must open a pending gap for 10_021..10_030!
+        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_031, store: h.store, debounceMs: 0)
+        #expect(browser.pendingGap != nil)
+        #expect(browser.canLoadMore)
+        browser.loadOlder(using: h.store, pageSize: 50)
+        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(browser.pendingGap == nil)
+        #expect(browser.extraLines.contains { $0.seq == 10_025 })
+        #expect(browser.extraLines.contains { $0.seq == 10_030 })
+
+        // Switching scope offline clears stale Live lines immediately (M6).
+        let receiptCtx = RecordDiskBrowser.Context(
+            computerId: c, history: h.store.projection?.history,
+            afterSeq: 10_030, throughSeq: 10_040, sinceNs: nil, untilNs: nil,
+            filter: .facts, kinds: nil, search: "")
+        browser.clearIfContextChanged(receiptCtx)
+        #expect(browser.extraLines.isEmpty)
+        #expect(browser.context == receiptCtx)
+    }
 }

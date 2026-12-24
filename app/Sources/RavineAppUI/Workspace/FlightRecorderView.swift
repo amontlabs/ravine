@@ -848,6 +848,7 @@ struct FlightRecorderView: View {
     @State private var unfoldedKeys: Set<String> = []
     @State private var model = RecorderModel.empty
     @State private var diskBrowser = RecordDiskBrowser()
+    @State private var mergeCache = LastValueCache<DiskMergeKey, MergedDiskSpan>()
     @State private var frozenSpan: WorkspaceSpan?
     @State private var frozenKey: RecorderKey?
     @State private var pendingNavigation: RecorderNavigation?
@@ -877,16 +878,37 @@ struct FlightRecorderView: View {
         }
         let log = span.state?.value
         let activeMissing = activeFilterMissing(log: log, span: span)
-        let mergedLines = RecordDiskBrowser.merge(base: span.receiptLines, extra: diskBrowser.extraLines)
+        let ancestorCut = ancestorIsCut(span: span)
         let diskContext = makeDiskContext(span: span)
+        let browserMatches = diskBrowser.context == diskContext
+        let recordVersions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
+        let merged = mergeCache.value(for: DiskMergeKey(
+            versions: recordVersions,
+            baseCount: span.receiptLines.count,
+            baseUnreadableCount: span.unreadable.count,
+            extraVersion: browserMatches ? diskBrowser.extraVersion : 0,
+            browserMatches: browserMatches,
+            window: span.window
+        )) {
+            if !browserMatches || (diskBrowser.extraLines.isEmpty && diskBrowser.extraUnreadable.isEmpty) {
+                return MergedDiskSpan(lines: span.receiptLines, unreadable: span.unreadable)
+            }
+            return MergedDiskSpan(
+                lines: RecordDiskBrowser.merge(base: span.receiptLines, extra: diskBrowser.extraLines),
+                unreadable: RecordDiskBrowser.mergeUnreadable(
+                    base: span.unreadable, extra: diskBrowser.extraUnreadable, computerId: computerId)
+            )
+        }
+        let mergedLines = merged.lines
+        let mergedUnreadable = merged.unreadable
         let key: RecorderKey = if !isActive, let frozenKey {
             frozenKey
         } else {
             RecorderKey(
                 count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
                 shown: mergedLines.count,
-                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
-                extraVersion: diskBrowser.extraVersion,
+                versions: recordVersions,
+                extraVersion: browserMatches ? diskBrowser.extraVersion : 0,
                 history: store.projection?.history,
                 window: span.window, pill: pill, search: effectiveSearch,
                 allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
@@ -896,9 +918,9 @@ struct FlightRecorderView: View {
         let isCurrent = model.key == key
         let showingUnreadable: Bool = {
             if let kinds = effectiveAllowedKinds {
-                return kinds == [.unreadable] && !span.unreadable.isEmpty
+                return kinds == [.unreadable] && !mergedUnreadable.isEmpty
             }
-            return pill == .unreadable && !span.unreadable.isEmpty
+            return pill == .unreadable && !mergedUnreadable.isEmpty
         }()
         let selectedEntry = selection.flatMap { model.entry(for: $0) }
         let selectionSpan = selection.flatMap { model.selectionSpan(for: $0, fallbackComputer: computerId) }
@@ -909,7 +931,8 @@ struct FlightRecorderView: View {
                     store: store, span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: showingUnreadable,
                     failure: failure, computerId: computerId,
                     diskBrowser: diskBrowser,
-                    showsStaticCutNotice: activeMissing.hasMissing && diskBrowser.diskUnavailable)
+                    showsStaticCutNotice: (activeMissing.hasMissing && diskBrowser.diskUnavailable) || ancestorCut,
+                    unreadableOverride: mergedUnreadable)
                     .frame(maxHeight: showingUnreadable ? .infinity : nil, alignment: .top)
                 ZStack {
                     LatestFirstTable(
@@ -973,11 +996,16 @@ struct FlightRecorderView: View {
         }
         .background(palette.e1, ignoresSafeAreaEdges: [])
         .onExitCommand(perform: escape)
-        .onChange(of: model.rows.count + span.unreadable.count, initial: true) { _, count in
+        .onChange(of: model.rows.count + mergedUnreadable.count, initial: true) { _, count in
             onRecordCountChange?(count)
         }
         .onDisappear { diskBrowser.cancel() }
-        .onChange(of: DiskSyncTrigger(context: diskContext, hasMissing: activeMissing.hasMissing, isActive: isActive, connected: store.connectionState.isLive), initial: true) {
+        .onChange(of: DiskSyncTrigger(
+            context: diskContext, hasMissing: activeMissing.hasMissing,
+            initialBeforeSeq: activeMissing.initialBeforeSeq,
+            isActive: isActive, connected: store.connectionState.isLive
+        ), initial: true) {
+            diskBrowser.clearIfContextChanged(diskContext)
             guard isActive, store.connectionState.isLive, span.window.isResolved else { return }
             diskBrowser.sync(
                 context: diskContext,
@@ -1015,7 +1043,7 @@ struct FlightRecorderView: View {
             active: isActive, version: model.version
         ), initial: true) {
             guard isActive, isCurrent, let pendingNavigation else { return }
-            navigate(pendingNavigation, span: span)
+            navigate(pendingNavigation, span: span, lines: mergedLines, unreadable: mergedUnreadable)
         }
         .task(id: key) {
             frozenSpan = span
@@ -1028,22 +1056,48 @@ struct FlightRecorderView: View {
     private struct DiskSyncTrigger: Equatable {
         let context: RecordDiskBrowser.Context
         let hasMissing: Bool
+        let initialBeforeSeq: UInt64?
         let isActive: Bool
         let connected: Bool
     }
 
+    private struct DiskMergeKey: Equatable {
+        let versions: [UInt64]
+        let baseCount: Int
+        let baseUnreadableCount: Int
+        let extraVersion: UInt64
+        let browserMatches: Bool
+        let window: WorkspaceWindow
+    }
+
+    private struct MergedDiskSpan {
+        let lines: [RecordLine]
+        let unreadable: [PresentedUnreadableLine]
+    }
+
     private func makeDiskContext(span: WorkspaceSpan) -> RecordDiskBrowser.Context {
         let disk = RecordKindFilter.diskFilter(for: effectiveAllowedKinds)
+        // App time windows are `(fromNs, toNs]`; engine queries are `[sinceNs, untilNs)`.
+        let sinceNs: Int64? = span.window.bySeq ? nil : span.window.fromNs.map { $0 == Int64.max ? Int64.max : $0 + 1 }
+        let untilNs: Int64? = span.window.bySeq ? nil : span.window.toNs.flatMap { $0 == Int64.max ? nil : $0 + 1 }
         return RecordDiskBrowser.Context(
             computerId: computerId,
             history: store.projection?.history,
             afterSeq: span.window.bySeq ? span.window.afterSeq : nil,
             throughSeq: span.window.bySeq ? span.window.throughSeq : nil,
-            sinceNs: span.window.bySeq ? nil : span.window.fromNs,
-            untilNs: span.window.bySeq ? nil : span.window.toNs,
+            sinceNs: sinceNs,
+            untilNs: untilNs,
             filter: disk.filter,
             kinds: disk.kinds,
             search: effectiveSearch)
+    }
+
+    private func ancestorIsCut(span: WorkspaceSpan) -> Bool {
+        guard span.window.isResolved else { return false }
+        return span.window.ancestors.contains { seg in
+            guard let log = store.recordsByComputer[seg.computer]?.value, let leftOut = log.leftOut else { return false }
+            return log.lines.isEmpty || WorkspaceWindow.seq(after: seg.afterSeq, through: seg.throughSeq).reaches(leftOut)
+        }
     }
 
     /// Whether lines matching the active filter were left out of the in-memory `RecordLog`, plus
@@ -1148,16 +1202,26 @@ struct FlightRecorderView: View {
         }
     }
 
-    private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
+    private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan, lines: [RecordLine], unreadable: [PresentedUnreadableLine]) {
         switch request.action {
         case .jump(let seq, let computer):
-            let asked = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            let asked = RecorderModel.wanted(seq, of: computer, own: computerId, in: lines)
+            // Check already-loaded lines (including disk-paged lines) before clamping to oldest in-memory.
+            if let entry = model.entry(for: asked) {
+                if case .folded(let run) = entry {
+                    unfoldedKeys.insert(run.foldKey)
+                }
+                pendingNavigation = nil
+                selection = asked
+                reveal = request.id
+                return
+            }
             // A line held that the span does not show was not let go of.
             let isHeld = if case .computer(let id) = asked.scope {
                 store.recordsByComputer[id]?.value?.holds(seq: asked.seq) == true
             } else { false }
             let wanted = RecorderModel.oldestHeld(
-                asked, in: span.receiptLines, unreadable: span.unreadable, isCut: span.isCut && !isHeld)
+                asked, in: lines, unreadable: unreadable, isCut: span.isCut && !isHeld)
             if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
@@ -1167,7 +1231,10 @@ struct FlightRecorderView: View {
                 reveal = request.id
                 return
             } else if effectiveAllowedKinds?.contains(.report) == false,
-                      span.receiptLines.contains(where: { $0.seq == wanted.seq && $0.computer == wanted.scope && $0.is == .report }),
+                      lines.contains(where: {
+                          ($0.seq == asked.seq && $0.computer == asked.scope || $0.seq == wanted.seq && $0.computer == wanted.scope)
+                              && EpistemicClassifier.classify(recordLine: $0) == .report
+                      }),
                       let onShowReports {
                 onShowReports()
                 return
@@ -1175,7 +1242,7 @@ struct FlightRecorderView: View {
                 pill = .all
                 onClearFilters?()
                 return
-            } else if let line = span.unreadable.first(where: { $0.line.seq == seq && (computer == nil || $0.scope == wanted.scope) }) {
+            } else if let line = unreadable.first(where: { $0.line.seq == seq && (computer == nil || $0.scope == wanted.scope) }) {
                 unreadableReveal = RecordLineID(scope: line.scope, seq: seq)
                 selection = nil
                 pendingNavigation = nil
@@ -1597,11 +1664,18 @@ struct RecorderModel: Sendable {
                 return (newest.plainText, true, "↑ \(WorkbenchFormat.bytes(bytesOut)) ↓ \(WorkbenchFormat.bytes(bytesIn))")
             case .fileChange:
                 let paths = rows.compactMap { $0.line.fields["path"]?.stringValue }.filter { !$0.isEmpty }
-                if let common = WorkbenchFormat.commonFilePrefix(of: paths), !common.isSingleFile {
-                    let uniqueFiles = Set(paths).count
-                    let ops = opBreakdown(of: rows, limit: 3)
-                    let summary = ops.isEmpty ? common.text : "\(common.text) · \(ops)"
-                    return (summary, false, "\(WorkbenchFormat.number(uniqueFiles)) files")
+                let opsSet = Set(rows.compactMap { $0.line.fields["op"]?.stringValue }.filter { !$0.isEmpty })
+                if let common = WorkbenchFormat.commonFilePrefix(of: paths) {
+                    if !common.isSingleFile {
+                        let uniqueFiles = Set(paths).count
+                        let ops = opBreakdown(of: rows, limit: 3)
+                        let summary = ops.isEmpty ? common.text : "\(common.text) · \(ops)"
+                        return (summary, false, "\(WorkbenchFormat.number(uniqueFiles)) files")
+                    } else if opsSet.count > 1 {
+                        let ops = opBreakdown(of: rows, limit: 3)
+                        let summary = ops.isEmpty ? common.text : "\(common.text) · \(ops)"
+                        return (summary, false, WorkbenchFormat.recordMetric(for: line))
+                    }
                 }
                 return (newest.plainText, true, WorkbenchFormat.recordMetric(for: line))
             default:
@@ -1902,11 +1976,19 @@ struct RecorderModel: Sendable {
                     entries.append(.line(rows[idx], bracket: nil, foldKey: nil, foldCount: nil))
                 case .folded(let range, let runKey):
                     openDay(rows[range.upperBound - 1])
-                    if unfoldedKeys.contains(runKey) {
+                    let prefix = scopePrefix(rows[range.lowerBound].id.scope)
+                    let matchedUnfoldKey: String? = if unfoldedKeys.contains(runKey) {
+                        runKey
+                    } else if !unfoldedKeys.isEmpty {
+                        rows[range].lazy.map { "\(prefix):\($0.id.seq)" }.first { unfoldedKeys.contains($0) }
+                    } else {
+                        nil
+                    }
+                    if let activeKey = matchedUnfoldKey {
                         for x in stride(from: range.upperBound - 1, through: range.lowerBound, by: -1) {
                             let bracket: FoldBracket =
                                 x == range.upperBound - 1 ? .top : x == range.lowerBound ? .bot : .mid
-                            entries.append(.line(rows[x], bracket: bracket, foldKey: runKey, foldCount: range.count))
+                            entries.append(.line(rows[x], bracket: bracket, foldKey: activeKey, foldCount: range.count))
                         }
                     } else {
                         entries.append(.folded(FoldedRun(foldKey: runKey, rows: Array(rows[range]))))

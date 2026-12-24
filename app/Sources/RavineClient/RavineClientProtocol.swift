@@ -190,7 +190,7 @@ extension RavineClientProtocol {
         let all = try recordEntries(RecordQuery(computer: query.computer))
         let totalLines = UInt64(all.count)
         let reportCount = UInt64(all.reduce(0) { acc, entry in
-            if case .line(let line) = entry, line.is == .report { return acc + 1 }
+            if case .line(let line) = entry, line.is == .report, !line.isMomentMark { return acc + 1 }
             return acc
         })
         if query.limit == 0 {

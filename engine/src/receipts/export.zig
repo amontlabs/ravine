@@ -1365,7 +1365,7 @@ const KernelReportSummary = struct {
         return true;
     }
 
-    fn writeMd(self: *const KernelReportSummary, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn writeMd(self: *const KernelReportSummary, w: *std.Io.Writer, include_record: bool) std.Io.Writer.Error!void {
         if (self.total == 0) return;
         try w.print("- `kernel_ring` {d} {s} (", .{ self.total, if (self.total == 1) "report" else "reports" });
         var first_kind = true;
@@ -1403,13 +1403,17 @@ const KernelReportSummary = struct {
                 try w.print("`{s}`: {d}", .{ pair.name, pair.count });
             }
         }
-        try w.writeAll("; export with `--include-record`, JSONL, or bundle for every line)\n");
+        if (include_record) {
+            try w.writeAll("; every line is in the Record section below)\n");
+        } else {
+            try w.writeAll("; export with `--include-record`, JSONL, or bundle for every line)\n");
+        }
     }
 };
 
 /// Writes Markdown `## Reports (unverified)`: summarizes high-volume `kernel_ring` tracepoint
 /// reports by exact kind/op count while printing every other report verbatim.
-fn writeMdReports(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: anytype) !void {
+fn writeMdReports(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: anytype, include_record: bool) !void {
     var any_other = false;
     var kernel: KernelReportSummary = .{};
     if (src.summary().has(.reports)) {
@@ -1420,7 +1424,7 @@ fn writeMdReports(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src
             any_other = true;
         }
     }
-    try kernel.writeMd(w);
+    try kernel.writeMd(w, include_record);
     if (!any_other and kernel.total == 0) try w.writeAll("None.\n");
 }
 
@@ -1477,7 +1481,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Ravine has not checked them.\n\n");
-    try writeMdReports(w, &scratch_buf, src);
+    try writeMdReports(w, &scratch_buf, src, include_record);
 
     if (include_diffs) {
         // The file changes' lines, as one JSON array.
@@ -3224,11 +3228,13 @@ test "Markdown summarizes high-volume kernel_ring reports by exact counts while 
     const reports_at = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
     const reports = md[reports_at..];
     try std.testing.expect(std.mem.indexOf(u8, reports, "custom-probe-note") != null);
-    try std.testing.expect(std.mem.indexOf(u8, reports, "`kernel_ring` 3 reports (`file`: 2, `process`: 1; `write`: 2, `exec`: 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reports, "`kernel_ring` 3 reports (`file`: 2, `process`: 1; `write`: 2, `exec`: 1; export with `--include-record`, JSONL, or bundle for every line)") != null);
     // Individual kernel_ring JSON lines do not flood summary Markdown.
     try std.testing.expect(std.mem.indexOf(u8, reports, "\"pid\":10") == null);
-    // Full export (Markdown with include_record, and JSONL) keeps every single line verbatim.
+    // Full export (Markdown with include_record, and JSONL) keeps every single line verbatim and adjusts the hint.
     const full_md = try render(arena, &r, .markdown, true, true);
+    try std.testing.expect(std.mem.indexOf(u8, full_md, "every line is in the Record section below)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_md, "export with `--include-record`") == null);
     try std.testing.expect(std.mem.indexOf(u8, full_md, "\"pid\":10") != null);
     const jsonl = try render(arena, &r, .jsonl, true, true);
     try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"pid\":10") != null);

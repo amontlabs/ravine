@@ -29,8 +29,9 @@ pub const HistoryId = ids.HistoryId;
 pub const limits_profile = @import("build_options").limits_profile;
 
 /// The protocol version this definition describes. Version 10: a computer its helper paused for its
-/// disk says so (`ComputerRow.pause_cause`), and it may go from running to paused with no pause of
-/// yours. Version 9: a computer's listening ports are
+/// disk says so (`ComputerRow.pause_cause`), it may go from running to paused with no pause of
+/// yours, and clients can browse and search records newest-first on disk (`record.browse`,
+/// `ReadReply.record_browse`). Version 9: a computer's listening ports are
 /// reported (`listeners_changed`), a port is opened as a forward or as the computer's preview
 /// (`ports.open`), and ports are pre-granted and revoked by range (`ports.grant`,
 /// `ports.revoke`); a port's row says who granted it. Version 8: you may grant a computer a channel

@@ -42,7 +42,6 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
         let hasReport = selected.contains(.report)
         let hasFacts = !selected.subtracting([.report]).isEmpty
         let filter: RecordFilter = hasReport ? (hasFacts ? .all : .reports) : .facts
-        if selected.contains(.unreadable) { return (filter, nil) }
         let queryKinds = Set(selected.compactMap(\.queryKind))
         return (filter, queryKinds.isEmpty ? nil : queryKinds)
     }

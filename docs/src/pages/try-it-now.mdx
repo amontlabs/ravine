@@ -110,7 +110,7 @@ List `work`'s checkpoints to get their exact numbers (checkpoint numbers are sha
 ravine checkpoints list work
 ```
 
-Export a receipt comparing `<before>` and `<after>` (including `--include-record` and `--include-diffs` matches the app's Copy / Export output):
+Export a receipt comparing `<before>` and `<after>` (plain `--format markdown` matches **Copy as Markdown**; adding `--include-record --include-diffs` matches **Export Markdown…**):
 
 ```sh
 ravine receipts export --computer work --from <before> --to <after> --format markdown --include-record --include-diffs
