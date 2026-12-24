@@ -32,3 +32,9 @@ prototyping fast and structurally deduplicated.
 polarzero confirmed keeping the native Swift Mac app for performance and UX while maintaining an
 HTML workbench in sync for prototyping, and asked to deduplicate as much as possible into shared
 files with a clear process that prevents drift structurally.
+
+## polarzero's words, 24 December 2026
+
+polarzero dropped the HTML workbench and sync pipeline (`design/` and `tools/design/sync.mjs`) so
+UI tokens, geometry, copy and views live directly in native Swift without maintaining a parallel
+HTML target.

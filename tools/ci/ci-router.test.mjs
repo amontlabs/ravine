@@ -379,13 +379,11 @@ test('non-engine docs/plan/website/films/vm-kernel edits skip engine-tests, engi
   }
 });
 
-test('app/, design/, tools/design/ run app-macos on PR/dispatch/schedule and skip on push', () => {
+test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
   const appOnlyFiles = [
     'app/Package.swift',
     'app/Sources/RavineAppUI/AppView.swift',
     'app/Tests/RavineAppTests/StoreTests.swift',
-    'design/tokens.json',
-    'tools/design/sync.mjs',
   ];
 
   for (const file of appOnlyFiles) {

@@ -21,7 +21,6 @@
   "include": [
     "../tools/plan/**/*.js",
     "../tools/workshop/**/*.js",
-    "../tools/design/**/*.mjs",
     "../tools/ci/**/*.mjs",
     "scripts/**/*.mjs"
   ],

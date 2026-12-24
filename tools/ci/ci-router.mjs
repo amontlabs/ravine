@@ -72,8 +72,6 @@ export const ENGINE_SIMS_EXACT = Object.freeze([
 
 export const APP_MACOS_PREFIXES = Object.freeze([
   'app/',
-  'design/',
-  'tools/design/',
   'engine/src/',
   'engine/include/',
   'engine/entitlements/',

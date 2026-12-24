@@ -73,7 +73,7 @@ export const SCOPES = Object.freeze({
   'engine-preflight': { paths: CI_INPUTS, toolchain: () => ENGINE_TOOLCHAIN, granularKind: 'preflight' },
   app: {
     paths: [
-      'app', 'design', 'tools/design', 'engine/entitlements', 'engine/include/ravine_client.h',
+      'app', 'engine/entitlements', 'engine/include/ravine_client.h',
       'engine/src', 'engine/build.zig', 'engine/build.zig.zon', 'engine/test/e2e_engine.zig',
       'engine/test/support.zig', 'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS, APP_SWIFT_TESTS_LIB,
       // The bundle scripts' tests run vm/stage.sh on a copy of the VM runtime's sources.
@@ -101,12 +101,11 @@ export const SCOPES = Object.freeze({
     toolchain: nodeToolchainFn,
   },
   'website-typecheck': {
-    paths: ['website', 'tools/plan', 'tools/workshop', 'tools/design', 'tools/ci'],
+    paths: ['website', 'tools/plan', 'tools/workshop', 'tools/ci'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },
   'website-build': { paths: WEBSITE_FULL_PATHS, toolchain: nodeToolchainFn, websiteMode: true },
-  design: { paths: ['design', 'tools/design', 'app/Sources/RavineAppUI/DesignSystem', ...CI_INPUTS], toolchain: nodeToolchainFn },
   links: { paths: CI_INPUTS, toolchain: () => ['platform', 'lychee'], linksMode: true },
 });
 
@@ -2560,12 +2559,11 @@ export function runSelfCheck(env = process.env) {
   const git = resolveExec('git', checkEnv.PATH ?? '', checkEnv);
   if (!git) throw new Error('git executable not found');
   try {
-    for (const rel of ['design', 'tools/ci', 'tools/design', 'engine/src/core', 'engine/sim', 'engine/test', 'engine/check', 'engine/include', 'extensions/anthropic', 'vm/image']) {
+    for (const rel of ['tools/ci', 'tools/workshop', 'engine/src/core', 'engine/sim', 'engine/test', 'engine/check', 'engine/include', 'extensions/anthropic', 'vm/image']) {
       mkdirSync(join(repo, rel), { recursive: true });
     }
     writeFileSync(join(repo, '.gitignore'), 'ignored.txt\n');
-    writeFileSync(join(repo, 'design/tokens.json'), '{"a":1}\n');
-    writeFileSync(join(repo, 'tools/design/sync.mjs'), '// sync\n');
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// workshop 1\n');
     writeFileSync(join(repo, 'extensions/anthropic/manifest.json'), '{}\n');
     writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\n');
     writeFileSync(join(repo, 'engine/include/ravine_client.h'), '// header\n');
@@ -2599,46 +2597,46 @@ export function runSelfCheck(env = process.env) {
 
     const tc1 = { platform: 'Darwin arm64', node: 'v26.13.1' };
     const engTc = { platform: 'Darwin arm64', zigTarget: 'aarch64-macos.15.0', zig: '0.17.1', cc: 'clang 21', boundaryLibs: 'openssl=3.6' };
-    const k1 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
+    const k1 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
 
-    writeFileSync(join(repo, 'design/tokens.json'), '{"a":2}\n');
-    const k2 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// workshop 2\n');
+    const k2 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
     if (k1 === k2) throw new Error('1-byte source mutation did not change key');
 
-    writeFileSync(join(repo, 'design/extra.json'), '{"b":1}\n');
-    const k3 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
+    writeFileSync(join(repo, 'tools/workshop/extra.js'), '// extra\n');
+    const k3 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
     if (k2 === k3) throw new Error('untracked file did not change key');
 
     writeFileSync(join(repo, 'ignored.txt'), 'noise\n');
-    if (k3 !== computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key) {
+    if (k3 !== computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key) {
       throw new Error('gitignored file changed key');
     }
 
-    if (k3 === computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: { platform: 'Darwin arm64', node: 'v26.14.0' } }).key) {
+    if (k3 === computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: { platform: 'Darwin arm64', node: 'v26.14.0' } }).key) {
       throw new Error('toolchain change did not change key');
     }
 
     const toctouRes = putCachedVerdict({
-      root: repo, scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4, expectedKey: k2, cacheDir, env: checkEnv, toolchain: tc1,
+      root: repo, scope: 'workshop-tests', verdict: 'tools/workshop: node: 4 tests, 4 passed, 0 skipped or todo', testCount: 4, expectedKey: k2, cacheDir, env: checkEnv, toolchain: tc1,
     });
-    if (toctouRes.written || getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
+    if (toctouRes.written || getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
       throw new Error('TOCTOU mismatch wrote or hit a poisoned receipt');
     }
 
     const putRes = putCachedVerdict({
-      root: repo, scope: 'design', verdict: 'design sync: ok (5 files up to date); node: 4 tests, 4 passed, 0 skipped or todo',
+      root: repo, scope: 'workshop-tests', verdict: 'tools/workshop: node: 4 tests, 4 passed, 0 skipped or todo',
       testCount: 4, expectedKey: k3, cacheDir, env: checkEnv, toolchain: tc1,
     });
     if (!putRes.written || !putRes.entryPath) throw new Error('putCachedVerdict failed to write');
-    const hit = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 });
+    const hit = getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 });
     if (!hit.hit) throw new Error(`expected cache hit, got: ${hit.reason}`);
 
-    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: { ...checkEnv, RAVINE_NO_CACHE: '1' }, toolchain: tc1 }).hit) {
+    if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: { ...checkEnv, RAVINE_NO_CACHE: '1' }, toolchain: tc1 }).hit) {
       throw new Error('RAVINE_NO_CACHE=1 returned a cache hit');
     }
 
     writeFileSync(putRes.entryPath, '{truncated');
-    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
+    if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
       throw new Error('corrupted JSON receipt returned hit');
     }
     for (const bad of [
@@ -2648,7 +2646,7 @@ export function runSelfCheck(env = process.env) {
       { ...putRes.receipt, verdict: 'node: 0 tests, 0 passed' },
     ]) {
       writeFileSync(putRes.entryPath, JSON.stringify(bad));
-      if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
+      if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
         throw new Error(`invalid receipt returned hit: ${JSON.stringify(bad)}`);
       }
     }

@@ -83,12 +83,11 @@ To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image
 | [`engine/`](engine/) | Zig `ravine-engine`, `ravine-helper`, `ravine` CLI, C client library, fault simulators and tests |
 | [`app/`](app/README.md) | Native Swift Mac app (`Ravine.app`), tracing and UI scripts |
 | [`vm/`](vm/README.md) | Arm64 Linux 6.12 kernel patches, patched `libkrun` & `gvproxy`, and base image scripts |
-| [`design/`](design/README.md) | Single-source UI tokens, optical geometry, copy fixtures and HTML workbench synced to Swift |
 | [`plan/`](plan/README.md) | Public design: [product thesis](plan/PRODUCT.md), vocabulary, principles, properties, decisions and roadmap |
 | [`website/`](website/README.md) | Public site at [ravine.sh](https://ravine.sh), walkthroughs and [Workshop](https://ravine.sh/workshop) |
 | [`films/`](films/README.md) | Narrated explainer recordings for entries of the plan |
 | [`guides/`](guides/) | Engineering, writing and interface guides |
-| [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, design sync, TLC wrapper and CI checks |
+| [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, TLC wrapper and CI checks |
 | [`research/`](research/README.md) | Dated engineering reports, TLA+ trial logs, audits and prototypes cited by the plan |
 
 Follow what is [built](https://ravine.sh/workshop#built) and [planned](https://ravine.sh/workshop#planned) in the Workshop. Feature proposals are [GitHub issues](https://github.com/amontlabs/ravine/issues?q=is%3Aissue+is%3Aopen+label%3Aworkshop%3Asuggestion) labelled `workshop:suggestion`, where anyone can propose, discuss and upvote. Full properties, verification links and architecture decisions live in [`plan/`](plan/README.md).

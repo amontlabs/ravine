@@ -313,8 +313,7 @@ import Testing
 
     /// The shared fixture's held line of a service offers what the app offers.
     @Test func theSharedFixtureAgrees() throws {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
         let fixture = try #require(all.first { $0.id == "services-on-this-mac" })
         let states = try #require(fixture.states)

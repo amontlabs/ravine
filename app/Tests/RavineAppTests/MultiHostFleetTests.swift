@@ -1049,11 +1049,10 @@ final class FleetHarness {
         #expect(HostReachability.connecting.badge() == "Connecting")
     }
 
-    /// The `multi-host-fleet` scenario of `design/fixtures/scenarios.json`, which the HTML
-    /// workbench shows as its scenario 12, words each host, badge and command as the app does.
+    /// The `multi-host-fleet` scenario of `Fixtures/scenarios.json` words each host, badge and
+    /// command as the app does.
     @Test func theFleetScenarioWordsHostsAsTheAppDoes() async throws {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let all = try JSONDecoder().decode(FleetScenarios.self, from: Data(contentsOf: url)).scenarios
         let scenario = try #require(all.first { $0.id == "multi-host-fleet" })
         let remote = try #require(scenario.remote)

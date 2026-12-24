@@ -393,8 +393,7 @@ import Testing
         #expect(AskAnswers.offered(for: asked).first { $0.action == .alwaysDeny }?.why == DesignCopy.Asks.alwaysDenyWhy)
 
         // The shared fixture's lines offer the same answers.
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let fixture = try #require(try JSONDecoder().decode(AskScenarioTests.Scenarios.self, from: Data(contentsOf: url)).scenarios.first { $0.id == "rule-held-asks" })
         let why = ["host": DesignCopy.Asks.alwaysDenyWhy, "tool": DesignCopy.Asks.toolAlwaysDenyWhy, "anyTool": DesignCopy.Asks.anyToolAlwaysDenyWhy]
         let fixtureLines = try #require(fixture.lines)
@@ -470,8 +469,8 @@ import Testing
     }
 }
 
-/// The workbench's `asks-unlisted` scenario is what the app reads: each held line of
-/// `design/fixtures/scenarios.json` is a line of an ask in the engine's own words.
+/// Each held line of `Fixtures/scenarios.json` (`asks-unlisted`) is a line of an ask in the
+/// engine's own words.
 @Suite struct AskScenarioTests {
     struct Scenarios: Decodable { let scenarios: [Scenario] }
     struct Scenario: Decodable {
@@ -497,8 +496,7 @@ import Testing
     }
 
     @Test func theAsksScenarioReadsAsTheEnginesAskLines() throws {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
         let scenario = try #require(all.first { $0.id == "asks-unlisted" })
         #expect(scenario.networkMode == NetworkMode.limited.rawValue && scenario.askUnlisted == true)

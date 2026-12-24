@@ -73,8 +73,6 @@ function makeTempRepo(fn) {
   const repo = join(base, 'repo');
   const cacheDir = join(base, 'cache');
   mkdirSync(repo, { recursive: true });
-  mkdirSync(join(repo, 'design'), { recursive: true });
-  mkdirSync(join(repo, 'tools/design'), { recursive: true });
   mkdirSync(join(repo, 'tools/ci'), { recursive: true });
   mkdirSync(join(repo, 'app/Sources/RavineAppUI/DesignSystem'), { recursive: true });
   mkdirSync(join(repo, 'engine/entitlements'), { recursive: true });
@@ -94,9 +92,7 @@ function makeTempRepo(fn) {
     'ignored.tmp\nengine/.zig-cache/\napp/.build/\napp/.vm-out/\napp/.linux-x86_64-out/\nwebsite/.env*\n',
   );
   writeFileSync(join(repo, 'README.md'), '# Ravine\nSee [engine](engine/src/main.zig).\n');
-  writeFileSync(join(repo, 'design/tokens.json'), '{"color":"clay"}\n');
-  writeFileSync(join(repo, 'tools/design/sync.mjs'), '// sync\n');
-  writeFileSync(join(repo, 'app/Sources/RavineAppUI/DesignSystem/GeneratedDesign.swift'), '// swift\n');
+  writeFileSync(join(repo, 'app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift'), '// swift\n');
   writeFileSync(join(repo, 'app/Package.swift'), '// pkg\n');
   writeFileSync(join(repo, 'engine/entitlements/ravine-helper.plist'), '<plist><dict/></plist>\n');
   writeFileSync(join(repo, 'engine/build.zig'), '// build\n');
@@ -151,16 +147,16 @@ test('1-byte mutation, untracked file, rename, mode bit, and deletion invalidate
   makeTempRepo(({ repo }) => {
     const baseEngine = computeScopeKey({ root: repo, scope: 'engine', toolchain: ENGINE_TC }).key;
     const baseApp = computeScopeKey({ root: repo, scope: 'app', toolchain: APP_TC }).key;
-    const baseDesign = computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC }).key;
+    const baseWorkshop = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key;
 
-    // 1-byte source edit in engine/src/main.zig invalidates engine and app, leaves design untouched.
+    // 1-byte source edit in engine/src/main.zig invalidates engine and app, leaves workshop-tests untouched.
     writeFileSync(join(repo, 'engine/src/main.zig'), 'pub fn main() void { }\n');
     const engEdit = computeScopeKey({ root: repo, scope: 'engine', toolchain: ENGINE_TC }).key;
     const appEdit = computeScopeKey({ root: repo, scope: 'app', toolchain: APP_TC }).key;
-    const designAfterEngEdit = computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC }).key;
+    const workshopAfterEngEdit = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key;
     assert.notEqual(engEdit, baseEngine);
     assert.notEqual(appEdit, baseApp);
-    assert.equal(designAfterEngEdit, baseDesign);
+    assert.equal(workshopAfterEngEdit, baseWorkshop);
 
     // Editing engine/entitlements/ravine-helper.plist invalidates app (and engine).
     writeFileSync(join(repo, 'engine/entitlements/ravine-helper.plist'), '<plist><dict><key>a</key><true/></dict></plist>\n');
@@ -168,9 +164,9 @@ test('1-byte mutation, untracked file, rename, mode bit, and deletion invalidate
     assert.notEqual(appEntitlementsEdit, appEdit);
 
     // Untracked non-ignored file invalidates key.
-    writeFileSync(join(repo, 'design/untracked.json'), '{"new":true}\n');
-    const designUntracked = computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC }).key;
-    assert.notEqual(designUntracked, baseDesign);
+    writeFileSync(join(repo, 'tools/workshop/untracked.js'), '// new\n');
+    const workshopUntracked = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key;
+    assert.notEqual(workshopUntracked, baseWorkshop);
 
     // Executable mode change on a script invalidates key.
     chmodSync(join(repo, 'vm/image/guest-setup.sh'), 0o755);
@@ -178,10 +174,10 @@ test('1-byte mutation, untracked file, rename, mode bit, and deletion invalidate
     assert.notEqual(engMode, engEdit);
 
     // Renaming an untracked file invalidates key even with identical contents.
-    writeFileSync(join(repo, 'design/renamed.json'), '{"new":true}\n');
-    unlinkSync(join(repo, 'design/untracked.json'));
-    const designRenamed = computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC }).key;
-    assert.notEqual(designRenamed, designUntracked);
+    writeFileSync(join(repo, 'tools/workshop/renamed.js'), '// new\n');
+    unlinkSync(join(repo, 'tools/workshop/untracked.js'));
+    const workshopRenamed = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key;
+    assert.notEqual(workshopRenamed, workshopUntracked);
 
     // Deleting a tracked file invalidates key.
     unlinkSync(join(repo, 'extensions/anthropic/manifest.json'));
@@ -193,21 +189,21 @@ test('1-byte mutation, untracked file, rename, mode bit, and deletion invalidate
     writeFileSync(join(repo, 'engine/.zig-cache/tmp'), 'artifact\n');
     writeFileSync(join(repo, 'ignored.tmp'), 'noise\n');
     assert.equal(computeScopeKey({ root: repo, scope: 'engine', toolchain: ENGINE_TC }).key, engDeleted);
-    assert.equal(computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC }).key, designRenamed);
+    assert.equal(computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key, workshopRenamed);
   });
 });
 
 test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
   makeTempRepo(({ repo, cacheDir }) => {
-    const before = computeScopeKey({ root: repo, scope: 'design', toolchain: NODE_TC });
+    const before = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC });
 
     // Simulate a file edit occurring while the check was running.
-    writeFileSync(join(repo, 'design/tokens.json'), '{"color":"broken-mid-run"}\n');
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// broken-mid-run\n');
 
     const put = putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design sync: ok; 4 tests, 4 passed',
+      scope: 'workshop-tests',
+      verdict: 'tools/workshop: 4 tests, 4 passed',
       testCount: 4,
       expectedKey: before.key,
       cacheDir,
@@ -218,27 +214,27 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
     assert.match(put.reason ?? '', /inputs changed during check run/);
 
     // Neither the post-edit state nor the pre-edit state has a poisoned receipt.
-    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
-    writeFileSync(join(repo, 'design/tokens.json'), '{"color":"clay"}\n');
-    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// workshop\n');
+    assert.equal(getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
 
     // CLI path: get --print-key -> mid-run edit -> put --expected-key exits 0 cleanly and refuses to write.
     const miss = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir, '--print-key'],
+      [CACHE_CLI, 'get', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--print-key'],
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(miss.status, 1);
     const cliKeyBefore = miss.stdout.trim();
     assert.match(cliKeyBefore, /^[0-9a-f]{64}$/);
 
-    writeFileSync(join(repo, 'design/tokens.json'), '{"color":"cli-mid-run"}\n');
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// cli-mid-run\n');
     const cliPut = spawnSync(
       process.execPath,
       [
         CACHE_CLI,
         'put',
-        'design',
+        'workshop-tests',
         '--root',
         repo,
         '--cache-dir',
@@ -246,7 +242,7 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
         '--expected-key',
         cliKeyBefore,
         '--verdict',
-        'design sync: ok; 4 tests, 4 passed',
+        'tools/workshop: 4 tests, 4 passed',
         '--count',
         '4',
       ],
@@ -257,7 +253,7 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
 
     const afterGet = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
+      [CACHE_CLI, 'get', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir],
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(afterGet.status, 1);
@@ -439,12 +435,12 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
     writeFileSync(outside, 'external-data\n');
 
     // 1. Symlink escaping repo root inside a hashed scope fails closed.
-    symlinkSync(outside, join(repo, 'design/escape.json'));
-    const escGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
+    symlinkSync(outside, join(repo, 'tools/workshop/escape.js'));
+    const escGet = getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     const escPut = putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design ok',
+      scope: 'workshop-tests',
+      verdict: 'workshop ok',
       testCount: 4,
       cacheDir,
       env: cleanEnv(),
@@ -467,17 +463,17 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
     });
     assert.equal(escLinks.written, false);
     assert.match(escLinks.reason ?? '', /escapes repository root/);
-    unlinkSync(join(repo, 'design/escape.json'));
+    unlinkSync(join(repo, 'tools/workshop/escape.js'));
 
     // 2. Unexpected directory (untracked nested git repo) inside a scope fails closed.
-    const nested = join(repo, 'design/nested-repo');
+    const nested = join(repo, 'tools/workshop/nested-repo');
     mkdirSync(nested, { recursive: true });
     writeFileSync(join(nested, 'inner.json'), '{"x":1}\n');
     execFileSync(GIT, ['-C', nested, 'init', '-q'], { stdio: 'ignore' });
     const dirPut = putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design ok',
+      scope: 'workshop-tests',
+      verdict: 'workshop ok',
       testCount: 4,
       cacheDir,
       env: cleanEnv(),
@@ -485,7 +481,7 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
     });
     assert.equal(dirPut.written, false);
     assert.match(dirPut.reason ?? '', /unexpected directory/);
-    const dirGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
+    const dirGet = getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     assert.equal(dirGet.hit, false);
     assert.equal(dirGet.cacheable, false);
   });
@@ -493,7 +489,7 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
 
 test('toolchain version changes, partial overrides, boundaryLibs failures, unused scopes, and empty ATELIER_TMP', () => {
   // Unused unsafe scopes must not exist.
-  for (const removed of ['plan', 'tests', 'typecheck', 'build']) {
+  for (const removed of ['plan', 'tests', 'typecheck', 'build', 'design']) {
     assert.equal(removed in SCOPES, false, `unused scope '${removed}' must be removed`);
   }
 
@@ -613,8 +609,8 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
 
     const bypassPut = putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design sync: ok',
+      scope: 'workshop-tests',
+      verdict: 'tools/workshop: ok',
       testCount: 4,
       cacheDir,
       env: cleanEnv({ RAVINE_NO_CACHE: '1' }),
@@ -645,7 +641,7 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
     const badReceipts = [
       { ...baseReceipt, version: 2 },
       { ...baseReceipt, version: undefined },
-      { ...baseReceipt, scope: 'design' },
+      { ...baseReceipt, scope: 'workshop-tests' },
       { ...baseReceipt, key: '0'.repeat(64) },
       { ...baseReceipt, status: 'failed' },
       { ...baseReceipt, status: 'skipped' },
@@ -704,11 +700,11 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
   makeTempRepo(({ repo, cacheDir }) => {
     const keys = [];
     for (let i = 0; i < 6; i += 1) {
-      writeFileSync(join(repo, 'design/tokens.json'), `{"iter":${i}}\n`);
+      writeFileSync(join(repo, 'tools/workshop/bin.js'), `// iter ${i}\n`);
       const res = putCachedVerdict({
         root: repo,
-        scope: 'design',
-        verdict: `design ok ${i}`,
+        scope: 'workshop-tests',
+        verdict: `workshop ok ${i}`,
         testCount: 4,
         cacheDir,
         env: cleanEnv(),
@@ -722,16 +718,16 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
     }
 
     // Touch oldest entry (idx 0) via get so it becomes the freshest entry.
-    writeFileSync(join(repo, 'design/tokens.json'), '{"iter":0}\n');
-    const hitOldest = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// iter 0\n');
+    const hitOldest = getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     assert.equal(hitOldest.hit, true);
 
     // Put one more entry with maxEntries=3; only 3 newest receipts remain, including idx 0!
-    writeFileSync(join(repo, 'design/tokens.json'), '{"iter":99}\n');
+    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// iter 99\n');
     const finalPut = putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design ok 99',
+      scope: 'workshop-tests',
+      verdict: 'workshop ok 99',
       testCount: 4,
       cacheDir,
       env: cleanEnv(),
@@ -740,7 +736,7 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
     });
     assert.equal(finalPut.written, true);
 
-    const remaining = readdirSync(join(cacheDir, 'design')).filter((f) => f.endsWith('.json'));
+    const remaining = readdirSync(join(cacheDir, 'workshop-tests')).filter((f) => f.endsWith('.json'));
     assert.equal(remaining.length, 3);
     assert.ok(remaining.includes(`${keys[0].key}.json`), 'LRU hit entry should be retained');
     assert.ok(remaining.includes(`${finalPut.key}.json`), 'newest entry should be retained');
@@ -756,8 +752,8 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
     try {
       const put = putCachedVerdict({
         root: repo,
-        scope: 'design',
-        verdict: 'design ok',
+        scope: 'workshop-tests',
+        verdict: 'workshop ok',
         testCount: 4,
         cacheDir,
         env: cleanEnv(),
@@ -766,7 +762,7 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
       assert.equal(put.written, false);
       const get = getCachedVerdict({
         root: repo,
-        scope: 'design',
+        scope: 'workshop-tests',
         cacheDir,
         env: cleanEnv(),
         toolchain: NODE_TC,
@@ -783,7 +779,7 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
   runSelfCheck({ ...process.env, RAVINE_NO_CACHE: '1' });
 
   makeTempRepo(({ repo, cacheDir }) => {
-    const keyRes = spawnSync(process.execPath, [CACHE_CLI, 'key', 'design', '--root', repo], {
+    const keyRes = spawnSync(process.execPath, [CACHE_CLI, 'key', 'workshop-tests', '--root', repo], {
       encoding: 'utf8',
       env: cleanEnv(),
     });
@@ -792,7 +788,7 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
 
     const missRes = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
+      [CACHE_CLI, 'get', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir],
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(missRes.status, 1);
@@ -802,7 +798,7 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
       [
         CACHE_CLI,
         'put',
-        'design',
+        'workshop-tests',
         '--root',
         repo,
         '--cache-dir',
@@ -810,7 +806,7 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
         '--expected-key',
         keyRes.stdout.trim(),
         '--verdict',
-        'design sync: ok; 4 tests, 4 passed',
+        'tools/workshop: 4 tests, 4 passed',
         '--count',
         '4',
       ],
@@ -820,22 +816,22 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
 
     const hitRes = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
+      [CACHE_CLI, 'get', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir],
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(hitRes.status, 0, hitRes.stderr);
-    assert.match(hitRes.stdout, /cached \(design [0-9a-f]{12}\): design sync: ok; 4 tests, 4 passed/);
+    assert.match(hitRes.stdout, /cached \(workshop-tests [0-9a-f]{12}\): tools\/workshop: 4 tests, 4 passed/);
 
     const bypassRes = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
+      [CACHE_CLI, 'get', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir],
       { encoding: 'utf8', env: cleanEnv({ RAVINE_NO_CACHE: '1' }) },
     );
     assert.equal(bypassRes.status, 1);
 
     const zeroPutRes = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'put', 'design', '--root', repo, '--cache-dir', cacheDir, '--verdict', 'ok', '--count', '0'],
+      [CACHE_CLI, 'put', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--verdict', 'ok', '--count', '0'],
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(zeroPutRes.status, 1);
@@ -1398,13 +1394,13 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
 
     const cliBatchGet = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'batch-get', 'design', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      [CACHE_CLI, 'batch-get', 'workshop-tests', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
       { encoding: 'utf8', env },
     );
     assert.equal(cliBatchGet.status, 0, cliBatchGet.stderr);
     const bgJson = JSON.parse(cliBatchGet.stdout);
-    assert.equal(bgJson.scopes.design.hit, false);
-    assert.match(bgJson.scopes.design.key, /^[0-9a-f]{64}$/);
+    assert.equal(bgJson.scopes['workshop-tests'].hit, false);
+    assert.match(bgJson.scopes['workshop-tests'].key, /^[0-9a-f]{64}$/);
     assert.match(bgJson.scopes['plan-tests'].key, /^[0-9a-f]{64}$/);
 
     // batch-put via --input file
@@ -1412,7 +1408,7 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
     writeFileSync(
       inputPath,
       JSON.stringify([
-        { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4, expectedKey: bgJson.scopes.design.key },
+        { scope: 'workshop-tests', verdict: 'tools/workshop: 4 tests, 4 passed', testCount: 4, expectedKey: bgJson.scopes['workshop-tests'].key },
       ]),
     );
     const cliBatchPutFile = spawnSync(
@@ -1440,12 +1436,12 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
 
     const cliBatchGetHit = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'batch-get', 'design', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      [CACHE_CLI, 'batch-get', 'workshop-tests', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
       { encoding: 'utf8', env },
     );
     assert.equal(cliBatchGetHit.status, 0, cliBatchGetHit.stderr);
     const bgHitJson = JSON.parse(cliBatchGetHit.stdout);
-    assert.equal(bgHitJson.scopes.design.hit, true);
+    assert.equal(bgHitJson.scopes['workshop-tests'].hit, true);
     assert.equal(bgHitJson.scopes['plan-tests'].hit, true);
   });
 });
@@ -1458,7 +1454,6 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
       preflight: computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key,
       sim: computeScopeKey({ root: repo, scope: 'engine-sim:sim', env, toolchain: ENGINE_TC }).key,
       app: computeScopeKey({ root: repo, scope: 'app', env, toolchain: APP_TC }).key,
-      design: computeScopeKey({ root: repo, scope: 'design', env, toolchain: NODE_TC }).key,
       planTests: computeScopeKey({ root: repo, scope: 'plan-tests', env, toolchain: NODE_TC }).key,
       workshopTests: computeScopeKey({ root: repo, scope: 'workshop-tests', env, toolchain: NODE_TC }).key,
       websiteTests: computeScopeKey({ root: repo, scope: 'website-tests', env, toolchain: NODE_TC }).key,
@@ -1476,13 +1471,13 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v1\n');
     const kSwift1 = snapshot();
     assert.notEqual(kSwift1.app, k0.app, 'app must invalidate when tools/ci/lib/swift-tests.sh is created');
-    for (const s of ['engine', 'preflight', 'sim', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks']) {
+    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks']) {
       assert.equal(kSwift1[s], k0[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh creation`);
     }
     writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v2\n');
     const kSwift2 = snapshot();
     assert.notEqual(kSwift2.app, kSwift1.app, 'app must invalidate on tools/ci/lib/swift-tests.sh edit');
-    for (const s of ['engine', 'preflight', 'sim', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'links']) {
       assert.equal(kSwift2[s], kSwift1[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh edit`);
     }
 
@@ -1494,7 +1489,7 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     const kRouter2 = snapshot();
     assert.notEqual(kRouter2.ciChecks, kRouter1.ciChecks);
     assert.notEqual(kRouter2.websiteTypecheck, kRouter1.websiteTypecheck);
-    for (const s of ['engine', 'preflight', 'sim', 'app', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
       assert.equal(kRouter2[s], kRouter1[s], `${s} must NOT invalidate on tools/ci/ci-router.mjs edit`);
     }
 
@@ -1502,7 +1497,7 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     const kVerify2 = snapshot();
     assert.notEqual(kVerify2.ciChecks, kRouter2.ciChecks);
     assert.notEqual(kVerify2.websiteTypecheck, kRouter2.websiteTypecheck);
-    for (const s of ['engine', 'preflight', 'sim', 'app', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
       assert.equal(kVerify2[s], kRouter2[s], `${s} must NOT invalidate on tools/ci/verify-checks.mjs edit`);
     }
 
@@ -1896,7 +1891,7 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
         encoding: 'utf8',
         env,
         input: JSON.stringify([
-          { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4 },
+          { scope: 'workshop-tests', verdict: 'tools/workshop: 4 tests, 4 passed', testCount: 4 },
           { scope: 'engine-test-tiny:io', verdict: 'io: 1 test passed', testCount: 1 },
         ]),
       },
@@ -1904,7 +1899,7 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
     assert.equal(cliBadBatch.status, 2);
     assert.match(cliBadBatch.stderr, /unknown cache scope: engine-test-tiny:io/);
     assert.equal(
-      getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: NODE_TC }).hit,
+      getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env, toolchain: NODE_TC }).hit,
       false,
       'CLI batch-put must not write earlier valid entry when a later entry is semantically invalid',
     );
@@ -1937,7 +1932,7 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
     );
 
     // CLI batch-put with `expectedKey: null` exits 0 and writes valid sibling entries.
-    const designKey = computeScopeKey({ root: repo, scope: 'design', env }).key;
+    const workshopKey = computeScopeKey({ root: repo, scope: 'workshop-tests', env }).key;
     const cliNullKeyPut = spawnSync(
       process.execPath,
       [CACHE_CLI, 'batch-put', '--root', repo, '--cache-dir', cacheDir, '--json'],
@@ -1945,7 +1940,7 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
         encoding: 'utf8',
         env,
         input: JSON.stringify([
-          { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4, expectedKey: designKey },
+          { scope: 'workshop-tests', verdict: 'tools/workshop: 4 tests, 4 passed', testCount: 4, expectedKey: workshopKey },
           { scope: 'plan-tests', verdict: 'tools/plan: 5 tests, 5 passed', testCount: 5, expectedKey: null },
         ]),
       },
@@ -1957,17 +1952,17 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
     assert.equal(cliNullJson.results[1].reason, 'uncacheable (null expectedKey)');
 
     // 3. `batch-get` non-JSON TSV mode prints empty string in the key column whenever `!entry.cacheable`.
-    // Make `engine-sim:sim` uncacheable via non-literal `@import(p)` while `design` stays cacheable.
+    // Make `engine-sim:sim` uncacheable via non-literal `@import(p)` while `workshop-tests` stays cacheable.
     writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub fn load(comptime p: []const u8) type { return @import(p); }\n');
     const tsvRes = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'batch-get', 'design', 'engine-sim:sim', '--root', repo, '--cache-dir', cacheDir],
+      [CACHE_CLI, 'batch-get', 'workshop-tests', 'engine-sim:sim', '--root', repo, '--cache-dir', cacheDir],
       { encoding: 'utf8', env },
     );
     assert.equal(tsvRes.status, 0, tsvRes.stderr);
     const lines = tsvRes.stdout.trim().split('\n').map((l) => l.split('\t'));
     assert.equal(lines.length, 2);
-    assert.equal(lines[0][0], 'design');
+    assert.equal(lines[0][0], 'workshop-tests');
     assert.match(lines[0][2], /^[0-9a-f]{64}$/, 'cacheable scope must print its 64-hex key in TSV');
     assert.equal(lines[1][0], 'engine-sim:sim');
     assert.equal(lines[1][1], 'miss');
@@ -2036,15 +2031,15 @@ test('planted fault: 1-byte mutations to check-bitrot files, anonymousImports, a
 
 test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unresolved addAnonymousImport, and hashStagedDir containment', () => {
   for (const args of [
-    ['get', 'design', '--root'],
-    ['get', 'design', '--cache-dir'],
-    ['put', 'design', '--verdict'],
-    ['put', 'design', '--verdict', 'ok', '--count'],
-    ['put', 'design', '--verdict', 'ok', '--count', '1', '--expected-key'],
+    ['get', 'plan-tests', '--root'],
+    ['get', 'plan-tests', '--cache-dir'],
+    ['put', 'plan-tests', '--verdict'],
+    ['put', 'plan-tests', '--verdict', 'ok', '--count'],
+    ['put', 'plan-tests', '--verdict', 'ok', '--count', '1', '--expected-key'],
     ['batch-put', '--input'],
-    ['batch-get', 'design', '--materialize-dir'],
-    ['batch-get', 'design', '--engine-plan-out'],
-    ['batch-get', 'design', '--engine-plan-group'],
+    ['batch-get', 'plan-tests', '--materialize-dir'],
+    ['batch-get', 'plan-tests', '--engine-plan-out'],
+    ['batch-get', 'plan-tests', '--engine-plan-group'],
   ]) {
     const r = spawnSync(process.execPath, [CACHE_CLI, ...args], { encoding: 'utf8' });
     assert.equal(r.status, 2, `expected exit 2 for [${args.join(' ')}], got ${r.status}`);
@@ -2055,8 +2050,8 @@ test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unre
     // Materialize + engine-plan-out in one batch-get call.
     putCachedVerdict({
       root: repo,
-      scope: 'design',
-      verdict: 'design sync: ok; node: 4 tests, 4 passed, 0 skipped or todo',
+      scope: 'plan-tests',
+      verdict: 'tools/plan: node: 4 tests, 4 passed, 0 skipped or todo',
       testCount: 4,
       cacheDir,
       env,
@@ -2065,11 +2060,11 @@ test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unre
     const epOut = join(base, 'ep.json');
     const bg = spawnSync(
       process.execPath,
-      [CACHE_CLI, 'batch-get', 'design', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--materialize-dir', matDir, '--engine-plan-out', epOut, '--engine-plan-group', 'sims'],
+      [CACHE_CLI, 'batch-get', 'plan-tests', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--materialize-dir', matDir, '--engine-plan-out', epOut, '--engine-plan-group', 'sims'],
       { encoding: 'utf8', env },
     );
     assert.equal(bg.status, 0, bg.stderr);
-    assert.match(readFileSync(join(matDir, 'design.hit'), 'utf8'), /^cached \(design [0-9a-f]{12}\): design sync: ok/);
+    assert.match(readFileSync(join(matDir, 'plan-tests.hit'), 'utf8'), /^cached \(plan-tests [0-9a-f]{12}\): tools\/plan: node:/);
     assert.match(readFileSync(join(matDir, 'workshop-tests.miss'), 'utf8'), /^[0-9a-f]{64}\n$/);
     const ep = JSON.parse(readFileSync(epOut, 'utf8'));
     assert.equal(ep.group, 'sims');

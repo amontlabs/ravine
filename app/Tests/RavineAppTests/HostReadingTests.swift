@@ -522,7 +522,7 @@ import Testing
 }
 
 /// The dock's host list while a host is being unread, and the `hosts-and-reading` scenario of
-/// `design/fixtures/scenarios.json`, which the HTML workbench shows as its scenario 7.
+/// `Fixtures/scenarios.json` (`hosts-and-reading`).
 @Suite @MainActor struct HostListDockTests {
     /// Unread takes a host off the read list when it is called. One that is not allowed either
     /// leaves the list at once; it shows as a pending row until the helper confirms.
@@ -791,8 +791,7 @@ import Testing
     /// What attaching each secret of the scenario needs is what `AttachNeeds` asks for, from the
     /// computers' modes and host lists there and the secrets' hosts of `boundary-secrets`.
     @Test func hostsAndReadingScenarioNeedsWhatTheFixtureSays() throws {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
         let scenario = try #require(all.first { $0.id == "hosts-and-reading" })
         let secrets = try #require(all.first { $0.id == "boundary-secrets" }?.secrets)

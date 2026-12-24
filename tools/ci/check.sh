@@ -3,7 +3,7 @@
 #
 #   check.sh          every part, in parallel waves with content-addressed caching
 #   check.sh PART     one part: all, parallel, fast-gate, deps, typecheck, tests, build,
-#                     engine, engine-tests, engine-sims, app, plan, design, commits, links or acceptance
+#                     engine, engine-tests, engine-sims, app, plan, commits, links or acceptance
 #
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
@@ -1686,19 +1686,6 @@ acceptance_check() {
 
 acceptance() { step acceptance acceptance_check; }
 
-# Shared design definitions: generated HTML workbench and Swift files must match design/*.json.
-design_check() {
-  local key_before=""
-  if cache_get design; then
-    return 0
-  fi
-  key_before=$RAVINE_CACHE_KEY
-  node "$ROOT/tools/design/sync.mjs" --check || return 1
-  node_suite_receipt design "$key_before" "design sync: ok; " 1 "$ROOT/tools/design"
-}
-
-design() { step design-check design_check; }
-
 # Every non-merge commit on HEAD must follow Conventional Commits with the 11 standard types.
 # Always run live because it reads git history directly.
 commits_check() {
@@ -1815,12 +1802,12 @@ run_parallel_waves() {
   if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
     if [ "$mode" = "fast" ]; then
       if batch_cache_prepare "$batch_dir" \
-        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests design links; then
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests links; then
         batch_ok=1
       fi
     else
       if node "$ROOT/tools/ci/cache.mjs" batch-get \
-        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests design links app \
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests links app \
         --root "$ROOT" --materialize-dir "$batch_dir" \
         --engine-plan-out "$engine_plan_file" --engine-plan-group all >/dev/null 2>&1; then
         batch_ok=1
@@ -1940,7 +1927,6 @@ run_parallel_waves() {
   launch fast ci-checks-tests ci_checks_suite
   launch fast vm-stage-tests vm_stage_tests
   launch fast plan-check plan_check
-  launch fast design-check design_check
   launch fast commits commits_check
   launch fast links lychee_links
 
@@ -2027,13 +2013,13 @@ fast_gate() { run_parallel_waves fast; }
 run_parallel_all() { run_parallel_waves all; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|plan|design|commits|links|acceptance]"
+[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|plan|commits|links|acceptance]"
 case "$part" in
   all | parallel) run_parallel_all ;;
   fast-gate) fast_gate ;;
   engine-tests) engine_tests ;;
   engine-sims) engine_sims ;;
-  deps | typecheck | tests | build | engine | app | plan | design | commits | links | acceptance) "$part" ;;
-  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, plan, design, commits, links or acceptance)" ;;
+  deps | typecheck | tests | build | engine | app | plan | commits | links | acceptance) "$part" ;;
+  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, plan, commits, links or acceptance)" ;;
 esac
 finish

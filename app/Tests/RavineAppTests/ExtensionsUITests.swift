@@ -833,8 +833,7 @@ import Testing
     }
 
     static func scenario() throws -> PresetScenario {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let url = try #require(Bundle.module.url(forResource: "scenarios", withExtension: "json", subdirectory: "Fixtures"))
         let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
         let s = try #require(all.first { $0.id == "extensions-and-presets" })
         return PresetScenario(hostPreset: try #require(s.hostPreset), hostDraft: try #require(s.hostDraft))
