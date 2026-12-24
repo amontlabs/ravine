@@ -10,7 +10,7 @@ and let an agent drive it.
 | `Sources/CRavineClient` | The C interface to the engine's client library, `libravine_client.a` |
 | `Sources/RavineClient` | The Swift client that talks to the engine through that library |
 | `Sources/RavineAppCore` | The store, the view models, `PresenterBridge` over the library's presenter, and `AppTracer` |
-| `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
+| `Sources/RavineAppUI` | The AppKit views, `AppKitTracer` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
 | `Scripts/stage-linux-server.sh` | Cross-compiles the Linux x86_64 server binaries and stages the 6-file Linux payload into `app/.linux-x86_64-out` |
@@ -280,11 +280,17 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.topBar.newComputer` | The top bar's new computer button |
 | `ravine.topBar.secrets` | The top bar's secrets button |
 | `ravine.topBar.jumpTo` | The top bar's jump to button |
-| `ravine.topBar.connection` | The top bar's connection status |
 | `ravine.topBar.switcher` | The top bar's computer switcher button |
 | `ravine.topBar.waiting` | The top bar's waiting button for other computers |
 | `ravine.topBar.sshCopy` | The top bar's SSH copy or SSH setup button |
 | `ravine.topBar.sshPopover` | The top bar's SSH setup popover when SSH is not yet enabled |
+| `ravine.overview.mode` | The choice of what the overview shows |
+| `ravine.overview.newComputer` | The overview's new computer button |
+| `ravine.overview.fork.name` | The name field of a new fork |
+| `ravine.overview.history` | The list of the History pane |
+| `ravine.overview.history.fold` | The button that folds or opens the History pane |
+| `ravine.overview.history.filter` | The History pane's filter button |
+| `ravine.overview.history.search` | The History pane's search field |
 | `ravine.dock.secrets` | The secrets dock |
 | `ravine.dock.boundary` | The boundary dock |
 | `ravine.panel.secrets.add` | The secrets dock's add button |

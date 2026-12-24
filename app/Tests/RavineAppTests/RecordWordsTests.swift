@@ -158,7 +158,7 @@ import Testing
     @Test func aMissingStretchIsCounted() {
         let gap = PresentedRecordLine(Self.line("gap", ["count": ["id": 5], "first": 3, "missing": 12], outside: "recorder"))
         #expect(WorkspaceRecordText.summary(gap.line) == "12 lines missing from the record")
-        #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what VoiceOver reads")
+        #expect(RecorderModel.DisplayRow(gap).plainText.contains("12 lines missing"), "what VoiceOver reads")
     }
 
     /// The lines Ravine still knew follow the gap, written again: the words hold whether any was.
@@ -262,10 +262,7 @@ import Testing
 
     @MainActor
     static func shown(_ line: RecordLine) -> String {
-        let font = NSFont.systemFont(ofSize: 12)
-        return WorkbenchRecordFormatter.attributedSummary(
-            PresentedRecordLine(line), sans: font, sansMedium: font, sansItalic: font, mono: font, palette: Palette(scheme: .dark)
-        ).string
+        WorkbenchRecordFormatter.runs(of: PresentedRecordLine(line)).map(\.text).joined()
     }
 
     @MainActor
@@ -286,17 +283,10 @@ import Testing
             == "offers bash · request 1")
     }
 
-    /// The part of a line's words set in the font of names, as those of files are.
+    /// The part of a line's words set in mono as names are, those of files among them.
     @MainActor
     static func names(_ line: RecordLine) -> [String] {
-        let sans = NSFont.systemFont(ofSize: 12), mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        let text = WorkbenchRecordFormatter.attributedSummary(
-            PresentedRecordLine(line), sans: sans, sansMedium: sans, sansItalic: sans, mono: mono, palette: Palette(scheme: .dark))
-        var names: [String] = []
-        text.enumerateAttribute(NSAttributedString.Key(kCTFontAttributeName as String), in: NSRange(location: 0, length: text.length)) { font, range, _ in
-            if (font as? NSFont)?.fontName == mono.fontName { names.append((text.string as NSString).substring(with: range)) }
-        }
-        return names
+        WorkbenchRecordFormatter.runs(of: PresentedRecordLine(line)).filter(\.mono).map(\.text)
     }
 
     /// The text a program inside chose is never read as Ravine's: its label comes first, and it is
@@ -368,7 +358,7 @@ import Testing
             == "Request to a.example, its path cut (1.2 KB in all): GET /abc")
         let file = Self.line("file_change", ["op": "write", "path": "/work/a", "path_cut": true, "path_bytes": 5000, "size": 1], outside: "disk_tap")
         #expect(Self.shown(file) == "write, its path cut (5.0 KB in all): /work/a")
-        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(file)) == "write, its path cut (5.0 KB in all): /work/a")
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(file)).plainText == "write, its path cut (5.0 KB in all): /work/a")
         #expect(Self.names(file) == ["/work/a"])
         let moved = Self.line("file_change", [
             "op": "rename", "path": "/b", "old_path": "/a", "old_path_cut": true, "old_path_bytes": 5000, "size": 1,
@@ -498,7 +488,7 @@ import Testing
         ]
         for (line, words) in rows {
             #expect(Self.shown(line) == words)
-            let plain = WorkbenchRecordFormatter.plainText(PresentedRecordLine(line))
+            let plain = RecorderModel.DisplayRow(PresentedRecordLine(line)).plainText
             #expect(!plain.contains("\u{202E}"), "\(plain)")
             let fields = WorkbenchRecordFormatter.inspectorFields(PresentedRecordLine(line))
             #expect(fields.allSatisfy { !$0.value.contains("\u{202E}") && !$0.value.contains(#"\u{2068}"#) }, "\(words)")

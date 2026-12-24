@@ -5,7 +5,7 @@ import RavineClient
 /// The top of the window: where you are, how to reach the computer by SSH, and the ways to the rest.
 /// The bar itself is what a drag moves the window by. Its controls are its subviews, so a click on one
 /// reaches it before the bar.
-final class AppKitTopBar: ModelPane, NSPopoverDelegate {
+final class TopBar: ModelPane, NSPopoverDelegate {
     private typealias ID = RavineAccessibilityID
 
     let overview = OpticalButton(
@@ -120,7 +120,7 @@ final class AppKitTopBar: ModelPane, NSPopoverDelegate {
     }
 
     private func showWaiting(_ store: RavineStore, _ computer: FleetComputerSummary?) {
-        let others = computer.map { PeerSwitcherLayer.othersWaiting(in: store, excluding: $0.id) } ?? 0
+        let others = computer.map { Switcher.othersWaiting(in: store, excluding: $0.id) } ?? 0
         waiting.setShown(others > 0)
         waiting.title = isNarrow ? "\(others)" : "\(others) waiting"
         let spoken = others == 1 ? "1 other computer needs you" : "\(others) other computers need you"
@@ -261,7 +261,7 @@ private final class SshSetupPane: ModelPane {
     override func update() {
         let include = model.fleet.localSshInclude, isChecking = model.fleet.isCheckingLocalSsh
         enable.setShown(!isChecking && !include.isEnabled && !include.needsManualEdit)
-        problem.say(SshEnableSection.inlineErrorMessage(for: include) ?? model.fleet.localSetupError)
+        problem.say(ThisMacView.inlineErrorMessage(for: include) ?? model.fleet.localSetupError)
         let (stands, more, command): (String, String?, String) = isChecking ? (OnboardingCopy.checkingThisMac, nil, now)
             : include.isEnabled ? (Copy.sshEnabled, nil, once)
             : include.needsManualEdit ? (Copy.sshManualTitle, Copy.sshManualWhy, include.includeLine)

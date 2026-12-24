@@ -222,7 +222,7 @@ private final class AddSecretForm: Pane {
         }
         name.onChange = { [weak self] typed in
             // A name edited away from the template's is no longer the template's.
-            if let self, !SecretsDockContent.keepsTemplate(preset, name: typed) { preset = nil }
+            if let self, !SecretsDock.keepsTemplate(preset, name: typed) { preset = nil }
             self?.edited()
         }
         name.onSubmit = { [weak self] in self?.hosts.focus() }
@@ -260,7 +260,7 @@ private final class AddSecretForm: Pane {
 
     /// Hosts are typed one after the other, split by commas, spaces or new lines.
     private func takeHosts() {
-        for host in SecretsDockContent.splitHosts(hosts.text) where !pills.hosts.contains(host) { pills.hosts.append(host) }
+        for host in SecretsDock.splitHosts(hosts.text) where !pills.hosts.contains(host) { pills.hosts.append(host) }
         hosts.text = ""
     }
 
@@ -280,7 +280,7 @@ private final class AddSecretForm: Pane {
         showPresets(!isSending)
         severalLines.isHidden = !value.refusesLines
 
-        let hasHosts = !pills.hosts.isEmpty || !SecretsDockContent.splitHosts(hosts.text).isEmpty
+        let hasHosts = !pills.hosts.isEmpty || !SecretsDock.splitHosts(hosts.text).isEmpty
         submit.isBusy = isBusy
         submit.isEnabled = isBusy || (isLive && !typedName.isEmpty && hasHosts && !value.isEmpty)
         let send: @MainActor () -> Void = { [weak self] in self?.send(history) }
@@ -311,7 +311,7 @@ private final class AddSecretForm: Pane {
         presets.isEnabled = isEnabled
         presets.show(ExtensionPresets.secretOptions(list.value).map { option in
             .init(
-                id: "preset.\(option.id)", title: option.template.template, detail: SecretsDockContent.presetDetail(option),
+                id: "preset.\(option.id)", title: option.template.template, detail: SecretsDock.presetDetail(option),
                 isChecked: preset?.id == option.id
             ) { [weak self] in
                 guard let self else { return }
@@ -321,7 +321,7 @@ private final class AddSecretForm: Pane {
                 edited()
             }
         }, standing: list.value == nil && list.isLoading ? DesignCopy.Presets.loading : nil)
-        hint.say(preset.map { SecretsDockContent.templateHint($0.draft) })
+        hint.say(preset.map { SecretsDock.templateHint($0.draft) })
         value.placeholderAttributedString = NSAttributedString(
             string: preset?.draft.knownPrefix.map { "\($0)…" } ?? "Paste the value",
             attributes: [.foregroundColor: Paint.ink3.color, .font: Plex.sans()])
@@ -448,7 +448,7 @@ private final class SecretLine: Pane {
         let counts = Dictionary(grouping: rows, by: \.envVar).mapValues(\.count)
         let most = counts.max { ($0.value, $1.key) < ($1.value, $0.key) }?.key
         return most ?? ExtensionPresets.envVar(forSecretNamed: secret.name, in: store.extensionList.value)
-            ?? SecretRowView.envVar(named: secret.name)
+            ?? SecretsDock.envVar(named: secret.name)
     }
 
     /// Says for a moment that the placeholder was copied, in its place.
@@ -459,4 +459,45 @@ private final class SecretLine: Pane {
 
     /// Deletes the secret when that is asked here. Whether it was.
     func confirmDelete() -> Bool { !confirm.isHidden && delete.accessibilityPerformPress() }
+}
+
+// MARK: - What is typed
+
+extension SecretsDock {
+    /// The extension a template comes from, said to be imported when it is, before a name that the
+    /// menu may cut and that the extension chose.
+    static func presetDetail(_ option: SecretPresetOption) -> String {
+        option.origin == .imported ? "\(DesignCopy.Presets.imported) · \(option.extensionName)" : option.extensionName
+    }
+
+    /// Whether the template that filled the form still names it: the name is the template's.
+    static func keepsTemplate(_ preset: SecretPresetOption?, name: String) -> Bool {
+        guard let preset else { return true }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.template.template
+    }
+
+    /// `Read as ANTHROPIC_API_KEY · Begins with sk-ant-`. The template's places are left out: a secret
+    /// has none of its own, and is swapped in at the same places of a request whatever its template.
+    static func templateHint(_ draft: PresetSecretDraft) -> String {
+        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar)"
+        if let prefix = draft.knownPrefix { text += " · \(DesignCopy.Presets.prefix) \(prefix)" }
+        return text
+    }
+
+    /// Hosts are typed one after the other, split by commas, spaces or new lines.
+    static func splitHosts(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { $0.lowercased() }
+    }
+
+    /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`TextKind.envVar`),
+    /// whatever the name starts with and however long it is.
+    static func envVar(named name: String) -> String {
+        let suffix = "_KEY"
+        let letters = name.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
+        }
+        let start = letters.first?.isNumber == false ? "" : "_"
+        return (start + String(letters)).prefix(AttachNeeds.envVarMax - suffix.count) + suffix
+    }
 }

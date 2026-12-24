@@ -34,7 +34,7 @@ final class Switcher: ModelPane {
     }
 
     private var peers: [FleetComputerSummary] {
-        PeerSwitcherLayer.orderedPeers(model.store.fleetSummary.computers, held: model.store.heldRequests)
+        Switcher.orderedPeers(model.store.fleetSummary.computers, held: model.store.heldRequests)
     }
 
     /// The row the arrows are on. A computer dropped while the list shows leaves nothing for Return to open.
@@ -131,5 +131,27 @@ private final class MadeRow: Pane {
             OpticalLabel(made.detail, .ink3, face: .mono, size: 11.5),
         ], [OpticalLabel(made.progress, .ink3, face: .mono, size: 10.5)], spacing: 9), x: 9)
         fix(height: DesignTokens.Layout.rowHeight)
+    }
+}
+
+// MARK: - What needs the owner
+
+extension Switcher {
+    /// Sorts computers needing attention (held requests, waiting links, recent end gap, failed verify) first
+    /// while preserving relative order inside each group.
+    static func orderedPeers(_ peers: [FleetComputerSummary], held: [UInt64: Int] = [:]) -> [FleetComputerSummary] {
+        let flagged = peers.filter { isFlagged($0, held: held[$0.id, default: 0]) }
+        let quiet = peers.filter { !isFlagged($0, held: held[$0.id, default: 0]) }
+        return flagged + quiet
+    }
+
+    static func isFlagged(_ computer: FleetComputerSummary, held: Int = 0) -> Bool {
+        held > 0 || computer.waitingLinkCount > 0 || computer.hasRecentGap || computer.hasVerifyFailure
+    }
+
+    /// How many computers other than `computer` have something that needs the person.
+    static func othersWaiting(in store: RavineStore, excluding computer: UInt64) -> Int {
+        let held = store.heldRequests
+        return store.fleetSummary.computers.count { $0.id != computer && isFlagged($0, held: held[$0.id, default: 0]) }
     }
 }

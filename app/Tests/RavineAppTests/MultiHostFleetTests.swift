@@ -435,11 +435,12 @@ final class FleetHarness {
         let h = try FleetHarness()
         h.fleet.start()
         try await h.eventually("devbox live") { h.fleet.canAct(on: devbox) }
-        let hosted = HostedView(
-            ServerDetailView(
-                fleet: h.fleet, host: try #require(h.fleet.entry(for: devbox)), growOpen: .constant(true), removeAsk: .constant(nil),
-                uninstalling: .constant(false), onRemoved: { _ in }),
-            width: 460, height: 700)
+        let shell = ShellState()
+        shell.openServers(.server("devbox"))
+        let panel = ServersPanel(ShellModel(fleet: h.fleet, shell: shell))
+        let hosted = HostedView(panel, width: ServersPanel.width, height: 700)
+        await hosted.settle(for: 5)
+        panel.asks.growing = "devbox"
         let asked = await hosted.settle { hosted.field() != nil }
         #expect(asked)
         #expect(hosted.reads("store grow SIZE_IN_GIB"))
@@ -1791,7 +1792,8 @@ final class FleetHarness {
             #expect(tracker.lock.withLock { tracker.syncedHosts.contains("gpu-box") })
             let saved = try #require(try registry.load().first { $0.name == "gpu-box" })
             #expect(saved.remoteRavinePath == "/home/me/.local/bin/ravine")
-            #expect(saved.os == "Linux")
+            // The check writes `Linux`, and the connection made at once writes `linux` over it.
+            #expect(saved.os?.lowercased() == "linux")
             #expect(saved.arch == "x86_64")
             #expect(fleet.addServerStage == .live(serverName: "gpu-box"))
             #expect(fleet.remoteVersions[.remote("gpu-box")] == "0.2.0")
@@ -2776,15 +2778,13 @@ final class FleetHarness {
     }
 
     private func servers(_ fleet: FleetStore) -> HostedView {
-        HostedView(ServersListView(fleet: fleet, shell: ShellState(), uninstallFeedback: nil, onDismissFeedback: {}), width: 460, height: 400)
+        HostedView(ServersPanel(ShellModel(fleet: fleet, shell: ShellState())), width: ServersPanel.width, height: 400)
     }
 
     private func detail(_ fleet: FleetStore) throws -> HostedView {
-        HostedView(
-            ServerDetailView(
-                fleet: fleet, host: try #require(fleet.entry(for: devbox)), growOpen: .constant(false), removeAsk: .constant(nil),
-                uninstalling: .constant(false), onRemoved: { _ in }),
-            width: 460, height: 600)
+        let shell = ShellState()
+        shell.openServers(.server(try #require(fleet.entry(for: devbox)).name))
+        return HostedView(ServersPanel(ShellModel(fleet: fleet, shell: shell)), width: ServersPanel.width, height: 600)
     }
 
     /// A server whose update failed goes on with the Ravine it has: it can be used, its row says that the

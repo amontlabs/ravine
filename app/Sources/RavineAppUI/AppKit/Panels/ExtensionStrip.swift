@@ -26,10 +26,10 @@ final class ExtensionStrip: FollowingPane {
     isolated deinit { fold([]) }
 
     /// The Traffic panels of the extensions whose rules are on this computer, as the engine lists them.
-    var keys: [PanelKey] { ExtensionPanelsStrip.keys(store.trafficPanels.value, projection: store.projection, computer: computer) }
+    var keys: [PanelKey] { ExtensionStrip.keys(store.trafficPanels.value, projection: store.projection, computer: computer) }
 
     override func update() {
-        let listed = store.trafficPanels.value?.panels ?? [], names = ExtensionPanelsStrip.names(store.extensionList.value), keys = keys
+        let listed = store.trafficPanels.value?.panels ?? [], names = ExtensionStrip.names(store.extensionList.value), keys = keys
         isHidden = keys.isEmpty
         cards.show(keys.map { [store] key in
             let title = listed.first { $0.extension == key.extension && $0.panel == key.panel }?.title ?? key.panel
@@ -110,7 +110,7 @@ final class ExtensionStrip: FollowingPane {
     /// wraps, a table or a list as a grid.
     private static func widgets(_ view: PanelView) -> [PanelBlock] {
         // A panel with no calls counted says so once, never rows of zeros over an empty line per table.
-        guard !PanelWidgets.showsEmpty(view) else { return [.text(DesignCopy.Panels.empty, .ink3)] }
+        guard !ExtensionStrip.showsEmpty(view) else { return [.text(DesignCopy.Panels.empty, .ink3)] }
         return view.widgets.enumerated().flatMap { index, widget -> [PanelBlock] in
             switch widget {
             case .summary(let summary): return [PanelBlock("summary.\(index).\(summary.hashValue)") { said(summary.items) }]
@@ -136,7 +136,7 @@ final class ExtensionStrip: FollowingPane {
             if text.length > 0 { text.append(NSAttributedString(string: "    ", attributes: [.font: Plex.sans(Plex.Size.small)])) }
             add("\(ShownText.inRow(item.label)) ", .ink3, Plex.sans(Plex.Size.small))
             add(PanelFormat.text(item.value), item.value == .null ? .ink3 : .ink, Plex.mono(12.5, .medium))
-            if let left = PanelSummaryStrip.unpriced(item) { add(" \(left)", .ink3, Plex.mono(11)) }
+            if let left = ExtensionStrip.unpriced(item) { add(" \(left)", .ink3, Plex.mono(11)) }
         }
         let label = OpticalLabel(lines: 0)
         label.attributedStringValue = text
@@ -165,5 +165,54 @@ final class ExtensionStrip: FollowingPane {
         }
         let left = more.map { text in PanelBlock("more.\(text)") { Stack.bar([OpticalBadge(text, tip: DesignCopy.Panels.moreWhy)]) } }
         return [table] + (left.map { [$0] } ?? [])
+    }
+}
+
+// MARK: - What a panel shows
+
+extension ExtensionStrip {
+    /// The Traffic panels of the extensions whose rules are on this computer, as the engine
+    /// lists them; a refused panel is never listed for a screen.
+    static func keys(_ list: PanelList?, projection: RavineProjection?, computer: UInt64) -> [PanelKey] {
+        let enabled = Set((projection?.extensions(of: computer) ?? []).filter(\.enabled).map(\.id))
+        return (list?.panels ?? []).filter { $0.where == .traffic && enabled.contains($0.extension) }
+            .map { PanelKey(computer: computer, extension: $0.extension, panel: $0.panel) }
+    }
+
+    /// Each extension's name as the engine lists it, by id: what a panel's badge says.
+    static func names(_ list: ExtensionList?) -> [String: String] {
+        Dictionary((list?.extensions ?? []).map { ($0.id, $0.name ?? $0.id) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// A panel with no calls counted and nothing in it shows one `No calls yet`, as the workbench
+    /// does, never rows of zeros over an empty line per table.
+    static func showsEmpty(_ view: PanelView) -> Bool {
+        view.counted == 0 && view.widgets.allSatisfy(isEmpty)
+    }
+
+    /// A table or list with no rows; a summary whose every value is zero or null.
+    static func isEmpty(_ widget: PanelWidget) -> Bool {
+        switch widget {
+        case .summary(let s): s.items.allSatisfy { isZero($0.value) }
+        case .table(let t): t.rows.isEmpty
+        case .list(let l): l.rows.isEmpty
+        }
+    }
+
+    private static func isZero(_ value: JSONValue) -> Bool {
+        switch value {
+        case .null: true
+        case .int(let n): n == 0
+        case .uint(let n): n == 0
+        case .double(let d): d == 0
+        case .bool, .string, .array, .object: false
+        }
+    }
+
+    /// `(2 not priced)`: a sum priced from a table, with how many rows found no price, as
+    /// `ravine panels show` writes it. Nil when every row was priced.
+    static func unpriced(_ item: PanelSummaryWidget.Item) -> String? {
+        guard let n = item.unpriced, n > 0 else { return nil }
+        return "(\(n) \(DesignCopy.Panels.notPriced))"
     }
 }

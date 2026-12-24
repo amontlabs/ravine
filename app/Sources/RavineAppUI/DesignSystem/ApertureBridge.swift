@@ -153,3 +153,13 @@ extension ApertureModel {
             .map(ApertureParticleItem.init)
     }
 }
+
+/// The aperture of a computer in the lists of the shell.
+@MainActor
+enum ShellAperture {
+    static func model(_ computer: FleetComputerSummary, waiting: Int?, in store: RavineStore) -> ApertureModel {
+        ApertureModel(
+            summary: computer, profile: store.feed(computer.id).aperture,
+            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0], connected: store.connectionState.isConnected)
+    }
+}

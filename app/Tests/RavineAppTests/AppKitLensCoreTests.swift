@@ -134,6 +134,13 @@ private func typed(_ special: NSEvent.SpecialKey) -> String {
     }
 }
 
+/// A damaged rail drawn 28 points tall, with 8 points on either side of its column for the ticks beside it.
+@MainActor private func drawnDamaged(_ style: Rail.Style) throws -> [[Bool]] {
+    filled(try pixels(width: 8 + Int(Rail.width) + 8, height: 28) { context in
+        Rail.draw(style, damaged: true, in: CGRect(x: 8, y: 0, width: Rail.width, height: 28), context: context)
+    })
+}
+
 /// Which points of a rail drawn at one pixel a point are filled.
 private func filled(_ dots: [[Dot]]) -> [[Bool]] { dots.map { $0.map { $0.a > 0 } } }
 
@@ -182,7 +189,7 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         #expect(Rail.Style(.opinion) == nil)
     }
 
-    @Test func aDamagedLineHasACarmineRailAndNeverTheLookOfAFact() throws {
+    @Test func aDamagedLineHasACarmineRailWhateverItsKind() throws {
         let carmine = Dot(r: 0xF0, g: 0x62, b: 0x78, a: 0xFF)
         let amber = Dot(r: 0xE5, g: 0xA8, b: 0x35, a: 0xFF)
         for style in Rail.Style.allCases {
@@ -194,10 +201,31 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
             #expect(damaged != whole, "\(style)")
         }
         #expect(Set(try drawn(.dashed, scale: 1).joined().filter { $0.a > 0 }) == [amber])
-        // A damaged fact is drawn in dashes: the solid line is the look of a fact that holds.
-        let damagedFact = filled(try drawn(.solid, damaged: true, scale: 1))
-        #expect(damagedFact == filled(try drawn(.dashed, scale: 1)))
-        #expect(damagedFact != filled(try drawn(.solid, scale: 1)))
+    }
+
+    /// Damage does not hide what a line is (`kinds-look-different`): with one ink for all of them the shape
+    /// alone tells the kinds apart, and the ticks beside it tell a damaged line from one that holds.
+    @Test func aDamagedLineKeepsTheShapeOfItsKindBesideABrokenChain() throws {
+        let fact = try drawnDamaged(.solid), gap = try drawnDamaged(.dashed), report = try drawnDamaged(.dotted)
+        #expect(fact != gap, "a damaged fact looks like a damaged gap")
+        let all = [fact, gap, report, try drawnDamaged(.double)]
+        for (at, look) in all.enumerated() {
+            for other in all[(at + 1)...] { #expect(look != other) }
+        }
+        // In the column a fact, a report and a line that cannot be read are as they are when they hold.
+        func column(_ rows: [[Bool]]) -> [[Bool]] { rows.map { Array($0[8..<11]) } }
+        for (style, look) in [(Rail.Style.solid, fact), (.dotted, report), (.double, all[3])] {
+            #expect(column(look) == filled(try drawn(style, scale: 1)), "\(style)")
+        }
+        // A gap keeps its dashes at both ends, and the chain breaks in the clear middle between them.
+        for (y, row) in column(gap).enumerated() {
+            #expect(row == ((0..<4).contains(y) || (21..<25).contains(y) ? [true, true, false] : [false, false, false]), "row \(y)")
+        }
+        // One link of the chain on each side, the one at the left higher.
+        for look in all {
+            let left = look.indices.filter { look[$0][..<8].contains(true) }, right = look.indices.filter { look[$0][11...].contains(true) }
+            #expect(left == [11, 12] && right == [15, 16], "\(left) \(right)")
+        }
     }
 
     @Test func aRailIsSharpAtOneAndAtTwoPixelsAPoint() throws {
@@ -232,6 +260,23 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
     }
 
     // MARK: Row
+
+    /// A total has no rail of its own. When it holds a damaged line, the rail of that line stands in the margin
+    /// and the text stays in line with the rows around it.
+    @Test func aDamagedTotalIsMarkedInTheMargin() throws {
+        func drawn(damaged: Bool) throws -> [[Dot]] {
+            let view = RowView(frame: NSRect(x: 0, y: 0, width: 200, height: RowView.height))
+            view.content = RowContent(
+                damaged: damaged, text: [.init(text: "api.example")], metrics: [.init(text: "3")], spoken: "api.example: reached 3")
+            #expect(view.toolTip == (damaged ? "VERIFY FAILED" : nil))
+            return try pixels(of: view)
+        }
+        let holds = try drawn(damaged: false), damaged = try drawn(damaged: true)
+        #expect(holds.allSatisfy { $0[..<12].allSatisfy { $0.a == 0 } })
+        #expect(damaged.allSatisfy { isNear($0[4], 0xF06278) && isNear($0[5], 0xF06278) }, "the line of a fact, unbroken")
+        #expect(damaged.contains { isNear($0[0], 0xF06278) } && damaged.contains { isNear($0[10], 0xF06278) }, "a broken chain beside it")
+        #expect(holds.map { Array($0[12...]) } == damaged.map { Array($0[12...]) })
+    }
 
     @Test func aRowSaysItsKindBeforeItsText() {
         let report = RowContent(

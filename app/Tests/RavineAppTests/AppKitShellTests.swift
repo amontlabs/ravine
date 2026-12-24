@@ -20,7 +20,7 @@ private final class KeyWindow: NSWindow {
 private final class Shell {
     let fleet: FleetHarness
     let model: ShellModel
-    let controller: AppKitMainWindowController
+    let controller: MainWindowController
     var receipts: [ShellSlots.ReceiptCommand] = []
 
     /// A view of a slot with a field in it.
@@ -42,13 +42,13 @@ private final class Shell {
         model = ShellModel(fleet: fleet.fleet, shell: ShellState())
         final class Late { weak var shell: Shell? }
         let late = Late()
-        controller = AppKitMainWindowController(model, slots: ShellSlots(
+        controller = MainWindowController(model, slots: ShellSlots(
             overview: { Part("overview") }, workspace: { Part("computer \($0)") },
             dock: { _, content in Part(content.traceName) },
             panel: { panel in
                 let part = Part(panel.traceName)
                 return OverlayPanel(
-                    view: part, focus: part.field, title: panel.traceName, id: panel.accessibilityIdentifier, width: 400)
+                    view: part, focus: part.field, title: panel.traceName, id: "ravine.panel.\(panel.traceName)", width: 400)
             },
             receipt: { command, _ in
                 late.shell?.receipts.append(command)
@@ -68,8 +68,8 @@ private final class Shell {
     }
 
     var window: NSWindow { controller.window! }
-    var root: AppKitRootView { controller.root! }
-    var topBar: AppKitTopBar { root.topBar }
+    var root: RootView { controller.root! }
+    var topBar: TopBar { root.topBar }
     var store: RavineStore { model.store }
     var shell: ShellState { model.shell }
     var engine: FakeEngine { fleet.localEngine }
@@ -455,7 +455,7 @@ private final class Shell {
         let close = try #require(s.button("Close", in: toasts))
         #expect(s.hit(close) === close)
         close.onPress?()
-        try await s.shows("no notice") { s.views(NoticeCard.self, in: toasts).isEmpty }
+        try await s.shows("no notice") { s.views(ToastCard.self, in: toasts).isEmpty }
         await s.close()
     }
 
@@ -463,7 +463,7 @@ private final class Shell {
         let s = try await Shell(computers: ["api", "web", "db"])
         s.store.openComputer(s.id("api"))
         _ = s.engine.holdRequest(s.id("db"), host: "example.com")
-        s.shell.openSwitcher()
+        s.shell.toggleSwitcher()
         try await s.shows("the list") { (s.root.overlay.plate?.frame.height ?? 0) > 100 }
         let list = try #require(s.views(Switcher.self).first)
         #expect(s.root.overlay.plate?.accessibilityIdentifier() == "ravine.switcher.list")
@@ -619,7 +619,7 @@ private final class Shell {
                 clickEveryControl()
             }
             s.store.openComputer(s.id("api"))
-            s.shell.openSwitcher()
+            s.shell.toggleSwitcher()
             try await settled(s)
             s.shell.closeSwitcher()
             s.shell.openBoundary(for: s.id("api"))

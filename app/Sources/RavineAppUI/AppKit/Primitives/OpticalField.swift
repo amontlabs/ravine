@@ -41,7 +41,7 @@ final class OpticalField: Pane, NSTextFieldDelegate {
     ) {
         self.placeholder = placeholder
         super.init()
-        let size = Metrics.controlTextSize(compact: compact).rawValue
+        let size = compact ? Plex.Size.small : Plex.Size.body
         input.font = face == .mono ? Plex.mono(size - 1) : Plex.sans(size)
         input.textColor = Paint.ink.color
         input.delegate = self

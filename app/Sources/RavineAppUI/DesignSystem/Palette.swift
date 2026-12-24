@@ -1,8 +1,6 @@
 import AppKit
-import SwiftUI
 
-/// One sRGB color value. `Palette` builds its SwiftUI `Color` and its AppKit `NSColor` from the
-/// same swatch, so SwiftUI views and AppKit tables can never drift apart.
+/// One sRGB color value.
 struct Swatch: Equatable, Sendable {
     let hex: UInt32
     var alpha: Double = 1
@@ -14,7 +12,6 @@ struct Swatch: Equatable, Sendable {
     var green: Double { Double((hex >> 8) & 0xFF) / 255 }
     var blue: Double { Double(hex & 0xFF) / 255 }
 
-    var color: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha) }
     var nsColor: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
     var cgColor: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
 
@@ -32,7 +29,7 @@ struct ShadowLayer: Equatable, Sendable {
     let color: Swatch
 }
 
-/// Every color of the app, for one color scheme, read from `DesignTokens` (`design/tokens.json`),
+/// Every color of the app, in the dark or in the light, read from `DesignTokens` (`design/tokens.json`),
 /// the one source the HTML workbench reads too. The surfaces are five steps of elevation:
 /// `e0` recessed, `e1` the canvas, `e2` chrome, `e3` a raised control or a popover, `e4` hover.
 /// The older names stay as aliases of those steps: `canvas` is `e1`, `plane` is `e0`, `elevated`
@@ -42,9 +39,8 @@ struct ShadowLayer: Equatable, Sendable {
 /// With `highContrast` (the system's Increase Contrast setting) lines, rails and fills are
 /// stronger, `ink2` reaches 7:1 on every surface, and `ink3` takes the plain `ink2` value.
 struct Palette: Hashable, Sendable {
-    let scheme: ColorScheme
+    let isDark: Bool
     var highContrast: Bool = false
-    var isDark: Bool { scheme == .dark }
 
     enum Token: CaseIterable, Sendable {
         case e0, e1, e2, e3, e4
@@ -174,7 +170,6 @@ struct Palette: Hashable, Sendable {
         }
     }
 
-    func color(_ token: Token) -> Color { swatch(token).color }
     func nsColor(_ token: Token) -> NSColor { swatch(token).nsColor }
     func cgColor(_ token: Token) -> CGColor { swatch(token).cgColor }
 
@@ -186,7 +181,7 @@ struct Palette: Hashable, Sendable {
         isDark ? dark : light
     }
 
-    /// The layers of one machined edge in this scheme.
+    /// The layers of one machined edge.
     func shadow(_ edge: MachinedEdge) -> [ShadowLayer] {
         switch edge {
         case .spec: isDark ? DesignTokens.DarkShadow.spec : DesignTokens.LightShadow.spec
@@ -208,78 +203,9 @@ struct Palette: Hashable, Sendable {
     private func wash(dark: Double, light: Double) -> Swatch {
         isDark ? .white.opacity(dark) : .black.opacity(light)
     }
-
-    // SwiftUI colors
-    var e0: Color { color(.e0) }
-    var e1: Color { color(.e1) }
-    var e2: Color { color(.e2) }
-    var e3: Color { color(.e3) }
-    var e4: Color { color(.e4) }
-    var stage: Color { color(.stage) }
-    var line2: Color { color(.line2) }
-    var clay: Color { color(.clay) }
-    var clayWash: Color { color(.clayWash) }
-    var carmine: Color { color(.carmine) }
-    var carmineWash: Color { color(.carmineWash) }
-    var dangerBg: Color { color(.dangerBg) }
-    var mutedRing: Color { color(.mutedRing) }
-    var inv: Color { color(.inv) }
-    var invInk: Color { color(.invInk) }
-    var canvas: Color { color(.canvas) }
-    var plane: Color { color(.plane) }
-    var elevated: Color { color(.elevated) }
-    var hover: Color { color(.hover) }
-    var activeFill: Color { color(.activeFill) }
-    var line: Color { color(.line) }
-    var lineStrong: Color { color(.lineStrong) }
-    var focusRing: Color { color(.focusRing) }
-    var ink: Color { color(.ink) }
-    var ink2: Color { color(.ink2) }
-    var ink3: Color { color(.ink3) }
-    var amber: Color { color(.amber) }
-    var amberText: Color { color(.amberText) }
-    var amberWash: Color { color(.amberWash) }
-    var onAmber: Color { color(.onAmber) }
-    var crimson: Color { color(.crimson) }
-    var crimsonText: Color { color(.crimsonText) }
-    var crimsonWash: Color { color(.crimsonWash) }
-    var crimsonStrongWash: Color { color(.crimsonStrongWash) }
-    var onCrimson: Color { color(.onCrimson) }
-    var emerald: Color { color(.emerald) }
-    var emeraldText: Color { color(.emeraldText) }
-    var emeraldWash: Color { color(.emeraldWash) }
-    var emeraldStrongWash: Color { color(.emeraldStrongWash) }
-    var opinion: Color { color(.opinion) }
-    var opinionText: Color { color(.opinionText) }
-    var opinionWash: Color { color(.opinionWash) }
-    var opinionRail: Color { color(.opinionRail) }
-    var onOpinion: Color { color(.onOpinion) }
-    var factRail: Color { color(.factRail) }
-    var reportRail: Color { color(.reportRail) }
-
-    // AppKit colors, from the same swatches
-    var nsE0: NSColor { nsColor(.e0) }
-    var nsE1: NSColor { nsColor(.e1) }
-    var nsE2: NSColor { nsColor(.e2) }
-    var nsE3: NSColor { nsColor(.e3) }
-    var nsE4: NSColor { nsColor(.e4) }
-    var nsLine2: NSColor { nsColor(.line2) }
-    var nsCarmine: NSColor { nsColor(.carmine) }
-    var nsFocusRing: NSColor { nsColor(.focusRing) }
-    var nsInk: NSColor { nsColor(.ink) }
-    var nsInk2: NSColor { nsColor(.ink2) }
-    var nsInk3: NSColor { nsColor(.ink3) }
-    var nsAmber: NSColor { nsColor(.amber) }
-    var nsOpinionText: NSColor { nsColor(.opinionText) }
 }
 
 extension NSView {
-    /// `given`, the palette of the SwiftUI environment, or without one the palette of the view's
-    /// own appearance and the Mac's Increase Contrast setting.
-    func palette(or given: Palette?) -> Palette {
-        given ?? Palette(effectiveAppearance)
-    }
-
     /// Pixels to a point where the view is shown, or on the main screen before it is.
     var pixelScale: CGFloat {
         window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
@@ -290,19 +216,4 @@ extension NSView {
 /// edge of a primary button, a recess, a pressed recess, a window and a popover.
 enum MachinedEdge: Sendable, CaseIterable {
     case spec, lip, contact, primaryLip, recess, pressed, window, pop
-}
-
-extension Color {
-    init(hex: UInt32, alpha: Double = 1) {
-        self = Swatch(hex: hex, alpha: alpha).color
-    }
-}
-
-extension EnvironmentValues {
-    /// The palette of the current color scheme and contrast. It is read from `colorScheme`, so a
-    /// view that sets the scheme with `.environment(\.colorScheme, …)` gets the matching palette
-    /// below it, and from `colorSchemeContrast`, so Increase Contrast strengthens it.
-    var palette: Palette {
-        Palette(scheme: colorScheme, highContrast: colorSchemeContrast == .increased)
-    }
 }

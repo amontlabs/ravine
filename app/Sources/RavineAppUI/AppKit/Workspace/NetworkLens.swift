@@ -15,7 +15,7 @@ final class NetworkLens: WorkspaceLens {
         ("refused", NetworkColumns.refusedWidth),
     ])
 
-    private struct PageKey: Equatable { let span: SpanLinesKey, whole: SpanWholeness, search: String }
+    private struct PageKey: Equatable { let span: SpanLinesKey, whole: SpanWholeness, damage: RecordDamage, search: String }
 
     init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
         super.init(.network, store, computer, filter)
@@ -29,8 +29,8 @@ final class NetworkLens: WorkspaceLens {
         let whole = scene.whole, key = SpanLinesKey(store: store, computerId: computer, span: scene.span)
         let all = tallies.value(for: key) { NetworkHostTally.of(scene.span.receiptLines) }
         hosts = Dictionary(all.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
-        rows = pages.page(for: PageKey(span: key, whole: whole, search: filter.search)) {
-            NetworkHostTally.filter(all, query: filter.search).map { Self.row($0, whole) }
+        rows = pages.page(for: PageKey(span: key, whole: whole, damage: scene.damage, search: filter.search)) {
+            NetworkHostTally.filter(all, query: filter.search).map { Self.row($0, whole, scene.damage) }
         }
         count = all.count
         columns.show(whole)
@@ -40,9 +40,12 @@ final class NetworkLens: WorkspaceLens {
             isFiltered: !all.isEmpty)
     }
 
-    private static func row(_ entry: NetworkHostTally.Entry, _ whole: SpanWholeness) -> (id: RowID, row: RowContent) {
+    private static func row(
+        _ entry: NetworkHostTally.Entry, _ whole: SpanWholeness, _ damage: RecordDamage
+    ) -> (id: RowID, row: RowContent) {
         let said = NetworkColumns(entry, whole: whole)
         return (RowID(entry.host), RowContent(
+            damaged: damage.covers(anyOf: entry.lines.map(\.lineID)),
             text: [.init(text: entry.host, mono: true)],
             metrics: [
                 .init(text: said.reaches, tone: .ink2, width: NetworkColumns.reachesWidth),
@@ -70,7 +73,7 @@ final class NetworkLens: WorkspaceLens {
                 .init(name: "Connections", value: connections),
             ]),
         ]
-        return totals + Self.lacking(whole) + [
+        return totals + broken(entry.lines.map(\.lineID)) + Self.lacking(whole) + [
             .rows("Actions", oldestFirst: [Self.act("Boundary", .boundary(host: entry.host))]),
             .rows("Lines", oldestFirst: entry.lines.map { line in
                 let moved = line.fields["bytes_out"] != nil || line.fields["bytes_in"] != nil

@@ -40,6 +40,8 @@ struct RecordDamage: Equatable {
     /// so none of the record holds.
     private var from: [RecordScope: UInt64?] = [:]
 
+    init() {}
+
     /// The damage to `computer` and to those it was forked from. A check that could not run found none.
     @MainActor init(_ store: RavineStore, of computer: UInt64) {
         for id in store.forkAncestors(of: computer) + [computer] {
@@ -50,6 +52,7 @@ struct RecordDamage: Equatable {
     func covers(_ line: RecordLineID) -> Bool {
         from[line.scope].map { RecordIntegrity.isTampered(seq: line.seq, failedFrom: $0 ?? 0) } ?? false
     }
+    func covers(anyOf lines: [RecordLineID]) -> Bool { !from.isEmpty && lines.contains(where: covers) }
     func begins(at line: RecordLineID) -> Bool { from[line.scope] == .some(line.seq) }
 }
 
@@ -162,6 +165,12 @@ class WorkspaceLens {
     static func lacking(_ whole: SpanWholeness, _ words: String? = nil) -> [InspectorBlock] {
         guard let badge = SpanWholenessBadge.of(whole), let words = words ?? SpanWholenessBadge.help(for: whole) else { return [] }
         return badge == .gap ? [.standing(.gap, words)] : [.fields([.init(name: badge.text, value: words, tone: .ink2, mono: false)])]
+    }
+
+    /// Says that what is told of `lines` together rests on one the record no longer vouches for.
+    func broken(_ lines: [RecordLineID]) -> [InspectorBlock] {
+        guard scene?.damage.covers(anyOf: lines) == true else { return [] }
+        return [.standing(.fact, damaged: true, "Holds lines after the break; not verified")]
     }
 
     /// What is said while there are no rows: the record's own state first, then `empty`, and what the filter

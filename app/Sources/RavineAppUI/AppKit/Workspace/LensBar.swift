@@ -77,7 +77,7 @@ final class LensBar: Pane {
     func show(_ shown: Shown) {
         for (tab, lens) in zip(tabs, ComputerLens.allCases) {
             tab.isOn = lens == shown.lens
-            tab.detail = WorkspaceLensBar.count(lens, of: shown.counts, whole: shown.whole) ?? ""
+            tab.detail = LensBar.count(lens, of: shown.counts, whole: shown.whole) ?? ""
             tab.alert = lens == .record && shown.isDamaged ? "Record damaged" : nil
         }
         let isRecord = shown.lens == .record, hasReports = filter.kinds.contains(.report), count = shown.reports.count
@@ -176,5 +176,21 @@ final class BarButton: Pressable {
         plate.style = isOn ? .raised : phase == .rest ? nil : .flat(.e2)
         words.paint = isOn || phase != .rest ? .ink : .ink2
         setAccessibilitySelected(isOn)
+    }
+}
+
+// MARK: - What a tab counts
+
+extension LensBar {
+    /// What a tab counts, a lower bound when the span may lack lines, as the lens itself writes it. The
+    /// files of a diff are the engine's to count.
+    static func count(_ option: ComputerLens, of counts: LensCounts, whole: SpanWholeness) -> String? {
+        func atLeast(_ n: Int) -> String { whole.prefix(n == 0) + WorkbenchFormat.number(n) }
+        return switch option {
+        case .record: atLeast(counts.record)
+        case .diff: counts.diff.map(WorkbenchFormat.number)
+        case .network: atLeast(counts.network)
+        case .traffic: atLeast(counts.traffic)
+        }
     }
 }

@@ -1,5 +1,5 @@
 import AppKit
-import RavineAppCore
+@testable import RavineAppCore
 @testable import RavineClient
 import Testing
 @testable import RavineAppUI
@@ -10,31 +10,21 @@ import Testing
         let above = Wire.recordLine(
             seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 9,
             timeNs: 1_764_000_000_123_000_000, kind: "host_reached", fields: ["host": "parent.example"])
-        let lines = [above] + (1...3).map { WorkspaceReviewTests.recordLine($0) }
+        let lines = [above] + (1...3).map { WorkspaceReviewTests.recordLine($0, text: "h\($0).example") }
         let model = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 1))
         #expect(model.rows.map(\.id) == lines.map { RecordLineID(scope: $0.computer, seq: $0.seq) })
-        #expect(model.row(atDisplay: 0).line.seq == 3)
-        #expect(model.displayRow(RecordLineID(scope: .computer(9), seq: 2)) == 3)
-        #expect(model.displayRow(seq: 2, preferredScope: .computer(1)) == 1)
-        #expect(model.displayRow(seq: 2, preferredScope: .computer(9)) == 3)
-        #expect(model.displayRow(seq: 2, preferredScope: .computer(99)) == 1)
-        #expect(model.displayRow(seq: 5, preferredScope: .computer(1)) == nil)
-    }
-
-    @Test func prependsKeepTheTopOrOffsetTheViewportByExactlyTheInsertedHeight() {
-        var viewport = LatestFirstViewport()
-        #expect(viewport.prepend(3, originY: 224.5, inset: 0) == 308.5)
-        #expect(viewport.pendingNewCount == 3)
-        #expect(viewport.prepend(2, originY: 308.5, inset: 0) == 364.5)
-        #expect(viewport.pendingNewCount == 5)
-        #expect(viewport.prepend(4, originY: -2, inset: 6) == -6)
-        #expect(viewport.pendingNewCount == 0)
-        #expect(!LatestFirstViewport.isAtTop(originY: -1.5, inset: 6))
+        // Each computer's lines are under its own heading, and the two lines #2 are two rows.
+        let page = RecordPage(model, RecordDamage(), 0)
+        func row(_ computer: UInt64, _ seq: UInt64) -> Int? { page.index(of: RowID(RecordLineID(scope: .computer(computer), seq: seq))) }
+        #expect((0..<page.count).map { page.row(at: $0).isSection } == [true, false, false, false, true, false])
+        #expect([row(1, 3), row(1, 2), row(1, 1), row(9, 2)] == [1, 2, 3, 5])
+        #expect(page.row(at: 5).copied.contains("parent.example"))
+        #expect(row(1, 5) == nil && row(99, 2) == nil)
     }
 
     @MainActor
     @Test func liveScrollFlushesTheLatestSnapshotWithAllSurvivingRows() async throws {
-        let lines = (1...8).map { WorkspaceReviewTests.recordLine($0) }
+        let lines = (1...8).map { WorkspaceReviewTests.recordLine($0, text: "h\($0)") }
         func build(_ slice: Range<Int>, version: Int, after old: RecorderModel = .empty) async throws -> RecorderModel {
             let input = Array(lines[slice])
             return try #require(await RecorderModel.build(
@@ -43,18 +33,22 @@ import Testing
         let shown = try await build(0..<4, version: 1)
         let first = try await build(1..<6, version: 2, after: shown)
         let last = try await build(2..<8, version: 3, after: first)
-        var updates = LatestFirstUpdates<RecorderModel>()
-        #expect(updates.receive(shown)?.version == 1)
-        updates.beginScroll()
-        #expect(updates.receive(first) == nil)
-        #expect(updates.receive(last) == nil)
-        let ended = updates.endScroll()
-        let settled = try #require(ended)
-        #expect(settled.revision.delta(from: shown.revision, oldCount: shown.rows.count, newCount: settled.rows.count)
-                == .prepend(newCount: 4, evictedFromEnd: 2))
-        #expect(settled.rows.indices.map { settled.row(atDisplay: $0).line.seq } == [8, 7, 6, 5, 4, 3])
-        #expect(updates.endScroll() == nil)
-        #expect(!updates.isLiveScrolling)
+        let table = RowTable(label: "Record"), hosted = HostedView(table, width: 600, height: 200)
+        defer { hosted.close() }
+        func shownLines() -> [UInt64] {
+            (0..<table.page.count).compactMap { (table.page.id(at: $0).value() as RecordLineID?)?.seq }
+        }
+        table.show(RecordPage(shown, RecordDamage(), 0))
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: table)
+        for next in [first, last] {
+            table.show(RecordPage(next, RecordDamage(), 0))
+            #expect(shownLines() == [4, 3, 2, 1], "the rows stay as they are while the person scrolls")
+        }
+        let delta = RecordPage(last, RecordDamage(), 0).revision.delta(
+            from: RecordPage(shown, RecordDamage(), 0).revision, oldCount: shown.entries.count, newCount: last.entries.count)
+        #expect(delta == .prepend(newCount: 4, evictedFromEnd: 2))
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: table)
+        #expect(shownLines() == [8, 7, 6, 5, 4, 3] && table.table.numberOfRows == 6)
     }
 
     @MainActor
@@ -64,7 +58,9 @@ import Testing
         let changed = [lines[0], WorkspaceReviewTests.recordLine(2, text: "changed"), WorkspaceReviewTests.recordLine(3)]
         let new = try #require(await RecorderModel.build(
             lines: changed, key: WorkspaceReviewTests.key(changed, version: 2), version: 2, reusing: old))
-        #expect(new.revision.delta(from: old.revision, oldCount: old.rows.count, newCount: new.rows.count) == .fullReload)
+        let delta = RecordPage(new, RecordDamage(), 0).revision.delta(
+            from: RecordPage(old, RecordDamage(), 0).revision, oldCount: old.entries.count, newCount: new.entries.count)
+        #expect(delta == .fullReload)
     }
 
     /// Verifies that building a 50,000-line record model stays linear (no quadratic blowup) and
@@ -80,8 +76,8 @@ import Testing
             RecordLine(
                 v: template.v, seq: UInt64(seq), prev: hash, time: template.time, timeString: template.timeString,
                 timeNs: template.timeNs, computer: template.computer, source: template.source, is: template.is,
-                kind: template.kind, fields: template.fields,
-                raw: "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(hash)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a.example\"}",
+                kind: template.kind, fields: template.fields.merging(["host": .string("h\(seq).example")]) { $1 },
+                raw: "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(hash)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"h\(seq).example\"}",
                 reading: template.reading)
         }
         let key = RecorderKey(
@@ -92,18 +88,20 @@ import Testing
         let model = try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
         let buildElapsed = buildStarted.duration(to: clock.now)
 
+        let page = RecordPage(model, RecordDamage(), 0)
+        func row(_ seq: UInt64) -> Int? { page.index(of: RowID(RecordLineID(scope: .computer(1), seq: seq))) }
         let probes: [UInt64] = [50_000, 49_999, 25_001, 25_000, 512, 1, 0, 50_001]
-        let rows = probes.map { model.displayRow(RecordLineID(scope: .computer(1), seq: $0)) }
+        let rows = probes.map(row)
         #expect(rows == [0, 1, 24_999, 25_000, 49_488, 49_999, nil, nil])
         // An O(N^2) regression on 50,000 lines takes tens of seconds to minutes in Debug Swift.
         #expect(buildElapsed < .seconds(10), "Building 50,000-line record took \(buildElapsed)")
 
-        // 1,000 binary-search probes take ~1-2ms; a linear-scan regression (50M steps) takes >10s.
+        // 1,000 indexed probes take ~1-2ms; a linear-scan regression (50M steps) takes >10s.
         let searchStarted = clock.now
         var matched = 0
         for i in 0..<1_000 {
             let seq = UInt64((i * 49) % count + 1)
-            if model.displayRow(RecordLineID(scope: .computer(1), seq: seq)) == count - Int(seq) {
+            if row(seq) == count - Int(seq) {
                 matched += 1
             }
         }
@@ -114,11 +112,16 @@ import Testing
 
     @MainActor
     @Test func failedVerificationMarksOnlyItsRecordAtAndAboveTheFailure() {
-        let pin = VerifyPin(seq: 50, message: "Failed at seq 50", checkedLines: 60)
-        let rows = [49, 50, 51].map { RecorderModel.DisplayRow(PresentedRecordLine(WorkspaceReviewTests.recordLine($0))) }
-        #expect(rows.map { $0.isTampered(failedFrom: pin.seq, computerId: 1) } == [false, true, true])
-        #expect(!rows[2].isTampered(failedFrom: pin.seq, computerId: 2))
-        #expect(!rows[2].isTampered(failedFrom: nil, computerId: 1))
+        let h = Harness()
+        h.store.feed(1).settleVerify(.success(Wire.decode(
+            RecordVerify.self, ["ok": false, "checked_lines": 60, "first_bad_seq": 50] as [String: Any])))
+        let damage = RecordDamage(h.store, of: 1)
+        func line(_ seq: UInt64, of computer: UInt64) -> RecordLineID { RecordLineID(scope: .computer(computer), seq: seq) }
+        #expect([49, 50, 51].map { damage.covers(line($0, of: 1)) } == [false, true, true])
+        #expect(!damage.covers(line(51, of: 2)) && damage.begins(at: line(50, of: 1)) && !damage.begins(at: line(51, of: 1)))
+        h.store.feed(1).settleVerify(.success(Wire.decode(
+            RecordVerify.self, ["ok": true, "checked_lines": 60, "first_bad_seq": NSNull()] as [String: Any])))
+        #expect(!RecordDamage(h.store, of: 1).covers(line(51, of: 1)))
     }
 
     @MainActor
@@ -162,10 +165,18 @@ import Testing
 
     @MainActor
     @Test func anOpenDockHidesTheInspectorOnlyBelow1360Points() {
-        #expect(ComputerWorkspaceView.suppressesInspector(width: 1359, dockOpen: true))
-        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1359, dockOpen: false))
-        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1360, dockOpen: true))
-        #expect(!ComputerWorkspaceView.suppressesInspector(width: 0, dockOpen: true))
+        let h = Harness(), shell = ShellState(), model = h.model(shell)
+        let root = RootView(model, slots: ShellSlots(
+            overview: { NSView() }, workspace: { _ in NSView() }, dock: { _, _ in nil }, panel: { _ in nil }, receipt: { _, _ in false }))
+        let view = WorkspaceView(store: h.store, shell: shell, computer: 7)
+        shell.setInspectorOpen(true, computer: 7, lens: h.store.lens(of: 7), narrowDock: false)
+        for (width, isOpen, shows) in [(1359.0, true, false), (1359, false, true), (1360, true, true)] {
+            root.setFrameSize(NSSize(width: width, height: 760))
+            if isOpen { shell.openBoundary(for: 7) } else { shell.closeDock(for: .computer(7)) }
+            shell.setInspectorOpen(true, computer: 7, lens: h.store.lens(of: 7), narrowDock: false)
+            if isOpen, shell.dock(for: .computer(7)) == nil { shell.openBoundary(for: 7) }
+            #expect(view.showsInspector == shows, "\(width), dock \(isOpen)")
+        }
     }
 
     @MainActor
@@ -178,33 +189,33 @@ import Testing
         #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: false, hasSearch: false) == .shell)
         #expect(RecorderEscapeAction.resolve(overlay: nil, dockOpen: false, hasSelection: true, hasSearch: false) == .clearSelection)
 
-        final class OneRowSource: NSObject, NSTableViewDataSource {
-            func numberOfRows(in tableView: NSTableView) -> Int { 1 }
-        }
-        let source = OneRowSource()
-        let table = RecorderTableView()
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("record")))
-        table.dataSource = source
-        table.reloadData()
-        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-        var escapes = 0
-        table.onEscape = { escapes += 1 }
-        table.escapeToShellFirst = true
-        table.cancelOperation(nil)
-        #expect(escapes == 1)
-        #expect(table.selectedRow == 0)
     }
 
     @MainActor
-    @Test func receiptShortcutResolvesNewestOwnCheckpointAndSkipsEmptyFork() {
-        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: [], lastReceipt: nil) == nil)
-        let own = [
-            WorkspaceReviewTests.checkpoint(2, parent: 1),
-            WorkspaceReviewTests.checkpoint(5, parent: 2),
-        ]
-        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: nil) == ReceiptSpan(endingAt: 5))
-        let previous = ReceiptSpan(from: 1, to: 2)
-        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: previous) == previous)
+    @Test func receiptShortcutOpensTheNewestOwnCheckpointAndSkipsAnEmptyFork() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        let view = WorkspaceView(store: h.store, shell: ShellState(), computer: c), hosted = HostedView(view, width: 1_260, height: 760)
+        defer { hosted.close() }
+        func press() async throws -> ComputerScope {
+            _ = view.performKeyEquivalent(with: KeyboardFocusTests.key(15, "r"))
+            await hosted.settle(for: 4)
+            return h.store.scope(of: c)
+        }
+        await hosted.settle(for: 4)
+        #expect(try await press().isLive, "it has no checkpoint of its own")
+        h.engine.locked { h.engine.checkpoints[c] = [(2, nil), (5, 2)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) } }
+        #expect(await h.store.loadCheckpoints(computer: c))
+        await hosted.settle(for: 4)
+        #expect(try await press() == .receipt(ReceiptSpan(endingAt: 5)))
+        // Again, it goes back to live, and then opens the one shown last.
+        #expect(try await press().isLive)
+        h.store.openReceipt(computer: c, span: ReceiptSpan(endingAt: 2))
+        await hosted.settle(for: 4)
+        #expect(try await press().isLive)
+        #expect(try await press() == .receipt(ReceiptSpan(endingAt: 2)))
+        await h.stop()
     }
 
     @MainActor
@@ -262,7 +273,7 @@ import Testing
         #expect(brackets[1] == (4, .mid, run.foldKey, 3))
         #expect(brackets[2] == (3, .bot, run.foldKey, 3))
         #expect(unfolded.newestLineID(inFoldKey: run.foldKey)?.seq == 5)
-        #expect(unfolded.entries.filter { if case .line(_, _, run.foldKey, _) = $0 { true } else { false } }.last?.primaryLineID?.seq == 3)
+        #expect(unfolded.entries.filter { if case .line(_, _, run.foldKey, _) = $0 { true } else { false } }.count == 3)
     }
 
     /// A date stands between two lines of different days, above the older ones. A run of equal lines ends
@@ -293,8 +304,16 @@ import Testing
         #expect(WorkbenchFormat.day(ns: ns, nowNs: midnightNs) == "3 Dec")
         #expect(WorkbenchFormat.day(ns: ns, nowNs: midnightNs + 60 * 86_400_000_000_000) == "3 Dec 2025")
         #expect(model.entriesRevision.generation == same.entriesRevision.generation, "the lines held keep their place")
-        #expect(model.line(from: older.id, by: -1) == newer.id && model.line(from: newer.id, by: 1) == older.id)
-        #expect(!model.entries[1].holdsLine)
+        let table = RowTable(label: "Record"), hosted = HostedView(table, width: 600, height: 200)
+        defer { hosted.close() }
+        table.show(RecordPage(model, RecordDamage(), 0))
+        hosted.draw()
+        #expect(table.page.row(at: 1).isSection)
+        table.select(RowID(older.id))
+        table.move(.up)
+        #expect(table.selection == RowID(newer.id))
+        table.move(.down)
+        #expect(table.selection == RowID(older.id))
     }
 
     @MainActor
@@ -323,8 +342,9 @@ import Testing
         }
         #expect(childName == "fix-auth" && childDetail == "from fork at #13 → #15")
         #expect(parentName == "dev-box" && parentDetail == "from start → #13")
-        #expect(model.entries[1].primaryLineID == RecordLineID(scope: .computer(1), seq: 2))
-        #expect(model.entries[4].primaryLineID == RecordLineID(scope: .computer(9), seq: 11))
+        let page = RecordPage(model, RecordDamage(), 0)
+        #expect(page.id(at: 1) == RowID(RecordLineID(scope: .computer(1), seq: 2)))
+        #expect(page.id(at: 4) == RowID(RecordLineID(scope: .computer(9), seq: 11)))
     }
 
     @Test func workbenchFormatNumbersBytesMetricsAndFoldKeys() {

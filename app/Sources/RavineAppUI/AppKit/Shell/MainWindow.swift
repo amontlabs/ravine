@@ -19,12 +19,12 @@ struct ShellSlots {
 
 /// Everything in the window: the top bar, the strips, then the servers beside the stage with its dock,
 /// and over them the notices and what floats.
-final class AppKitRootView: ModelPane {
+final class RootView: ModelPane {
     /// What the stage shows, by what makes it another one.
     private enum Stage: Equatable { case waiting(HostID), overview(HostID), computer(HostID, UInt64) }
     private struct Dock: Equatable { let stage: Stage, host: DockHost, content: DockContent }
 
-    let topBar: AppKitTopBar
+    let topBar: TopBar
     let overlay = OverlayHost()
     private(set) var stage: NSView?
     /// What the dock beside the stage shows; nil while it is closed, or shown by the stage itself.
@@ -39,7 +39,7 @@ final class AppKitRootView: ModelPane {
 
     init(_ model: ShellModel, slots: ShellSlots) {
         self.slots = slots
-        topBar = AppKitTopBar(model)
+        topBar = TopBar(model)
         health = HealthStrip(model)
         confirm = ConfirmStrip(model)
         waiting = WaitingStrip(model)
@@ -200,7 +200,7 @@ private final class StagePlace: NSView {
 /// The window. What it holds is made each time it opens and let go when it closes; what floats and which
 /// docks are open live in `ShellState`, so a window opened again shows them as they were.
 @MainActor
-final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let model: ShellModel
     private let slots: ShellSlots
     private var follows: [Task<Void, Never>] = []
@@ -222,7 +222,7 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
 
     isolated deinit { for task in follows { task.cancel() } }
 
-    var root: AppKitRootView? { window?.contentView as? AppKitRootView }
+    var root: RootView? { window?.contentView as? RootView }
 
     /// The bar and the stage are one content view. An empty compact toolbar makes the title bar as high
     /// as the top bar, which centers the traffic lights on it.
@@ -261,9 +261,10 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
     /// Puts what the window shows in it, unless it is there.
     func fill(_ window: NSWindow) {
         guard root == nil else { return }
-        let content = AppKitRootView(model, slots: slots)
+        let content = RootView(model, slots: slots)
         window.contentView = content
         RavineMainWindow.current = window
+        model.shell.window = window
         AppKitTracer.shared.attach(window: window, root: content, model: model)
         content.showStage()
         content.showOverlay()
@@ -275,6 +276,7 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
         window.takeKeyboardBack()
         window.contentView = nil
         if RavineMainWindow.current === window { RavineMainWindow.current = nil }
+        model.shell.window = nil
     }
 
     /// Full screen has no traffic lights, and a toolbar would lay its own band over the top bar.

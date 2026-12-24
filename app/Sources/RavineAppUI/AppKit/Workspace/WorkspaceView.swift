@@ -76,13 +76,6 @@ final class WorkspaceView: FollowingPane {
 
     isolated deinit { for task in follows { task.cancel() } }
 
-    /// Reads everything shown again. With observation tracking on, a change of what `update()` read asks for
-    /// this by itself.
-    func reload() {
-        needsUpdateConstraints = true
-        spine.needsUpdateConstraints = true
-    }
-
     // MARK: What it shows
 
     override func update() {
@@ -179,7 +172,7 @@ final class WorkspaceView: FollowingPane {
         let receipt: ReceiptSpan? = if case .receipt(let span) = scene.scope { span } else { nil }
         bar.show(LensBar.Shown(
             lens: lens.kind, counts: all, whole: scene.whole,
-            isDamaged: store.feed(computer).verifyFailure?.couldNotCheck == false || store.damagedAncestor(of: computer) != nil,
+            isDamaged: !OpticalSpineModel.damages(store, computer).isEmpty,
             reports: RecordLens.reports(scene, store), pinned: receipt, canPin: nextReceipt != nil, hasInspector: showsInspector,
             isNarrow: isNarrow))
     }

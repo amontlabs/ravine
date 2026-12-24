@@ -38,7 +38,7 @@ import Testing
 
     @Test func aRuleOfAServiceNamesItsPortMethodPathAndField() {
         let rules = Self.grants().rules.list
-        let lines = rules.map { ExtensionGrantsView.ruleWhere($0) + " " + ExtensionGrantsView.ruleWhat($0) }
+        let lines = rules.map { ExtensionsPanel.ruleWhere($0) + " " + ExtensionsPanel.ruleWhat($0) }
         #expect(lines == [
             "on port 11434 GET /api/tags",
             "on port 11434 POST /api/chat when model is llama3.2 or qwen3",
@@ -53,8 +53,8 @@ import Testing
             "id": "hold-web-fetch", "action": "hold", "host": "api.anthropic.com", "fact": "tool_declared",
             "versioned_prefix": "web_fetch_", "ask": "Fetch?",
         ])
-        #expect(ExtensionGrantsView.ruleWhat(rule) == "web_fetch_…")
-        #expect(ExtensionGrantsView.ruleWhere(rule) == "on api.anthropic.com")
+        #expect(ExtensionsPanel.ruleWhat(rule) == "web_fetch_…")
+        #expect(ExtensionsPanel.ruleWhere(rule) == "on api.anthropic.com")
     }
 
     @Test func theEnablePlanNamesThePortOfEachRuleAndTheServicesItAsksFor() {

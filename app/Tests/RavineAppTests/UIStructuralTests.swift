@@ -1,7 +1,6 @@
 import CoreGraphics
 import RavineAppCore
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppUI
@@ -14,86 +13,46 @@ import Testing
 // Rails
 // ---------------------------------------------------------------------------------------------
 
-struct EpistemicRailGeometryTests {
+struct RailShapeTests {
     /// Row heights the rails are drawn at: a record row, a notice band, a tall inspector line.
     static let heights: [CGFloat] = [12, 18, 20, 24, 28, 48]
 
-    @Test(arguments: heights)
-    func everyKindHasItsOwnShape(height: CGFloat) {
-        let kinds: [EpistemicKind] = [.fact, .report, .opinion, .gap]
-        let shapes = kinds.map { EpistemicRailGeometry.shapes($0, height: height) }
-        for i in shapes.indices {
-            for j in shapes.indices where i < j {
-                #expect(shapes[i] != shapes[j], "\(kinds[i]) and \(kinds[j]) share a rail at \(height)pt")
-            }
-        }
+    @Test func everyKindOfLineHasItsOwnShape() {
+        #expect(Rail.Style(.fact) == .solid && Rail.Style(.report) == .dotted && Rail.Style(.gap) == .dashed && Rail.Style(.unreadable) == .double)
+        #expect(Rail.Style(.opinion) == nil, "an opinion is no line of a record")
     }
 
     @Test(arguments: heights)
     func aFactIsOneSolidLine(height: CGFloat) {
-        let fact = EpistemicRailGeometry.shapes(.fact, height: height)
-        #expect(fact.fills.count == 1)
-        #expect(fact.fills.first?.minY == 0)
-        #expect(fact.fills.first?.maxY == height)
-        #expect(fact.stems.isEmpty)
-        #expect(fact.diamond == nil)
+        let fact = Rail.bars(.solid, height: height)
+        #expect(fact == [CGRect(x: 0, y: 0, width: Rail.lineWidth, height: height)])
     }
 
-    /// A gap is broken in its middle, whatever the height, so it never reads as a fact's line
-    /// even where its amber cannot be told from the fact's color.
+    /// A gap is broken, whatever the height, so it never reads as a fact's line even where its amber cannot
+    /// be told from the fact's color.
     @Test(arguments: heights)
     func aGapIsBrokenNeverSolid(height: CGFloat) {
-        let gap = EpistemicRailGeometry.shapes(.gap, height: height)
-        #expect(gap.fills.count == 2)
-        let sorted = gap.fills.sorted { $0.minY < $1.minY }
-        #expect(sorted.first?.minY == 0)
-        #expect(sorted.last?.maxY == height)
-        let covered = gap.fills.reduce(0) { $0 + $1.height }
-        #expect(covered < height)
-        #expect(sorted[0].maxY < sorted[1].minY)
-        #expect(gap.fills != EpistemicRailGeometry.shapes(.fact, height: height).fills)
+        let gap = Rail.bars(.dashed, height: height)
+        #expect(gap.count >= 2 && gap.first?.minY == 0)
+        #expect(gap.reduce(0) { $0 + $1.height } < height)
+        for (above, below) in zip(gap, gap.dropFirst()) { #expect(below.minY - above.maxY == Rail.dashGap) }
     }
 
-    @Test func aReportIsDotsAndAnOpinionADiamondOnItsStem() {
-        let report = EpistemicRailGeometry.shapes(.report, height: 24)
-        #expect(report.fills.count == 4)
-        #expect(report.fills.allSatisfy { $0.height == EpistemicRailGeometry.dotSize })
-        let opinion = EpistemicRailGeometry.shapes(.opinion, height: 24)
-        #expect(opinion.fills.isEmpty)
-        #expect(opinion.diamond != nil)
-        #expect(opinion.stems.count == 2)
-    }
-
-    /// On a short rail each piece of a gap stays longer than a report's dot, so the two never
-    /// look alike.
+    /// On a short rail too the pieces of a gap are longer than a report's dots, so the two never look alike.
     @Test(arguments: [10, 12, 16, 24, 48] as [CGFloat])
-    func aGapsPiecesOutgrowAReportsDots(height: CGFloat) {
-        let gap = EpistemicRailGeometry.shapes(.gap, height: height)
-        #expect(gap.fills.count == 2)
-        #expect(gap.fills.allSatisfy { $0.height > EpistemicRailGeometry.dotSize })
-        #expect(gap != EpistemicRailGeometry.shapes(.fact, height: height))
-        #expect(gap != EpistemicRailGeometry.shapes(.report, height: height))
+    func aGapsPiecesOutgrowAReportsDots(height: CGFloat) throws {
+        let gap = Rail.bars(.dashed, height: height), report = Rail.bars(.dotted, height: height)
+        #expect(report.allSatisfy { $0.height <= Rail.dotSize })
+        #expect(try #require(gap.map(\.height).max()) == Rail.dashLength && Rail.dashLength > Rail.dotSize)
+        #expect(gap != report)
     }
 
-    /// Under Increase Contrast an opinion's diamond is solid indigo and its stem stronger.
+    /// Under Increase Contrast the ink of an opinion is as strong as the palette has it.
     @Test func anOpinionReadsUnderIncreaseContrast() {
-        for scheme in [ColorScheme.light, .dark] {
-            let strong = Palette(scheme: scheme, highContrast: true)
-            #expect(strong.railSwatch(.opinion).alpha == 1)
-            #expect(strong.railSwatch(.opinion).hex == Palette(scheme: scheme).swatch(.opinion).hex)
-        }
-        #expect(EpistemicRailGeometry.stemOpacity(highContrast: true) > EpistemicRailGeometry.stemOpacity(highContrast: false))
-    }
-
-    @Test func everyRailStaysInItsColumn() {
-        for kind in [EpistemicKind.fact, .report, .opinion, .gap] {
-            for height in Self.heights {
-                let shapes = EpistemicRailGeometry.shapes(kind, height: height)
-                for rect in shapes.fills + shapes.stems {
-                    #expect(rect.minX >= 0 && rect.maxX <= EpistemicRailGeometry.width)
-                    #expect(rect.minY >= 0 && rect.maxY <= height)
-                }
-            }
+        for isDark in [true, false] {
+            let strong = Palette(isDark: isDark, highContrast: true)
+            #expect(strong.swatch(.opinionRail).alpha == 1)
+            #expect(strong.swatch(.opinionRail).hex == Palette(isDark: isDark).swatch(.opinion).hex)
         }
     }
 }
@@ -104,9 +63,9 @@ struct EpistemicRailGeometryTests {
 
 struct DiffUnavailableTests {
     @Test func theEngineSaysWhyWhenItCannotDiff() {
-        #expect(DiffUnavailableCard.text("Diffs need engine 0.4.") == "Diffs need engine 0.4.")
-        #expect(DiffUnavailableCard.text(nil) == "File diffs between checkpoints are not supported by this engine build yet.")
-        #expect(DiffUnavailableCard.text("  ") == "File diffs between checkpoints are not supported by this engine build yet.")
+        #expect(DiffLens.unavailable("Diffs need engine 0.4.") == "Diffs need engine 0.4.")
+        #expect(DiffLens.unavailable(nil) == "File diffs between checkpoints are not supported by this engine build yet.")
+        #expect(DiffLens.unavailable("  ") == "File diffs between checkpoints are not supported by this engine build yet.")
     }
 }
 
@@ -250,12 +209,13 @@ struct ReceiptExportTests {
 // ---------------------------------------------------------------------------------------------
 
 struct SecretsInlineModeTests {
-    @Test func openingTheFormClosesADeleteConfirmation() {
+    @Test func closingTheFormLeavesADeleteConfirmation() {
         var mode = SecretsInlineMode.confirmingDelete(7)
-        mode.toggleAdd()
-        #expect(mode == .adding)
-        #expect(mode.confirmingDelete == nil)
-        mode.toggleAdd()
+        mode.closeAdd()
+        #expect(mode == .confirmingDelete(7) && !mode.isAdding)
+        mode = .adding
+        #expect(mode.isAdding && mode.confirmingDelete == nil)
+        mode.closeAdd()
         #expect(mode == .none)
     }
 
@@ -287,8 +247,6 @@ struct SecretsInlineModeTests {
     /// A confirmation goes with its secret, and with the history it was asked in; the form stays.
     @Test func aConfirmationGoesWithItsSecretOrHistory() {
         var mode = SecretsInlineMode.confirmingDelete(7)
-        mode.cancelDelete(of: 8)
-        #expect(mode == .confirmingDelete(7))
         mode.keepOnly(secrets: [7, 9])
         #expect(mode == .confirmingDelete(7))
         mode.keepOnly(secrets: [9])
@@ -299,7 +257,6 @@ struct SecretsInlineModeTests {
         mode = .adding
         mode.keepOnly(secrets: [])
         mode.historyChanged()
-        mode.cancelDelete(of: 9)
         #expect(mode == .adding)
     }
 }

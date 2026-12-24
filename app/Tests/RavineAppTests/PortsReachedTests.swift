@@ -181,12 +181,12 @@ import WebKit
         let b = PortRow(id: 2, computer: 2, guestPort: 3000, hostPort: 49153, kind: .forward, state: .open, grantedBy: .preGrant)
         #expect(a.address == "http://3000.c7.localhost:49152")
         #expect(b.address == "http://3000.c2.localhost:49153")
-        #expect(BoundaryPortsSection.shortAddress(a) == "3000.c7.localhost:49152")
+        #expect(BoundaryPorts.shortAddress(a) == "3000.c7.localhost:49152")
         let proxy = PortRow(id: 3, computer: 7, guestPort: 0, hostPort: 49200, kind: .preview, state: .open, grantedBy: .you)
         let callback = PortRow(id: 4, computer: 7, guestPort: 41823, hostPort: 41823, kind: .oneshotCallback, state: .open, grantedBy: .link)
-        #expect(BoundaryPortsSection.order([callback, proxy, a]).map(\.id) == [1, 3, 4])
-        #expect(BoundaryPortsSection.rangeText(3000, 3000) == "3000")
-        #expect(BoundaryPortsSection.rangeText(5170, 5180) == "5170–5180")
+        #expect(BoundaryPorts.order([callback, proxy, a]).map(\.id) == [1, 3, 4])
+        #expect(BoundaryPorts.rangeText(3000, 3000) == "3000")
+        #expect(BoundaryPorts.rangeText(5170, 5180) == "5170–5180")
     }
 }
 

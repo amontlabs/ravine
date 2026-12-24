@@ -5,7 +5,10 @@ class OpticalScroll: NSScrollView {
     private static let tall: CGFloat = 100_000
     private lazy var limit = heightAnchor.constraint(lessThanOrEqualToConstant: Self.tall)
     /// The most height it takes for a document it is as high as.
-    var cap = OpticalScroll.tall { didSet { if cap != oldValue { limit.constant = cap } } }
+    var cap: CGFloat {
+        get { limit.constant }
+        set { limit.constant = newValue }
+    }
 
     /// Over a list that sets its own frame.
     init(over list: NSView) {
@@ -35,7 +38,9 @@ class OpticalScroll: NSScrollView {
             setContentCompressionResistancePriority(.init(1), for: .vertical)
         } else {
             let whole = heightAnchor.constraint(equalTo: holder.heightAnchor), some = heightAnchor.constraint(greaterThanOrEqualToConstant: least)
-            for height in [whole, some] { height.priority = .defaultHigh }
+            // Less than the window keeps its size by, and than the words of the document keep theirs: a long
+            // document scrolls, and neither makes the window larger nor is squeezed.
+            for height in [whole, some] { height.priority = .windowSizeStayPut - 10 }
             NSLayoutConstraint.activate([whole, some, limit])
         }
         if let cap { self.cap = cap }

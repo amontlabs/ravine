@@ -195,10 +195,10 @@ import Testing
 
     /// The variable the Secrets panel suggests is one the engine takes, whatever the secret is called.
     @Test func aSuggestedVariableIsOneTheEngineTakes() {
-        #expect(SecretRowView.envVar(named: "stripe") == "STRIPE_KEY")
-        #expect(SecretRowView.envVar(named: "1password") == "_1PASSWORD_KEY")
+        #expect(SecretsDock.envVar(named: "stripe") == "STRIPE_KEY")
+        #expect(SecretsDock.envVar(named: "1password") == "_1PASSWORD_KEY")
         for name in ["", "é", "3d", "a b-c", String(repeating: "x", count: 200)] {
-            #expect(TextKind.envVar.takes(SecretRowView.envVar(named: name)), "\(name)")
+            #expect(TextKind.envVar.takes(SecretsDock.envVar(named: name)), "\(name)")
         }
     }
 }

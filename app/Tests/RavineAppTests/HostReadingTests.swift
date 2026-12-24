@@ -1,6 +1,5 @@
 import Foundation
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -592,13 +591,14 @@ import Testing
         try await h.converge("closed called")
         let mode = try #require(h.store.projection?.computer(c)?.networkMode)
         #expect(mode == .closed)
-        func places() -> (Int?, Int?) {
-            SegmentedGhostControl(options: [NetworkMode.closed, .limited, .open], active: mode, pending: ghosts().mode, title: \.rawValue) { _ in }.places
-        }
-        #expect(places() == (0, 0), "on Closed, and on its way")
+        let dock = views(h, c).dock
+        defer { dock.close() }
+        let modes = try #require(dock.views(OpticalSegments<NetworkMode>.self).first)
+        #expect(await dock.settle { modes.active == .closed && modes.pending == .closed }, "on Closed, and on its way")
         h.engine.finishAll()
         try await h.eventually("done") { endOf(h, revoked)?.isDone == true && endOf(h, closed)?.isDone == true }
-        #expect(pending().isEmpty && places() == (0, nil))
+        #expect(pending().isEmpty)
+        #expect(await dock.settle { modes.active == .closed && modes.pending == nil })
         var detaching = BoundaryGhosts()
         detaching.detaching = [3, 4]
         #expect(detaching.pendingDetaches(attached: [4]) == [3])
@@ -615,7 +615,7 @@ import Testing
         await h.store.submitAnswered(.allowHost(computer: c, host: "api.stripe.com"))
         try await h.converge("allowed")
         h.engine.autoFinish = false
-        let (dock, spine) = try views(h, c)
+        let (dock, spine) = views(h, c)
         defer { dock.close(); spine.close() }
         await h.store.submitAnswered(.revokeHost(computer: c, host: "api.stripe.com"))
         try await h.converge("revoke called")
@@ -644,7 +644,7 @@ import Testing
             id: "ask-1", action: .allow, host: "api.stripe.com", method: "", path: "", reason: "", tool: .none, extension: "", service: 0, field: nil)
         await h.store.submitAnswered(.addServiceRule(computer: c, rule: rule))
         try await h.converge("let in")
-        let (dock, spine) = try views(h, c)
+        let (dock, spine) = views(h, c)
         defer { dock.close(); spine.close() }
         for read in [false, true] {
             if read {
@@ -682,8 +682,8 @@ import Testing
         _ = try command.networkReadHost(computer: c, host: "b.example")
         h.engine.autoFinish = false
         try await h.converge("two hosts")
-        let (dock, spine) = try views(h, c)
-        let (otherDock, otherSpine) = try views(h, other)
+        let (dock, spine) = views(h, c)
+        let (otherDock, otherSpine) = views(h, other)
         defer { for v in [dock, spine, otherDock, otherSpine] { v.close() } }
         _ = try command.networkRevokeHost(computer: c, host: "a.example")
         _ = try command.networkUnreadHost(computer: c, host: "b.example")
@@ -719,7 +719,7 @@ import Testing
             h.engine.hostsLeftOut = (210, 3)
         }
         await h.store.loadHosts(computer: c)
-        let (dock, spine) = try views(h, c)
+        let (dock, spine) = views(h, c)
         let said = await dock.settle { dock.reads("and 210 more reached, 3 more refused, in the record") }
         #expect(said)
         dock.close()
@@ -728,21 +728,11 @@ import Testing
     }
 
     /// The Boundary dock and the spine of `computer`, as a window shows them.
-    private func views(_ h: Harness, _ computer: UInt64) throws -> (dock: HostedView, spine: HostedView) {
-        let row = try #require(h.store.projection?.computer(computer))
+    private func views(_ h: Harness, _ computer: UInt64) -> (dock: HostedView, spine: HostedView) {
         return (
-            HostedView(BoundaryDockContent(store: h.store, shell: ShellState(), computer: row), width: 360, height: 900),
-            HostedView(SpineOf(store: h.store, computer: computer), width: 1_100, height: 80)
+            HostedView(BoundaryDock(store: h.store, shell: ShellState(), computer: computer), width: DesignTokens.Layout.dockWidth, height: 900),
+            HostedView(SpineView(h.store, ShellState(), computer), width: 1_260, height: DesignTokens.Layout.spineHeight)
         )
-    }
-
-    /// The spine with the row the engine has now, as the workspace gives it.
-    private struct SpineOf: View {
-        let store: RavineStore
-        let computer: UInt64
-        var body: some View {
-            if let row = store.projection?.computer(computer) { CheckpointSpineView(store: store, computer: row, scope: .live) }
-        }
     }
 
     struct Scenarios: Decodable {
@@ -789,11 +779,27 @@ import Testing
 
     /// A closed computer reads no traffic, so a host whose reading is stored on shows its switch
     /// off, and disabled, until the computer's network is opened again.
-    @Test func aClosedComputerShowsEveryReadSwitchOff() {
-        for (read, closed) in [(true, true), (false, true), (true, false), (false, false)] {
-            let toggle = ReadTrafficSwitch(isOn: read, host: "pypi.org", closed: closed) {}
-            #expect(toggle.shownOn == (read && !closed), "read \(read), closed \(closed)")
+    @Test func aClosedComputerShowsEveryReadSwitchOff() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .limited)
+        h.engine.autoFinish = true
+        for ask in [UserAction.allowHost(computer: c, host: "pypi.org"), .readHost(computer: c, host: "pypi.org"), .allowHost(computer: c, host: "npmjs.org")] {
+            await h.store.submitAnswered(ask)
+            try await h.converge("listed")
         }
+        let dock = views(h, c).dock
+        defer { dock.close() }
+        func toggle(_ host: String) -> OpticalSwitch? { dock.button("\(DesignCopy.Hosts.readToggle) \(host)") as? OpticalSwitch }
+        for mode in [NetworkMode.limited, .closed, .limited] {
+            await h.store.submitAnswered(.setNetworkMode(computer: c, mode: mode))
+            try await h.converge("\(mode)")
+            #expect(h.store.projection?.computer(c)?.readHosts == ["pypi.org"], "what is stored does not change")
+            #expect(await dock.settle { toggle("pypi.org")?.isOn == (mode != .closed) && toggle("pypi.org")?.isEnabled == (mode != .closed) }, "\(mode)")
+            #expect(toggle("npmjs.org")?.isOn == false)
+            #expect(toggle("pypi.org")?.toolTip == (mode == .closed ? DesignCopy.Hosts.readClosed : DesignCopy.Hosts.readColumn))
+        }
+        await h.stop()
     }
 
     /// What attaching each secret of the scenario needs is what `AttachNeeds` asks for, from the
@@ -815,13 +821,7 @@ import Testing
             #expect(needs.allow == a.needsAllow, "\(a.secret) → \(a.computer)")
             #expect(needs.closed == a.closed, "\(a.secret) → \(a.computer)")
         }
-        // The closed computer keeps a host marked read, and the dock shows its switch off.
-        let closed = (scenario.computers ?? []).filter { $0.networkMode == .closed }
-        #expect(closed.contains { !$0.readHosts.isEmpty })
-        for computer in closed {
-            for host in computer.readHosts {
-                #expect(!ReadTrafficSwitch(isOn: true, host: host, closed: true) {}.shownOn, "\(host) on \(computer.computer)")
-            }
-        }
+        // A closed computer keeps a host marked read, whose switch the dock then shows off.
+        #expect((scenario.computers ?? []).contains { $0.networkMode == .closed && !$0.readHosts.isEmpty })
     }
 }

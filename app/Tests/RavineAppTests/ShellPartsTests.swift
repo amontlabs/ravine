@@ -1,6 +1,5 @@
 import AppKit
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -9,9 +8,30 @@ import Testing
 // Small rules of the shell's panels: the copy they fill, what they fall back to when what was
 // picked is gone, and what they say of a read that failed.
 
-/// How many rows stand above the one looked at.
-@MainActor @Observable private final class PushedRows {
-    var rows = 0
+/// The answers of a row, under rows that come and go above it.
+@MainActor private final class PushedRow {
+    let answer = OpticalButton("Answer"), controls: StandingControls, hosted: HostedView
+    private let column = Stack.column(spacing: 0)
+    private let above = Pane()
+
+    init(_ press: @escaping @MainActor () -> Void) {
+        controls = StandingControls([answer])
+        answer.onPress = press
+        above.fix(height: 40)
+        above.isHidden = true
+        column.addArrangedSubview(above)
+        column.addArrangedSubview(controls)
+        hosted = HostedView(column, width: 120, height: 160, fills: false)
+    }
+
+    var isPushed: Bool {
+        get { !above.isHidden }
+        set {
+            above.isHidden = !newValue
+            hosted.draw()
+        }
+    }
+    var isDim: Bool { controls.alphaValue < 1 }
 }
 
 @Suite(.serialized) @MainActor struct ShellPartsTests {
@@ -54,133 +74,162 @@ import Testing
     /// The answers on screen, as a person sees them: dim while their row is new, or was just pushed
     /// down, and plain once it has stood still. Dim, they let no click through.
     @Test func theAnswersOfARowDimUntilItStoodStill() async throws {
-        struct Rows: View {
-            let push: PushedRows
-            var body: some View {
-                VStack(spacing: 0) {
-                    ForEach(0..<push.rows, id: \.self) { _ in Color.white.frame(height: 40) }
-                    Color.black.frame(height: 40).clicksOnceStanding()
-                    Spacer(minLength: 0)
-                }
-                .background(Color.white)
-            }
-        }
-        let push = PushedRows()
-        let hosted = HostedView(Rows(push: push), width: 60, height: 160)
-        defer { hosted.close() }
-        func becomes(_ row: Int, dark: Bool) async throws {
-            try await waitUntil("row \(row) \(dark ? "plain" : "dim")") {
-                guard let brightness = hosted.brightness(at: Self.middle(ofRow: row)) else { return false }
-                return dark ? brightness < 0.1 : Self.dim.contains(brightness)
-            }
-        }
-        try await becomes(0, dark: false)
-        try await becomes(0, dark: true)
-        push.rows = 1
-        try await becomes(1, dark: false)
-        try await becomes(1, dark: true)
+        let row = PushedRow {}
+        defer { row.hosted.close() }
+        #expect(row.isDim)
+        try await waitUntil("plain") { !row.isDim }
+        row.isPushed = true
+        #expect(row.isDim)
+        try await waitUntil("plain again") { !row.isDim }
+        // Drawn again where it is: nothing changed for the person.
+        row.hosted.draw()
+        #expect(!row.isDim)
     }
 
     /// A click on a row that is new, or was just moved, answers nothing; once it stood still, it answers.
     @Test func aClickOnARowThatMovedAnswersNothingUntilItStoodStill() async throws {
-        struct Rows: View {
-            let push: PushedRows
-            let answer: @MainActor () -> Void
-            var body: some View {
-                VStack(spacing: 0) {
-                    ForEach(0..<push.rows, id: \.self) { _ in Color.white.frame(height: 40) }
-                    Button(action: answer) { Color.black.frame(height: 40) }.buttonStyle(.plain).clicksOnceStanding()
-                    Spacer(minLength: 0)
-                }
-                .background(Color.white)
-            }
-        }
-        let push = PushedRows()
         var answers = 0
-        let hosted = HostedView(Rows(push: push) { answers += 1 }, width: 60, height: 160)
-        defer { hosted.close() }
-        func isDim() -> Bool { hosted.brightness(at: Self.middle(ofRow: push.rows)).map(Self.dim.contains) ?? false }
+        let row = PushedRow { answers += 1 }
+        defer { row.hosted.close() }
         // On a busy Mac the wait may pass before the click: the row then moves again.
         var clickedWhileDim = false
         for turn in 0..<20 where !clickedWhileDim {
-            push.rows = turn % 2
-            try await waitUntil("dim") { isDim() }
+            row.isPushed = turn.isMultiple(of: 2)
+            #expect(row.isDim)
             answers = 0
-            try hosted.click(Self.middle(ofRow: push.rows))
-            clickedWhileDim = isDim()
+            try row.hosted.click(try #require(row.hosted.middle(ofButton: "Answer")))
+            clickedWhileDim = row.isDim
         }
         #expect(clickedWhileDim && answers == 0, "a click while dim answers nothing")
-        try await waitUntil("plain") { !isDim() }
+        try await waitUntil("plain") { !row.isDim }
         answers = 0
-        try hosted.click(Self.middle(ofRow: push.rows))
+        try row.hosted.click(try #require(row.hosted.middle(ofButton: "Answer")))
         #expect(answers == 1)
     }
 
-    /// The rows of the two tests above are 40 points high and 60 wide.
-    private static func middle(ofRow row: Int) -> CGPoint { CGPoint(x: 30, y: CGFloat(row) * 40 + 20) }
-    /// How bright a black row is while its answers wait, on white.
-    private static let dim: ClosedRange<CGFloat> = 0.2...0.9
-
     /// The hosts of a secret, one of them as long as a bucket's: its chip stays inside the dock, with the
     /// x that takes it out, and a short one is as wide as its host.
-    @Test func aLongHostKeepsItsRemoveButtonInTheDock() {
-        func width(_ host: String, in room: CGFloat) -> CGFloat {
-            NSHostingController(rootView: MachinedHostChip(host: host, onRemove: {}, removeTitle: "Remove"))
-                .sizeThatFits(in: CGSize(width: room, height: 40)).width
+    @Test func aLongHostKeepsItsRemoveButtonInTheDock() throws {
+        func pill(_ host: String, in room: CGFloat) throws -> (width: CGFloat, remove: CGRect) {
+            let pill = OpticalPill(host, removeLabel: "Remove") {}
+            let hosted = HostedView(Stack.row([pill]), width: room, height: 40, fills: false)
+            defer { hosted.close() }
+            return (pill.frame.width, try #require(hosted.frame(ofButton: "Remove")))
         }
         let long = "my-company-build-artifacts.s3.dualstack.eu-west-1.amazonaws.com"
-        #expect(width(long, in: 1_000) > 300)
-        #expect(width(long, in: 230) <= 230)
-        #expect(width("api.github.com", in: 230) == width("api.github.com", in: 1_000))
+        #expect(try pill(long, in: 1_000).width > 300)
+        let cut = try pill(long, in: 230)
+        #expect(cut.width <= 230 && cut.remove.maxX <= 230 && cut.remove.width == 14)
+        #expect(try pill("api.github.com", in: 230).width == pill("api.github.com", in: 1_000).width)
     }
 
-    /// Six servers of like names: each is read whole before one is picked.
-    @Test func newComputerNamesEachServerWhole() {
-        #expect(NewComputerPanel.fitsSegments([.local, .remote("devbox"), .remote("mini")]))
-        #expect(!NewComputerPanel.fitsSegments([.local, .remote("prod-eu-1"), .remote("prod-eu-2"), .remote("prod-us-1")]))
-        #expect(!NewComputerPanel.fitsSegments([.local, .remote("production-eu-1"), .remote("production-eu-2")]))
+    /// The dialog that sets a computer up, over an engine and what is registered on this Mac.
+    private func newComputer(_ model: ShellModel, _ catalog: RecipeCatalog, height: CGFloat = 720) -> (panel: NewComputerPanel, hosted: HostedView) {
+        let panel = NewComputerPanel(model, recipes: RecipeService(dataDirectory: "/nowhere", run: nil), catalog: catalog)
+        return (panel, HostedView(panel, width: NewComputerPanel.width, height: height, fills: false))
     }
 
-    /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached.
-    @Test func aLongMenuScrolls() {
-        func size(_ n: Int, title: String = "secret") -> CGSize {
-            let items = (0..<n).map { MachinedMenuPicker<Int>.Item(value: $0, title: "\(title)-\($0)") }
-            return NSHostingView(rootView: MachinedMenuList(items: items, selection: nil, onPick: { _ in }, onClose: {})).fittingSize
+    private func recipe(hosts: Int) -> RecipeEntry {
+        RecipeEntry(
+            name: "dev", system: "ubuntu-24.04", packages: [], allowedHosts: (0..<hosts).map { "packages-\($0).example.com" }, requiredSecrets: [])
+    }
+
+    /// Servers of like names: each is read whole before one is picked.
+    @Test func newComputerNamesEachServerWhole() async throws {
+        let names = ["prod-eu-1", "prod-eu-2", "prod-us-1", "production-eu-west-1-blue", "production-eu-west-1-green"]
+        let h = try FleetHarness(remotes: Dictionary(uniqueKeysWithValues: names.map { ($0, RemotePlatform.linux) }))
+        h.fleet.start()
+        for name in names { try await h.settle(.remote(name), h.remote(name), "\(name) live") }
+        let (panel, hosted) = newComputer(ShellModel(fleet: h.fleet, shell: ShellState()), RecipeCatalog(recipes: [], earlierRavine: []))
+        #expect(await hosted.settle { panel.hosts.superview != nil })
+        #expect(hosted.press("Server"))
+        let menu = try #require(panel.hosts.opened)
+        #expect(menu.items.map(\.title) == ["This Mac"] + names)
+        let shown = hosted.views(OpticalLabel.self).filter { $0.isDescendant(of: menu) }
+        for name in names {
+            let label = try #require(shown.first { $0.text == name })
+            #expect(label.frame.width >= label.intrinsicContentSize.width, "\(name) is cut")
         }
-        #expect(size(3).height < size(12).height && size(45).height == size(12).height)
-        #expect(size(3, title: String(repeating: "long", count: 20)).width > 400, "as wide as its longest row")
+        hosted.close()
+        await h.cleanUp()
     }
 
-    /// A recipe that allows ten hosts shows the ten, as the computer made from it allows them all.
-    @Test func newComputerShowsEveryHostARecipeAllows() {
-        func height(_ hosts: Int) -> CGFloat {
-            let names = (0..<hosts).map { "packages-\($0).example.com" }
-            let rows = [RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: names)]
-            return NSHostingView(rootView: RecipeSummaryList(rows: rows).frame(width: 372)).fittingSize.height
+    /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached, and as wide as
+    /// its longest row.
+    @Test func aLongMenuScrolls() throws {
+        func size(_ n: Int, title: String = "secret") throws -> CGSize {
+            let anchor = OpticalButton("Secrets"), hosted = HostedView(anchor, width: 900, height: 900, fills: false)
+            defer { hosted.close() }
+            let menu = try #require(MenuSurface.open(
+                (0..<n).map { .init(id: "\($0)", title: "\(title)-\($0)") }, from: anchor, label: "Secrets"))
+            hosted.draw()
+            let scroll = try #require(hosted.views(NSScrollView.self).first { $0.isDescendant(of: menu) })
+            return try #require(scroll.superview).frame.size
         }
-        #expect(height(5) < height(10) && height(10) < height(12))
-        #expect(height(64) > height(12))
+        let twelve = try size(12)
+        #expect(try size(3).height < twelve.height && size(45).height == twelve.height)
+        #expect(try size(3, title: String(repeating: "long", count: 20)).width > 400)
     }
 
-    /// In a panel no higher than three quarters of the window, a form too tall for it scrolls, and what
-    /// stands under it stays inside the panel. One that fits is as high as it is.
-    @Test func aFormTooTallLeavesItsButtonsInThePanel() async {
-        func footer(form: CGFloat) async -> CGRect {
-            var place = CGRect.zero
-            let panel = HeightCap(cap: 300) {
-                VStack(spacing: 0) {
-                    ScrollsWhenTall { ScrollView { Color.red.frame(height: form) } }
-                    Color.blue.frame(height: 46)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
-                }
+    /// A recipe shows every host it allows, as the computer made from it allows them all. However long that
+    /// is, what the dialog says of a try and its buttons stay in view under the form, which scrolls.
+    @Test func aLongRecipeIsReadWholeAndLeavesTheButtonsInView() async throws {
+        let h = Harness()
+        try await h.start()
+        let limit: CGFloat = 570
+        for hosts in [5, 15, 64] {
+            let (panel, hosted) = newComputer(h.model(), RecipeCatalog(recipes: [recipe(hosts: hosts)], earlierRavine: []), height: limit)
+            panel.draft.source = .recipe("dev")
+            panel.draft.name = "web"
+            #expect(await hosted.settle { hosted.reads("packages-0.example.com") && panel.create.isEnabled })
+            for host in 0..<hosts { #expect(hosted.reads("packages-\(host).example.com"), "host \(host) of \(hosts)") }
+            let form = try #require(hosted.views(OpticalScroll.self).first)
+            func isReachable() -> Bool {
+                let whole = form.documentView?.frame.height ?? 0
+                return form.frame.height == whole || form.frame.height < whole && form.frame.height > 100
             }
-            let hosted = HostedView(VStack(spacing: 0) { panel; Spacer(minLength: 0) }, width: 400, height: 620)
-            await hosted.settle { place != .zero }
+            #expect(isReachable() && (hosts < 64 || form.frame.height < (form.documentView?.frame.height ?? 0)), "\(hosts) hosts")
+            let quiet = try #require(hosted.frame(ofButton: "Set up"))
+            #expect(quiet.maxY <= limit)
+
+            // This build of the test has no `ravine` to run: the dialog says so.
+            #expect(hosted.press("Set up"))
+            #expect(await hosted.settle { hosted.reads(RecipeSetupRun.unavailableText) })
+            let said = try #require(hosted.views(OpticalLabel.self).first { $0.text == RecipeSetupRun.unavailableText })
+            let words = said.convert(said.bounds, to: panel), buttons = try #require(hosted.frame(ofButton: "Set up"))
+            #expect(words.height > 0 && words.minY >= form.frame.maxY && words.maxY <= buttons.minY && buttons.maxY <= limit, "\(hosts) hosts")
+            #expect(isReachable())
             hosted.close()
-            return place
         }
-        #expect(await footer(form: 100) == CGRect(x: 0, y: 100, width: 400, height: 46))
-        #expect(await footer(form: 1_200) == CGRect(x: 0, y: 254, width: 400, height: 46))
+        // In the window of the app too, which it does not make larger.
+        let shell = ShellState(), model = h.model(shell), window = NSWindow(), size = NSSize(width: 960, height: 620)
+        let controller = MainWindowController(model, slots: ShellSlots(
+            overview: { NSView() }, workspace: { _ in NSView() }, dock: { _, _ in nil },
+            panel: { _ in
+                let panel = NewComputerPanel(
+                    model, recipes: RecipeService(dataDirectory: "/nowhere", run: nil),
+                    catalog: RecipeCatalog(recipes: [self.recipe(hosts: 64)], earlierRavine: []))
+                panel.draft.source = .recipe("dev")
+                return OverlayPanel(view: panel, title: "New computer", id: "new", width: NewComputerPanel.width)
+            }, receipt: { _, _ in false }), window: window, autosaveName: nil)
+        window.setFrame(NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size), display: false)
+        controller.fill(window)
+        shell.open(.newComputer)
+        try await waitUntil("the dialog") {
+            window.layoutIfNeeded()
+            return controller.root?.overlay.plate != nil
+        }
+        for _ in 0..<5 { window.layoutIfNeeded() }
+        let plate = try #require(controller.root?.overlay.plate)
+        #expect(window.frame.size == size && plate.frame.height <= 0.75 * size.height, "\(window.frame), \(plate.frame)")
+        window.close()
+        // One that fits is as high as it is, with its buttons right under the form.
+        let (panel, hosted) = newComputer(h.model(), RecipeCatalog(recipes: [], earlierRavine: []), height: 2_000)
+        await hosted.settle(for: 2)
+        let form = try #require(hosted.views(OpticalScroll.self).first)
+        #expect(form.frame.height == form.documentView?.frame.height && panel.frame.height < 600)
+        hosted.close()
+        await h.stop()
     }
 
     /// A recipe an earlier Ravine registered is named in New computer with how to get it back, also when it
@@ -190,65 +239,19 @@ import Testing
         try data.register("dev", recipe: RecipeCatalogTests.bareRecipe, lock: RecipeCatalogTests.legacyV1Lock)
         let h = Harness()
         try await h.start()
-        let panel = NewComputerPanel(store: h.store) {}
-            .environment(\.recipeService, RecipeService(dataDirectory: data.path, run: nil))
-        let hosted = HostedView(panel, width: 640, height: 720)
-        let said = await hosted.settle {
+        let panel = NewComputerPanel(h.model(), recipes: RecipeService(dataDirectory: data.path, run: nil))
+        let hosted = HostedView(panel, width: NewComputerPanel.width, height: 720, fills: false)
+        #expect(await hosted.settle {
             hosted.reads("dev was registered by an earlier Ravine. Its text is kept: run ravine recipe list in Terminal to see how to register it again.")
-        }
-        #expect(said)
+        })
+        #expect(hosted.press("Starts from"))
+        let menu = try #require(panel.source.opened)
+        #expect(menu.items.map(\.title) == [ComputerSource.blankTitle, "dev"] && menu.items.map(\.isEnabled) == [true, false])
+        // Neither a press nor the keyboard picks it.
+        let row = try #require(hosted.views(Pressable.self).first { $0.isDescendant(of: menu) && $0.accessibilityLabel()?.hasPrefix("dev") == true })
+        #expect(!row.accessibilityPerformPress() && panel.draft.source == .blank)
         hosted.close()
-
-        var picked: [String] = []
-        let list = HostedView(
-            MachinedMenuList(
-                items: [.init(value: "dev", title: "dev", isEnabled: false), .init(value: "api", title: "api")], selection: nil,
-                onPick: { picked.append($0) }, onClose: {}),
-            width: 240, height: 100)
-        await list.settle { list.reads("api") }
-        _ = list.press("dev")
-        #expect(picked.isEmpty)
-        #expect(list.press("api") && picked == ["api"])
-        list.close()
         await h.stop()
-    }
-
-    /// What New computer says of a try, as why it failed, stands between the form and the buttons, in view
-    /// however long the recipe is. With nothing to say it takes no room.
-    @Test func whatNewComputerSaysStaysInViewUnderALongRecipe() async {
-        func places(hosts: Int, says: Bool = true) async -> (said: CGRect, buttons: CGRect) {
-            var said = CGRect.zero, buttons = CGRect.zero
-            let names = (0..<hosts).map { "packages-\($0).example.com" }
-            let panel = HeightCap(cap: 570) {
-                PanelForm {
-                    VStack(spacing: 0) {
-                        RecipeSummaryList(rows: [RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: names)])
-                        // The name, the picker and the network.
-                        Color.gray.frame(height: 250)
-                    }
-                } said: {
-                    if says {
-                        Text("The name web is taken.")
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { said = $0 }
-                    }
-                } footer: {
-                    Color.blue.frame(height: 46)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { buttons = $0 }
-                }
-            }
-            let hosted = HostedView(VStack(spacing: 0) { panel; Spacer(minLength: 0) }, width: 400, height: 760)
-            await hosted.settle { buttons != .zero && (said != .zero || !says) }
-            hosted.close()
-            return (said, buttons)
-        }
-        for hosts in [5, 15, 64] {
-            let (said, buttons) = await places(hosts: hosts)
-            #expect(said.height > 0 && said.maxY <= buttons.minY && buttons.maxY <= 570, "\(hosts) hosts: \(said), \(buttons)")
-        }
-        let quiet = await places(hosts: 0, says: false), form = NSHostingView(rootView: RecipeSummaryList(rows: [
-            RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: []),
-        ]).frame(width: 400)).fittingSize.height + 250
-        #expect(abs(quiet.buttons.minY - form) <= 1, "\(quiet.buttons) under a form of \(form)")
     }
 
     /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or
@@ -299,7 +302,7 @@ import Testing
         #expect(h.store.checkpointsByComputer[id]?.error != nil)
         #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "checkpoints could not be read")
 
-        let hosted = HostedView(JumpToPalette(store: h.store, shell: ShellState()))
+        let hosted = HostedView(JumpToPanel(h.model()), width: JumpToPanel.width)
         // Opening Jump to reads again what could not be read.
         #expect(await hosted.settle {
             let state = h.store.checkpointsByComputer[id]
@@ -324,19 +327,19 @@ import Testing
         }
         try await h.converge("held")
         #expect(h.store.projection?.askLines.count == 10)
-        func height(_ most: CGFloat) -> CGFloat {
-            NSHostingController(rootView: ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: most))
-                .sizeThatFits(in: CGSize(width: 900, height: 2_000)).height
-        }
-        let whole = height(1_000), moreRow: CGFloat = 40
-        #expect(whole > 120 + moreRow, "three rows and the one that says how many more")
-        #expect(height(120) <= 120 + moreRow)
-        #expect(ShellWaitingAsksStrip.maxHeight(window: 760) == 253)
-
-        let hosted = HostedView(ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: 200), width: 900, height: 700)
+        let strip = WaitingStrip(h.model()), hosted = HostedView(strip, width: 900, height: 2_000, fills: false)
         await hosted.settle { hosted.reads("7 more waiting") }
+        func height(inAWindowOf window: CGFloat) -> CGFloat {
+            strip.windowHeight = window
+            hosted.draw()
+            return strip.frame.height
+        }
+        let whole = height(inAWindowOf: 3_000), moreRow: CGFloat = 40
+        #expect(whole > 120 + moreRow, "three rows and the one that says how many more")
+        #expect(height(inAWindowOf: 360) <= 120 + moreRow)
         #expect(hosted.press("7 more waiting"))
         await hosted.settle { hosted.reads("Show fewer") }
+        #expect(height(inAWindowOf: 760) <= 253 + moreRow, "all ten, in a third of the window")
         #expect(hosted.press("Show fewer"))
         await hosted.settle { hosted.reads("7 more waiting") }
         #expect(hosted.reads("7 more waiting"))
@@ -353,8 +356,9 @@ import Testing
         let api = try await h.setUpComputer("api", mode: .limited)
         _ = try #require(h.engine.requestLink(web))
         try await h.converge("the link")
-        let strip = ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: 400)
-        let hosted = HostedView(VStack(spacing: 0) { strip; Spacer(minLength: 0) }, width: 900, height: 700)
+        let strip = WaitingStrip(h.model())
+        strip.windowHeight = 1_200
+        let hosted = HostedView(strip, width: 900, height: 700, fills: false)
         defer { hosted.close() }
         await hosted.settle { hosted.middle(ofButton: "Open in browser") != nil }
         let place = try #require(hosted.middle(ofButton: "Open in browser"))
@@ -523,8 +527,9 @@ import Testing
         #expect(h.store.projection?.computer(c)?.state == .starting)
         #expect(try rings() == [false, false])
         // Nor does its mark in the list of servers.
-        #expect(ComputerStatusMark.pulses(followed: true, reduceMotion: false))
-        #expect(!ComputerStatusMark.pulses(followed: false, reduceMotion: false))
+        #expect(StatusDot.Mark(.starting, isFollowed: true) == .changing(isFollowed: true))
+        let dot = StatusDot(.init(.starting, isFollowed: false), label: "Starting")
+        #expect(dot.layer?.sublayers?.contains { $0.animationKeys()?.isEmpty == false } == false)
         await h.stop()
     }
 
@@ -565,17 +570,17 @@ import Testing
         try await h.start()
         let shown = try await h.setUpComputer("shown", mode: .limited)
         let other = try await h.setUpComputer("other", mode: .limited)
-        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 0)
+        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 0)
         _ = h.engine.holdRequest(other, host: "registry.npmjs.org")
         try await h.eventually("the held request") { h.store.heldRequests == [other: 1] }
-        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 1)
-        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: other) == 0)
+        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 1)
+        #expect(Switcher.othersWaiting(in: h.store, excluding: other) == 0)
         let peers = h.store.fleetSummary.computers
-        #expect(PeerSwitcherLayer.orderedPeers(peers, held: h.store.heldRequests).map(\.name) == ["other", "shown"])
+        #expect(Switcher.orderedPeers(peers, held: h.store.heldRequests).map(\.name) == ["other", "shown"])
         // One that needs you twice over counts once.
         _ = h.engine.requestLink(other)
         try await h.eventually("the link") { h.store.projection?.links.count == 1 }
-        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 1)
+        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 1)
         await h.stop()
     }
 

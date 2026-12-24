@@ -164,11 +164,20 @@ private struct Row: Identifiable, Equatable {
         #expect(pane.label.text == "worker" && pane.updates == before + 1)
     }
 
-    /// The colors are those of the SwiftUI palette, in the dark, in the light and in high contrast.
-    @Test func everyPaintIsTheColorOfThePalette() {
-        for look in Look.all {
-            let palette = Palette(scheme: look.isDark ? .dark : .light, highContrast: look.highContrast)
-            for paint in Paint.allCases { #expect(paint.swatch(look) == palette.swatch(paint), "\(paint) in \(look)") }
+    /// Every color a view sets is that of the palette for the appearance it is drawn in.
+    @Test func everyPaintIsTheColorOfThePalette() throws {
+        for name in [NSAppearance.Name.darkAqua, .aqua] {
+            let appearance = try #require(NSAppearance(named: name)), look = Look(appearance)
+            #expect(look.isDark == (name == .darkAqua))
+            appearance.performAsCurrentDrawingAppearance {
+                for paint in Paint.allCases {
+                    let drawn = paint.color.usingColorSpace(.sRGB), wanted = look.swatch(paint)
+                    let parts = [drawn?.redComponent, drawn?.greenComponent, drawn?.blueComponent, drawn?.alphaComponent].map { $0 ?? -1 }
+                    for (part, value) in zip(parts, [wanted.red, wanted.green, wanted.blue, wanted.alpha]) {
+                        #expect(abs(part - value) < 0.002, "\(paint) in \(name.rawValue)")
+                    }
+                }
+            }
         }
     }
 

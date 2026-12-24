@@ -37,28 +37,48 @@ enum Rail {
     static let dotPitch = DesignGeometry.EpistemicRail.dotPitch
     static let dashLength: CGFloat = 4
     static let dashGap: CGFloat = 3
+    /// The least of the middle of a damaged gap that is clear. A short rail is clear for a third of its height.
+    static let gapBreak = DesignGeometry.EpistemicRail.gapBreak
+    /// The ticks of a broken chain on either side of a damaged rail, and how far they reach out of its column.
+    static let tickLength: CGFloat = 3
+    static let tickReach = tickLength + 1
 
     /// What a rail `height` tall fills, in a column `width` wide, y running down from its top.
     /// `phase` is where that top stands in the pattern the whole list shares, so the dots and
     /// dashes of one row go on into the next without a seam. Given a height and a phase on whole
     /// points every edge is on a whole point, so the rail is sharp on a 1x and on a 2x screen.
     ///
-    /// `damaged` is a line the record no longer vouches for. Its rail is carmine whatever its
-    /// kind (`paint`), and the solid line of a fact is drawn in dashes, so no damaged line keeps
-    /// the look of a fact.
+    /// `damaged` is a line the record no longer vouches for. It keeps the shape of its kind, so a
+    /// damaged fact is never taken for a gap: its color (`paint`) and the broken chain beside it
+    /// (`ticks`) say that it is damaged. The chain breaks through the middle of a gap, which keeps
+    /// its dashes above and below.
     static func bars(_ style: Style, damaged: Bool = false, height: CGFloat, phase: CGFloat = 0) -> [CGRect] {
         guard height > 0 else { return [] }
-        switch (style, damaged) {
-        case (.solid, false):
+        switch style {
+        case .solid:
             return [CGRect(x: 0, y: 0, width: lineWidth, height: height)]
-        case (.solid, true), (.dashed, _):
-            return stretches(of: dashLength, every: dashLength + dashGap, lead: 0, height: height, phase: phase)
-        case (.dotted, _):
+        case .dashed:
+            let dashes = stretches(of: dashLength, every: dashLength + dashGap, lead: 0, height: height, phase: phase)
+            guard damaged else { return dashes }
+            let clear = min(gapBreak, height / 3) / 2
+            return dashes.filter { $0.maxY <= height / 2 - clear || $0.minY >= height / 2 + clear }
+        case .dotted:
             return stretches(
                 of: dotSize, every: dotPitch, lead: (dotPitch - dotSize) / 2, height: height, phase: phase)
-        case (.double, _):
+        case .double:
             return [0, 2].map { CGRect(x: $0, y: 0, width: 1, height: height) }
         }
+    }
+
+    /// The broken chain beside a damaged rail: a link on either side of its column, one above the
+    /// middle and one below it, as a chain looks where it snapped.
+    static func ticks(height: CGFloat) -> [CGRect] {
+        let middle = (height / 2).rounded()
+        guard middle > lineWidth else { return [] }
+        return [
+            CGRect(x: -tickReach, y: middle - lineWidth - 1, width: tickLength, height: lineWidth),
+            CGRect(x: width + tickReach - tickLength, y: middle + 1, width: tickLength, height: lineWidth),
+        ]
     }
 
     /// The color of a rail: carmine on a damaged line whatever its kind, amber on a gap.
@@ -72,13 +92,14 @@ enum Rail {
     }
 
     /// Draws one rail at the leading edge of `rect`, in the appearance that is current. The
-    /// context's y runs down, as in a flipped view.
+    /// context's y runs down, as in a flipped view. The ticks of a damaged one stand `tickReach`
+    /// out of its column on either side.
     static func draw(
         _ style: Style, damaged: Bool = false, in rect: CGRect, phase: CGFloat = 0, context: CGContext
     ) {
         context.setFillColor(paint(style, damaged: damaged).color.cgColor)
         context.fill(
-            bars(style, damaged: damaged, height: rect.height, phase: phase)
+            (bars(style, damaged: damaged, height: rect.height, phase: phase) + (damaged ? ticks(height: rect.height) : []))
                 .map { $0.offsetBy(dx: rect.minX, dy: rect.minY) })
     }
 
@@ -106,6 +127,8 @@ enum Rail {
 final class RailView: DrawnView {
     private let style: Rail.Style
     private let damaged: Bool
+    /// The room at either side of the column that the ticks of a damaged rail take.
+    private var reach: CGFloat { damaged ? Rail.tickReach : 0 }
 
     init(_ style: Rail.Style, damaged: Bool = false) {
         self.style = style
@@ -119,10 +142,10 @@ final class RailView: DrawnView {
     }
 
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: Rail.width, height: NSView.noIntrinsicMetric) }
+    override var intrinsicContentSize: NSSize { NSSize(width: Rail.width + 2 * reach, height: NSView.noIntrinsicMetric) }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        Rail.draw(style, damaged: damaged, in: bounds, context: context)
+        Rail.draw(style, damaged: damaged, in: bounds.insetBy(dx: reach, dy: 0), context: context)
     }
 }

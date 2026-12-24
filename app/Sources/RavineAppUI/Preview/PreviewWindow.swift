@@ -2,7 +2,6 @@ import AppKit
 import Network
 import RavineAppCore
 import RavineClient
-import SwiftUI
 import WebKit
 
 /// The browser Ravine starts to preview a computer's ports: one window per computer, whose web
@@ -210,7 +209,7 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
     private(set) var isRetrying = false
     /// The policy that last ended a navigation showed why.
     private var policyGaveReason = false
-    private var failureView: NSHostingView<PreviewFailureView>?
+    private var failureView: PreviewFailureView?
     /// The content rules of `addresses` are in place: a load waits for them until then.
     private var ready = false
     private var onClose: (() -> Void)?
@@ -362,18 +361,14 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
     private func cover(_ reason: String, retrying: Bool) {
         failure = reason
         isRetrying = retrying
-        let view = PreviewFailureView(reason: reason, isRetrying: retrying) { [weak self] in self?.retry() }
-        if let failureView {
-            failureView.rootView = view
-        } else if let content = window.contentView {
-            let hosting = NSHostingView(rootView: view)
-            // The window keeps the size its owner gave it.
-            hosting.sizingOptions = []
-            hosting.frame = content.bounds
-            hosting.autoresizingMask = [.width, .height]
-            content.addSubview(hosting)
-            failureView = hosting
+        if failureView == nil, let content = window.contentView {
+            let view = PreviewFailureView { [weak self] in self?.retry() }
+            view.frame = content.bounds
+            view.autoresizingMask = [.width, .height]
+            content.addSubview(view)
+            failureView = view
         }
+        failureView?.show(reason, isRetrying: retrying)
     }
 
     private func clearFailure() {
@@ -443,7 +438,8 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
-        webView.configuration.userContentController.removeAllContentRuleLists()
+        // The content rules stay: WebKit holds the service workers of the computer's next preview to
+        // them too, and without any a worker loads from the Mac's loopback around the proxy.
         webView.removeFromSuperview()
         clearFailure()
         let done = onClose
@@ -598,34 +594,43 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
 }
 
 /// What the preview window shows in place of a page that did not load.
-struct PreviewFailureView: View {
-    let reason: String
-    let isRetrying: Bool
-    let retry: @MainActor () -> Void
+final class PreviewFailureView: Pane {
+    private let reason = OpticalLabel("", .ink2, size: Plex.Size.small, lines: 0).selectable()
+    private let again: OpticalButton
 
-    @Environment(\.palette) private var palette
+    init(retry: @escaping @MainActor () -> Void) {
+        again = OpticalButton(DesignCopy.Ports.previewRetry, compact: true, id: RavineAccessibilityID.previewRetry, onPress: retry)
+        super.init(background: .e1)
+        setGroup(RavineAccessibilityID.previewFailure)
+        let title = OpticalLabel(DesignCopy.Ports.previewFailedTitle, lines: 0)
+        for words in [title, reason] { words.alignment = .center }
+        let said = Stack.column([title, reason], spacing: 4)
+        let column = Stack.column([said, again], spacing: 12, fills: false)
+        column.alignment = .centerX
+        center(column)
+        column.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+        column.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40).isActive = true
+    }
 
-    var body: some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 4) {
-                Text(DesignCopy.Ports.previewFailedTitle)
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink)
-                Text(reason)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
-            }
-            ActionButton(title: DesignCopy.Ports.previewRetry, size: .compact, isBusy: isRetrying, action: retry)
-                .accessibilityIdentifier(RavineAccessibilityID.previewRetry)
-        }
-        .frame(maxWidth: 360)
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.e1)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(RavineAccessibilityID.previewFailure)
+    func show(_ reason: String, isRetrying: Bool) {
+        self.reason.text = reason
+        again.isBusy = isRetrying
+    }
+}
+
+/// What the preview windows follow on one host: its computers, their preview proxies, and the
+/// forwards a page in one of them may load.
+struct PreviewKeep: Equatable {
+    let host: HostID
+    let history: String?
+    let computers: [UInt64]
+    let ports: [PortRow]
+
+    init(host: HostID, projection p: RavineProjection?) {
+        self.host = host
+        history = p?.history
+        computers = p?.computers.map(\.id) ?? []
+        ports = p?.ports.filter { $0.kind == .preview || $0.kind == .forward } ?? []
     }
 }
 

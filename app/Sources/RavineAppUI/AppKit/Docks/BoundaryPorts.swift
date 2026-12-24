@@ -9,7 +9,7 @@ import RavineClient
 /// number is another program's: its row names the server and offers no address, browser or preview.
 final class BoundaryPorts: BoundarySection {
     /// How many listeners show before "more".
-    static let listenersShown = BoundaryPortsSection.listenersShown
+    static let listenersShown = 5
 
     private let title = DockTitle(DesignCopy.Ports.title)
     private let standing = OpticalLabel("", .ink3, size: Plex.Size.small)
@@ -72,7 +72,7 @@ final class BoundaryPorts: BoundarySection {
         let isStopped = computer.state == .stopped, isPaused = computer.state == .paused
 
         title.count = isStopped ? 0 : open.count
-        lines.sync(isStopped ? [] : BoundaryPortsSection.order(open).map(Port.init), make: { _ in PortLine() }, update: { line, item in
+        lines.sync(isStopped ? [] : BoundaryPorts.order(open).map(Port.init), make: { _ in PortLine() }, update: { line, item in
             let port = item.row
             line.show(
                 port, on: store.host, isHeard: heard.contains { $0.port == port.guestPort }, isPaused: isPaused, isLive: isLive,
@@ -123,13 +123,13 @@ final class BoundaryPorts: BoundarySection {
         grants.sync(held.map(Grant.init), make: { _ in GrantLine() }, update: { line, item in
             let range = item.range, key = ActionKey.portGrant(computer: computer.id, first: range.first, last: range.last)
             line.show(
-                BoundaryPortsSection.rangeText(range.first, range.last), isBusy: store.actions[key] != nil, isLive: isLive,
+                BoundaryPorts.rangeText(range.first, range.last), isBusy: store.actions[key] != nil, isLive: isLive,
                 problem: store.lastProblem(key)
             ) { store.submit(.revokePorts(computer: computer.id, first: range.first, last: range.last), history: history) }
         })
         granting.ghosts = underWay.preGranting.filter { asked in
             !held.contains { $0.first == asked.lowerBound && $0.last == asked.upperBound }
-        }.map { .init(progress: DesignCopy.Progress.grantPorts, subject: BoundaryPortsSection.rangeText($0.lowerBound, $0.upperBound)) }
+        }.map { .init(progress: DesignCopy.Progress.grantPorts, subject: BoundaryPorts.rangeText($0.lowerBound, $0.upperBound)) }
         grant.isEnabled = isLive && !range.text.trimmingCharacters(in: .whitespaces).isEmpty
         let ask: @MainActor () -> Void = { [weak self] in
             guard let self, grant.isEnabled else { return }
@@ -216,11 +216,11 @@ private final class PortLine: Pane {
         kind.mark(named, port.kind == .preview ? .ink : .ink3)
         gone.mark(isForward && port.state == .open && !isHeard ? (DesignCopy.Ports.gone, DesignCopy.Ports.goneWhy) : nil, .amberText)
         address.isHidden = !isForward
-        address.text = isForward ? BoundaryPortsSection.place(port, on: host) : ""
+        address.text = isForward ? BoundaryPorts.place(port, on: host) : ""
         address.toolTip = host.isRemote ? CopyTemplate.fill(DesignCopy.Ports.onServerWhy, ["host": host.displayName]) : port.address
         alphaValue = port.state == .open ? 1 : 0.75
 
-        let offers = isBusy ? [] : BoundaryPortsSection.offers(port, on: host)
+        let offers = isBusy ? [] : BoundaryPorts.offers(port, on: host)
         progress.say(!isBusy ? nil : port.state == .opening ? DesignCopy.Progress.openPort : DesignCopy.Progress.closePort)
         copy.setShown(offers.contains(.copy))
         copy.setAccessibilityLabel("\(DesignCopy.Ports.copy) \(port.guestPort)")
@@ -299,5 +299,43 @@ private final class GrantLine: Pane {
         remove.setAccessibilityLabel("\(DesignCopy.Ports.preGrantRemove) \(text)")
         remove.onPress = onRemove
         notice.text = problem
+    }
+}
+
+// MARK: - What a port says and offers
+
+extension BoundaryPorts {
+    /// What the row of a port offers besides closing it.
+    enum Offer: CaseIterable { case copy, browser, preview }
+
+    nonisolated static func offers(_ port: PortRow, on host: HostID) -> [Offer] {
+        port.kind == .forward && !host.isRemote ? Offer.allCases : []
+    }
+
+    /// Where a forward is open: its address on this Mac, or the server it is open on.
+    nonisolated static func place(_ port: PortRow, on host: HostID) -> String {
+        guard host.isRemote else { return shortAddress(port) }
+        return CopyTemplate.fill(DesignCopy.Ports.onServer, ["host": host.displayName, "port": String(port.hostPort)])
+    }
+
+    /// The forwards first by port, the preview proxy next, the sign-in callbacks last.
+    nonisolated static func order(_ ports: [PortRow]) -> [PortRow] {
+        func rank(_ k: PortKind) -> Int {
+            switch k {
+            case .forward: 0
+            case .preview: 1
+            case .oneshotCallback: 2
+            }
+        }
+        return ports.sorted { (rank($0.kind), $0.guestPort, $0.id) < (rank($1.kind), $1.guestPort, $1.id) }
+    }
+
+    /// `3000.c7.localhost:49152`: the address without its scheme, as the dock shows it.
+    nonisolated static func shortAddress(_ port: PortRow) -> String {
+        "\(port.guestPort).c\(port.computer).localhost:\(port.hostPort)"
+    }
+
+    nonisolated static func rangeText(_ first: UInt16, _ last: UInt16) -> String {
+        first == last ? "\(first)" : "\(first)–\(last)"
     }
 }

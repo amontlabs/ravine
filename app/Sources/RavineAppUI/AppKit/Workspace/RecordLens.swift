@@ -266,7 +266,7 @@ final class RecordLens: WorkspaceLens {
         } else if !filter.search.isEmpty || ![RecordKindFilter.defaultKinds, RecordKindFilter.allKinds].contains(filter.kinds) {
             filter.reset()
         } else {
-            if !WorkspaceRecordState.blocks(scene.span) { asked = nil }
+            if !scene.span.isBlocked { asked = nil }
             return false
         }
         return true
@@ -522,35 +522,9 @@ struct RecordPage: RowPage {
         // A run that is open is held together by a bracket in the room before the time.
         let time: [RowContent.Cell] = bracket.map { [.init(text: $0, width: 16, lead: 4), .init(text: clock, width: 104)] } ?? [.time(clock)]
         content.cells = [.seq(WorkbenchFormat.number(row.id.seq))] + time + [.kind(title)]
-        content.text = text ?? Self.words(of: row)
+        content.text = text ?? WorkbenchRecordFormatter.runs(of: row.row, on: row.host, port: row.port, takenBack: row.takenBack)
         content.metrics = [folds.map { .init(text: $0, tone: .ink2) }, metric.isEmpty ? nil : .init(text: metric)].compactMap { $0 }
         return content
-    }
-
-    // MARK: Words
-
-    // A font never changes once it is made.
-    private nonisolated(unsafe) static let sans = RavineFonts.nsFont(size: 12.5), medium = RavineFonts.nsFont(size: 12.5, weight: .medium)
-    private nonisolated(unsafe) static let slanted = RavineFonts.nsFont(size: 12.5, italic: true), mono = RavineFonts.monoNSFont(size: 12)
-    private static let palette = Palette(scheme: .dark)
-    private static let tones: [(CGColor, RowContent.Tone)] = [
-        (palette.nsInk.cgColor, .ink), (palette.nsInk2.cgColor, .ink2), (palette.nsInk3.cgColor, .ink3), (palette.nsCarmine.cgColor, .carmine),
-    ]
-
-    /// The words of a line with what each stretch of them is, read off the text the formatter sets in type.
-    private static func words(of row: RecorderModel.DisplayRow) -> [RowContent.Run] {
-        let said = WorkbenchRecordFormatter.attributedSummary(
-            row.row, on: row.host, port: row.port, takenBack: row.takenBack, sans: sans, sansMedium: medium, sansItalic: slanted,
-            mono: mono, palette: palette)
-        var runs: [RowContent.Run] = []
-        said.enumerateAttributes(in: NSRange(location: 0, length: said.length)) { set, range, _ in
-            let font = set[NSAttributedString.Key(kCTFontAttributeName as String)] as? NSFont
-            let color = set[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] as CFTypeRef?
-            runs.append(.init(
-                text: said.attributedSubstring(from: range).string,
-                tone: tones.first { tone in color.map { CFEqual($0, tone.0) } ?? false }?.1 ?? .ink, mono: font == mono, medium: font == medium))
-        }
-        return runs
     }
 }
 

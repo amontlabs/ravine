@@ -10,8 +10,6 @@ typealias Paint = Palette.Token
 extension Palette {
     static let all = [true, false].flatMap { dark in [false, true].map { Palette(isDark: dark, highContrast: $0) } }
 
-    init(isDark: Bool, highContrast: Bool = false) { self.init(scheme: isDark ? .dark : .light, highContrast: highContrast) }
-
     /// An appearance the app sets itself does not say whether contrast is increased: the Mac does.
     init(_ appearance: NSAppearance) {
         self.init(

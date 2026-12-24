@@ -21,7 +21,7 @@ import Testing
         @MainActor var palette: Palette {
             let view = NSView()
             view.appearance = appearance
-            return view.palette(or: nil)
+            return view.look
         }
     }
 
@@ -303,7 +303,7 @@ import Testing
 
         /// The shape filled or drawn with `token`, when there is one.
         func shape(_ token: Palette.Token, alpha: Double = 1, stroked: Bool = false) -> CGPath? {
-            let color = canvas.palette(or: nil).swatch(token).opacity(alpha).cgColor
+            let color = canvas.look.swatch(token).opacity(alpha).cgColor
             return (canvas.layer?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
                 .first { (stroked ? $0.strokeColor : $0.fillColor) == color && $0.path != nil }?.path
         }
@@ -617,6 +617,14 @@ import Testing
         #expect(bench.canvas.drawnAxis?.t1 == end)
         stage.isSeen = true
         #expect(bench.canvas.drawnAxis?.t1 == bench.now, "up to date as soon as it is seen")
+
+        // A computer that stopped has no live end.
+        bench.isLive = false
+        bench.show()
+        let last = bench.canvas.drawnAxis?.t1
+        bench.now += Self.minute
+        try await Task.sleep(for: .milliseconds(1_100))
+        #expect(bench.canvas.drawnAxis?.t1 == last)
     }
 
     // MARK: - Timeline
@@ -896,6 +904,12 @@ import Testing
         view.mouseMoved(with: Self.mouse(.mouseMoved, at: CGPoint(x: file.x + 2, y: file.y), of: view))
         view.mouseDown(with: Self.mouse(.leftMouseDown, at: file, of: view))
         #expect(read == ["12 · src/main.rs"] && jumps == [12])
+        // One more line changes nothing for the particle still there.
+        var more = Self.aperture()
+        more.particles.append(ApertureParticleItem(seq: 90, kind: .tool))
+        view.apply(more)
+        _ = try Pixels(view)
+        #expect(read == ["12 · src/main.rs"])
         // The line left the window of the aperture while the pointer rested on it.
         var without = Self.aperture()
         without.particles.removeAll { $0.seq == 12 }

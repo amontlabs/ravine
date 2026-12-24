@@ -43,7 +43,7 @@ struct HealthRow: Hashable, Identifiable {
         }
         if let first = unknown.first {
             rows.append(HealthRow(
-                lead: "Outcome unknown:", rest: ShellHealthStrip.unknownSummary(first, more: unknown.count - 1, store: store)))
+                lead: "Outcome unknown:", rest: HealthStrip.unknownSummary(first, more: unknown.count - 1, store: store)))
         }
 
         /// Damage found in a record: a way to the damaged line of `computer` when it is known, else a way to
@@ -61,16 +61,16 @@ struct HealthRow: Hashable, Identifiable {
         }
         func isChecking(_ id: UInt64) -> Bool { store.recordVerifyByComputer[id]?.isLoading == true }
         if let pin = store.engineIntegrityFailure {
-            damage(ShellHealthStrip.engineVerifyText(pin), pin, checking: store.engineRecordVerify.isLoading, check: .checkEngineRecord)
+            damage(HealthStrip.engineVerifyText(pin), pin, checking: store.engineRecordVerify.isLoading, check: .checkEngineRecord)
         }
         guard let id = store.activeComputerId else { return rows }
         if let pin = store.feed(id).verifyFailure {
-            damage(ShellHealthStrip.verifyText(pin), pin, of: id, checking: isChecking(id), check: .checkRecord(id))
+            damage(HealthStrip.verifyText(pin), pin, of: id, checking: isChecking(id), check: .checkRecord(id))
         }
         if let (ancestor, pin) = store.damagedAncestor(of: id) {
             let name = store.computerName(ancestor) ?? "computer #\(ancestor)"
             damage(
-                ShellHealthStrip.ancestorVerifyText(name: name, pin: pin), pin, of: store.projection?.computer(ancestor)?.id,
+                HealthStrip.ancestorVerifyText(name: name, pin: pin), pin, of: store.projection?.computer(ancestor)?.id,
                 checking: isChecking(ancestor), check: .checkRecord(ancestor))
         }
         if let computer = store.projection?.computer(id), computer.state == .paused, let cause = computer.pauseCause {
@@ -202,6 +202,19 @@ final class ConfirmStrip: ModelPane {
 /// Overview. A program makes held requests come and go as fast as it likes: above a link they would move
 /// it each time. Three show until the owner asks for all, in a third of the window at most.
 final class WaitingStrip: ModelPane {
+    /// One row of the strip: a line of a computer's ask, or a sign-in link.
+    enum WaitingItem: Hashable, Identifiable {
+        case held(AskLineRow)
+        case link(LinkRow)
+
+        var id: String {
+            switch self {
+            case .held(let row): "ask:\(row.computer):\(row.line)"
+            case .link(let row): "link:\(row.id)"
+            }
+        }
+    }
+
     private static let few = 3
 
     private let list = Stack.column(spacing: 0)
@@ -212,7 +225,7 @@ final class WaitingStrip: ModelPane {
 
     /// Two servers number their computers and links alike.
     private struct Waiting: Identifiable {
-        let host: HostID, item: ShellWaitingAsksStrip.WaitingItem
+        let host: HostID, item: WaitingStrip.WaitingItem
         var id: String { "\(host) \(item.id)" }
     }
 
@@ -226,7 +239,7 @@ final class WaitingStrip: ModelPane {
     /// The most the strip takes of a window `height` high.
     var windowHeight: CGFloat = 0 { didSet { scroll.cap = max((windowHeight / 3).rounded(), 120) } }
 
-    private var items: [ShellWaitingAsksStrip.WaitingItem] {
+    private var items: [WaitingStrip.WaitingItem] {
         let store = model.store
         guard let state = store.projection, !state.computers.isEmpty else { return [] }
         let isShown = { (id: UInt64) in store.activeComputerId.map { $0 == id } ?? true }
@@ -254,7 +267,7 @@ final class WaitingStrip: ModelPane {
 /// What the two kinds of row share: the name of the computer, what it asks, why the last answer was not
 /// taken, and the answers, or the one under way in their place.
 private class WaitingRow: ModelPane {
-    var item: ShellWaitingAsksStrip.WaitingItem? { didSet { if item != oldValue { needsUpdateConstraints = true } } }
+    var item: WaitingStrip.WaitingItem? { didSet { if item != oldValue { needsUpdateConstraints = true } } }
 
     let name = OpticalLabel("", weight: .semibold)
     let host = OpticalLabel("", size: 13.5, weight: .semibold, cut: .byTruncatingMiddle).holding(.defaultHigh)
@@ -444,5 +457,39 @@ private final class LinkWaitingRow: WaitingRow {
         }
         guard model.host == .local, link.requestedAwakeNs > 0, link.requestedAwakeNs <= seen.awake else { return nil }
         return "asked \(WorkbenchFormat.clock(ns: seen.wall - Int64(clamping: seen.awake) + Int64(clamping: link.requestedAwakeNs)))"
+    }
+}
+
+// MARK: - Its words
+
+extension HealthStrip {
+    static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
+        var what = action.kind.title
+        if let subject = action.key.subject { what += " \(subject)" }
+        if let computer = action.key.computer {
+            what += " on \(store.computerName(computer) ?? "computer #\(computer)")"
+        }
+        let rest = more > 0 ? " and \(more) more" : ""
+        return "\(what)\(rest). It shows here once the engine's state says how it ended."
+    }
+
+    /// What the strip says when integrity fails: the damaged line, or why the record could not be read.
+    static func verifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        if pin.couldNotCheck { return ("Could not check the record.", pin.message) }
+        guard let seq = pin.seq else { return ("Record damaged.", pin.message) }
+        return ("Record damaged at line \(WorkbenchFormat.number(seq))", nil)
+    }
+
+    static func engineVerifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        if pin.couldNotCheck { return ("Could not check the engine record.", pin.message) }
+        guard let seq = pin.seq else { return ("Engine record damaged.", pin.message) }
+        return ("Engine record damaged at line \(WorkbenchFormat.number(seq))", nil)
+    }
+
+    static func ancestorVerifyText(name: String, pin: VerifyPin) -> (lead: String, why: String?) {
+        guard let seq = pin.seq else {
+            return ("The record of \(name), which this was forked from, is damaged.", pin.message)
+        }
+        return ("The record of \(name), which this was forked from, is damaged at line \(WorkbenchFormat.number(seq))", nil)
     }
 }

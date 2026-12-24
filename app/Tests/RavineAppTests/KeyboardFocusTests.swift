@@ -96,19 +96,18 @@ import Testing
         #expect(dropped(45, "n", [.command, .capsLock]))
     }
 
-    /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.
+    /// A held key that acts is dropped before a button, a field or a menu of the window sees it.
     @Test func aHeldCommandReturnReachesNoShortcut() {
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
-        var handled = 0
-        func take(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> NSEvent? {
-            let event = NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
-                characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: code)!
-            return WindowKeyEventMonitor.take(event, in: window) { _, _ in handled += 1; return true }
+        window.isReleasedWhenClosed = false
+        defer { KeyboardFocusTracker.shared.note(type: .leftMouseDown, keyCode: nil) }
+        func goesOn(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+            KeyboardFocusTracker.shared.passes(Self.press(code, "", modifiers, held: held), in: window)
         }
-        #expect(take(held: false) == nil && handled == 1)
-        #expect(take(held: true) == nil && handled == 1)
-        #expect(take(held: true, 125, []) == nil && handled == 2, "an arrow goes on moving")
+        #expect(goesOn(held: false))
+        #expect(!goesOn(held: true))
+        #expect(goesOn(held: true, 125, []), "an arrow goes on moving")
+        #expect(KeyboardFocusTracker.shared.passes(nil, in: window), "a press of the mouse")
     }
 
     static func key(_ code: UInt16, _ text: String) -> NSEvent {
@@ -120,13 +119,9 @@ import Testing
     /// `keyCode` raises an exception on a mouse event, which would end the app on a click.
     @Test func aMousePressIsReadWithoutItsKey() {
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
-            let (read, code) = KeyboardFocusTracker.values(of: Self.mouse(type))
-            #expect(read == type)
-            #expect(code == nil)
+            #expect(KeyboardFocusTracker.press(of: Self.mouse(type)) == nil)
         }
-        let (read, code) = KeyboardFocusTracker.values(of: Self.key(48, "\t"))
-        #expect(read == .keyDown)
-        #expect(code == 48)
+        #expect(KeyboardFocusTracker.press(of: Self.key(48, "\t"))?.keyCode == 48)
     }
 
     @Test func tabAndArrowsTurnTheRingsOnAndAPressTurnsThemOff() {
@@ -194,11 +189,31 @@ import Testing
         #expect(posted.value == 2)
     }
 
-    /// The record's table rings only with the focus, no line selected, and the keyboard moving.
-    @Test func theRecordTableRingsOnlyForTheKeyboardWithNothingSelected() {
-        #expect(RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: true))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: true, isKeyboardNavigating: true))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: false))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: false, hasSelection: false, isKeyboardNavigating: true))
+    /// The rows of a lens ring only with the focus, no line selected, and the keyboard moving.
+    @Test func theRowsRingOnlyForTheKeyboardWithNothingSelected() throws {
+        let tracker = KeyboardFocusTracker.shared
+        tracker.note(type: .leftMouseDown, keyCode: nil)
+        defer { tracker.note(type: .leftMouseDown, keyCode: nil) }
+        let table = RowTable(label: "Record"), hosted = HostedView(table, width: 400, height: 200)
+        defer { hosted.close() }
+        table.show(LatestFirstPage(oldestFirst: (1...3).map { (id: RowID($0), row: RowContent(kind: .fact, spoken: "\($0)")) }))
+        func ringed() -> Bool {
+            #expect((table.layer?.borderWidth ?? 0 > 0) == table.isRinged)
+            return table.isRinged
+        }
+        #expect(hosted.window.makeFirstResponder(table.table))
+        #expect(!ringed(), "a click gave it the keyboard")
+        tracker.note(type: .keyDown, keyCode: 48)
+        #expect(ringed())
+        table.select(RowID(2))
+        #expect(!ringed(), "the row says it")
+        table.select(nil)
+        #expect(ringed())
+        #expect(hosted.window.makeFirstResponder(nil))
+        #expect(!ringed())
+        #expect(hosted.window.makeFirstResponder(table.table))
+        #expect(ringed())
+        tracker.note(type: .leftMouseDown, keyCode: nil)
+        #expect(!ringed())
     }
 }

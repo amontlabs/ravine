@@ -6,7 +6,7 @@ import RavineClient
 /// The four steps that add a server: its SSH address, a read-only check of what is there, the install
 /// when one is needed, and the server live. Each step says what it found and offers the one thing to do
 /// next; nothing is sent to the server before `Install and add`.
-final class AppKitAddServerView: PanelPane {
+final class AddServerView: PanelPane {
     private typealias Copy = DesignCopy.Onboarding
     private typealias ID = RavineAccessibilityID
 
@@ -394,5 +394,31 @@ final class InstallStep: Pane {
         dot.isHidden = state != .next
         title.paint = state == .next ? .ink3 : .ink
         meta.text = state == .next ? "" : text ?? ""
+    }
+}
+
+// MARK: - How far it is
+
+extension AddServerView {
+    /// The step of the bar `stage` stands on: Install only once something is sent to the server.
+    static func step(of stage: AddServerStage) -> Int {
+        switch stage {
+        case .target: 0
+        case .checking, .planReady, .planRoot, .planInstalled, .versionMismatch, .serverNewer,
+             .unsupportedPlatform, .leftAsIs, .unreachable: 1
+        case .sending, .failHash, .failStart, .failInstall, .installUnknown: 2
+        case .live: 3
+        }
+    }
+
+    static func progressFraction(for progress: ServerInstallProgress) -> Double {
+        let ratio: Double = progress.bytesTotal > 0
+            ? min(1, max(0, Double(progress.bytesSent) / Double(progress.bytesTotal)))
+            : 0
+        switch progress.phase {
+        case .programs: return 0.30 * ratio
+        case .runtime: return 0.30 + 0.60 * ratio
+        case .service: return 0.95
+        }
     }
 }

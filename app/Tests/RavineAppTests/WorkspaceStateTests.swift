@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import RavineClient
 import Testing
 
@@ -101,7 +101,7 @@ import Testing
                 seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
                 is: epistemic, fields: ["op": "write", "path": "/work/a"], outside: epistemic == "fact" ? "disk_tap" : "agent")
         }
-        #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
+        #expect(DiffLens.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
     /// Two files of a disk can have names that differ only in how an accent is written: each has its own
@@ -111,7 +111,7 @@ import Testing
         #expect(composed == decomposed, "Swift's text calls them equal")
         let rows = [Self.row(composed), Self.row(decomposed)]
         #expect(Set(rows.map(\.file)).count == 2)
-        #expect(DiffPaneView.Selection.path(rows[0].file) != .path(rows[1].file))
+        #expect(RowID(rows[0].file) != RowID(rows[1].file))
         func change(_ seq: UInt64, _ path: String, from old: String? = nil) -> PresentedRecordLine {
             var fields: [String: Any] = ["op": old == nil ? "write" : "rename", "path": path]
             fields["old_path"] = old
@@ -119,7 +119,7 @@ import Testing
                 seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
                 fields: fields, outside: "disk_tap"))
         }
-        let byPath = DiffPaneView.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
+        let byPath = DiffLens.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
         #expect(byPath[FilePath(composed)]?.map(\.line.seq) == [3, 1])
         #expect(byPath[FilePath(decomposed)]?.map(\.line.seq) == [3, 2])
     }
@@ -136,21 +136,59 @@ import Testing
     }
 
     /// Show in Diff of a file that is not in the diff shows no other in its place.
-    @Test func aFileThatIsNotInTheDiffSelectsNothing() {
-        let rows = [Self.row("/a"), Self.row("/b")]
-        let gap = DiffGapItem(id: "g", text: "1 line missing from the record", time: nil, line: nil)
-        func resolved(_ asked: String, shown: [DiffRow]? = nil, gaps: [DiffGapItem] = []) -> DiffPaneView.Selection? {
-            DiffPaneView.resolve(.path(FilePath(asked)), shown: shown ?? rows, all: rows, gaps: gaps)
+    @Test func aFileThatIsNotInTheDiffSelectsNothing() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        let alike = ["/caf\u{E9}", "/cafe\u{301}"]
+        h.engine.locked {
+            h.engine.diff = CheckpointDiff(rows: (["/a", "/b"] + alike).map(Self.row), gaps: [])
+            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
         }
-        #expect(resolved("/new") == nil && resolved("/new", gaps: [gap]) == nil)
-        #expect(resolved("/b", gaps: [gap]) == .path(FilePath("/b")))
-        // One the filter hides is in the diff: the first row shown is selected, as before.
-        #expect(resolved("/b", shown: [rows[0]]) == .path(FilePath("/a")))
-        #expect(DiffPaneView.resolve(nil, shown: rows, all: rows, gaps: [gap]) == .gap("g"))
-        #expect(DiffPaneView.resolve(.gap("gone"), shown: rows, all: rows, gaps: []) == .path(FilePath("/a")))
-        let alike = [Self.row("/caf\u{E9}"), Self.row("/cafe\u{301}")]
-        #expect(DiffPaneView.resolve(.path(alike[1].file), shown: alike, all: alike, gaps: []) == .path(alike[1].file))
+        _ = await h.store.loadCheckpoints(computer: c)
+        let shown = HostedWorkspace(.diff, h, c), lens = shown.view.diff
+        #expect(await shown.hosted.settle { lens.rows.count == 4 })
+        func selected(_ asked: RowID?, search: String = "") async -> RowID? {
+            shown.view.filter.text = search
+            lens.picked = asked
+            await shown.hosted.settle(for: 4)
+            #expect(shown.table.selection == lens.selected)
+            return lens.selected
+        }
+        func file(_ path: String) -> RowID { RowID(FilePath(path)) }
+        #expect(await selected(nil) == file("/a"), "with none chosen the first row")
+        #expect(await selected(file("/new")) == nil)
+        #expect(await selected(file("/b")) == file("/b"))
+        // One the filter hides is in the diff: the first row shown is selected.
+        #expect(await selected(file("/b"), search: "a") == file("/a"))
+        for path in alike { #expect(await selected(file(path)) == file(path)) }
         #expect(DiffRowText.notListed(from: 3, to: 4) == "Not among the changes from #3 to #4.")
+        await shown.close()
+    }
+
+    /// A gap of the diff stands over its files and is the row selected with none chosen, but never in the
+    /// place of a file asked for.
+    @Test func aGapIsSelectedOnlyWhenNothingElseWasAskedFor() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        h.engine.locked {
+            h.engine.diff = CheckpointDiff(
+                rows: ["/a", "/b"].map(Self.row), gaps: [StoreStateMachineTests.gapFact(#"{"missing":4,"cause":"disk_tap_behind"}"#)])
+            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let shown = HostedWorkspace(.diff, h, c), lens = shown.view.diff
+        #expect(await shown.hosted.settle { lens.rows.count == 3 })
+        #expect(shown.rows.map(\.kind) == [.gap, nil, nil])
+        #expect(lens.selected == lens.rows.id(at: 0))
+        lens.picked = RowID(FilePath("/new"))
+        await shown.hosted.settle(for: 4)
+        #expect(lens.selected == nil && shown.table.selection == nil)
+        lens.picked = RowID(FilePath("/b"))
+        await shown.hosted.settle(for: 4)
+        #expect(lens.selected == RowID(FilePath("/b")))
+        await shown.close()
     }
 
     // MARK: Lines on their way

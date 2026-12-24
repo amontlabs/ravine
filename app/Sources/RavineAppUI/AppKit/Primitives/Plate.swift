@@ -90,7 +90,7 @@ enum Plate {
         return made
     }
 
-    /// The continuous corner of SwiftUI and Core Animation. On a side under 3.06 radii its long
+    /// The continuous corner of Core Animation. On a side under 3.06 radii its long
     /// tails draw in, down to an all but round end at two radii.
     nonisolated static func squircle(_ rect: CGRect, radius: CGFloat) -> CGPath {
         let r = min(radius, rect.width / 2, rect.height / 2)

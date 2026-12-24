@@ -1367,11 +1367,12 @@ engine() { step engine zig_engine; }
 engine_tests() { step engine-tests zig_engine_tests; }
 engine_sims() { step engine-sims zig_engine_sims; }
 
-# swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES/RavineClient or
-# SOURCES/RavineAppCore imports AppKit or SwiftUI, in any form Swift takes: with an attribute
+# swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES imports SwiftUI, as the
+# app is AppKit alone, or when one under SOURCES/RavineClient or SOURCES/RavineAppCore imports
+# AppKit. An import counts in any form Swift takes: with an attribute
 # (@preconcurrency), an access level (public, package, internal...), a kind (import struct
 # SwiftUI.Color), a submodule (AppKit.NSImage), or ended or preceded by a semicolon (import
-# Foundation; import SwiftUI). Those two targets hold no view, so the client and the store build
+# Foundation; import SwiftUI). The client and the core hold no view, so the client and the store build
 # and test without the UI frameworks; an import in a comment or a string does not count.
 # Uses a single perl process across all matched `.swift` files.
 swift_boundary_check() {
@@ -1382,12 +1383,12 @@ swift_boundary_check() {
       return 1
     fi
   done
-  find "$sources/RavineClient" "$sources/RavineAppCore" -type f -name '*.swift' -print0 | perl -e '
+  find "$sources" -type f -name '*.swift' -print0 | perl -e '
     use strict;
     use warnings;
     my $sources = shift @ARGV;
     $sources =~ s{/+$}{};
-    my $pattern = qr/(?:^|;)[ \t]*(?:\@[A-Za-z_]+(?:\([^)]*\))?[ \t]+)*(?:(?:public|package|internal|fileprivate|private|open)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?(AppKit|SwiftUI)(?:[.; \t]|$)/;
+    my $pattern = qr/(?:^|;)[ \t]*(?:\@[A-Za-z_]+(?:\([^)]*\))?[ \t]+)*(?:(?:public|package|internal|fileprivate|private|open)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?(AppKit|SwiftUI)(?=[.; \t]|$)/;
     local $/ = "\0";
     my $blank = sub { my $s = shift; $s =~ s/[^\n]/ /g; $s };
     my $found = 0;
@@ -1442,18 +1443,19 @@ swift_boundary_check() {
       my $lineno = 0;
       for my $line (split /\n/, $o, -1) {
         $lineno++;
-        if ($line =~ $pattern) {
+        while ($line =~ /$pattern/g) {
+          next if $1 eq "AppKit" && $rel !~ m{^(?:RavineClient|RavineAppCore)/};
           print STDERR "$rel:$lineno:$line\n";
           $found = 1;
         }
       }
     }
     if ($scanned == 0) {
-      print STDERR "swift boundary: no swift files under $sources/RavineClient or $sources/RavineAppCore\n";
+      print STDERR "swift boundary: no swift files under $sources\n";
       exit 1;
     }
     if ($found) {
-      print STDERR "swift boundary: RavineClient and RavineAppCore import neither AppKit nor SwiftUI\n";
+      print STDERR "swift boundary: nothing imports SwiftUI, and RavineClient and RavineAppCore import no AppKit\n";
       exit 1;
     }
   ' "$sources"
@@ -1461,7 +1463,8 @@ swift_boundary_check() {
 
 # swift_boundary_selfcheck: the boundary check catches what it must (`check-must-catch-a-fault`).
 # It takes a tree whose only mentions of the two frameworks are in comments, nested comments,
-# strings, interpolations and other imports, and refuses each form of import in either target, an
+# strings, interpolations and other imports, or import AppKit in the views, and refuses SwiftUI in
+# the views, also after AppKit on one line, each form of import in either other target, an
 # import ended or preceded by a semicolon, one after a /* held in a string inside an interpolation,
 # a file in a subfolder, and a tree missing one of the targets.
 swift_boundary_selfcheck() {
@@ -1473,8 +1476,9 @@ swift_boundary_selfcheck() {
     trap "rm -rf $tree_q; exit 130" INT
     trap "rm -rf $tree_q; exit 143" TERM
     clean_tree() {
-      rm -rf "$tree/RavineClient" "$tree/RavineAppCore"
-      mkdir -p "$tree/RavineClient" "$tree/RavineAppCore"
+      rm -rf "$tree/RavineClient" "$tree/RavineAppCore" "$tree/RavineAppUI"
+      mkdir -p "$tree/RavineClient" "$tree/RavineAppCore" "$tree/RavineAppUI"
+      printf 'import AppKit\n// import SwiftUI\n' >"$tree/RavineAppUI/C.swift"
       printf '%s\n' 'import Foundation' '// import AppKit' '/* outer /* inner */' 'import SwiftUI' '*/' \
         'let glob = "src/*.swift" // a /* here opens nothing' 'import Observation' 'import AppKitLike' >"$tree/RavineClient/A.swift"
       printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' \
@@ -1488,6 +1492,8 @@ swift_boundary_selfcheck() {
     }
     clean_tree
     swift_boundary_check "$tree" >/dev/null 2>&1 || { echo "check.sh: the swift boundary refused a clean tree" >&2; status=1; }
+    printf 'import SwiftUI\n' >>"$tree/RavineAppUI/C.swift"; refused "import SwiftUI in the views"
+    printf 'import AppKit; import SwiftUI\n' >>"$tree/RavineAppUI/C.swift"; refused "import AppKit; import SwiftUI in the views"
     printf 'import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit"
     printf 'import AppKit\r\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit with CRLF"
     printf 'import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import SwiftUI"

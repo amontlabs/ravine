@@ -1,6 +1,5 @@
 import Foundation
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -16,13 +15,13 @@ import Testing
     }
 
     @Test func aPortOfAServerIsNeitherCopiedNorOpenedNorPreviewedHere() {
-        #expect(BoundaryPortsSection.offers(port(.forward), on: devbox).isEmpty)
-        #expect(BoundaryPortsSection.place(port(.forward), on: devbox) == "Open on devbox, port 49152")
-        #expect(BoundaryPortsSection.offers(port(.forward), on: .local) == [.copy, .browser, .preview])
-        #expect(BoundaryPortsSection.place(port(.forward), on: .local) == "3000.c7.localhost:49152")
+        #expect(BoundaryPorts.offers(port(.forward), on: devbox).isEmpty)
+        #expect(BoundaryPorts.place(port(.forward), on: devbox) == "Open on devbox, port 49152")
+        #expect(BoundaryPorts.offers(port(.forward), on: .local) == [.copy, .browser, .preview])
+        #expect(BoundaryPorts.place(port(.forward), on: .local) == "3000.c7.localhost:49152")
         for host in [HostID.local, devbox] {
             for kind in [PortKind.preview, .oneshotCallback] {
-                #expect(BoundaryPortsSection.offers(port(kind), on: host).isEmpty)
+                #expect(BoundaryPorts.offers(port(kind), on: host).isEmpty)
             }
         }
     }
@@ -86,26 +85,26 @@ import Testing
                 cliLinkReader: FleetHarness.noCliLink)
         }
         let path = "~/Ravine/hosts.json"
-        #expect(ServersListView.problem(fleet().registryError, path: path) == nil)
+        #expect(ServersPanel.problem(fleet().registryError, path: path) == nil)
 
         try Data("{".utf8).write(to: h.registry.fileURL)
         let broken = fleet()
         #expect(broken.remoteHosts.isEmpty)
-        #expect(!ServersListView.saysNoServer(broken))
-        let unread = try #require(ServersListView.problem(broken.registryError, path: path))
+        #expect(!ServersPanel.saysNoServer(broken))
+        let unread = try #require(ServersPanel.problem(broken.registryError, path: path))
         #expect(unread.text == "Ravine cannot read its list of servers.")
         #expect(unread.fix.contains(path))
         #expect(unread.fix.contains("open it again"))
 
-        let unsaved = try #require(ServersListView.problem(.writeFailed("The disk is full."), path: path))
+        let unsaved = try #require(ServersPanel.problem(.writeFailed("The disk is full."), path: path))
         #expect(unsaved.text == "Ravine could not save its list of servers.")
         #expect(unsaved.fix.hasPrefix("hosts.json was not written: The disk is full. "))
         #expect(unsaved.fix.contains("~/Ravine"))
 
         try FileManager.default.removeItem(at: h.registry.fileURL)
         let none = fleet()
-        #expect(ServersListView.saysNoServer(none))
-        #expect(ServersListView.problem(none.registryError, path: path) == nil)
+        #expect(ServersPanel.saysNoServer(none))
+        #expect(ServersPanel.problem(none.registryError, path: path) == nil)
         await h.cleanUp()
     }
 }

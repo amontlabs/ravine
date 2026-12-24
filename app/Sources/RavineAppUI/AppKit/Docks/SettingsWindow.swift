@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RavineAppCore
 
 /// The Settings window (`⌘,`): what quitting does while computers are active, and the appearance. What it
@@ -89,6 +90,17 @@ private final class SettingsPane: Pane {
     /// Sent on the thread that changed the defaults.
     @objc private nonisolated func changed(_ notification: Notification) {
         Task { @MainActor [weak self] in self?.needsUpdateConstraints = true }
+    }
+}
+
+/// Live status model shown in the compact non-modal quit progress panel while stopping computers.
+@MainActor
+@Observable
+final class QuitProgressModel {
+    var status: String
+
+    init(status: String = "Stopping computers…") {
+        self.status = status
     }
 }
 

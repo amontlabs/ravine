@@ -33,6 +33,8 @@ enum InspectorBlock: Equatable, Sendable {
         var lead: String
         var text: String
         var trail: String = ""
+        /// Carmine for a line of something that failed or was refused.
+        var tone = Paint.ink
         /// The row the inspector is showing.
         var isCurrent = false
     }
@@ -204,7 +206,7 @@ final class Inspector: Pane {
             lead.alignment = .right
             lead.fix(width: 52)
             let row = RowButton([
-                lead, OpticalLabel(link.text, size: 12).spreading(), OpticalLabel(link.trail, .ink3, face: .mono, size: 11.5).holding(),
+                lead, OpticalLabel(link.text, link.tone, size: 12).spreading(), OpticalLabel(link.trail, .ink3, face: .mono, size: 11.5).holding(),
             ], label: [link.lead, link.text, link.trail].filter { !$0.isEmpty }.joined(separator: " "), lit: .e3, height: 26, x: 6, spacing: 8) {
                 [weak self] in self?.onOpen?(link.id)
             }

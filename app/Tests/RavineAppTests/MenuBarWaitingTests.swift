@@ -1,6 +1,5 @@
 import AppKit
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -10,6 +9,11 @@ import Testing
 
 @Suite(.serialized) @MainActor struct MenuBarWaitingTests {
     let devbox = HostID.remote("devbox")
+
+    /// What the panel under the menu bar item holds while it is open.
+    private func hosted(_ fleet: FleetStore) -> HostedView {
+        HostedView(Deck(ShellModel(fleet: fleet, shell: ShellState()), showWindow: {}, quit: {}), width: 340, fills: false)
+    }
 
     @Test func theMenuBarCountsHeldRequestsAndLinksOfEveryServer() async throws {
         let h = try FleetHarness()
@@ -63,7 +67,7 @@ import Testing
         let id = try #require(remote.currentState.computers.first?.id)
         _ = try #require(remote.requestLink(id))
         try await h.settle(devbox, remote, "the link of devbox")
-        let sidebar = HostedView(FleetHostSidebar(fleet: h.fleet, shell: ShellState()), width: 260, height: 500)
+        let sidebar = HostedView(HostSidebar(ShellModel(fleet: h.fleet, shell: ShellState())), width: HostSidebar.width, height: 500)
         #expect(await sidebar.settle { sidebar.reads("1 waiting") })
         sidebar.close()
         await h.cleanUp()
@@ -79,10 +83,8 @@ import Testing
             let id = try #require(engine.currentState.computers.first?.id)
             _ = try #require(engine.requestLink(id))
             try await h.settle(host, engine, "the link of \(host)")
-            let strip = HostedView(
-                ShellWaitingAsksStrip(store: try #require(h.fleet.store(for: host)), narrow: false, maxHeight: 400)
-                    .environment(\.fleetHost, FleetHostContext(host: host)),
-                width: 900, height: 400)
+            h.fleet.select(host: host)
+            let strip = HostedView(WaitingStrip(ShellModel(fleet: h.fleet, shell: ShellState())), width: 900, height: 400, fills: false)
             #expect(await strip.settle { strip.middle(ofButton: "Deny") != nil })
             #expect((strip.middle(ofButton: "Open in browser") != nil) == opens)
             #expect(strip.reads("Ravine cannot open a link from devbox on this Mac yet.") == !opens)
@@ -138,7 +140,7 @@ import Testing
             seq: 10_000, history: h.localEngine.currentState.history, eventSeq: 10_000, computer: id, timeNs: timeNs,
             kind: "host_reached", fields: ["host": "pypi.org", "denied": true], outside: "test")
         h.localEngine.locked { h.localEngine.extraRecordLines[id] = [denied] }
-        let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+        let deck = hosted(h.fleet)
         try await h.eventually("the refusal is read", timeout: .seconds(5)) { refused() == 1 }
         try await h.eventually("it is too old to say") { refused() == 0 }
         deck.close()
@@ -154,7 +156,9 @@ import Testing
         try await h.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, h.localEngine)
         let id = try #require(h.localEngine.currentState.computers.first?.id)
         func height() -> CGFloat {
-            NSHostingView(rootView: MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState())).fittingSize.height
+            let deck = Deck(ShellModel(fleet: h.fleet, shell: ShellState()), showWindow: {}, quit: {})
+            deck.layoutSubtreeIfNeeded()
+            return deck.fittingSize.height
         }
         let without = height()
         let start = "https://example.com/@"
@@ -186,7 +190,7 @@ import Testing
         var tried = false
         for _ in 0..<20 where !tried {
             let opened = ContinuousClock.now
-            let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+            let deck = hosted(h.fleet)
             defer { deck.close() }
             await deck.settle { deck.middle(ofButton: "Pause web") != nil }
             let pause = try #require(deck.middle(ofButton: "Pause web"))
@@ -217,7 +221,7 @@ import Testing
         // On a busy Mac the wait may pass before the click: it is then asked again.
         var tried = false
         for _ in 0..<20 where !tried {
-            let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+            let deck = hosted(h.fleet)
             defer { deck.close() }
             await deck.settle { deck.middle(ofButton: "Stop web") != nil }
             let asked = ContinuousClock.now
@@ -242,7 +246,9 @@ import Testing
     @Test func aCappedTextIsAsHighAsItIsUpToItsCap() {
         func height(_ lines: Int) -> CGFloat {
             let text = Array(repeating: "x", count: lines).joined(separator: "\n")
-            return NSHostingView(rootView: CappedScroll(maxHeight: 120) { Text(verbatim: text) }.frame(width: 200)).fittingSize.height
+            let words = OpticalLabel(text, lines: 0), hosted = HostedView(OpticalScroll(words, cap: 120), width: 200, fills: false)
+            defer { hosted.close() }
+            return hosted.views(OpticalScroll.self)[0].frame.height
         }
         #expect(height(1) < 30 && height(3) > height(1) && height(3) < 120)
         #expect(height(200) == 120)

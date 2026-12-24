@@ -51,8 +51,8 @@ final class ServersPanel: PanelPane {
     }
 
     let asks = Asks()
-    let add: AppKitAddServerView
-    let thisMac: AppKitThisMacView
+    let add: AddServerView
+    let thisMac: ThisMacView
     let growSize = OpticalField("200", id: ID.panelHostsGrowSize, label: "New size in GiB", face: .mono, compact: true)
     private let header = PanelHead(Copy.hostsTitle, closeID: ID.panelHostsClose, back: (Copy.back, ID.panelHostsBack))
     private let pages = Stack.column(spacing: 0)
@@ -60,8 +60,8 @@ final class ServersPanel: PanelPane {
     private let growRow: NSView
 
     init(_ model: ShellModel) {
-        add = AppKitAddServerView(model)
-        thisMac = AppKitThisMacView(model)
+        add = AddServerView(model)
+        thisMac = ThisMacView(model)
         growSize.fix(width: 88)
         growRow = Stack.bar([OpticalLabel("New size in GiB", .ink2, size: Plex.Size.small), growSize])
         super.init(model)
@@ -154,7 +154,7 @@ final class ServersPanel: PanelPane {
             rows.append(.row("server.\(host.name)", [row] + (Self.updateTitle(fleet, host.id).map { [updateButton($0, host.name)] } ?? []), spacing: 6))
         }
         var blocks = [PanelBlock.group("rows", rows, spacing: 1, x: 0, y: 0)]
-        if let problem = ServersListView.problem(fleet.registryError, path: Self.listPath) {
+        if let problem = ServersPanel.problem(fleet.registryError, path: Self.listPath) {
             blocks.append(.group("problem", [.note(.attention, problem.text, detail: problem.fix)], x: 5, y: 0))
         }
         if let feedback = shell.serversFeedback {
@@ -162,7 +162,7 @@ final class ServersPanel: PanelPane {
                 .note(.ok, feedback), .button(symbol: "xmark", .subtle, label: "Dismiss", tip: "Dismiss") { shell.serversFeedback = nil },
             ])], x: 5, y: 0))
         }
-        if ServersListView.saysNoServer(fleet) {
+        if ServersPanel.saysNoServer(fleet) {
             blocks.append(PanelBlock("empty") {
                 let label = OpticalLabel(Copy.hostsEmpty, .ink3, lines: 0)
                 label.alignment = .center
@@ -354,5 +354,37 @@ final class ServerRow: RowButton {
         badge.say(paint == nil ? nil : said)
         if let paint { badge.paint = paint }
         setAccessibilityLabel(paint == nil ? name : "\(name), \(said)")
+    }
+}
+
+// MARK: - The list of servers
+
+extension ServersPanel {
+    /// What is wrong with the list of servers itself, `hosts.json` at `path`.
+    struct ListProblem: Equatable {
+        let text: String
+        let fix: String
+    }
+
+    /// What `error` keeps from being read or saved, and what the person can do about it.
+    static func problem(_ error: HostRegistryError?, path: String) -> ListProblem? {
+        guard let error else { return nil }
+        let said = error.errorDescription ?? ""
+        let why = said.hasSuffix(".") ? String(said.dropLast()) : said
+        if case .unreadable = error {
+            return ListProblem(
+                text: DesignCopy.Onboarding.listUnread,
+                fix: CopyTemplate.fill(DesignCopy.Onboarding.listUnreadFix, ["why": why, "path": path]))
+        }
+        return ListProblem(
+            text: DesignCopy.Onboarding.listUnsaved,
+            fix: CopyTemplate.fill(
+                DesignCopy.Onboarding.listUnsavedFix, ["why": why, "folder": (path as NSString).deletingLastPathComponent]))
+    }
+
+    /// Whether the list is empty because no server was added: one that cannot be read may name some.
+    static func saysNoServer(_ fleet: FleetStore) -> Bool {
+        if case .unreadable = fleet.registryError { return false }
+        return fleet.remoteHosts.isEmpty
     }
 }

@@ -18,7 +18,9 @@ final class TrafficLens: WorkspaceLens {
     /// Whether the panels of the extensions stand over the calls: they fold the whole record as it is now.
     @ObservationIgnored private var showsPanels = false
 
-    private struct PageKey: Equatable { let span: SpanLinesKey, whole: SpanWholeness, search: String, names: [String] }
+    private struct PageKey: Equatable {
+        let span: SpanLinesKey, whole: SpanWholeness, damage: RecordDamage, search: String, names: [String]
+    }
 
     init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
         panels = ExtensionStrip(store: store, computer: computer)
@@ -45,9 +47,12 @@ final class TrafficLens: WorkspaceLens {
             if let call = TrafficConversation.request(holding: line, in: calls) { (picked, reveals) = (RowID(call.id), true) }
         }
         rows = pages.page(for: PageKey(
-            span: key, whole: whole, search: filter.search, names: calls.map { store.recordName($0.computerScope) }
+            span: key, whole: whole, damage: scene.damage, search: filter.search, names: calls.map { store.recordName($0.computerScope) }
         )) {
-            TrafficConversation.filter(calls, query: filter.search).flatMap { [heading($0, whole)] + $0.requests.map(Self.row) }
+            TrafficConversation.filter(calls, query: filter.search).flatMap { talk in
+                let calls = talk.requests.map { Self.row($0, damaged: scene.damage.covers(anyOf: $0.restsOn)) }
+                return [heading(talk, whole, damaged: calls.contains(where: \.row.damaged))] + calls
+            }
         }
         count = requests.count
         showsPanels = scene.scope.isLive
@@ -57,19 +62,20 @@ final class TrafficLens: WorkspaceLens {
             filtered: LensEmptyText.traffic(filtered: true), isFiltered: !calls.isEmpty)
     }
 
-    private func heading(_ call: TrafficConversation, _ whole: SpanWholeness) -> (id: RowID, row: RowContent) {
+    private func heading(_ call: TrafficConversation, _ whole: SpanWholeness, damaged: Bool) -> (id: RowID, row: RowContent) {
         let words = call.header(
             count: whole.count(call.requests.count, one: "request", many: "requests"), computer: store.recordName(call.computerScope))
         let lack = SpanWholenessBadge.of(whole).map { " · \($0.text)" } ?? ""
-        return (RowID("conversation \(call.id)"), .section(call.isNamed ? "Conversation" : "Conversation —", detail: words.text + lack))
+        return (RowID("conversation \(call.id)"), .section(call.isNamed ? "Conversation" : "Conversation —", detail: words.text + lack + (damaged ? " · damaged" : "")))
     }
 
-    private static func row(_ call: TrafficRequestEntry) -> (id: RowID, row: RowContent) {
+    private static func row(_ call: TrafficRequestEntry, damaged: Bool) -> (id: RowID, row: RowContent) {
         var text: [RowContent.Run] = [.init(text: call.replyText, tone: call.repLine == nil ? .ink3 : .ink)]
         if let unread = call.unread { text.append(.init(text: " · \(unread)", tone: .carmine, medium: true)) }
         text.append(.init(text: " · \(call.toolCallsText)", tone: .ink3))
         let time = call.reqLine.map { WorkbenchFormat.clock(ns: $0.line.timeNs) }
         return (RowID(call.id), RowContent(
+            damaged: damaged,
             cells: [
                 .init(text: "request \(call.requestText)", width: 110, mono: false),
                 .init(text: time ?? "—", width: 94, tone: time == nil ? .ink3 : .ink2),
@@ -92,7 +98,8 @@ final class TrafficLens: WorkspaceLens {
         }
         func missing(_ words: String) -> InspectorBlock { .fields([.init(name: "line", value: words, tone: .ink2, mono: false)]) }
 
-        var blocks: [InspectorBlock] = [.head("Request \(call.requestText)", detail: call.conversation), .section("Request side")]
+        var blocks: [InspectorBlock] = [.head("Request \(call.requestText)", detail: call.conversation)]
+            + broken(call.restsOn) + [.section("Request side")]
         blocks.append(call.reqLine.map { asked in
             let f = asked.line.fields
             return .fields([
@@ -132,6 +139,7 @@ final class TrafficLens: WorkspaceLens {
         let took = side == "reply" ? f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value : nil
         return .init(
             id: RowID(tool.id), lead: WorkbenchFormat.number(tool.id.seq), text: words,
-            trail: took.map(WorkbenchFormat.durationMs) ?? WorkbenchFormat.clock(ns: tool.line.timeNs))
+            trail: took.map(WorkbenchFormat.durationMs) ?? WorkbenchFormat.clock(ns: tool.line.timeNs),
+            tone: tool.kind != .opinion && WorkspaceRecordText.isAlert(tool.line) ? .carmine : .ink)
     }
 }

@@ -105,6 +105,8 @@ final class LoopbackStub: @unchecked Sendable {
     private var stopped = false
     private let proxy: PreviewProxyRules?
     private let page: String
+    /// What it answers a request for `/worker.js` with, as a script; nil answers it with `page`.
+    private let worker: String?
     /// Nothing listens on the computer's port: the proxy closes the tunnel with no byte.
     private let noListener: Bool
     private let connectStatus: String
@@ -125,11 +127,13 @@ final class LoopbackStub: @unchecked Sendable {
     /// `connectStatus` answers a `CONNECT` the rules let through, which opens a tunnel only when it is
     /// 200; `status` answers a request they let through.
     init(
-        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", noListener: Bool = false,
+        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", worker: String? = nil,
+        noListener: Bool = false,
         connectStatus: String = "200 Connection established", status: String = "200 OK"
     ) throws {
         self.proxy = proxy
         self.page = page
+        self.worker = worker
         self.noListener = noListener
         self.connectStatus = connectStatus
         self.status = status
@@ -241,6 +245,9 @@ final class LoopbackStub: @unchecked Sendable {
                 guard write(c, Data("HTTP/1.1 \(connectStatus)\r\n\r\n".utf8)), !noListener else { return }
                 tunnel = guest
             case .page:
+                if let worker, head[0].hasPrefix("GET /worker.js ") {
+                    return end(c, status: status, body: Data(worker.utf8), type: "text/javascript")
+                }
                 return end(c, status: status, body: Data(page.utf8))
             case .refused(let status):
                 return end(c, status: status, body: Data())
@@ -251,8 +258,8 @@ final class LoopbackStub: @unchecked Sendable {
     /// The helper's own words for it (`asks_key` in `managed_ports.zig`).
     private static let asksKey = "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Ravine preview\""
 
-    private func end(_ c: Int32, status: String, body: Data) {
-        let reply = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    private func end(_ c: Int32, status: String, body: Data, type: String = "text/html") {
+        let reply = "HTTP/1.1 \(status)\r\nContent-Type: \(type); charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
         _ = write(c, Data(reply.utf8) + body)
     }
 
@@ -338,8 +345,8 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     }
 
     func cleanUp(_ view: WKWebView, rules: String, history: String) async {
+        // Its content rules stay, as those of a preview that closes do.
         view.stopLoading()
-        view.configuration.userContentController.removeAllContentRuleLists()
         try? await WKContentRuleListStore.default()?.removeContentRuleList(forIdentifier: rules)
         let id = PortPreview.dataStoreID(history: history, computer: Self.computer)
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
@@ -570,6 +577,42 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
     }
 
+    /// WebKit holds the service workers of a computer's preview to the content rules of the one opened before,
+    /// also once that one is closed: opened again, its worker still reaches nothing of the Mac's loopback.
+    @Test func aServiceWorkerOfAPreviewOpenedAgainReachesNothingOfTheMac() async throws {
+        let port = UInt16(49_152)
+        let mac = try LoopbackStub(page: "went around the proxy")
+        let proxy = try LoopbackStub(
+            proxy: Self.rules([3000: port]), page: "<!doctype html><body>p</body>",
+            worker: """
+            self.onmessage = (e) => e.waitUntil(
+              fetch("http://127.0.0.1:\(mac.port)/", { mode: "no-cors" })
+                .then(() => "reached", () => "blocked").then((said) => e.ports[0].postMessage(said)));
+            """)
+        defer { mac.stop(); proxy.stop() }
+        let history = Self.history()
+        for opening in 1...2 {
+            let (window, _) = try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile)
+            window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+            try await until("the page of opening \(opening)") { window.showsPage }
+            let view = try #require(window.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+            let said = try await view.callAsyncJavaScript(
+                """
+                const made = await navigator.serviceWorker.register("/worker.js");
+                const worker = made.installing || made.waiting || made.active;
+                return await new Promise((done) => {
+                  const line = new MessageChannel();
+                  line.port1.onmessage = (e) => done(e.data);
+                  worker.postMessage("go", [line.port2]);
+                });
+                """, arguments: [:], in: nil, contentWorld: .page) as? String
+            #expect(said == "blocked", "opening \(opening)")
+            window.closeWindow()
+        }
+        #expect(mac.connections == 0, "a service worker went around the proxy")
+        await cleanUp(try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile).0, history: history)
+    }
+
     /// WebKit could not compile the content rules once, as on a full disk: asked for again, the same
     /// window compiles them anew and loads, and no longer says that it did not.
     @Test func aPreviewWhoseRulesFailedOnceLoadsWhenAskedAgain() async throws {
@@ -707,43 +750,37 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
 @MainActor
 @Suite(.serialized) struct WindowPlacementTests {
     /// The Settings window comes to the main window's screen each time it opens, and stays where
-    /// its owner puts it while it is open. Seen only on a Mac with two screens.
-    @Test(.enabled(if: NSScreen.screens.count > 1)) func settingsOpenOnTheMainWindowsScreen() throws {
-        let screens = NSScreen.screens
-        func window(on screen: NSScreen) -> NSWindow {
-            let visible = screen.visibleFrame
-            let window = NSWindow(
-                contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360),
-                styleMask: [.borderless], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            return window
-        }
-        let main = window(on: screens[1])
-        let settings = window(on: screens[0])
+    /// its owner puts it while it is open.
+    @Test func settingsOpenOverTheMainWindow() throws {
+        let defaults = try #require(UserDefaults(suiteName: "placement-\(UUID().uuidString)"))
+        let settings = SettingsWindow(defaults: defaults) { _ in }, window = settings.fill()
         let previous = RavineMainWindow.current
-        RavineMainWindow.current = main
         defer {
             RavineMainWindow.current = previous
-            main.close()
-            settings.close()
+            window.close()
         }
-        settings.contentView?.addSubview(OpensOnMainWindowsScreen.AnchorView())
-        let center = NotificationCenter.default
-        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
-        #expect(settings.screen == screens[1])
-
-        // Moved by its owner while open, it stays when it gets the keyboard again.
-        settings.setFrameOrigin(screens[0].visibleFrame.origin)
-        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
-        #expect(settings.screen == screens[0])
-
-        // Closed and opened again while another app has the keyboard, it comes back to the main
-        // window's screen.
-        center.post(name: NSWindow.willCloseNotification, object: settings)
-        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: settings)
-        #expect(settings.screen == screens[1])
+        window.alphaValue = 0
+        for screen in NSScreen.screens {
+            let visible = screen.visibleFrame
+            let main = NSWindow(
+                contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360), styleMask: [.borderless],
+                backing: .buffered, defer: false)
+            main.isReleasedWhenClosed = false
+            main.alphaValue = 0
+            main.orderFrontRegardless()
+            defer { main.close() }
+            RavineMainWindow.current = main
+            // Wherever it was last, it opens over the main window.
+            settings.fill().setFrameOrigin(NSScreen.screens[0].visibleFrame.origin)
+            settings.show()
+            #expect(window.screen == screen)
+            #expect(window.frame == RavineMainWindow.frame(of: window.frame.size, over: main.frame, in: visible))
+            // Moved by its owner while open, it stays when it is asked for again.
+            window.setFrameOrigin(visible.origin)
+            settings.show()
+            #expect(window.frame.origin == visible.origin)
+            window.close()
+        }
     }
 
     /// Two screens side by side, the second left of the first and without a menu bar.

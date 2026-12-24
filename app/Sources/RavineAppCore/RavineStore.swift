@@ -1541,7 +1541,7 @@ public final class RavineStore {
     }
 
     /// The nearest fork ancestor of `computer` (present or dropped) whose record has a confirmed
-    /// integrity failure, if any. Accesses each ancestor's `@Observable` feed so SwiftUI updates
+    /// integrity failure, if any. Accesses each ancestor's `@Observable` feed so the views update
     /// when damage is discovered or cleared.
     public func damagedAncestor(of computer: UInt64) -> (computer: UInt64, pin: VerifyPin)? {
         for ancestor in forkAncestors(of: computer) {
@@ -2689,7 +2689,7 @@ public final class RavineStore {
         }
     }
 
-    /// Moves the tabs at `offsets` to before `toOffset`, as SwiftUI's `onMove` asks.
+    /// Moves the tabs at `offsets` to before `toOffset`, counted before any is moved.
     public func movePeerTab(fromOffsets offsets: IndexSet, toOffset: Int) {
         let valid = offsets.filter { $0 >= 0 && $0 < peerTabOrder.count }
         guard !valid.isEmpty else { return }

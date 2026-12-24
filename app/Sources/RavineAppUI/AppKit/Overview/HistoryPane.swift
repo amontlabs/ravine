@@ -23,8 +23,8 @@ final class HistoryPane: Pane, NSTableViewDataSource, NSTableViewDelegate {
     var switchWidth: CGFloat = 0 { didSet { if switchWidth != oldValue { fold() } } }
 
     let table = HistoryTable()
-    let search = OpticalField("Filter by kind, computer or text", id: "ravine.overview.history.search", compact: true, symbol: "magnifyingglass").leavingOnEscape()
-    let filter = OpticalButton("Filter", symbol: "line.3.horizontal.decrease", style: .subtle, compact: true, id: "ravine.overview.history.filter")
+    let search = OpticalField("Filter by kind, computer or text", id: RavineAccessibilityID.overviewHistorySearch, compact: true, symbol: "magnifyingglass").leavingOnEscape()
+    let filter = OpticalButton("Filter", symbol: "line.3.horizontal.decrease", style: .subtle, compact: true, id: RavineAccessibilityID.overviewHistoryFilter)
     let pills = Stack.row(spacing: 4)
     let partial = OpticalBadge("May be incomplete", .attention, face: .sans)
     let damaged = OpticalBadge("Record damaged", .alert, face: .sans, dot: true)
@@ -42,7 +42,7 @@ final class HistoryPane: Pane, NSTableViewDataSource, NSTableViewDelegate {
     private let bar = Pane()
     private lazy var scroll = OpticalScroll(over: table)
     private let folds = [("chevron.down", "Fold History"), ("chevron.right", "Show History")].map { symbol, label in
-        OpticalButton(symbol: symbol, style: .subtle, compact: true, id: "ravine.overview.history.fold", label: label)
+        OpticalButton(symbol: symbol, style: .subtle, compact: true, id: RavineAccessibilityID.overviewHistoryFold, label: label)
     }
     private let title = OpticalLabel("History", weight: .semibold).holding()
     private let count = OpticalLabel("", .ink3, face: .mono, size: 12).holding()
@@ -91,7 +91,7 @@ final class HistoryPane: Pane, NSTableViewDataSource, NSTableViewDelegate {
         table.target = self
         table.doubleAction = #selector(openClicked)
         table.setAccessibilityLabel("History")
-        table.setAccessibilityIdentifier("ravine.overview.history")
+        table.setAccessibilityIdentifier(RavineAccessibilityID.overviewHistory)
         addSubview(scroll)
         addSubview(bar)
 

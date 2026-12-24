@@ -1,8 +1,6 @@
-import Darwin
 import Foundation
 import RavineAppCore
 import RavineClient
-import SwiftUI
 
 /// The eight line kinds in the workbench Kinds menu (`design/copy.json`).
 enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
@@ -110,24 +108,6 @@ struct LensCounts: Equatable, Sendable {
     var traffic: Int = 0
 }
 
-/// Keyboard row-navigation event routed from `ComputerWorkspaceView` to Diff, Network, and Traffic.
-struct LensStepEvent: Equatable, Sendable {
-    enum Action: Equatable, Sendable {
-        case step(Int)
-        case newest
-    }
-
-    let id: UUID
-    let lens: ComputerLens
-    let action: Action
-
-    init(id: UUID = UUID(), lens: ComputerLens, action: Action) {
-        self.id = id
-        self.lens = lens
-        self.action = action
-    }
-}
-
 /// The calendar day of the last moment given, in the time zone of the Mac. Its bounds are kept, so the
 /// calendar is asked once a day and not once a line.
 struct WorkbenchDay {
@@ -197,14 +177,6 @@ enum WorkbenchFormat {
 
     static func durationMs(_ ms: UInt64) -> String {
         ms < 1_000 ? "\(ms) ms" : String(format: "%.1f s", Double(ms) / 1_000)
-    }
-
-    static func gapPrefixed(_ text: String, count: Int, hasGap: Bool) -> String {
-        (hasGap && count > 0) ? "≥\(text)" : text
-    }
-
-    static func gapPrefixed(_ value: UInt64, hasGap: Bool) -> String {
-        gapPrefixed(number(value), count: value > 0 ? 1 : 0, hasGap: hasGap)
     }
 
     private static func localParts(ns: Int64) -> (tm: Darwin.tm, ms: Int) {
@@ -491,207 +463,4 @@ enum LensEmptyText {
     static func diff(filtered: Bool) -> String { filtered ? "No files match" : "No changes on disk" }
     static func network(filtered: Bool) -> String { filtered ? "No hosts match" : "No host reached" }
     static func traffic(filtered: Bool) -> String { filtered ? "No calls match" : "No calls recorded" }
-}
-
-// MARK: - A list that follows its selection
-
-/// A row a list brings into view: the one a key moved to, or that another lens asked for. A click asks for
-/// none, since its row is in view. Each has its own `id`, so the same row can be asked for again.
-struct RowReveal<Row: Hashable>: Equatable {
-    let id = UUID()
-    let row: Row
-    /// The row above, brought into view first: a header that stays at the top of the list covers the row under it.
-    var above: Row?
-
-    /// The reveal of `row` among `rows`, in the order they are shown.
-    init(_ row: Row, among rows: [Row] = []) {
-        self.row = row
-        above = rows.firstIndex(of: row).flatMap { $0 > 0 ? rows[$0 - 1] : nil }
-    }
-}
-
-/// Scrolls the list in `content` as little as it takes to show the row asked for, at once when the list
-/// comes after the request.
-struct RevealingList<Row: Hashable, Content: View>: View {
-    let reveal: RowReveal<Row>?
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            content.onChange(of: reveal, initial: true) { _, reveal in
-                guard let reveal else { return }
-                if let above = reveal.above { proxy.scrollTo(above) }
-                proxy.scrollTo(reveal.row)
-            }
-        }
-    }
-}
-
-// MARK: - Shared Workbench Inspector Primitives
-
-/// Shared 340pt sliding Inspector shell (`e1` surface, 36pt header with bottom hairline and close
-/// button, hard-top-edge scroll body, and empty placeholder) used across Record, Diff, Network, and Traffic.
-struct WorkbenchInspectorShell<Header: View, Content: View>: View {
-    let hasSelection: Bool
-    var emptyText: String = "Nothing selected"
-    let onClose: @MainActor () -> Void
-    @ViewBuilder var header: Header
-    @ViewBuilder var content: Content
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if hasSelection {
-                    header
-                } else {
-                    Text("Inspector")
-                        .font(.ravine(.body, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                }
-                Spacer(minLength: 8)
-                IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
-            }
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
-            .frame(height: Metrics.lensbarHeight)
-            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if hasSelection {
-                        content
-                    } else {
-                        Text(emptyText)
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink3)
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .workspaceHardScrollTop()
-        }
-        .background(palette.e1, ignoresSafeAreaEdges: [])
-        .accessibilityElement(children: .contain)
-    }
-}
-
-/// Shared 86pt-label key-value row and grid used across all 4 lens inspectors.
-struct WorkbenchKeyValueRow<Value: View>: View {
-    let key: String
-    @ViewBuilder var value: Value
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(key)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink3)
-                .frame(width: 86, alignment: .leading)
-                .lineLimit(1)
-            value
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-struct WorkbenchKeyValueGrid: View {
-    struct Item {
-        let key: String
-        let value: String
-        var isAlert: Bool = false
-        var isSans: Bool = false
-        var help: String? = nil
-    }
-
-    let items: [Item]
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, row in
-                WorkbenchKeyValueRow(key: row.key) {
-                    let text = Text(row.value)
-                        .font(row.isSans ? .ravine(.small) : .ravineMono(.small))
-                        .foregroundStyle(row.isAlert ? palette.carmine : palette.ink)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let help = row.help {
-                        text.help(help)
-                    } else {
-                        text
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Clickable 26pt row shared by Record, Diff, Network, and Traffic inspectors (`.lk`).
-struct WorkbenchInspectorLinkRow<Leading: View>: View {
-    let seq: UInt64
-    let text: String
-    var textColor: Color? = nil
-    let trailing: String
-    var isCurrent: Bool = false
-    let action: @MainActor () -> Void
-    @ViewBuilder var leading: Leading
-
-    @State private var hovering = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                leading
-                Text(WorkbenchFormat.number(seq))
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink3)
-                    .frame(width: 52, alignment: .trailing)
-                Text(text)
-                    .font(.ravine(.small))
-                    .foregroundStyle(textColor ?? palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                Text(trailing)
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .background {
-                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-                    .fill(isCurrent || hovering ? palette.e3 : .clear)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, -6)
-        .onHover { hovering = $0 }
-    }
-}
-
-extension WorkbenchInspectorLinkRow where Leading == EmptyView {
-    init(
-        seq: UInt64,
-        text: String,
-        textColor: Color? = nil,
-        trailing: String,
-        isCurrent: Bool = false,
-        action: @escaping @MainActor () -> Void
-    ) {
-        self.init(
-            seq: seq, text: text, textColor: textColor, trailing: trailing,
-            isCurrent: isCurrent, action: action
-        ) { EmptyView() }
-    }
 }

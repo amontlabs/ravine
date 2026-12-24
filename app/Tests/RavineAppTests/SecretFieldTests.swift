@@ -34,7 +34,7 @@ import Testing
         let other = RavineError.failed(.logDamaged, message: "")
         #expect(h.store.readText(other) == other.userMessage)
 
-        let hosted = HostedView(SecretsDockContent(store: h.store, shell: ShellState(), host: .overview), width: 360, height: 700)
+        let hosted = HostedView(SecretsDock(store: h.store, shell: ShellState(), host: .overview), width: 360, height: 700)
         let named = await hosted.settle { hosted.reads(one) }
         #expect(named)
         #expect(!hosted.reads("the value of stripe"))
@@ -52,22 +52,20 @@ import Testing
 
     /// Pastes `texts` one after the other and gives the value the field then holds.
     private func pasted(_ texts: String...) async throws -> (value: String?, refused: Bool) {
-        let handle = SecretInputHandle()
-        let hosted = HostedView(SecureSecretField(handle: handle, placeholder: "value"))
+        let field = SecretField(placeholder: "value")
+        let hosted = HostedView(field, fills: false)
         defer { hosted.close() }
-        await hosted.settle { hosted.field() != nil }
-        let field = try #require(hosted.field())
         let editor = try #require(hosted.edit(field))
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         for text in texts {
             board.clearContents()
             board.setString(text, forType: .string)
-            #expect(editor.readSelection(from: board, type: .string) || handle.refusesLines)
+            #expect(editor.readSelection(from: board, type: .string) || field.refusesLines)
         }
-        let refused = handle.refusesLines
-        #expect(handle.isEmpty == (handle.characterCount == 0))
-        guard let bytes = handle.takeSecretBytesAndClear() else { return (nil, refused) }
+        let refused = field.refusesLines
+        #expect(field.isEmpty == editor.string.isEmpty)
+        guard let bytes = field.takeSecretBytesAndClear() else { return (nil, refused) }
         defer { bytes.wipe() }
         return (String(decoding: bytes.withMutableBytes { Array($0) }, as: UTF8.self), refused)
     }

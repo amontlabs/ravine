@@ -103,7 +103,7 @@ private final class SwitchWords: Pane {
 
 /// The import panel of a computer: what to copy, where it lands in the computer's home, and the three
 /// switches. It closes once the import is sent; the computer's import line then tells the rest.
-final class AppKitImportPanel: FollowingPane {
+final class ImportPanel: FollowingPane {
     private typealias Copy = DesignCopy.Imports
     static let width: CGFloat = 380
 

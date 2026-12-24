@@ -4,7 +4,7 @@ import RavineClient
 
 /// What this Mac offers to reach its computers from a terminal: one `Include` line in `~/.ssh/config`,
 /// and the `ravine` command on the `PATH`. Each says how it stands, and what its button changes.
-final class AppKitThisMacView: PanelPane {
+final class ThisMacView: PanelPane {
     private typealias Copy = DesignCopy.Onboarding
     private typealias ID = RavineAccessibilityID
     private let page = ServersPage()
@@ -40,7 +40,7 @@ final class AppKitThisMacView: PanelPane {
         } else {
             blocks = offer(fleet, id: ID.panelHostsEnableSsh)
         }
-        if let error = SshEnableSection.inlineErrorMessage(for: include) { blocks.append(.note(.attention, error)) }
+        if let error = ThisMacView.inlineErrorMessage(for: include) { blocks.append(.note(.attention, error)) }
         return blocks
     }
 
@@ -74,5 +74,25 @@ final class AppKitThisMacView: PanelPane {
         }
         if let error = fleet.localSetupError { blocks.append(.note(.attention, error)) }
         return blocks
+    }
+}
+
+// MARK: - Its words
+
+extension ThisMacView {
+    static func inlineErrorMessage(for include: LocalSshIncludeState) -> String? {
+        guard let err = include.error, !err.isEmpty, err != "symlink" else { return nil }
+        switch err {
+        case "not_regular": return "~/.ssh/config is not a regular file."
+        case "not_yours": return "~/.ssh/config is owned by another user."
+        case "writable_by_others": return "~/.ssh/config is writable by others."
+        case "too_large": return "~/.ssh/config is too large to edit."
+        case "busy": return "~/.ssh/config is busy. Try again."
+        case "alias_collision": return "A Host line in ~/.ssh/config collides with a Ravine computer."
+        case "read_failed": return "Could not read ~/.ssh/config."
+        case "write_failed": return "Could not write ~/.ssh/config."
+        case "bad_path", "name_too_long": return "SSH config path is not usable."
+        default: return err
+        }
     }
 }

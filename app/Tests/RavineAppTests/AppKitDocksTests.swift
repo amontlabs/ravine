@@ -402,7 +402,9 @@ extension Harness {
         #expect(h.store.projection?.rules.count == 1, "nothing is sent before it is confirmed")
         try s.press("service.11434.all.confirm")
         let all = try #require(s.view("service.11434.all") as? DockChoice)
-        try await s.shows("all calls") { all.isOn && s.view("service.11434.addRule") == nil }
+        let only = try #require(s.view("service.11434.rules") as? DockChoice)
+        // The rule is in the engine's state before the answer to it comes, and until then the choice is busy.
+        try await s.shows("all calls") { all.isOn && s.view("service.11434.addRule") == nil && only.takesPresses }
         try s.press("service.11434.rules")
         try await s.shows("only its rules") { !all.isOn && s.view("service.11434.addRule") != nil }
         #expect(h.store.projection?.rules.count == 1)
@@ -739,7 +741,8 @@ extension Harness {
         s.draw()
         h.engine.autoFinish = true
         try s.press("Attach")
-        try await s.shows("the attachment") { s.button("Detach") != nil && s.reads("GITHUB_TOKEN") }
+        // The attachment is in the engine's state before the answer to it comes, and until then its line is busy.
+        try await s.shows("the attachment") { s.button("Detach")?.takesPresses == true && s.reads("GITHUB_TOKEN") }
         let row = try #require(h.store.projection?.computer(c))
         #expect(row.hosts == ["api.github.com"] && row.readHosts.isEmpty, "only what was ticked is turned on")
 

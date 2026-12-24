@@ -84,15 +84,25 @@ import Testing
     // MARK: Steps
 
     /// Return in the filter field goes to the list: its newest line when none is selected.
-    @Test func goingToTheListSelectsItsNewestLine() async throws {
+    @MainActor @Test func goingToTheListSelectsItsNewestLine() async throws {
         let model = try await Self.model([Self.line(1), Self.line(2, ["host": "b.example"])])
-        let newest = RecordLineID(scope: .computer(1), seq: 2), older = RecordLineID(scope: .computer(1), seq: 1)
-        #expect(model.line(from: nil, by: 0) == newest)
-        #expect(model.line(from: older, by: 0) == older)
-        #expect(model.line(from: nil, by: 1) == newest)
-        #expect(model.line(from: newest, by: 1) == older)
-        #expect(model.line(from: older, by: 1) == nil)
-        #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
+        let table = RowTable(label: "Record"), hosted = HostedView(table, width: 600, height: 200)
+        defer { hosted.close() }
+        table.show(RecordPage(model, RecordDamage(), 0))
+        hosted.draw()
+        let newest = RowID(RecordLineID(scope: .computer(1), seq: 2)), older = RowID(RecordLineID(scope: .computer(1), seq: 1))
+        table.move(.newest)
+        #expect(table.selection == newest)
+        table.move(.down)
+        #expect(table.selection == older)
+        table.move(.down)
+        #expect(table.selection == older, "there is none under it")
+        table.select(nil)
+        table.move(.down)
+        #expect(table.selection == newest, "a step with none selected starts at the first row in view")
+        table.show(RecordPage(try await Self.model([]), RecordDamage(), 1))
+        table.move(.newest)
+        #expect(table.selection == nil)
     }
 
     // MARK: Ports
@@ -247,8 +257,8 @@ import Testing
         }
         let entry = NetworkHostTally.of([ended(1, why), ended(2, why), ended(3, "outbound-denied")]).first
         #expect(entry?.refused == 1 && entry?.reaches == 0 && entry?.lines.count == 3)
-        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(1, why))).hasPrefix("Did not reach db.example.com: "))
-        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(3, "outbound-denied"))) == "db.example.com refused")
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(ended(1, why))).plainText.hasPrefix("Did not reach db.example.com: "))
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(ended(3, "outbound-denied"))).plainText == "db.example.com refused")
         let profile = StratumProfile(log: RecordLog(lines: [ended(1, why), ended(3, "outbound-denied")]), nowNs: 4_000_000_000)
         #expect(profile.refusedCount == 1 && profile.hostCount == 0)
         let seen = BoundarySeenHost.build(lists: nil, lines: [ended(1, why)], allowed: [])
@@ -321,6 +331,6 @@ import Testing
         #expect(entries.map(\.host) == ["10.0.0.5:22"])
         #expect(entries.first?.refused == 1)
         let line = PresentedRecordLine(Self.line(1, ["id": 1, "host": "", "address": "10.0.0.5:22", "way": "refused", "why": "no-route", "denied": true]))
-        #expect(WorkbenchRecordFormatter.plainText(line).contains("10.0.0.5:22"))
+        #expect(RecorderModel.DisplayRow(line).plainText.contains("10.0.0.5:22"))
     }
 }

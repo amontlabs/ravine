@@ -1,7 +1,6 @@
 import AppKit
 import CoreText
 import Synchronization
-import SwiftUI
 
 /// The app's typefaces: IBM Plex Sans and IBM Plex Mono, bundled with the app under the SIL Open
 /// Font License (`Resources/Fonts/OFL.txt`) and registered for this process only. The families
@@ -33,17 +32,6 @@ enum RavineFonts {
     static func monoNSFont(size: CGFloat, weight: NSFont.Weight = .regular, italic: Bool = false) -> NSFont {
         let font = font(families: DesignTokens.Fonts.monoFamilies, size: size, weight: weight, mono: true)
         return italic ? slanted(font) : font
-    }
-
-    /// SwiftUI's `.italic()` finds nothing to switch to in a family bundled without an italic,
-    /// as Plex is here, and leaves the text upright. Text that must lean, such as a report's,
-    /// asks for `italic: true` instead.
-    static func font(size: CGFloat, weight: Font.Weight = .regular, italic: Bool = false) -> Font {
-        Font(nsFont(size: size, weight: NSFont.Weight(weight), italic: italic) as CTFont)
-    }
-
-    static func monoFont(size: CGFloat, weight: Font.Weight = .regular, italic: Bool = false) -> Font {
-        Font(monoNSFont(size: size, weight: NSFont.Weight(weight), italic: italic) as CTFont)
     }
 
     /// The italic face of `font` when its family has one, or `font` sheared by `obliqueness`.
@@ -157,22 +145,5 @@ enum RavineFonts {
             }
         }
         return nil
-    }
-}
-
-extension NSFont.Weight {
-    /// The AppKit weight of a SwiftUI weight.
-    init(_ weight: Font.Weight) {
-        switch weight {
-        case .ultraLight: self = .ultraLight
-        case .thin: self = .thin
-        case .light: self = .light
-        case .medium: self = .medium
-        case .semibold: self = .semibold
-        case .bold: self = .bold
-        case .heavy: self = .heavy
-        case .black: self = .black
-        default: self = .regular
-        }
     }
 }

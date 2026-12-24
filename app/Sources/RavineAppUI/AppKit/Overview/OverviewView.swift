@@ -9,7 +9,7 @@ final class OverviewView: Pane {
     let history: HistoryPane
     let modes: OpticalSegments<OverviewMode>
     let divider = OverviewDivider()
-    let newComputer = OpticalButton("New computer", symbol: "plus", style: .primary, id: "ravine.overview.newComputer")
+    let newComputer = OpticalButton("New computer", symbol: "plus", style: .primary, id: RavineAccessibilityID.overviewNewComputer)
     /// What the timeline says of the checkpoints picked with Shift.
     let note = OpticalLabel("", .ink2, size: Plex.Size.small)
     var cards: [OverviewCard] { column.arrangedSubviews.compactMap { $0 as? OverviewCard } }
@@ -40,7 +40,7 @@ final class OverviewView: Pane {
         self.defaults = defaults
         history = HistoryPane(store: store, shell: shell)
         modes = OpticalSegments(
-            OverviewMode.allCases, active: store.overviewMode, label: "Overview shows", id: "ravine.overview.mode", compact: true,
+            OverviewMode.allCases, active: store.overviewMode, label: "Overview shows", id: RavineAccessibilityID.overviewMode, compact: true,
             title: \.title) { store.overviewMode = $0 }
         super.init(background: .e1)
         frame.size = NSSize(width: 1260, height: 720)
@@ -319,7 +319,7 @@ final class OverviewCard: Pane {
     /// The card itself, which opens the computer.
     let face = Pressable(label: "", id: nil)
     let more = OpticalButton(symbol: "ellipsis", style: .subtle, compact: true, label: "Actions")
-    let forkName = OpticalField("Fork name", id: "ravine.overview.fork.name", label: "New computer name", compact: true)
+    let forkName = OpticalField("Fork name", id: RavineAccessibilityID.overviewForkName, label: "New computer name", compact: true)
     private(set) var marks: [Mark] = []
     /// What the menu offers, each action with the history the card was drawn in.
     private(set) var offers: [MenuSurface.Item] = []
@@ -425,7 +425,7 @@ final class OverviewCard: Pane {
                 pulseToken: feed.pulseToken, pulseStratum: feed.pulseStratum, denialToken: feed.denialToken)
         }
         let alerts = OverviewLaneAlerts(summary: summary, held: lane.heldRequestCount, links: lane.waitingLinkCount).alerts
-        let shown = alerts.map { Mark(text: $0.text, tone: $0.tone == .carmine ? .alert : .attention) }
+        let shown = alerts.map { Mark(text: $0.text, tone: $0.tone) }
         // What is wrong with the record or what a program is refused comes first: the last ones give way.
         let state: [Mark] = if store.computerIsHeld(row.id) {
             [Mark(text: store.computerBusyTitle(row), tone: .neutral)]

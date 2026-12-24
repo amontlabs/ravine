@@ -279,7 +279,7 @@ private final class Answer: @unchecked Sendable {
     @Test func newComputerSendsTheSetUpWaitsOnItAndOpensTheComputer() async throws {
         let desk = try await Desk()
         let service = RecipeService(dataDirectory: desk.fleet.folder.path, run: nil)
-        let panel: AppKitNewComputerPanel = try desk.open(.newComputer, AppKitNewComputerPanel.panel(desk.model, recipes: service))
+        let panel: NewComputerPanel = try desk.open(.newComputer, NewComputerPanel.panel(desk.model, recipes: service))
         #expect(desk.overlay.plate?.accessibilityIdentifier() == new && desk.overlay.plate?.frame.width == 400)
         let ids = desk.ids()
         for id in ["close", "nameField", "cancel", "create", "copyIn", "copyIn.choose"] { #expect(ids.contains("\(new).\(id)"), "\(id)") }
@@ -317,10 +317,10 @@ private final class Answer: @unchecked Sendable {
         let recipe = RecipeEntry(
             name: "node-dev", system: "ubuntu-24.04", packages: [RecipeItem(name: "nodejs", version: "22.1")],
             allowedHosts: ["registry.npmjs.org"], requiredSecrets: [])
-        let made = AppKitNewComputerPanel(
+        let made = NewComputerPanel(
             desk.model, recipes: RecipeService(dataDirectory: desk.fleet.folder.path, run: nil),
             catalog: RecipeCatalog(recipes: [recipe], earlierRavine: ["old-one"]))
-        let panel: AppKitNewComputerPanel = try desk.open(
+        let panel: NewComputerPanel = try desk.open(
             .newComputer, OverlayPanel(view: made, focus: made.name.input, title: "New computer", id: new, width: 400))
         #expect(desk.ids().isSuperset(of: ["\(new).hostPicker", "\(new).source", "\(new).copyIn.choose"]))
 
@@ -477,7 +477,7 @@ private final class Answer: @unchecked Sendable {
                 LocalSshIncludeState(local: .first, remote: .first, localConfigPath: "/tmp/none/config", remoteConfigPath: "/tmp/none/remote")
             },
             cliLinkReader: { LocalCliLinkState(status: .linked, linkPath: "/Users/me/.local/bin/ravine") })
-        let page = AppKitThisMacView(ShellModel(fleet: fleet, shell: ShellState()))
+        let page = ThisMacView(ShellModel(fleet: fleet, shell: ShellState()))
         let window = KeyWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 500, height: 500), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = page
@@ -501,7 +501,7 @@ private final class Answer: @unchecked Sendable {
     @Test func extensionsAreListedInspectedAndInstalledInTheHistoryShown() async throws {
         let desk = try await Desk(computers: ["dev"])
         let dev = desk.id("dev"), install = "\(extensions).install"
-        let panel: AppKitExtensionsPanel = try desk.open(.extensions, AppKitExtensionsPanel.panel(desk.model))
+        let panel: ExtensionsPanel = try desk.open(.extensions, ExtensionsPanel.panel(desk.model))
         #expect(desk.overlay.plate?.accessibilityIdentifier() == extensions)
         #expect(desk.ids().isSuperset(of: ["\(extensions).close", "\(extensions).import"]))
         try await desk.shows("the extensions the engine holds") { desk.views(ExtensionCatalogRowView.self).count == 7 }
@@ -537,6 +537,8 @@ private final class Answer: @unchecked Sendable {
 
         // A file that cannot be read says why in the list, and changes nothing.
         panel.chooseFile = { URL(fileURLWithPath: "/nonexistent/ravine-manifest.json") }
+        // Nothing is imported while the new history connects.
+        try await desk.shows("the import") { (desk.view("\(self.extensions).import") as? Pressable)?.takesPresses == true }
         try desk.press("\(extensions).import")
         try await desk.shows("why it was not read") { desk.text().contains(DesignCopy.Extensions.unreadable) }
         try desk.press("\(extensions).close")
@@ -566,7 +568,7 @@ private final class Answer: @unchecked Sendable {
         let computer = try #require(desk.store.projection?.computer(desk.id("dev")))
         let history = desk.store.projection?.history
         var closes = 0
-        let panel = AppKitImportPanel(store: desk.store, computer: computer, history: history) { closes += 1 }
+        let panel = ImportPanel(store: desk.store, computer: computer, history: history) { closes += 1 }
         desk.window.contentView?.center(panel)
         desk.settle()
         #expect(desk.ids().isSuperset(of: [imports, "\(imports).choose", "\(imports).destField", "\(imports).submit"]))
@@ -588,7 +590,7 @@ private final class Answer: @unchecked Sendable {
         #expect(panel.form.choice.dest == "work/site" && panel.submit.isEnabled && !desk.text().contains(DesignCopy.Imports.destAbsolute))
 
         // In another history the same number names another computer: nothing is sent there.
-        let other = AppKitImportPanel(store: desk.store, computer: computer, history: "another-history") {}
+        let other = ImportPanel(store: desk.store, computer: computer, history: "another-history") {}
         other.form.choice.choose("/Users/me/code/site")
         desk.window.contentView?.addSubview(other)
         other.layoutSubtreeIfNeeded()

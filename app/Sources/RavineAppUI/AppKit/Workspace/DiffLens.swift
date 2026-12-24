@@ -106,8 +106,8 @@ final class DiffLens: WorkspaceLens {
             }
             let span = isLive ? WorkspaceScoping.span(store: store, computer: computer, scope: scope, receiptShown: false) : scene.span
             facts.span = span
-            facts.lines = DiffPaneView.changesSeen(in: span.receiptLines)
-            facts.byPath = DiffPaneView.byPath(facts.lines)
+            facts.lines = DiffLens.changesSeen(in: span.receiptLines)
+            facts.byPath = DiffLens.byPath(facts.lines)
             // A restore makes several stretches of one computer.
             var computers: [UInt64] = []
             for id in span.window.ancestors.map(\.computer) where id != computer && computers.last != id { computers.append(id) }
@@ -186,7 +186,7 @@ final class DiffLens: WorkspaceLens {
         var remarks: [LensRemark] = []
         if let pair, let reason = state?.unsupportedReason {
             remarks.append(LensRemark(
-                id: "diff", mark: .symbol("doc.on.doc", .ink3), lead: "#\(pair.from) → #\(pair.to)", text: DiffUnavailableCard.text(reason)))
+                id: "diff", mark: .symbol("doc.on.doc", .ink3), lead: "#\(pair.from) → #\(pair.to)", text: Self.unavailable(reason)))
         } else if pair == nil, rows.count > 0, let blank = noPair(scene) {
             remarks.append(LensRemark(id: "diff", mark: .symbol("info.circle", .ink3), text: blank.text))
         }
@@ -410,5 +410,32 @@ private final class DiffHead: Pane {
         table.setShown(page.count > 0)
         height.constant = CGFloat(min(page.count, Self.shown)) * DesignTokens.Layout.rowHeight
         table.show(page)
+    }
+}
+
+// MARK: - Its words
+
+extension DiffLens {
+    /// The changes of files Ravine saw. What a program inside reports of its own is in the Record lens,
+    /// marked as a report.
+    static func changesSeen(in lines: [RecordLine]) -> [PresentedRecordLine] {
+        lines.filter { $0.kind == .fileChange && $0.is == .fact }.map(PresentedRecordLine.init)
+    }
+
+    /// The changes of each file, newest first: of a file renamed, under both its names. `lines` come
+    /// oldest first.
+    static func byPath(_ lines: [PresentedRecordLine]) -> [FilePath: [PresentedRecordLine]] {
+        var byPath: [FilePath: [PresentedRecordLine]] = [:]
+        for item in lines.reversed() {
+            let files = [item.line.fields["path"], item.line.fields["old_path"]].compactMap { $0?.stringValue }.map(FilePath.init)
+            for file in Set(files) { byPath[file, default: []].append(item) }
+        }
+        return byPath
+    }
+
+    /// Why there is no diff between two checkpoints: the reason the engine gives, or that it has none.
+    nonisolated static func unavailable(_ reason: String?) -> String {
+        let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reason.isEmpty ? "File diffs between checkpoints are not supported by this engine build yet." : reason
     }
 }

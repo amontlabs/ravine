@@ -177,7 +177,7 @@ import Testing
         let (h, c) = try await afterARestore()
         let span = WorkspaceScoping.span(store: h.store, computer: c, scope: .live)
         let counts = WorkspaceLensCountCache().counts(store: h.store, computerId: c, scope: .live, span: span)
-        func tab(_ lens: ComputerLens, _ whole: SpanWholeness) -> String? { WorkspaceLensBar.count(lens, of: counts, whole: whole) }
+        func tab(_ lens: ComputerLens, _ whole: SpanWholeness) -> String? { LensBar.count(lens, of: counts, whole: whole) }
         #expect(tab(.record, SpanWholeness(span)) == "≥\(WorkbenchFormat.number(10_000))")
         #expect(tab(.network, SpanWholeness(span)) == "≥1" && tab(.traffic, SpanWholeness(span)) == "0")
         #expect(tab(.diff, SpanWholeness(span)) == "300")

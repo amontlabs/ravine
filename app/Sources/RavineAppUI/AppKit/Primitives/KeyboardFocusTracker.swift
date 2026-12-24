@@ -69,7 +69,7 @@ final class KeyboardFocusTracker {
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { event in
             // Only plain values leave the event: it is not Sendable.
-            let press = event.type == .keyDown ? KeyRepeat.Press(event) : nil
+            let press = Self.press(of: event)
             return MainActor.assumeIsolated {
                 KeyboardFocusTracker.shared.passes(press, in: press.flatMap { NSApp.window(withWindowNumber: $0.windowNumber) })
             } ? event : nil
@@ -88,11 +88,9 @@ final class KeyboardFocusTracker {
         if navigates != isKeyboardNavigating { isKeyboardNavigating = navigates }
     }
 
-    /// The type of an event and, for a key event only, its key: AppKit raises an exception when it is read on
-    /// a mouse event.
-    nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
-        (event.type, event.type == .keyDown ? event.keyCode : nil)
-    }
+    /// The key of a key event, and nil for any other: AppKit raises an exception when it is read on a mouse
+    /// event.
+    nonisolated static func press(of event: NSEvent) -> KeyRepeat.Press? { event.type == .keyDown ? KeyRepeat.Press(event) : nil }
 
     /// The lens of a digit alone, by the place of its key: the row of digits types signs on AZERTY.
     static func lens(for press: KeyRepeat.Press) -> ComputerLens? {

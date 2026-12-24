@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 @testable import RavineAppCore
 import Testing
 
@@ -30,6 +30,7 @@ import Testing
 
     private func call(_ seq: UInt64, conversation: String?) -> PresentedRecordLine {
         var fields: [String: Any] = ["model": "m"]
+        fields["request"] = seq
         if let conversation { fields["conversation_id"] = conversation }
         return PresentedRecordLine(line(seq, at: Int64(seq), kind: "model_call", fields: fields))
     }
@@ -130,11 +131,11 @@ import Testing
     }
 
     @Test func trafficCountsAreBoundedOverASpanThatMayLackLines() {
-        let groups = TrafficGroup.build([call(1, conversation: "a"), call(2, conversation: "a")])
+        let calls = TrafficConversation.build([call(1, conversation: "a"), call(2, conversation: "a")].map(\.line))
         for whole in Self.lacking {
-            #expect(whole.count(groups[0].rows.count, one: "call", many: "calls") == "≥2 calls")
+            #expect(whole.count(calls[0].requests.count, one: "call", many: "calls") == "≥2 calls")
         }
-        #expect(SpanWholeness().count(groups[0].rows.count, one: "call", many: "calls") == "2 calls")
+        #expect(SpanWholeness().count(calls[0].requests.count, one: "call", many: "calls") == "2 calls")
     }
 
     @Test func theTextAReceiptCopiesIsTheEnginesOwn() throws {
@@ -175,11 +176,25 @@ import Testing
         #expect(DiffRowText.filter(rows, query: "  ").count == 2)
     }
 
-    @Test func noLineCountOrPreviewIsShownForAFile() throws {
-        // The Files lens has no `+N/-M` line counts and no file contents: `DiffRow` has neither.
-        let text = try Self.source("Workspace/DiffPaneView.swift")
-        #expect(!text.contains("linesAdded") && !text.contains("linesRemoved") && !text.contains("preview"))
-        #expect(text.contains("DiffRowText.size(row)"))
+    /// Diff has no `+N/-M` line counts and no file contents: `DiffRow` has neither.
+    @Test func noLineCountOrPreviewIsShownForAFile() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        let file = Wire.decode(DiffRow.self, ["path": "/src/main.swift", "kind": "changed", "size_before": 1000, "size_after": 2200] as [String: Any])
+        h.engine.locked {
+            h.engine.diff = CheckpointDiff(rows: [file], gaps: [])
+            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let shown = HostedWorkspace(.diff, h, c)
+        await shown.hosted.settle { shown.rows.contains { $0.copied.contains("main.swift") } }
+        let row = try #require(shown.rows.first { $0.copied.contains("main.swift") })
+        #expect(row.metrics.map(\.shown) == [DiffRowText.size(file)] && row.glyph?.letter == "M")
+        #expect(row.copied == "/src/main.swift", "\(row.copied)")
+        let blocks = try await shown.inspect("main.swift")
+        #expect(!blocks.isEmpty && !blocks.contains { if case .code = $0 { true } else { false } })
+        await shown.close()
     }
 
     @Test func theGapsOfASpanAreRowsNewestFirst() {
@@ -202,19 +217,16 @@ import Testing
             call(1, conversation: "a"), call(2, conversation: "b"), call(3, conversation: "a"),
             call(4, conversation: nil), call(5, conversation: "b"),
         ]
-        let groups = TrafficGroup.build(calls)
+        func shown(_ calls: [PresentedRecordLine]) -> [(conversation: String?, seqs: [UInt64])] {
+            TrafficConversation.build(calls.map(\.line)).map { ($0.conversation, $0.requests.compactMap { $0.lines.first?.line.seq }) }
+        }
         // The conversation whose newest call is the newest comes first.
-        #expect(groups.map(\.conversation) == ["b", nil, "a"])
-        #expect(groups[0].rows.map(\.line.seq) == [5, 2])
-        #expect(groups[2].rows.map(\.line.seq) == [3, 1])
-        #expect(TrafficGroup.newest(groups)?.line.seq == 5)
-
-        // A new call puts its group on top, and is the newest.
-        let more = TrafficGroup.build(calls + [call(6, conversation: "a")])
-        #expect(more.map(\.conversation) == ["a", "b", nil])
-        #expect(more[0].rows.map(\.line.seq) == [6, 3, 1])
-        #expect(TrafficGroup.newest(more)?.line.seq == 6)
-        #expect(TrafficGroup.newest([]) == nil)
+        #expect(shown(calls).map(\.conversation) == ["b", "—", "a"])
+        #expect(shown(calls).map(\.seqs) == [[5, 2], [4], [3, 1]])
+        // A new call puts its conversation on top, and is the newest.
+        #expect(shown(calls + [call(6, conversation: "a")]).map(\.conversation) == ["a", "b", "—"])
+        #expect(shown(calls + [call(6, conversation: "a")])[0].seqs == [6, 3, 1])
+        #expect(shown([]).isEmpty)
     }
 
     // MARK: Boundary ghosts
@@ -332,92 +344,97 @@ import Testing
         #expect(NetworkHostTally.of(lines).map(\.reaches) == [1, 0])
     }
 
-    @Test func theBoundaryDockPresentsNoSheetAndNoNativePicker() throws {
-        let text = try Self.code("Shell/BoundaryDockContent.swift")
-        #expect(!text.contains("ComputerSettingsSheet"))
-        #expect(!text.contains(".sheet("))
-        for file in Self.files {
-            let code = try Self.code(file)
-            #expect(!code.replacingOccurrences(of: "MachinedMenuPicker(", with: "").contains("Picker("), "\(file) uses a native picker")
-            #expect(!code.contains("Menu {") && !code.contains("Menu("), "\(file) uses a native menu")
+    /// Everything the dock opens is drawn in the window: no sheet, no menu and no picker of AppKit's own.
+    @Test func theBoundaryDockPresentsNoSheetAndNoNativePicker() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web", mode: .limited)
+        let dock = HostedView(BoundaryDock(store: h.store, shell: ShellState(), computer: c), width: DesignTokens.Layout.dockWidth, height: 1_600)
+        await dock.settle(for: 4)
+        let pickers = dock.views(OpticalPicker.self).filter(\.takesPresses)
+        for picker in pickers {
+            #expect(picker.accessibilityPerformPress())
+            dock.draw()
+            #expect(picker.opened?.window === dock.window)
+            #expect(dock.window.sheets.isEmpty && dock.window.childWindows?.isEmpty != false)
+            picker.opened?.close()
         }
+        #expect(!dock.views(DockTitle.self).isEmpty)
+        #expect(dock.seen.allSatisfy { $0.menu == nil && !($0 is NSPopUpButton) })
+        dock.close()
+        await h.stop()
     }
 
-    // MARK: Fonts
+    // MARK: Reports and gaps
 
-    static let files = [
-        "Workspace/DiffPaneView.swift", "Workspace/NetworkLensView.swift", "Workspace/TrafficLensView.swift",
-        "Workspace/ReceiptCopy.swift", "Shell/BoundaryDockContent.swift",
-    ]
-
-    static func source(_ file: String) throws -> String {
-        try String(
-            contentsOf: TerminologyTests.repository.appendingPathComponent("app/Sources/RavineAppUI/\(file)"), encoding: .utf8)
+    /// What a program reports leans by its font wherever a lens shows it: Plex is bundled with no italic face.
+    @Test func aReportLeansInTheRowsAndInTheInspector() async throws {
+        func lean(_ font: NSFont?) throws -> CGFloat { CTFontGetMatrix(try #require(font) as CTFont).c }
+        let shown = try await HostedWorkspace(.record, [
+            ("report", ["text": "the build passed", "source": "make"]), ("host_reached", ["host": "a.example", "way": "ended"]),
+        ])
+        shown.view.filter.kinds.insert(.report)
+        await shown.hosted.settle { shown.rows.contains { $0.kind == .report } }
+        let blocks = try await shown.inspect("the build passed")
+        let words = try #require(blocks.lazy.compactMap { if case .standing(.report, _, let words) = $0 { words } else { nil } }.first)
+        let label = try #require(shown.hosted.views(OpticalLabel.self).first { $0.text == words })
+        #expect(try lean(label.font) == RavineFonts.obliqueness)
+        #expect(EpistemicVisualSpec.of(.report).usesItalicText && !EpistemicVisualSpec.of(.fact).usesItalicText && !EpistemicVisualSpec.of(.gap).usesItalicText)
+        let fact = try await shown.inspect("a.example")
+        #expect(!fact.contains { if case .standing(.report, _, _) = $0 { true } else { false } })
+        await shown.close()
     }
 
-    /// The file without its comment lines.
-    static func code(_ file: String) throws -> String {
-        try source(file).split(separator: "\n")
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-            .joined(separator: "\n")
-    }
-
-    @Test func noItalicCallIsLeftInTheLensesOrTheDock() throws {
-        // `.italic()` cannot slant Plex, bundled with no italic face: the font is asked instead.
-        for file in Self.files {
-            #expect(!(try Self.code(file)).contains(".italic("), "\(file) calls .italic(")
+    /// A gap in the span is said over the rows of the lenses that count its lines. Diff has the gaps between
+    /// the checkpoints it compares among its rows (`aGapIsSelectedOnlyWhenNothingElseWasAskedFor`).
+    @Test func theLensesThatCountLinesSayThatTheirSpanHoldsAGap() async throws {
+        let shown = try await HostedWorkspace(.record, [
+            ("host_reached", ["host": "a.example", "way": "ended"]), ("gap", ["count": 3, "source": "boundary"]),
+            ("model_call", ["side": "request", "request": 1, "conversation": "c", "model": "m"]),
+        ])
+        for lens in ComputerLens.allCases where lens != .diff {
+            shown.h.store.selectLens(lens, computer: shown.computer)
+            #expect(await shown.hosted.settle {
+                shown.view.lens.kind == lens && shown.view.remarks.contains { $0.accessibilityIdentifier() == "ravine.workspace.remark.gap" }
+            }, "\(lens)")
         }
+        await shown.close()
     }
 
-    @Test func trafficInspectorSlantsUnverifiedReportJSONAndDrawsSublistRails() throws {
-        #expect(TrafficInspectorStyle.recordedJSONUsesItalic(.of(.report)))
-        #expect(!TrafficInspectorStyle.recordedJSONUsesItalic(.of(.fact)))
-        #expect(!TrafficInspectorStyle.recordedJSONUsesItalic(.of(.gap)))
+    /// A host or a request with hundreds of lines: the inspector lists the newest, and says of how many.
+    @Test func theListsOfTheInspectorAreCutToTheNewestAndSayIt() async throws {
+        func listed(_ shown: HostedWorkspace, _ row: String, _ name: String) async throws -> (leads: [String], says: String) {
+            _ = try await shown.inspect(row)
+            let inspector = try #require(shown.hosted.views(Inspector.self).first)
+            let rows = shown.hosted.views(RowButton.self).filter { $0.isDescendant(of: inspector) }
+            let header = try #require(rows.first { $0.accessibilityLabel() == name })
+            let words = shown.hosted.views(OpticalLabel.self).filter { $0.isDescendant(of: header) }.map(\.text).joined(separator: " ")
+            let leads = rows.compactMap { row in
+                row.accessibilityLabel()?.replacingOccurrences(of: "\u{202F}", with: "").split(separator: " ").first.map(String.init)
+            }
+            return (leads.filter { UInt64($0) != nil }, words)
+        }
+        let hosts = (1...250).map { _ in ("host_reached", ["host": "api.example.com", "way": "ended", "bytes_out": 10] as [String: Any]) }
+        let network = try await HostedWorkspace(.network, hosts)
+        await network.hosted.settle { !network.rows.isEmpty }
+        let lines = try await listed(network, "api.example.com", "Lines")
+        #expect(lines.leads.count == Inspector.listed && Inspector.listed == 60)
+        #expect(lines.leads.first == "1250" && lines.leads.last == "1191" && lines.says.contains("newest 60 of 250"))
+        await network.close()
 
-        let traffic = try Self.code("Workspace/TrafficLensView.swift")
-        #expect(traffic.contains("WorkspaceRecordedJSON(line: row.line, font: TrafficInspectorStyle.recordedJSONFont(spec))"))
-        #expect(traffic.contains("EpistemicRail(kind: other.kind, alert: alert, tampered: isTampered(other))"))
-        #expect(traffic.contains("WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)"))
+        let few = try await HostedWorkspace(.network, Array(hosts.prefix(25)))
+        await few.hosted.settle { !few.rows.isEmpty }
+        let all = try await listed(few, "api.example.com", "Lines")
+        #expect(all.leads.count == 25 && all.leads.first == "1025" && all.leads.last == "1001" && !all.says.contains("newest"))
+        await few.close()
 
-        let network = try Self.code("Workspace/NetworkLensView.swift")
-        #expect(network.contains("WorkspaceSpanNotices(store: store, span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)"))
-        #expect(!network.contains("id: \\.seq"))
-
-        let diff = try Self.code("Workspace/DiffPaneView.swift")
-        #expect(diff.contains("WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)"))
-        #expect(diff.contains("Text(\"Diff\")"))
-    }
-
-    @Test func inspectorSublistsCapAtNewestItemsAndUseLazyVStack() throws {
-        let hostLines = (1...250).map { reached(UInt64($0), "api.example.com", out: 10) }
-        let cappedHost = NetworkHostTally.recentLines(hostLines)
-        #expect(cappedHost.count == NetworkHostTally.inspectorLineLimit)
-        #expect(NetworkHostTally.inspectorLineLimit == 60)
-        #expect(cappedHost.first?.line.seq == 250)
-        #expect(cappedHost.last?.line.seq == 191)
-        let smallHost = NetworkHostTally.recentLines(Array(hostLines.prefix(25)))
-        #expect(smallHost.count == 25)
-        #expect(smallHost.first?.line.seq == 25)
-        #expect(smallHost.last?.line.seq == 1)
-
-        let trafficCalls = (1...250).map { call(UInt64($0), conversation: "conv-1") }
-        let group = try #require(TrafficGroup.build(trafficCalls).first)
-        let cappedTraffic = TrafficGroup.recentRows(group.rows)
-        #expect(cappedTraffic.count == 200)
-        #expect(cappedTraffic.first?.line.seq == 250)
-        #expect(cappedTraffic.last?.line.seq == 51)
-        let smallTraffic = TrafficGroup.recentRows(Array(group.rows.prefix(30)))
-        #expect(smallTraffic.count == 30)
-        #expect(smallTraffic.first?.line.seq == 250)
-        #expect(smallTraffic.last?.line.seq == 221)
-
-        let network = try Self.code("Workspace/NetworkLensView.swift")
-        #expect(network.contains("LazyVStack(alignment: .leading, spacing: 0)"))
-        #expect(network.contains("· last \\(NetworkHostTally.inspectorLineLimit)"))
-
-        let traffic = try Self.code("Workspace/TrafficLensView.swift")
-        #expect(traffic.contains("LazyVStack(alignment: .leading, spacing: 0)"))
-        #expect(traffic.contains("Showing newest \\(TrafficGroup.inspectorRowLimit) of \\(totalCalls)"))
+        let own: [String: Any] = ["request": 1, "conversation": "c"]
+        let tools = (1...250).map { _ in ("tool_call", own.merging(["side": "request", "tool": "bash"]) { $1 }) }
+        let traffic = try await HostedWorkspace(.traffic, [("model_call", own.merging(["side": "request", "model": "m"]) { $1 })] + tools)
+        await traffic.hosted.settle { !traffic.rows.isEmpty }
+        let calls = try await listed(traffic, "250 tool calls", "Tool calls")
+        #expect(calls.leads.count == 60 && calls.leads.first == "1251" && calls.says.contains("newest 60 of 250"))
+        await traffic.close()
     }
 
     @Test func networkToBoundaryHighlightNormalizesHostAndClearsOnDockClose() {

@@ -1,9 +1,8 @@
 import AppKit
-import SwiftUI
 
 /// The Ravine mark (`R1` · Overhang `r`): an architectural lowercase `r` hood enclosing an isolated
 /// concentric core across a uniform channel. Its two paths are those of `design/geometry.json`
-/// (`DesignGeometry.BrandMark`), the ones the HTML workbench draws, so the SwiftUI view, the menu
+/// (`DesignGeometry.BrandMark`), the ones the HTML workbench draws, so the view, the menu
 /// bar image and the app icon are the same shape as every other drawing of the mark.
 enum RavineLogoGeometry {
     static let clayDark = DesignTokens.Dark.clay
@@ -137,34 +136,9 @@ enum SVGPathParser {
     }
 }
 
-/// The mark as a SwiftUI view. Without explicit colors it takes the palette's ink for the outer
-/// hood, `ink3` when it stands for nothing yet (`isEmpty`), and Clay for the inner core.
-struct RavineLogoMark: View {
-    var size: CGFloat = 16
-    var accent: Color?
-    var primary: Color?
-    /// A mark shown where there is nothing yet, such as an empty list.
-    var isEmpty: Bool = false
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let accent = accent ?? palette.clay
-        let primary = primary ?? (isEmpty ? palette.ink3 : palette.ink)
-
-        Canvas { context, canvasSize in
-            let rect = CGRect(origin: .zero, size: canvasSize)
-            context.fill(Path(RavineLogoGeometry.outerPath(in: rect)), with: .color(primary))
-            context.fill(Path(RavineLogoGeometry.innerPath(in: rect)), with: .color(accent))
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
 /// Draws the mark as AppKit images.
 enum RavineIconRenderer {
-    /// For `NSStatusItem` or a `MenuBarExtra` title. A template image: the menu bar tints it.
+    /// For `NSStatusItem`. A template image: the menu bar tints it.
     static func menuBarTemplateImage(side: CGFloat = 18) -> NSImage {
         let image = NSImage(size: NSSize(width: side, height: side), flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -183,7 +157,7 @@ enum RavineIconRenderer {
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             let unit = min(rect.width, rect.height) / 1024
             let tile = rect.insetBy(dx: 100 * unit, dy: 100 * unit)
-            let tilePath = RoundedRectangle(cornerRadius: 185 * unit, style: .continuous).path(in: tile).cgPath
+            let tilePath = Plate.squircle(tile, radius: 185 * unit)
 
             context.saveGState()
             context.addPath(tilePath)

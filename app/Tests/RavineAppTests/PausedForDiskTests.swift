@@ -187,8 +187,8 @@ import Testing
         try await h.converge("a link asked")
         let peers = h.store.fleetSummary.computers
         #expect(peers.map(\.id) == ids)
-        #expect(MenuBarDeck.ordered(peers, held: [:]).map(\.id) == [ids[8], ids[9]] + ids[0..<8])
-        #expect(MenuBarDeck.ordered(peers, held: [ids[3]: 1]).map(\.id).prefix(3) == [ids[3], ids[8], ids[9]])
+        #expect(Deck.ordered(peers, held: [:]).map(\.id) == [ids[8], ids[9]] + ids[0..<8])
+        #expect(Deck.ordered(peers, held: [ids[3]: 1]).map(\.id).prefix(3) == [ids[3], ids[8], ids[9]])
         await h.stop()
     }
 
@@ -221,12 +221,20 @@ import Testing
     }
 
     /// Beside its mark, the cause is read whole in the narrowest cap the workspace has.
-    @Test func theCauseFitsBesideItsMarkInTheWorkspace() {
-        let font = RavineFonts.nsFont(size: SpineCapText.size, weight: .medium)
+    @Test func theCauseFitsBesideItsMarkInTheWorkspace() async throws {
         for cause in PauseCause.allCases {
+            let (h, c) = try await running()
+            try await pause(h, c, cause)
             let words = ComputerState.paused.wordBesideMark(cause)
-            let width = NSAttributedString(string: words, attributes: [.font: font]).size().width
-            #expect(width <= SpineCapText.room(narrow: true), "\(words) is \(width) wide")
+            for width in [Metrics.narrowBreakpoint - 1, 1_260] {
+                let spine = SpineView(h.store, ShellState(), c)
+                let hosted = HostedView(spine, width: width, height: DesignTokens.Layout.spineHeight)
+                #expect(await hosted.settle { spine.word.text == words })
+                #expect(spine.word.frame.width >= spine.word.intrinsicContentSize.width, "\(words) is cut at \(width)")
+                #expect(!spine.word.isHiddenOrHasHiddenAncestor && spine.word.toolTip == ComputerState.paused.workbenchWord(cause))
+                hosted.close()
+            }
+            await h.stop()
         }
         // The mark says nothing of why: with no cause the word is the state's own.
         #expect(ComputerState.paused.wordBesideMark(nil) == DesignCopy.StateWord.paused)

@@ -23,9 +23,9 @@ final class StatusItem: NSObject {
         item.button?.action = #selector(press)
         item.button?.sendAction(on: .leftMouseDown)
         follows = [
-            followValue { MenuBarWaiting(fleet: model.fleet).count } _: { [weak self] _, count in
-                self?.item.button?.title = count > 0 ? "\(count)" : ""
-                self?.item.button?.setAccessibilityLabel(count > 0 ? "Ravine, \(count) waiting" : "Ravine")
+            followValue { MenuBarWaiting(fleet: model.fleet) } _: { [weak self] _, waiting in
+                self?.item.button?.title = waiting.badge ?? ""
+                self?.item.button?.setAccessibilityLabel(waiting.accessibilityLabel)
             },
             // The item lives as long as the app: the preview windows follow every server from here.
             followValue {
@@ -180,7 +180,7 @@ final class Deck: ModelPane {
             (hidden > 0 ? [Place(text: "\(hidden) more in Overview", host: .local)] : []) + asked.places.map { Place(text: $0.text, host: $0.host) },
             make: { _ in PlaceRow() }, update: { row, place in row.show(place.text) { [weak self] in self?.showOverview(on: place.host) } })
 
-        computers.sync(MenuBarDeck.ordered(all, held: asked.held).prefix(Self.fewComputers).map { computer in
+        computers.sync(Deck.ordered(all, held: asked.held).prefix(Self.fewComputers).map { computer in
             DeckComputer.Shown(
                 computer: computer, held: asked.held[computer.id, default: 0], links: asked.links.count { $0.computer == computer.id }, history: history)
         }, make: { [model] _ in
@@ -314,7 +314,7 @@ private final class DeckComputer: ModelPane {
         aperture.apply(ShellAperture.model(computer, waiting: shown.held + shown.links, in: store))
         name.text = computer.name
         alerts.sync(OverviewLaneAlerts(summary: computer, held: shown.held, links: shown.links).alerts.map { alert in
-            Alert(id: alert.text, tone: alert.tone == .amber ? .attention : .alert)
+            Alert(id: alert.text, tone: alert.tone)
         }, make: { OpticalBadge($0.id, $0.tone) }, update: { $0.tone = $1.tone })
         busy.isHidden = !isBusy
         busy.toolTip = store.projection?.computer(computer.id).map(store.computerBusyTitle)
@@ -359,4 +359,17 @@ private extension FleetComputerSummary {
     }
 
     var stops: UserAction? { state.canStop ? .stop(computer: id) : nil }
+}
+
+// MARK: - What it lists
+
+extension Deck {
+    /// Those that need you first, each group in its own order: the panel lists only the first few,
+    /// and may be all that is open.
+    static func ordered(_ peers: [FleetComputerSummary], held: [UInt64: Int]) -> [FleetComputerSummary] {
+        func needsYou(_ c: FleetComputerSummary) -> Bool {
+            held[c.id, default: 0] > 0 || c.waitingLinkCount > 0 || c.pauseCause != nil
+        }
+        return peers.filter(needsYou) + peers.filter { !needsYou($0) }
+    }
 }

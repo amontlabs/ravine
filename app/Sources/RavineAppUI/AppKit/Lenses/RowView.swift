@@ -57,7 +57,8 @@ struct RowContent: Equatable, Sendable {
     /// no lens can draw a report or a gap as a fact.
     var kind: EpistemicKind?
     var glyph: Glyph?
-    /// The record no longer vouches for this line: its rail is carmine.
+    /// The record no longer vouches for this line, or for one of those this row counts: its rail is
+    /// carmine. A row that is no line of a record has the rail in the margin then.
     var damaged = false
     /// The line where the record's chain breaks.
     var breaksChain = false
@@ -108,10 +109,11 @@ final class RowView: NSTableRowView {
             guard content != oldValue else { return }
             lines = nil
             // What the rail means is said on hover too, and in the row's accessible name.
-            toolTip = content.kind.map {
-                let kind = EpistemicVisualSpec.of($0).accessibilityPrefix
-                return content.damaged ? "\(DesignCopy.EpistemicBadge.verifyFailed), \(kind)" : kind
-            }
+            let meaning = [
+                content.damaged ? DesignCopy.EpistemicBadge.verifyFailed : nil,
+                content.kind.map { EpistemicVisualSpec.of($0).accessibilityPrefix },
+            ].compactMap { $0 }
+            toolTip = meaning.isEmpty ? nil : meaning.joined(separator: ", ")
             setAccessibilityLabel(content.accessibilityLabel)
             setAccessibilityIdentifier(content.identifier)
             needsDisplay = true
@@ -223,6 +225,10 @@ final class RowView: NSTableRowView {
             let column = CGRect(x: x, y: 0, width: Rail.width, height: height)
             Rail.draw(style, damaged: content.damaged, in: column, phase: phase, context: context)
             x += Rail.width + 10
+        } else if content.damaged {
+            // Only facts are counted, so it is the rail of one. The text stays in line with the rows around it.
+            let margin = CGRect(x: Rail.tickReach, y: 0, width: Rail.width, height: height)
+            Rail.draw(.solid, damaged: true, in: margin, context: context)
         }
         for (cell, line) in zip(content.cells, lines.cells) {
             Self.draw(

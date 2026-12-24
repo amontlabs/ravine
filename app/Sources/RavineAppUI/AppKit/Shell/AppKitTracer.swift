@@ -22,7 +22,7 @@ final class AppKitTracer {
 
     private(set) var tracer: AppTracer?
     private weak var window: NSWindow?
-    private weak var root: AppKitRootView?
+    private weak var root: RootView?
     private var model: ShellModel?
     private var monitor: Any?
     private var signal: (source: DispatchSourceSignal, before: sigaction)?
@@ -95,7 +95,7 @@ final class AppKitTracer {
     }
 
     /// Follows the window and what it holds until it closes.
-    func attach(window: NSWindow, root: AppKitRootView, model: ShellModel) {
+    func attach(window: NSWindow, root: RootView, model: ShellModel) {
         guard tracer != nil else { return }
         detach()
         (self.window, self.root, self.model) = (window, root, model)
@@ -156,6 +156,8 @@ final class AppKitTracer {
     }
 
     private func keyboardMoved() {
+        // A field that was disabled or taken away may never say that it lost the keyboard.
+        if secretField?.window === window, !Self.isSecret(window?.firstResponder) { secretField = nil }
         syncSecret()
         record(.focus, "focus.firstResponder", [
             "firstResponder": Self.describe(window?.firstResponder), "secretFieldActive": String(tracer?.isSecretFieldActive ?? false),
@@ -356,10 +358,8 @@ final class AppKitTracer {
         }.joined(separator: " < ") ?? "none"
     }
 
-    private static func name(of object: AnyObject) -> String {
-        let whole = NSStringFromClass(type(of: object))
-        return TraceText.bounded(whole.split(separator: ".").last.map(String.init) ?? whole, maxBytes: 96)
-    }
+    /// The class without its module. The runtime's own name of a private class is not one to read.
+    private static func name(of object: AnyObject) -> String { TraceText.bounded(String(describing: type(of: object)), maxBytes: 96) }
 
     /// The views under `root`, one line each, and how many were left out past `most`. What is inside a
     /// secret's field is not there.

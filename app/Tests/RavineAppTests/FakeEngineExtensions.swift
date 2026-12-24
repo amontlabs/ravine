@@ -146,7 +146,7 @@ extension FakeEngine {
                     ["template": t["template"] ?? "", "env_var": t["env_var"] ?? "", "hosts": t["hosts"] ?? [String](),
                      "places": t["places"] ?? [String](), "known_prefix": t["known_prefix"] ?? ""] as [String: Any]
                 },
-                "rules": ["allow": 0, "hold": 0, "deny": 0, "list": [[String: Any]]()],
+                "rules": ["allow": 0, "hold": 0, "deny": 0, "list": object["rules"] ?? [[String: Any]]()],
                 "decoders": [String](), "panels": [String](), "tools": [String](),
             ]
             extensionStore.imported.append([

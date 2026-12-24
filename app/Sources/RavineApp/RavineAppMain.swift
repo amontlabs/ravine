@@ -1,13 +1,13 @@
+import AppKit
 import RavineAppUI
-import SwiftUI
 
-/// The program: it holds the app's delegate and shows the scenes of `RavineAppUI`, where every
-/// view lives so tests can reach them.
+/// The program: it gives the app its delegate, which makes everything the app shows, and runs it.
 @main
-struct RavineApp: App {
-    @NSApplicationDelegateAdaptor(RavineAppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        RavineAppScenes(delegate: appDelegate)
+enum RavineApp {
+    @MainActor static func main() {
+        let app = NSApplication.shared, delegate = RavineAppDelegate()
+        app.delegate = delegate
+        // The app holds its delegate weakly.
+        withExtendedLifetime(delegate) { app.run() }
     }
 }

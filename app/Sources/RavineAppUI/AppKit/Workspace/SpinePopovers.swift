@@ -149,7 +149,7 @@ extension SpineView {
     }
 
     private func openImport(_ row: ComputerRow, _ history: String?) {
-        let panel = AppKitImportPanel(store: store, computer: row, history: history) { [weak self] in self?.card?.close() }
+        let panel = ImportPanel(store: store, computer: row, history: history) { [weak self] in self?.card?.close() }
         open(panel, under: more, DesignCopy.Imports.title, focus: panel.form.choose)
     }
 }
@@ -267,7 +267,7 @@ final class SshDetails: FollowingPane {
                 let enable = PanelBlock.button(Copy.enableSsh, .primary, id: "ravine.spine.enableSsh") { fleet.enableLocalSsh() }
                 blocks += [.state(.neutral, Copy.sshAbsent, enable), .text(Copy.enableSshWhy)]
             }
-            if let error = SshEnableSection.inlineErrorMessage(for: include) ?? fleet.localSetupError { blocks.append(.note(.attention, error)) }
+            if let error = ThisMacView.inlineErrorMessage(for: include) ?? fleet.localSetupError { blocks.append(.note(.attention, error)) }
         }
         column.show(blocks)
     }

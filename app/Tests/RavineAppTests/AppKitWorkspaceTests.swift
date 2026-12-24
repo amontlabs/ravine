@@ -261,7 +261,7 @@ private final class Desk {
     @Test func damageToAComputerForkedFromTurnsTheSpineCarmine() async throws {
         let desk = try await Desk()
         let (main, fork) = try await forked(desk)
-        let carmine = Palette(scheme: .dark).swatch(.carmine)
+        let carmine = Palette(isDark: true).swatch(.carmine)
         func damaged() throws -> Int { try desk.pixels(of: carmine, inRowsFrom: 9, to: 14) }
         try await desk.shows("the bench") { desk.spine.canvas.model?.lineage.count == 2 }
         #expect(desk.spine.canvas.model?.verifyFailTimeNs == nil)
@@ -269,11 +269,12 @@ private final class Desk {
 
         // After the fork: it is not in the past of the fork.
         desk.damage(main, at: 1300)
-        #expect(desk.spine.canvas.model?.verifyFailTimeNs == nil)
+        #expect(desk.spine.canvas.model?.verifyFailTimeNs == nil && desk.bar.tabs[0].alert == nil)
         #expect(try damaged() == 0)
 
         desk.damage(main, at: 1100)
         try await desk.shows("the damage above") { desk.spine.canvas.model?.verifyFailTimeNs == Desk.base + 1100 * Desk.second }
+        #expect(desk.bar.tabs[0].alert == "Record damaged", "the tab says what the spine does")
         #expect(try damaged() > 100, "the rail stays as it was though its past is damaged")
 
         // Its own damage comes later: the earlier one still counts, also when it is the second one found.
@@ -289,7 +290,7 @@ private final class Desk {
     @Test func damageThatCannotBePlacedCountsFromTheStart() async throws {
         let desk = try await Desk()
         let (main, fork) = try await forked(desk)
-        let carmine = Palette(scheme: .dark).swatch(.carmine)
+        let carmine = Palette(isDark: true).swatch(.carmine)
         func damaged() throws -> Int { try desk.pixels(of: carmine, inRowsFrom: 9, to: 14) }
         try await desk.shows("the bench") { desk.spine.canvas.model?.lineage.count == 2 }
         let start = try #require(desk.spine.canvas.model?.lineage.first?.startNs)
@@ -364,6 +365,69 @@ private final class Desk {
         try await desk.shows("the gap") { desk.rows.contains { $0.kind == .gap && !$0.damaged } }
         desk.damage(main, at: 1050)
         try await desk.shows("its damage") { desk.rows.contains { $0.kind == .gap && $0.damaged } }
+        await desk.close()
+    }
+
+    /// A total is no surer than the lines it counts: a host and a call that hold a line after the break say so,
+    /// also when the break is in the record of the computer above, and those before it or beside it do not.
+    @Test func hostsAndCallsThatHoldADamagedLineAreDamaged() async throws {
+        let desk = try await Desk()
+        func call(_ seq: UInt64, _ c: UInt64, _ name: String, _ status: Int) -> [RecordLine] {
+            let own: [String: Any] = ["conversation": name, "request": 1]
+            return [Desk.line(seq, c, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
+                    Desk.line(seq + 1, c, "model_call", own.merging(["side": "reply", "status": status]) { $1 })]
+        }
+        let main = try await desk.h.setUpComputer("main")
+        await desk.write(
+            [Desk.checkpoint(1010, main, 101, parent: nil), Desk.host(1100, main, "before.example"), Desk.host(1101, main, "both.example")]
+                + call(1110, main, "before", 201) + [Desk.host(1150, main, "both.example")] + call(1160, main, "after", 202)
+                + [Desk.checkpoint(1200, main, 102, parent: 101)],
+            of: main, checkpoints: [(101, nil, 1010), (102, 101, 1200)])
+        try await desk.done(.fork(computer: main, checkpoint: 102, name: "fork"))
+        let fork = try #require(desk.store.projection?.computers.first { $0.name == "fork" }?.id)
+        await desk.write(
+            [Desk.host(1500, fork, "own.example")] + call(1510, fork, "own", 203) + [Desk.checkpoint(1600, fork, 201, parent: 102)],
+            of: fork, checkpoints: [(201, 102, 1600)])
+        desk.open(fork)
+        desk.store.openReceipt(computer: fork, span: ReceiptSpan(from: 101, to: 201))
+        func damaged() -> [String] { desk.rows.filter(\.damaged).map(\.copied) }
+        let says = InspectorBlock.standing(.fact, damaged: true, "Holds lines after the break; not verified")
+
+        desk.store.selectLens(.network, computer: fork)
+        try await desk.shows("the hosts") { desk.rows.count == 3 }
+        #expect(damaged() == [])
+        desk.damage(main, at: 1150)
+        try await desk.shows("the damaged host") { damaged() == ["both.example"] }
+        #expect(desk.rows[try #require(desk.place("both.example"))].accessibilityLabel.hasPrefix("VERIFY FAILED, both.example"))
+        try desk.select("both.example")
+        #expect(desk.inspector.blocks.contains(says))
+        try desk.select("before.example")
+        #expect(!desk.inspector.blocks.contains(says))
+
+        desk.store.selectLens(.traffic, computer: fork)
+        try await desk.shows("the damaged call") { damaged() == ["reply 202 · 0 tool calls"] }
+        #expect(desk.rows.filter { $0.isSection && $0.copied.hasSuffix(" · damaged") }.count == 1, "\(desk.lines)")
+        try desk.select("reply 202")
+        #expect(desk.inspector.blocks.contains(says))
+        try desk.select("reply 203")
+        #expect(!desk.inspector.blocks.contains(says))
+
+        // The status of a call can stand in the line of its connection alone, after the break.
+        let own: [String: Any] = ["id": 9, "request": 1, "conversation": "split"]
+        await desk.write(
+            [Desk.line(1500, fork, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
+             Desk.line(1501, fork, "reply", ["id": 9, "request": 1, "status": 204, "host": "a.example"]),
+             Desk.checkpoint(1600, fork, 201, parent: 102)],
+            of: fork, checkpoints: [(201, 102, 1600)])
+        desk.damage(fork, at: 1501)
+        try await desk.shows("the reply of the connection") { damaged().contains("reply 204 · 0 tool calls") }
+        desk.mend(fork)
+
+        // With no line named none of that record holds; the fork's own still does.
+        desk.damage(main, at: nil)
+        try await desk.shows("all calls of main") { Set(damaged()) == ["reply 201 · 0 tool calls", "reply 202 · 0 tool calls"] }
+        desk.mend(main)
+        try await desk.shows("no damage") { damaged() == [] }
         await desk.close()
     }
 
@@ -621,7 +685,7 @@ private final class Desk {
         final class Place { var view: WorkspaceView? }
         let place = Place()
         let window = SeenWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
-        let controller = AppKitMainWindowController(model, slots: ShellSlots(
+        let controller = MainWindowController(model, slots: ShellSlots(
             overview: { NSView() },
             workspace: { id in
                 let view = WorkspaceView(store: model.store, shell: model.shell, computer: id, fleet: model.fleet, host: model.host)
@@ -1006,6 +1070,24 @@ private final class Desk {
         await desk.close()
     }
 
+    /// A tool call that was refused stands out among those the model made.
+    @Test func aRefusedToolCallStandsOutInItsRequest() async throws {
+        let desk = try await Desk()
+        let own: [String: Any] = ["conversation": "c", "request": 1]
+        _ = try await desk.computer { c in
+            [
+                Desk.line(1000, c, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
+                Desk.line(1001, c, "tool_call", own.merging(["side": "request", "tool": "bash", "command": "ls"]) { $1 }),
+                Desk.line(1002, c, "tool_call", own.merging(["side": "reply", "tool": "bash", "command": "ls", "status": "denied"]) { $1 }),
+            ]
+        }
+        try desk.key(21, "4")
+        try desk.select("1 tool call")
+        let calls = desk.inspector.blocks.compactMap { if case .rows("Tool calls", let links) = $0 { links } else { nil } }.first
+        #expect(calls?.map(\.lead) == ["1\u{202F}001", "1\u{202F}002"] && calls?.map(\.tone) == [.ink, .carmine])
+        await desk.close()
+    }
+
     /// The panels of the extensions on the computer stand over its calls while it is shown live, and are
     /// folded on only while they are.
     @Test func panelsOfTheExtensionsStandOverTheCalls() async throws {
@@ -1201,7 +1283,7 @@ private final class Desk {
         // The More menu opens the form in the window.
         desk.spine.openMore()
         try #require(desk.spine.openMenu?.items.first { $0.id == RavineAccessibilityID.panelImportOpen }).onPick?()
-        let form = try #require(desk.views(AppKitImportPanel.self).first).form, card = try #require(desk.spine.card)
+        let form = try #require(desk.views(ImportPanel.self).first).form, card = try #require(desk.spine.card)
         // The card grows with what it says, inside the window and under its button.
         let before = card.card.frame
         form.choice.choose("/Users/ana/app")
@@ -1209,7 +1291,7 @@ private final class Desk {
         #expect(card.card.frame.height > before.height + 20 && card.card.frame.size == card.card.fittingSize, "\(before) \(card.card.frame)")
         #expect(card.bounds.contains(card.card.frame) && card.card.frame.minY == desk.spine.more.convert(desk.spine.more.bounds, to: card).maxY + 4)
         try desk.escape()
-        #expect(desk.views(AppKitImportPanel.self).isEmpty)
+        #expect(desk.views(ImportPanel.self).isEmpty)
         await desk.close()
     }
 

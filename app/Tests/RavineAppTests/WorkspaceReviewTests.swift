@@ -1,7 +1,6 @@
-import Foundation
+import AppKit
 @testable import RavineAppCore
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppUI
@@ -24,30 +23,30 @@ import Testing
     @Test func aDamagePinWithoutALineSaysWhy() {
         let error = RavineError.failed(.logDamaged, message: "log_damaged")
         let pin = VerifyPin(seq: nil, message: error.userMessage, checkedLines: nil)
-        let strip = ShellHealthStrip.verifyText(pin)
+        let strip = HealthStrip.verifyText(pin)
         #expect(strip.lead == "Record damaged." && strip.why == error.userMessage)
-        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        let engineStrip = HealthStrip.engineVerifyText(pin)
         #expect(engineStrip.lead == "Engine record damaged." && engineStrip.why == error.userMessage)
-        let ancestorStrip = ShellHealthStrip.ancestorVerifyText(name: "parent", pin: pin)
+        let ancestorStrip = HealthStrip.ancestorVerifyText(name: "parent", pin: pin)
         #expect(ancestorStrip.lead == "The record of parent, which this was forked from, is damaged." && ancestorStrip.why == error.userMessage)
         let locatedPin = VerifyPin(seq: 12, message: "Failed at seq 12", checkedLines: 20)
-        let ancestorLocated = ShellHealthStrip.ancestorVerifyText(name: "parent", pin: locatedPin)
+        let ancestorLocated = HealthStrip.ancestorVerifyText(name: "parent", pin: locatedPin)
         #expect(ancestorLocated.lead == "The record of parent, which this was forked from, is damaged at line 12" && ancestorLocated.why == nil)
     }
 
     @Test func aCheckThatCouldNotRunSaysSoAndNotThatItFailed() {
         let pin = VerifyPin(seq: nil, message: "The engine did not answer.", checkedLines: nil, couldNotCheck: true)
-        let strip = ShellHealthStrip.verifyText(pin)
+        let strip = HealthStrip.verifyText(pin)
         #expect(strip.lead == "Could not check the record." && strip.why == "The engine did not answer.")
-        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        let engineStrip = HealthStrip.engineVerifyText(pin)
         #expect(engineStrip.lead == "Could not check the engine record." && engineStrip.why == "The engine did not answer.")
     }
 
     @Test func aFailedCheckNamesItsLine() {
         let pin = VerifyPin(seq: 1_007, message: "", checkedLines: 1_200)
-        let strip = ShellHealthStrip.verifyText(pin)
+        let strip = HealthStrip.verifyText(pin)
         #expect(strip.lead == "Record damaged at line \(WorkbenchFormat.number(1_007))" && strip.why == nil)
-        let engineStrip = ShellHealthStrip.engineVerifyText(pin)
+        let engineStrip = HealthStrip.engineVerifyText(pin)
         #expect(engineStrip.lead == "Engine record damaged at line \(WorkbenchFormat.number(1_007))" && engineStrip.why == nil)
     }
 
@@ -111,12 +110,13 @@ import Testing
 
         let more = first + [Self.recordLine(3, text: "c")]
         let two = try #require(await RecorderModel.build(lines: more, key: Self.key(more), version: 2, reusing: one))
-        #expect(two.rows.map(\.summary) == more.map { WorkspaceRecordText.summary($0) })
+        func words(_ line: RecordLine) -> String { RecorderModel.DisplayRow(PresentedRecordLine(line)).plainText }
+        #expect(two.rows.map(\.plainText) == more.map(words))
         #expect(two.revision.generation == one.revision.generation && two.revision.end == 3)
 
         let changed = [Self.recordLine(1), Self.recordLine(2, text: "z"), Self.recordLine(3, text: "c")]
         let three = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed), version: 3, reusing: two))
-        #expect(three.rows[1].summary == WorkspaceRecordText.summary(changed[1]), "a changed line is worked out again")
+        #expect(three.rows[1].plainText == words(changed[1]), "a changed line is worked out again")
         #expect(three.revision.generation != two.revision.generation, "a changed row is not an append")
 
         // Lines a search hides keep their rows for the next build.
@@ -142,11 +142,24 @@ import Testing
         #expect(same.after.generation == same.before.generation && same.after.end == same.before.end, "nothing was added")
     }
 
-    /// The inspector is as wide as its widest line, wherever that line is.
-    @Test func theInspectorIsAsWideAsItsWidestLine() {
-        let lines = ["{", "  \"text\": \"" + String(repeating: "x", count: 200) + "\"", "}"]
-        #expect(WorkspaceRecordText.width(of: lines, advance: 7) >= 7 * 212)
-        #expect(WorkspaceRecordText.width(of: ["中文"], advance: 7) >= 28)
+    /// The inspector shows the whole of a recorded line, on as many lines as it takes, wherever the long one is.
+    @MainActor @Test func theInspectorShowsALongLineWhole() throws {
+        let inspector = Inspector(), hosted = HostedView(inspector, width: Inspector.width, height: 700)
+        defer { hosted.close() }
+        func text(_ code: String) throws -> NSTextView {
+            inspector.show([.head("Line"), .code(code)], empty: "")
+            hosted.draw()
+            return try #require(hosted.views(NSTextView.self).first { $0.string == code })
+        }
+        let short = try text("{}").frame.height
+        for code in ["{\n  \"text\": \"" + String(repeating: "x", count: 200) + "\"\n}", String(repeating: "中文", count: 60)] {
+            let view = try text(code), layout = try #require(view.layoutManager), container = try #require(view.textContainer)
+            layout.ensureLayout(for: container)
+            let used = layout.usedRect(for: container)
+            #expect(used.maxX <= view.frame.width + 1 && used.height <= view.frame.height + 1, "nothing of it is cut")
+            #expect(view.frame.height > 3 * short)
+            #expect(view.convert(view.bounds, to: inspector).maxX <= Inspector.width)
+        }
     }
 
     /// Builds the two 64 MiB truncated logs off the main actor, which every other test shares.

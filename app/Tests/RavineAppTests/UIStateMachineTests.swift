@@ -19,12 +19,12 @@ struct ShellStateTests {
     /// Every way the shell can change, as the views and menus call it.
     enum Step: CaseIterable {
         case open(ShellPanel), toggle(ShellPanel), close(ShellPanel)
-        case openSwitcher, toggleSwitcher, closeSwitcher, closeAll
+        case toggleSwitcher, closeSwitcher, closeAll
 
         static let panels: [ShellPanel] = [.newComputer, .jumpTo]
         static var allCases: [Step] {
             panels.map(Step.open) + panels.map(Step.toggle) + panels.map(Step.close)
-                + [.openSwitcher, .toggleSwitcher, .closeSwitcher, .closeAll]
+                + [.toggleSwitcher, .closeSwitcher, .closeAll]
         }
 
         @MainActor func apply(_ shell: ShellState) {
@@ -32,7 +32,6 @@ struct ShellStateTests {
             case .open(let p): shell.open(p)
             case .toggle(let p): shell.toggle(p)
             case .close(let p): shell.close(p)
-            case .openSwitcher: shell.openSwitcher()
             case .toggleSwitcher: shell.toggleSwitcher()
             case .closeSwitcher: shell.closeSwitcher()
             case .closeAll: shell.close()
@@ -45,7 +44,6 @@ struct ShellStateTests {
             case .open(let p): .panel(p)
             case .toggle(let p): overlay == .panel(p) ? .none : .panel(p)
             case .close(let p): overlay == .panel(p) ? .none : overlay
-            case .openSwitcher: .switcher
             case .toggleSwitcher: overlay == .switcher ? .none : .switcher
             case .closeSwitcher: overlay == .switcher ? .none : overlay
             case .closeAll: .none
@@ -56,7 +54,7 @@ struct ShellStateTests {
     /// Every sequence of three steps from every overlay: each step does what it says, and a
     /// panel and the list never show together.
     @Test func everyStepLeavesOneOverlayAtMost() {
-        let starts: [Step?] = [nil, .openSwitcher] + Step.panels.map { Step.open($0) }
+        let starts: [Step?] = [nil, .toggleSwitcher] + Step.panels.map { Step.open($0) }
         for start in starts {
             for a in Step.allCases {
                 for b in Step.allCases {
@@ -77,7 +75,7 @@ struct ShellStateTests {
 
     @Test func closingEverythingClosesTheList() {
         let shell = ShellState()
-        shell.openSwitcher()
+        shell.toggleSwitcher()
         shell.close()
         #expect(!shell.showsSwitcher)
         #expect(shell.overlay == .none)
@@ -86,7 +84,7 @@ struct ShellStateTests {
     @Test func openingThePanelOrTheListReplacesTheOther() {
         let shell = ShellState()
         shell.open(.newComputer)
-        shell.openSwitcher()
+        shell.toggleSwitcher()
         #expect(shell.panel == nil && shell.showsSwitcher)
         shell.toggle(.jumpTo)
         #expect(shell.panel == .jumpTo && !shell.showsSwitcher)
@@ -216,36 +214,30 @@ struct ShellStateTests {
         await h.stop()
     }
 
-    /// Escape on `RecorderTableView` clears a visible selection first; with nothing selected (or
-    /// while hidden behind another lens), it hands Escape to the shell.
-    @Test func recorderTableEscapeClearsVisibleSelectionThenCallsShell() {
-        final class OneRowSource: NSObject, NSTableViewDataSource {
-            func numberOfRows(in tableView: NSTableView) -> Int { 1 }
+    /// Escape in the rows is the workspace's to answer: the table leaves it alone, whatever is selected.
+    @Test func escapeInTheRowsGoesOnToTheWorkspace() throws {
+        final class Around: Pane {
+            var escapes = 0
+            override func takeEscape() -> Bool {
+                escapes += 1
+                return true
+            }
         }
-        let source = OneRowSource()
-        let table = RecorderTableView()
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("record")))
-        table.allowsEmptySelection = true
-        table.dataSource = source
-        table.reloadData()
-
-        var escapes = 0
-        table.onEscape = { escapes += 1 }
-
-        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-        table.cancelOperation(nil)
-        #expect(table.selectedRow == -1)
-        #expect(escapes == 0)
-
-        table.cancelOperation(nil)
-        #expect(escapes == 1)
-
-        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-        table.isInteractive = false
-        table.cancelOperation(nil)
-        #expect(table.selectedRow == 0)
-        #expect(escapes == 2)
+        let table = RowTable(label: "Record"), around = Around(), hosted = HostedView(around, width: 400, height: 200)
+        defer { hosted.close() }
+        around.pin(table)
+        table.show(LatestFirstPage(oldestFirst: [(id: RowID(1), row: RowContent(kind: .fact, spoken: "one"))]))
+        hosted.draw()
+        #expect(hosted.window.makeFirstResponder(table.table))
+        for picked in [RowID(1), nil] {
+            table.select(picked)
+            let before = around.escapes
+            table.table.keyDown(with: KeyboardFocusTests.key(53, "\u{1b}"))
+            #expect(around.escapes == before + 1 && table.selection == picked)
+        }
     }
+
+    /// while hidden behind another lens), it hands Escape to the shell.
 
     /// A Stop picked in Jump to or the menu bar waits for its confirmation only while
     /// it can still be sent as it was asked: in the history it was picked in, while the computer

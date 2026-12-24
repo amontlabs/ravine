@@ -95,7 +95,7 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
 
     let table = RowTableView()
     private(set) var page: any RowPage = LatestFirstPage(oldestFirst: [])
-    private(set) var selection: RowID?
+    private(set) var selection: RowID? { didSet { showRing() } }
     /// How many rows arrived above the rows in view since the newest one left it.
     private(set) var newAbove = 0 {
         didSet { if newAbove != oldValue { onNewAbove?(newAbove) } }
@@ -143,6 +143,33 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
             self, selector: #selector(liveScrollStarted), name: NSScrollView.willStartLiveScrollNotification, object: self)
         center.addObserver(
             self, selector: #selector(liveScrollEnded), name: NSScrollView.didEndLiveScrollNotification, object: self)
+        wantsLayer = true
+        center.addObserver(
+            self, selector: #selector(focusMayHaveMoved), name: KeyboardFocusTracker.didChangeNotification, object: nil)
+    }
+
+    // MARK: Focus ring
+
+    /// A selected row says where the keyboard is. With none selected the list itself does, while the person
+    /// moves by the keyboard.
+    private(set) var isRinged = false {
+        didSet {
+            layer?.borderColor = look.cgColor(.focusRing)
+            layer?.borderWidth = isRinged ? Metrics.focusRingWidth : 0
+        }
+    }
+
+    /// `hasKeyboard` is given while AppKit moves the keyboard: the window says who has it only after.
+    fileprivate func showRing(hasKeyboard: Bool? = nil) {
+        isRinged = selection == nil && window?.isKeyWindow == true && KeyboardFocusTracker.shared.isKeyboardNavigating
+            && hasKeyboard ?? (window?.firstResponder === table)
+    }
+
+    @objc private func focusMayHaveMoved() { showRing() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        showRing()
     }
 
     // MARK: Rows
@@ -478,11 +505,13 @@ final class RowTableView: NSTableView {
 
     override func becomeFirstResponder() -> Bool {
         redrawSelected()
+        owner?.showRing(hasKeyboard: true)
         return super.becomeFirstResponder()
     }
 
     override func resignFirstResponder() -> Bool {
         redrawSelected()
+        owner?.showRing(hasKeyboard: false)
         return super.resignFirstResponder()
     }
 

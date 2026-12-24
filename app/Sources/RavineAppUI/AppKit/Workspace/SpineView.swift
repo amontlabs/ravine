@@ -549,25 +549,20 @@ extension OpticalSpineModel {
             recorderBehind: isBehind, recorderBehindFromNs: isBehind ? own ?? max(first, newest &- 120_000_000_000) : nil)
     }
 
-    /// The earliest damage on the way to `computer`: to its own record, or to that of a computer it was forked
+    /// The damage in the past of `computer`: to its own record, and to that of each computer it was forked
     /// from, one dropped since too, up to the fork. What such a computer did after the fork is not in its past.
-    /// Damage whose place is not known counts from the start of its record: it is never left out for that.
+    /// Damage whose place is not known has no line: it is never left out for that.
     @MainActor
-    private static func damage(
-        _ store: RavineStore, _ computer: UInt64, _ lineage: [OpticalSpineSegment]
-    ) -> (timeNs: Int64, seq: UInt64?)? {
-        var child = computer, found: [(timeNs: Int64, seq: UInt64?)] = []
+    static func damages(_ store: RavineStore, _ computer: UInt64) -> [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] {
+        var child = computer, found: [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] = []
         for id in [computer] + store.forkAncestors(of: computer) {
             defer { child = id }
             guard let pin = store.feed(id).verifyFailure, !pin.couldNotCheck else { continue }
-            let log = store.feed(id).log, stretch = lineage.first { $0.computerId == id }
-            // The bench has no stretch of a computer the state shown no longer names: its past ends where the
-            // bench begins.
-            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0, end = stretch == nil ? start : stretch?.endNs ?? .max
             guard let seq = pin.seq else {
-                found.append((start, nil))
+                found.append((id, nil, nil))
                 continue
             }
+            let log = store.feed(id).log
             // Of a line older than those held, only its own record says about when it was.
             let isHeld = id == computer || log.lines.first.map { $0.seq <= seq } == true
             let time = isHeld ? SpineBench.timeNs(forSeq: seq, in: log) : nil
@@ -579,9 +574,23 @@ extension OpticalSpineModel {
                     continue
                 }
             }
-            found.append((max(start, min(time ?? start, end)), seq))
+            found.append((id, seq, time))
         }
-        return found.min { $0.timeNs < $1.timeNs }
+        return found
+    }
+
+    /// Where the earliest damage in the past of `computer` stands on the bench of `lineage`.
+    @MainActor
+    private static func damage(
+        _ store: RavineStore, _ computer: UInt64, _ lineage: [OpticalSpineSegment]
+    ) -> (timeNs: Int64, seq: UInt64?)? {
+        damages(store, computer).map { found in
+            let stretch = lineage.first { $0.computerId == found.computer }
+            // The bench has no stretch of a computer the state shown no longer names: its past ends where the
+            // bench begins.
+            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0, end = stretch == nil ? start : stretch?.endNs ?? .max
+            return (found.seq == nil ? start : max(start, min(found.timeNs ?? start, end)), found.seq)
+        }.min { $0.timeNs < $1.timeNs }
     }
 }
 

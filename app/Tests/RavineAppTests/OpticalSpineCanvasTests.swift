@@ -15,7 +15,7 @@ import Testing
     /// 3.6 seconds a point.
     @MainActor
     final class Bench {
-        let view = OpticalSpineCanvasNSView()
+        let view = SpineCanvas()
         var now: Int64
         private(set) var series = GrainSeries()
         private var seq: UInt64 = 0
@@ -24,7 +24,7 @@ import Testing
         init(age: Int64 = 3600 * second) {
             now = start + age
             view.clock = { [unowned self] in now }
-            view.palette = Palette(scheme: .dark)
+            view.appearance = NSAppearance(named: .darkAqua)
             view.frame = CGRect(x: 0, y: 0, width: 1000, height: DesignTokens.Layout.spineHeight)
             for kind in ["model_call", "tool_call", "file_change", "host_reached", "report"] { record(kind, at: start + 60 * second) }
         }
@@ -38,15 +38,15 @@ import Testing
             lastLineNs = max(lastLineNs, timeNs)
         }
 
-        /// Hands the view what SwiftUI would, and returns how many images it drew for it.
+        /// Hands the view what the workspace would, and returns how many images it drew for it.
         @discardableResult
-        func apply(lens: ComputerLens = .record, selected: Int64? = nil, verifyFailed: Int64? = nil, isLive: Bool = true) -> Int {
-            let before = view.drawnImageCount
-            view.apply(model(lens: lens, selected: selected, verifyFailed: verifyFailed, isLive: isLive))
-            return view.drawnImageCount - before
+        func apply(lens: ComputerLens = .record, selected: Int64? = nil, isLive: Bool = true) -> Int {
+            let before = view.drawnImages
+            view.apply(model(lens: lens, selected: selected, isLive: isLive))
+            return view.drawnImages - before
         }
 
-        private func model(lens: ComputerLens, selected: Int64?, verifyFailed: Int64? = nil, isLive: Bool = true) -> OpticalSpineModel {
+        private func model(lens: ComputerLens, selected: Int64?, isLive: Bool = true) -> OpticalSpineModel {
             OpticalSpineModel(
                 computerId: 1,
                 lineage: [OpticalSpineSegment(computerId: 1, name: "agent-1", startNs: start, endNs: nil, isOwn: true)],
@@ -56,16 +56,16 @@ import Testing
                 sources: [GrainBenchSource(series: series, fromNs: start)], grainVersion: seq, gapTimesNs: [],
                 activeLens: lens, activeSpan: nil,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 1, startNs: $0, endNs: $0) },
-                verifyFailTimeNs: verifyFailed, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+                verifyFailTimeNs: nil, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
         }
 
-        /// Every layer of the bench, the lowest first: the backdrop, five strata, the chrome, then the
-        /// overlays.
-        var layers: [CALayer] { view.layer?.sublayers?.first?.sublayers ?? [] }
+        /// Every layer of the bench, the lowest first: the two of the ground, five strata, the chrome, then
+        /// the overlays.
+        var layers: [CALayer] { view.layer?.sublayers ?? [] }
 
         /// The overlay filled with `color`, when it shows.
         func shown(_ color: CGColor) -> CAShapeLayer? {
-            layers.compactMap { $0 as? CAShapeLayer }.first { !$0.isHidden && $0.fillColor == color }
+            layers.compactMap { $0 as? CAShapeLayer }.first { $0.path != nil && $0.fillColor == color }
         }
 
         /// What each stratum's layer holds, from Model to Report.
@@ -75,18 +75,17 @@ import Testing
 
         /// What a view that never drew before holds for the same lines, at the same moment.
         func freshStrata() throws -> [Data] {
-            let fresh = OpticalSpineCanvasNSView()
+            let fresh = SpineCanvas()
             fresh.clock = { [unowned self] in now }
-            fresh.palette = view.palette
+            fresh.appearance = view.appearance
             fresh.frame = view.frame
             fresh.apply(model(lens: .record, selected: nil))
-            defer { fresh.tearDown() }
             return try Self.strata(of: fresh)
         }
 
-        private static func strata(of view: OpticalSpineCanvasNSView) throws -> [Data] {
-            let images = try #require(view.layer?.sublayers?.first?.sublayers)
-            return try images[1...5].map { layer in
+        private static func strata(of view: SpineCanvas) throws -> [Data] {
+            let images = try #require(view.layer?.sublayers)
+            return try images[2...6].map { layer in
                 let contents = try #require(layer.contents)
                 let image = contents as! CGImage
                 return try #require(image.dataProvider?.data) as Data
@@ -104,7 +103,7 @@ import Testing
         /// The moment a click at `x` opens the record at.
         func click(x: CGFloat) throws -> Int64 {
             var opened: Int64?
-            view.onJumpToStratumTime = { _, timeNs in opened = timeNs }
+            view.onJump = { _, timeNs in opened = timeNs }
             view.mouseDown(with: try pointer(.leftMouseDown, x: x))
             view.mouseUp(with: try pointer(.leftMouseUp, x: x))
             return try #require(opened)
@@ -113,7 +112,7 @@ import Testing
         /// What the readout says with the pointer at `x`.
         func hover(x: CGFloat) throws -> String {
             var readout: OpticalSpineReadout?
-            view.onReadoutChange = { readout = $0 }
+            view.onReadout = { readout = $0 }
             view.mouseExited(with: try pointer(.mouseMoved, x: x))
             view.mouseMoved(with: try pointer(.mouseMoved, x: x))
             return try #require(readout).value
@@ -153,8 +152,8 @@ import Testing
         #expect(old.value == "#12 · 14:02")
     }
 
-    /// The backdrop, five strata and the chrome.
-    static let everyImage = 7
+    /// The five strata and the chrome.
+    static let everyImage = 6
 
     @Test func aNewLineDrawsItsStratumAlone() {
         let bench = Bench()
@@ -166,7 +165,6 @@ import Testing
         bench.now += Self.second
         bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
         #expect(bench.apply() == 1)
-        bench.view.tearDown()
     }
 
     /// A lens or a selection draws nothing for itself; the live end alone moves the images, once it
@@ -180,9 +178,8 @@ import Testing
             #expect(bench.apply(lens: lens, selected: Self.start + 900 * Self.second) == 0, "\(lens)")
         }
         bench.now += 4 * Self.second
-        #expect(bench.apply(lens: .diff) == Self.everyImage)
+        #expect(bench.apply(lens: .diff) > 0 && bench.view.drawnAxis?.t1 == bench.now)
         #expect(bench.apply(lens: .network) == 0)
-        bench.view.tearDown()
     }
 
     /// Each stratum sits at its own pitch under the rail, and a lens dims the ones it does not read.
@@ -190,44 +187,39 @@ import Testing
         let bench = Bench()
         for lens in ComputerLens.allCases {
             bench.apply(lens: lens)
-            let strata = bench.layers[1...5]
+            let strata = bench.layers[2...6]
             #expect(strata.map(\.opacity) == GrainBenchStyle.opacities(emphasized: GrainBenchStyle.emphasizedStrata(for: lens)), "\(lens)")
             for (index, layer) in strata.enumerated() {
                 #expect(layer.frame.minY == DesignGeometry.GrainBench.strataTop + CGFloat(index) * DesignGeometry.GrainBench.stratumPitch)
                 #expect(layer.frame.height == DesignGeometry.GrainBench.stratumPitch)
             }
         }
-        bench.view.tearDown()
     }
 
     @Test func aRefusedHostIsACarmineMarkOfTheChrome() throws {
         let bench = Bench()
         bench.apply()
-        let carmine = Palette(scheme: .dark).swatch(.carmine)
+        let carmine = Palette(isDark: true).swatch(.carmine)
         // On a screen of one pixel to a point the mark falls between two rows, at half strength each.
         func marks() throws -> Int {
-            let contents = try #require(bench.layers[6].contents)
+            let contents = try #require(bench.layers[7].contents)
             return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine, alphaOver: 60)
         }
         #expect(try marks() == 0)
         bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
         bench.apply()
         #expect(try marks() > 0)
-        bench.view.tearDown()
     }
 
-    @Test func theNeedleIsClayAndAFailedCheckCarmineOnlyWhileThereIsOne() throws {
+    @Test func theNeedleIsClayOnlyWhileALineIsSelected() throws {
         let bench = Bench()
-        let palette = Palette(scheme: .dark)
-        let clay = palette.swatch(.clay).cgColor, carmine = palette.swatch(.carmine).cgColor
+        let clay = Palette(isDark: true).swatch(.clay).cgColor
         let moment = Self.start + 900 * Self.second
-        bench.apply(selected: moment, verifyFailed: moment)
+        bench.apply(selected: moment)
         let x = try #require(bench.view.drawnAxis?.x(for: moment))
         #expect(abs(try #require(bench.shown(clay)?.path?.boundingBox).midX - x) <= 3)
-        #expect(abs(try #require(bench.shown(carmine)?.path?.boundingBox).minX - x) <= 4)
         bench.apply()
-        #expect(bench.shown(clay) == nil && bench.shown(carmine) == nil)
-        bench.view.tearDown()
+        #expect(bench.shown(clay) == nil)
     }
 
     @Test func aBenchThatIsNotLiveEndsAtItsNewestLine() {
@@ -237,7 +229,6 @@ import Testing
         #expect(bench.view.drawnAxis?.t1 == Self.start + 1800 * Self.second)
         bench.apply()
         #expect(bench.view.drawnAxis?.t1 == bench.now)
-        bench.view.tearDown()
     }
 
     @Test func theLiveEndMovesByWholePoints() {
@@ -251,102 +242,20 @@ import Testing
         #expect(bench.view.drawnAxis?.t1 == end)
         bench.now += 3 * Self.second
         bench.record("model_call", at: bench.now)
-        #expect(bench.apply() == Self.everyImage)
+        #expect(bench.apply() > 0, "the images whose columns moved, and the chrome")
         #expect(bench.view.drawnAxis?.t1 == bench.now)
-        bench.view.tearDown()
-    }
-
-    /// A window that is on screen when the test says so.
-    private final class SeenWindow: NSWindow {
-        var isSeen = true {
-            didSet { NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self) }
-        }
-        override var occlusionState: NSWindow.OcclusionState { isSeen ? .visible : [] }
-    }
-
-    /// The waits of a view for its next refresh, which end when the test says so.
-    @MainActor
-    private final class Pauses {
-        private(set) var asked: [Double] = []
-        private var last: AsyncStream<Void>.Continuation?
-
-        func wait(_ seconds: Double) async throws {
-            asked.append(seconds)
-            let (over, end) = AsyncStream<Void>.makeStream()
-            last = end
-            for await _ in over {}
-            try Task.checkCancellation()
-        }
-
-        func end() { last?.finish() }
-
-        /// What was asked for once every task that was ready has run.
-        func settled() async -> [Double] {
-            for _ in 0..<50 { await Task.yield() }
-            return asked
-        }
-    }
-
-    /// The live end is drawn again each time it moved a whole point, half a second to a minute
-    /// apart, and only for a computer that runs, on a window that is seen.
-    @Test func theLiveEndIsDrawnAgainByItselfWhileItIsSeen() async {
-        let bench = Bench()
-        let pauses = Pauses()
-        bench.view.pause = { try await pauses.wait($0) }
-        let window = SeenWindow(contentRect: bench.view.frame, styleMask: [.borderless], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        window.contentView?.addSubview(bench.view)
-        #expect(await pauses.settled().isEmpty)
-
-        bench.apply()
-        let point = (bench.view.drawnAxis?.nanosecondsPerPoint ?? 0) / Double(Self.second)
-        #expect((3.6...3.8).contains(point))
-        #expect(await pauses.settled() == [point])
-        let before = bench.view.drawnImageCount
-        bench.now += 4 * Self.second
-        pauses.end()
-        #expect(await pauses.settled().count == 2)
-        #expect(bench.view.drawnImageCount - before == Self.everyImage)
-        #expect(bench.view.drawnAxis?.t1 == bench.now)
-
-        // Out of sight nothing waits, and what is seen again is up to date at once.
-        window.isSeen = false
-        bench.now += 40 * Self.second
-        pauses.end()
-        #expect(await pauses.settled().count == 2)
-        #expect(bench.view.drawnAxis?.t1 != bench.now)
-        window.isSeen = true
-        #expect(bench.view.drawnAxis?.t1 == bench.now)
-        #expect(await pauses.settled().count == 3)
-
-        // A computer that stopped has no live end.
-        bench.apply(isLive: false)
-        pauses.end()
-        #expect(await pauses.settled().count == 3)
-        bench.view.tearDown()
-
-        for (age, seconds) in [(60 * Self.second, 0.5), (10 * 86_400 * Self.second, 60)] {
-            let other = Bench(age: age)
-            let asked = Pauses()
-            other.view.pause = { try await asked.wait($0) }
-            window.contentView?.addSubview(other.view)
-            other.apply()
-            #expect(await asked.settled() == [seconds])
-            other.view.tearDown()
-        }
-        window.close()
     }
 
     @Test func aNewSizeOrPaletteDrawsEverythingAgain() {
         let bench = Bench()
         #expect(bench.apply() == Self.everyImage)
-        var before = bench.view.drawnImageCount
+        var before = bench.view.drawnImages
         bench.view.setFrameSize(NSSize(width: 700, height: DesignTokens.Layout.spineHeight))
-        #expect(bench.view.drawnImageCount - before == Self.everyImage)
-        before = bench.view.drawnImageCount
-        bench.view.palette = Palette(scheme: .light)
-        #expect(bench.view.drawnImageCount - before == Self.everyImage)
-        bench.view.tearDown()
+        #expect(bench.view.drawnImages - before == Self.everyImage)
+        before = bench.view.drawnImages
+        bench.view.appearance = NSAppearance(named: .aqua)
+        bench.view.displayIfNeeded()
+        #expect(bench.view.drawnImages - before == Self.everyImage)
     }
 
     /// Ten days across the bench are 14 minutes a point, so the images' end stays while lines arrive.
@@ -373,7 +282,6 @@ import Testing
         // Away from the edge a click reads the same axis, from the start to the clock's now.
         let axis = SpineAxis(t0: Self.start, t1: bench.now, width: 1000)
         #expect(try bench.click(x: 400) == axis.time(at: 400))
-        bench.view.tearDown()
     }
 
     /// A record may hold a time before 1970: a clock set wrong, or a server that sends one.
@@ -415,7 +323,6 @@ import Testing
         for (stratum, name) in DesignCopy.strata.enumerated() {
             #expect(kept[stratum] == fresh[stratum], "\(name)")
         }
-        bench.view.tearDown()
     }
 
     /// Wherever the end cuts the lines, each is counted in one column: any end, bins of any width.
@@ -447,7 +354,7 @@ import Testing
     /// and shows on it.
     @MainActor
     private final class Rail {
-        let view = OpticalSpineCanvasNSView()
+        let view = SpineCanvas()
         let model: OpticalSpineModel
         private(set) var shown: [String] = []
 
@@ -473,7 +380,7 @@ import Testing
                 gapTimesNs: [], activeLens: .record, activeSpan: receipt, verifyFailTimeNs: nil, verifyFailSeq: nil,
                 recorderBehind: false, recorderBehindFromNs: nil)
             view.frame = CGRect(x: 0, y: 0, width: 1000, height: DesignTokens.Layout.spineHeight)
-            view.onReadoutChange = { [unowned self] in if let readout = $0, readout.title == "Receipt" { shown.append(readout.value) } }
+            view.onReadout = { [unowned self] in if let readout = $0, readout.title == "Receipt" { shown.append(readout.value) } }
             view.apply(model)
         }
 

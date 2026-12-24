@@ -28,7 +28,7 @@ import Testing
         let shell = ShellState()
         #expect(shell.panel == nil)
 
-        shell.openSwitcher()
+        shell.toggleSwitcher()
         shell.open(.newComputer)
         #expect(shell.panel == .newComputer)
         #expect(!shell.showsSwitcher)
@@ -38,7 +38,7 @@ import Testing
         shell.toggle(.jumpTo)
         #expect(shell.panel == nil)
 
-        shell.openSwitcher()
+        shell.toggleSwitcher()
         shell.toggle(.newComputer)
         #expect(shell.panel == .newComputer)
         #expect(!shell.showsSwitcher)

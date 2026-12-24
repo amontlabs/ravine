@@ -1,6 +1,5 @@
 import Foundation
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -149,13 +148,19 @@ import Testing
     }
 
     /// The tooltip of a checkpoint with a long name, near the right edge, stays whole in the lanes.
-    @Test func aWideTooltipStaysInsideTheLanes() {
-        let tooltip = OverviewTooltipState(
-            checkpointNumber: 7, headline: String(repeating: "long name ", count: 6), meta: "· web",
-            position: CGPoint(x: 780, y: 10), paneWidth: 800)
-        #expect(tooltip.x(width: 480) == 316)
-        #expect(tooltip.x(width: 10) == 780)
-        #expect(tooltip.x(width: 900) == 4, "wider than the lanes: its start shows")
+    @MainActor @Test func aWideTooltipStaysInsideTheLanes() throws {
+        typealias Canvases = AppKitCanvasesTests
+        let long = Canvases.checkpoint(7, at: 290 * Canvases.second, label: String(repeating: "long name ", count: 6))
+        let lanes = Canvases.Lanes(.dark, OverviewWorkbenchModel(
+            lanes: [Canvases.Lanes.lane(1, "web", checkpoints: [long])], range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Canvases.second)))
+        lanes.move(to: CGPoint(x: lanes.x(290), y: 38))
+        let wide = try #require(lanes.tooltip)
+        #expect(wide.width > 300 && abs(wide.maxX - 596) <= 1)
+        lanes.move(to: CGPoint(x: lanes.x(20), y: 10))
+        #expect(try #require(lanes.tooltip).minX == (lanes.x(20) + 12).rounded(), "one with room stands beside the pointer")
+        lanes.canvas.setFrameSize(NSSize(width: 200, height: 144))
+        lanes.move(to: CGPoint(x: lanes.x(290), y: 38))
+        #expect(try #require(lanes.tooltip).minX == 4, "wider than the lanes: its start shows")
     }
 
     // MARK: Kinds of change
@@ -285,24 +290,21 @@ import Testing
     @Test func theHistoryBarIsNoWiderThanItsPane() async throws {
         let h = Harness()
         try await h.start()
-        struct Bar: View {
-            let store: RavineStore
-            let chips: [HistoryFilterChip]
-            @State private var query = ""
-            @FocusState private var focused: Bool
-
-            var body: some View {
-                OverviewHistoryHeaderBar(
-                    store: store, totalCount: 1_204, shownCount: 87, latestEntry: nil, collapsed: .constant(false), chips: chips,
-                    searchQuery: $query, searchFocused: $focused, onRemoveChip: { _ in }, onBackspaceEmpty: {}, onSubmitSearch: {},
-                    onEscapeSearch: {}, computerName: { "a-computer-with-a-long-name-\($0)" })
-            }
-        }
-        let many = HistoryDisplayKind.allCases.map(HistoryFilterChip.kind) + (1...4).map(HistoryFilterChip.computer)
-        for chips in [[], [.kind(.network)], many] as [[HistoryFilterChip]] {
-            let host = NSHostingController(rootView: Bar(store: h.store, chips: chips))
+        var computers: Set<UInt64> = []
+        for n in 1...4 { computers.insert(try await h.setUpComputer("a-computer-with-a-long-name-\(n)")) }
+        for (kinds, picked) in [([], []), ([.network], []), (Set(HistoryDisplayKind.allCases), computers)] as [(Set<HistoryDisplayKind>, Set<UInt64>)] {
+            (h.store.historyDisplayKinds, h.store.historyComputers) = (kinds, picked)
             for width in [691.0, 440, 1_260] {
-                #expect(host.sizeThatFits(in: CGSize(width: width, height: 32)).width <= width, "\(chips.count) filters in \(width)")
+                let pane = HistoryPane(store: h.store, shell: ShellState()), hosted = HostedView(pane, width: width, height: 320)
+                await hosted.settle(for: 2)
+                #expect(pane.filter.title == (kinds.isEmpty ? "Filter" : "Filter · \(kinds.count + picked.count)"))
+                #expect(pane.search.frame.width >= 120)
+                let bar = try #require(pane.search.superview?.superview)
+                for view in hosted.seen where view.isDescendant(of: bar) {
+                    let place = view.convert(view.bounds, to: pane)
+                    #expect(place.maxX <= width && place.minX >= 0, "\(type(of: view)) with \(kinds.count) filters in \(width)")
+                }
+                hosted.close()
             }
         }
         await h.stop()
@@ -326,7 +328,9 @@ import Testing
         let taken = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id))
         try #require(taken.count == 2)
         let first = try #require(taken.min())
-        let hosted = HostedView(OverviewContainerView(store: h.store, onOpenNewComputer: {}), width: 1_100, height: 760)
+        let hosted = HostedView(
+            OverviewView(store: h.store, shell: ShellState(), defaults: try #require(UserDefaults(suiteName: "overview-\(UUID().uuidString)"))),
+            width: 1_100, height: 760)
         await hosted.settle { hosted.reads("Restore #\(first)…") }
         let question = "Restore web to #\(first)?"
         #expect(hosted.press("Restore #\(first)…"))

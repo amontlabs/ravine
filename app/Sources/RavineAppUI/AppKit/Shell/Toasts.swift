@@ -24,13 +24,13 @@ final class Toasts: ModelPane {
     }
 
     override func update() {
-        list.sync(model.fleet.notices.map(Shown.init), make: { [model] in NoticeCard(model, $0.notice) }, update: { _, _ in })
+        list.sync(model.fleet.notices.map(Shown.init), make: { [model] in ToastCard(model, $0.notice) }, update: { _, _ in })
     }
 }
 
 /// One notice: its text, a text to copy or a button when it has one, and a close button. One that only
 /// informs goes on its own, but not under the pointer.
-final class NoticeCard: ModelPane {
+final class ToastCard: ModelPane {
     private static let lifetime: Duration = .seconds(6)
 
     private let notice: FleetNotice

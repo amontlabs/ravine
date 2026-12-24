@@ -1,6 +1,6 @@
+import Foundation
 import RavineAppCore
 import RavineClient
-import SwiftUI
 
 /// Words of Ravine's with names in them: of hosts, files, tools and models, and any other text a
 /// program or a server chose. A name is kept apart from the words around it, so that a row can set
@@ -45,15 +45,6 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
     init(stringLiteral value: String) { pieces = value.isEmpty ? [] : [Piece(typed: value, isName: false)] }
     init(stringInterpolation: StringInterpolation) { pieces = stringInterpolation.pieces }
 
-    /// The phrase for a `Text`, each part in its font.
-    func attributed(words: Font, names: Font) -> AttributedString {
-        pieces.reduce(into: AttributedString()) { out, piece in
-            var part = AttributedString(piece.text)
-            part.font = piece.isName ? names : words
-            out += part
-        }
-    }
-
     static func + (a: RecordPhrase, b: RecordPhrase) -> RecordPhrase {
         var sum = a
         sum.pieces += b.pieces
@@ -85,8 +76,6 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
 /// not known here: such a line shows its fields. `host` is where the computer runs: the ports and
 /// files its lines name are that host's.
 enum RecordLineWords {
-    static func text(of line: RecordLine, on host: HostID = .local) -> String? { phrase(of: line, on: host)?.text }
-
     static func phrase(of line: RecordLine, on host: HostID = .local) -> RecordPhrase? {
         guard line.is == .fact else { return reported(line) }
         switch line.kind {

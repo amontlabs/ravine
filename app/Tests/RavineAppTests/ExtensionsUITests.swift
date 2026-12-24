@@ -1,6 +1,5 @@
 import AppKit
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -136,12 +135,12 @@ import Testing
             let draft = anthropic.draft
             #expect(draft.name == "anthropic-api-key" && draft.hosts == ["api.anthropic.com"] && draft.envVar == "ANTHROPIC_API_KEY")
             #expect(draft.places == ["header:x-api-key", "authorization:Bearer"] && draft.knownPrefix == "sk-ant-")
-            #expect(SecretsDockContent.templateHint(draft)
+            #expect(SecretsDock.templateHint(draft)
                 == "Read as ANTHROPIC_API_KEY · Begins with sk-ant-")
             // GitHub's tokens begin in several ways: no beginning is said.
             let github = try #require(options.first { $0.template.template == "github-token" })
             #expect(github.draft.knownPrefix == nil)
-            #expect(!SecretsDockContent.templateHint(github.draft).contains("Begins with"))
+            #expect(!SecretsDock.templateHint(github.draft).contains("Begins with"))
             // Nothing of a draft is a value: its fields are names, hosts and hints only.
             #expect(Mirror(reflecting: draft).children.allSatisfy { !($0.value is SecretBytes) })
             #expect(ExtensionPresets.envVar(forSecretNamed: "anthropic-api-key", in: h.store.extensionList.value) == "ANTHROPIC_API_KEY")
@@ -183,7 +182,7 @@ import Testing
                 return
             }
             #expect(refusal.code == .manifestRefused && refusal.reason == "unknownTool" && refusal.field == "tools[0]")
-            #expect(ExtensionImportNotice.refusalText(refusal).hasSuffix(
+            #expect(ExtensionsPanel.refusalText(refusal).hasSuffix(
                 " (unknownTool at tools[0]): this Ravine gives an extension no tools: leave the list empty."))
             let notJSON = await h.store.importExtension(manifest: Data("{".utf8))
             guard case .refused(let broken) = notJSON else {
@@ -191,8 +190,8 @@ import Testing
                 return
             }
             #expect(broken.reason == "notJson" && broken.field.isEmpty)
-            #expect(ExtensionImportNotice.refusalText(broken) == "Refused: the manifest, line 1 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many.")
-            #expect(ExtensionImportNotice.refusalText(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")) == "Refused: notJson")
+            #expect(ExtensionsPanel.refusalText(broken) == "Refused: the manifest, line 1 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many.")
+            #expect(ExtensionsPanel.refusalText(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")) == "Refused: notJson")
             // A shipped id is refused, not replaced.
             tools["id"] = "anthropic"
             tools["tools"] = []
@@ -207,16 +206,35 @@ import Testing
 
     /// A rule of an extension is shown whole: eight values, the last of which lets a model that runs in
     /// the cloud be called, are not cut at the end of a line.
-    @Test func aRuleAnExtensionBringsIsShownWhole() {
-        func height(_ values: [String]) -> CGFloat {
-            let rule = Wire.decode(ExtensionRuleGrant.self, [
-                "id": "allow-chat", "action": "allow", "service": 11_434, "method": "POST", "path": "/api/chat",
-                "field": ["key": "model", "op": "equals", "values": values],
-            ] as [String: Any])
-            return NSHostingView(rootView: ExtensionRuleLine(rule: rule).frame(width: 440)).fittingSize.height
+    @Test func aRuleAnExtensionBringsIsShownWhole() async throws {
+        try await withSetup { s in
+            let names = (1...7).map { "a-model-of-this-mac-number-\($0)" } + ["any-model-cloud"]
+            let kept = await s.h.store.importExtension(manifest: try Self.manifest([
+                "v": 1, "kind": "declarative", "id": "local-models", "name": "Local models",
+                "presets": ["hosts": [], "read": [], "secrets": [], "services": [["port": 11_434, "name": "ollama"]]],
+                "rules": [[
+                    "id": "allow-chat", "action": "allow", "service": 11_434, "method": "POST", "path": "/api/chat",
+                    "field": ["key": "model", "op": "equals", "values": names],
+                ] as [String: Any]],
+                "decoders": [], "panels": [], "tools": [],
+            ]))
+            guard case .imported = kept else {
+                Issue.record("not imported: \(kept)")
+                return
+            }
+            #expect(await s.h.store.loadExtensions())
+            let panel = ExtensionsPanel(s.h.model()), hosted = HostedView(panel, width: ExtensionsPanel.width, height: ExtensionsPanel.height)
+            defer { hosted.close() }
+            await hosted.settle(for: 5)
+            let row = try #require(hosted.views(ExtensionCatalogRowView.self).first { $0.accessibilityLabel()?.contains("Local models") == true })
+            #expect(row.accessibilityPerformPress())
+            #expect(await hosted.settle { hosted.reads("any-model-cloud") })
+            let rule = try #require(hosted.views(OpticalLabel.self).first { $0.text.contains("any-model-cloud") })
+            for name in names { #expect(rule.text.contains(name)) }
+            let line = OpticalLabel("one", face: .mono, size: Plex.Size.small).fittingSize.height
+            #expect(rule.frame.height >= 4 * line, "it goes on over as many lines as it takes")
+            #expect(rule.frame.height >= rule.intrinsicContentSize.height && rule.convert(rule.bounds, to: panel).maxX <= panel.bounds.width)
         }
-        let names = (1...7).map { "a-model-of-this-mac-number-\($0)" }
-        #expect(height(names + ["any-model-cloud"]) > 3 * height(["llama3"]))
     }
 
     /// A template of an imported extension is told from one Ravine ships: an extension chooses its own
@@ -243,8 +261,8 @@ import Testing
             let options = ExtensionPresets.secretOptions(h.store.extensionList.value)
             let shipped = try #require(options.first { $0.template.template == "anthropic-api-key" })
             let imported = try #require(options.first { $0.template.template == "anthropic-key" })
-            #expect(SecretsDockContent.presetDetail(shipped) == "Anthropic")
-            #expect(SecretsDockContent.presetDetail(imported) == "imported · Anthropic")
+            #expect(SecretsDock.presetDetail(shipped) == "Anthropic")
+            #expect(SecretsDock.presetDetail(imported) == "imported · Anthropic")
         }
     }
 
@@ -265,8 +283,8 @@ import Testing
                 "+ allow api.anthropic.com", "+ read api.anthropic.com",
                 "+ allow allow-anthropic-web-search on api.anthropic.com", "+ hold hold-anthropic-web-fetch on api.anthropic.com",
             ])
-            #expect(ExtensionGrantsView.matchText(.versionedPrefix("web_fetch_")) == "web_fetch_…")
-            #expect(ExtensionGrantsView.templateLine(inspect.grants.secretTemplates[0])
+            #expect(ExtensionsPanel.matchText(.versionedPrefix("web_fetch_")) == "web_fetch_…")
+            #expect(ExtensionsPanel.templateLine(inspect.grants.secretTemplates[0])
                 == "anthropic-api-key → ANTHROPIC_API_KEY · sk-ant-…")
         }
     }
@@ -439,13 +457,13 @@ import Testing
         try await withSetup { s in
             let h = s.h
             #expect(await h.store.loadTrafficPanels())
-            #expect(ExtensionPanelsStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer).isEmpty,
+            #expect(ExtensionStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer).isEmpty,
                     "no panel before an extension is enabled")
             let digest = try #require(h.store.extensionList.value?.extensions.first { $0.id == "anthropic" }?.digest)
             _ = try #require(await h.store.submitAnswered(
                 .installExtension(computer: s.computer, id: "anthropic", shownDigest: digest), history: h.store.projection?.history))
             try await h.eventually("installed") { h.store.projection?.extensions(of: s.computer).first?.enabled == true }
-            let keys = ExtensionPanelsStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer)
+            let keys = ExtensionStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer)
             #expect(keys == [PanelKey(computer: s.computer, extension: "anthropic", panel: "anthropic-traffic")])
 
             let key = keys[0]
@@ -595,7 +613,7 @@ import Testing
                 return
             }
             #expect(refusal.reason == "tooLarge" && refusal.code == .manifestRefused)
-            #expect(ExtensionImportNotice.refusalText(refusal) == "\(DesignCopy.Extensions.refused): \(large.lastPathComponent) (tooLarge): the manifest is larger than the 64 KiB one may hold.")
+            #expect(ExtensionsPanel.refusalText(refusal) == "\(DesignCopy.Extensions.refused): \(large.lastPathComponent) (tooLarge): the manifest is larger than the 64 KiB one may hold.")
             #expect(h.engine.locked { h.engine.clientCalls } == calls, "nothing was sent")
             if case .success(let data) = await ManifestFile.read(large) { Issue.record("read \(data.count) bytes") }
 
@@ -632,7 +650,7 @@ import Testing
                 Issue.record("a manifest with a broken map was not refused: \(h.store.extensionImport)")
                 return
             }
-            #expect(ExtensionImportNotice.refusalText(refusal) == "Refused: calls.rvn, line 6: this side already has an \"envelope\" line.")
+            #expect(ExtensionsPanel.refusalText(refusal) == "Refused: calls.rvn, line 6: this side already has an \"envelope\" line.")
             #expect(h.engine.locked { h.engine.extensionCalls } == before, "nothing was sent")
 
             try Data("reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  envelope a\n  on string a { }\n}\n".utf8).write(to: map)
@@ -658,11 +676,11 @@ import Testing
         try await withSetup { s in
             let h = s.h
             let option = try #require(ExtensionPresets.secretOptions(h.store.extensionList.value).first { $0.template.template == "anthropic-api-key" })
-            #expect(SecretsDockContent.keepsTemplate(option, name: "anthropic-api-key"))
-            #expect(SecretsDockContent.keepsTemplate(option, name: " anthropic-api-key "))
-            #expect(!SecretsDockContent.keepsTemplate(option, name: "anthropic-api-key-2"))
-            #expect(!SecretsDockContent.keepsTemplate(option, name: ""))
-            #expect(SecretsDockContent.keepsTemplate(nil, name: "anything"))
+            #expect(SecretsDock.keepsTemplate(option, name: "anthropic-api-key"))
+            #expect(SecretsDock.keepsTemplate(option, name: " anthropic-api-key "))
+            #expect(!SecretsDock.keepsTemplate(option, name: "anthropic-api-key-2"))
+            #expect(!SecretsDock.keepsTemplate(option, name: ""))
+            #expect(SecretsDock.keepsTemplate(nil, name: "anything"))
         }
     }
 
@@ -675,7 +693,7 @@ import Testing
                 history: h.store.projection?.history))
             let key = ActionKey.extensionOn(computer: s.computer, id: "anthropic")
             try await h.eventually("refused") { h.store.actions.lastEnd(key) != nil }
-            #expect(ExtensionActionsBar.problem(h.store, key) == DesignCopy.Extensions.changedSinceShown)
+            #expect(ExtensionsPanel.problem(h.store, key) == DesignCopy.Extensions.changedSinceShown)
             #expect(DesignCopy.Extensions.open == "Extensions")
         }
     }
@@ -738,7 +756,7 @@ import Testing
                 ["label": "Cost", "value": 1.5, "unpriced": 2], ["label": "Calls", "value": 3, "unpriced": 0], ["label": "Model", "value": NSNull()],
             ],
         ] as [String: Any])
-        #expect(summary.items.map(PanelSummaryStrip.unpriced) == ["(2 \(DesignCopy.Panels.notPriced))", nil, nil])
+        #expect(summary.items.map(ExtensionStrip.unpriced) == ["(2 \(DesignCopy.Panels.notPriced))", nil, nil])
         #expect(DesignCopy.Panels.notPriced == "not priced")
     }
 
@@ -753,16 +771,16 @@ import Testing
                 ["kind": "list", "id": "r", "columns": [["id": "stop", "label": "Stop"]], "rows": [[String]](), "seen": 0, "truncated": false],
             ],
         ] as [String: Any])
-        #expect(PanelWidgets.showsEmpty(view))
+        #expect(ExtensionStrip.showsEmpty(view))
     }
 
     /// A panel's badge names the extension that brings it, its id when the list does not name it.
     @Test func aPanelsBadgeNamesItsExtension() async throws {
         try await withSetup { s in
             let h = s.h
-            let names = ExtensionPanelsStrip.names(h.store.extensionList.value)
+            let names = ExtensionStrip.names(h.store.extensionList.value)
             #expect(names["anthropic"] == "Anthropic")
-            #expect(ExtensionPanelsStrip.names(nil)["anthropic"] == nil)
+            #expect(ExtensionStrip.names(nil)["anthropic"] == nil)
         }
     }
 
@@ -794,8 +812,8 @@ import Testing
             return
         }
         #expect(table.truncated && PanelMore.text(truncated: table.truncated, total: table.groups, shown: table.rows.count, capped: true) == "+12 more")
-        #expect(PanelWidgets.isEmpty(.list(list)) && !PanelWidgets.isEmpty(view.widgets[1]))
-        #expect(!PanelWidgets.showsEmpty(view), "38 calls counted")
+        #expect(ExtensionStrip.isEmpty(.list(list)) && !ExtensionStrip.isEmpty(view.widgets[1]))
+        #expect(!ExtensionStrip.showsEmpty(view), "38 calls counted")
         guard case .summary(let summary) = view.widgets[0] else { return }
         #expect(summary.items[0].value == .null && PanelFormat.text(summary.items[0].value) == "—")
 
@@ -804,7 +822,7 @@ import Testing
             "id": "p", "title": "Calls", "where": "traffic", "rows": "calls", "read": 0, "skipped": 0, "counted": 0, "calls_split": 0,
             "widgets": [["kind": "table", "id": "m", "columns": [["id": "model", "label": "Model"]], "rows": [[String]](), "groups": 0, "truncated": false]],
         ] as [String: Any])
-        #expect(empty.widgets.allSatisfy(PanelWidgets.isEmpty) && empty.counted == 0)
+        #expect(empty.widgets.allSatisfy(ExtensionStrip.isEmpty) && empty.counted == 0)
     }
 
     // -----------------------------------------------------------------------------------------
