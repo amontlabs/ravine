@@ -9,6 +9,7 @@ const ask = @import("presenter_ask.zig");
 const presenter = @import("presenter.zig");
 const presenter_engine = @import("presenter_engine.zig");
 const presenter_host = @import("presenter_host.zig");
+const stratum = @import("stratum.zig");
 
 const api = engine.api;
 const raw = engine.core.ids.raw;
@@ -55,6 +56,12 @@ const Sim = struct {
     read_errors: std.ArrayList(struct { tag: ask.Ask.Tag, code: api.ErrorCode }) = .empty,
     next_read_error: ?presenter_engine.Error = null,
     is_stopped: bool = false,
+    /// What the next job is refused with, and whether every job is answered with a preview's key.
+    job_code: ?api.ErrorCode = null,
+    mislabels: bool = false,
+    /// The presenter it looks at the lock of as it makes a connection, and whether that was held.
+    watched: ?*Presenter = null,
+    was_locked: bool = false,
     /// What was asked of it, in order.
     log: std.ArrayList(u8) = .empty,
     secrets_seen: std.ArrayList([]const u8) = .empty,
@@ -110,13 +117,20 @@ const Sim = struct {
 
     /// Adds a line of an event to the record of `computer`.
     fn addLine(s: *Sim, computer: u64, kind: []const u8, rest: []const u8) !void {
+        const seq = (if (s.records.get(computer)) |lines| lines.items.len else 0) + 1;
+        const source = try std.fmt.allocPrint(s.arena(), "{{\"engine_event\":{d},\"history\":\"{x:0>32}\"}}", .{ seq, @as(u128, @backingInt(s.truth.history)) });
+        return s.addLineFrom(computer, source, kind, try std.fmt.allocPrint(s.arena(), ",\"computer_id\":{d}{s}", .{ computer, rest }));
+    }
+
+    /// Adds a fact that `source` tells to the record of `computer`.
+    fn addLineFrom(s: *Sim, computer: u64, source: []const u8, kind: []const u8, rest: []const u8) !void {
         const record = try s.records.getOrPut(s.arena(), computer);
         if (!record.found_existing) record.value_ptr.* = .empty;
         const seq = record.value_ptr.items.len + 1;
         const scope = if (computer == 0) "engine" else try std.fmt.allocPrint(s.arena(), "c{d}", .{computer});
         var time: [30]u8 = undefined;
-        try record.value_ptr.append(s.arena(), try std.fmt.allocPrint(s.arena(), "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"{s}\",\"computer\":\"{s}\",\"source\":{{\"engine_event\":{d},\"history\":\"{x:0>32}\"}},\"is\":\"fact\",\"kind\":\"{s}\",\"computer_id\":{d}{s}}}", .{
-            seq, &@as([64]u8, @splat('0')), io.json.rfc3339(&time, @intCast(seq * second)), scope, seq, @as(u128, @backingInt(s.truth.history)), kind, computer, rest,
+        try record.value_ptr.append(s.arena(), try std.fmt.allocPrint(s.arena(), "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"{s}\",\"computer\":\"{s}\",\"source\":{s},\"is\":\"fact\",\"kind\":\"{s}\"{s}}}", .{
+            seq, &@as([64]u8, @splat('0')), io.json.rfc3339(&time, @intCast(seq * second)), scope, source, kind, rest,
         }));
     }
 
@@ -317,9 +331,16 @@ const Sim = struct {
                     const is_bad = std.mem.indexOfScalar(u64, s.damaged.items, id) != null;
                     s.answer("record_verify", .{ .ok = !is_bad, .checked_lines = 9, .first_bad_seq = if (is_bad) 4 else null });
                 },
-                .opinions => s.answer("record_opinions", .{ .lines = .{}, .next_seq = null }),
-                .browse => |*q| s.browse(q),
-                .head => s.answer("refused", .not_supported_in_mvp),
+                .opinions => |q| {
+                    s.note("opinions {d}", .{raw(q.computer)});
+                    s.answer("record_opinions", .{ .lines = .{}, .next_seq = null });
+                },
+                // No computer is numbered 0.
+                .browse => |*q| if (q.computer != null and raw(q.computer.?) == 0) s.answer("refused", .unknown_computer) else s.browse(q),
+                .head => {
+                    s.note("read head", .{});
+                    s.answer("record_head", .{ .seq = 1, .hash = @splat(0), .time_ns = 0 });
+                },
             },
             .checkpoints => |*r| {
                 const tag: ask.Ask.Tag = if (r.* == .diff) .diff else .checkpoints;
@@ -334,15 +355,41 @@ const Sim = struct {
                 s.note("read hosts", .{});
                 s.answer("network_list_hosts", .{ .allowed = .{}, .read = .{}, .seen = .{}, .denied = .{} });
             },
-            .ports => s.answer("ports_preview_key", .{ .key = api.PreviewKeyText.init("the-key") catch return error.OutOfMemory }),
+            .ports => {
+                s.note("preview key", .{});
+                try s.answerJob();
+            },
+            .receipts => |*r| switch (r.*) {
+                .list => {
+                    s.note("read receipts", .{});
+                    s.answer("receipts_list", .{ .rows = .{}, .next = null });
+                },
+                .get => |of_it| {
+                    switch (of_it) {
+                        .by_id => |id| s.note("receipt by_id {d}", .{raw(id)}),
+                        .between => |x| s.note("receipt between {d} {d}", .{ raw(x.from), raw(x.to) }),
+                    }
+                    s.answer("refused", .not_supported_in_mvp);
+                },
+                .@"export" => if (s.mislabels or s.job_code != null) try s.answerJob() else s.answer("refused", .not_supported_in_mvp),
+            },
             else => s.answer("refused", .not_supported_in_mvp),
         }
         return .{ .reply = s.reply };
     }
 
+    /// Replies a preview's key, or why there is none.
+    fn answerJob(s: *Sim) error{OutOfMemory}!void {
+        if (s.job_code) |code| {
+            s.job_code = null;
+            return s.answer("refused", code);
+        }
+        s.answer("ports_preview_key", .{ .key = api.PreviewKeyText.init("the-key") catch return error.OutOfMemory });
+    }
+
     /// Replies the newest lines before the one asked before, five at most, that hold what is searched.
     fn browse(s: *Sim, q: *const api.RecordBrowse) void {
-        const lines = s.records.get(raw(q.computer.?)).?.items;
+        const lines = if (s.records.get(if (q.computer) |id| raw(id) else 0)) |of_it| of_it.items else &.{};
         s.note("browse {d} before {d}", .{ q.limit.?, q.before_seq orelse 0 });
         s.reply.* = .{ .record_browse = undefined };
         const page = &s.reply.record_browse;
@@ -350,8 +397,9 @@ const Sim = struct {
         page.total_lines = lines.len;
         page.report_count = 0;
         const before: usize = @intCast(@min(q.before_seq orelse lines.len + 1, lines.len + 1) - 1);
-        const from = if (q.limit.? == 0) before else before -| 5;
-        page.next_before_seq = if (from > 0 and q.limit.? > 0) from + 1 else null;
+        const after: usize = @intCast(@min(q.after_seq orelse 0, before));
+        const from = if (q.limit.? == 0) before else @max(before -| 5, after);
+        page.next_before_seq = if (from > after and q.limit.? > 0) from + 1 else null;
         for (lines[from..before]) |line| {
             if (q.search) |*text| if (std.mem.indexOf(u8, line, text.slice()) == null) continue;
             @memcpy(page.lines.bytes[page.lines.len..][0..line.len], line);
@@ -394,6 +442,11 @@ const Sim = struct {
     };
 
     fn make(ctx: ?*anyopaque, _: std.mem.Allocator, _: *const presenter_host.Config) error{OutOfMemory}!?presenter_engine.Engine {
+        const s = of(ctx.?);
+        if (s.watched) |p| {
+            s.was_locked = !p.mu.tryLock();
+            if (!s.was_locked) p.mu.unlock();
+        }
         return .{ .ctx = ctx.?, .vtable = &vtable };
     }
 
@@ -403,7 +456,13 @@ const Sim = struct {
     }
 
     fn open(s: *Sim, allocator: std.mem.Allocator, has_workers: bool) !*Presenter {
-        return .open(allocator, "{\"hosts\":[{}]}", .{ .connector = .{ .ctx = s, .make = make }, .clock = if (has_workers) .{} else .{ .ctx = s, .read = now }, .has_workers = has_workers });
+        return s.openAt(allocator, "{\"hosts\":[{}]}", .{ .has_workers = has_workers, .clock = if (has_workers) .{} else .{ .ctx = s, .read = now } });
+    }
+
+    fn openAt(s: *Sim, allocator: std.mem.Allocator, config: []const u8, options: presenter.Options) !*Presenter {
+        var with = options;
+        with.connector = .{ .ctx = s, .make = make };
+        return .open(allocator, config, with);
     }
 };
 
@@ -414,9 +473,13 @@ const Bench = struct {
     h: *presenter_host.Host,
 
     fn open() !Bench {
+        return openAt("{\"hosts\":[{}]}");
+    }
+
+    fn openAt(config: []const u8) !Bench {
         const s: *Sim = try .create();
         errdefer s.destroy();
-        const p = try s.open(gpa, false);
+        const p = try s.openAt(gpa, config, .{ .has_workers = false, .clock = .{ .ctx = s, .read = Sim.now } });
         return .{ .s = s, .p = p, .h = p.hosts.items[0] };
     }
 
@@ -446,6 +509,30 @@ const Bench = struct {
     fn end(b: *const Bench, id: u64) ?std.meta.Tag(@TypeOf(b.h.actions.ended.items[0].end.?)) {
         for (b.h.actions.ended.items) |a| if (a.id == id) return a.end.?;
         return null;
+    }
+
+    /// Has the host do what a window that closes asks of it, a step at a time.
+    fn quit(b: *const Bench, how: presenter.Quit) void {
+        b.p.mu.lock();
+        defer b.p.mu.unlock();
+        b.h.quit = how;
+        b.h.quit_from = b.p.last_id;
+    }
+
+    fn job(b: *const Bench, id: u64) *presenter.Job {
+        for (b.p.jobs.items) |j| if (j.id == id) return j;
+        unreachable;
+    }
+
+    /// As if the log of `computer` held its lines after the first `count` alone.
+    fn letGo(b: *const Bench, computer: u64, count: usize) !void {
+        const log = &b.h.records.get(computer).?.feed.log;
+        for (log.entries.list.items[0..count]) |*e| {
+            log.entries.bytes -= e.raw_len;
+            if (e.line.?.row.tells != null) try log.let_go.append(gpa, e.text) else gpa.free(e.text);
+        }
+        log.entries.list.replaceRangeAssumeCapacity(0, count, &.{});
+        log.facts_left_out = .{ .first = 1, .last = count, .from_ns = 0, .to_ns = @as(i64, @intCast(count)) * second };
     }
 
     fn show(b: *const Bench, text: []const u8) !void {
@@ -776,11 +863,7 @@ test "the lines a log let go of are read from the disk as far as the view asks" 
     try b.s.addComputer(1, .stopped, null);
     for (0..29) |i| try b.s.addLine(1, "computer_state", if (i == 3) ",\"state\":\"paused\"" else ",\"state\":\"running\"");
     try b.settle();
-    // As if the log held the last ten alone.
-    const log = &b.h.records.get(1).?.feed.log;
-    for (log.entries.list.items[0..20]) |*e| gpa.free(e.text);
-    log.entries.list.replaceRangeAssumeCapacity(0, 20, &.{});
-    log.facts_left_out = .{ .first = 1, .last = 20, .from_ns = 0, .to_ns = 20 * second };
+    try b.letGo(1, 20);
     try b.show("{\"computer\":1}");
     try testing.expectEqual(1, b.s.count("browse"));
     try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50}}", "\"total_lines\":30,");
@@ -793,7 +876,222 @@ test "the lines a log let go of are read from the disk as far as the view asks" 
     // A search looks through all of it.
     try b.show("{\"computer\":1,\"record\":{\"search\":\"paused\"}}");
     try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"search\":\"paused\"}}}", "\"rows\":[{\"seq\":5,");
-    try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50}}", "\"searched_all\":true");
+    try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"search\":\"paused\"}}}", "\"searched_all\":true");
+    // What it found says nothing of a list that is not of it: the lines between are not there.
+    for ([_][]const u8{ "\"rows\":[],", "\"held\":10,", "\"searched_all\":false", "\"reached_start\":false" }) |holds| {
+        try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"first\":10,\"count\":50}}", holds);
+    }
+    // A window that reads before the disk is looked at for what it shows is woken once it is.
+    const facts = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":1,\"filter\":{\"is\":\"fact\"}}}";
+    try b.p.show("{\"computer\":1,\"record\":{\"is\":\"fact\"}}");
+    const before = b.p.pollVersions().record;
+    try b.expectRead(facts, "\"has_older\":false");
+    try b.settle();
+    try testing.expect(b.p.pollVersions().record > before);
+    try b.expectRead(facts, "\"has_older\":true");
+    // The same view asked again moves nothing on.
+    const after = b.p.versions.record;
+    b.h.view_seen = 0;
+    try b.settle();
+    try testing.expectEqual(after, b.p.versions.record);
+}
+
+test "a receipt lists the disk's lines that are of it, and none read for another" {
+    const b: Bench = try .open();
+    defer b.close();
+    const disk = "{\"outside\":\"disk_tap\"}";
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addLineFrom(1, "{\"outside\":\"recorder\"}", "mark", ",\"mark\":\"count_open\",\"count\":{\"id\":7,\"source\":" ++ disk ++ "},\"process\":70,\"source_version\":2");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    // Both written between the two checkpoints, the first came before them.
+    try b.s.addLineFrom(1, disk, "file_change", ",\"path\":\"/early\",\"count\":{\"id\":7,\"n\":1},\"since\":0");
+    try b.s.addLineFrom(1, disk, "file_change", ",\"path\":\"/mine\",\"count\":{\"id\":7,\"n\":2},\"since\":1");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":2,\"parent\":1,\"taken\":true");
+    try b.s.addLine(1, "computer_state", ",\"state\":\"stopped\"");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":3,\"parent\":2,\"taken\":true");
+    try b.settle();
+    try b.letGo(1, 5);
+    try b.show("{\"computer\":1,\"scope\":{\"from\":1,\"to\":2}}");
+    const shown = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"from\":1,\"to\":2,\"count\":9}}";
+    try b.expectRead(shown, "/mine");
+    try b.expectRead(shown, "\"held\":5,");
+    const rows = try b.read(shown);
+    defer gpa.free(rows);
+    try testing.expect(std.mem.indexOf(u8, rows, "/early") == null);
+    for ([_][]const u8{
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"from\":2,\"to\":3,\"count\":9}}",
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"from\":1,\"to\":2,\"count\":9,\"filter\":{\"is\":\"fact\"}}}",
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":9}}",
+    }) |other| try b.expectRead(other, "\"held\":3,");
+    // A receipt that ends at no checkpoint is none.
+    var len: usize = 0;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_receipt), b.p.read("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"from\":1,\"count\":9}}", &.{}, &len));
+}
+
+test "a line that cannot be read is listed with why, and with its start as it can be shown" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.records.getPtr(1).?.append(b.s.arena(), "{\"v\":3,\"seq\":2,\"x\":\"\x1b\"}");
+    try b.s.records.getPtr(1).?.append(b.s.arena(), "{\"v\":3,\"seq\":3}");
+    try b.settle();
+    const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":9}}";
+    try b.expectRead(rows, "\"rows\":[{\"seq\":3,\"sub\":0,\"unreadable\":\"RecordLine: a version not read\",\"v\":3,\"text\":\"{\\\"v\\\":3,\\\"seq\\\":3}\",\"text_more\":0,\"spoken\":\"{\\\"v\\\":3,\\\"seq\\\":3}\",\"spoken_more\":0,\"raw\":");
+    // It names no number, so it stands after the line before it.
+    try b.expectRead(rows, "{\"seq\":1,\"sub\":1,\"unreadable\":\"RecordLine: invalid JSON\",\"text\":");
+    try b.expectRead("{\"kind\":\"record_inspector\",\"data\":{\"computer\":1,\"seq\":1,\"sub\":1}}", "\"text\":\"{\\\"v\\\":3,\\\"seq\\\":2,\\\"x\\\":\\\"\\\\u{1b}\\\"}\"");
+}
+
+test "a receipt across forks reads the records of computers that are gone, one after the other" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"open\"");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":11,\"parent\":1,\"taken\":true");
+    try b.s.addComputer(2, .stopped, .{ 1, 11 });
+    try b.s.addLine(2, "computer_checkpoint", ",\"checkpoint\":21,\"parent\":11,\"taken\":true");
+    try b.s.addComputer(3, .stopped, .{ 2, 21 });
+    try b.s.addLine(3, "computer_checkpoint", ",\"checkpoint\":31,\"parent\":21,\"taken\":true");
+    // Gone before the presenter ever saw them.
+    for ([_]u64{ 2, 1 }) |gone| try b.s.emit(.{ .computer_dropped = .{ .computer = @fromBackingInt(gone) } });
+    try b.settle();
+    try testing.expectEqual(0, b.s.count("record 1 ") + b.s.count("record 2 "));
+    try b.show("{\"computer\":3,\"scope\":{\"from\":1,\"to\":31}}");
+    const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":3,\"from\":1,\"to\":31,\"count\":9}}";
+    try b.expectRead(rows, "\"rows\":[{\"computer\":3,\"seq\":2,");
+    for ([_][]const u8{ "{\"computer\":2,\"seq\":2,", "{\"computer\":1,\"seq\":3," }) |holds| try b.expectRead(rows, holds);
+    var counts: stratum.Counts = undefined;
+    var slots: [stratum.slots_max]stratum.Slot = undefined;
+    _ = try b.p.receipt(0, 3, 1, 31, &counts, &slots);
+    // Each is read once, and what no computer shown comes from is not.
+    for ([_][]const u8{ "record 1 after 0\n", "record 2 after 0\n" }) |once| try testing.expectEqual(1, b.s.count(once));
+}
+
+test "a receipt from the checkpoint before is asked for by the one it ends at" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.show("{\"computer\":1,\"lens\":\"diff\",\"scope\":{\"to\":3}}");
+    try testing.expectEqual(1, b.s.count("receipt by_id 3\n"));
+    try testing.expectEqual(0, b.s.count("receipt between") + b.s.count("read diff"));
+    try b.expectRead("{\"kind\":\"aux\",\"data\":{\"ask\":{\"kind\":\"receipt\",\"data\":{\"computer\":1,\"to\":3}}}}", "\"is_shown\":true");
+    try b.show("{\"computer\":1,\"lens\":\"diff\",\"scope\":{\"from\":1,\"to\":3}}");
+    try testing.expectEqual(1, b.s.count("receipt between 1 3\n"));
+    try testing.expect(b.s.count("read diff") > 0);
+}
+
+test "a record whose last line is looked at again is read on, though a page holds that line alone" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    for (0..2) |_| try b.s.addLine(1, "computer_state", ",\"state\":\"stopped\"");
+    b.s.page_lines = 1;
+    try b.settle();
+    try testing.expectEqual(3, (try b.p.meta(0, 1)).lines);
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"closed\"");
+    b.s.resyncs = true;
+    try b.settle();
+    try testing.expectEqual(0, b.h.records.get(1).?.code);
+    try testing.expectEqual(4, (try b.p.meta(0, 1)).lines);
+    try testing.expectEqual(1, b.s.count("record 1 after 0\n"));
+}
+
+test "the engine's own record is browsed as no computer's, and has no opinions" {
+    const b: Bench = try .open();
+    defer b.close();
+    for (0..3) |_| try b.s.addLine(0, "secret_deleted", ",\"secret\":7");
+    try b.settle();
+    try b.letGo(0, 2);
+    try b.show("{\"computer\":0}");
+    try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":0,\"count\":9}}", "\"total_lines\":3,");
+    _ = b.act("{\"do\":{\"kind\":\"read_older\",\"data\":{\"lines\":7}}}");
+    try b.settle();
+    try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":0,\"count\":9}}", "\"held\":3,");
+    try testing.expectEqual(0, b.s.count("opinions"));
+}
+
+test "every line asked for is read, though more are asked for before the first are" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, null);
+    for ([_]u64{ 1, 2 }) |id| for (0..59) |_| try b.s.addLine(id, "computer_state", ",\"state\":\"running\"");
+    try b.settle();
+    for ([_]u64{ 1, 2 }) |id| try b.letGo(id, 50);
+    try b.show("{\"computer\":1}");
+    for (0..2) |_| try testing.expectEqual(0, b.act("{\"do\":{\"kind\":\"read_older\",\"data\":{\"lines\":3}}}")[0]);
+    try b.settle();
+    try testing.expectEqual(1, b.s.count("browse 6 before 51\n"));
+    // One asked for while the disk is being read for another is read after it.
+    _ = b.act("{\"do\":{\"kind\":\"read_older\",\"data\":{\"lines\":7}}}");
+    while (b.s.count("browse 7 ") == 0) _ = b.h.step();
+    _ = b.act("{\"do\":{\"kind\":\"read_older\",\"data\":{\"lines\":3}}}");
+    try b.settle();
+    try testing.expectEqual(1, b.s.count("browse 3 before 31\n"));
+    // One asked for of a record shown no more is not of the next.
+    _ = b.act("{\"do\":{\"kind\":\"read_older\",\"data\":{\"lines\":4}}}");
+    try b.show("{\"computer\":2}");
+    try testing.expectEqual(0, b.s.count("browse 4 "));
+}
+
+test "what is read of a computer's checkpoints and of its record's end is read again as they move on" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .running, null);
+    try b.show("{\"docks\":[{\"kind\":\"receipts\",\"data\":{\"computer\":1}},{\"kind\":\"record_head\",\"data\":{\"computer\":1}}]}");
+    // The record was read for the first time beside it.
+    const heads = b.s.count("read head");
+    try testing.expectEqual(1, b.s.count("read receipts"));
+    b.s.mu.lock();
+    try b.s.emit(.{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(3), .parent = null, .taken = true, .label = null } });
+    b.s.mu.unlock();
+    try b.settle();
+    try testing.expectEqual(2, b.s.count("read receipts"));
+    try testing.expectEqual(heads, b.s.count("read head"));
+    try b.s.addLine(1, "computer_state", ",\"state\":\"stopped\"");
+    try b.s.setState(1, .stopped);
+    try b.settle();
+    try testing.expectEqual(heads + 1, b.s.count("read head"));
+}
+
+test "an operation that began and ended in one go is told whole, and so is each import" {
+    var dir = try io.testdir.make();
+    defer dir.remove();
+    var buf: [256]u8 = undefined;
+    const b: Bench = try .openAt(try std.fmt.bufPrint(&buf, "{{\"hosts\":[{{\"data_dir\":\"{s}\"}}]}}", .{dir.path()}));
+    defer b.close();
+    for ([_]u64{ 1, 2 }) |id| {
+        try b.s.addComputer(id, .stopped, null);
+        try noteOf(dir.path(), id, 100 + id, "why");
+    }
+    try b.settle();
+    b.s.mu.lock();
+    try b.s.emit(.{ .operation_started = .{ .op = @fromBackingInt(9), .computer = @fromBackingInt(1), .kind = .start, .holds_computer = true } });
+    try b.s.emit(.{ .operation_finished = .{ .op = @fromBackingInt(9), .outcome = .{ .failed = .driver_failed }, .computer = @fromBackingInt(1) } });
+    for ([_]u64{ 1, 2 }) |id| try b.s.emit(.{ .files_imported = try imported(id, 100 + id) });
+    b.s.mu.unlock();
+    try b.settle();
+    try testing.expectEqual(.start, b.h.failed.items[0].kind);
+    try testing.expectEqual(2, b.h.imports.items.len);
+    for (b.h.imports.items) |*i| try testing.expectEqualStrings("why", i.notes.words);
+}
+
+/// The event of the import `op` into computer `id`, which ended.
+fn imported(id: u64, op: u64) !api.FilesImported {
+    const spec: api.ImportSpec = .{ .source = try .init("/from"), .dest = try .init("to"), .include_ignored = false, .include_env = false, .https_remotes = false };
+    return .{ .computer = @fromBackingInt(id), .op = @fromBackingInt(op), .spec = spec, .outcome = .done, .summary = null };
+}
+
+/// Leaves `words` of the import `op` into computer `id` in the data directory `data`, as the engine does.
+fn noteOf(data: []const u8, id: u64, op: u64, words: []const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    const all = try sys.pathZ(&buf, "{s}/computers", .{data});
+    if (sys.stat(all)) |_| {} else |_| try sys.mkdirPrivate(all);
+    try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/computers/c-{x:0>16}", .{ data, id }));
+    try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/computers/c-{x:0>16}/imports", .{ data, id }));
+    var name: [96]u8 = undefined;
+    try io.testdir.writeFile(data, try std.fmt.bufPrint(&name, "computers/c-{x:0>16}/imports/{x:0>16}.why", .{ id, op }), words);
 }
 
 test "damage met by a read is looked for up the forks, computers that are gone among them, and once each" {
@@ -841,6 +1139,316 @@ test "damage met by a read is looked for up the forks, computers that are gone a
     try b.settle();
     try testing.expectEqual(2, b.s.count("verify 3\n"));
     try testing.expectEqual(1, b.s.count("verify 2\n"));
+}
+
+const key_of_port = "\"do\":{\"kind\":\"preview_key\",\"data\":{\"port\":3}}}";
+const first_history = "\"history\":\"00000000000000000000000000000001\",";
+
+test "a job is done in the history it was asked in, by an engine that is there, or ends" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    // Asked, and the engine goes before its turn.
+    const code, const id = b.act("{" ++ first_history ++ key_of_port);
+    try testing.expectEqual(0, code);
+    b.s.is_up = false;
+    _ = b.p.pollVersions();
+    const jobs = b.p.versions.jobs;
+    _ = b.h.step();
+    try testing.expectEqual(.disconnected, b.h.phase);
+    try testing.expectEqual(.ended, b.job(id).state);
+    try testing.expectEqual(@backingInt(Code.handle_closed), b.job(id).code);
+    try testing.expectEqual(jobs + 1, b.p.versions.jobs);
+    try testing.expectEqual(0, b.h.jobs.items.len);
+    b.s.is_up = true;
+    b.s.ms += 10_000;
+    try b.settle();
+    try testing.expectEqual(0, b.s.count("preview key"));
+
+    // The engine was rebuilt since the person saw it: port 3 is another now.
+    b.s.rebuild();
+    try b.settle();
+    try testing.expectEqual(2, @backingInt(b.h.shown.?.history));
+    const other, const none = b.act("{" ++ first_history ++ key_of_port);
+    try testing.expectEqual(@backingInt(Code.history_changed), other);
+    try testing.expectEqual(0, none);
+    // One a host followed no more would never take up is not queued.
+    try testing.expectEqual(0, b.act("{\"do\":{\"kind\":\"unfollow_host\"}}")[0]);
+    try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), b.act("{" ++ key_of_port)[0]);
+    try b.settle();
+    try testing.expectEqual(0, b.s.count("preview key"));
+}
+
+test "a job that shows its connection is no good has another made, and one that meets damage has it looked for" {
+    const export_one = "{\"do\":{\"kind\":\"export_receipt\",\"data\":{\"target\":{\"kind\":\"between\",\"data\":{\"computer\":1,\"from\":1,\"to\":3}},\"format\":\"markdown\",\"include_record\":false,\"include_diffs\":false,\"dest_path\":null}}}";
+    const export_by_id = "{\"do\":{\"kind\":\"export_receipt\",\"data\":{\"target\":{\"kind\":\"by_id\",\"data\":3},\"format\":\"markdown\",\"include_record\":false,\"include_diffs\":false,\"dest_path\":null}}}";
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, null);
+    try b.s.addLine(2, "computer_checkpoint", ",\"checkpoint\":3,\"parent\":null,\"taken\":true");
+    try b.settle();
+    // An answer to something else is none to it, and hands out nothing.
+    b.s.mislabels = true;
+    const wrong, const other = b.act(export_one);
+    try testing.expectEqual(0, wrong);
+    try b.settle();
+    try testing.expectEqual(@backingInt(Code.protocol_violation), b.job(other).code);
+    try testing.expectEqual(0, b.job(other).result.len);
+    b.s.mislabels = false;
+
+    var connections = b.s.connections;
+    b.s.job_code = .session_evicted;
+    try testing.expectEqual(0, b.act("{" ++ key_of_port)[0]);
+    while (b.s.job_code != null) _ = b.h.step();
+    try testing.expectEqual(.session_evicted, b.h.reason);
+    try b.settle();
+    try testing.expectEqual(connections + 1, b.s.connections);
+    for ([_]presenter_engine.Error{ error.Unauthenticated, error.VersionUnsupported, error.SocketPathTooLong, error.EngineUnreachable, error.OutcomeUnknown }) |err| {
+        errdefer std.debug.print("{t}\n", .{err});
+        connections = b.s.connections;
+        const code, const id = b.act("{" ++ key_of_port);
+        try testing.expectEqual(0, code);
+        b.s.next_read_error = err;
+        try b.settle();
+        try testing.expectEqual(presenter_engine.codeOf(err), b.job(id).code);
+        try testing.expectEqual(connections + 1, b.s.connections);
+    }
+
+    try testing.expectEqual(0, b.s.count("verify"));
+    b.s.job_code = .log_damaged;
+    _ = b.act(export_one);
+    try b.settle();
+    try testing.expectEqual(1, b.s.count("verify 1\n"));
+    // A receipt named by its last checkpoint is of the computer that took it.
+    b.s.job_code = .log_damaged;
+    _ = b.act(export_by_id);
+    try b.settle();
+    try testing.expectEqual(1, b.s.count("verify 2\n"));
+    try testing.expectEqual(2, b.s.count("verify"));
+}
+
+test "the jobs that ended and nobody read are let go of, the first to end first" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.settle();
+    var ids: [100]u64 = undefined;
+    for (&ids) |*id| {
+        const code, id.* = b.act("{" ++ key_of_port);
+        try testing.expectEqual(0, code);
+        try b.settle();
+    }
+    try testing.expect(b.p.jobs.items.len <= 64);
+    try testing.expectEqual(ids[ids.len - 1], b.p.jobs.items[b.p.jobs.items.len - 1].id);
+    for (b.p.jobs.items) |j| try testing.expectEqualStrings("{\"v\":10,\"kind\":\"key\",\"data\":\"the-key\"}", j.result);
+    // One that ends last is kept, though it was asked first.
+    const first = b.act("{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"none\",\"args\":{}}}}")[1];
+    for (0..100) |_| {
+        _ = b.act("{" ++ key_of_port);
+        try b.settle();
+    }
+    try testing.expectEqual(.queued, b.job(first).state);
+    _ = b.p.stepLocally();
+    try testing.expectEqual(.ended, b.job(first).state);
+}
+
+test "what asks for more than a window needs is refused before anything of it is done" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    const invalid = @backingInt(Code.invalid_argument);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for ([_]usize{ 32, 33 }) |steps| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(gpa, "{\"do\":{\"kind\":\"sequence\",\"data\":[");
+        for (0..steps) |i| try text.appendSlice(gpa, if (i == 0) set_open else "," ++ set_open);
+        try text.appendSlice(gpa, "]}}");
+        try testing.expectEqual(if (steps > 32) invalid else 0, b.act(text.items)[0]);
+        try b.settle();
+    }
+    try testing.expectEqual(32, b.s.count("call"));
+    for ([_][]const u8{ "[]", "1", "null", "\"a\"" }) |args| {
+        text.clearRetainingCapacity();
+        try text.print(gpa, "{{\"do\":{{\"kind\":\"local\",\"data\":{{\"op\":\"hosts_read\",\"args\":{s}}}}}}}", .{args});
+        try testing.expectEqual(invalid, b.act(text.items)[0]);
+    }
+    // The whole of it nests 64 deep at most.
+    for ([_]usize{ 40, 65, 20_000 }) |depth| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(gpa, "{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"none\",\"args\":{\"x\":");
+        try text.appendNTimes(gpa, '[', depth);
+        try text.appendNTimes(gpa, ']', depth);
+        try text.appendSlice(gpa, "}}}}");
+        try testing.expectEqual(if (depth > 64) invalid else 0, b.act(text.items)[0]);
+    }
+}
+
+test "steps are planned on the state of an engine that is there, and all sent in the history they were asked in" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    const attach = "\"do\":{\"kind\":\"attach\",\"data\":{\"secret\":7,\"computer\":1,\"env_var\":\"KEY\"}}}";
+    const preview = "\"do\":{\"kind\":\"preview\",\"data\":{\"computer\":1,\"guest_port\":80}}}";
+    const nothing = "\"do\":{\"kind\":\"sequence\",\"data\":[]}}";
+    try testing.expectEqual(0, b.act("{" ++ nothing)[0]);
+    // Asked of what the person saw before the engine was rebuilt. Its computer 1 has both ports open, so a
+    // preview of it would take no step.
+    b.s.rebuild();
+    try b.s.addComputer(1, .stopped, null);
+    for ([_]api.PortKind{ .forward, .preview }, [_]u16{ 80, 0 }, 1..) |kind, guest_port, id| {
+        try b.s.emit(.{ .port_opening = .{ .id = @fromBackingInt(id), .computer = @fromBackingInt(1), .guest_port = guest_port, .host_port = 4000, .kind = kind, .state = .opening, .expires_awake_ns = 0, .granted_by = .you } });
+    }
+    try b.settle();
+    try testing.expectEqual(2, @backingInt(b.h.shown.?.history));
+    const history_changed = @backingInt(Code.history_changed);
+    inline for (.{ attach, preview }) |of| try testing.expectEqual(history_changed, b.act("{" ++ first_history ++ of)[0]);
+    // The first step names no number, and the second one is of the history before.
+    const setup = "{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"new\",\"network_mode\":\"open\"}}}";
+    try testing.expectEqual(0, b.act("{" ++ preview)[0]);
+    const code, const id = b.act("{" ++ first_history ++ "\"do\":{\"kind\":\"sequence\",\"data\":[" ++ setup ++ "," ++ start_one ++ "]}}");
+    try testing.expectEqual(0, code);
+    try b.settle();
+    const s = for (b.h.actions.sequences.items) |*s| {
+        if (s.id == id) break s;
+    } else unreachable;
+    try testing.expectEqual(.stopped, s.state);
+    try testing.expectEqual(1, s.at);
+    try testing.expectEqual(history_changed, s.code);
+    try testing.expectEqual(1, b.s.count("call computers"));
+
+    // An engine that went away takes nothing, though what it last showed is still there.
+    b.s.is_up = false;
+    _ = b.h.step();
+    const kept = b.h.actions.sequences.items.len;
+    inline for (.{ attach, preview, nothing }) |of| {
+        const why, const none = b.act("{" ++ of);
+        try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), why);
+        try testing.expectEqual(0, none);
+    }
+    try testing.expectEqual(kept, b.h.actions.sequences.items.len);
+}
+
+/// A job of this Mac that goes on until the presenter closes, and how many were begun.
+const Lasting = struct {
+    var begun: std.atomic.Value(u32) = .init(0);
+
+    fn run(_: std.mem.Allocator, _: []const u8, _: *const std.json.ObjectMap, progress: *const presenter.Local.Progress) error{OutOfMemory}!presenter.Local.Answer {
+        _ = begun.fetchAdd(1, .acq_rel);
+        while (true) {
+            progress.p.mu.lock();
+            const is_closing = progress.p.is_closing;
+            progress.p.mu.unlock();
+            if (is_closing) return .{ .code = 0, .text = &.{} };
+            sys.sleepMs(1);
+        }
+    }
+};
+
+test "a presenter that closes begins no job of this Mac" {
+    const local = "{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"any\",\"args\":{}}}}";
+    const s: *Sim = try .create();
+    defer s.destroy();
+    Lasting.begun.store(0, .release);
+    const p = try s.openAt(gpa, "{\"hosts\":[{}]}", .{ .local = .{ .run = Lasting.run } });
+    var id: u64 = 0;
+    for (0..4) |_| try testing.expectEqual(0, p.act(local, &.{}, &id));
+    while (Lasting.begun.load(.acquire) == 0) sys.sleepMs(1);
+    try testing.expectEqual(0, p.close(.detach, 1_000));
+    try testing.expectEqual(1, Lasting.begun.load(.acquire));
+
+    const b: Bench = try .open();
+    defer b.close();
+    const code, const queued = b.act(local);
+    try testing.expectEqual(0, code);
+    b.p.is_closing = true;
+    _ = b.p.stepLocally();
+    try testing.expectEqual(.ended, b.job(queued).state);
+    try testing.expectEqual(@backingInt(Code.handle_closed), b.job(queued).code);
+}
+
+test "the Linux image is read as soon as a computer is being set up, and nothing written of it before" {
+    var dir = try io.testdir.make();
+    defer dir.remove();
+    var path: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&path, "{s}/base", .{dir.path()}));
+    const status = "{{\"state\":\"{s}\",\"downloaded_bytes\":0,\"total_bytes\":0,\"image\":\"\",\"message\":\"\"}}";
+    var buf: [256]u8 = undefined;
+    try io.testdir.writeFile(dir.path(), "base/status.json", std.fmt.comptimePrint(status, .{"failed"}));
+    sys.sleepMs(5);
+    const b: Bench = try .openAt(try std.fmt.bufPrint(&buf, "{{\"hosts\":[{{\"data_dir\":\"{s}\"}}]}}", .{dir.path()}));
+    defer b.close();
+    b.s.ms = @intCast(@divFloor(try sys.tryWallNs(), std.time.ns_per_ms));
+    try b.settle();
+    try testing.expectEqual(60_000, b.p.stepLocally());
+    const kick = b.p.local_kick;
+    kick.drain();
+
+    // Asked for here: the worker that waits for a minute is woken, and what failed before is not told.
+    const setup = "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"new\",\"network_mode\":\"open\"}}}}}";
+    try testing.expectEqual(0, b.act(setup)[0]);
+    try testing.expect(try io.socket.pollReadable(kick.ends[0], 0));
+    try testing.expectEqual(250, b.p.stepLocally());
+    try testing.expectEqualStrings("", b.p.image);
+    sys.sleepMs(5);
+    try io.testdir.writeFile(dir.path(), "base/status.json", std.fmt.comptimePrint(status, .{"downloading"}));
+    _ = b.p.stepLocally();
+    try testing.expect(std.mem.indexOf(u8, b.p.image, "downloading") != null);
+    try b.settle();
+    _ = b.p.stepLocally();
+    try testing.expectEqualStrings("", b.p.image);
+
+    // Set up by another program: what was written since the state was last looked at is told.
+    b.s.ms = @intCast(@divFloor(try sys.tryWallNs(), std.time.ns_per_ms));
+    try b.settle();
+    kick.drain();
+    try testing.expectEqual(60_000, b.p.stepLocally());
+    sys.sleepMs(5);
+    try io.testdir.writeFile(dir.path(), "base/status.json", std.fmt.comptimePrint(status, .{"converting"}));
+    b.s.ms += 1_000;
+    try b.s.addComputer(5, .setting_up, null);
+    try b.settle();
+    try testing.expect(try io.socket.pollReadable(kick.ends[0], 0));
+    _ = b.p.stepLocally();
+    try testing.expect(std.mem.indexOf(u8, b.p.image, "converting") != null);
+}
+
+test "a host is made with nothing locked, and one followed no more gives back what it held" {
+    const s: *Sim = try .create();
+    defer s.destroy();
+    try s.addComputer(1, .stopped, null);
+    try s.addLine(1, "network_mode", ",\"mode\":\"closed\"");
+    const p = try s.open(gpa, true);
+    defer _ = p.close(.detach, 0);
+    const h = p.hosts.items[0];
+    try p.show("{\"computer\":1,\"lens\":\"network\"}");
+    for (0..5_000) |_| {
+        p.mu.lock();
+        const is_there = h.kept.items.len > 0 and h.history.rows.len > 0 and h.records.count() == 2;
+        p.mu.unlock();
+        if (is_there) break;
+        sys.sleepMs(1);
+    } else return error.NeverRead;
+    s.watched = p;
+    var id: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"follow_host\",\"data\":{\"name\":\"dev\"}}}", &.{}, &id));
+    try testing.expectEqual(1, id);
+    try testing.expect(!s.was_locked);
+    for ([_][]const u8{ "{\"do\":{\"kind\":\"unfollow_host\"}}", "{\"host\":1,\"do\":{\"kind\":\"unfollow_host\"}}" }) |text| try testing.expectEqual(0, p.act(text, &.{}, &id));
+    for (0..5_000) |_| {
+        p.mu.lock();
+        defer p.mu.unlock();
+        if (h.records.count() == 0) break;
+        sys.sleepMs(1);
+    } else return error.NeverGivenBack;
+    p.mu.lock();
+    defer p.mu.unlock();
+    try testing.expectEqual(0, h.kept.items.len);
+    try testing.expectEqual(0, h.history.rows.len);
+    try testing.expectEqual(.disconnected, h.phase);
 }
 
 test "a secret goes to the engine once, and is in nothing that is read" {
@@ -1057,6 +1665,95 @@ test "quitting stops every computer, then the engine, and leaves both when told 
     try testing.expect(s.is_stopped);
 }
 
+test "a quit that cannot end is told of at once, and is never of another history" {
+    const under_way = @backingInt(api.ErrorCode.operation_under_way);
+    {
+        // A computer being set up stops for nobody.
+        const b: Bench = try .open();
+        defer b.close();
+        try b.s.addComputer(1, .running, null);
+        try b.s.addComputer(2, .setting_up, null);
+        try b.settle();
+        b.quit(.stop_all);
+        try b.settle();
+        try testing.expect(b.h.is_quit_done);
+        try testing.expectEqual(under_way, b.h.quit_code);
+        try testing.expect(!b.s.is_stopped);
+    }
+    // A stop that began and failed is no computer moved by another, whatever it failed with.
+    for ([_]api.ErrorCode{ .invalid_state, .operation_under_way, .unknown_computer }) |code| {
+        const b: Bench = try .open();
+        defer b.close();
+        try b.s.addComputer(1, .running, null);
+        b.s.ends_at_once = false;
+        try b.settle();
+        b.quit(.stop_all);
+        try b.settle();
+        try b.s.endOperation(100, .{ .failed = code });
+        try b.settle();
+        try testing.expect(b.h.is_quit_done);
+        try testing.expectEqual(@backingInt(code), b.h.quit_code);
+        try testing.expectEqual(1, b.s.count("call computers"));
+    }
+    {
+        // Nor is one whose outcome is not known.
+        const b: Bench = try .open();
+        defer b.close();
+        try b.s.addComputer(1, .running, null);
+        try b.settle();
+        try b.s.call_errors.append(b.s.arena(), error.OutcomeUnknown);
+        b.quit(.stop_all);
+        try b.settle();
+        try testing.expect(b.h.is_quit_done);
+        try testing.expectEqual(@backingInt(api.ErrorCode.outcome_unknown), b.h.quit_code);
+        try testing.expectEqual(1, b.s.count("call computers"));
+    }
+    {
+        // The engine was rebuilt while its computers stopped: those of the new one are others.
+        const b: Bench = try .open();
+        defer b.close();
+        try b.s.addComputer(1, .running, null);
+        b.s.ends_at_once = false;
+        try b.settle();
+        b.quit(.stop_all);
+        try b.settle();
+        b.s.rebuild();
+        try b.s.addComputer(1, .running, null);
+        try b.settle();
+        try testing.expectEqual(2, @backingInt(b.h.shown.?.history));
+        try testing.expect(b.h.is_quit_done);
+        try testing.expectEqual(@backingInt(Code.history_changed), b.h.quit_code);
+        try testing.expectEqual(1, b.s.count("call computers"));
+        try testing.expect(!b.s.is_stopped);
+    }
+}
+
+test "a quit needs no engine that is not there to be idle, and reaches at once for one whose computers stop" {
+    const s: *Sim = try .create();
+    defer s.destroy();
+    try s.addComputer(1, .running, null);
+    for ([_]presenter.Quit{ .stop_idle, .stop_all }) |quit| {
+        s.is_up = false;
+        s.is_cancelled = false;
+        // No time passes by its clock: nothing tries again unless told to.
+        const p = try s.openAt(gpa, "{\"hosts\":[{}]}", .{ .clock = .{ .ctx = s, .read = Sim.now } });
+        while (true) {
+            p.mu.lock();
+            const phase = p.hosts.items[0].phase;
+            p.mu.unlock();
+            if (phase == .disconnected) break;
+            sys.sleepMs(1);
+        }
+        if (quit == .stop_idle) {
+            try testing.expectEqual(0, p.close(quit, 0));
+            continue;
+        }
+        s.is_up = true;
+        try testing.expectEqual(0, p.close(quit, 5_000));
+        try testing.expect(s.is_stopped);
+    }
+}
+
 /// An allocator that fails one allocation, the one numbered `fail_at`, and no other.
 const FailsOnce = struct {
     fail_at: usize,
@@ -1093,7 +1790,7 @@ const FailsOnce = struct {
 
 /// All a host does, on an engine of its own, in memory of `allocator`: whatever fails, it ends showing the
 /// engine's state and its records whole.
-fn followedWhole(allocator: std.mem.Allocator) !void {
+fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
     const s: *Sim = try .create();
     defer s.destroy();
     try s.addComputer(1, .stopped, null);
@@ -1101,7 +1798,7 @@ fn followedWhole(allocator: std.mem.Allocator) !void {
     try s.addLine(0, "secret_added", ",\"secret\":7,\"name\":\"KEY\"");
     try s.read_errors.append(s.arena(), .{ .tag = .diff, .code = .log_damaged });
     try s.damaged.append(s.arena(), 1);
-    const p = s.open(allocator, false) catch |err| return if (err == error.OutOfMemory) {} else err;
+    const p = s.openAt(allocator, config, .{ .has_workers = false, .clock = .{ .ctx = s, .read = Sim.now } }) catch |err| return if (err == error.OutOfMemory) {} else err;
     defer _ = p.close(.detach, 0);
     const h = p.hosts.items[0];
     const texts = [_][]const u8{
@@ -1114,6 +1811,9 @@ fn followedWhole(allocator: std.mem.Allocator) !void {
     for (0..400) |i| {
         if (h.step() > 0) s.ms += 300;
         if (i == 4) p.show("{\"computer\":2,\"lens\":\"diff\",\"scope\":{\"from\":1,\"to\":2},\"docks\":[{\"kind\":\"secrets\"}]}") catch |err| if (err != error.OutOfMemory) return err;
+        if (i == 200) {
+            for ([_]u64{ 1, 2 }) |id| try s.emit(.{ .files_imported = try imported(id, 100 + id) });
+        }
         if (i > 20 and asked < texts.len and h.isLive()) {
             var id: u64 = 0;
             var secret = "TOPSECRET".*;
@@ -1138,10 +1838,15 @@ fn followedWhole(allocator: std.mem.Allocator) !void {
 }
 
 test "whatever allocation fails, a presenter goes on, and ends with all of it" {
+    var dir = try io.testdir.make();
+    defer dir.remove();
+    for ([_]u64{ 1, 2 }) |id| try noteOf(dir.path(), id, 100 + id, "why");
+    var buf: [256]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf, "{{\"hosts\":[{{\"data_dir\":\"{s}\"}}]}}", .{dir.path()});
     var at: usize = 0;
     while (true) : (at += 1) {
         var failing: FailsOnce = .{ .fail_at = at };
-        followedWhole(failing.allocator()) catch |err| {
+        followedWhole(failing.allocator(), config) catch |err| {
             std.debug.print("allocation {d} failed alone: {t}\n", .{ at, err });
             return err;
         };

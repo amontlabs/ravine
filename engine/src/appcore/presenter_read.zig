@@ -7,12 +7,14 @@ const io = @import("io");
 const receipts = @import("receipts");
 const ask = @import("presenter_ask.zig");
 const disk_browser = @import("disk_browser.zig");
+const feed = @import("feed.zig");
 const grain = @import("grain.zig");
 const history = @import("history.zig");
 const presenter = @import("presenter.zig");
 const presenter_engine = @import("presenter_engine.zig");
 const presenter_host = @import("presenter_host.zig");
 const record_log = @import("record_log.zig");
+const record_rows = @import("record_rows.zig");
 const wire = @import("wire.zig");
 
 const api = engine.api;
@@ -286,30 +288,49 @@ fn lists(f: *const presenter.Filter, e: *const Entry) bool {
     return f.search.len == 0 or std.ascii.findIgnoreCase(e.raw(), f.search) != null;
 }
 
+const nothing_read: disk_browser.Browser = .{};
+
+/// What was read of the disk for the list `q` asks for, of the lines within `bounds` when it is a receipt's:
+/// nothing, when what was read is for another list, whose lines leave out some of this one's.
+fn diskFor(f: *const feed.Feed, q: *const @FieldType(Query, "record_rows"), bounds: ?[2]u64) *const disk_browser.Browser {
+    const scope = if (f.disk.scope) |*of| of else return &nothing_read;
+    const asked = q.filter.browse(q.computer, bounds) orelse return &nothing_read;
+    return if (std.meta.eql(scope.*, asked)) &f.disk else &nothing_read;
+}
+
 /// The rows of a window onto a list, as they are met: the lines before it, and one after it.
 const Window = struct {
+    arena: std.mem.Allocator,
     jw: *json.Stringify,
     first: usize,
     count: usize,
     met: usize = 0,
 
     /// Takes the next line. Whether it takes more.
-    fn take(window: *Window, e: *const Entry, of: ?u64) json.Error!bool {
+    fn take(window: *Window, e: *const Entry, of: ?u64) Failure!bool {
         defer window.met += 1;
         if (window.met < window.first) return true;
         if (window.met >= window.first +| window.count) return false;
         try window.jw.beginObject();
         if (of) |id| try field(window.jw, "computer", id);
-        try line(window.jw, e);
+        try line(window.arena, window.jw, e);
         try window.jw.endObject();
         return true;
     }
 };
 
-fn line(jw: *json.Stringify, e: *const Entry) json.Error!void {
+/// A line: its row, or why it cannot be read and its start as it can be shown and read aloud.
+fn line(arena: std.mem.Allocator, jw: *json.Stringify, e: *const Entry) Failure!void {
     try field(jw, "seq", e.at.seq);
     try field(jw, "sub", e.at.sub);
-    if (e.line) |*l| try field(jw, "row", l.row);
+    if (e.line) |*l| try field(jw, "row", l.row) else if (try record_rows.unreadOf(arena, e.raw())) |none| {
+        try field(jw, "unreadable", none.unreadable);
+        if (none.v) |v| try field(jw, "v", v);
+        try field(jw, "text", none.text);
+        try field(jw, "text_more", none.text_more);
+        try field(jw, "spoken", none.spoken);
+        try field(jw, "spoken_more", none.spoken_more);
+    }
     try textField(jw, "raw", e.raw());
 }
 
@@ -319,45 +340,45 @@ fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify
     try begin(jw);
     try jw.objectField("rows");
     try jw.beginArray();
-    var window: Window = .{ .jw = jw, .first = q.first, .count = q.count };
-    if (q.to == 0) {
-        const is_whole = if (f.disk.scope) |*scope| scope.after_seq == null and scope.before_seq == null else true;
-        var newest: disk_browser.Newest = .{ .log = f.log.entries.list.items, .extra = if (is_whole) f.disk.extra.list.items else &.{} };
+    var window: Window = .{ .arena = arena, .jw = jw, .first = q.first, .count = q.count };
+    const disk = if (q.from == 0 and q.to == 0) whole: {
+        const disk = diskFor(f, q, null);
+        var newest: disk_browser.Newest = .{ .log = f.log.entries.list.items, .extra = disk.extra.list.items };
         while (newest.next()) |e| {
             if (lists(&q.filter, e) and !try window.take(e, null)) break;
         }
-    } else {
-        const cuts = try p.cut(arena, q.host, q.computer, q.from, q.to);
+        break :whole disk;
+    } else receipt: {
+        const cuts = try p.cut(arena, &.{ .host = q.host, .computer = q.computer, .from = q.from, .to = q.to, .places_disk = true });
+        const disk = if (record_log.boundsOf(cuts, q.computer)) |bounds| diskFor(f, q, bounds) else &nothing_read;
         var i = cuts.len;
         outer: while (i > 0) {
             i -= 1;
             const cut = &cuts[i];
-            var held_in: std.ArrayList(Entry) = .empty;
-            var it = cut.iterate();
-            while (it.next()) |at| try held_in.append(arena, cut.log.entries.list.items[at]);
-            const is_own = cut.segment.computer == q.computer and f.disk.scope != null and f.disk.scope.?.before_seq != null;
-            var newest: disk_browser.Newest = .{ .log = held_in.items, .extra = if (is_own) f.disk.extra.list.items else &.{} };
+            const extra = if (cut.segment.computer == q.computer) disk.extra.list.items else &.{};
+            var newest: disk_browser.Newest = .{ .log = cut.log.entries.list.items, .extra = extra, .of = cut };
             while (newest.next()) |e| {
                 if (lists(&q.filter, e) and !try window.take(e, cut.segment.computer)) break :outer;
             }
         }
-    }
+        break :receipt disk;
+    };
     try jw.endArray();
     try field(jw, "has_more", window.met > window.first +| window.count);
     try field(jw, "is_read", f.is_read);
     try field(jw, "code", held.code);
-    try field(jw, "held", f.log.entries.list.items.len + f.disk.extra.list.items.len);
+    try field(jw, "held", f.log.entries.list.items.len + disk.extra.list.items.len);
     try field(jw, "may_lack_lines", f.log.mayLackLines());
     try field(jw, "total_lines", held.total_lines);
     try field(jw, "total_reports", held.total_reports);
     try jw.objectField("disk");
     try jw.write(.{
-        .is_reading = f.disk.pass != null,
-        .has_older = f.disk.mayReadMore(),
-        .reached_start = f.disk.reached_start,
-        .searched_all = f.disk.searched_all,
-        .is_full = f.disk.is_full,
-        .is_unavailable = f.disk.is_unavailable,
+        .is_reading = disk.pass != null,
+        .has_older = disk.mayReadMore(),
+        .reached_start = disk.reached_start,
+        .searched_all = disk.searched_all,
+        .is_full = disk.is_full,
+        .is_unavailable = disk.is_unavailable,
     });
     try jw.endObject();
 }
@@ -370,7 +391,7 @@ fn inspector(arena: std.mem.Allocator, jw: *json.Stringify, held: *const Held, a
         if (i < entries.list.items.len and entries.list.items[i].at.order(at) == .eq) break &entries.list.items[i];
     } else return error.UnknownReceipt;
     try begin(jw);
-    try line(jw, e);
+    try line(arena, jw, e);
     if (e.line != null) {
         const lines = try receipts.parseLines(arena, e.raw());
         if (lines.len == 1) if (f.opinions.about(&lines[0])) |verdict| {

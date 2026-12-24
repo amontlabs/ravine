@@ -697,6 +697,7 @@ fn presenterOverC(failing: std.mem.Allocator) !void {
     var out: [4096]u8 = undefined;
     const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":1,\"count\":5}}";
     try codeOf(ravine.ravine_presenter_read(p, rows, rows.len, &out, out.len, &len));
+    for ([_][]const u8{ "\"seq\":2,", "\"seq\":1,", "\"held\":2," }) |holds| try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
     // From here on this thread allocates nothing, however often it looks.
     var versions: ravine.RavineVersions = undefined;
     while (true) {
@@ -720,7 +721,9 @@ fn codeOf(code: i32) !void {
 }
 
 test "a record drawn through the C interface, every allocation failed" {
-    try failEach(presenterOverC, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, presenterOverC, .{});
+    // A line read lacks nothing when no memory could be kept for it from the one before.
+    try failAlone(.recovers, presenterOverC, .{});
 }
 
 /// What a host reads of a record's lines, and asks of the files and the receipts they hold.
@@ -737,7 +740,9 @@ fn recordOverC(gpa: std.mem.Allocator) !void {
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     const lines = opened ++ "\n{\"seq\":9,\"seq\":9}\n" ++ gap;
     try statusOf(ravine.ravine_record_read(.{ .ptr = lines, .len = lines.len }, .{ .present = false, .value = 0 }, &out));
+    const read = std.mem.count(u8, out.ptr.?[0..out.len], "\n");
     try statusOf(ravine.ravine_buf_free(&out));
+    try testing.expectEqual(@as(usize, 3), read);
     try statusOf(ravine.ravine_line_places(.{ .ptr = "{" ++ told ++ "}", .len = told.len + 2 }, &out));
     try statusOf(ravine.ravine_buf_free(&out));
     try statusOf(ravine.ravine_receipt_cut(.{ .ptr = cut, .len = cut.len }, &out));
@@ -747,7 +752,9 @@ fn recordOverC(gpa: std.mem.Allocator) !void {
 }
 
 test "a record's lines read and its receipts cut through the C interface, every allocation failed" {
-    try failEach(recordOverC, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, recordOverC, .{});
+    // As above: each line is read with memory of its own when none was kept for it.
+    try failAlone(.recovers, recordOverC, .{});
 }
 
 /// The engine found, started and seen through the C interface.

@@ -889,39 +889,48 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  * ravine_presenter_close frees all it holds once every call asked for was answered, or timeout_ms passed, and
  * with RAVINE_QUIT_STOP_IDLE and RAVINE_QUIT_STOP_ALL stops the engine of this Mac first, as
  * ravine_engine_stop does: when no computer runs, or once it stopped them all. It returns why one did not
- * stop, and the presenter is closed all the same. It waits for an operation of a server under way.
+ * stop, and the presenter is closed all the same. An engine that is not there needs no stopping for
+ * RAVINE_QUIT_STOP_IDLE. RAVINE_QUIT_STOP_ALL reaches for it at once, and waits no longer once it cannot end:
+ * RAVINE_OPERATION_UNDER_WAY with a computer that is being set up, RAVINE_HISTORY_CHANGED with an engine that
+ * was rebuilt, whose computers are left alone, RAVINE_OUTCOME_UNKNOWN with a stop nobody knows the end of, or
+ * why a stop failed. It waits for an operation of a server under way, and begins no other "local" job.
  *
  * ravine_presenter_show: view is what the window shows, all of it optional: {"host":N,"computer":ID,
  * "lens":"record"|"diff"|"network"|"traffic","scope":{"from":CP,"to":CP},"record":FILTER,"selected":SEQ,
  * "docks":[ASK,...],"visible_panels":[{"extension":"...","panel":"..."},...],"poll_fleet":bool}. All it takes
- * is read, and kept up to date while it is shown; a scope "from" 0 is from the checkpoint before, and names
- * no receipt nor diff to read. FILTER is {"kinds":BITS,"is":"all"|"fact"|"report",
- * "search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
+ * is read, and kept up to date while it is shown. Computer 0 is the engine's own record. A scope "from" 0 is
+ * from the checkpoint before, and names no diff to read; its receipt is the ASK "receipt" with no "from". The
+ * records of computers that are gone are read too when the scope crosses them. FILTER is {"kinds":BITS,
+ * "is":"all"|"fact"|"report","search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
  * {"kind":K,"data":{"computer":ID}} for "checkpoints", "hosts", "ssh_info" and "record_head", with "from" and
- * "to" for "receipt" and "diff", "since_ns" and "until_ns" for "receipts", "id" for "extension", and
- * "extension" and "panel" for "panel".
+ * "to" for "diff" and "receipt", which has no "from", or null, for the checkpoint before, "since_ns" and
+ * "until_ns" for "receipts", "id" for "extension", and "extension" and "panel" for "panel".
  *
  * ravine_presenter_act: action is {"host":N,"history":"...","do":{"kind":K,"data":D}}, where "history" is that
- * of the state the person saw. The secret_len bytes at secret, the value of a secret the action adds and
+ * of the state the person saw, 32 lowercase hex digits as they are read: in another, a job, an attach and a
+ * preview are refused, and so is a call, or a step of a sequence, that names a thing by its number. Like all
+ * a presenter is given, it nests 64 deep at most. The secret_len bytes at secret, the value of a secret the action adds and
  * nothing else, are wiped before it returns, whatever it returns. It returns 0 once the action is queued,
  * with its number in out_id, or why nothing of it was sent: RAVINE_ENGINE_UNREACHABLE,
  * RAVINE_HISTORY_CHANGED, or RAVINE_OPERATION_UNDER_WAY, with the number of the one under way on the same
  * thing. K and D are
  *   "call" and CALL: a call of the engine, written {"kind":"computers"|...,"data":{"kind":"start"|...,
  *     "data":{...}}} with the names of the functions above, and shown so in what is read of it;
- *   "sequence" and [CALL,...]: each once the one before it ended done;
+ *   "sequence" and [CALL,...], 32 at most: each once the one before it ended done;
  *   "attach" and {"secret":ID,"computer":ID,"env_var":"...","allows_hosts":bool,"reads_hosts":bool}, and
  *   "preview" and {"computer":ID,"guest_port":N}: the calls that takes, as a sequence;
  *   "preview_key", {"port":ID}; "export_receipt", {"target":{"kind":"by_id"|"between","data":...},"format":
  *     "markdown"|"jsonl"|"bundle","include_record":bool,"include_diffs":bool,"dest_path":null|"..."};
  *     "import_extension", {"manifest":"..."}; "stop_engine", {"force":bool,"app_managed_only":bool}; and
- *     "local", {"op":"...","args":{...}}: jobs, whose result is read once. An op is the name of a function
- *     above without its prefix, and its arguments have their names there: hosts_read, hosts_change (whose
- *     "change" is the object), host_platform, host_sync_ssh, host_drop_ssh, ssh_include_state, _install and
- *     _uninstall, cli_link_state, _install and _remove, server_check, _install, _update and _uninstall,
- *     recipes_list and base_image_status;
- *   "follow_host" and HOST, whose number is in out_id; "unfollow_host"; "read_older" and {"lines":N}, of the
- *     record shown; "read_again"; "reconnect"; "dismiss_import" and {"computer":ID}.
+ *     "local", {"op":"...","args":{...}}: jobs, whose result is read once. One not begun when the connection
+ *     to its engine goes ends RAVINE_HANDLE_CLOSED, and of those that ended the last 64 are kept unread. An op
+ *     is the name of a function above without its prefix, and its arguments have their names there, with no
+ *     other beside them: hosts_read, hosts_change (whose "change" is the object), host_platform,
+ *     host_sync_ssh, host_drop_ssh, ssh_include_state, _install and _uninstall, cli_link_state, _install and
+ *     _remove, server_check, _install, _update and _uninstall, recipes_list and base_image_status;
+ *   "follow_host" and HOST, whose number is in out_id; "unfollow_host", which lets go of all that was read of
+ *     it; "read_older" and {"lines":N}, so many more of the record shown; "read_again"; "reconnect";
+ *     "dismiss_import" and {"computer":ID}.
  *
  * ravine_presenter_read: writes the answer to query, JSON, into the out_cap bytes at out, and its length in
  * out_len. RAVINE_BUFFER_TOO_SMALL says that it is longer, and out_len how long: nothing is taken of a job.
@@ -929,8 +938,13 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *   "fleet": each host, its connection, its computers and what is wrong with their records;
  *   "projection": the state, as ravine_engine_snapshot gives it;
  *   "actions": what is under way and how the last ones ended, with sequences, imports and jobs;
- *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first;
- *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, and the matcher's opinion of it;
+ *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first.
+ *     Each has "seq", "sub" and "raw", with "row", or, when it cannot be read, "unreadable", why, "v" when it is
+ *     of a version not read, "text" and "text_more", its start as it can be shown and the bytes after it, and
+ *     "spoken" and "spoken_more", the same read aloud. One with no number has the "seq" of the line before it
+ *     and "sub" from 1. The lines and what "disk" says are of the disk only where the window shows this record
+ *     or receipt with this FILTER; for another, "disk" says that nothing was read;
+ *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, written so, and the matcher's opinion of it;
  *   "history_rows", {"first":N,"count":N,"computers":[ID,...],"categories":["checkpoint"|"fork"|"restore"|
  *     "boundary"|"lifecycle",...],"search":"..."}: each with the CALL that takes it back, if one does;
  *   "diff", {"computer":ID,"from":CP,"to":CP}; "network", {"computer":ID}; "traffic"; and "aux", {"ask":ASK}:
@@ -939,7 +953,8 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *
  * The four below are asked at the pace the window draws, and allocate nothing but for a receipt. A computer of
  * which no record was read is RAVINE_UNKNOWN_COMPUTER, and a receipt that the lines held do not say where to
- * cut is RAVINE_UNKNOWN_RECEIPT.
+ * cut, one to checkpoint 0 among them, is RAVINE_UNKNOWN_RECEIPT. NULL with a cap over 0 is
+ * RAVINE_INVALID_ARGUMENT.
  *
  * ravine_presenter_grain_project: fills the cap columns at cols with the bench asked for, cap in out_len.
  *

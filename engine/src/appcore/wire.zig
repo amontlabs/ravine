@@ -5,6 +5,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const line_places = @import("line_places.zig");
+const record_rows = @import("record_rows.zig");
 
 const api = engine.api;
 const json = io.json;
@@ -13,10 +14,13 @@ const Value = std.json.Value;
 pub const Error = error{ Damaged, OutOfMemory };
 
 /// Reads `text`, one JSON object, as a `T` in memory of `arena`. A field left out is its default, or null; a
-/// field `T` does not have is damage: what asks for more than is known is never carried out in part.
+/// field `T` does not have is damage: what asks for more than is known is never carried out in part. So is
+/// one that nests deeper than a line of a record may.
 pub fn parse(comptime T: type, arena: std.mem.Allocator, text: []const u8) Error!*T {
+    const said: Value = .{ .object = try json.objectOf(arena, text) };
+    if (record_rows.faultOf(said, record_rows.depth_max) != null) return error.Damaged;
     const out = try arena.create(T);
-    try into(T, out, arena, .{ .object = try json.objectOf(arena, text) }, .strict);
+    try into(T, out, arena, said, .strict);
     return out;
 }
 
@@ -42,8 +46,10 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
         return;
     }
     if (T == api.HistoryId) {
+        // As `json.writeHistory` writes one: a number read alone takes a sign, and other digits.
         const hex = try textOf(v);
         if (hex.len != 32) return error.Damaged;
+        for (hex) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.Damaged;
         out.* = @fromBackingInt(std.fmt.parseInt(u128, hex, 16) catch return error.Damaged);
         return;
     }
@@ -157,4 +163,22 @@ test "every call of the engine reads back from the JSON it is written as, and no
         "{\"kind\":\"secrets\",\"data\":{\"kind\":\"add\",\"data\":{\"name\":\"n\",\"allowed_hosts\":[],\"value\":\"v\"}}}",
         "{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"" ++ &@as([300]u8, @splat('a')) ++ "\",\"network_mode\":\"open\"}}}",
     }) |bad| try testing.expectError(error.Damaged, parse(api.MutationCall, arena, bad));
+}
+
+test "a history is read as it is written alone, and nothing that nests past what is read" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const Of = struct { history: ?api.HistoryId = null, any: Value = .null };
+    try testing.expectEqual(0xab, @backingInt((try parse(Of, arena, "{\"history\":\"000000000000000000000000000000ab\"}")).history.?));
+    for ([_][]const u8{
+        "000000000000000000000000000000AB", "+00000000000000000000000000000ab", "0000000000000000_0000000000000ab", "-0000000000000000000000000000000",
+        "0000000000000000000000000000000g", "00000000000000000000000000000ab",  "",
+    }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try testing.expectError(error.Damaged, parse(Of, arena, try std.fmt.allocPrint(arena, "{{\"history\":\"{s}\"}}", .{bad})));
+    }
+    const deep = @as([64]u8, @splat('[')) ++ @as([64]u8, @splat(']'));
+    try testing.expectError(error.Damaged, parse(Of, arena, "{\"any\":" ++ deep ++ "}"));
+    _ = try parse(Of, arena, "{\"any\":" ++ deep[1 .. deep.len - 1] ++ "}");
 }

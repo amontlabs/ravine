@@ -9,6 +9,7 @@ const disk_browser = @import("disk_browser.zig");
 const feeds = @import("feed.zig");
 const grains = @import("grain.zig");
 const opinion_log = @import("opinion_log.zig");
+const Bench = @import("presenter.zig").GrainRequest;
 const Presenter = @import("presenter.zig").Presenter;
 const record_log = @import("record_log.zig");
 const record_rows = @import("record_rows.zig");
@@ -468,7 +469,7 @@ test "a flood of reports pushes out no fact, however the lines come" {
     try testing.expectEqual(record_log.lines_max, logs[0].entries.list.items.len);
     try testing.expectEqual(null, logs[0].facts_left_out);
     try testing.expectEqual(4, logs[0].reports_left_out.?.first);
-    try testing.expectEqual(record_log.lines_max - facts.len, logs[0].visibleReports());
+    try testing.expectEqual(record_log.lines_max - facts.len, logs[0].entries.visible_reports);
     try testing.expect(logs[0].eql(&logs[1]));
 }
 
@@ -569,6 +570,127 @@ test "a line read again takes its own place" {
     try testing.expectEqual(1, f.log.entries.list.items.len);
 }
 
+test "a log that takes in lines read again hears of those let go of on the way, and counts only what it holds" {
+    const fact = try rowOf(false);
+    var log: RecordLog = .{};
+    defer log.deinit(gpa);
+    try fill(&log, 1, 3);
+    // Line 1 is another now, too large to be held: what was drawn of the one before says nothing.
+    var more: RecordLog = .{};
+    defer more.deinit(gpa);
+    try add(gpa, &more, &fact, .{ .seq = 1 }, record_log.bytes_max, 'b');
+    try add(gpa, &more, &fact, .{ .seq = 2 }, 1, 'a');
+    try more.settle(gpa);
+    try testing.expectEqual(1, more.leftOut().?.first);
+    try log.reserve(gpa, &more);
+    try testing.expectEqual(.rewritten, log.take(gpa, &more));
+    try testing.expectEqual(0, more.entries.list.items.len);
+    try testing.expectEqual(0, more.entries.bytes);
+    // Lines past those held that were let go of are only more of them.
+    var later: RecordLog = .{};
+    defer later.deinit(gpa);
+    try add(gpa, &later, &fact, .{ .seq = 4 }, record_log.bytes_max, 'b');
+    try add(gpa, &later, &fact, .{ .seq = 5 }, 1, 'a');
+    try later.settle(gpa);
+    try log.reserve(gpa, &later);
+    try testing.expectEqual(.added, log.take(gpa, &later));
+}
+
+test "a log written back is no line a host keeps once it let it go" {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var f: Feed = .{ .computer = 1 };
+    defer f.deinit(gpa);
+    try read(&f, false, 0, &.{
+        try lineFrom(arena, 1, 1, "{\"outside\":\"disk_tap\"}", "fact", "disk_gap", ",\"reason\":\"written_back\""),
+        try lineFrom(arena, 2, 1, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true"),
+    });
+    try fill(&f.log, 3, record_log.lines_max + 1);
+    try read(&f, false, 0, &.{try line(arena, record_log.lines_max + 2, 1, "fact", "control", "")});
+    try testing.expectEqual(2, f.log.leftOut().?.last);
+    try testing.expectEqual(1, f.log.let_go.items.len);
+    try testing.expect(std.mem.indexOf(u8, f.log.let_go.items[0], "computer_checkpoint") != null);
+}
+
+test "a reading of a whole record holds the events of its newest lines, as many as a feed does" {
+    var state: std.heap.ArenaAllocator = .init(bulk);
+    defer state.deinit();
+    const arena = state.allocator();
+    var reading: Reading = .ofAll(0);
+    defer reading.deinit(bulk);
+    const extra = 7;
+    var page: std.ArrayList(u8) = .empty;
+    for (1..record_log.lines_max + extra + 1) |seq| {
+        try page.appendSlice(arena, try lineFrom(arena, seq, 1, by_engine, "fact", "computer_dropped", ",\"computer_id\":1"));
+        if (seq % 1_000 != 0 and seq != record_log.lines_max + extra) continue;
+        try reading.take(bulk, page.items);
+        page.clearRetainingCapacity();
+        try testing.expect(reading.events.items.len <= record_log.lines_max);
+    }
+    try testing.expectEqual(record_log.lines_max, reading.events.items.len);
+    try testing.expectEqual(1 + extra, reading.events.items[0].line.?.seq);
+}
+
+/// An allocator that changes the size of no block, and has none of the size a page's scratch memory is cut
+/// back to: what a page reads next is found elsewhere.
+const KeepsNone = struct {
+    refused: usize = 0,
+
+    const kept = record_rows.line_memory;
+
+    fn allocator(k: *KeepsNone) std.mem.Allocator {
+        return .{ .ptr = k, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const k: *KeepsNone = @ptrCast(@alignCast(ctx));
+        if (len >= kept and len < kept + 64) {
+            k.refused += 1;
+            return null;
+        }
+        return bulk.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        bulk.rawFree(memory, alignment, ra);
+    }
+};
+
+test "a page is read whole wherever its memory comes from, though none is kept from one line to the next" {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const Page = struct { sizes: []const usize, is_cut: bool };
+    for ([_]Page{ .{ .sizes = &.{ 200, 10 * 1024 }, .is_cut = false }, .{ .sizes = &.{ 200, 100 * 1024, 200, 300 * 1024, 40, 10 * 1024 }, .is_cut = true } }) |of| {
+        var page: std.ArrayList(u8) = .empty;
+        for (of.sizes, 1..) |size, seq| {
+            const long = try arena.alloc(u8, size);
+            @memset(long, 'x');
+            try page.appendSlice(arena, try line(arena, seq, 1, "fact", "file_change", try std.fmt.allocPrint(arena, ",\"path\":\"{s}\"", .{long})));
+        }
+        var keeps_none: KeepsNone = .{};
+        for ([_]std.mem.Allocator{ std.heap.c_allocator, keeps_none.allocator() }) |allocator| {
+            var reading: Reading = .ofAll(0);
+            defer reading.deinit(allocator);
+            try reading.take(allocator, page.items);
+            try testing.expectEqual(of.sizes.len, reading.log.entries.list.items.len);
+            var rows: std.Io.Writer.Allocating = .init(arena);
+            try record_rows.write(allocator, &rows.writer, page.items, null);
+            try testing.expectEqual(of.sizes.len, std.mem.count(u8, rows.written(), "\n"));
+        }
+        try testing.expectEqual(of.is_cut, keeps_none.refused > 0);
+    }
+}
+
 test "random reads hold both bounds, and what a plain model of the log holds" {
     var random: std.Random.DefaultPrng = .init(0x5110_2012);
     const r = random.random();
@@ -632,6 +754,11 @@ test "random reads hold both bounds, and what a plain model of the log holds" {
         }
         try testing.expectEqual(bytes, log.entries.bytes);
         try testing.expectEqual(is_cut, log.leftOut() != null);
+        // What is counted as lines come and go is what a look at each says.
+        var unreadable: usize = 0;
+        for (log.entries.list.items) |*e| unreadable += @intFromBool(e.line == null);
+        try testing.expectEqual(reports, log.entries.visible_reports);
+        try testing.expectEqual(unreadable, log.entries.unreadable);
     }
     try testing.expect(is_cut);
 }
@@ -821,6 +948,15 @@ test "opinions are read on from the last line held, and let go of when it is the
     while (endless.ask()) |_| : (asks += 1) try endless.take(gpa, "x\n");
     try testing.expect(asks < 200);
 
+    // Its end is found to the line, however near it is asked for.
+    var exact: opinion_log.Reading = try .begin(gpa, &.{}, .{ .page = 4, .first = 2, .end_within = 0 });
+    defer exact.deinit(gpa);
+    asks = 0;
+    while (exact.ask()) |ask| : (asks += 1) {
+        if (asks == 200) return error.NeverEnds;
+        try exact.take(gpa, try answerOf(arena, &odd, ask));
+    }
+
     // A reading that is let go of half way leaves what was held.
     var failed: opinion_log.Reading = try .begin(gpa, &held, .{});
     try failed.take(gpa, "another file\n");
@@ -914,8 +1050,10 @@ test "a verdict is read as the matcher writes it, of the lines the matcher gives
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    const fact = "{\"fact_index\":1,\"fact_line\":2,\"fact_count\":3,\"fact_source\":\"boundary\",\"opinion\":";
-    const report = "{\"report_index\":1,\"report_n\":2,\"report_count\":3,\"report_source\":\"kernel_ring\",\"opinion\":";
+    const by = "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,";
+    const named = "\"fact_line\":2,\"fact_count\":3,\"fact_source\":\"boundary\",\"opinion\":";
+    const fact = by ++ "\"fact_index\":1," ++ named;
+    const report = by ++ "\"report_index\":1,\"report_n\":2,\"report_count\":3,\"report_source\":\"kernel_ring\",\"opinion\":";
     const connection = "{\"outside\":\"boundary\"}";
     const kernel = "{\"inside\":\"kernel_ring\"}";
     const of_line = ",\"count\":{\"id\":3,\"n\":2}";
@@ -925,14 +1063,24 @@ test "a verdict is read as the matcher writes it, of the lines the matcher gives
         .{ fact, "{\"unattributed\":\"no_report\"}", .{ .fact_unattributed = "no_report" } },
         .{ fact, "\"unverified_touched\"", .fact_unverified_touched },
         // A word that means nothing of a fact.
-        .{ fact, "\"matched\"", .{ .other = "\"matched\"" } },
+        .{ fact, "\"matched\"", .{ .other = "matched" } },
         .{ report, "\"matched\"", .report_matched },
         .{ report, "\"mismatch\"", .report_mismatch },
         .{ report, "{\"unverified\":\"no_fact\"}", .{ .report_unverified = "no_fact" } },
         .{ report, "{\"later\":[1]}", .{ .other = "{\"later\":[1]}" } },
-        .{ "{\"fact_index\":1,\"fact_line\":0,\"fact_count\":3,\"fact_source\":\"boundary\",\"opinion\":", "{\"matched\":7}", null },
-        .{ "{\"fact_index\":1,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":", "{\"matched\":7}", null },
-        .{ "{\"fact_line\":2,\"fact_count\":3,\"fact_source\":\"boundary\",\"opinion\":", "{\"matched\":7}", null },
+        .{ report, "\"later\"", .{ .other = "later" } },
+        .{ fact, "{\"matched\":4294967296}", .{ .other = "{\"matched\":4294967296}" } },
+        .{ by ++ "\"fact_index\":1,\"fact_line\":0,\"fact_count\":3,\"fact_source\":\"boundary\",\"opinion\":", "{\"matched\":7}", null },
+        .{ by ++ "\"fact_index\":1,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":", "{\"matched\":7}", null },
+        .{ by ++ named, "{\"matched\":7}", null },
+        // What says no classifier, of what version, or run by what, is no opinion; nor is one of a line past
+        // what the matcher counts.
+        .{ "{\"version\":1,\"process\":7,\"fact_index\":1," ++ named, "{\"matched\":7}", null },
+        .{ "{\"classifier\":\"matcher\",\"process\":7,\"fact_index\":1," ++ named, "{\"matched\":7}", null },
+        .{ "{\"classifier\":\"matcher\",\"version\":4294967296,\"process\":7,\"fact_index\":1," ++ named, "{\"matched\":7}", null },
+        .{ "{\"classifier\":\"matcher\",\"version\":1,\"fact_index\":1," ++ named, "{\"matched\":7}", null },
+        .{ "{\"classifier\":\"matcher\",\"version\":1,\"process\":18446744073709551615,\"fact_index\":1," ++ named, "{\"matched\":7}", .{ .fact_matched = 7 } },
+        .{ by ++ "\"fact_index\":4294967296," ++ named, "{\"matched\":7}", null },
     }) |case| {
         const head, const said, const want = case;
         var held: opinion_log.OpinionLog = .{};
@@ -1012,7 +1160,7 @@ test "older lines are read from the disk a page at a time, and a search looks th
     var b: disk_browser.Browser = .{};
     defer b.deinit(gpa);
 
-    b.show(gpa, &all_lines);
+    _ = b.show(gpa, &all_lines);
     try testing.expect(!b.mayReadMore());
     b.lacks(61);
     // Live, nothing is read until it is asked for.
@@ -1031,14 +1179,14 @@ test "older lines are read from the disk a page at a time, and a search looks th
     try testing.expect(b.reached_start);
     try testing.expect(!b.mayReadMore());
     // The same said again asks for nothing.
-    b.show(gpa, &all_lines);
+    _ = b.show(gpa, &all_lines);
     b.lacks(61);
     try testing.expect(!b.mayReadMore());
 
     var searched = all_lines;
     searched.search = try .init("early");
     const version = b.version;
-    b.show(gpa, &searched);
+    _ = b.show(gpa, &searched);
     try testing.expectEqual(0, b.extra.list.items.len);
     try testing.expect(b.version > version);
     b.lacks(61);
@@ -1050,12 +1198,12 @@ test "older lines are read from the disk a page at a time, and a search looks th
     var receipt = all_lines;
     receipt.after_seq = 30;
     receipt.before_seq = 51;
-    b.show(gpa, &receipt);
+    _ = b.show(gpa, &receipt);
     b.lacks(45);
     _ = try disk.serve(&b);
     try expectExtra(&b, 31, 44);
 
-    b.show(gpa, &all_lines);
+    _ = b.show(gpa, &all_lines);
     b.lacks(61);
     b.readOlder(5);
     b.fail(false);
@@ -1064,6 +1212,39 @@ test "older lines are read from the disk a page at a time, and a search looks th
     b.fail(true);
     b.lacks(70);
     try testing.expect(!b.mayReadMore());
+}
+
+test "a search that finds nothing looks through the disk once, and goes on from where it stopped" {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const lines = try arena.alloc([]const u8, 600);
+    for (lines, 1..) |*text, seq| text.* = try line(arena, seq, 1, "fact", "host_reached", "");
+    const disk: Disk = .{ .lines = lines, .step = 1 };
+    var b: disk_browser.Browser = .{};
+    defer b.deinit(gpa);
+    var searched = all_lines;
+    searched.search = try .init("nowhere");
+    _ = b.show(gpa, &searched);
+    b.lacks(501);
+    // As many asks as a search has, and lines are left.
+    const asks = try disk.serve(&b);
+    try testing.expect(asks > 100);
+    try testing.expect(!b.reached_start);
+    const next = b.next.?;
+    try testing.expect(next < 501);
+    // The log let go of the same lines, as each reading says, and then of more.
+    b.lacks(501);
+    try testing.expectEqual(null, b.ask());
+    b.lacks(511);
+    try testing.expectEqual(null, b.ask());
+    try testing.expectEqual(next, b.next);
+    try testing.expectEqual(disk_browser.Browser.Gap{ .after = 500, .before = 511 }, b.gap);
+    while (b.mayReadMore()) {
+        b.readOlder(500);
+        _ = try disk.serve(&b);
+    }
+    try testing.expect(b.reached_start);
 }
 
 test "lines the log lets go of after the disk was read are read too, once each" {
@@ -1079,7 +1260,7 @@ test "lines the log lets go of after the disk was read are read too, once each" 
     const disk: Disk = .{ .lines = lines };
     var b: disk_browser.Browser = .{};
     defer b.deinit(gpa);
-    b.show(gpa, &all_lines);
+    _ = b.show(gpa, &all_lines);
     // More goes before the first page is asked for: it is read from the latest.
     b.lacks(11);
     b.lacks(21);
@@ -1124,7 +1305,7 @@ test "the disk's lines held stop at a count, the newest of them kept" {
     const arena = state.allocator();
     var b: disk_browser.Browser = .{};
     defer b.deinit(bulk);
-    b.show(bulk, &all_lines);
+    _ = b.show(bulk, &all_lines);
     b.lacks(disk_browser.lines_max + 100);
     const fact = try rowOf(false);
     try b.extra.list.ensureUnusedCapacity(bulk, disk_browser.lines_max);
@@ -1201,6 +1382,32 @@ test "a presenter gives a record's bench and aperture, and a receipt's, cut acro
     for ([_][]const u8{ "", "[]", "{}", "{\"hosts\":{}}", "{\"hosts\":[1]}" }) |bad| try testing.expectError(error.Damaged, Presenter.open(gpa, bad, .{}));
 }
 
+test "a receipt that needs a record not held is one whose cut is not known, and one to no checkpoint is none" {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const p: *Presenter = try .open(gpa, "{\"hosts\":[{}]}", .{ .has_workers = false });
+    defer _ = p.close(.detach, 0);
+    const f = try p.feedFor(0, 2);
+    for ([_][]const u8{
+        try lineFrom(arena, 1, 7, by_engine, "fact", "computer_added", ",\"parent_computer\":1,\"parent_checkpoint\":1"),
+        try lineFrom(arena, 2, 9, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":3,\"parent\":1,\"taken\":true"),
+    }) |text| try read(f, false, 0, &.{try std.mem.replaceOwned(u8, arena, text, "\"c1\"", "\"c2\"")});
+    var counts: stratum.Counts = undefined;
+    var slots: [stratum.slots_max]stratum.Slot = undefined;
+    var columns: [2]grains.Column = undefined;
+    const asked: Bench = .{ .computer = 2, .t0_ns = 0, .t1_ns = 10 * second, .from_checkpoint = 1, .to_checkpoint = 3, .host = 0, .keeps_later = false };
+    try testing.expectError(error.UnknownReceipt, p.receipt(0, 2, 1, 3, &counts, &slots));
+    try testing.expectError(error.UnknownReceipt, p.project(&asked, &columns));
+    var nowhere = asked;
+    nowhere.to_checkpoint = 0;
+    try testing.expectError(error.UnknownReceipt, p.project(&nowhere, &columns));
+    try testing.expectError(error.UnknownReceipt, p.receipt(0, 2, 1, 0, &counts, &slots));
+    // Of no computer held, whatever else is wrong.
+    try testing.expectError(error.UnknownComputer, p.receipt(0, 9, 1, 0, &counts, &slots));
+    try testing.expectError(error.UnknownComputer, p.receipt(4, 2, 1, 3, &counts, &slots));
+}
+
 test "a receipt is cut from the lines a log let go of too, by the places its lines name" {
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
@@ -1250,6 +1457,11 @@ test "a report let go of takes no fact held before it from a receipt" {
     _ = f.log.take(gpa, &more);
     try testing.expectEqual(1, f.log.let_go.items.len);
     try testing.expect(f.log.entries.holds(.{ .seq = 1 }) and !f.log.entries.holds(.{ .seq = 3 }));
+    // It still tells where others belong, and is not among those held.
+    const record = try f.log.record(arena, 1, null, &.{});
+    try testing.expectEqual(3, record.told.lines.len);
+    try testing.expectEqual(2, record.held.len);
+    for (record.held, 1..) |*l, seq| try testing.expectEqual(seq, l.seq);
 
     var counts: stratum.Counts = undefined;
     var slots: [stratum.slots_max]stratum.Slot = undefined;
@@ -1271,13 +1483,14 @@ fn heldAndShown(allocator: std.mem.Allocator) !void {
 
     var opinions: opinion_log.Reading = try .begin(allocator, &f.opinions, .{ .page = 2, .first = 1, .end_within = 1 });
     defer opinions.deinit(allocator);
-    const said = [_][]const u8{ "{\"fact_index\":1,\"fact_line\":1,\"fact_count\":3,\"fact_source\":\"disk_tap\",\"opinion\":{\"unattributed\":\"gap\"}}", "{\"report_index\":1,\"report_n\":1,\"report_count\":3,\"report_source\":\"kernel_ring\",\"opinion\":{\"later\":1}}" };
+    const by = "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,";
+    const said = [_][]const u8{ by ++ "\"fact_index\":1,\"fact_line\":1,\"fact_count\":3,\"fact_source\":\"disk_tap\",\"opinion\":{\"unattributed\":\"gap\"}}", by ++ "\"report_index\":1,\"report_n\":1,\"report_count\":3,\"report_source\":\"kernel_ring\",\"opinion\":{\"later\":1}}" };
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     while (opinions.ask()) |ask| try opinions.take(allocator, try answerOf(state.allocator(), &said, ask));
     _ = try f.opinions.settle(allocator, &opinions);
 
-    f.disk.show(allocator, &all_lines);
+    _ = f.disk.show(allocator, &all_lines);
     f.disk.lacks(9);
     f.disk.readOlder(2);
     try f.disk.take(allocator, "bad\nworse\n", null);

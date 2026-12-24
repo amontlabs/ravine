@@ -2875,6 +2875,17 @@ const Presenters = struct {
 
     const Open = struct { p: *Presenter, uses: u32 = 0 };
 
+    /// Puts `o` in the table, in memory of `gpa` when it is the first. Its handle.
+    fn add(all: *Presenters, gpa: std.mem.Allocator, o: *Open) error{OutOfMemory}!RavinePresenter {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        if (all.open.count() == 0) all.gpa = gpa;
+        errdefer all.dropIfNone();
+        try all.open.put(all.gpa, all.next, o);
+        defer all.next += 1;
+        return all.next;
+    }
+
     /// The presenter `h` names, which `give` gives back.
     fn take(all: *Presenters, h: RavinePresenter) ?*Open {
         all.mutex.lock();
@@ -2969,6 +2980,10 @@ fn runLocal(gpa: std.mem.Allocator, op: []const u8, args: *const std.json.Object
 fn callLocal(gpa: std.mem.Allocator, comptime function: anytype, comptime names: anytype, args: *const std.json.ObjectMap, progress: *const LocalProgress) error{OutOfMemory}!LocalAnswer {
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
+    // One it has no argument for is not passed over.
+    var named_there: usize = 0;
+    inline for (names) |name| named_there += @intFromBool(args.contains(name));
+    if (named_there != args.count()) return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
     var out = empty_buf;
     defer _ = ravine_buf_free(&out);
     var given: std.meta.ArgsTuple(@TypeOf(function)) = undefined;
@@ -2989,9 +3004,14 @@ fn callLocal(gpa: std.mem.Allocator, comptime function: anytype, comptime names:
     comptime std.debug.assert(named == names.len);
     var status = @call(.auto, function, given);
     defer _ = ravine_buf_free(&status.message);
-    if (status.code == 0) return .{ .code = 0, .text = try gpa.dupe(u8, out.ptr.?[0..out.len]) };
-    const said = if (status.message.ptr) |text| text[0..status.message.len] else "";
-    return .{ .code = status.code, .text = std.json.Stringify.valueAlloc(gpa, said, .{}) catch return error.OutOfMemory };
+    if (status.code == 0) return .{ .code = 0, .text = try gpa.dupe(u8, if (out.ptr) |text| text[0..out.len] else "") };
+    // It may repeat what a server printed: no byte of it reaches the window as a command, or as no text.
+    var said: std.Io.Writer.Allocating = .init(gpa);
+    defer said.deinit();
+    json.writeStringLiteral(&said.writer, if (status.message.ptr) |text| text[0..status.message.len] else "") catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return .{ .code = status.code, .text = try said.toOwnedSlice() };
 }
 
 /// The argument of type `T` that `value` is, which is empty when there is none; null for one of another type.
@@ -3021,7 +3041,7 @@ fn argOf(comptime T: type, arena: std.mem.Allocator, value: ?std.json.Value) err
 
 fn localProgress(ctx: ?*anyopaque, phase: [*c]const u8, sent: u64, total: u64) callconv(.c) void {
     const progress: *const LocalProgress = @ptrCast(@alignCast(ctx.?));
-    progress.say(std.mem.span(phase), sent, total);
+    progress.say(if (phase == null) "" else std.mem.span(phase), sent, total);
 }
 
 pub export fn ravine_presenter_open(cfg_ptr: ?[*]const u8, cfg_len: usize, out: ?*RavinePresenter) i32 {
@@ -3038,17 +3058,14 @@ pub export fn ravine_presenter_open(cfg_ptr: ?[*]const u8, cfg_len: usize, out: 
         };
     };
     o.* = .{ .p = p };
-    presenters.mutex.lock();
-    defer presenters.mutex.unlock();
-    if (presenters.open.count() == 0) presenters.gpa = gpa;
-    presenters.open.put(presenters.gpa, presenters.next, o) catch {
-        presenters.dropIfNone();
-        _ = p.close(.detach, 0);
-        gpa.destroy(o);
-        return @backingInt(Code.out_of_memory);
+    to.* = presenters.add(gpa, o) catch |err| switch (err) {
+        error.OutOfMemory => {
+            // Its workers end with the table free: the other presenters go on.
+            _ = p.close(.detach, 0);
+            gpa.destroy(o);
+            return @backingInt(Code.out_of_memory);
+        },
     };
-    to.* = presenters.next;
-    presenters.next += 1;
     return 0;
 }
 
@@ -3133,6 +3150,7 @@ pub export fn ravine_presenter_stratum_counts(h: RavinePresenter, host_idx: u32,
     const counts = out orelse return @backingInt(Code.invalid_argument);
     const len = out_len orelse return @backingInt(Code.invalid_argument);
     len.* = 0;
+    if (particles == null and cap > 0) return @backingInt(Code.invalid_argument);
     const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
     defer presenters.give(o);
     var shown: [appcore.stratum.slots_max]RavineApertureParticle = undefined;
@@ -3145,6 +3163,7 @@ pub export fn ravine_presenter_receipt_aperture(h: RavinePresenter, host_idx: u3
     const counts = out orelse return @backingInt(Code.invalid_argument);
     const len = out_len orelse return @backingInt(Code.invalid_argument);
     len.* = 0;
+    if (slots == null and cap > 0) return @backingInt(Code.invalid_argument);
     const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
     defer presenters.give(o);
     var shown: [appcore.stratum.slots_max]RavineReceiptSlot = undefined;

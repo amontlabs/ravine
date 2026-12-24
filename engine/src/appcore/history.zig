@@ -147,7 +147,8 @@ pub const Item = struct {
 
     fn of(gpa: std.mem.Allocator, kind: []const u8, fields: ObjectMap, scope: ?u64, seq: u64, history: ?api.HistoryId, line: @FieldType(Item, "line")) error{OutOfMemory}!?Item {
         var state: std.heap.ArenaAllocator = .init(gpa);
-        errdefer state.deinit();
+        var is_kept = false;
+        defer if (!is_kept) state.deinit();
         const arena = state.allocator();
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -157,15 +158,14 @@ pub const Item = struct {
             // In a line, `computer` names the record. One written before links and ports named their computer
             // is of the computer whose record it is in.
             const computer: ?std.json.Value = fields.get("computer_id") orelse if (scope) |id| switch (std.meta.stringToEnum(Event.Tag, kind) orelse .other) {
-                .link_resolved, .port_closed => .{ .integer = std.math.cast(i64, id) orelse return null },
+                // As a number past an `i64` is read from JSON.
+                .link_resolved, .port_closed => if (std.math.cast(i64, id)) |n| .{ .integer = n } else .{ .number_string = try std.fmt.allocPrint(scratch.allocator(), "{d}", .{id}) },
                 else => null,
             } else null;
             if (computer) |id| try data.put(scratch.allocator(), "computer", id) else _ = data.swapRemove("computer");
         }
-        const event = try Event.read(arena, kind, data) orelse {
-            state.deinit();
-            return null;
-        };
+        const event = try Event.read(arena, kind, data) orelse return null;
+        is_kept = true;
         return .{ .memory = state.state, .event = event, .seq = seq, .history = history, .line = line };
     }
 
@@ -300,7 +300,7 @@ pub fn build(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}![]c
     var before: ?u64 = null;
     for (mine.items) |item| {
         // Events are missing: what was known of a computer whose record is not read whole may have changed.
-        if (before) |seq| if (item.seq - seq > 1) try walk.forget(told.whole);
+        if (before) |seq| if (item.seq - seq > 1) walk.forget(told.whole);
         before = item.seq;
         if (try walk.entry(item)) |e| try entries.append(arena, e);
     }
@@ -354,7 +354,7 @@ const Walk = struct {
     held: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// Forgets what was known of each computer but those of `keep`. A request may have been held in between.
-    fn forget(w: *Walk, keep: []const u64) error{OutOfMemory}!void {
+    fn forget(w: *Walk, keep: []const u64) void {
         inline for (.{ &w.modes, &w.states }) |map| {
             var i = map.count();
             while (i > 0) {

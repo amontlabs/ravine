@@ -4979,9 +4979,13 @@ test "a presenter draws a record into the caller's memory, without a started lib
     const kinds = [_]c_int{ h.RAVINE_LINE_MODEL, h.RAVINE_LINE_TOOL, h.RAVINE_LINE_FILE, h.RAVINE_LINE_HOST, h.RAVINE_LINE_DENIED, h.RAVINE_LINE_REPORT, h.RAVINE_LINE_GAP, h.RAVINE_LINE_UNREADABLE };
     for (kinds, std.enums.values(ravine.appcore.grain.Kind)[0..kinds.len]) |of_header, kind| try testing.expectEqual(@as(c_int, @backingInt(kind)), of_header);
     try testing.expectEqual(ravine.appcore.stratum.slots_max, h.RAVINE_APERTURE_SLOTS);
-    inline for (.{ .{ ravine.RavineGrainReq, 48 }, .{ ravine.RavineGrainCol, 48 }, .{ ravine.RavineStratumCounts, 64 }, .{ ravine.RavineApertureParticle, 224 }, .{ ravine.RavineReceiptSlot, 16 }, .{ ravine.RavineFeedMeta, 64 } }) |size| {
-        try testing.expectEqual(size[1], @sizeOf(size[0]));
-    }
+    // Another language lays out the same fields with none between them (Blood's `@repr(C, nopad)`).
+    inline for (.{ .{ ravine.RavineVersions, 128 }, .{ ravine.RavineGrainReq, 48 }, .{ ravine.RavineGrainCol, 48 }, .{ ravine.RavineStratumCounts, 64 }, .{ ravine.RavineApertureParticle, 224 }, .{ ravine.RavineReceiptSlot, 16 }, .{ ravine.RavineFeedMeta, 64 } }) |size| comptime {
+        var fields: usize = 0;
+        for (@typeInfo(size[0]).@"struct".field_types) |F| fields += @sizeOf(F);
+        if (fields != @sizeOf(size[0])) @compileError(@typeName(size[0]) ++ " has bytes that are of no field");
+        if (@sizeOf(size[0]) != size[1]) @compileError(@typeName(size[0]) ++ " has another size than the header says");
+    };
 
     const invalid = @backingInt(ravine.Code.invalid_argument);
     const none = @backingInt(ravine.Code.invalid_handle);
@@ -5013,6 +5017,15 @@ test "a presenter draws a record into the caller's memory, without a started lib
     try testing.expectEqual(invalid, ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 3, &counts, null, 0, null));
     try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, null, null, 0, &len));
     try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, &asked, null, 1, &len));
+    // Room said to be where there is none is no room of the caller's.
+    try testing.expectEqual(invalid, ravine.ravine_presenter_stratum_counts(p, 0, 1, 0, &counts, null, 1, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 3, &counts, null, 1, &len));
+    try testing.expectEqual(0, len);
+    // A receipt from a checkpoint to none.
+    var to_none = asked;
+    to_none.from_checkpoint = 3;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_presenter_grain_project(p, &to_none, null, 0, &len));
+    try testing.expectEqual(unknown, ravine.ravine_presenter_receipt_aperture(p, 0, 8, 3, 0, &counts, null, 0, &len));
 }
 
 /// Fails unless `status` refuses what was checked as `why`.

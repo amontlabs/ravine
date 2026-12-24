@@ -111,9 +111,7 @@ pub const Feed = struct {
         f.settleGrain(reading, change);
         for (reading.events.items) |item| f.addEvent(gpa, item);
         reading.events.clearRetainingCapacity();
-        const extra = f.events.items.len -| record_log.lines_max;
-        for (f.events.items[0..extra]) |*item| item.deinit(gpa);
-        f.events.replaceRangeAssumeCapacity(0, extra, &.{});
+        keepNewest(gpa, &f.events);
 
         const is_unplaced = f.log.entries.list.items.len > 0 and f.log.firstNs() == null;
         f.unplaced_ns = if (is_unplaced) f.unplaced_ns orelse reading.observed_ns else null;
@@ -146,6 +144,15 @@ pub const Feed = struct {
             f.events.items[i - 1].deinit(gpa);
             f.events.items[i - 1] = item;
         } else f.events.insertAssumeCapacity(i, item);
+    }
+
+    /// Whether the computer took `checkpoint`, as the lines read say.
+    pub fn took(f: *const Feed, checkpoint: u64) bool {
+        for (f.events.items) |*item| switch (item.event) {
+            .computer_checkpoint => |e| if (e.taken and e.checkpoint == checkpoint) return true,
+            else => {},
+        };
+        return false;
     }
 
     /// Says that the lines held after `shown` came.
@@ -193,7 +200,7 @@ pub const Feed = struct {
             .first_ns = if (f.grain.bins.items.len > 0) f.grain.bins.items[0].first else std.math.minInt(i64),
             .bad_seq = if (f.check) |c| c.bad_seq orelse 0 else 0,
             .lines = @intCast(f.log.entries.list.items.len),
-            .reports = @intCast(f.log.visibleReports()),
+            .reports = @intCast(f.log.entries.visible_reports),
             .pulses = f.pulses,
             .pulse_stratum = f.pulse_stratum,
             .denials = f.denials,
@@ -208,6 +215,13 @@ pub const Feed = struct {
         return stratum.live(&f.log, f.computer, now_ns, f.unplaced_ns, counts, out);
     }
 };
+
+/// Lets go of the oldest of `events`, down to as many as a feed holds.
+fn keepNewest(gpa: std.mem.Allocator, events: *std.ArrayList(history.Item)) void {
+    const extra = events.items.len -| record_log.lines_max;
+    for (events.items[0..extra]) |*item| item.deinit(gpa);
+    events.replaceRangeAssumeCapacity(0, extra, &.{});
+}
 
 /// One reading of a record, a page at a time, kept apart until its end: nothing of one that fails is shown.
 pub const Reading = struct {
@@ -260,7 +274,8 @@ pub const Reading = struct {
             try r.events.ensureUnusedCapacity(gpa, 1);
             // The line's own mark, and that of those before it that had no time.
             try r.grain.reserve(gpa, 2);
-            if (!state.reset(.{ .retain_with_limit = record_rows.line_memory })) return error.OutOfMemory;
+            // False when no memory could be kept for the next line, which finds its own.
+            _ = state.reset(.{ .retain_with_limit = record_rows.line_memory });
             const read = try r.reader.next(state.allocator(), raw);
             const entry: record_log.Entry = try .of(gpa, raw, &read);
             _ = r.log.put(gpa, entry);
@@ -280,6 +295,7 @@ pub const Reading = struct {
             }
         }
         try r.log.settle(gpa);
+        keepNewest(gpa, &r.events);
     }
 
     /// Marks the lines that cannot be read and came before any other at `time_ns`: a mark says that there are

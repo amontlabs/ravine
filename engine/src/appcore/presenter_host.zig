@@ -16,6 +16,7 @@ const lanes = @import("presenter_lanes.zig");
 const opinion_log = @import("opinion_log.zig");
 const presenter = @import("presenter.zig");
 const presenter_engine = @import("presenter_engine.zig");
+const record_log = @import("record_log.zig");
 const stratum = @import("stratum.zig");
 
 const api = engine.api;
@@ -134,7 +135,7 @@ pub const History = struct {
 
 pub const Host = struct {
     p: *Presenter,
-    index: u32,
+    index: u32 = 0,
     memory: std.heap.ArenaAllocator,
     config: Config,
     engine: ?presenter_engine.Engine,
@@ -179,11 +180,15 @@ pub const Host = struct {
     quit: ?presenter.Quit = null,
     is_quit_done: bool = false,
     quit_code: i32 = 0,
-    /// The last number given before, and the engine's event when computers were last asked to stop.
+    /// The last number given before, and the history whose computers stop.
     quit_from: u64 = 0,
-    quit_asked_at: u64 = 0,
+    quit_history: ?api.HistoryId = null,
+    /// When a computer began to be made from the Linux image, while one is; null when that is not known.
+    setup_since_ns: ?i64 = null,
 
     // The worker's own.
+    /// When the engine's state was last looked at.
+    looked_ns: ?i64 = null,
     /// The `Presenter.view_version` it reads for; 0 to look at the view again.
     view_seen: u64 = 0,
     /// The computer the view before showed, and whether it polled the fleet.
@@ -195,7 +200,7 @@ pub const Host = struct {
     asking: ?ask.Reading = null,
     opinions: ?struct { computer: u64, r: opinion_log.Reading } = null,
 
-    pub fn create(p: *Presenter, index: u32, config: *const Config) error{ OutOfMemory, OpenFailed }!*Host {
+    pub fn create(p: *Presenter, config: *const Config) error{ OutOfMemory, OpenFailed }!*Host {
         const h = try p.gpa.create(Host);
         errdefer p.gpa.destroy(h);
         var memory: std.heap.ArenaAllocator = .init(p.gpa);
@@ -212,7 +217,7 @@ pub const Host = struct {
         };
         const kick: presenter.Kick = try .open();
         errdefer kick.close();
-        h.* = .{ .p = p, .index = index, .memory = memory, .config = own, .kick = kick, .engine = null };
+        h.* = .{ .p = p, .memory = memory, .config = own, .kick = kick, .engine = null };
         errdefer h.freeBuffers();
         if (try p.options.connector.make(p.options.connector.ctx, p.gpa, &h.config)) |to| {
             errdefer to.vtable.destroy(to.ctx);
@@ -234,19 +239,27 @@ pub const Host = struct {
         if (h.read) |x| gpa.destroy(x);
     }
 
-    pub fn destroy(h: *Host) void {
+    /// Lets go of all that was read of the engine.
+    fn letGo(h: *Host) void {
         const gpa = h.p.gpa;
         h.abandonReads();
-        if (h.engine) |to| to.vtable.destroy(to.ctx);
         for (h.records.values()) |held| {
             held.deinit(gpa);
             gpa.destroy(held);
         }
-        h.records.deinit(gpa);
+        h.records.clearAndFree(gpa);
+        for (h.kept.items) |kept| kept.destroy(gpa);
+        h.kept.clearAndFree(gpa);
+        h.history.memory.promote(gpa).deinit();
+        h.history = .{};
+    }
+
+    pub fn destroy(h: *Host) void {
+        const gpa = h.p.gpa;
+        h.letGo();
+        if (h.engine) |to| to.vtable.destroy(to.ctx);
         h.actions.deinit(gpa);
         h.jobs.deinit(gpa);
-        for (h.kept.items) |kept| kept.destroy(gpa);
-        h.kept.deinit(gpa);
         h.dropNames();
         h.names.deinit(gpa);
         for (h.imports.items) |*i| i.deinit(gpa);
@@ -254,7 +267,6 @@ pub const Host = struct {
         h.failed.deinit(gpa);
         for (h.live.items) |*item| item.deinit(gpa);
         h.live.deinit(gpa);
-        h.history.memory.promote(gpa).deinit();
         h.freeBuffers();
         h.kick.close();
         h.memory.deinit();
@@ -268,6 +280,27 @@ pub const Host = struct {
 
     pub fn isLive(h: *const Host) bool {
         return h.phase == .live;
+    }
+
+    /// Whether what a person asks for now is carried out: the engine is there, and goes on being followed.
+    pub fn isTaking(h: *const Host) bool {
+        return h.isLive() and !h.is_stopping;
+    }
+
+    /// Whether a computer is being made from the Linux image, or was asked for.
+    pub fn isSettingUp(h: *const Host) bool {
+        for (h.actions.under_way.items) |a| if (a.call == .computers and a.call.computers == .setup) return true;
+        const p = h.state() orelse return false;
+        for (p.computers.constSlice()) |*c| if (c.state == .setting_up and c.parent_computer == null) return true;
+        return false;
+    }
+
+    /// Has how far the Linux image is read at once, where a computer is being made from it and `was` says that
+    /// none was: what the engine wrote of the image before `since_ns` was of another. With the lock held.
+    pub fn noteSetup(h: *Host, was: bool, since_ns: ?i64) void {
+        if (was or !h.isSettingUp()) return;
+        h.setup_since_ns = since_ns;
+        h.p.local_kick.raise();
     }
 
     pub fn row(h: *const Host, computer: u64) ?*const api.ComputerRow {
@@ -302,6 +335,10 @@ pub const Host = struct {
         }
         to.vtable.disconnect(to.ctx);
         h.enter(.disconnected, .none, @backingInt(Code.handle_closed));
+        h.p.mu.lock();
+        defer h.p.mu.unlock();
+        h.letGo();
+        for ([_]presenter.Topic{ .record, .history, .aux }) |topic| h.p.bump(topic);
     }
 
     /// Does the next thing there is to do, one wait on the engine at most. How long to wait before the next,
@@ -345,7 +382,7 @@ pub const Host = struct {
             next = @min(next, held.opinions_ms orelse next);
             // The particles of the last minutes go as time passes, with no line come.
             if (held.counts.next_change_ns <= now.ns) h.countLive(held, now);
-            if (held.counts.next_change_ns != stratum.never) next = @min(next, now.ms +| @divFloor(held.counts.next_change_ns - now.ns, std.time.ns_per_ms) +| 1);
+            if (held.counts.next_change_ns != stratum.never) next = @min(next, now.ms +| @divFloor(held.counts.next_change_ns -| now.ns, std.time.ns_per_ms) +| 1);
         }
         return @intCast(std.math.clamp(next - now.ms, 0, idle_ms));
     }
@@ -370,9 +407,10 @@ pub const Host = struct {
         h.p.bump(.fleet);
     }
 
-    /// Ends the calls not sent yet, as their connection is gone: a call is never carried out later than the
-    /// person asked for it, on a state they did not see. With the lock held.
+    /// Ends the calls not sent yet and the jobs not begun, as their connection is gone: none is ever carried
+    /// out later than the person asked for it, on a state they did not see. With the lock held.
     fn refuseUnsent(h: *Host) void {
+        h.p.refuseJobs(&h.jobs, .handle_closed);
         var i: usize = 0;
         while (i < h.actions.under_way.items.len) {
             const a = h.actions.under_way.items[i];
@@ -399,6 +437,7 @@ pub const Host = struct {
         h.delay_ms = retry_first_ms;
         h.status_ms = 0;
         try h.commitWhole(true);
+        h.looked_ns = now.ns;
         return 0;
     }
 
@@ -440,12 +479,13 @@ pub const Host = struct {
     fn follow(h: *Host, now: Now) Failure!void {
         const to = h.engine.?;
         const update = to.vtable.poll(to.ctx) catch |err| return h.lose(err, now.ms);
-        if (update == .none) return;
-        if (to.vtable.view(to.ctx).history != to.vtable.history(to.ctx)) return h.replace(.history_changed, now);
-        if (raw(to.vtable.view(to.ctx).seq) < raw(h.shown.?.seq)) return;
-        if (update == .events) return h.commitEvents();
-        // The engine may have started again meanwhile, its connection for calls gone with it.
-        return h.commitWhole(false);
+        if (update != .none) {
+            if (to.vtable.view(to.ctx).history != to.vtable.history(to.ctx)) return h.replace(.history_changed, now);
+            if (raw(to.vtable.view(to.ctx).seq) < raw(h.shown.?.seq)) return;
+            // The engine may have started again meanwhile, its connection for calls gone with it.
+            try if (update == .events) h.commitEvents() else h.commitWhole(false);
+        }
+        h.looked_ns = now.ns;
     }
 
     /// Shows the state read whole: a connection's first, or one read again on the same.
@@ -455,6 +495,7 @@ pub const Host = struct {
         h.p.mu.lock();
         defer h.p.mu.unlock();
         const is_other = h.epoch == 0 or h.shown.?.history != view.history;
+        const was_setting_up = !is_other and h.isSettingUp();
         if (is_other) h.forgetHistory(view) else if (raw(view.seq) > raw(h.shown.?.seq)) h.skipped_to = raw(view.seq);
         std.mem.swap(?*Projection, &h.shown, &h.spare);
         h.epoch += 1;
@@ -469,6 +510,7 @@ pub const Host = struct {
         for (h.kept.items) |kept| kept.is_stale = true;
         h.view_seen = 0;
         try h.stateChanged();
+        h.noteSetup(was_setting_up, if (is_other) null else h.looked_ns);
         h.is_history_stale = true;
     }
 
@@ -491,9 +533,15 @@ pub const Host = struct {
                 return err;
             };
         };
-        const notes = try h.notesOf(records, from);
+        var notes: std.ArrayList(Notes) = .empty;
+        defer {
+            for (notes.items) |*n| n.of.deinit(gpa);
+            notes.deinit(gpa);
+        }
+        try h.readNotes(records, from, &notes);
         h.p.mu.lock();
         defer h.p.mu.unlock();
+        const was_setting_up = h.isSettingUp();
         if (h.live.items.len > live_before) h.is_history_stale = true;
         const extra = h.live.items.len -| live_max;
         if (extra > 0) {
@@ -503,29 +551,24 @@ pub const Host = struct {
             (try h.hold(0)).is_stale = true;
         }
         std.mem.swap(?*Projection, &h.shown, &h.spare);
-        for (records) |*record| if (raw(record.seq) > from) try h.noteEvent(record);
-        if (notes) |found| for (h.imports.items) |*i| {
-            if (i.op != found.op) continue;
-            i.notes.deinit(gpa);
-            i.notes = found.notes;
-            break;
-        } else found.notes.deinit(gpa);
+        for (records) |*record| if (raw(record.seq) > from) try h.noteEvent(record, records);
+        // What no import shown is of goes with the rest.
+        for (notes.items) |*n| for (h.imports.items) |*i| if (i.op == n.op) std.mem.swap(io.import_notes.Notes, &i.notes, &n.of);
         try h.stateChanged();
+        h.noteSetup(was_setting_up, h.looked_ns);
     }
 
-    /// What the engine of this Mac left of the last import `records` tell of. Read without the lock.
-    fn notesOf(h: *Host, records: []const api.EventRecord, from: u64) error{OutOfMemory}!?struct { op: u64, notes: io.import_notes.Notes } {
-        const data = h.config.data_dir orelse return null;
-        var i = records.len;
-        while (i > 0) {
-            i -= 1;
-            const record = &records[i];
-            if (raw(record.seq) > from and record.event == .files_imported) {
-                const line = &record.event.files_imported;
-                return .{ .op = raw(line.op), .notes = try io.import_notes.read(h.p.gpa, data, line) };
-            }
-        }
-        return null;
+    /// What the engine left beside a computer of the import `op`.
+    const Notes = struct { op: u64, of: io.import_notes.Notes };
+
+    /// Reads into `out` what the engine of this Mac left of each import `records` tell of. Without the lock.
+    fn readNotes(h: *Host, records: []const api.EventRecord, from: u64, out: *std.ArrayList(Notes)) error{OutOfMemory}!void {
+        const data = h.config.data_dir orelse return;
+        for (records) |*record| if (raw(record.seq) > from and record.event == .files_imported) {
+            const line = &record.event.files_imported;
+            try out.ensureUnusedCapacity(h.p.gpa, 1);
+            out.appendAssumeCapacity(.{ .op = raw(line.op), .of = try io.import_notes.read(h.p.gpa, data, line) });
+        };
     }
 
     /// What follows from any other state shown. With the lock held.
@@ -613,6 +656,7 @@ pub const Host = struct {
     fn forgetHistory(h: *Host, view: *const Projection) void {
         const gpa = h.p.gpa;
         while (h.actions.under_way.items.len > 0) h.finish(h.actions.under_way.items[0], .unknown);
+        h.p.refuseJobs(&h.jobs, .history_changed);
         h.actions.age(view, true);
         for (h.records.values()) |held| {
             held.feed.clear(gpa);
@@ -639,16 +683,16 @@ pub const Host = struct {
         h.names.clearRetainingCapacity();
     }
 
-    /// Takes what `record` says besides the state: how an operation ended, and what is to be read again.
-    /// With the lock held.
-    fn noteEvent(h: *Host, record: *const api.EventRecord) error{OutOfMemory}!void {
+    /// Takes what `record`, one of `records`, says besides the state: how an operation ended, and what is to be
+    /// read again. With the lock held.
+    fn noteEvent(h: *Host, record: *const api.EventRecord, records: []const api.EventRecord) error{OutOfMemory}!void {
         switch (record.event) {
             .computer_added => |*e| {
                 (try h.hold(raw(e.computer))).is_stale = true;
                 // A view may show it already.
                 h.view_seen = 0;
             },
-            .computer_checkpoint => |*e| h.staleKept(.checkpoints, raw(e.computer)),
+            .computer_checkpoint => |*e| for ([_]Ask.Tag{ .checkpoints, .receipts }) |tag| h.staleKept(tag, raw(e.computer)),
             .host_allowed, .host_revoked, .host_read, .host_unread => |*e| h.staleReach(raw(e.computer)),
             .network_mode => |e| h.staleReach(raw(e.computer)),
             .rule_added => |*e| h.staleReach(raw(e.computer)),
@@ -680,9 +724,11 @@ pub const Host = struct {
                     .done => if (waiting) |a| h.finish(a, .done),
                     .failed => |code| {
                         if (h.failed.items.len == kept_max) _ = h.failed.orderedRemove(0);
-                        // The state before still has its row.
+                        // The state before still has its row, unless it began since.
                         const kind = for (h.spare.?.operations.constSlice()) |*op| {
                             if (op.id == e.op) break op.kind;
+                        } else for (records) |*other| {
+                            if (other.event == .operation_started and other.event.operation_started.op == e.op) break other.event.operation_started.kind;
                         } else null;
                         try h.failed.append(h.p.gpa, .{ .op = raw(e.op), .kind = kind, .computer = if (e.computer) |c| raw(c) else null, .code = @backingInt(code), .is_waited_for = waiting != null });
                         if (waiting) |a| h.finish(a, .{ .failed = code });
@@ -768,12 +814,11 @@ pub const Host = struct {
             try h.want(view);
             if (view.computer) |computer| if (h.records.get(computer)) |held| {
                 const f = &held.feed;
-                var scope = view.record.browse(computer) orelse api.RecordBrowse{ .computer = @fromBackingInt(computer), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null, .before_seq = null, .search = null };
-                if (view.scope) |of| if (try h.boundsOf(computer, of.from, of.to)) |bounds| {
-                    scope.after_seq = if (bounds[0] > 0) bounds[0] else null;
-                    scope.before_seq = bounds[1] +| 1;
-                };
-                f.disk.show(gpa, &scope);
+                const bounds = if (view.scope) |of| try h.boundsOf(computer, of.from, of.to) else null;
+                // A view with a text longer than the engine looks for is not shown.
+                const scope = view.record.browse(computer, bounds).?;
+                // What a window read of the list since it showed it said nothing of the disk.
+                if (f.disk.show(gpa, &scope)) h.p.bump(.record);
                 if (f.log.leftOut()) |out| f.disk.lacks(@min(out.last +| 1, scope.before_seq orelse std.math.maxInt(u64)));
                 held.opinions_stale = true;
                 if (h.viewed.computer != computer) held.is_stale = true;
@@ -798,19 +843,22 @@ pub const Host = struct {
         h.view_seen = h.p.view_version;
     }
 
-    /// The lines of `computer` in the receipt from `from` to `to`, as far as those held say.
+    /// The lines of `computer` in the receipt from `from` to `to`, as far as those held say. The record of a
+    /// computer it was forked from that is gone is read from then on, when it is one the receipt needs.
     fn boundsOf(h: *Host, computer: u64, from: u64, to: u64) error{OutOfMemory}!?[2]u64 {
         var memory: std.heap.ArenaAllocator = .init(h.p.gpa);
         defer memory.deinit();
-        const cuts = h.p.cut(memory.allocator(), h.index, computer, from, to) catch |err| switch (err) {
+        var lacked: ?u64 = null;
+        const cuts = h.p.cut(memory.allocator(), &.{ .host = h.index, .computer = computer, .from = from, .to = to, .lacked = &lacked }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownComputer, error.UnknownReceipt => return null,
+            error.UnknownComputer, error.UnknownReceipt => {
+                if (lacked) |above| if (h.keeps(above)) {
+                    _ = try h.hold(above);
+                };
+                return null;
+            },
         };
-        var bounds: ?[2]u64 = null;
-        for (cuts) |*c| if (c.segment.computer == computer) {
-            bounds = .{ if (bounds) |b| b[0] else c.segment.after, c.segment.through };
-        };
-        return bounds;
+        return record_log.boundsOf(cuts, computer);
     }
 
     fn want(h: *Host, view: *const presenter.View) error{OutOfMemory}!void {
@@ -819,11 +867,12 @@ pub const Host = struct {
             try h.wantOne(&.{ .checkpoints = of });
             try h.wantOne(&.{ .ssh_info = of });
             if (view.lens == .network) try h.wantOne(&.{ .hosts = of });
-            if (view.scope) |s| if (s.from > 0) {
-                const between: api.ReceiptBetween = .{ .computer = of.computer, .from = @fromBackingInt(s.from), .to = @fromBackingInt(s.to) };
-                try h.wantOne(&.{ .receipt = between });
-                if (view.lens == .diff) try h.wantOne(&.{ .diff = between });
-            };
+            if (view.scope) |s| {
+                const to: api.CheckpointId = @fromBackingInt(s.to);
+                const from: ?api.CheckpointId = if (s.from > 0) @fromBackingInt(s.from) else null;
+                try h.wantOne(&.{ .receipt = .{ .computer = of.computer, .from = from, .to = to } });
+                if (view.lens == .diff and from != null) try h.wantOne(&.{ .diff = .{ .computer = of.computer, .from = from.?, .to = to } });
+            }
             if (view.lens == .traffic) try h.wantOne(&.panels);
             for (view.visible_panels) |*panel| try h.wantOne(&.{ .panel = .{ .computer = of.computer, .extension = panel.extension, .panel = panel.panel } });
         };

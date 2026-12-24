@@ -185,7 +185,8 @@ fn readRecord(h: *Host, now: Now) Failure!bool {
     }
     try x.r.take(gpa, lines);
     if (page.next_seq) |next| {
-        if (next <= x.after orelse 0) {
+        // The line looked at again may be the only one that fits in a page.
+        if (next <= from orelse 0) {
             try recordFailed(h, x.computer, @backingInt(Code.protocol_violation));
             return true;
         }
@@ -232,8 +233,9 @@ fn settleRecord(h: *Host, held: *Held, x: *RecordReading, now: Now) Failure!void
         if (version != held.feed.log_version or is_first) {
             held.opinions_stale = true;
             h.countLive(held, now);
-            // A panel is a fold of the record, and a receipt's lines are where the record says.
+            // A panel is a fold of the record, its end is another, and a receipt's lines are where it says.
             h.staleKept(.panel, computer);
+            h.staleKept(.record_head, computer);
             if (h.p.view.scope != null) h.view_seen = 0;
         }
         // The disk holds the lines the log let go of.
@@ -271,8 +273,11 @@ fn readDisk(h: *Host, now: Now) Failure!bool {
     {
         h.p.mu.lock();
         defer h.p.mu.unlock();
-        if (h.older_lines > 0) f.disk.readOlder(h.older_lines);
-        h.older_lines = 0;
+        // Those asked for while others are read come after them.
+        if (h.older_lines > 0 and f.disk.pass == null) {
+            f.disk.readOlder(h.older_lines);
+            h.older_lines = 0;
+        }
     }
     const query = f.disk.ask();
     const is_counted = f.log.leftOut() == null or held.counted_at == f.log.last_seq;
@@ -285,7 +290,8 @@ fn readDisk(h: *Host, now: Now) Failure!bool {
         held.counted_at = f.log.last_seq;
         return true;
     }
-    const counting: api.RecordBrowse = .{ .computer = @fromBackingInt(computer), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = 0, .after_seq = null, .before_seq = null, .search = null };
+    var counting = (presenter.Filter{}).browse(computer, null).?;
+    counting.limit = 0;
     write(h.read.?, .record, .browse, if (query) |*of| of else &counting);
     const got = try h.fetch(now) orelse return true;
     const code: i32 = switch (got) {
@@ -325,6 +331,8 @@ fn readOpinions(h: *Host, now: Now) Failure!bool {
     const gpa = h.p.gpa;
     if (h.opinions == null) {
         const computer = shownComputer(h) orelse return false;
+        // The matcher looks at the lines of computers.
+        if (computer == 0) return false;
         const held = h.records.get(computer) orelse return false;
         const is_due = held.opinions_stale or (if (held.opinions_ms) |at| at <= now.ms else false);
         if (!is_due or !held.feed.is_read) return false;

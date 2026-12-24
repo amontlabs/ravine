@@ -75,6 +75,10 @@ pub const Entry = struct {
         return if (e.line) |*l| l.row.query == .report else false;
     }
 
+    fn isVisibleReport(e: *const Entry) bool {
+        return e.isReport() and e.line.?.row.moment == null;
+    }
+
     /// Whether it says where other lines belong.
     fn tells(e: *const Entry) bool {
         return if (e.line) |*l| l.row.tells != null else false;
@@ -84,8 +88,11 @@ pub const Entry = struct {
 /// Lines of one record, oldest first, each place once.
 pub const Entries = struct {
     list: std.ArrayList(Entry) = .empty,
-    /// The bytes of them all as stored.
+    /// The bytes of them all as stored, how many cannot be read, and how many are reports a person is told
+    /// of, which the marks of moments are not: a window asks as often as it draws.
     bytes: usize = 0,
+    unreadable: usize = 0,
+    visible_reports: usize = 0,
 
     pub fn deinit(e: *Entries, gpa: std.mem.Allocator) void {
         for (e.list.items) |*entry| gpa.free(entry.text);
@@ -111,9 +118,27 @@ pub const Entries = struct {
         return if (e.list.items.len > 0) &e.list.items[e.list.items.len - 1] else null;
     }
 
+    fn countIn(e: *Entries, entry: *const Entry) void {
+        e.bytes += entry.raw_len;
+        e.unreadable += @intFromBool(entry.line == null);
+        e.visible_reports += @intFromBool(entry.isVisibleReport());
+    }
+
+    fn countOut(e: *Entries, entry: *const Entry) void {
+        e.bytes -= entry.raw_len;
+        e.unreadable -= @intFromBool(entry.line == null);
+        e.visible_reports -= @intFromBool(entry.isVisibleReport());
+    }
+
+    /// Forgets every line, whose text is another's now.
+    fn handOver(e: *Entries) void {
+        e.list.clearRetainingCapacity();
+        e.* = .{ .list = e.list };
+    }
+
     /// Puts `entry` in its place, in room reserved; what stood there goes. Whether that changed anything.
     pub fn put(e: *Entries, gpa: std.mem.Allocator, entry: Entry) bool {
-        e.bytes += entry.raw_len;
+        e.countIn(&entry);
         const i = e.from(entry.at);
         if (i == e.list.items.len or e.list.items[i].at.order(entry.at) != .eq) {
             e.list.insertAssumeCapacity(i, entry);
@@ -121,7 +146,7 @@ pub const Entries = struct {
         }
         const old = e.list.items[i];
         defer gpa.free(old.text);
-        e.bytes -= old.raw_len;
+        e.countOut(&old);
         e.list.items[i] = entry;
         return !std.mem.eql(u8, old.raw(), entry.raw());
     }
@@ -151,7 +176,8 @@ pub const RecordLog = struct {
     /// Whether no line held was written before the one ahead of it: a clock can step back.
     timestamps_monotonic: bool = true,
     /// Of the lines let go of, those that say where others belong, each as stored, and where the computer
-    /// came from. A gap says nothing of another line, and a computer can make any number of them.
+    /// came from. A gap, and a log written back, say nothing of another line, and a computer can make any
+    /// number of them.
     let_go: std.ArrayList([]const u8) = .empty,
     origin_let_go: ?record_rows.Origin = null,
 
@@ -176,18 +202,7 @@ pub const RecordLog = struct {
 
     /// Whether lines of the record may be missing from those read.
     pub fn mayLackLines(log: *const RecordLog) bool {
-        if (log.leftOut() != null) return true;
-        for (log.entries.list.items) |*e| if (e.line == null) return true;
-        return false;
-    }
-
-    /// The reports held, without the marks of moments, which Ravine writes to itself.
-    pub fn visibleReports(log: *const RecordLog) usize {
-        var count: usize = 0;
-        for (log.entries.list.items) |*e| if (e.line) |*l| {
-            if (l.row.query == .report and l.row.moment == null) count += 1;
-        };
-        return count;
+        return log.entries.unreadable > 0 or log.leftOut() != null;
     }
 
     /// Where the computer came from, as its record says.
@@ -278,12 +293,13 @@ pub const RecordLog = struct {
     /// Takes in the lines read since, `more`, in room reserved, and leaves none there.
     pub fn take(log: *RecordLog, gpa: std.mem.Allocator, more: *RecordLog) Change {
         const was_end = log.end();
-        var change: Change = if (more.leftOut() != null) .added else .none;
+        // A line let go of on the way that stands among those held may be another now.
+        var change: Change = if (more.leftOut()) |out| (if (was_end != null and out.first <= was_end.?.seq) .rewritten else .added) else .none;
         for (more.entries.list.items) |entry| if (log.put(gpa, entry)) {
             const is_new = if (was_end) |at| entry.at.order(at) == .gt else true;
             if (!is_new) change = .rewritten else if (change == .none) change = .added;
         };
-        more.entries.list.clearRetainingCapacity();
+        more.entries.handOver();
         if (change == .rewritten) {
             // What was let go of before says nothing of the lines there now.
             for (log.let_go.items) |raw| gpa.free(raw);
@@ -340,7 +356,7 @@ pub const RecordLog = struct {
     fn letGo(log: *RecordLog, gpa: std.mem.Allocator, i: usize) void {
         const items = log.entries.list.items;
         const e = &items[i];
-        log.entries.bytes -= e.raw_len;
+        log.entries.countOut(e);
         const seq = e.at.seq +| @intFromBool(e.at.sub > 0);
         if (e.line) |*l| {
             const span: Span = .{ .first = seq, .last = seq, .from_ns = l.row.time_ns, .to_ns = l.row.time_ns };
@@ -356,44 +372,41 @@ pub const RecordLog = struct {
             } else std.math.maxInt(i64);
             log.facts_left_out = .around(log.facts_left_out, .{ .first = seq, .last = seq, .from_ns = @min(from, to), .to_ns = @max(from, to) });
         }
-        if (e.tells() and e.line.?.row.shown != .gap) {
+        if (e.tells() and e.line.?.row.shown != .gap and e.line.?.row.written_back == null) {
             // No line that tells names anything a particle does.
             std.debug.assert(e.name().len == 0);
             log.let_go.appendAssumeCapacity(e.text);
         } else gpa.free(e.text);
     }
 
-    /// The places the lines held name, in the order they are first named.
-    fn places(log: *const RecordLog, arena: std.mem.Allocator) error{OutOfMemory}![]const Place {
+    /// The places the lines held name, and those of `beside`, in the order they are first named.
+    fn places(log: *const RecordLog, arena: std.mem.Allocator, beside: []const Entry) error{OutOfMemory}![]const Place {
         var named: std.AutoArrayHashMapUnmanaged(Place, void) = .empty;
-        for (log.entries.list.items) |*e| if (e.line) |*l| if (l.row.place) |place| try named.put(arena, place, {});
+        for ([_][]const Entry{ log.entries.list.items, beside }) |entries| {
+            for (entries) |*e| if (e.line) |*l| if (l.row.place) |place| try named.put(arena, place, {});
+        }
         return named.keys();
     }
 
-    /// The log as a receipt is cut from it: the record of `computer`, which came from `from`.
-    pub fn record(log: *const RecordLog, arena: std.mem.Allocator, computer: u64, from: ?record_rows.Origin) error{ Damaged, OutOfMemory }!receipt_cut.Record {
+    /// The log as a receipt is cut from it: the record of `computer`, which came from `from`. `beside`: lines
+    /// of the same record that are to be placed too (`Cut.holds`).
+    pub fn record(log: *const RecordLog, arena: std.mem.Allocator, computer: u64, from: ?record_rows.Origin, beside: []const Entry) error{ Damaged, OutOfMemory }!receipt_cut.Record {
         var lines: std.ArrayList(receipts.Line) = .empty;
+        var held: std.ArrayList(receipts.Line) = .empty;
         for (log.let_go.items) |raw| try lines.appendSlice(arena, try receipts.parseLines(arena, raw));
-        // A report goes before facts older than it do.
-        var held_from: u64 = 0;
-        for (lines.items) |*l| if (l.is_fact) {
-            held_from = @max(held_from, l.seq +| 1);
-        };
         var unreadable: std.ArrayList(receipt_cut.Record.Unread) = .empty;
         for (log.entries.list.items) |*e| {
             if (e.line == null) try unreadable.append(arena, if (e.at.sub == 0) .{ .seq = e.at.seq, .after = null } else .{ .seq = null, .after = e.at.seq });
-            if (e.tells()) try lines.appendSlice(arena, try receipts.parseLines(arena, e.raw()));
+            if (e.tells()) try held.appendSlice(arena, try receipts.parseLines(arena, e.raw()));
         }
+        try lines.appendSlice(arena, held.items);
         std.mem.sort(receipts.Line, lines.items, {}, isBefore);
-        const held = for (lines.items, 0..) |*l, i| {
-            if (l.seq >= held_from) break lines.items[i..];
-        } else &.{};
         return .{
             .computer = computer,
             .origin = from,
-            .told = try .of(arena, lines.items, try log.places(arena)),
-            .held = held,
-            .marks = try receipts.causalMarks(arena, held),
+            .told = try .of(arena, lines.items, try log.places(arena, beside)),
+            .held = held.items,
+            .marks = try receipts.causalMarks(arena, held.items),
             .first = if (log.firstRead()) |e| e.at.seq else null,
             .let_go = if (log.leftOut()) |s| s.first else null,
             .unreadable = unreadable.items,
@@ -404,6 +417,18 @@ pub const RecordLog = struct {
         return a.seq < b.seq;
     }
 };
+
+/// The lines of `computer` that `cuts`, those of a receipt oldest first, reach over: after the first number,
+/// up to the second. Null when none is of it.
+pub fn boundsOf(cuts: []const Cut, computer: u64) ?[2]u64 {
+    var after: ?u64 = null;
+    var through: u64 = 0;
+    for (cuts) |*c| if (c.segment.computer == computer) {
+        if (after == null) after = c.segment.after;
+        through = c.segment.through;
+    };
+    return .{ after orelse return null, through };
+}
 
 /// The lines a log holds of one segment of a receipt.
 pub const Cut = struct {
@@ -432,7 +457,8 @@ pub const Cut = struct {
         return .{ .cut = cut };
     }
 
-    fn holds(cut: *const Cut, e: *const Entry) bool {
+    /// Whether `e`, a line of the segment's record, is of it.
+    pub fn holds(cut: *const Cut, e: *const Entry) bool {
         const s = &cut.segment;
         // One with no number lies just after the line it follows.
         if (e.at.sub > 0) return e.at.seq >= s.after and e.at.seq < s.through;

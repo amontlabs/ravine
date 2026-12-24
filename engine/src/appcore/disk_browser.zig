@@ -50,7 +50,7 @@ pub const Browser = struct {
         reads: enum { gap, older, search },
         after: ?u64,
         before: ?u64,
-        /// `before` as it began.
+        /// The line up to which it covers the disk, itself left out.
         top: ?u64,
         wanted: u32,
         asks_left: u32,
@@ -61,21 +61,22 @@ pub const Browser = struct {
         b.* = .{};
     }
 
-    /// Browses `scope` from now on: what was read of another is let go at once, connected or not.
-    pub fn show(b: *Browser, gpa: std.mem.Allocator, scope: *const api.RecordBrowse) void {
-        if (b.scope) |*shown| if (std.meta.eql(shown.*, scope.*)) return;
+    /// Browses `scope` from now on: what was read of another is let go at once, connected or not. Whether it
+    /// browsed another.
+    pub fn show(b: *Browser, gpa: std.mem.Allocator, scope: *const api.RecordBrowse) bool {
+        if (b.scope) |*shown| if (std.meta.eql(shown.*, scope.*)) return false;
         const version = b.version + @intFromBool(b.extra.list.items.len > 0);
         b.deinit(gpa);
         b.version = version;
         b.scope = scope.*;
+        return true;
     }
 
-    /// Notes that the log lacks lines of the scope, those before line `before` when it says, and reads the
-    /// disk at once for a search, and for the first of a receipt's.
-    pub fn lacks(b: *Browser, before: ?u64) void {
+    /// Notes that the log lacks lines of the scope, those before line `at`, and reads the disk at once for a
+    /// search, and for the first of a receipt's.
+    pub fn lacks(b: *Browser, at: u64) void {
         const scope = if (b.scope) |*s| s else return;
         if (b.is_unavailable or b.is_full) return;
-        const at = before orelse 0;
         if (b.covered) |covered| {
             // The log let go of lines since: none is lost between the two.
             const gap: Gap = b.gap orelse .{ .after = covered -| 1, .before = 0 };
@@ -87,7 +88,8 @@ pub const Browser = struct {
         if (at > b.next orelse 0) b.next = at;
         if (scope.search != null) {
             if (b.extra.list.items.len > 0) return;
-            b.pass = .{ .reads = .search, .after = scope.after_seq, .before = scope.before_seq, .top = scope.before_seq, .wanted = search_lines, .asks_left = search_asks };
+            // One that starts at the record's end looks at more than what the log lacks, and covers that.
+            b.pass = .{ .reads = .search, .after = scope.after_seq, .before = scope.before_seq, .top = scope.before_seq orelse at, .wanted = search_lines, .asks_left = search_asks };
         } else if (is_first and (scope.before_seq != null or scope.until_ns != null)) b.readOlder(search_lines);
     }
 
@@ -169,7 +171,7 @@ pub const Browser = struct {
             }
             const top = pass.top.?;
             b.covered = @max(b.covered orelse 0, top);
-            b.gap = if (gap.before > top) .{ .after = top - 1, .before = gap.before } else null;
+            b.gap = if (gap.before > top) .{ .after = top -| 1, .before = gap.before } else null;
             if (pass.wanted > 0) b.readOlder(pass.wanted);
             return;
         }
@@ -195,6 +197,8 @@ pub const Browser = struct {
 pub const Newest = struct {
     log: []const Entry,
     extra: []const Entry,
+    /// Only those of this segment of a receipt.
+    of: ?*const record_log.Cut = null,
 
     pub fn next(n: *Newest) ?*const Entry {
         while (n.log.len > 0 or n.extra.len > 0) {
@@ -203,6 +207,7 @@ pub const Newest = struct {
             if (order != .lt) n.log.len -= 1;
             if (order != .gt) n.extra.len -= 1;
             if (e.line) |*l| if (l.row.moment != null) continue;
+            if (n.of) |cut| if (!cut.holds(e)) continue;
             return e;
         }
         return null;

@@ -209,17 +209,6 @@ test "a window that closes stops the computers and the engine of this Mac when t
 test "the presenter's functions refuse what they are not given, and its numbers are those of the header" {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
-    try testing.expectEqual(128, @sizeOf(ravine.RavineVersions));
-    // No byte lies between two fields: what another language lays out by the same rule is the same.
-    inline for (.{ ravine.RavineVersions, ravine.RavineGrainReq, ravine.RavineGrainCol, ravine.RavineStratumCounts, ravine.RavineApertureParticle, ravine.RavineReceiptSlot, ravine.RavineFeedMeta }) |T| {
-        const s = @typeInfo(T).@"struct";
-        comptime var at = 0;
-        inline for (s.field_names, s.field_types) |name, F| {
-            try testing.expectEqual(at, @offsetOf(T, name));
-            at += @sizeOf(F);
-        }
-        try testing.expectEqual(at, @sizeOf(T));
-    }
     const presenter = ravine.appcore.presenter;
     const topics = [_]c_int{ h.RAVINE_TOPIC_FLEET, h.RAVINE_TOPIC_PROJECTION, h.RAVINE_TOPIC_ACTIONS, h.RAVINE_TOPIC_RECORD, h.RAVINE_TOPIC_HISTORY, h.RAVINE_TOPIC_AUX, h.RAVINE_TOPIC_JOBS };
     for (std.enums.values(presenter.Topic), topics) |topic, bit| try testing.expectEqual(@as(u64, 1) << @backingInt(topic), @as(u64, @intCast(bit)));
@@ -259,4 +248,113 @@ test "the presenter's functions refuse what they are not given, and its numbers 
     try testing.expect(len > out.len);
     try testing.expectEqual(invalid, ravine.ravine_presenter_close(p, 3, 0));
     try testing.expectEqual(0, ravine.ravine_presenter_close(p, h.RAVINE_QUIT_STOP_ALL, 0));
+}
+
+test "a job of this Mac takes the arguments its function has, and no other" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[]}";
+    var p: ravine.RavinePresenter = 0;
+    try testing.expectEqual(0, ravine.ravine_presenter_open(config, config.len, &p));
+    var w: Window = .{ .p = p, .wake = ravine.ravine_presenter_wake_fd(p) };
+    defer w.deinit();
+    defer _ = ravine.ravine_presenter_close(p, h.RAVINE_QUIT_DETACH, 0);
+    const invalid = std.fmt.comptimePrint("\"code\":{d}", .{@backingInt(ravine.Code.invalid_argument)});
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "hosts_read", "{\"data_dir\":\"/nonexistent\"}", "\"code\":0" },
+        .{ "hosts_read", "{\"data_dir\":\"/nonexistent\",\"later\":1}", invalid },
+        .{ "hosts_read", "{\"data_dir\":1}", invalid },
+        .{ "server_check", "{\"ssh_target\":\"-o\",\"remote_dir\":\"/d\"}", invalid },
+        .{ "server_check", "{\"ssh_target\":\"a b\"}", "\"result\":\"invalid_target\"" },
+        .{ "later", "{}", invalid },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        const id = try w.act(try std.fmt.bufPrint(&buf, "{{\"do\":{{\"kind\":\"local\",\"data\":{{\"op\":\"{s}\",\"args\":{s}}}}}}}", .{ case[0], case[1] }), &.{});
+        var query: [80]u8 = undefined;
+        const asks = try std.fmt.bufPrint(&query, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id});
+        while (true) {
+            // Read once it ended, it is forgotten.
+            const got = try w.read(asks);
+            if (std.mem.indexOf(u8, got, "\"state\":\"ended\"") == null) {
+                try w.waitWake();
+                continue;
+            }
+            errdefer std.debug.print("{s} {s}: {s}\n", .{ case[0], case[1], got });
+            try testing.expect(std.mem.indexOf(u8, got, case[2]) != null);
+            break;
+        }
+    }
+}
+
+/// An allocator that fails one allocation, and looks, at each block given back while it is told to, whether
+/// another thread can use the table of the presenters open.
+const Watching = struct {
+    fail_at: usize,
+    at: usize = 0,
+    is_opening: bool = false,
+    was_held: bool = false,
+
+    fn allocator(w: *Watching) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watching = @ptrCast(@alignCast(ctx));
+        defer _ = @atomicRmw(usize, &w.at, .Add, 1, .acq_rel);
+        return if (@atomicLoad(usize, &w.at, .acquire) == w.fail_at) null else std.heap.smp_allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const w: *Watching = @ptrCast(@alignCast(ctx));
+        std.heap.smp_allocator.rawFree(memory, alignment, ra);
+        if (!w.is_opening or w.was_held) return;
+        const Other = struct {
+            is_over: std.atomic.Value(bool) = .init(false),
+
+            fn run(o: *@This()) void {
+                _ = ravine.ravine_presenter_wake_fd(0);
+                o.is_over.store(true, .release);
+            }
+        };
+        // It outlives this when it waits: the table is free again soon after.
+        const other = std.heap.smp_allocator.create(Other) catch return;
+        other.* = .{};
+        const thread = std.Thread.spawn(.{}, Other.run, .{other}) catch return;
+        for (0..200) |_| {
+            if (other.is_over.load(.acquire)) break;
+            sys.sleepMs(1);
+        }
+        w.was_held = !other.is_over.load(.acquire);
+        thread.detach();
+    }
+};
+
+test "a presenter that cannot be opened is let go of while the others are used" {
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[{}]}";
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var watching: Watching = .{ .fail_at = at };
+        ravine.useAllocator(watching.allocator());
+        var p: ravine.RavinePresenter = 0;
+        watching.is_opening = true;
+        const code = ravine.ravine_presenter_open(config, config.len, &p);
+        watching.is_opening = false;
+        errdefer std.debug.print("allocation {d} failed\n", .{at});
+        try testing.expect(!watching.was_held);
+        if (code == 0) {
+            try testing.expectEqual(0, ravine.ravine_presenter_close(p, h.RAVINE_QUIT_DETACH, 0));
+            break;
+        }
+        try testing.expectEqual(@backingInt(ravine.Code.out_of_memory), code);
+    }
+    try testing.expect(at > 3);
 }

@@ -176,8 +176,9 @@ pub const Action = struct {
     call: api.MutationCall,
     /// The value of a secret it adds, until it is sent.
     secret: []u8 = &.{},
-    /// The connection it went on.
+    /// The connection it went on, and the engine's event of the state it was asked in.
     conn: u64 = 0,
+    asked_at: u64 = 0,
     phase: Phase = .sending,
     accepted: api.Accepted = .unchanged,
     end: ?End = null,
@@ -273,6 +274,8 @@ pub const Action = struct {
 /// Calls sent one at a time, each once the one before it ended done.
 pub const Sequence = struct {
     id: u64,
+    /// That of the state the steps were planned on: each is sent in no other.
+    history: api.HistoryId,
     steps: usize,
     /// The step under way, or the one it stopped at.
     at: usize = 0,
@@ -330,6 +333,7 @@ pub const Actions = struct {
     /// Puts `a` under way, in room reserved. Nothing is on its key.
     pub fn start(all: *Actions, a: *Action, shown: *const Projection) void {
         std.debug.assert(all.on(&a.key) == null);
+        a.asked_at = raw(shown.seq);
         for (all.ended.items) |old| if (old.key.eql(&a.key)) {
             old.is_past = true;
         };

@@ -21,16 +21,20 @@ const Failure = presenter_host.Failure;
 const Host = presenter_host.Host;
 const Now = presenter.Now;
 
-/// Puts `a`, asked in `shown_in` when that is said, under way: 0, or why nothing is sent, and `a` is then
-/// the caller's still. Room was reserved. With the lock held.
-pub fn start(h: *Host, a: *Action, shown_in: ?api.HistoryId) i32 {
-    const p = h.state() orelse return @backingInt(api.ErrorCode.engine_unreachable);
-    if (shown_in) |of| if (of != p.history and actions.namesByNumber(&a.call)) return @backingInt(Code.history_changed);
+/// Puts `a`, asked in the history `shown_in`, under way: 0, or why nothing is sent, and `a` is then the
+/// caller's still. Room was reserved. With the lock held.
+pub fn start(h: *Host, a: *Action, shown_in: api.HistoryId) i32 {
     if (!h.isLive()) return @backingInt(api.ErrorCode.engine_unreachable);
+    const p = h.state().?;
+    if (shown_in != p.history and actions.namesByNumber(&a.call)) return @backingInt(Code.history_changed);
     if (h.actions.on(&a.key) != null) return @backingInt(api.ErrorCode.operation_under_way);
     a.id = h.p.nextId();
     a.conn = h.conn;
+    const was_setting_up = h.isSettingUp();
     h.actions.start(a, p);
+    h.noteSetup(was_setting_up, if (h.p.options.clock.now()) |now| now.ns else |err| switch (err) {
+        error.ClockFailed => null,
+    });
     h.p.bump(.actions);
     h.kick.raise();
     return 0;
@@ -57,7 +61,7 @@ pub fn finish(h: *Host, a: *Action, end: actions.End) void {
     const next = s.rest.pop().?;
     s.at += 1;
     next.sequence = s.id;
-    const code = h.start(next, null);
+    const code = h.start(next, s.history);
     if (code == 0) {
         s.action = next.id;
         return;
@@ -75,10 +79,11 @@ pub fn carryOut(h: *Host, now: Now) Failure!bool {
         if (a.phase == .sending) break a;
     } else {
         const job = if (h.jobs.items.len > 0) h.jobs.orderedRemove(0) else null;
+        if (job) |x| x.state = .under_way;
         h.is_calling = job != null;
         h.p.mu.unlock();
         const x = job orelse return goOnQuitting(h);
-        doJob(h, x, now);
+        try doJob(h, x, now);
         return true;
     };
     call.* = a.call;
@@ -161,8 +166,38 @@ fn eventSeq(h: *Host) ?u64 {
     return if (answer.as("engine_status")) |status| raw(status.event_seq) else null;
 }
 
+/// Why a connection on which a job ended with `code` is to be replaced; null for one that is still good.
+fn replacedFor(code: i32) ?presenter_host.Reason {
+    return switch (code) {
+        @backingInt(Code.history_changed) => .history_changed,
+        @backingInt(api.ErrorCode.session_evicted) => .session_evicted,
+        @backingInt(api.ErrorCode.engine_unreachable),
+        @backingInt(api.ErrorCode.outcome_unknown),
+        @backingInt(api.ErrorCode.version_unsupported),
+        @backingInt(api.ErrorCode.unauthenticated),
+        @backingInt(Code.socket_path_too_long),
+        => .reconnected,
+        else => null,
+    };
+}
+
+/// The computer whose record `what` has the engine read; null for what reads the engine's own alone.
+fn readBy(h: *const Host, what: *const presenter.Job.What) ?u64 {
+    const receipt = switch (what.*) {
+        .export_receipt => |x| &x.target,
+        .preview_key, .import_extension, .stop_engine, .local => return null,
+    };
+    return switch (receipt.*) {
+        .between => |x| raw(x.computer),
+        // A receipt has the number of the checkpoint it ends at, which one computer took.
+        .by_id => |id| for (h.records.keys(), h.records.values()) |computer, held| {
+            if (computer > 0 and held.feed.took(raw(id))) break computer;
+        } else null,
+    };
+}
+
 /// Carries out `job`, which ends whatever fails.
-fn doJob(h: *Host, job: *presenter.Job, now: Now) void {
+fn doJob(h: *Host, job: *presenter.Job, now: Now) Failure!void {
     const gpa = h.p.gpa;
     defer {
         h.p.mu.lock();
@@ -179,9 +214,11 @@ fn doJob(h: *Host, job: *presenter.Job, now: Now) void {
         error.WriteFailed => @backingInt(Code.out_of_memory),
     };
     const result: []u8 = if (code == @backingInt(Code.out_of_memory)) &.{} else gpa.dupe(u8, out.written()) catch &.{};
+    // The job is the window's once it ended.
+    const computer = readBy(h, &job.what);
     h.p.endJob(job, if (result.len < out.written().len) @backingInt(Code.out_of_memory) else code, result, is_text);
-    if (code == @backingInt(Code.history_changed)) h.replace(.history_changed, now);
-    if (code == @backingInt(api.ErrorCode.engine_unreachable) or code == @backingInt(api.ErrorCode.outcome_unknown)) h.replace(.reconnected, now);
+    if (replacedFor(code)) |reason| h.replace(reason, now);
+    if (code == @backingInt(api.ErrorCode.log_damaged)) try h.noteDamage(computer orelse 0, false, computer != null);
 }
 
 /// Asks the engine what `job` does, and writes its answer. The code of it.
@@ -212,96 +249,117 @@ fn jobAnswer(h: *Host, job: *const presenter.Job, w: *std.Io.Writer, is_text: *b
     const answer = to.vtable.read(to.ctx, call) catch |err| return presenter_engine.codeOf(err);
     defer answer.free(h.p.gpa);
     var jw: json.Stringify = .{ .writer = w };
-    if (answer == .text) {
-        is_text.* = true;
-        try w.writeAll(answer.text);
-    } else if (answer.as("refused")) |code| {
-        return @backingInt(code.*);
-    } else if (answer.as("ports_preview_key")) |key| {
-        defer std.crypto.secureZero(u8, std.mem.asBytes(key));
-        try json.writeVersioned(&jw, api.PreviewKey, key);
-    } else if (answer.as("receipts_export")) |x| {
-        try json.writeVersioned(&jw, api.ExportResult, x);
-    } else if (answer.as("extensions_import")) |x| {
-        try json.writeVersioned(&jw, api.ImportReply, x);
-        if (x.* == .refused) return @backingInt(x.refused.code);
-        h.p.mu.lock();
-        defer h.p.mu.unlock();
-        h.staleKept(.extensions, null);
-        h.staleKept(.panels, null);
-    } else return @backingInt(Code.protocol_violation);
+    if (answer.as("refused")) |code| return @backingInt(code.*);
+    // An answer to anything else is none to it.
+    const violation = @backingInt(Code.protocol_violation);
+    switch (job.what) {
+        .preview_key => {
+            const key = answer.as("ports_preview_key") orelse return violation;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(key));
+            try json.writeVersioned(&jw, api.PreviewKey, key);
+        },
+        .export_receipt => if (answer == .text) {
+            is_text.* = true;
+            try w.writeAll(answer.text);
+        } else try json.writeVersioned(&jw, api.ExportResult, answer.as("receipts_export") orelse return violation),
+        .import_extension => {
+            const x = answer.as("extensions_import") orelse return violation;
+            try json.writeVersioned(&jw, api.ImportReply, x);
+            if (x.* == .refused) return @backingInt(x.refused.code);
+            h.p.mu.lock();
+            defer h.p.mu.unlock();
+            h.staleKept(.extensions, null);
+            h.staleKept(.panels, null);
+        },
+        // Neither is a read.
+        .stop_engine, .local => unreachable,
+    }
     return 0;
 }
 
 /// Stops the computers when asked to, then the engine once none runs. Whether it did something.
 fn goOnQuitting(h: *Host) error{OutOfMemory}!bool {
-    const gpa = h.p.gpa;
     const to = h.engine.?;
-    h.p.mu.lock();
-    const mode = if (h.is_quit_done) null else h.quit;
-    const p = h.shown.?;
-    const is_idle = for (p.computers.constSlice()) |*c| {
-        if (c.state != .stopped) break false;
-    } else p.operations.len == 0;
-    if (mode == .stop_all and !is_idle) {
+    const is_idle = idle: {
+        h.p.mu.lock();
         defer h.p.mu.unlock();
-        const asked_at = h.quit_asked_at;
-        var is_asked = false;
-        for (p.computers.constSlice()) |*c| {
-            switch (c.state) {
-                .running, .paused, .not_observed => {},
-                // It is on its way to another state, which it is stopped from.
-                .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => continue,
-            }
-            const call: api.MutationCall = .{ .computers = .{ .stop = .{ .computer = c.id } } };
-            const key: actions.Key = .of(&call);
-            if (c.op != null or h.actions.on(&key) != null) continue;
-            if (lastStop(h, &key)) |code| {
-                // Another moved it before this was heard of: it is asked again of a state that came since.
-                const is_moved = code == @backingInt(api.ErrorCode.operation_under_way) or code == @backingInt(api.ErrorCode.invalid_state) or code == @backingInt(api.ErrorCode.unknown_computer);
-                if (is_moved and raw(p.seq) <= asked_at) continue;
-                if (!is_moved) {
-                    // It cannot be stopped: nothing is waited for.
-                    h.quit_code = code;
-                    h.is_quit_done = true;
-                    return false;
-                }
-            }
-            try h.actions.reserve(gpa);
-            const a: *Action = try .create(gpa, &call, "");
-            if (h.start(a, null) != 0) {
-                a.destroy(gpa);
-                continue;
-            }
-            is_asked = true;
-            h.quit_asked_at = raw(p.seq);
+        if (h.is_quit_done) return false;
+        const mode = h.quit orelse return false;
+        const p = h.shown.?;
+        const is_idle = for (p.computers.constSlice()) |*c| {
+            if (c.state != .stopped) break false;
+        } else p.operations.len == 0;
+        if (mode == .stop_all) {
+            // An engine rebuilt since has other computers, which nobody asked to stop.
+            const history = h.quit_history orelse p.history;
+            h.quit_history = history;
+            if (history != p.history) return failQuit(h, @backingInt(Code.history_changed));
+            if (!is_idle) return stopComputers(h, p);
         }
-        return is_asked;
-    }
-    h.p.mu.unlock();
-    if (mode == null) return false;
+        break :idle is_idle;
+    };
     const code: i32 = if (!is_idle) 0 else if (to.vtable.stop(to.ctx, false, true)) |refused| (if (refused) |code| @backingInt(code) else 0) else |err| presenter_engine.codeOf(err);
     h.p.mu.lock();
+    defer h.p.mu.unlock();
     // An engine the app did not start is not its to stop.
     h.quit_code = if (code == @backingInt(api.ErrorCode.not_allowed)) 0 else code;
     h.is_quit_done = true;
-    h.p.mu.unlock();
     return true;
 }
 
-/// Why the last stop asked for while quitting did not stop what `key` names; null when none ended so.
-fn lastStop(h: *const Host, key: *const actions.Key) ?i32 {
+/// Ends a quit that cannot do what it was asked: nothing more is waited for. False: nothing was done.
+fn failQuit(h: *Host, code: i32) bool {
+    h.quit_code = code;
+    h.is_quit_done = true;
+    return false;
+}
+
+/// Asks every computer of `p` that can stop to, once each. Whether it asked one. With the lock held.
+fn stopComputers(h: *Host, p: *const engine.core.projection.Projection) error{OutOfMemory}!bool {
+    // One being set up stops for nobody, and how long that takes nobody knows.
+    for (p.computers.constSlice()) |*c| if (c.state == .setting_up) return failQuit(h, @backingInt(api.ErrorCode.operation_under_way));
+    const gpa = h.p.gpa;
+    var is_asked = false;
+    for (p.computers.constSlice()) |*c| {
+        switch (c.state) {
+            .running, .paused, .not_observed => {},
+            // It is on its way to another state, which it is stopped from.
+            .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => continue,
+        }
+        const call: api.MutationCall = .{ .computers = .{ .stop = .{ .computer = c.id } } };
+        const key: actions.Key = .of(&call);
+        if (c.op != null or h.actions.on(&key) != null) continue;
+        if (lastStop(h, &key)) |last| switch (last.end.?) {
+            .done => {},
+            // Another moved it before this was heard of: it is asked again of a state that came since.
+            .refused => |code| if (!isOfAnEarlierState(code)) return failQuit(h, code) else if (raw(p.seq) <= last.asked_at) continue,
+            // It began to stop, and did not.
+            .failed => |code| return failQuit(h, @backingInt(code)),
+            .unknown => return failQuit(h, @backingInt(api.ErrorCode.outcome_unknown)),
+        };
+        try h.actions.reserve(gpa);
+        const a: *Action = try .create(gpa, &call, "");
+        if (h.start(a, p.history) != 0) {
+            a.destroy(gpa);
+            continue;
+        }
+        is_asked = true;
+    }
+    return is_asked;
+}
+
+/// Whether a stop refused with `code` was asked of a computer that is no longer as it was shown.
+fn isOfAnEarlierState(code: i32) bool {
+    return code == @backingInt(api.ErrorCode.operation_under_way) or code == @backingInt(api.ErrorCode.invalid_state) or code == @backingInt(api.ErrorCode.unknown_computer);
+}
+
+/// The last stop asked for while quitting of what `key` names that ended; null for none.
+fn lastStop(h: *const Host, key: *const actions.Key) ?*const Action {
     var i = h.actions.ended.items.len;
     while (i > 0) {
         i -= 1;
         const a = h.actions.ended.items[i];
-        if (a.id <= h.quit_from or !a.key.eql(key)) continue;
-        return switch (a.end.?) {
-            .refused => |code| code,
-            .failed => |code| @backingInt(code),
-            .unknown => @backingInt(api.ErrorCode.invalid_state),
-            .done => null,
-        };
+        if (a.id > h.quit_from and a.key.eql(key)) return a;
     }
     return null;
 }

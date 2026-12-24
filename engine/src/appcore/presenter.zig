@@ -138,6 +138,8 @@ pub const Job = struct {
     result: []u8 = &.{},
     /// The result is text, and no JSON.
     is_text: bool = false,
+    /// How many had ended once it did.
+    ended: u64 = 0,
 
     pub const What = union(enum) {
         preview_key: api.PortRef,
@@ -222,7 +224,8 @@ pub const Kick = struct {
         var buf: [64]u8 = undefined;
         while (true) {
             const n = socket.recvSome(kick.ends[0], &buf) catch return orelse return;
-            if (n < buf.len) return;
+            // The other end is closed.
+            if (n == 0) return;
         }
     }
 
@@ -242,10 +245,21 @@ pub const Filter = struct {
     since_ns: ?i64 = null,
     until_ns: ?i64 = null,
 
-    /// The same, asked of the disk; null when the text is longer than the engine looks for.
-    pub fn browse(f: *const Filter, computer: u64) ?api.RecordBrowse {
+    /// The same, asked of the disk: of the record of `computer`, 0 for the engine's own, or of its lines after
+    /// the first of `bounds`, up to the second. Null when the text is longer than the engine looks for.
+    pub fn browse(f: *const Filter, computer: u64, bounds: ?[2]u64) ?api.RecordBrowse {
         const search: ?api.RecordSearchText = if (f.search.len == 0) null else api.RecordSearchText.init(f.search) catch return null;
-        return .{ .computer = @fromBackingInt(computer), .since_ns = f.since_ns, .until_ns = f.until_ns, .kinds = f.kinds, .is = f.is, .limit = null, .after_seq = null, .before_seq = null, .search = search };
+        return .{
+            .computer = if (computer == 0) null else @fromBackingInt(computer),
+            .since_ns = f.since_ns,
+            .until_ns = f.until_ns,
+            .kinds = f.kinds,
+            .is = f.is,
+            .limit = null,
+            .after_seq = if (bounds) |b| (if (b[0] > 0) b[0] else null) else null,
+            .before_seq = if (bounds) |b| b[1] +| 1 else null,
+            .search = search,
+        };
     }
 };
 
@@ -292,6 +306,22 @@ const Asked = struct {
     do: Do,
 };
 
+/// A receipt to cut: of a computer of a host, from a checkpoint, 0 for the one before, to another.
+pub const Receipt = struct {
+    host: u32,
+    computer: u64,
+    from: u64,
+    to: u64,
+    /// The lines read of the computer's record from the disk are to be placed in it too (`Cut.holds`).
+    places_disk: bool = false,
+    /// Where to say whose record it needs that is not held.
+    lacked: ?*?u64 = null,
+};
+
+/// The most steps of a sequence, and the most jobs kept that ended and nobody read: the answer to one may be
+/// a key.
+const steps_max = 32;
+const unread_max = 64;
 /// How often what the engine says of the Linux image is read while it gets it ready.
 const image_poll_ms = 250;
 const worker_stack = 512 * 1024;
@@ -310,6 +340,8 @@ pub const Presenter = struct {
     view_memory: std.heap.ArenaAllocator.State = .init,
     view_version: u64 = 1,
     jobs: std.ArrayList(*Job) = .empty,
+    /// How many ended.
+    jobs_ended: u64 = 0,
     /// The jobs of this Mac, in their order.
     local_jobs: std.ArrayList(*Job) = .empty,
     local_kick: Kick,
@@ -325,7 +357,11 @@ pub const Presenter = struct {
         const asked = try wire.parse(struct { hosts: []const Config }, state.allocator(), config);
         const p = try create(gpa, options);
         errdefer p.end();
-        for (asked.hosts) |*host| _ = try p.follow(host);
+        for (asked.hosts) |*host| _ = p.follow(host) catch |err| switch (err) {
+            error.OutOfMemory, error.OpenFailed => |e| return e,
+            // Nothing else has it yet.
+            error.Closed => unreachable,
+        };
         if (options.has_workers) p.local_thread = std.Thread.spawn(.{ .stack_size = worker_stack }, workLocally, .{p}) catch return error.OpenFailed;
         return p;
     }
@@ -340,13 +376,16 @@ pub const Presenter = struct {
     }
 
     /// Follows one host more, and gives its number.
-    fn follow(p: *Presenter, config: *const Config) error{ OutOfMemory, OpenFailed }!u32 {
+    fn follow(p: *Presenter, config: *const Config) error{ OutOfMemory, OpenFailed, Closed }!u32 {
+        // Made before the lock is taken, which the window waits for.
+        const h: *Host = try .create(p, config);
+        errdefer h.destroy();
         p.mu.lock();
         defer p.mu.unlock();
+        if (p.is_closing) return error.Closed;
         const index: u32 = @intCast(p.hosts.items.len);
         try p.hosts.ensureUnusedCapacity(p.gpa, 1);
-        const h: *Host = try .create(p, index, config);
-        errdefer h.destroy();
+        h.index = index;
         // Its worker begins once the lock is let go.
         if (p.options.has_workers and h.engine != null) h.thread = std.Thread.spawn(.{ .stack_size = worker_stack }, Host.work, .{h}) catch return error.OpenFailed;
         p.hosts.appendAssumeCapacity(h);
@@ -362,9 +401,14 @@ pub const Presenter = struct {
         for (p.hosts.items) |h| {
             if (h.engine == null or h.config.ssh != null or h.is_stopping or quit == .detach) h.is_quit_done = true else h.quit = quit;
             h.quit_from = p.last_id;
+            if (h.isLive()) h.quit_history = h.state().?.history;
+            // Computers are to stop: their engine is reached now, or not at all.
+            if (!h.is_quit_done and quit == .stop_all) h.is_hurried = true;
             h.kick.raise();
         }
         p.mu.unlock();
+        // It begins no other job.
+        p.local_kick.raise();
         const code = p.settleDown(timeout_ms);
         p.end();
         return code;
@@ -383,12 +427,12 @@ pub const Presenter = struct {
                     if (h.isLive() and (h.is_calling or h.jobs.items.len > 0 or for (h.actions.under_way.items) |a| {
                         if (a.phase == .sending) break true;
                     } else false)) is_quiet = false;
+                    // One that is not there needs no stopping, unless computers were to stop first. One that is
+                    // being reached may be.
+                    if (h.phase == .disconnected and h.quit == .stop_idle) h.is_quit_done = true;
                     if (!h.is_quit_done) {
                         is_quiet = false;
                         code = if (h.isLive()) @backingInt(api.ErrorCode.operation_under_way) else @backingInt(api.ErrorCode.engine_unreachable);
-                        // One that is not there needs no stopping, unless computers were to stop first. One
-                        // that is being reached may be.
-                        if (h.phase == .disconnected and h.quit == .stop_idle) h.is_quit_done = true;
                     } else if (h.quit_code != 0) code = h.quit_code;
                 }
             }
@@ -463,6 +507,10 @@ pub const Presenter = struct {
         if (view.record.search.len > api.RecordSearchText.capacity) return error.Damaged;
         p.mu.lock();
         defer p.mu.unlock();
+        // Older lines asked for of a record shown no more are not those of another.
+        if (p.view.host != view.host or p.view.computer != view.computer) for (p.hosts.items) |h| {
+            h.older_lines = 0;
+        };
         p.view_memory.promote(p.gpa).deinit();
         p.view = view.*;
         p.view_memory = memory.state;
@@ -485,23 +533,28 @@ pub const Presenter = struct {
             error.Damaged => @backingInt(Code.invalid_argument),
             error.OutOfMemory => @backingInt(Code.out_of_memory),
             error.OpenFailed => @backingInt(api.ErrorCode.engine_unreachable),
+            error.Closed => @backingInt(Code.handle_closed),
         };
     }
 
-    fn carryOut(p: *Presenter, text: []const u8, secret: []const u8, id: *u64) error{ Damaged, OutOfMemory, OpenFailed }!i32 {
+    fn carryOut(p: *Presenter, text: []const u8, secret: []const u8, id: *u64) error{ Damaged, OutOfMemory, OpenFailed, Closed }!i32 {
         var memory: std.heap.ArenaAllocator = .init(p.gpa);
         defer memory.deinit();
-        const arena = memory.allocator();
-        const asked = try wire.parse(Asked, arena, text);
+        return p.doAsked(memory.allocator(), try wire.parse(Asked, memory.allocator(), text), secret, id);
+    }
+
+    /// Does `asked`, in a frame of its own: a call is some of the window's thread's stack, and so is what
+    /// reads one.
+    noinline fn doAsked(p: *Presenter, arena: std.mem.Allocator, asked: *const Asked, secret: []const u8, id: *u64) error{ Damaged, OutOfMemory, OpenFailed, Closed }!i32 {
         const adds_secret = asked.do == .call and asked.do.call == .secrets and asked.do.call.secrets == .add;
         if (secret.len > 0 and !adds_secret) return error.Damaged;
         if (secret.len > api.SecretValue.capacity) return @backingInt(api.ErrorCode.invalid_input);
         if (asked.do == .follow_host) {
-            if (p.isClosing()) return @backingInt(Code.handle_closed);
             id.* = try p.follow(&asked.do.follow_host);
             return 0;
         }
-        if (asked.do == .local) return p.queueJob(null, &asked.do, id);
+        if (asked.do == .local) return if (asked.do.local.args == .object) p.queueJob(null, null, &asked.do, id) else error.Damaged;
+        if (asked.do == .sequence and asked.do.sequence.len > steps_max) return error.Damaged;
         if (asked.do == .import_extension and asked.do.import_extension.manifest.len > api.ManifestBytes.capacity) return @backingInt(api.ErrorCode.manifest_refused);
 
         p.mu.lock();
@@ -513,7 +566,7 @@ pub const Presenter = struct {
         if (host.engine == null) return @backingInt(api.ErrorCode.engine_unreachable);
         switch (asked.do) {
             .follow_host, .local => unreachable,
-            .preview_key, .export_receipt, .import_extension, .stop_engine => return p.queueJob(host, &asked.do, id),
+            .preview_key, .export_receipt, .import_extension, .stop_engine => return p.queueJob(host, asked.history, &asked.do, id),
             .call, .sequence, .attach, .preview => {},
             .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import => {
                 p.mu.lock();
@@ -524,7 +577,7 @@ pub const Presenter = struct {
                         host.is_stopping = true;
                         host.engine.?.vtable.cancel(host.engine.?.ctx);
                     },
-                    .read_older => |x| host.older_lines = x.lines,
+                    .read_older => |x| host.older_lines +|= x.lines,
                     .read_again => {
                         host.reads_again = true;
                         p.view_version += 1;
@@ -539,18 +592,21 @@ pub const Presenter = struct {
 
         p.mu.lock();
         defer p.mu.unlock();
-        const shown = host.state() orelse return @backingInt(api.ErrorCode.engine_unreachable);
-        const is_same = asked.history == null or asked.history == shown.history;
+        // What an engine last showed says nothing of what it would take now.
+        if (!host.isTaking()) return @backingInt(api.ErrorCode.engine_unreachable);
+        const shown = host.state().?;
+        const history = asked.history orelse shown.history;
         const steps: []const api.MutationCall = switch (asked.do) {
             .call => |*call| call[0..1],
             .sequence => |calls| calls,
             .attach => |*x| steps: {
+                if (history != shown.history) return @backingInt(Code.history_changed);
                 const attach: api.Attach = .{ .secret = x.secret, .computer = x.computer, .env_var = x.env_var };
                 // Refused before any of it is sent: no host is allowed for an attach that cannot be.
-                if (is_same) if (actions.attachRefusal(shown, &attach)) |code| return @backingInt(code);
+                if (actions.attachRefusal(shown, &attach)) |code| return @backingInt(code);
                 break :steps try actions.attachSteps(arena, shown, &attach, x.allows_hosts, x.reads_hosts);
             },
-            .preview => |x| try actions.previewSteps(arena, shown, x.computer, x.guest_port),
+            .preview => |x| if (history == shown.history) try actions.previewSteps(arena, shown, x.computer, x.guest_port) else return @backingInt(Code.history_changed),
             else => unreachable,
         };
         try host.actions.reserve(p.gpa);
@@ -567,32 +623,26 @@ pub const Presenter = struct {
         }
         if (asked.do == .call) {
             defer rest.deinit(p.gpa);
-            return p.start(host, rest.pop().?, asked.history, id);
+            return p.start(host, rest.pop().?, history, id);
         }
         const sequence = p.nextId();
         if (rest.pop()) |first| {
             first.sequence = sequence;
-            const code = p.start(host, first, asked.history, id);
+            const code = p.start(host, first, history, id);
             if (code != 0) {
                 for (rest.items) |a| a.destroy(p.gpa);
                 rest.deinit(p.gpa);
                 return code;
             }
         }
-        host.actions.keep(p.gpa, .{ .id = sequence, .steps = steps.len, .action = id.*, .rest = rest, .state = if (steps.len > 0) .running else .done });
+        host.actions.keep(p.gpa, .{ .id = sequence, .history = history, .steps = steps.len, .action = id.*, .rest = rest, .state = if (steps.len > 0) .running else .done });
         id.* = sequence;
         p.bump(.actions);
         return 0;
     }
 
-    fn isClosing(p: *Presenter) bool {
-        p.mu.lock();
-        defer p.mu.unlock();
-        return p.is_closing;
-    }
-
     /// Starts `a` on `h`, or frees it. With the lock held.
-    fn start(p: *Presenter, h: *Host, a: *actions.Action, history: ?api.HistoryId, id: *u64) i32 {
+    fn start(p: *Presenter, h: *Host, a: *actions.Action, history: api.HistoryId, id: *u64) i32 {
         const code = h.start(a, history);
         if (code == 0) {
             id.* = a.id;
@@ -603,15 +653,21 @@ pub const Presenter = struct {
         return code;
     }
 
-    /// Queues a job of `h`, or of this Mac when it is null.
-    fn queueJob(p: *Presenter, h: ?*Host, do: *const Do, id: *u64) error{OutOfMemory}!i32 {
+    /// Queues a job of `h`, asked in `history` when that is said, or of this Mac when it is null.
+    fn queueJob(p: *Presenter, h: ?*Host, history: ?api.HistoryId, do: *const Do, id: *u64) error{OutOfMemory}!i32 {
         const job: *Job = try .create(p.gpa, if (h) |host| host.index else null, do);
         errdefer job.destroy(p.gpa);
         p.mu.lock();
         defer p.mu.unlock();
-        if (p.is_closing or (h != null and !h.?.isLive())) {
+        const refusal: i32 = if (p.is_closing) @backingInt(Code.handle_closed) else if (h) |host| refusal: {
+            if (!host.isTaking()) break :refusal @backingInt(api.ErrorCode.engine_unreachable);
+            // What it names by a number is another thing in another history.
+            const is_other = history != null and history.? != host.state().?.history;
+            break :refusal if (is_other) @backingInt(Code.history_changed) else 0;
+        } else 0;
+        if (refusal != 0) {
             job.destroy(p.gpa);
-            return if (p.is_closing) @backingInt(Code.handle_closed) else @backingInt(api.ErrorCode.engine_unreachable);
+            return refusal;
         }
         try p.jobs.ensureUnusedCapacity(p.gpa, 1);
         try (if (h) |host| &host.jobs else &p.local_jobs).append(p.gpa, job);
@@ -627,32 +683,49 @@ pub const Presenter = struct {
     pub fn endJob(p: *Presenter, job: *Job, code: i32, result: []u8, is_text: bool) void {
         p.mu.lock();
         defer p.mu.unlock();
+        p.settleJob(job, code, result, is_text);
+    }
+
+    /// The same, with the lock held. `job` may be gone after: of those that ended and nobody read, the first
+    /// that did goes when there are too many.
+    fn settleJob(p: *Presenter, job: *Job, code: i32, result: []u8, is_text: bool) void {
+        p.jobs_ended += 1;
         job.state = .ended;
         job.code = code;
         job.result = result;
         job.is_text = is_text;
+        job.ended = p.jobs_ended;
         p.bump(.jobs);
+        var unread: usize = 0;
+        var first: ?usize = null;
+        for (p.jobs.items, 0..) |other, i| if (other.state == .ended) {
+            unread += 1;
+            if (first == null or other.ended < p.jobs.items[first.?].ended) first = i;
+        };
+        if (unread > unread_max) p.jobs.orderedRemove(first.?).destroy(p.gpa);
+    }
+
+    /// Ends every job of `queue`, none of which was begun, with `code`. With the lock held.
+    pub fn refuseJobs(p: *Presenter, queue: *std.ArrayList(*Job), code: Code) void {
+        for (queue.items) |job| p.settleJob(job, @backingInt(code), &.{}, false);
+        queue.clearRetainingCapacity();
     }
 
     fn workLocally(p: *Presenter) void {
-        while (true) {
-            const wait_ms = p.stepLocally();
-            if (p.isClosing()) {
-                p.mu.lock();
-                defer p.mu.unlock();
-                // What was asked before it closed is done, as a host's calls are.
-                if (p.local_jobs.items.len == 0) return;
-                continue;
-            }
-            if (wait_ms > 0) p.local_kick.wait(null, wait_ms);
-        }
+        while (p.stepLocally()) |wait_ms| if (wait_ms > 0) p.local_kick.wait(null, wait_ms);
     }
 
-    /// Does the next job of this Mac, or reads how far the Linux image is. How long to wait before the next.
-    pub fn stepLocally(p: *Presenter) u31 {
+    /// Does the next job of this Mac, or reads how far the Linux image is. How long to wait before the next;
+    /// null once the presenter closes, which begins none: one can take as long as a server does.
+    pub fn stepLocally(p: *Presenter) ?u31 {
         p.mu.lock();
+        if (p.is_closing) {
+            defer p.mu.unlock();
+            p.refuseJobs(&p.local_jobs, .handle_closed);
+            return null;
+        }
         const job = if (p.local_jobs.items.len > 0) p.local_jobs.orderedRemove(0) else null;
-        const data = p.setUpAt();
+        const setup = p.setUpNow();
         const had_image = p.image.len > 0;
         if (job) |x| x.state = .under_way;
         p.mu.unlock();
@@ -662,29 +735,29 @@ pub const Presenter = struct {
             };
             return 0;
         }
-        if (data == null and !had_image) return 60_000;
-        p.readImage(data) catch |err| switch (err) {
+        if (setup == null and !had_image) return 60_000;
+        p.readImage(setup) catch |err| switch (err) {
             // It is read again soon.
             error.OutOfMemory => {},
         };
-        return if (data == null) 60_000 else image_poll_ms;
+        return if (setup == null) 60_000 else image_poll_ms;
     }
 
-    /// The data directory of the engine of this Mac while it sets a computer up. With the lock held.
-    fn setUpAt(p: *const Presenter) ?[]const u8 {
-        for (p.hosts.items) |h| {
-            const data = h.config.data_dir orelse continue;
-            const shown = h.state() orelse continue;
-            for (h.actions.under_way.items) |a| if (a.call == .computers and a.call.computers == .setup) return data;
-            for (shown.computers.constSlice()) |*c| if (c.state == .setting_up and c.parent_computer == null) return data;
-        }
+    /// The engine of this Mac that sets a computer up: its data directory, and when that began, if known.
+    const Setup = struct { data: []const u8, since_ns: ?i64 };
+
+    /// With the lock held.
+    fn setUpNow(p: *const Presenter) ?Setup {
+        for (p.hosts.items) |h| if (!h.is_stopping and h.isSettingUp()) {
+            return .{ .data = h.config.data_dir orelse continue, .since_ns = h.setup_since_ns };
+        };
         return null;
     }
 
-    fn readImage(p: *Presenter, data: ?[]const u8) error{OutOfMemory}!void {
+    fn readImage(p: *Presenter, setup: ?Setup) error{OutOfMemory}!void {
         var memory: std.heap.ArenaAllocator = .init(p.gpa);
         defer memory.deinit();
-        const status = if (data) |dir| try io.image_status.Status.read(memory.allocator(), dir, null) else null;
+        const status = if (setup) |s| try io.image_status.Status.read(memory.allocator(), s.data, s.since_ns) else null;
         const text = if (status) |of| std.json.Stringify.valueAlloc(p.gpa, of, .{}) catch return error.OutOfMemory else try p.gpa.alloc(u8, 0);
         p.mu.lock();
         defer p.mu.unlock();
@@ -744,11 +817,11 @@ pub const Presenter = struct {
         p.mu.lock();
         defer p.mu.unlock();
         const f = try p.feedOf(asked.host, asked.computer);
-        if (asked.to_checkpoint == 0) return f.grain.project(columns, asked.t0_ns, asked.t1_ns, asked.keeps_later);
+        if (asked.from_checkpoint == 0 and asked.to_checkpoint == 0) return f.grain.project(columns, asked.t0_ns, asked.t1_ns, asked.keeps_later);
         var state: std.heap.ArenaAllocator = .init(p.gpa);
         defer state.deinit();
         const arena = state.allocator();
-        const cuts = try p.cut(arena, asked.host, asked.computer, asked.from_checkpoint, asked.to_checkpoint);
+        const cuts = try p.cut(arena, &.{ .host = asked.host, .computer = asked.computer, .from = asked.from_checkpoint, .to = asked.to_checkpoint });
         var of: grain.Grain = .{};
         var lines: usize = 0;
         for (cuts) |*c| lines += c.log.entries.list.items.len;
@@ -770,22 +843,32 @@ pub const Presenter = struct {
         defer state.deinit();
         p.mu.lock();
         defer p.mu.unlock();
-        return stratum.receipt(try p.cut(state.allocator(), host, computer, from, to), computer, to, counts, out);
+        return stratum.receipt(try p.cut(state.allocator(), &.{ .host = host, .computer = computer, .from = from, .to = to }), computer, to, counts, out);
     }
 
-    /// The lines held of a receipt, cut from the records of the computer and of those it was forked from. With
-    /// the lock held.
-    pub fn cut(p: *const Presenter, arena: std.mem.Allocator, host: u32, computer: u64, from: u64, to: u64) Error![]const record_log.Cut {
+    /// The lines held of a receipt, cut from the records of the computer and of those it was forked from: one
+    /// that needs the record of another that is not held is not known. With the lock held.
+    pub fn cut(p: *const Presenter, arena: std.mem.Allocator, of: *const Receipt) Error![]const record_log.Cut {
+        _ = try p.feedOf(of.host, of.computer);
+        // No checkpoint is numbered 0.
+        if (of.to == 0) return error.UnknownReceipt;
         var records: std.ArrayList(receipt_cut.Record) = .empty;
         const segments = while (true) {
-            const answer: receipt_cut.Answer = try .cut(arena, records.items, computer, if (from == 0) null else from, to);
+            const answer: receipt_cut.Answer = try .cut(arena, records.items, of.computer, if (of.from == 0) null else of.from, of.to);
             switch (answer.outcome) {
                 .cut => break answer.segments,
                 .unknown, .not_on_the_way => return error.UnknownReceipt,
                 // It never asks for one it was given.
                 .needs_record => {
-                    const log = &(try p.feedOf(host, answer.computer.?)).log;
-                    try records.append(arena, log.record(arena, answer.computer.?, log.origin()) catch |err| switch (err) {
+                    const computer = answer.computer.?;
+                    const f = p.feedOf(of.host, computer) catch |err| switch (err) {
+                        error.UnknownComputer => {
+                            if (of.lacked) |lacked| lacked.* = computer;
+                            return error.UnknownReceipt;
+                        },
+                    };
+                    const beside = if (of.places_disk and computer == of.computer) f.disk.extra.list.items else &.{};
+                    try records.append(arena, f.log.record(arena, computer, f.log.origin(), beside) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.Damaged => return error.UnknownReceipt,
                     });
@@ -797,7 +880,7 @@ pub const Presenter = struct {
             const places = for (records.items) |*r| {
                 if (r.computer == segment.computer) break r.told.places;
             } else &.{};
-            c.* = .{ .log = &(try p.feedOf(host, segment.computer)).log, .segment = segment, .places = places };
+            c.* = .{ .log = &(try p.feedOf(of.host, segment.computer)).log, .segment = segment, .places = places };
         }
         return cuts;
     }

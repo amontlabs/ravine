@@ -124,6 +124,14 @@ pub const Unread = struct {
     text_more: usize = 0,
     spoken: []const u8 = "",
     spoken_more: usize = 0,
+
+    /// The same, with the start of its line, `raw`.
+    fn saying(none: *const Unread, arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Unread {
+        var out = none.*;
+        out.text, out.text_more = try startOf(arena, raw, shown_max);
+        out.spoken, out.spoken_more = try startOf(arena, raw, spoken_max);
+        return out;
+    }
 };
 
 /// One stored line read.
@@ -166,20 +174,24 @@ pub fn write(gpa: std.mem.Allocator, w: *std.Io.Writer, lines: []const u8, after
     var it = std.mem.splitScalar(u8, lines, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
-        if (!state.reset(.{ .retain_with_limit = line_memory })) return error.OutOfMemory;
+        // False when no memory could be kept for the next line, which finds its own.
+        _ = state.reset(.{ .retain_with_limit = line_memory });
         const arena = state.allocator();
         var jw: json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
         switch (try reader.next(arena, raw)) {
             .line => |l| try jw.write(l.row),
-            .none => |none| {
-                var row = none;
-                row.text, row.text_more = try startOf(arena, raw, shown_max);
-                row.spoken, row.spoken_more = try startOf(arena, raw, spoken_max);
-                try jw.write(row);
-            },
+            .none => |*none| try jw.write(try none.saying(arena, raw)),
         }
         try w.writeByte('\n');
     }
+}
+
+/// Why `raw`, one stored line, is none, and its start: null for one that reads. Its place is left out.
+pub fn unreadOf(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?Unread {
+    return switch (try read(arena, raw)) {
+        .line => null,
+        .none => |*none| try none.saying(arena, raw),
+    };
 }
 
 /// Reads one line, held to what the recorder writes.

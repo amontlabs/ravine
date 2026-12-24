@@ -29,7 +29,7 @@ pub const Verdict = union(enum) {
     report_matched,
     report_mismatch,
     report_unverified: []const u8,
-    /// A verdict this build does not know, as JSON.
+    /// A verdict this build does not know: its word, or what else it is as JSON.
     other: []const u8,
 
     fn of(gpa: std.mem.Allocator, v: Value, is_report: bool) error{OutOfMemory}!Verdict {
@@ -38,6 +38,7 @@ pub const Verdict = union(enum) {
                 if (is_report and std.mem.eql(u8, word, "matched")) return .report_matched;
                 if (is_report and std.mem.eql(u8, word, "mismatch")) return .report_mismatch;
                 if (!is_report and std.mem.eql(u8, word, "unverified_touched")) return .fact_unverified_touched;
+                return .{ .other = try gpa.dupe(u8, word) };
             },
             .object => |o| {
                 if (is_report) {
@@ -78,6 +79,13 @@ fn objectOf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?Obje
         error.Damaged => return null,
     };
     return if (record_rows.faultOf(.{ .object = o }, record_rows.depth_max) == null) o else null;
+}
+
+/// Whether `o` holds a number of type `T` under `key`.
+fn holdsInt(comptime T: type, o: ObjectMap, key: []const u8) bool {
+    return if (json.reqInt(T, o, key)) |_| true else |err| switch (err) {
+        error.Damaged => false,
+    };
 }
 
 /// Whose line `l` is, by the name its source gives.
@@ -128,12 +136,13 @@ pub const OpinionLog = struct {
         return if (i < held.len and std.meta.eql(held[i].line, line)) held[i].verdict else null;
     }
 
-    /// Adds the opinion the line `text` of the file is, when it names the line it is about. A later one of a
-    /// line takes the place of the one before.
+    /// Adds the opinion the line `text` of the file is, when it says whose it is and names the line it is
+    /// about. A later one of a line takes the place of the one before.
     fn add(log: *OpinionLog, gpa: std.mem.Allocator, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
         const o = try objectOf(arena, text) orelse return;
-        const is_report = receipts.intField(o, "report_index") != null;
-        if (!is_report and receipts.intField(o, "fact_index") == null) return;
+        if (receipts.strField(o, "classifier") == null or !holdsInt(u32, o, "version") or !holdsInt(u64, o, "process")) return;
+        const is_report = holdsInt(u32, o, "report_index");
+        if (!is_report and !holdsInt(u32, o, "fact_index")) return;
         const source, const count, const number = if (is_report) .{ "report_source", "report_count", "report_n" } else .{ "fact_source", "fact_count", "fact_line" };
         const of = std.meta.stringToEnum(Source, receipts.strField(o, source) orelse return) orelse return;
         const line: receipts.Counted = .{ .count = receipts.intField(o, count) orelse return, .n = receipts.intField(o, number) orelse return };
@@ -224,7 +233,7 @@ pub const Reading = struct {
         return switch (r.step) {
             .find_end => .{ .after_line = r.probed(), .limit = 1 },
             // The last line held comes first in the answer, which shows that the file is still the same.
-            .read => .{ .after_line = r.log.lines - @intFromBool(r.log.last.len > 0), .limit = r.sizes.page },
+            .read => .{ .after_line = r.log.lines -| @intFromBool(r.log.last.len > 0), .limit = r.sizes.page },
             .ended => null,
         };
     }
@@ -247,7 +256,8 @@ pub const Reading = struct {
                 // There is no line after the last number, whatever the answer says.
                 if (page.len == 0 or at == std.math.maxInt(u64)) f.lacks = at else f.has = at;
                 const end = f.lacks orelse return;
-                if (f.has > 0 and end - f.has > r.sizes.end_within) return;
+                // Nothing is half way between two lines that follow one another.
+                if (f.has > 0 and end - f.has > @max(r.sizes.end_within, 1)) return;
                 r.log.lines = f.has -| r.sizes.first;
                 r.step = .read;
             },

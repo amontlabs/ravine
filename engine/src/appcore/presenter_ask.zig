@@ -19,7 +19,8 @@ pub const Ask = union(enum) {
     ssh_info: OfComputer,
     record_head: OfComputer,
     receipts: struct { computer: api.ComputerId, since_ns: ?i64 = null, until_ns: ?i64 = null },
-    receipt: api.ReceiptBetween,
+    /// From a checkpoint, null for the one before, to another.
+    receipt: struct { computer: api.ComputerId, from: ?api.CheckpointId = null, to: api.CheckpointId },
     diff: api.ReceiptBetween,
     secrets,
     extensions,
@@ -40,7 +41,8 @@ pub const Ask = union(enum) {
         const id: ?api.ComputerId = switch (ask.*) {
             .checkpoints, .hosts, .ssh_info, .record_head => |x| x.computer,
             .receipts => |x| x.computer,
-            .receipt, .diff => |x| x.computer,
+            .receipt => |x| x.computer,
+            .diff => |x| x.computer,
             .extension => |*x| x.computer,
             .panel => |*x| x.computer,
             .secrets, .extensions, .panels => null,
@@ -62,7 +64,12 @@ pub const Ask = union(enum) {
             .ssh_info => |x| put(call, .computers, .ssh_info, &.{ .computer = x.computer }),
             .record_head => |x| put(call, .record, .head, &.{ .computer = x.computer }),
             .receipts => |x| put(call, .receipts, .list, &.{ .computer = x.computer, .since_ns = x.since_ns, .until_ns = x.until_ns, .after = idOf(api.ReceiptId, after) }),
-            .receipt => |x| put(call, .receipts, .get, &.{ .between = x }),
+            .receipt => |x| if (x.from) |from| {
+                put(call, .receipts, .get, &.{ .between = .{ .computer = x.computer, .from = from, .to = x.to } });
+            } else {
+                // A receipt has the number of the checkpoint it ends at.
+                put(call, .receipts, .get, &.{ .by_id = @fromBackingInt(@backingInt(x.to)) });
+            },
             .diff => |x| put(call, .checkpoints, .diff, &.{ .computer = x.computer, .from = x.from, .to = x.to, .after = if (after) |n| @intCast(n) else null }),
             .secrets => put(call, .secrets, .list, &.{ .after = idOf(api.SecretId, after) }),
             .extensions => put(call, .extensions, .list, &{}),

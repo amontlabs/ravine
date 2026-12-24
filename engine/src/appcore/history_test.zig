@@ -261,6 +261,20 @@ test "links and ports are told of their computer, though the port's opening was 
     for (entries) |*e| try testing.expectEqual(2, e.computer);
 }
 
+test "a line that leaves its computer to its record is told of it, whatever its number" {
+    var b: Bench = .{};
+    defer b.deinit();
+    try b.init();
+    const line = "{\"v\":1,\"seq\":4,\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\"," ++
+        "\"source\":{\"engine_event\":9,\"history\":\"" ++ now_hex ++ "\"},\"is\":\"fact\",\"kind\":\"link_resolved\",\"link\":1,\"outcome\":\"approved\"}";
+    for ([_]u64{ 1, std.math.maxInt(i64), std.math.maxInt(i64) + 1, std.math.maxInt(u64) }) |scope| {
+        const entries = try b.build(.{ .records = &.{try b.record(scope, &.{line})}, .live = &.{}, .shown = null });
+        errdefer std.debug.print("computer {d}\n", .{scope});
+        try testing.expectEqual(1, entries.len);
+        try testing.expectEqual(scope, entries[0].computer);
+    }
+}
+
 test "what is said of a computer's states" {
     var b: Bench = .{};
     try b.init();
