@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const json = @import("json.zig");
 
 /// The file of the list, in the data directory.
 pub const file_name = "hosts.json";
@@ -233,7 +234,7 @@ pub const Registry = struct {
             error.TooLarge => return error.Damaged,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
         };
-        const obj = try objectOf(a, text);
+        const obj = try json.objectOf(a, text);
         if (try optInt(obj, "v") != form) return error.Damaged;
         const items = switch (obj.get("hosts") orelse return error.Damaged) {
             .array => |arr| arr.items,
@@ -253,21 +254,6 @@ pub const Registry = struct {
         return self;
     }
 
-    /// Parsed through `std.json.Value` rather than generic struct deserialization so
-    /// `libravine_client.a` does not pull in `f128` compiler-rt symbols from `sliceToInt`.
-    fn objectOf(a: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!std.json.ObjectMap {
-        const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
-            error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
-            error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
-        };
-        return switch (root) {
-            .object => |o| o,
-            .null, .bool, .integer, .float, .number_string, .string, .array => error.Damaged,
-        };
-    }
-
     /// Reads one entry of the file. `added_at_ns` left out is 0, and a word of what the host is
     /// that does not read is left out: it is only shown, and costs no host.
     fn hostOf(entry: std.json.Value) error{Damaged}!Host {
@@ -276,22 +262,14 @@ pub const Registry = struct {
             .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
         };
         return .{
-            .name = try reqStr(obj, "name"),
-            .ssh_target = try reqStr(obj, "ssh_target"),
+            .name = try json.reqStr(obj, "name"),
+            .ssh_target = try json.reqStr(obj, "ssh_target"),
             .remote_data_dir = try optStr(obj, "remote_data_dir"),
             .remote_ravine_path = try optStr(obj, "remote_ravine_path"),
             .added_at_ns = try optInt(obj, "added_at_ns") orelse 0,
             .last_seen_ns = try optInt(obj, "last_seen_ns"),
             .arch = meta(obj, "arch"),
             .os = meta(obj, "os"),
-        };
-    }
-
-    fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u8 {
-        const val = obj.get(key) orelse return error.Damaged;
-        return switch (val) {
-            .string => |s| s,
-            .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
         };
     }
 
@@ -414,9 +392,9 @@ pub const Change = struct {
 
     /// The texts of the change are of `arena`.
     pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!Change {
-        const obj = try Registry.objectOf(arena, text);
+        const obj = try json.objectOf(arena, text);
         return .{
-            .what = std.meta.stringToEnum(What, try Registry.reqStr(obj, "change")) orelse return error.Damaged,
+            .what = std.meta.stringToEnum(What, try json.reqStr(obj, "change")) orelse return error.Damaged,
             .host = try Registry.hostOf(obj.get("host") orelse return error.Damaged),
         };
     }

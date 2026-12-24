@@ -110,6 +110,18 @@ import Testing
         #expect(draft(method: "GET").problem == nil)
     }
 
+    /// A path the engine takes in no rule is refused before it is sent: one a host may read as another,
+    /// one no request holds, or one too long.
+    @Test func aPathTheEngineRefusesIsNamedInWords() {
+        for path in ["/a/../b", "/a/./b", "/a/%2e%2E/b", "/a%2Fb", "/a%5cb", "/a;b", "/a?b", "/a#b", "/a%zz", "/a\"b", "/a\\b",
+                     "/" + String(repeating: "a", count: 256)] {
+            #expect(draft(path: path).problem != nil && draft(path: path).rule(port: 2000) == nil, "\(path)")
+        }
+        for path in ["/api/tags", "/a..b", "/.well-known/x", "/a%20b", "/" + String(repeating: "a", count: 255)] {
+            #expect(draft(path: path).problem == nil, "\(path)")
+        }
+    }
+
     /// The same rule is the same id, so adding it twice is refused as taken; another rule is another id.
     @Test func theIdComesFromWhatTheRuleNames() throws {
         let a = try #require(draft(method: "GET", path: "/api/tags").rule(port: 11434))

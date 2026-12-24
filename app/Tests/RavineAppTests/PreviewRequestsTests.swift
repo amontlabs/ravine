@@ -250,7 +250,7 @@ import Testing
         try await h.eventually("both ended") { previews.ended() && previews.ended(4000) }
         #expect(previews.changes == before + [.closePort, .openPort, .openPort])
         #expect(previews.made.count == 1)
-        #expect(previews.made.first?.loaded.compactMap { PortPreview.guestPort(ofHost: $0.host() ?? "", computer: previews.computer) } == [3000, 4000])
+        #expect(previews.made.first?.loaded.map { $0.host() } == ["3000.c\(previews.computer).localhost", "4000.c\(previews.computer).localhost"])
         #expect(h.store.toasts.items.isEmpty)
         await h.stop()
     }

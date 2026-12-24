@@ -220,6 +220,27 @@ typedef enum RavinePanelWhere {
     RAVINE_PANEL_OVERVIEW = 3
 } RavinePanelWhere;
 
+/* What ravine_text_check checks a text as. */
+typedef enum RavineTextKind {
+    RAVINE_TEXT_ENV_VAR = 1,
+    /* The port of your Mac a service is granted on, and a service's name. */
+    RAVINE_TEXT_SERVICE_PORT = 2,
+    RAVINE_TEXT_SERVICE_NAME = 3,
+    /* The method, the path (empty for none) and a field's key or value of a rule. */
+    RAVINE_TEXT_RULE_METHOD = 4,
+    RAVINE_TEXT_RULE_PATH = 5,
+    RAVINE_TEXT_RULE_FIELD = 6,
+    /* The tool of a held line, when RAVINE_ASK_ALWAYS_DENY denies that tool alone: refused, it denies
+     * every tool of the host. */
+    RAVINE_TEXT_NAMED_TOOL = 7,
+    /* RavineImportSpec's dest. */
+    RAVINE_TEXT_GUEST_PATH = 8,
+    /* The ports of a pre-grant: "3000", or "5170-5180", or with an en dash. */
+    RAVINE_TEXT_PORT_RANGE = 9,
+    /* A link whose host, as it reads, is the one a browser opens. Of any other, show only the link. */
+    RAVINE_TEXT_LINK = 10
+} RavineTextKind;
+
 /* What to copy from your Mac into a computer, once: source is an absolute path on your Mac, dest
  * a path relative to the computer user's home (names separated by '/', none empty, "." or "..",
  * none starting with '-', not under ".ravine"). Git-ignored files and env files (.env, .env.*,
@@ -682,6 +703,33 @@ RavineStatus ravine_hosts_change(RavineStr data_dir, RavineStr change_json, Ravi
  * made from one until it is registered again. One that does not read is in neither: `ravine recipe list`
  * says what is wrong with it. */
 RavineStatus ravine_recipes_list(RavineStr data_dir, RavineBuf *out_json);
+/* The checks a window makes before it sends or opens anything. They need no engine, no handle and no
+ * ravine_client_init. What is refused is RAVINE_INVALID_INPUT, with why as its message, one word.
+ *
+ * ravine_text_check: whether text is a RavineTextKind, as the engine takes it. A guest path is refused as
+ * "empty", "too_long", "absolute", "reserved" (in .ravine) or "bad_name"; a rule's path as "too_long",
+ * "not_absolute", "unseen" (a space, or a character that is not visible ASCII) or "ambiguous" (a host may
+ * read it as another path, or no request holds it); every other text as "invalid".
+ *
+ * ravine_attach_check: whether there is room to attach one more secret to a computer that holds held, when
+ * the engine holds attachments in all, attaches under way counted, and has operations under way. Refused
+ * as "computer_full", "attachments_full" or "operations_full".
+ *
+ * ravine_export_path: puts in out_path the path to give ravine_receipts_export for a file at path: its
+ * folder with every link resolved, and its name as given. Reads the disk. Refused as "not_absolute",
+ * "goes_up" (it has a . or a ..), "no_folder" or "is_link" (the file is one).
+ *
+ * ravine_preview_check: what the web preview of a computer's ports is held to. req_json is
+ * {"history":"...","computer":N,"url":"...","addresses":[{"guest_port":N,"host_port":N},...]}: the computer
+ * in its history, an address to load, and the computer's open forwards. On RAVINE_OK, out_json holds
+ * {"v":10,"data_store_id":"<UUID>","main_frame":bool,"subframe":bool}: the identifier of the computer's own
+ * web data; whether the address loads in the main frame, as an open forward of the computer alone does, at
+ * its own port and with no user name or password; and whether it loads in a frame inside the page, as
+ * http, https, about, data and blob do. A req_json that is none is RAVINE_INVALID_ARGUMENT. */
+RavineStatus ravine_text_check(int32_t kind, RavineStr text);
+RavineStatus ravine_attach_check(uint32_t held, uint32_t attachments, uint32_t operations);
+RavineStatus ravine_export_path(RavineStr path, RavineBuf *out_path);
+RavineStatus ravine_preview_check(RavineStr req_json, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);

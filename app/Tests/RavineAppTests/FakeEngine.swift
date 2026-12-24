@@ -1199,7 +1199,7 @@ final class FakeEngine: @unchecked Sendable {
         guard state.secrets.contains(where: { $0.id == s }) else { throw .failed(.unknownSecret, message: "") }
         // As the core: a variable it does not take, a secret already attached here, or a
         // variable another secret is read under here, is `invalid_input`.
-        guard AttachNeeds.validEnvVar(env) else { throw .failed(.invalidInput, message: "") }
+        guard TextKind.envVar.takes(env) else { throw .failed(.invalidInput, message: "") }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
         }
@@ -1207,7 +1207,11 @@ final class FakeEngine: @unchecked Sendable {
             throw .failed(.invalidInput, message: "")
         }
         // As the core: attaches under way count against the table, so their end always has room.
-        if state.attachments.count + running.values.filter({ $0.kind == .attachSecret }).count >= AttachNeeds.attachmentsMax {
+        if attachRefusal(
+            held: state.attachments.filter { $0.computer == c }.count,
+            attachments: state.attachments.count + running.values.filter { $0.kind == .attachSecret }.count,
+            operations: running.count) != nil
+        {
             throw .failed(.tableFull, message: "")
         }
         let op = start(.attachSecret, computer: c, holds: false) { e, outcome in
@@ -1337,7 +1341,7 @@ final class FakeEngine: @unchecked Sendable {
     /// Pre-grants ports `first` through `last` of `c`; a listener there not passed over opens.
     func grantPorts(_ c: UInt64, _ first: UInt16, _ last: UInt16) throws(RavineError) -> RavineAcceptedResult {
         _ = try computer(c)
-        guard PortGrantInput.isRange(first: first, last: last) else { throw .failed(.invalidInput, message: "") }
+        guard TextKind.portRange.takes("\(first)-\(last)") else { throw .failed(.invalidInput, message: "") }
         guard !state.portGrants.contains(where: { $0.computer == c && $0.overlaps(first: first, last: last) }) else {
             throw .failed(.portGrantOverlaps, message: "")
         }
@@ -1350,7 +1354,7 @@ final class FakeEngine: @unchecked Sendable {
     /// Revokes the pre-grant of exactly `first` through `last`: each open port it opened that no
     /// other pre-grant covers closes, and one still opening closes once open, as the engine does.
     func revokePorts(_ c: UInt64, _ first: UInt16, _ last: UInt16) throws(RavineError) -> RavineAcceptedResult {
-        guard PortGrantInput.isRange(first: first, last: last) else { throw .failed(.invalidInput, message: "") }
+        guard TextKind.portRange.takes("\(first)-\(last)") else { throw .failed(.invalidInput, message: "") }
         guard let i = state.portGrants.firstIndex(of: PortRange(computer: c, first: first, last: last)) else {
             throw .failed(.unknownPortGrant, message: "")
         }

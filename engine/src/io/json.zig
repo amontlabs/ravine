@@ -279,6 +279,40 @@ fn digits(s: []const u8) ?u64 {
     return n;
 }
 
+/// The JSON object `text` is, in memory of `a`. Read through `std.json.Value` rather than into a struct,
+/// so `libravine_client.a` does not pull in `f128` compiler-rt symbols from `sliceToInt`.
+pub fn objectOf(a: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!std.json.ObjectMap {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
+        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
+        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
+    };
+    return switch (root) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => error.Damaged,
+    };
+}
+
+/// The string `obj` must hold under `key`.
+pub fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u8 {
+    const val = obj.get(key) orelse return error.Damaged;
+    return switch (val) {
+        .string => |s| s,
+        .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
+    };
+}
+
+/// The whole number of type `T` that `obj` must hold under `key`.
+pub fn reqInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) error{Damaged}!T {
+    return switch (obj.get(key) orelse return error.Damaged) {
+        .integer => |n| std.math.cast(T, n) orelse error.Damaged,
+        // One past an `i64`.
+        .number_string => |n| std.fmt.parseInt(T, n, 10) catch error.Damaged,
+        .null, .bool, .float, .string, .array, .object => error.Damaged,
+    };
+}
+
 /// Whether the record line `line` was written of an event of the engine, as the app's
 /// `RecordLine` reads its source: an object whose `engine_event` is the event's number, an
 /// integer of a `u64`, with at most a `history` beside it, written as `writeHistory` writes one:

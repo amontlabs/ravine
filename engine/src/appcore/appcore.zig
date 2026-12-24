@@ -1,10 +1,13 @@
 //! What the hosts of a window share beside the client (`mac-app-language`): values and rules read
 //! or worked out with no engine, no handle and nothing on a screen. The root of the `appcore` module.
 //!
-//! - `recipes`: the recipes registered in a data directory, as a window offers them.
+//! - `recipes`: the recipes registered in a data directory, as a window offers them;
+//! - `validate`: the checks a window makes before it sends or opens anything.
 
 pub const recipes = @import("recipes.zig");
+pub const validate = @import("validate.zig");
 
 test {
     _ = recipes;
+    _ = validate;
 }

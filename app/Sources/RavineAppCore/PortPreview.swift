@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import RavineClient
 
@@ -55,7 +54,7 @@ public enum PortPreview {
 
     /// An open forward's address, `<guestPort>.c<computer>.localhost:<hostPort>`: the only kind of
     /// address the preview loads.
-    public struct Address: Hashable, Sendable {
+    public struct Address: Hashable, Sendable, Encodable {
         public let guestPort: UInt16
         public let hostPort: UInt16
 
@@ -92,69 +91,50 @@ public enum PortPreview {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Names
+    // What a preview is held to
     // -----------------------------------------------------------------------------------------
 
-    /// The guest port that `host` names when it is an address of `computer`:
-    /// `<port>.c<computer>.localhost`, in any case, with or without a final dot.
-    public static func guestPort(ofHost host: String, computer: UInt64) -> UInt16? {
-        var name = host.lowercased()
-        if name.hasSuffix(".") { name.removeLast() }
-        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[1] == "c\(computer)", parts[2] == "localhost",
-              let first = parts.first, !first.isEmpty, first.count <= 5, first.allSatisfy(\.isASCII),
-              first.allSatisfy(\.isNumber), first.first != "0",
-              let port = UInt16(first), port > 0
-        else { return nil }
-        return port
+    /// What `ravine_preview_check` is asked.
+    private struct Request: Encodable {
+        var history = ""
+        var computer: UInt64 = 0
+        var url = ""
+        var addresses: Set<Address> = []
+    }
+
+    /// What it answers.
+    private struct Answer: Decodable {
+        let dataStoreId: UUID
+        let mainFrame: Bool
+        let subframe: Bool
+    }
+
+    private static func check(_ request: Request) -> Answer? {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return try? checkPreview(Answer.self, request: encoder.encode(request))
     }
 
     /// A navigation of the preview's main frame goes only to an open forward of its own
     /// computer, at the forward's own Mac port, with no user name or password in the address.
     public static func allowsMainFrame(_ url: URL, computer: UInt64, addresses: Set<Address>) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              !hasUserInfo(url),
-              let host = url.host(percentEncoded: false),
-              let guest = guestPort(ofHost: host, computer: computer),
-              let hostPort = UInt16(exactly: url.port ?? (scheme == "http" ? 80 : 443))
-        else { return false }
-        return addresses.contains(Address(guestPort: guest, hostPort: hostPort))
-    }
-
-    /// Whether `url` carries a user name or a password, even an empty one: `http://a:b@x/`,
-    /// `http://@x/`. Such an address reads as one host and goes to another.
-    public static func hasUserInfo(_ url: URL) -> Bool {
-        if url.user(percentEncoded: true) != nil || url.password(percentEncoded: true) != nil { return true }
-        let text = url.absoluteString
-        guard let start = text.range(of: "://")?.upperBound else { return false }
-        let authority = text[start...].prefix { $0 != "/" && $0 != "?" && $0 != "#" && $0 != "\\" }
-        return authority.contains("@")
+        check(Request(computer: computer, url: url.absoluteString, addresses: addresses))?.mainFrame == true
     }
 
     /// A frame inside the page loads what a web page may load; its requests still go through the
     /// proxy and the content rules. Any other scheme would hand the URL to another app.
     public static func allowsSubframe(_ url: URL) -> Bool {
-        switch url.scheme?.lowercased() {
-        case "http", "https", "about", "data", "blob": true
-        default: false
-        }
+        check(Request(url: url.absoluteString))?.subframe == true
     }
-
-    // -----------------------------------------------------------------------------------------
-    // The preview's own data
-    // -----------------------------------------------------------------------------------------
 
     /// The identifier of the web data (cookies, storage, service workers) of `computer`'s
     /// preview. It is derived from the history and the computer, so a computer of a rebuilt
     /// engine that gets the same number never finds another computer's data.
     public static func dataStoreID(history: String, computer: UInt64) -> UUID {
-        var bytes = Array(SHA256.hash(data: Data("ravine.preview\u{0}\(history)\u{0}\(computer)".utf8)).prefix(16))
-        // RFC 9562 version 8 (custom), variant 10.
-        bytes[6] = (bytes[6] & 0x0F) | 0x80
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        return UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+        guard let answer = check(Request(history: history, computer: computer)) else {
+            preconditionFailure("a preview's web data has no identifier")
+        }
+        return answer.dataStoreId
     }
 
     /// The previews' web data to remove: every one but those of the computers the engine has
@@ -233,15 +213,6 @@ public enum PortPreview {
 /// What is typed to pre-grant ports: one port, `3000`, or a range, `5170–5180` (or `5170-5180`),
 /// of ports 1024 and up.
 public enum PortGrantInput {
-    /// The lowest port a pre-grant names, to grant or to revoke, as the engine holds it: a port
-    /// below is one only the Mac's own services listen on.
-    public static let lowestPort: UInt16 = 1024
-
-    /// Whether `first` through `last` is a range a pre-grant may name.
-    public static func isRange(first: UInt16, last: UInt16) -> Bool {
-        first >= lowestPort && first <= last
-    }
-
     public enum Refusal: Error, Equatable, Sendable {
         /// Not a port or a range of ports 1024–65535.
         case notPorts
@@ -250,16 +221,8 @@ public enum PortGrantInput {
     }
 
     public static func parse(_ text: String, grants: [PortRange] = []) -> Result<ClosedRange<UInt16>, Refusal> {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(whereSeparator: { $0 == "-" || $0 == "–" }).map {
-            $0.trimmingCharacters(in: .whitespaces)
-        }
-        guard (1...2).contains(parts.count),
-              trimmed.filter({ $0 == "-" || $0 == "–" }).count == parts.count - 1,
-              parts.allSatisfy({ !$0.isEmpty && $0.count <= 5 && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
-              let first = UInt16(parts[0]), let last = UInt16(parts[parts.count - 1]),
-              isRange(first: first, last: last)
-        else { return .failure(.notPorts) }
+        let ports = text.split { !$0.isNumber }.compactMap { UInt16($0) }
+        guard TextKind.portRange.takes(text), let first = ports.first, let last = ports.last else { return .failure(.notPorts) }
         if grants.contains(where: { $0.overlaps(first: first, last: last) }) { return .failure(.overlaps) }
         return .success(first...last)
     }

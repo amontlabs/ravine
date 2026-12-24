@@ -6,25 +6,17 @@ import RavineClient
 
 /// The port numbers a service may have: from 1024, where only a program of yours listens.
 public enum ServicePort {
-    public static let lowest: UInt16 = 1024
-
     /// The port in `text`, or nil when it is not a whole number from 1024 to 65535.
     public static func parse(_ text: String) -> UInt16? {
-        let t = text.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty, t.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let n = UInt16(t), n >= lowest else { return nil }
-        return n
+        TextKind.servicePort.takes(text) ? UInt16(text.trimmingCharacters(in: .whitespaces)) : nil
     }
 }
 
 /// The name of a grant: 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter.
 public enum ServiceName {
-    public static let maxLength = 32
+    static let maxLength = 32
 
-    public static func isValid(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        guard (1...maxLength).contains(bytes.count), let first = bytes.first, (0x61...0x7a).contains(first) else { return false }
-        return bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7a) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2d }
-    }
+    public static func isValid(_ text: String) -> Bool { TextKind.serviceName.takes(text) }
 
     /// A name made of what a person typed: lower case, spaces and other marks as `-`, cut to
     /// the length. Empty when nothing of it can start a name.
@@ -124,23 +116,23 @@ public struct ServiceRuleDraft: Hashable, Sendable {
         if fieldKey.isEmpty, !fieldValues.isEmpty { return "Name the field the values are for." }
         let namesNoPath = action == .allow ? Rule.namesNoPath(path) : path.isEmpty
         if method.isEmpty && namesNoPath && fieldKey.isEmpty { return "Name a method, a path or a field. A rule that names none lets every call through: choose All calls for that." }
-        if !method.isEmpty, !method.utf8.allSatisfy({ $0 >= 0x41 && $0 <= 0x5a }) { return "A method is written in capital letters, such as GET or POST." }
-        if !path.isEmpty, !path.hasPrefix("/") { return "A path starts with /." }
-        if !path.isEmpty, !path.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) { return "A path holds visible characters only." }
+        if !method.isEmpty, !TextKind.ruleMethod.takes(method) { return "A method is written in capital letters, such as GET or POST." }
+        switch TextKind.rulePath.refusal(of: path) {
+        case nil: break
+        case "not_absolute": return "A path starts with /."
+        case "unseen": return "A path holds visible characters only."
+        case "too_long": return "A path is at most 256 characters."
+        default: return "A path has no . or .. part, no ?, #, ;, quote, backslash or escaped slash, and each % starts an escape such as %20."
+        }
         if !fieldKey.isEmpty {
-            guard Self.isFieldText(fieldKey) else { return "A field name is 1 to 64 visible characters, with no quote or backslash." }
+            guard TextKind.ruleField.takes(fieldKey) else { return "A field name is 1 to 64 visible characters, with no quote or backslash." }
             guard (1...8).contains(cleanedValues.count) else { return "Give 1 to 8 values for the field." }
-            guard cleanedValues.allSatisfy(Self.isFieldText) else { return "A value is 1 to 64 visible characters, with no quote or backslash." }
+            guard cleanedValues.allSatisfy(TextKind.ruleField.takes) else { return "A value is 1 to 64 visible characters, with no quote or backslash." }
         }
         return nil
     }
 
     var cleanedValues: [String] { fieldValues.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
-
-    static func isFieldText(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        return (1...64).contains(bytes.count) && bytes.allSatisfy { $0 > 0x20 && $0 < 0x7f && $0 != 0x22 && $0 != 0x5c }
-    }
 
     /// The rule for `port`, or nil while the draft has a problem. Its id comes from what it
     /// names, so the same rule added twice is refused as taken.

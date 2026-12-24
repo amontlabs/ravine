@@ -22,30 +22,19 @@ public struct ImportSpec: Hashable, Sendable, Decodable {
         self.httpsRemotes = httpsRemotes
     }
 
-    /// The most bytes the engine takes for each path (`api.Path`, `api.GuestPath`).
+    /// The most bytes the engine takes for `source` (`api.Path`).
     public static let sourceMaxBytes = 1024
-    public static let destMaxBytes = 255
 
-    /// Why the engine would refuse `dest` with `invalid_input`, or nil when it takes it. The
-    /// engine's rule (`api.GuestPath`): one or more names separated by `/`, none empty, `.` or
-    /// `..`, none starting with `-`, no control byte, at most 255 bytes, and not under
-    /// `.ravine`, the import's own working folder.
+    /// Why the engine would refuse `dest` with `invalid_input`, or nil when it takes it.
     public static func destProblem(_ dest: String) -> DestProblem? {
-        if dest.isEmpty { return .empty }
-        if dest.utf8.count > destMaxBytes { return .tooLong }
-        if dest.hasPrefix("/") { return .absolute }
-        if dest.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) { return .badName }
-        let names = dest.split(separator: "/", omittingEmptySubsequences: false)
-        for name in names {
-            if name.isEmpty || name == "." || name == ".." || name.hasPrefix("-") { return .badName }
-        }
-        if names.first == ".ravine" { return .reserved }
-        return nil
+        TextKind.guestPath.refusal(of: dest).map { DestProblem(rawValue: $0) ?? .badName }
     }
 
-    /// Why a destination is refused before it is sent.
-    public enum DestProblem: Hashable, Sendable {
-        case empty, tooLong, absolute, badName, reserved
+    /// Why a destination is refused before it is sent, in the words of `ravine_text_check`.
+    public enum DestProblem: String, Hashable, Sendable {
+        case empty, absolute, reserved
+        case tooLong = "too_long"
+        case badName = "bad_name"
     }
 
     /// The destination for `source` when none is typed: the last name of the path, which is

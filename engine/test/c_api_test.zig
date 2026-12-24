@@ -156,6 +156,9 @@ test "W4A: every word and bit the header names has the protocol's number" {
     inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.PanelWhere, name))), @as(i64, @field(h, "RAVINE_PANEL_" ++ upper(name))));
     }
+    inline for (@typeInfo(ravine.appcore.validate.TextKind).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(ravine.appcore.validate.TextKind, name))), @as(i64, @field(h, "RAVINE_TEXT_" ++ upper(name))));
+    }
     // Every screen is not one of them.
     inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| try testing.expect(@backingInt(@field(api.PanelWhere, name)) != h.RAVINE_PANEL_ALL);
     inline for (@typeInfo(api.RecordKind).@"enum".field_names) |name| {
@@ -2561,7 +2564,8 @@ const exported = [_][]const u8{
     "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
     "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
-    "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",
+    "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",            "ravine_text_check",
+    "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2586,7 +2590,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 99), exported.len);
+    try testing.expectEqual(@as(usize, 103), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3683,6 +3687,16 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_recipes_list")(str(data), &recipes_out));
     defer _ = lib("ravine_buf_free")(&recipes_out);
     try expectHolds(bufText(&recipes_out), "\"recipes\":[],\"earlier_ravine\":[]");
+    try expectOk(lib("ravine_text_check")(h.RAVINE_TEXT_ENV_VAR, str("STRIPE_KEY")));
+    try expectOk(lib("ravine_attach_check")(0, 0, 0));
+    var export_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_export_path")(str("/r.md"), &export_out));
+    defer _ = lib("ravine_buf_free")(&export_out);
+    try testing.expectEqualStrings("/r.md", bufText(&export_out));
+    var preview_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_preview_check")(str(preview_request), &preview_out));
+    defer _ = lib("ravine_buf_free")(&preview_out);
+    try expectHolds(bufText(&preview_out), "\"main_frame\":true");
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4693,6 +4707,47 @@ test "ravine_recipes_list gives each recipe as registered and names those of an 
     const invalid = @backingInt(ravine.Code.invalid_argument);
     try expectCode(invalid, ravine.ravine_recipes_list(data, null));
     for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+/// Asks for the preview of computer 7 to load its one open forward.
+const preview_request = "{\"history\":\"0000000000000000000000000000abcd\",\"computer\":7,\"url\":\"http://3000.c7.localhost:49152/\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";
+
+/// Fails unless `status` refuses what was checked as `why`.
+fn expectRefused(why: []const u8, status: ravine.RavineStatus) !void {
+    var said = status.message;
+    defer _ = ravine.ravine_buf_free(&said);
+    try testing.expectEqual(@backingInt(api.ErrorCode.invalid_input), status.code);
+    try testing.expectEqualStrings(why, bufText(&said));
+}
+
+test "what a window checks is taken, or refused by the name of why, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try expectOk(ravine.ravine_text_check(h.RAVINE_TEXT_RULE_PATH, no_str));
+    try expectRefused("ambiguous", ravine.ravine_text_check(h.RAVINE_TEXT_RULE_PATH, str("/a/../b")));
+    try expectRefused("empty", ravine.ravine_text_check(h.RAVINE_TEXT_GUEST_PATH, no_str));
+    try expectRefused("invalid", ravine.ravine_text_check(h.RAVINE_TEXT_LINK, str("https://good.example@evil.example/")));
+
+    const share = engine.core.limits.secrets_per_computer;
+    try expectOk(ravine.ravine_attach_check(share - 1, 0, 0));
+    try expectRefused("computer_full", ravine.ravine_attach_check(share, 0, 0));
+
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectRefused("not_absolute", ravine.ravine_export_path(str("r.md"), &out));
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try expectOk(ravine.ravine_preview_check(str(preview_request), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"data_store_id\":\"08566743-0445-81ef-bc95-87b75daf5680\",\"main_frame\":true,\"subframe\":true}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    for ([_]i32{ 0, -1, h.RAVINE_TEXT_LINK + 1 }) |kind| try expectCode(invalid, ravine.ravine_text_check(kind, str("a")));
+    try expectCode(invalid, ravine.ravine_text_check(h.RAVINE_TEXT_LINK, nowhere));
+    try expectCode(invalid, ravine.ravine_export_path(str("/r.md"), null));
+    try expectCode(invalid, ravine.ravine_export_path(nowhere, &out));
+    try expectCode(invalid, ravine.ravine_preview_check(str(preview_request), null));
+    for ([_]ravine.RavineStr{ nowhere, no_str, str("{}") }) |bad| try expectCode(invalid, ravine.ravine_preview_check(bad, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 

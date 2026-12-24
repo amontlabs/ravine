@@ -596,6 +596,12 @@ pub fn validToolKind(kind: []const u8) bool {
     return validFieldText(kind);
 }
 
+/// Whether a rule can name the one tool a held line shows as `kind`: none of its bytes were replaced
+/// (`?`) or masked of a secret (`*`).
+pub fn namesOneTool(kind: []const u8) bool {
+    return validToolKind(kind) and std.mem.indexOfAny(u8, kind, "?*") == null;
+}
+
 /// The start of the id of a rule an answer to an ask adds: `ask-<line>`.
 pub const ask_rule_prefix = "ask-";
 

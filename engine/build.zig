@@ -66,8 +66,8 @@ const modules = [_]Mod{
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tested = false, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "extensions", "panels" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" }, .tested = false, .step = "test-client", .about = "The client: sessions, reads and followers pinned to a history, on the engine's socket or through an ssh relay" },
-    // What the hosts of a window share beside the client: the recipes they offer.
-    .{ .name = "appcore", .root = "src/appcore/appcore.zig", .imports = &.{ "io", "recipes" }, .tested = false, .step = "test-appcore", .about = "What the hosts of a window share: the recipes registered, as a window offers them" },
+    // What the hosts of a window share beside the client: the recipes they offer, and the checks they make.
+    .{ .name = "appcore", .root = "src/appcore/appcore.zig", .imports = &.{ "engine", "io", "recipes" }, .tested = false, .step = "test-appcore", .about = "What the hosts of a window share: the recipes they offer, and the checks they make before they send or open anything" },
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "appcore" }, .tested = false, .step = "test-ravine-client", .about = "The C client wrapper's unit tests" },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" }, .tested = false, .step = "test-main-engine", .about = "ravine-engine's command line and failure names" },
     // `ravine`, the command, on the client.

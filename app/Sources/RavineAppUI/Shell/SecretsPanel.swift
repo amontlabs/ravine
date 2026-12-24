@@ -673,7 +673,7 @@ struct SecretRowView: View {
         return Self.envVar(named: secret.name)
     }
 
-    /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`AttachNeeds.validEnvVar`),
+    /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`TextKind.envVar`),
     /// whatever the name starts with and however long it is.
     static func envVar(named name: String) -> String {
         let suffix = "_KEY"

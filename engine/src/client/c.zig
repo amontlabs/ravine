@@ -9,7 +9,9 @@ const engine = @import("engine");
 const io = @import("io");
 const ssh = @import("ssh");
 const client_mod = @import("client");
-const appcore = @import("appcore");
+/// What the hosts of a window share beside the client; public for the test that holds the header's
+/// numbers to its own.
+pub const appcore = @import("appcore");
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
 pub const extensions = @import("extensions");
@@ -2773,6 +2775,50 @@ pub export fn ravine_recipes_list(data_dir: RavineStr, out_json: ?*RavineBuf) Ra
         error.IoFailed => looseJsonOut(gpa, o, RecipesAnswer{ .@"error" = "read_failed" }),
     };
     return looseJsonOut(gpa, o, RecipesAnswer{ .recipes = list.recipes, .earlier_ravine = list.earlier_ravine });
+}
+
+/// RAVINE_OK for no `refusal`, else RAVINE_INVALID_INPUT with its name as the message.
+fn looseVerdict(gpa: std.mem.Allocator, refusal: ?appcore.validate.Refusal) RavineStatus {
+    const why = refusal orelse return ok();
+    return looseFail(gpa, @backingInt(api.ErrorCode.invalid_input), @tagName(why));
+}
+
+pub export fn ravine_text_check(kind: i32, text: RavineStr) RavineStatus {
+    const gpa = looseAllocator();
+    const as = std.enums.fromInt(appcore.validate.TextKind, kind) orelse return looseArg(gpa, "kind");
+    return looseVerdict(gpa, appcore.validate.textRefusal(as, strOf(text) orelse return looseArg(gpa, "text")));
+}
+
+pub export fn ravine_attach_check(held: u32, attachments: u32, operations: u32) RavineStatus {
+    return looseVerdict(looseAllocator(), appcore.validate.attachRefusal(held, attachments, operations));
+}
+
+pub export fn ravine_export_path(path: RavineStr, out_path: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_path orelse return looseArg(gpa, "out_path is NULL");
+    o.* = empty_buf;
+    var buf: sys.PathBuf = undefined;
+    switch (appcore.validate.exportPath(&buf, strOf(path) orelse return looseArg(gpa, "path"))) {
+        .refused => |why| return looseVerdict(gpa, why),
+        .path => |at| o.* = looseBuf(gpa, at) catch |err| switch (err) {
+            error.OutOfMemory => return looseOom(gpa),
+        },
+    }
+    return ok();
+}
+
+pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const request = strOf(req_json) orelse return looseArg(gpa, "req_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const preview = appcore.validate.Preview.of(arena.allocator(), request) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseArg(gpa, "req_json"),
+    };
+    return looseJsonOut(gpa, o, preview);
 }
 
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
