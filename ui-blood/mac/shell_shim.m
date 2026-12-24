@@ -1,0 +1,448 @@
+// Fonts, materials, the main window's chrome, the menus, the menu bar item and what macOS says to the
+// app, each event kept in one queue that Blood polls.
+#if !__has_feature(objc_arc)
+#error "ui-blood/mac requires -fobjc-arc"
+#endif
+#include "ravine_mac.h"
+#import <CoreServices/CoreServices.h>
+#import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <os/lock.h>
+#include <unistd.h>
+
+// MARK: Events
+
+enum { EVENT_CAP = 256 };
+static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
+static struct { uint32_t kind; uint64_t arg; } g_events[EVENT_CAP];
+static uint32_t g_first, g_count;
+static int g_wake = -1;
+
+static void wake_locked(void) {
+    while (g_wake >= 0 && write(g_wake, "\1", 1) < 0 && errno == EINTR) {}
+}
+
+// An appearance replaces the one that still waits, so a queue nobody reads fills only with what a
+// person did, and past EVENT_CAP of those the new ones are dropped.
+void rv_push(uint32_t kind, uint64_t arg) {
+    os_unfair_lock_lock(&g_lock);
+    uint32_t last = (g_first + g_count + EVENT_CAP - 1) % EVENT_CAP;
+    if (g_count > 0 && kind == RAVINE_MAC_APPEARANCE && g_events[last].kind == kind) {
+        g_events[last].arg = arg;
+    } else if (g_count < EVENT_CAP) {
+        uint32_t at = (g_first + g_count++) % EVENT_CAP;
+        g_events[at].kind = kind;
+        g_events[at].arg = arg;
+        if (g_count == 1) wake_locked();
+    }
+    os_unfair_lock_unlock(&g_lock);
+}
+
+uint32_t ravine_mac_poll_event(uint64_t *arg) {
+    os_unfair_lock_lock(&g_lock);
+    uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_MAC_NONE;
+    *arg = g_count > 0 ? g_events[g_first].arg : 0;
+    if (g_count > 0) {
+        g_first = (g_first + 1) % EVENT_CAP;
+        g_count--;
+    }
+    os_unfair_lock_unlock(&g_lock);
+    return kind;
+}
+
+// MARK: Shared by the views laid over Blood's
+
+NSString *rv_text(const uint8_t *bytes, size_t len) {
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSColor *opaque(uint32_t rgb) {
+    return [NSColor colorWithSRGBRed:(rgb >> 16 & 255) / 255.0 green:(rgb >> 8 & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
+}
+
+static bool is_dark(NSAppearance *appearance) {
+    NSArray *names = @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua];
+    return [[appearance bestMatchFromAppearancesWithNames:names] isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+NSColor *rv_color(uint32_t light, uint32_t dark) {
+    return [NSColor colorWithName:nil dynamicProvider:^(NSAppearance *a) { return opaque(is_dark(a) ? dark : light); }];
+}
+
+NSFont *rv_font(NSString *face, CGFloat size) {
+    return [NSFont fontWithName:face size:size] ?: [NSFont systemFontOfSize:size];
+}
+
+uint32_t rv_key(SEL command) {
+    if (command == @selector(insertNewline:)) return NSCarriageReturnCharacter;
+    if (command == @selector(cancelOperation:)) return 27;
+    if (command == @selector(insertTab:)) return NSTabCharacter;
+    return command == @selector(insertBacktab:) ? NSBackTabCharacter : 0;
+}
+
+static NSWindow *window_of(uint64_t host) { return (__bridge NSWindow *)blood_mac_nswindow(host); }
+
+__kindof NSView *rv_overlay(uint64_t host, Class kind) {
+    for (NSView *view in window_of(host).contentView.subviews) {
+        if ([view isKindOfClass:kind]) return view;
+    }
+    return nil;
+}
+
+void rv_place(uint64_t host, NSView *view, NSRect rect, bool dark, NSAutoresizingMaskOptions sizing) {
+    NSView *root = window_of(host).contentView;
+    if (!root) return;
+    rect.origin.y = NSHeight(root.bounds) - NSMaxY(rect);
+    view.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    view.autoresizingMask = NSViewMinXMargin | sizing;
+    if (!NSEqualRects(view.frame, rect)) view.frame = rect;
+    if (view.superview != root) [root addSubview:view];
+}
+
+// Blood's own view is the first that takes the keyboard. It must have it back, not the window: the
+// input methods and dead keys of Blood's fields go through the view that has the keyboard.
+void rv_resign(NSWindow *window) {
+    if (![window.firstResponder isKindOfClass:NSTextView.class]) return;
+    for (NSView *view in window.contentView.subviews) {
+        if (view.acceptsFirstResponder && [window makeFirstResponder:view]) return;
+    }
+}
+
+void rv_remove(NSView *view) {
+    NSResponder *typing = view.window.firstResponder;
+    if ([typing isKindOfClass:NSView.class] && [(NSView *)typing isDescendantOf:view]) rv_resign(view.window);
+    [view removeFromSuperview];
+}
+
+// MARK: Fonts and materials
+
+// A face the process already has, registered before or installed on the Mac, counts as registered.
+uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
+    NSString *folder = rv_text(dir, dir_len);
+    uint32_t registered = 0;
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil]) {
+        if (![@[@"ttf", @"otf", @"woff2"] containsObject:name.pathExtension.lowercaseString]) continue;
+        NSURL *file = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]];
+        CFErrorRef error = NULL;
+        bool ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)file, kCTFontManagerScopeProcess, &error);
+        CFIndex code = error ? CFErrorGetCode(error) : 0;
+        if (error) CFRelease(error);
+        registered += ok || code == kCTFontManagerErrorAlreadyRegistered || code == kCTFontManagerErrorDuplicatedName;
+    }
+    return registered;
+}
+
+// Fragment functions over Blood's quads. rv_raised: a fill, a ring of one point in `second_ink`, and a
+// top light of strength `border.x` that follows the corners. rv_recess: the same ring over a shadow of
+// strength `border.x` inside the edge. rv_ridge: one column of the timeline, whose crest runs from
+// `radii.x` to `border.x` points above the bottom, drawn as eight contours over a faint fill.
+static const char MATERIALS[] =
+    "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n"
+    "struct Slab { float2 p, h; float r, aa, d, cov; };\n"
+    "static Slab slab_of(float2 pt, device const QuadInst &q, float scale) {\n"
+    "  Slab s; s.aa = 0.5f / scale; s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = float(q.radii.x);\n"
+    "  s.d = sdf_rrect(s.p, s.h, s.r, false); s.cov = cover(s.d, s.aa); return s;\n"
+    "}\n"
+    "static QuadFOut ringed(Slab s, float4 c, float4 ink) {\n"
+    "  float4 k = ink * clamp(s.cov - cover(s.d + 1, s.aa), 0.0f, 1.0f);\n"
+    "  return quad_over((k + c * (1 - k.a)) * s.cov);\n"
+    "}\n"
+    "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
+    "                            constant FrameUniforms &u [[buffer(1)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pt, q, u.scale);\n"
+    "  if (s.cov <= 0) discard_fragment();\n"
+    "  float lip = cover(-sdf_rrect(s.p - float2(0, 1), s.h, s.r, false), s.aa) * float(q.border.x);\n"
+    "  return ringed(s, float4(q.fill) * (1 - lip) + float4(lip), float4(q.second_ink));\n"
+    "}\n"
+    "fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
+    "                            constant FrameUniforms &u [[buffer(1)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pt, q, u.scale);\n"
+    "  if (s.cov <= 0) discard_fragment();\n"
+    "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, false)) * float(q.border.x);\n"
+    "  float4 c = float4(q.fill);\n"
+    "  return ringed(s, float4(c.rgb * (1 - dim), dim + c.a * (1 - dim)), float4(q.second_ink));\n"
+    "}\n"
+    "fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
+    "                           constant FrameUniforms &u [[buffer(1)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; float x = in.pt.x - q.rect.x, w = q.rect.z;\n"
+    "  if (in.pt.x < q.rect.x || in.pt.x >= q.rect.x + w) discard_fragment();\n"
+    "  float aa = 0.5f / u.scale, h0 = float(q.radii.x), h1 = float(q.border.x);\n"
+    "  float h = mix(h0, h1, x / w), m = (h1 - h0) / w, y = q.rect.y + q.rect.w - in.pt.y;\n"
+    "  if (y < -1 || h < 0.05f) discard_fragment();\n"
+    "  float a = 0.09f * cover(y - h, aa) * step(0.0f, y);\n"
+    "  for (int k = 1; k <= 8; k++) {\n"
+    "    float f = k / 8.0f, away = abs(y - h * f) / sqrt(1 + m * m * f * f);\n"
+    "    float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (k - 1));\n"
+    "    a = c + a * (1 - c);\n"
+    "  }\n"
+    "  return quad_over(float4(q.fill) * a);\n"
+    "}\n";
+
+uint32_t ravine_mac_register_materials(uint64_t host) {
+    static const char *const names[] = {"rv_raised", "rv_recess", "rv_ridge"};
+    for (uint32_t i = 0; i < 3; i++) {
+        if (!blood_mac_register_material(host, i + 1, MATERIALS, sizeof(MATERIALS) - 1, names[i], strlen(names[i]))) return 0;
+    }
+    return 1;
+}
+
+// MARK: What macOS says to the app
+
+static NSString *const LOOK_KEY = @"ravine.appearance";
+static NSArray<NSString *> *g_look_names;
+static uint32_t g_look, g_menu_state;
+static NSMenu *g_go;
+static NSStatusItem *g_status;
+static NSMutableArray<NSValue *> *g_quits;
+
+static void push_appearance(void) {
+    NSWorkspace *mac = NSWorkspace.sharedWorkspace;
+    rv_push(RAVINE_MAC_APPEARANCE, (is_dark(NSApp.effectiveAppearance) ? RAVINE_MAC_DARK : 0)
+        | (mac.accessibilityDisplayShouldIncreaseContrast ? RAVINE_MAC_MORE_CONTRAST : 0)
+        | (mac.accessibilityDisplayShouldReduceMotion ? RAVINE_MAC_LESS_MOTION : 0) | (uint64_t)g_look << 8);
+}
+
+@interface RavineShim : NSObject <NSMenuItemValidation>
+@end
+
+@implementation RavineShim
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    (void)path, (void)object, (void)change, (void)context;
+    push_appearance();
+}
+- (void)displayOptionsChanged:(NSNotification *)note {
+    (void)note;
+    push_appearance();
+}
+// A toolbar would lay a band of its own over the top bar of a full-screen window.
+- (void)fullScreenChanged:(NSNotification *)note {
+    ((NSWindow *)note.object).toolbar.visible = [note.name isEqualToString:NSWindowDidExitFullScreenNotification];
+}
+- (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event, (void)reply;
+    rv_push(RAVINE_MAC_REOPEN, 0);
+}
+// The sender, the login window for a logout, waits for the reply until ravine_mac_answer_quit. AppKit's
+// own handler would ask Blood's delegate, which says no at once, and a no calls off the logout.
+- (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSAppleEventDescriptor *given = [event attributeDescriptorForKeyword:kAEQuitReason] ?: [event paramDescriptorForKeyword:kAEQuitReason];
+    OSType why = given.enumCodeValue ?: given.typeCodeValue;
+    NSAppleEventManagerSuspensionID waiting = [NSAppleEventManager.sharedAppleEventManager suspendCurrentAppleEvent];
+    if (waiting) [g_quits addObject:[NSValue valueWithPointer:waiting]];
+    rv_push(RAVINE_MAC_QUIT, why == kAEReallyLogOut || why == kAEShutDown || why == kAERestart);
+}
+- (void)statusItem:(id)sender {
+    (void)sender;
+    rv_push(RAVINE_MAC_STATUS_ITEM, 0);
+}
+- (void)look:(NSMenuItem *)item { ravine_mac_set_appearance((uint32_t)item.tag); }
+- (void)command:(NSMenuItem *)item { rv_push((uint32_t)item.tag, [item.representedObject unsignedLongLongValue]); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(look:)) item.state = item.tag == g_look ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.tag == RAVINE_MAC_QUIT_OTHER) {
+        item.title = g_menu_state & RAVINE_MAC_QUIT_STOPS ? @"Quit and Keep Running" : @"Stop Computers and Quit";
+    }
+    if (item.tag == RAVINE_MAC_INSPECTOR) return (g_menu_state & RAVINE_MAC_CAN_INSPECT) != 0;
+    return item.tag != RAVINE_MAC_RECONNECT || (g_menu_state & RAVINE_MAC_CAN_RECONNECT) != 0;
+}
+@end
+
+static RavineShim *shim(void) {
+    static RavineShim *one;
+    return one ?: (one = [RavineShim new]);
+}
+
+void ravine_mac_set_appearance(uint32_t look) {
+    if (look >= g_look_names.count) return;
+    g_look = look;
+    [NSUserDefaults.standardUserDefaults setObject:g_look_names[look] forKey:LOOK_KEY];
+    NSAppearanceName name = look == RAVINE_MAC_LOOK_DARK ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    NSApp.appearance = look == RAVINE_MAC_LOOK_SYSTEM ? nil : [NSAppearance appearanceNamed:name];
+    push_appearance();
+}
+
+uint32_t ravine_mac_answer_quit(bool quit) {
+    NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
+    uint32_t answered = (uint32_t)g_quits.count;
+    for (NSValue *value in g_quits) {
+        NSAppleEventManagerSuspensionID waiting = value.pointerValue;
+        NSAppleEventDescriptor *no = [NSAppleEventDescriptor descriptorWithInt32:userCanceledErr];
+        if (!quit) [[events replyAppleEventForSuspensionID:waiting] setParamDescriptor:no forKeyword:keyErrorNumber];
+        [events resumeWithSuspensionID:waiting];
+    }
+    [g_quits removeAllObjects];
+    return answered;
+}
+
+// MARK: Menus
+
+static NSMenuItem *add(NSMenu *menu, NSInteger at, uint32_t event, NSString *title, NSString *key) {
+    NSMenuItem *item = [menu insertItemWithTitle:title action:@selector(command:) keyEquivalent:key atIndex:at];
+    item.target = shim();
+    item.tag = event;
+    return item;
+}
+
+static NSMenu *add_menu(NSMenu *bar, NSInteger at, NSString *title) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    [bar insertItemWithTitle:title action:nil keyEquivalent:@"" atIndex:at].submenu = menu;
+    return menu;
+}
+
+static void add_find(NSMenu *edit, NSString *title, NSString *key, NSTextFinderAction action) {
+    [edit addItemWithTitle:title action:@selector(performTextFinderAction:) keyEquivalent:key].tag = action;
+}
+
+// Blood's bar is App, Edit, View, Window, and it tells its Edit menu by the pointer to keep ⌘C and its
+// like for its own fields, so items go into the menus that are there and none is replaced.
+static bool build_menus(NSMenu *bar) {
+    NSInteger edit_at = -1, view_at = -1;
+    for (NSInteger i = 0; i < bar.numberOfItems; i++) {
+        NSString *title = [bar itemAtIndex:i].submenu.title;
+        if ([title isEqualToString:@"Edit"]) edit_at = i;
+        if ([title isEqualToString:@"View"]) view_at = i;
+    }
+    if (edit_at < 1 || view_at < 0) return false;
+
+    NSMenu *app = [bar itemAtIndex:0].submenu, *edit = [bar itemAtIndex:edit_at].submenu, *view = [bar itemAtIndex:view_at].submenu;
+    add(app, 0, RAVINE_MAC_SETTINGS, @"Settings…", @",");
+    [app insertItem:NSMenuItem.separatorItem atIndex:1];
+    add(app, app.numberOfItems, RAVINE_MAC_QUIT_OTHER, @"Stop Computers and Quit", @"q").keyEquivalentModifierMask =
+        NSEventModifierFlagCommand | NSEventModifierFlagOption;
+
+    [edit addItem:NSMenuItem.separatorItem];
+    add_find(edit, @"Find…", @"f", NSTextFinderActionShowFindInterface);
+    add_find(edit, @"Find Next", @"g", NSTextFinderActionNextMatch);
+    add_find(edit, @"Find Previous", @"G", NSTextFinderActionPreviousMatch);
+
+    add(view, 0, RAVINE_MAC_INSPECTOR, @"Toggle Inspector", @"i");
+    [view insertItem:NSMenuItem.separatorItem atIndex:1];
+    NSMenu *looks = add_menu(view, 2, @"Appearance");
+    for (NSString *name in g_look_names) {
+        add(looks, looks.numberOfItems, (uint32_t)looks.numberOfItems, name.capitalizedString, @"").action = @selector(look:);
+    }
+    [view insertItem:NSMenuItem.separatorItem atIndex:3];
+
+    g_go = add_menu(bar, view_at + 1, @"Go");
+    add(g_go, 0, RAVINE_MAC_OVERVIEW, @"Overview", @"1");
+    [g_go addItem:NSMenuItem.separatorItem];
+    add(g_go, 2, RAVINE_MAC_JUMP_TO, @"Jump To…", @"k");
+    add(g_go, 3, RAVINE_MAC_SECRETS, @"Secrets", @"5");
+    add(g_go, 4, RAVINE_MAC_RECONNECT, @"Reconnect Now", @"r");
+
+    NSMenu *file = add_menu(bar, edit_at, @"File");
+    add(file, 0, RAVINE_MAC_NEW_COMPUTER, @"New Computer…", @"n");
+    add(file, 1, RAVINE_MAC_SERVERS, @"Servers…", @"");
+    return true;
+}
+
+uint32_t ravine_mac_install_menus(int32_t wake_fd) {
+    os_unfair_lock_lock(&g_lock);
+    if (g_wake >= 0) close(g_wake);
+    g_wake = wake_fd < 0 ? -1 : fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
+    // A write must neither wait on a full pipe nor end the app when the other end is gone.
+    if (g_wake >= 0) {
+        (void)fcntl(g_wake, F_SETFL, fcntl(g_wake, F_GETFL) | O_NONBLOCK);
+        (void)fcntl(g_wake, F_SETNOSIGPIPE, 1);
+    }
+    if (g_count > 0) wake_locked();
+    os_unfair_lock_unlock(&g_lock);
+    if (g_go) return 1;
+
+    g_quits = [NSMutableArray new];
+    g_look_names = @[@"system", @"dark", @"light"];
+    if (!build_menus(NSApp.mainMenu)) return 0;
+    [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
+        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+    NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
+    [events setEventHandler:shim() andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+    [events setEventHandler:shim() andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+    NSUInteger saved = [g_look_names indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:LOOK_KEY] ?: @""];
+    ravine_mac_set_appearance(saved == NSNotFound ? RAVINE_MAC_LOOK_SYSTEM : (uint32_t)saved);
+    return 1;
+}
+
+// The first seven computers have a key: ⌘2 to ⌘4, then ⌘6 to ⌘9, since ⌘5 is Secrets.
+void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
+    g_menu_state = state;
+    for (NSMenuItem *item in g_go.itemArray) {
+        if (item.tag == RAVINE_MAC_COMPUTER) [g_go removeItem:item];
+    }
+    NSArray<NSString *> *lines = [rv_text(names, names_len) componentsSeparatedByString:@"\n"];
+    NSUInteger shown = g_go ? MIN(count, lines.count) : 0;
+    for (NSUInteger i = 0; i < shown; i++) {
+        NSString *key = i < 7 ? [NSString stringWithFormat:@"%lu", i + (i < 3 ? 2 : 3)] : @"";
+        add(g_go, (NSInteger)i + 2, RAVINE_MAC_COMPUTER, lines[i], key).representedObject = @(ids[i]);
+    }
+    if (shown == 0) return;
+    NSMenuItem *line = NSMenuItem.separatorItem;
+    line.tag = RAVINE_MAC_COMPUTER;
+    [g_go insertItem:line atIndex:(NSInteger)shown + 2];
+}
+
+// MARK: The main window, the menu bar item and its panel
+
+uint32_t ravine_mac_configure_main_window(uint64_t host) {
+    NSWindow *window = window_of(host);
+    if (!window) return 0;
+    if (!window.toolbar) {
+        window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"ravine.main"];
+        window.toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+        window.toolbar.allowsUserCustomization = NO;
+    }
+    window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+        [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(fullScreenChanged:) name:name object:window];
+    }
+    return [window setFrameAutosaveName:@"ravine.main"];
+}
+
+// The mark of design/geometry.json with half a point around it. A template: the menu bar colors it.
+static NSImage *brand_mark(void) {
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='-1.88 -1.88 67.76 67.76'>"
+        "<path d='M11.2 29.2C11.2 16.8 19.6 10.4 32 10.4H50.8C51.8 10.4 52.4 11 52.4 12V20.4C52.4 21.4 51.8 22 50.8 22H33.2"
+        "C26.4 22 22.8 25.2 22.8 31.6V52C22.8 53 22.2 53.6 21.2 53.6H12.8C11.8 53.6 11.2 53 11.2 52V29.2Z'/>"
+        "<path d='M30 35.2C30 31.6 32.4 29.2 36 29.2H50.8C51.8 29.2 52.4 29.8 52.4 30.8V52C52.4 53 51.8 53.6 50.8 53.6H31.6"
+        "C30.6 53.6 30 53 30 52V35.2Z'/></svg>";
+    NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:svg length:sizeof(svg) - 1]];
+    image.template = YES;
+    return image;
+}
+
+void ravine_mac_set_status_item(uint32_t waiting_count, bool connected) {
+    if (!g_status) {
+        g_status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        g_status.button.image = brand_mark();
+        g_status.button.imagePosition = NSImageLeading;
+        g_status.button.target = shim();
+        g_status.button.action = @selector(statusItem:);
+    }
+    NSStatusBarButton *button = g_status.button;
+    button.title = waiting_count > 0 ? [NSString stringWithFormat:@"%u", waiting_count] : @"";
+    button.appearsDisabled = !connected;
+    button.accessibilityLabel = waiting_count > 0 ? [NSString stringWithFormat:@"Ravine, %u waiting", waiting_count] : @"Ravine";
+}
+
+uint32_t ravine_mac_configure_deck(uint64_t host) {
+    NSWindow *window = window_of(host);
+    if (!window) return 0;
+    CALayer *layer = window.contentView.layer;
+    layer.cornerRadius = 10;
+    layer.cornerCurve = kCACornerCurveContinuous;
+    layer.masksToBounds = YES;
+    window.hasShadow = YES;
+    NSWindow *item = g_status.button.window;
+    if (item.screen) {
+        NSRect screen = item.screen.visibleFrame;
+        CGFloat x = MIN(NSMidX(item.frame) - NSWidth(window.frame) / 2, NSMaxX(screen) - NSWidth(window.frame) - 8);
+        [window setFrameTopLeftPoint:NSMakePoint(MAX(x, NSMinX(screen) + 8), NSMinY(item.frame) - 4)];
+    }
+    [window invalidateShadow];
+    return 1;
+}
