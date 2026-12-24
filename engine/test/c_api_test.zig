@@ -2566,7 +2566,8 @@ const exported = [_][]const u8{
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
     "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",            "ravine_text_check",
     "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",           "ravine_hosts_infer_name",
-    "ravine_record_read",                  "ravine_line_places",           "ravine_receipt_cut",
+    "ravine_record_read",                  "ravine_line_places",           "ravine_receipt_cut",             "ravine_launcher_resolve",
+    "ravine_launcher_spawn",               "ravine_launcher_lock_free",    "ravine_base_image_status",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2591,7 +2592,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 107), exported.len);
+    try testing.expectEqual(@as(usize, 111), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3714,6 +3715,20 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_receipt_cut")(str(cut_request), &cut_out));
     defer _ = lib("ravine_buf_free")(&cut_out);
     try expectHolds(bufText(&cut_out), "\"outcome\":\"cut\"");
+    var launch_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_launcher_resolve")(str(launch_config), &launch_out));
+    defer _ = lib("ravine_buf_free")(&launch_out);
+    try expectHolds(bufText(&launch_out), "\"executable\":\"/bin/sh\"");
+    var pid: i32 = 0;
+    try expectOk(lib("ravine_launcher_spawn")(str("{\"executable\":\"/usr/bin/true\",\"arguments\":[]}"), no_str, str("{}"), &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 0 }, io.proc.wait(pid));
+    var free = false;
+    try expectOk(lib("ravine_launcher_lock_free")(str("/nonexistent/ravine/data"), &free));
+    try testing.expect(free);
+    var image_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_base_image_status")(str(data), .{ .present = false, .value = 0 }, &image_out));
+    defer _ = lib("ravine_buf_free")(&image_out);
+    try testing.expectEqualStrings("{\"v\":10,\"status\":null}", bufText(&image_out));
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4756,6 +4771,74 @@ test "what a host reads of a record's lines and asks of a receipt is answered wi
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
+test "a window finds its engine, starts it, and sees its lock and its image's status, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-launch");
+    defer tmp.remove();
+    const data = tmp.path();
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_launcher_resolve(str(launch_config), &out));
+    try testing.expectEqualStrings(
+        "{\"v\":10,\"plan\":{\"executable\":\"/bin/sh\",\"arguments\":[\"--data\",\"/d\",\"--managed-by-app\",\"--keychain-in-memory\"],\"uses_helper\":false,\"log_path\":null}}",
+        bufText(&out),
+    );
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_launcher_resolve(str("{\"data_dir\":\"/d\",\"environment\":{},\"keychain_in_memory\":false}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"plan\":null}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    var log_buf: sys.PathBuf = undefined;
+    const log = try sys.pathZ(&log_buf, "{s}/logs/engine.log", .{data});
+    var pid: i32 = 0;
+    try expectOk(ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[\"-c\",\"echo $HOME >&2; exit 3\"]}"), str(log), str("{\"HOME\":\"/h\"}"), &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 3 }, io.proc.wait(pid));
+    const said = try sys.readFileAlloc(gpa, log, 64);
+    defer gpa.free(said);
+    try testing.expectEqualStrings("/h\n", said);
+    try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_launcher_spawn(str("{\"executable\":\"/nonexistent/engine\",\"arguments\":[]}"), no_str, str("{}"), &pid));
+    try testing.expectEqual(0, pid);
+
+    var free = false;
+    try expectOk(ravine.ravine_launcher_lock_free(str(data), &free));
+    try testing.expect(free);
+    const held = try sys.openDir(data);
+    defer sys.close(held);
+    try sys.lockExclusive(held);
+    try expectOk(ravine.ravine_launcher_lock_free(str(data), &free));
+    try testing.expect(!free);
+
+    var base_buf: sys.PathBuf = undefined;
+    const base = try sys.pathZ(&base_buf, "{s}/base", .{data});
+    try sys.mkdirPrivate(base);
+    const status = "{\"state\":\"offline\",\"downloaded_bytes\":0,\"total_bytes\":9,\"image\":\"Ubuntu\",\"message\":\"No internet connection.\"}";
+    try sys.writeFileAtomic(base, "status.json", status);
+    try expectOk(ravine.ravine_base_image_status(str(data), .{ .present = true, .value = 1 }, &out));
+    try testing.expectEqualStrings("{\"v\":10,\"status\":" ++ status ++ "}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_base_image_status(str(data), .{ .present = true, .value = std.math.maxInt(i64) }, &out));
+    try testing.expectEqualStrings("{\"v\":10,\"status\":null}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    try expectCode(invalid, ravine.ravine_launcher_resolve(str(launch_config), null));
+    for ([_]ravine.RavineStr{ nowhere, str("{}") }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_resolve(bad, &out));
+        try expectCode(invalid, ravine.ravine_launcher_spawn(bad, no_str, str("{}"), &pid));
+    }
+    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), nowhere, str("{}"), &pid));
+    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, nowhere, &pid));
+    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, str("{}"), null));
+    try expectCode(invalid, ravine.ravine_launcher_lock_free(str(data), null));
+    try expectCode(invalid, ravine.ravine_base_image_status(str(data), .{ .present = false, .value = 0 }, null));
+    for ([_]ravine.RavineStr{ nowhere, no_str }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_lock_free(bad, &free));
+        try expectCode(invalid, ravine.ravine_base_image_status(bad, .{ .present = false, .value = 0 }, &out));
+    }
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
 test "ravine_recipes_list gives each recipe as registered and names those of an earlier Ravine, without a started library" {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
@@ -4785,6 +4868,9 @@ test "ravine_recipes_list gives each recipe as registered and names those of an 
     for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
+
+/// A window that names its engine itself.
+const launch_config = "{\"data_dir\":\"/d\",\"executable_dir\":null,\"environment\":{\"RAVINE_ENGINE_BIN\":\"/bin/sh\"},\"keychain_in_memory\":true,\"log_path\":\"/d/engine.log\"}";
 
 /// The line of a checkpoint, as the recorder writes it, and what a host asks of a record that is it alone.
 const checkpoint_line = "{\"v\":1,\"seq\":5,\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\"," ++

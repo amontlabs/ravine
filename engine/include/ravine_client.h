@@ -788,6 +788,38 @@ RavineStatus ravine_text_check(int32_t kind, RavineStr text);
 RavineStatus ravine_attach_check(uint32_t held, uint32_t attachments, uint32_t operations);
 RavineStatus ravine_export_path(RavineStr path, RavineBuf *out_path);
 RavineStatus ravine_preview_check(RavineStr req_json, RavineBuf *out_json);
+/* How a window finds the engine it starts beside itself, and starts it. They need no handle and no
+ * ravine_client_init.
+ *
+ * ravine_launcher_resolve: config_json is {"data_dir":"...","executable_dir":null|"...","environment":
+ * {"<name>":"<value>",...},"keychain_in_memory":bool,"log_path":null|"..."}: the engine's data directory,
+ * the folder of the window's own program, its environment, true only in a test, and where the engine's
+ * errors are wanted. On RAVINE_OK, out_plan_json holds {"v":10,"plan":null|{"executable":"...",
+ * "arguments":["...",...],"uses_helper":bool,"log_path":null|"..."}}. The engine is looked for at
+ * RAVINE_ENGINE_BIN, then in the app's bundle; its helper and what a computer boots from at
+ * RAVINE_HELPER_BIN, RAVINE_KERNEL, RAVINE_LIBKRUN, RAVINE_GVPROXY and RAVINE_BASE_DISK, then in the
+ * bundle, then in the data directory. "uses_helper" is false for an engine that can run no computer.
+ * "log_path" is null for one in the data directory. No "plan" is that none is there, or that
+ * RAVINE_NO_AUTOSTART_ENGINE is 1, true, yes or on.
+ *
+ * ravine_launcher_spawn: starts "executable" with "arguments", of a plan, in a session of its own, with no
+ * descriptor but its three: it goes on after the caller, which is its parent and is to wait for its end.
+ * Of env_json, the window's environment, it is given what is the person's own and what names its files.
+ * Its errors are added to log_path, a file private to the person, made with its folder and never reached
+ * through a link; they go nowhere when it is empty or cannot be had. A program that does not start is
+ * RAVINE_ENGINE_UNREACHABLE.
+ *
+ * ravine_launcher_lock_free: whether no engine runs on data_dir: none holds its lock, or it is not there.
+ *
+ * ravine_base_image_status: what the engine says in data_dir of the Linux image it gets ready for the first
+ * computer. On RAVINE_OK, out_json holds {"v":10,"status":null|{"state":"downloading"|"converting"|
+ * "preparing"|"ready"|"offline"|"failed","downloaded_bytes":N,"total_bytes":N,"image":"...",
+ * "message":"..."}}; of "preparing" the two numbers are steps. No "status" is that nothing is said, or not
+ * since since_ns, in nanoseconds since 1970: what an earlier setup said stays. */
+RavineStatus ravine_launcher_resolve(RavineStr config_json, RavineBuf *out_plan_json);
+RavineStatus ravine_launcher_spawn(RavineStr plan_json, RavineStr log_path, RavineStr env_json, int32_t *out_pid);
+RavineStatus ravine_launcher_lock_free(RavineStr data_dir, bool *out_free);
+RavineStatus ravine_base_image_status(RavineStr data_dir, RavineOptI64 since_ns, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);

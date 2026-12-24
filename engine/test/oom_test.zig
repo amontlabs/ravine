@@ -621,6 +621,35 @@ test "a record's lines read and its receipts cut through the C interface, every 
     try failEach(recordOverC, .{});
 }
 
+/// The engine found, started and seen through the C interface.
+fn launchOverC(gpa: std.mem.Allocator, data: []const u8) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const config = "{\"data_dir\":\"/d\",\"executable_dir\":\"/App/Contents/MacOS\",\"environment\":{\"RAVINE_ENGINE_BIN\":\"/bin/sh\"},\"keychain_in_memory\":true,\"log_path\":\"/l\"}";
+    try statusOf(ravine.ravine_launcher_resolve(.{ .ptr = config, .len = config.len }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    const plan = "{\"executable\":\"/usr/bin/true\",\"arguments\":[\"--data\"]}";
+    const env = "{\"HOME\":\"/h\"}";
+    var pid: i32 = 0;
+    try statusOf(ravine.ravine_launcher_spawn(.{ .ptr = plan, .len = plan.len }, .{ .ptr = null, .len = 0 }, .{ .ptr = env, .len = env.len }, &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 0 }, io.proc.wait(pid));
+    try statusOf(ravine.ravine_base_image_status(.{ .ptr = data.ptr, .len = data.len }, .{ .present = false, .value = 0 }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"state\":\"ready\"") != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "the engine found and started through the C interface, every allocation failed" {
+    var tmp = try support.TmpDir.make("oom-launch");
+    defer tmp.remove();
+    var buf: sys.PathBuf = undefined;
+    const base = try sys.pathZ(&buf, "{s}/base", .{tmp.path()});
+    try sys.mkdirPrivate(base);
+    try sys.writeFileAtomic(base, "status.json", "{\"state\":\"ready\",\"downloaded_bytes\":9,\"total_bytes\":9,\"image\":\"Ubuntu\",\"message\":\"\"}");
+    try failEach(launchOverC, .{@as([]const u8, tmp.path())});
+}
+
 /// A call, a read of the whole state and a read, each answered as it should be.
 fn clientSteps(c: *client_mod.Client, gpa: std.mem.Allocator, computer: api.ComputerId, mode: api.NetworkMode) !void {
     const set: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = computer, .mode = mode } } };

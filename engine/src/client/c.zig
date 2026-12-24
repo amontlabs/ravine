@@ -2865,6 +2865,54 @@ pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) R
     return looseAnswer(appcore.validate.Preview, req_json, out_json);
 }
 
+pub export fn ravine_launcher_resolve(config_json: RavineStr, out_plan_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.launch.Resolved, config_json, out_plan_json);
+}
+
+pub export fn ravine_launcher_spawn(plan_json: RavineStr, log_path: RavineStr, env_json: RavineStr, out_pid: ?*i32) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_pid orelse return looseArg(gpa, "out_pid is NULL");
+    o.* = 0;
+    const plan = strOf(plan_json) orelse return looseArg(gpa, "plan_json");
+    const log = strOf(log_path) orelse return looseArg(gpa, "log_path");
+    const env = strOf(env_json) orelse return looseArg(gpa, "env_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    o.* = appcore.launch.spawn(arena.allocator(), plan, if (log.len > 0) log else null, env) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseArg(gpa, "plan_json or env_json"),
+        error.ExecFailed, error.SpawnFailed => looseFail(gpa, @backingInt(api.ErrorCode.engine_unreachable), "the engine could not be started"),
+    };
+    return ok();
+}
+
+pub export fn ravine_launcher_lock_free(data_dir: RavineStr, out_free: ?*bool) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_free orelse return looseArg(gpa, "out_free is NULL");
+    o.* = false;
+    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    o.* = appcore.launch.isLockFree(data);
+    return ok();
+}
+
+/// What `ravine_base_image_status` answers.
+const ImageAnswer = struct { v: u16 = json.form_version, status: ?io.image_status.Status };
+
+pub export fn ravine_base_image_status(data_dir: RavineStr, since_ns: RavineOptI64, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const status = io.image_status.Status.read(arena.allocator(), data, optI64(since_ns)) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return looseJsonOut(gpa, o, ImageAnswer{ .status = status });
+}
+
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");

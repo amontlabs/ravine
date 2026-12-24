@@ -7,86 +7,38 @@ import Testing
 
 @Suite("EngineLauncher")
 struct EngineLauncherTests {
-    private static let dataDirectory = "/Users/test/Library/Application Support/Ravine"
-    private static let contents = "/Applications/Ravine.app/Contents"
+    /// A plan for a launcher whose engine is a double.
+    static let someEngine = EngineLaunchPlan(executable: "/app/MacOS/ravine-engine", arguments: [], usesHelper: false)
 
-    /// What the app bundle holds that runs.
-    private static let programs: Set<String> = [
-        "\(contents)/MacOS/ravine-engine", "\(contents)/MacOS/ravine-helper", "\(contents)/MacOS/gvproxy",
-    ]
-    /// The programs and the two files a computer boots from.
-    private static let runtime = programs.union(["\(contents)/Frameworks/libkrun.dylib", "\(contents)/Resources/Image"])
-
-    /// What the app launches from its bundle on a disk that holds `files`, of which `executables` run.
-    private static func plan(
-        files: Set<String>, executables: Set<String>, environment: [String: String] = [:]
-    ) throws -> EngineLaunchPlan {
-        try #require(EngineLaunchPlan.resolve(
-            config: EngineLaunchConfig(
-                dataDirectory: dataDirectory, executableDirectory: "\(contents)/MacOS", environment: environment),
-            fileExists: { files.contains($0) },
-            isExecutable: { executables.contains($0) }))
-    }
-
-    /// The arguments of an engine that runs computers through the bundle's helper.
-    private static let helperArguments = [
-        "--data", dataDirectory,
-        "--managed-by-app",
-        "--driver", "helper",
-        "--helper", "\(contents)/MacOS/ravine-helper",
-        "--base-disk", "\(dataDirectory)/base/disk.raw",
-        "--kernel", "\(contents)/Resources/Image",
-        "--libkrun", "\(contents)/Frameworks/libkrun.dylib",
-        "--gvproxy", "\(contents)/MacOS/gvproxy",
-    ]
-
-    @Test func resolvesNestedRavineEngineHelperBundleAndOuterAssets() throws {
-        let nested = "\(Self.contents)/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine"
-        let plan = try Self.plan(files: Self.runtime.union([nested]), executables: Self.programs.union([nested]))
-        #expect(plan.executablePath == nested)
-        #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == Self.helperArguments)
-    }
-
-    @Test func resolvesBundledLocalEngineWhenBaseDiskAbsent() throws {
-        let executables = Self.programs.subtracting(["\(Self.contents)/MacOS/gvproxy"])
-        let plan = try Self.plan(files: executables, executables: executables)
-        #expect(plan.executablePath == "\(Self.contents)/MacOS/ravine-engine")
-        #expect(plan.arguments == ["--data", Self.dataDirectory, "--managed-by-app"])
-        #expect(!plan.usesHelperDriver)
-    }
-
-    @Test func resolvesHelperDriverWhenHelperAndBaseDiskPresent() throws {
-        let plan = try Self.plan(
-            files: Self.runtime.union(["\(Self.dataDirectory)/base/disk.raw"]), executables: Self.programs,
-            environment: ["RAVINE_ENGINE_LAUNCHD": "1"])
-        #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == Self.helperArguments + ["--launchd"])
-    }
-
-    @Test func resolvesHelperDriverBeforeFirstBaseDiskWhenBundledRuntimePresent() throws {
-        let plan = try Self.plan(files: Self.runtime, executables: Self.programs)
-        #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == Self.helperArguments)
-    }
-
-    @Test func signedBundleRuntimeBeatsDataBaseCopiesUnlessEnvOverrides() throws {
-        let base = "\(Self.dataDirectory)/base"
-        let files = Self.runtime.union([
-            "\(base)/disk.raw", "\(base)/Image", "\(base)/libkrun.dylib", "\(base)/gvproxy", "/opt/dev/Image",
-        ])
-        let executables = Self.programs.union(["\(base)/gvproxy"])
-        let bundleFirst = try Self.plan(files: files, executables: executables)
-        #expect(bundleFirst.arguments.contains("\(Self.contents)/Resources/Image"))
-        #expect(bundleFirst.arguments.contains("\(Self.contents)/Frameworks/libkrun.dylib"))
-        #expect(bundleFirst.arguments.contains("\(Self.contents)/MacOS/gvproxy"))
-        #expect(!bundleFirst.arguments.contains("\(base)/Image"))
-        #expect(!bundleFirst.arguments.contains("\(base)/libkrun.dylib"))
-        #expect(!bundleFirst.arguments.contains("\(base)/gvproxy"))
-
-        let envOverride = try Self.plan(files: files, executables: executables, environment: ["RAVINE_KERNEL": "/opt/dev/Image"])
-        #expect(envOverride.arguments.contains("/opt/dev/Image"))
-        #expect(envOverride.arguments.contains("\(Self.contents)/Frameworks/libkrun.dylib"))
+    /// What the app launches from a bundle on this disk, as `engine/src/appcore/launch.zig` finds it.
+    @Test func theEngineOfTheBundleIsPlannedWithItsHelperAndItsLog() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-launch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let contents = folder.path + "/Ravine.app/Contents", data = folder.path + "/data"
+        for file in ["MacOS/ravine-engine", "MacOS/ravine-helper", "MacOS/gvproxy", "Frameworks/libkrun.dylib", "Resources/Image"] {
+            let url = URL(fileURLWithPath: contents).appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        func plan(_ environment: [String: String] = [:], log: String? = nil) -> EngineLaunchPlan? {
+            EngineLaunchConfig(
+                dataDirectory: data, executableDirectory: contents + "/MacOS", environment: environment, logPath: log).plan()
+        }
+        let found = try #require(plan(log: folder.path + "/engine.log"))
+        #expect(found == EngineLaunchPlan(
+            executable: contents + "/MacOS/ravine-engine",
+            arguments: [
+                "--data", data, "--managed-by-app", "--driver", "helper", "--helper", contents + "/MacOS/ravine-helper",
+                "--base-disk", data + "/base/disk.raw", "--kernel", contents + "/Resources/Image",
+                "--libkrun", contents + "/Frameworks/libkrun.dylib", "--gvproxy", contents + "/MacOS/gvproxy",
+            ],
+            usesHelper: true, logPath: folder.path + "/engine.log"))
+        #expect(plan(log: data + "/engine.log")?.logPath == nil, "a log is never in the data directory")
+        #expect(plan(["RAVINE_NO_AUTOSTART_ENGINE": "1"]) == nil)
+        #expect(plan(["RAVINE_ENGINE_BIN": "/bin/sh"])?.executable == "/bin/sh")
+        try FileManager.default.removeItem(atPath: contents + "/MacOS/ravine-engine")
+        #expect(plan() == nil)
     }
 
     @Test func baseImageStatusReadsOfflineDiagnosticAndIgnoresReadyState() throws {
@@ -173,64 +125,22 @@ struct EngineLauncherTests {
         #expect(preparing.compactSubtitle == "Preparing · 2/3")
     }
 
-    @Test func respectsOptOutAndRejectsMissingOrFlagLikePaths() {
-        let disabled = EngineLaunchConfig(
-            dataDirectory: "/tmp/d",
-            executableDirectory: "/app/MacOS",
-            environment: ["RAVINE_NO_AUTOSTART_ENGINE": "1"]
-        )
-        #expect(EngineLaunchPlan.resolve(config: disabled, fileExists: { _ in true }, isExecutable: { _ in true }) == nil)
-
-        let flagData = EngineLaunchConfig(
-            dataDirectory: "--keychain-in-memory",
-            executableDirectory: "/app/MacOS",
-            environment: [:]
-        )
-        #expect(EngineLaunchPlan.resolve(config: flagData, fileExists: { _ in true }, isExecutable: { _ in true }) == nil)
-
-        let missingBin = EngineLaunchConfig(
-            dataDirectory: "/tmp/d",
-            executableDirectory: "/app/MacOS",
-            environment: [:]
-        )
-        #expect(EngineLaunchPlan.resolve(config: missingBin, fileExists: { _ in false }, isExecutable: { _ in false }) == nil)
+    @Test func theBundledAppKeepsItsEnginesLogWithTheOthers() {
+        let config = EngineLaunchConfig.bundledApp(
+            environment: ["HOME": "/Users/test"], executableDirectory: "/Applications/Ravine.app/Contents/MacOS")
+        #expect(config.logPath == "/Users/test/Library/Logs/Ravine/engine.log")
+        #expect(config.dataDirectory == "/Users/test/Library/Application Support/Ravine")
     }
 
-    @Test func bundledConfigNeverPlacesLogInsideDataDirectory() {
-        let inside = EngineLaunchConfig.bundledApp(
-            environment: ["HOME": "/Users/test", "RAVINE_DATA": "/Users/test/Library/Logs/Ravine"],
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS"
-        )
-        #expect(inside.logPath == nil)
-
-        let separate = EngineLaunchConfig.bundledApp(
-            environment: ["HOME": "/Users/test"],
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS"
-        )
-        #expect(separate.logPath == "/Users/test/Library/Logs/Ravine/engine.log")
-    }
-
-    @Test func childEnvironmentStripsRavineDataAndTracingVars() {
-        let env = EngineLauncher.childEnvironment(from: [
-            "HOME": "/Users/test",
-            "PATH": "/usr/bin:/bin",
-            "XDG_CONFIG_HOME": "/Users/test/.xdg",
-            "RAVINE_DATA": "/tmp/other",
-            "RAVINE_TRACE": "full",
-            "RAVINE_TRACE_FILE": "/tmp/trace.jsonl",
-            "RAVINE_KERNEL": "/opt/Image",
-            "RAVINE_BASE_IMAGE_URL": "https://example.test/ubuntu.img",
-            "RAVINE_BASE_IMAGE_SHA256": "0123456789abcdef",
-        ])
-        #expect(env.contains("HOME=/Users/test"))
-        #expect(env.contains("PATH=/usr/bin:/bin"))
-        // Where the person's own Git ignore file is, which an import reads.
-        #expect(env.contains("XDG_CONFIG_HOME=/Users/test/.xdg"))
-        #expect(env.contains("RAVINE_KERNEL=/opt/Image"))
-        #expect(env.contains("RAVINE_BASE_IMAGE_URL=https://example.test/ubuntu.img"))
-        #expect(env.contains("RAVINE_BASE_IMAGE_SHA256=0123456789abcdef"))
-        #expect(!env.contains { $0.hasPrefix("RAVINE_DATA=") })
-        #expect(!env.contains { $0.hasPrefix("RAVINE_TRACE") })
+    /// The engine is told where the person's home is, when the app's own environment does not say.
+    @Test func anEngineAlwaysKnowsTheHomeFolder() async throws {
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-env-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: log) }
+        let engine = try EngineLauncher.spawnDetached(
+            plan: EngineLaunchPlan(executable: "/bin/sh", arguments: ["-c", "echo $HOME >&2"], usesHelper: false, logPath: log.path),
+            config: EngineLaunchConfig(dataDirectory: "/tmp/d", environment: [:]))
+        try await waitUntil("the engine ended") { engine.hasExited }
+        #expect(try String(contentsOf: log, encoding: .utf8) == NSHomeDirectory() + "\n")
     }
 
     @Test func connectsWithoutSpawningWhenEngineAlreadyListening() throws {
@@ -243,8 +153,7 @@ struct EngineLauncherTests {
             config: cfg,
             openClient: { _ throws(RavineError) in try FakeEngine().connect() },
             spawnProcess: { _, _ in Issue.record("must not spawn when already listening"); return SpawnedEngine() },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
         _ = try launcher.open()
         #expect(launcher.launchCount == 0)
@@ -268,8 +177,7 @@ struct EngineLauncherTests {
                 return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
         _ = try launcher.open()
         #expect(launcher.launchCount == 1)
@@ -291,8 +199,7 @@ struct EngineLauncherTests {
             config: cfg,
             openClient: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "not up yet") },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
         for _ in 0..<2 {
             #expect(throws: RavineError.stillStarting) { _ = try launcher.open() }
@@ -314,8 +221,7 @@ struct EngineLauncherTests {
             config: cfg,
             openClient: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "still down") },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
 
         #expect(throws: RavineError.self) { _ = try launcher.open() }
@@ -346,8 +252,7 @@ struct EngineLauncherTests {
                 return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
         _ = try launcher.open()
         #expect(launcher.launchCount == 1)
@@ -368,8 +273,7 @@ struct EngineLauncherTests {
                 throw .failed(.engineUnreachable, message: "stopped")
             },
             spawnProcess: { _, _ in SpawnedEngine() },
-            fileExists: { _ in true },
-            isExecutable: { _ in true }
+            resolvePlan: { _ in Self.someEngine }
         )
         launcher.suppressAutoStart()
         #expect(throws: RavineError.self) {
@@ -410,7 +314,7 @@ struct EngineLauncherTests {
                     onSpawn()
                     return child
                 },
-                fileExists: { _ in spawns }, isExecutable: { _ in spawns })
+                resolvePlan: { _ in spawns ? EngineLauncherTests.someEngine : nil })
             self.launcher = launcher
             store = RavineStore(clientFactory: { () throws(RavineError) in try launcher.open() }, followTimeoutMs: 25)
             fleet = FleetStore(

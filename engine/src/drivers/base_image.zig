@@ -242,7 +242,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     endLeftBoot(gpa, prep_tmp);
     removeTmp(gpa, prep_tmp);
 
-    var said: StatusState = .downloading;
+    var said: io.image_status.State = .downloading;
     const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp, .said = &said };
     prepare(&prep, disk_path) catch |err| {
         prep.sayFailed(err);
@@ -313,13 +313,13 @@ const Prep = struct {
     /// `{base_dir}/prep.tmp`: what the prep boot reads and writes, and what is then published.
     tmp: [:0]const u8,
     /// The last state written to `status.json`.
-    said: *StatusState,
+    said: *io.image_status.State,
 
     const disk_name = "disk.raw";
     const seed_name = "seed.iso";
     const host_key_name = "ssh_host_ed25519_key.pub";
 
-    fn status(p: *const Prep, state: StatusState, done: u64, total: u64, message: []const u8) void {
+    fn status(p: *const Prep, state: io.image_status.State, done: u64, total: u64, message: []const u8) void {
         p.said.* = state;
         writeStatus(p.base_dir, state, done, total, p.spec.display_name, message);
     }
@@ -770,8 +770,6 @@ fn overridden(given: ImageSpec, o: Overrides) ImageSpec {
 // Status JSON (`{base_dir}/status.json`) for app/CLI diagnostics & progress
 // ---------------------------------------------------------------------------------------------
 
-const StatusState = enum { downloading, converting, preparing, ready, offline, failed };
-
 const ProgressCtx = struct {
     base_dir: [:0]const u8,
     display_name: []const u8,
@@ -798,12 +796,12 @@ fn onConvertProgress(raw_ctx: ?*anyopaque, converted: u64, total: u64) void {
     writeStatus(ctx.base_dir, .converting, converted, total, ctx.display_name, converting_message);
 }
 
-fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, total: u64, image_name: []const u8, message: []const u8) void {
+fn writeStatus(base_dir: [:0]const u8, state: io.image_status.State, downloaded: u64, total: u64, image_name: []const u8, message: []const u8) void {
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     var jw: io.json.Stringify = .{ .writer = &w };
-    jw.write(.{
-        .state = @tagName(state),
+    jw.write(io.image_status.Status{
+        .state = state,
         .downloaded_bytes = downloaded,
         .total_bytes = total,
         .image = image_name,
@@ -813,7 +811,7 @@ fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, tota
     switch (state) {
         // Terminal states are written once and kept crash-safe via full atomic flush.
         .ready, .offline, .failed => {
-            sys.writeFileAtomic(base_dir, "status.json", w.buffered()) catch |err| switch (err) {
+            sys.writeFileAtomic(base_dir, io.image_status.file_name, w.buffered()) catch |err| switch (err) {
                 error.WriteFailed, error.NameTooLong => {},
             };
             return;
@@ -822,9 +820,9 @@ fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, tota
         .downloading, .converting, .preparing => {},
     }
     var dst_buf: sys.PathBuf = undefined;
-    const dst_path = sys.pathZ(&dst_buf, "{s}/status.json", .{base_dir}) catch return;
+    const dst_path = sys.pathZ(&dst_buf, "{s}/{s}", .{ base_dir, io.image_status.file_name }) catch return;
     var tmp_buf: sys.PathBuf = undefined;
-    const tmp_path = sys.pathZ(&tmp_buf, "{s}/status.json.tmp", .{base_dir}) catch return;
+    const tmp_path = sys.pathZ(&tmp_buf, "{s}/{s}.tmp", .{ base_dir, io.image_status.file_name }) catch return;
     const fd = sys.open(tmp_path, .write_create) catch return;
     const wrote = sys.writeAll(fd, w.buffered());
     sys.close(fd);

@@ -1,7 +1,9 @@
 import Foundation
+import RavineClient
 
-/// Progress and offline/failure diagnostics written atomically to `<data>/base/status.json` by
-/// `ravine-engine` while downloading and preparing the base Linux image on first computer setup.
+/// Progress and offline/failure diagnostics `ravine-engine` keeps in its data directory while
+/// downloading and preparing the base Linux image on first computer setup
+/// (`engine/src/io/image_status.zig`).
 public struct BaseImageStatus: Sendable, Equatable, Decodable {
     public enum State: String, Sendable, Equatable, Decodable {
         case downloading
@@ -32,26 +34,11 @@ public struct BaseImageStatus: Sendable, Equatable, Decodable {
         self.message = message
     }
 
-    enum CodingKeys: String, CodingKey {
-        case state
-        case downloadedBytes = "downloaded_bytes"
-        case totalBytes = "total_bytes"
-        case image
-        case message
-    }
-
-    /// Reads `<dataDirectory>/base/status.json` when present and valid; returns `nil` otherwise, or
-    /// when it was last written before `since`: the file stays after the setup that wrote it.
+    /// What the engine of `dataDirectory` says; nil when it says nothing, or nothing since `since`: what
+    /// an earlier setup said stays.
     public static func read(dataDirectory: String, since: Date? = nil) -> BaseImageStatus? {
-        guard !dataDirectory.isEmpty else { return nil }
-        let path = ((dataDirectory as NSString).appendingPathComponent("base") as NSString)
-            .appendingPathComponent("status.json")
-        if let since {
-            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-            guard let written = attributes?[.modificationDate] as? Date, written >= since else { return nil }
-        }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        return try? JSONDecoder().decode(BaseImageStatus.self, from: data)
+        struct Answer: Decodable { let status: BaseImageStatus? }
+        return try? readBaseImageStatus(Answer.self, dataDirectory: dataDirectory, since: since).status
     }
 
     /// Whether the engine is actively acquiring or preparing the base Linux image.
