@@ -954,8 +954,10 @@ public final class FleetStore {
         lastSeenNs[host] = nil
         slept[host] = nil
         presenterErrors[host] = nil
-        do throws(RavineError) { try openPresenter?.unfollow(host) } catch {
-            // It is closed, and follows nothing.
+        if let openPresenter, !openPresenter.isClosed {
+            do throws(RavineError) { try openPresenter.unfollow(host) } catch {
+                // The fleet has no such host any more, and so nobody to say it to.
+            }
         }
         let store = remoteStores.removeValue(forKey: name)
         store?.connectionObserver = nil
@@ -1028,6 +1030,8 @@ public final class FleetStore {
         guard !isPresenterClosed, let presenterFactory else { return nil }
         let made = try presenterFactory(remoteHosts)
         openPresenter = made
+        // What was said is of the one before it.
+        if !presenterErrors.isEmpty { presenterErrors.removeAll() }
         return made
     }
 
@@ -1043,10 +1047,11 @@ public final class FleetStore {
     }
 
     /// Has the presenter reach `entry` as it says, once there is one. Where it cannot, whoever looks for the host
-    /// there finds why.
+    /// there finds why. One that is closed follows nobody: the next is made with the servers there are then.
     private func followInPresenter(_ entry: HostEntry) {
+        guard let openPresenter, !openPresenter.isClosed else { return }
         do throws(RavineError) {
-            try openPresenter?.follow(entry.id, entry.presenterConfig)
+            try openPresenter.follow(entry.id, entry.presenterConfig)
             if presenterErrors[entry.id] != nil { presenterErrors[entry.id] = nil }
         } catch { presenterErrors[entry.id] = error }
     }

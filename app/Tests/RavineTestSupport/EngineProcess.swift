@@ -350,6 +350,11 @@ public final class EngineProcess: @unchecked Sendable {
             "\(kind) did not exit cleanly on SIGTERM: \(exitText)", sourceLocation: sourceLocation)
     }
 
+    /// Stops the engine where it is, its socket open and nothing answered, until `goOn`.
+    public func pause() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGSTOP) } }
+
+    public func goOn() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGCONT) } }
+
     /// Kills the engine with SIGKILL, as a crash would, and waits until it is gone.
     public func kill(sourceLocation: SourceLocation = #_sourceLocation) {
         let wasRunning = process.isRunning

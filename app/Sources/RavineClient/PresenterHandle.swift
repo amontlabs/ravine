@@ -237,26 +237,38 @@ public enum PresenterActed: Equatable, Sendable {
 public final class PresenterHandle: @unchecked Sendable {
     /// The most an answer may take, but for a test that has it take less.
     static let bufferMax = 64 * 1024 * 1024
-    var bufferMax = PresenterHandle.bufferMax
     private static let bufferFirst = 64 * 1024
+    /// How often one read is asked for: more than it takes to grow from nothing to `bufferMax`, twice as much each time.
+    private static let readAttempts = 16
     /// Closes run here: one waits until the engine answered what it was asked, and joins the workers.
     private static let closing = DispatchQueue(label: "dev.ravine.presenter-close", qos: .userInitiated, attributes: .concurrent)
 
-    // `lock` guards the three below it.
+    // `lock` guards the four below it.
     private let lock = NSLock()
     /// Nil once a close began.
     private var raw: RavinePresenter?
     private var watching: Watch?
     private var ending: Task<Int32, Never>?
+    private var toldBeforeClose: (@Sendable (_ isWatched: Bool) -> Void)?
 
-    /// Guards `buffer`, for a read and for what decodes it.
+    // `bufferLock` guards both below it, for a read and for what decodes it.
     private let bufferLock = NSLock()
     /// The memory every read is written in, which grows to the longest answer.
     private var buffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+    private var bufferLimit = PresenterHandle.bufferMax
+
+    /// The most an answer of this one may take.
+    var bufferMax: Int {
+        get { bufferLock.withLock { bufferLimit } }
+        set { bufferLock.withLock { bufferLimit = newValue } }
+    }
 
     /// Called as the presenter is about to be closed, with whether its descriptor is still watched: for the
     /// test that it never is.
-    var beforeClose: (@Sendable (_ isWatched: Bool) -> Void)?
+    var beforeClose: (@Sendable (_ isWatched: Bool) -> Void)? {
+        get { lock.withLock { toldBeforeClose } }
+        set { lock.withLock { toldBeforeClose = newValue } }
+    }
 
     private init(raw: RavinePresenter) { self.raw = raw }
 
@@ -270,7 +282,7 @@ public final class PresenterHandle: @unchecked Sendable {
 
     deinit {
         // A presenter nobody closed is let go of all the same, without anyone waiting for it.
-        if let raw { _ = Self.end(raw, watching, .detach, 0, beforeClose) }
+        if let raw { _ = Self.end(raw, watching, .detach, 0, toldBeforeClose) }
         Self.wipe(buffer, buffer.count)
         buffer.deallocate()
     }
@@ -333,12 +345,16 @@ public final class PresenterHandle: @unchecked Sendable {
         try Self.check(await ended(quitMode, timeoutMs).value)
     }
 
+    /// Begins to close as `close` does, and waits for nothing: nothing is asked of the presenter from here on, whoever
+    /// asks. A `close` after it waits for the end and says how it went.
+    public func beginClose(quitMode: PresenterQuitMode = .detach, timeoutMs: UInt32 = 0) { _ = ended(quitMode, timeoutMs) }
+
     private func ended(_ mode: PresenterQuitMode, _ timeoutMs: UInt32) -> Task<Int32, Never> {
         lock.lock()
         defer { lock.unlock() }
         // `ending` is set as `raw` goes.
         guard let raw else { return ending! }
-        let task = Self.end(raw, watching, mode, timeoutMs, beforeClose)
+        let task = Self.end(raw, watching, mode, timeoutMs, toldBeforeClose)
         self.raw = nil
         watching = nil
         ending = task
@@ -396,27 +412,46 @@ public final class PresenterHandle: @unchecked Sendable {
     /// a preview, and `body` keeps no pointer to it. One read at a time: `body` asks for no other.
     public func read<T>(queryJSON: Data, _ body: (UnsafeRawBufferPointer) throws(RavineError) -> T) throws(RavineError) -> T {
         let raw = try openRaw()
-        bufferLock.lock()
-        defer { bufferLock.unlock() }
-        while true {
-            var length = 0
-            let code = Self.withBytes(queryJSON) {
-                ravine_presenter_read(raw, $0, $1, buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count, &length)
-            }
-            guard code == Int32(RAVINE_BUFFER_TOO_SMALL.rawValue) else {
-                try Self.check(code)
-                defer { Self.wipe(buffer, length) }
-                return try body(UnsafeRawBufferPointer(rebasing: buffer[..<length]))
-            }
-            // Nothing was taken of a job, and the answer may be longer still when it is asked again.
-            guard length <= bufferMax else { throw .failed(RavineErrorCode(rawCode: code), message: "an answer of \(length) bytes") }
-            grow(to: length)
-        }
+        return try read(
+            asking: { memory, length in
+                Self.withBytes(queryJSON) {
+                    ravine_presenter_read(raw, $0, $1, memory.baseAddress?.assumingMemoryBound(to: UInt8.self), memory.count, &length)
+                }
+            }, body)
     }
 
+    /// Hands `body` what `ask` writes into the memory it is given, and says the length of. Apart from the above for
+    /// the tests of answers the library never gives.
+    func read<T>(
+        asking ask: (_ memory: UnsafeMutableRawBufferPointer, _ length: inout Int) -> Int32, _ body: (UnsafeRawBufferPointer) throws(RavineError) -> T
+    ) throws(RavineError) -> T {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        // How much was written is known of an answer alone: of anything else, all the memory is wiped.
+        var written: Int?
+        defer { Self.wipe(buffer, written ?? buffer.count) }
+        let tooSmall = Int32(RAVINE_BUFFER_TOO_SMALL.rawValue)
+        var length = 0
+        for _ in 0..<Self.readAttempts {
+            length = 0
+            let code = ask(buffer, &length)
+            guard code == tooSmall else {
+                try Self.check(code)
+                written = length
+                return try body(UnsafeRawBufferPointer(rebasing: buffer[..<length]))
+            }
+            // Nothing was taken of a job, and the answer may be longer still when it is asked again. One that has room
+            // already would be asked for for ever.
+            guard length > buffer.count, length <= bufferLimit else { break }
+            grow(to: length)
+        }
+        throw .failed(RavineErrorCode(rawCode: tooSmall), message: "an answer of \(length) bytes")
+    }
+
+    /// Takes memory for `length` bytes, which is no more than `bufferLimit`. With `bufferLock` held.
     private func grow(to length: Int) {
-        var count = max(buffer.count, Self.bufferFirst)
-        while count < length { count *= 2 }
+        var count = min(max(buffer.count, Self.bufferFirst), bufferLimit)
+        while count < length { count = count > bufferLimit / 2 ? bufferLimit : count * 2 }
         Self.wipe(buffer, buffer.count)
         buffer.deallocate()
         buffer = .allocate(byteCount: count, alignment: 16)
@@ -482,8 +517,9 @@ public final class PresenterHandle: @unchecked Sendable {
     private static func filled<C>(
         _ empty: C, _ capacity: Int, _ call: (UnsafeMutablePointer<C>?, Int, UnsafeMutablePointer<Int>) -> Int32
     ) throws(RavineError) -> [C] {
+        guard capacity >= 0 else { throw .failed(.invalidArgument, message: "room for \(capacity)") }
         var code: Int32 = 0
-        let all = [C](unsafeUninitializedCapacity: max(capacity, 0)) { room, count in
+        let all = [C](unsafeUninitializedCapacity: capacity) { room, count in
             room.initialize(repeating: empty)
             var length = 0
             code = call(room.baseAddress, room.count, &length)

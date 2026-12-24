@@ -364,21 +364,36 @@ extension PresenterBridge {
     /// plan that is still to be asked about.
     public func close(carryingOut plan: QuitPlan, within limit: Duration) async -> StopAllOutcome {
         guard let mode = plan.presenterQuitMode else { return .cancelled }
-        let settingUp = (host(.local)?.computers ?? []).filter { $0.state == .settingUp }.map(\.name)
-        let ms = limit.components.seconds * 1_000 + limit.components.attoseconds / 1_000_000_000_000_000
+        let settingUp = computersNow(of: .local).filter { $0.state == .settingUp }.map(\.name)
+        let ms = Self.milliseconds(limit)
+        // The clock the presenter measures its time by, begun before it does.
+        let began = SuspendingClock.now
         do throws(RavineError) {
-            try await close(quitMode: mode, timeoutMs: UInt32(clamping: ms))
+            try await close(quitMode: mode, timeoutMs: ms)
             return .allStopped
         } catch {
-            let why = switch error.code {
-            case .engineUnreachable: UserText.notConnected
-            case .historyChanged: StopAllWords.otherHistory
-            case .outcomeUnknown: StopAllWords.lostConnection
-            case .operationUnderWay where !settingUp.isEmpty: StopAllWords.settingUp(settingUp)
-            case .operationUnderWay: "Timed out waiting for every computer to stop."
-            default: error.userMessage
-            }
-            return .failed(why)
+            return .failed(Self.whyNotStopped(error, settingUp: settingUp, isTimeOver: SuspendingClock.now - began >= .milliseconds(Int64(ms))))
+        }
+    }
+
+    /// `limit` as the presenter takes it: none for less than none, and the most it takes for more.
+    nonisolated static func milliseconds(_ limit: Duration) -> UInt32 {
+        // No more seconds than that are looked at, whose milliseconds an `Int64` holds.
+        let seconds = min(max(limit.components.seconds, -1), Int64(UInt32.max))
+        return UInt32(clamping: seconds * 1_000 + limit.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// Why a close stopped not everything. The presenter has one code for a computer that is being set up, which it
+    /// finds at once and waits for no longer, and for a time that is over: whether it is tells them apart.
+    /// `settingUp` names those that were being set up as the close began: one that began since is not among them.
+    nonisolated static func whyNotStopped(_ error: RavineError, settingUp: [String], isTimeOver: Bool) -> String {
+        switch error.code {
+        case .engineUnreachable: UserText.notConnected
+        case .historyChanged: StopAllWords.otherHistory
+        case .outcomeUnknown: StopAllWords.lostConnection
+        case .operationUnderWay where isTimeOver: "Timed out waiting for every computer to stop."
+        case .operationUnderWay where !settingUp.isEmpty: StopAllWords.settingUp(settingUp)
+        default: error.userMessage
         }
     }
 }

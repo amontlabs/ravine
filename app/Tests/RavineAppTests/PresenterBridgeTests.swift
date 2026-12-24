@@ -249,23 +249,145 @@ import Testing
         #expect(late.isWiped)
     }
 
-    /// Whoever waits for a job is told once the bridge closes, and nobody waits after.
+    /// Whoever waits for a job is told as the bridge closes, before the job ends, and nobody waits after.
     @Test func aCloseAnswersWhoeverWaitsForAJob() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // The job lasts until `goOn` is there: this stands in for `ssh`.
+        let ssh = folder.appendingPathComponent("ssh"), goOn = folder.appendingPathComponent("go-on")
+        try Data("#!/bin/sh\nwhile [ ! -e '\(goOn.path)' ]; do sleep 0.02; done\nexit 255\n".utf8).write(to: ssh)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
+        defer { try? Data().write(to: goOn) }
+
         let bridge = try Alone().bridge
-        // It waits for a server that never answers: its address is one no machine has.
-        let waits = Task { () -> RavineError? in
+        var said: RavineError??
+        let waits = Task {
             do {
-                _ = try await bridge.local("server_check", ["ssh_target": .string("-refused"), "local_version": .string("1")], as: PresenterNoAnswer.self)
-                return nil
-            } catch { return error as? RavineError }
+                _ = try await bridge.local(
+                    "server_check", ["ssh_target": .string("devbox"), "local_version": .string("1"), "ssh_path": .string(ssh.path)], as: PresenterNoAnswer.self)
+                said = .some(nil)
+            } catch { said = error as? RavineError }
         }
-        await Task.yield()
-        try await bridge.close()
+        try await waitUntil("the job is under way") { bridge.activity.jobs.contains { $0.state == .underWay } }
+        #expect(said == nil)
+        let closes = Task { try await bridge.close() }
+        try await waitUntil("whoever waits is told") { said != nil }
+        #expect(said == .some(.failed(.handleClosed, message: "the presenter is closed")))
         #expect(bridge.isClosed)
-        _ = await waits.value
+        try Data().write(to: goOn)
+        await waits.value
+        try await closes.value
         await #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed")) {
             try await bridge.local("hosts_read", [:], as: PresenterNoAnswer.self)
         }
+    }
+
+    /// A job asked for as a close begins is refused: nothing would ever say that it ended. The close holds the main
+    /// actor until it waits, and what is asked for has it right after.
+    @Test func aJobAskedForAsTheBridgeClosesIsRefused() async throws {
+        for round in 0..<40 {
+            let bridge = try Alone().bridge
+            var said: RavineError??
+            var wasOpen: Bool?
+            // Whatever of the close leaves the main actor comes late, behind all else.
+            let closes = Task(priority: .background) { try await bridge.close() }
+            Task {
+                wasOpen = !bridge.handle.isClosed
+                do {
+                    _ = try await bridge.local("hosts_read", ["data_dir": .string("/nonexistent/ravine-bridge")], as: HostsList.self)
+                    said = .some(nil)
+                } catch { said = error as? RavineError }
+            }
+            try await waitUntil("round \(round) is answered", timeout: .seconds(3)) { said != nil }
+            #expect(said == .some(.failed(.handleClosed, message: "the presenter is closed")))
+            #expect(wasOpen == false, "the presenter still took jobs once its close began")
+            try await closes.value
+        }
+    }
+
+    /// Nothing is done by a bridge that closed, and each function says so: also one that would have nothing to do.
+    @Test func aClosedBridgeRefusesWhateverItIsAsked() async throws {
+        let bridge = try Alone().bridge
+        let config = PresenterHostConfig.local(dataDirectory: "/nonexistent/ravine-bridge")
+        try await bridge.close()
+        let calls: [(String, () throws -> Void)] = [
+            ("show", { try bridge.show(bridge.view) }), ("follow", { try bridge.follow(.local, config) }),
+            ("unfollow", { try bridge.unfollow(.remote("nobody")) }), ("readOlder", { try bridge.readOlder(lines: 1) }),
+            ("readAgain", { try bridge.readAgain() }), ("reconnect", { try bridge.reconnect() }),
+            ("dismissImport", { try bridge.dismissImport(computer: 1) }),
+        ]
+        for (name, call) in calls {
+            #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed"), "\(name)") { try call() }
+        }
+        #expect(bridge.hosts == [.local])
+    }
+
+    /// A host listed twice is followed once, by the first way it is reached: nobody could let go of the other.
+    @Test func aHostListedTwiceIsFollowedOnce() async throws {
+        let devbox = HostID.remote("devbox")
+        let bridge = try PresenterBridge(hosts: [
+            (.local, .local(dataDirectory: "/nonexistent/ravine-bridge")), (.local, .local(dataDirectory: "/nonexistent/ravine-bridge-2")),
+            (devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused"))),
+        ])
+        #expect(try bridge.handle.fleet().hosts.map(\.name) == [nil, "devbox"])
+        try bridge.show(PresenterView(), on: devbox)
+        #expect(bridge.view.host == 1 && bridge.shownHost == devbox)
+        try await bridge.close()
+    }
+
+    /// A host that cannot be let go of is followed still, and can be let go of again.
+    @Test func aHostNotLetGoOfIsFollowedStill() async throws {
+        let bridge = try Alone().bridge
+        // The presenter goes without the bridge: every call of it fails from here on.
+        try await bridge.handle.close()
+        #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed")) { try bridge.unfollow(.local) }
+        #expect(bridge.hosts == [.local] && bridge.shownHost == .local)
+        try await bridge.close()
+    }
+
+    /// A host reached otherwise that cannot be shown there is followed as before, by one connection alone.
+    @Test func aHostThatCannotBeShownAnewIsFollowedAsBefore() async throws {
+        let bridge = try Alone().bridge
+        let devbox = HostID.remote("devbox")
+        let otherwise = PresenterHostConfig.server(name: "devbox", SSHEndpoint(sshTarget: "-refused", remoteRavinePath: "/opt/ravine"))
+        try bridge.follow(devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused")))
+        try bridge.show(PresenterView(computer: 4), on: devbox)
+        let number = bridge.view.host
+        let failure = RavineError.failed(.invalidInput, message: "not shown")
+        bridge.beforeShow = { () throws(RavineError) in throw failure }
+        #expect(throws: failure) { try bridge.follow(devbox, otherwise) }
+        #expect(try bridge.handle.fleet().hosts.filter(\.isFollowed).map(\.index) == [0, number])
+        #expect(bridge.shownHost == devbox && bridge.view.host == number)
+
+        // Asked for again, it is reached so.
+        bridge.beforeShow = nil
+        try bridge.follow(devbox, otherwise)
+        #expect(bridge.shownHost == devbox && bridge.view.host != number && bridge.view.computer == 4)
+        #expect(try bridge.handle.fleet().hosts.filter(\.isFollowed).map(\.index) == [0, bridge.view.host])
+        try await bridge.close()
+    }
+
+    /// Why one thing could not be read stands until that one is read, whatever else is read meanwhile.
+    @Test func aReadThatFailedIsSaidUntilItIsReadAgain() async throws {
+        let far = HostID.remote("far")
+        let bridge = try PresenterBridge(hosts: [
+            (far, .server(name: String(repeating: "n", count: 100_000), SSHEndpoint(sshTarget: "-refused"))),
+        ])
+        var saidAt: [PresenterTopics: Int32?] = [:]
+        bridge.readObserver = { [unowned bridge] topic in if saidAt[topic] == nil { saidAt[topic] = .some(bridge.readError?.code?.rawCode) } }
+        // The fleet alone is longer than that, and moved on together with the jobs.
+        bridge.handle.bufferMax = 70_000
+        _ = try bridge.handle.act("local", .members(["op": .string("hosts_read"), "args": .members(["data_dir": .string("/nonexistent/ravine-bridge")])]))
+        try await waitUntil("both are read") { saidAt[.fleet] != nil && saidAt[.actions] != nil }
+        #expect(saidAt[.fleet] == .some(1012) && saidAt[.actions] == .some(1012))
+        #expect(bridge.fleet.hosts.isEmpty)
+
+        bridge.handle.bufferMax = PresenterHandle.bufferMax
+        try bridge.reconnect()
+        try await waitUntil("the fleet is read") { !bridge.fleet.hosts.isEmpty }
+        #expect(bridge.readError == nil)
+        try await bridge.close()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -318,6 +440,37 @@ import Testing
         #expect(try without.presenter() == nil)
     }
 
+    /// A presenter that is closed follows nobody, which is nothing to say of a server: the one made in its place
+    /// follows it, and what was said of the one before goes with that one.
+    @Test func theFleetSaysNothingOfAPresenterThatIsClosed() async throws {
+        let engine = FakeEngine()
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: engine), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) }, cliLinkReader: FleetHarness.noCliLink,
+            presenterFactory: { servers throws(RavineError) in
+                try PresenterBridge(
+                    hosts: [(.local, .local(dataDirectory: "/nonexistent/ravine-bridge"))]
+                        + servers.map { ($0.id, .server(name: $0.name, SSHEndpoint(sshTarget: "-refused"))) })
+            })
+        let first = try #require(try fleet.presenter())
+        try await first.close()
+        try await fleet.addHost(HostEntry(name: "devbox", sshTarget: "me@devbox"))
+        #expect(fleet.presenterErrors.isEmpty)
+        let second = try #require(try fleet.presenter())
+        #expect(second !== first && second.hosts == [.local, .remote("devbox")])
+
+        // One that fails while it is open is said, until another takes its place.
+        try await second.handle.close()
+        try await fleet.addHost(HostEntry(name: "far", sshTarget: "me@far"))
+        #expect(fleet.presenterErrors.keys.sorted() == [.remote("far")])
+        try await second.close()
+        let third = try #require(try fleet.presenter())
+        #expect(third.hosts == [.local, .remote("devbox"), .remote("far")])
+        #expect(fleet.presenterErrors.isEmpty)
+        await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+    }
+
     // -----------------------------------------------------------------------------------------
     // Quitting
     // -----------------------------------------------------------------------------------------
@@ -363,6 +516,18 @@ import Testing
         try await kept.close()
     }
 
+    /// An engine that answers no more is waited for until the time is over, and that is what is said.
+    @Test func aQuitSaysThatTheTimeIsOver() async throws {
+        try await Engines.run(["": .local]) { on in
+            _ = try await on.done(.setUpComputer(name: "runs", networkMode: .limited))
+            _ = try await on.done(.start(computer: 1))
+            on.engines[""]?.pause()
+            defer { on.engines[""]?.goOn() }
+            #expect(await on.bridge.close(carryingOut: .stopComputersAndQuit, within: .milliseconds(300))
+                == .failed("Timed out waiting for every computer to stop."))
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Against engines, on their sockets
     // -----------------------------------------------------------------------------------------
@@ -403,6 +568,30 @@ import Testing
             try on.start("devbox")
             try await waitUntil("it is followed again") { bridge.host(devbox)?.connectionState == .live }
             #expect(bridge.readError == nil)
+        }
+    }
+
+    /// Once the last host is let go of, nothing of it is shown, nor read again as its connection ends; one followed
+    /// after it can be shown.
+    @Test func nothingIsShownOnceTheLastHostIsLetGoOf() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            _ = try await on.done(.setUpComputer(name: "last", networkMode: .limited))
+            #expect(bridge.projection != nil && bridge.activity != .none && bridge.actions != ActionStates())
+            try bridge.unfollow(.local)
+            @MainActor func isNothingShown() -> Bool {
+                bridge.projection == nil && bridge.activity == .none && bridge.actions == ActionStates() && bridge.readError == nil
+            }
+            #expect(isNothingShown())
+            #expect(bridge.hosts.isEmpty && bridge.shownHost == nil && bridge.host(.local) == nil)
+            try await waitUntil("its connection ended") { bridge.fleet.hosts.first?.isFollowed == false }
+            // A job has the actions read again, and the state is as the presenter kept it.
+            _ = try await bridge.local("hosts_read", ["data_dir": .string("/nonexistent/ravine-bridge")], as: HostsList.self)
+            #expect(isNothingShown())
+
+            try bridge.follow(.local, .local(dataDirectory: on.folders[""]!.data))
+            try bridge.show(PresenterView(), on: .local)
+            try await waitUntil("it is shown again") { bridge.projection?.computers.map(\.name) == ["last"] }
         }
     }
 

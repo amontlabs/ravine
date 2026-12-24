@@ -36,7 +36,8 @@ public final class PresenterBridge {
     /// The number of the host it shows. Every read of that host touches this and not `view`, which is another with
     /// each line looked at: no view is drawn again for that alone.
     private var shown: UInt32 = 0
-    /// Why the last read of the four above failed: what they hold is what was read before it.
+    /// Why the last read of one of the four above failed: what that one holds is what was read before. It stands until
+    /// that one is read again.
     public private(set) var readError: RavineError?
     public private(set) var isClosed = false
 
@@ -48,20 +49,29 @@ public final class PresenterBridge {
     @ObservationIgnored let handle: PresenterHandle
     /// The number the presenter gave each host followed, and how it is reached. One followed again has another.
     private var followed: [HostID: (number: UInt32, config: PresenterHostConfig)]
+    /// What `readError` is of: each topic whose last read failed.
+    @ObservationIgnored private var readErrors: [PresenterTopics: RavineError] = [:]
     /// Who waits for a job, by its number: each looks whether it is over, and is let go of once it is.
     @ObservationIgnored private var waiting: [UInt64: (_ closed: Bool) -> Bool] = [:]
     /// Told of each topic as it is read again, for the tests of what is read.
     @ObservationIgnored var readObserver: ((PresenterTopics) -> Void)?
+    /// Called as another view is about to be shown, for the tests of one that cannot be.
+    @ObservationIgnored var beforeShow: (() throws(RavineError) -> Void)?
 
     // -----------------------------------------------------------------------------------------
     // The hosts
     // -----------------------------------------------------------------------------------------
 
-    /// Follows `hosts` from now on, each by its own connection.
+    /// Follows `hosts` from now on, each by its own connection: one listed twice by one, as it is listed first.
     public init(hosts: [(id: HostID, config: PresenterHostConfig)]) throws(RavineError) {
-        handle = try PresenterHandle.open(hosts: hosts.map(\.config))
-        followed = Dictionary(
-            hosts.enumerated().map { ($0.element.id, (UInt32($0.offset), $0.element.config)) }, uniquingKeysWith: { first, _ in first })
+        var followed: [HostID: (number: UInt32, config: PresenterHostConfig)] = [:]
+        var configs: [PresenterHostConfig] = []
+        for host in hosts where followed[host.id] == nil {
+            followed[host.id] = (UInt32(configs.count), host.config)
+            configs.append(host.config)
+        }
+        handle = try PresenterHandle.open(hosts: configs)
+        self.followed = followed
         try handle.watch(on: .main) { [weak self] versions in
             MainActor.assumeIsolated { self?.refresh(versions) }
         }
@@ -73,25 +83,40 @@ public final class PresenterBridge {
     }
 
     /// Follows one more, or reaches one followed by `config` from now on, on a new connection. Nothing is done for
-    /// one reached so already.
+    /// one reached so already. One that is shown and cannot be shown on the new connection is followed as before.
     public func follow(_ id: HostID, _ config: PresenterHostConfig) throws(RavineError) {
+        try checkOpen()
         let before = followed[id]
         guard before?.config != config else { return }
         guard case .queued(let number) = try handle.act("follow_host", config.json) else { return }
         followed[id] = (UInt32(number), config)
         guard let before else { return }
         // What is shown of it is shown on.
-        if before.number == shown { try show(view, on: id) }
+        if before.number == shown {
+            do throws(RavineError) { try show(view, on: id) } catch {
+                followed[id] = before
+                _ = try? handle.act(host: UInt32(number), "unfollow_host")
+                throw error
+            }
+        }
         _ = try handle.act(host: before.number, "unfollow_host")
     }
 
-    /// Lets go of a host, and of all that was read of it. A window that showed it shows nothing.
+    /// Lets go of a host, and of all that was read of it. A window that showed it shows the first of the
+    /// others, with no computer looked at, or nothing with none left. One that could not be let go of is followed still.
     public func unfollow(_ id: HostID) throws(RavineError) {
-        guard let before = followed.removeValue(forKey: id) else { return }
-        if before.number == shown {
-            try apply(PresenterView(host: followed.values.map(\.number).min() ?? 0, pollsFleet: view.pollsFleet))
-        }
+        try checkOpen()
+        guard let before = followed[id] else { return }
         _ = try handle.act(host: before.number, "unfollow_host")
+        followed[id] = nil
+        guard before.number == shown else { return }
+        // The presenter keeps what it last read of a host it let go of.
+        clearShown()
+        try apply(PresenterView(host: followed.values.map(\.number).min() ?? 0, pollsFleet: view.pollsFleet))
+    }
+
+    private func checkOpen() throws(RavineError) {
+        guard !isClosed else { throw .failed(.handleClosed, message: "the presenter is closed") }
     }
 
     public var hosts: [HostID] { followed.keys.sorted() }
@@ -103,6 +128,13 @@ public final class PresenterBridge {
     public func host(_ id: HostID) -> PresenterHost? { followed[id].flatMap { said(of: $0.number) } }
 
     private func said(of number: UInt32) -> PresenterHost? { fleet.hosts.first { $0.index == number } }
+
+    /// The computers of `id` as the presenter has them now, which may be shown only later.
+    func computersNow(of id: HostID) -> [PresenterComputer] {
+        guard let number = followed[id]?.number else { return [] }
+        let now = (try? handle.fleet()) ?? fleet
+        return now.hosts.first { $0.index == number }?.computers ?? []
+    }
 
     /// The number of `id`, or of the host shown.
     private func number(_ id: HostID?) throws(RavineError) -> UInt32 {
@@ -140,11 +172,13 @@ public final class PresenterBridge {
     }
 
     private func readState() {
+        guard shownHost != nil else { return }
         let host = shown
         take(.projection, \.projection) { (h) throws(RavineError) in try h.projection(host: host) }
     }
 
     private func readActions() {
+        guard shownHost != nil else { return }
         let host = shown
         let before = activity
         take(.actions, \.activity) { (h) throws(RavineError) in try h.actions(host: host) }
@@ -159,11 +193,27 @@ public final class PresenterBridge {
         do throws(RavineError) {
             let next = try read(handle)
             if self[keyPath: path] != next { self[keyPath: path] = next }
-            if readError != nil { readError = nil }
+            readErrors[topic] = nil
         } catch {
-            readError = error
+            readErrors[topic] = error
         }
+        sayReadError()
         readObserver?(topic)
+    }
+
+    private func sayReadError() {
+        let first = readErrors[.fleet] ?? readErrors[.projection] ?? readErrors[.actions]
+        if readError != first { readError = first }
+    }
+
+    /// Nothing is shown of any host.
+    private func clearShown() {
+        projection = nil
+        actions = ActionStates()
+        activity = .none
+        readErrors[.projection] = nil
+        readErrors[.actions] = nil
+        sayReadError()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -173,37 +223,45 @@ public final class PresenterBridge {
     /// Says what the window shows from now on, of `host`, or of the one shown: all of it is read, and kept up to
     /// date while it is shown. Said again, the same is nothing new.
     public func show(_ next: PresenterView, on host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
         var next = next
         next.host = try number(host)
         if next != view { try apply(next) }
     }
 
     private func apply(_ next: PresenterView) throws(RavineError) {
+        try beforeShow?()
         try handle.show(next)
         view = next
         guard next.host != shown else { return }
         shown = next.host
         // Nothing of the host shown before is shown for this one, whose own may not have moved on.
-        projection = nil
-        actions = ActionStates()
-        activity = .none
+        clearShown()
         readState()
         readActions()
     }
 
     /// Has so many more of the older lines of the record shown read.
     public func readOlder(lines: UInt32) throws(RavineError) {
+        try checkOpen()
         _ = try handle.act(host: shown, "read_older", .members(["lines": .uint(UInt64(lines))]))
     }
 
     /// Has what is shown of `host` read again.
-    public func readAgain(_ host: HostID? = nil) throws(RavineError) { _ = try handle.act(host: number(host), "read_again") }
+    public func readAgain(_ host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: number(host), "read_again")
+    }
 
     /// Connects to `host` again now, without waiting for the next try.
-    public func reconnect(_ host: HostID? = nil) throws(RavineError) { _ = try handle.act(host: number(host), "reconnect") }
+    public func reconnect(_ host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: number(host), "reconnect")
+    }
 
     /// Puts away a copy that ended.
     public func dismissImport(computer: UInt64, on host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
         _ = try handle.act(host: number(host), "dismiss_import", .members(["computer": .uint(computer)]))
     }
 
@@ -339,6 +397,8 @@ public final class PresenterBridge {
     private func answer<Answer: Decodable & Sendable>(
         _ kind: String, _ data: JSONValue, _ host: HostID?, as type: Answer.Type
     ) async throws(RavineError) -> PresenterJobAnswer<Answer> {
+        // Nobody is told of a job once `close` told whoever waited.
+        try checkOpen()
         let of = try number(host)
         let seen = history(of)
         // Only a job of this Mac is of no engine, and so of no history.
@@ -458,8 +518,11 @@ public final class PresenterBridge {
     /// presenter is closed whatever it says, and a second close waits for the first and ends as it did.
     public func close(quitMode: PresenterQuitMode = .detach, timeoutMs: UInt32 = 1_000) async throws(RavineError) {
         isClosed = true
+        // The presenter takes nothing more before this first waits: a job queued after `settleJobs` would be waited for
+        // for ever.
+        handle.beginClose(quitMode: quitMode, timeoutMs: timeoutMs)
         settleJobs(closed: true)
-        try await handle.close(quitMode: quitMode, timeoutMs: timeoutMs)
+        try await handle.close()
     }
 
     /// The failure `code` names; nil for none.

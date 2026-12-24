@@ -27,6 +27,9 @@ import Testing
 
     static func json(_ text: String) -> Data { Data(text.utf8) }
 
+    /// `RAVINE_BUFFER_TOO_SMALL`, which the app has no word for.
+    static let bufferTooSmall: Int32 = 1012
+
     // -----------------------------------------------------------------------------------------
     // Opening, and what no engine is needed for
     // -----------------------------------------------------------------------------------------
@@ -136,10 +139,63 @@ import Testing
             let query = PresenterQuery.fleet.json.json()
             #expect(try p.read(queryJSON: query) { holdsMark($0) })
             #expect(p.withReadBuffer { !$0.isEmpty && $0.allSatisfy { $0 == 0 } })
-            #expect(PresenterHandleTests.code {
-                try p.read(queryJSON: query) { (bytes) throws(RavineError) in throw .decodingFailed("\(bytes.count > 0)") }
-            } == nil)
-            #expect(p.withReadBuffer { $0.allSatisfy { $0 == 0 } })
+            #expect(throws: RavineError.decodingFailed("it held the mark: true")) {
+                try p.read(queryJSON: query) { (bytes) throws(RavineError) in throw .decodingFailed("it held the mark: \(holdsMark(bytes))") }
+            }
+            #expect(p.withReadBuffer { !$0.isEmpty && $0.allSatisfy { $0 == 0 } })
+            try await p.close()
+        }
+
+        /// Nor does one that failed, whatever the library had written by then.
+        @Test func aReadThatFailedLeavesNothingInItsMemory() async throws {
+            let p = try PresenterHandleTests.alone()
+            _ = try p.fleet()
+            for (code, length) in [(2, 0), (PresenterHandleTests.bufferTooSmall, Int.max)] as [(Int32, Int)] {
+                var held = 0
+                let thrown = PresenterHandleTests.code {
+                    try p.read(asking: { memory, said in
+                        memory.initializeMemory(as: UInt8.self, repeating: 0xAA)
+                        held = memory.count
+                        said = length
+                        return code
+                    }) { _ in _ = Issue.record("a failure was read") }
+                }
+                #expect(thrown?.rawCode == code && held > 0)
+                #expect(p.withReadBuffer { $0.count == held && $0.allSatisfy { $0 == 0 } }, "code \(code)")
+            }
+            try await p.close()
+        }
+
+        /// Its memory is never more than its limit, also where that is no power of two, or less than the first memory
+        /// taken.
+        @Test func aReadTakesNoMemoryPastItsLimit() async throws {
+            for (limit, length) in [(300_001, 270_000), (300_001, 300_001), (5_000, 4_000)] {
+                let p = try PresenterHandleTests.alone(name: String(repeating: "n", count: length - 1_000))
+                p.bufferMax = limit
+                #expect(try p.fleet().hosts.count == 1)
+                #expect(p.withReadBuffer(\.count) <= limit, "\(length) of \(limit)")
+                try await p.close()
+            }
+        }
+
+        /// An answer said to have no room in memory it does have room in is a failure, and not asked for again and
+        /// again; one that is longer each time is, until the limit.
+        @Test func aReadEndsWhateverTheLibrarySays() async throws {
+            let p = try PresenterHandleTests.alone()
+            for grows in [false, true] {
+                var asked = 0
+                let thrown = PresenterHandleTests.code {
+                    try p.read(asking: { memory, length in
+                        asked += 1
+                        length = grows ? memory.count + 1 : memory.count
+                        return asked > 100 ? 2 : PresenterHandleTests.bufferTooSmall
+                    }) { _ in _ = Issue.record("a failure was read") }
+                }
+                #expect(thrown?.rawCode == PresenterHandleTests.bufferTooSmall)
+                #expect(asked == 1 || grows && asked < 20, "asked \(asked) times")
+                #expect(p.withReadBuffer(\.count) <= PresenterHandle.bufferMax)
+            }
+            #expect(try p.fleet().hosts.count == 1)
             try await p.close()
         }
 
@@ -171,10 +227,10 @@ import Testing
             #expect(PresenterHandleTests.code { _ = try p.feedMeta(host: 0, computer: 1) } == .unknownComputer)
             #expect(PresenterHandleTests.code { _ = try p.stratumCounts(host: 0, computer: 1, nowNs: 0) } == .unknownComputer)
             #expect(PresenterHandleTests.code { _ = try p.receiptAperture(host: 0, computer: 1, from: 0, to: 2) } == .unknownComputer)
-            for capacity in [-1, 0, 8] {
+            for (capacity, code) in [(-1, RavineErrorCode.invalidArgument), (0, .unknownComputer), (8, .unknownComputer)] {
                 #expect(PresenterHandleTests.code {
                     _ = try p.grainProject(request: PresenterGrainRequest(computer: 1, fromNs: 0, toNs: 1), capacity: capacity)
-                } == .unknownComputer)
+                } == code, "\(capacity)")
             }
             try await p.close()
         }
@@ -258,7 +314,11 @@ import Testing
                 let p = try PresenterHandleTests.alone()
                 let watchedAtClose = Mutex<[Bool]>([])
                 let isOver = Atomic<Bool>(false)
-                p.beforeClose = { isWatched in watchedAtClose.withLock { $0.append(isWatched) } }
+                p.beforeClose = { isWatched in
+                    watchedAtClose.withLock { $0.append(isWatched) }
+                    // The descriptor goes right after this: no wake may come from here on.
+                    isOver.store(true, ordering: .releasing)
+                }
                 try p.watch(on: DispatchQueue(label: "wakes")) { _ in
                     let isLate = isOver.load(ordering: .acquiring)
                     #expect(!isLate, "a wake after the close")
@@ -267,7 +327,6 @@ import Testing
                 }
                 if round.isMultiple(of: 2) { try await Task.sleep(for: .microseconds(200)) }
                 try await p.close()
-                isOver.store(true, ordering: .releasing)
                 #expect(watchedAtClose.withLock { $0 } == [false])
             }
         }
@@ -546,6 +605,9 @@ import Testing
                 #expect(!columns.filter(\.isDenied).isEmpty && !columns.filter(\.isControl).isEmpty)
                 #expect(columns.filter(\.isGap).isEmpty && columns.filter(\.isUnreadable).isEmpty)
                 #expect(try p.grainProject(request: PresenterGrainRequest(computer: main, fromNs: began, toNs: now), capacity: 0).isEmpty)
+                #expect(PresenterHandleTests.code {
+                    _ = try p.grainProject(request: PresenterGrainRequest(computer: main, fromNs: began, toNs: now), capacity: -1)
+                } == .invalidArgument)
 
                 // The receipt that ends at the one checkpoint there is, from the one before: from nothing.
                 try await on.until("the receipt is cut") { (try? p.receiptAperture(host: 0, computer: main, from: 0, to: cp)) != nil }
