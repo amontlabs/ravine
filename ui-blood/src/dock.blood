@@ -1,0 +1,561 @@
+/// The 360 point dock at the window's right, under the spine: a computer's boundary, or the secrets of its host.
+///
+/// What is typed and ticked in a dock's forms is the caller's, in `Drafts`: a dock draws it, and sends each
+/// change of it as an `Event`. A row sends what it names and no text: `Event.msgs` makes it the messages the
+/// window's state takes, from the data it was drawn from. Lengths are in points.
+namespace ravine.dock
+
+/// A program of this Mac that a computer may reach: its port, the label given to it, and how many rules decide
+/// its calls, which all pass when `all_calls`.
+pub struct Service { pub port: u16, pub name: str, pub rules: u32, pub all_calls: bool = false }
+
+/// A service an extension asks for. Granting it is a step of its own.
+pub struct Preset { pub port: u16, pub name: str }
+
+/// An extension as the computer shown has it. `digest` is of what the person was shown, 64 hex digits.
+pub struct Extension { pub id: str, pub name: str, pub digest: str, pub is_enabled: bool }
+
+/// What is typed and ticked in the dock's forms. A secret's value is never here: the Mac's own field holds it,
+/// in the room `secret_slot` gives.
+pub struct Drafts {
+    /// The host to allow, and the port to open.
+    pub host: str = ""
+    pub port: str = ""
+    /// The secret to add: its name and the hosts it may go to, separated by commas.
+    pub secret_name: str = ""
+    pub secret_hosts: str = ""
+    /// The secret picked to attach, the name the computer reads it as, and what attaching may do beside: nothing
+    /// until ticked.
+    pub attach: Option<u64> = .None
+    pub env_var: str = ""
+    pub allows_hosts: bool = false
+    pub reads_hosts: bool = false
+}
+
+/// What a dock reads, none of it its own. `ports`, `secrets`, `attachments` and `actions` are of the engine of
+/// `host`; the boundary lists what is of `computer`.
+pub struct DockData {
+    pub host: u32
+    /// The computer whose boundary is shown, as its engine has it. None in Overview.
+    pub computer: Option<view ravine.presenter.ComputerRow>
+    /// The hosts its record names as reached and as refused, once read.
+    pub hosts: Option<view ravine.presenter.HostLists>
+    pub ports: [ravine.presenter.PortRow]
+    pub services: [Service]
+    pub presets: [Preset]
+    pub secrets: [ravine.presenter.SecretSummary]
+    pub attachments: [ravine.presenter.AttachmentRow]
+    pub extensions: [Extension]
+    pub actions: view ravine.presenter.Actions
+    /// The server that keeps the secrets where its root can read them. Empty for the Keychain of this Mac.
+    pub root_reads_on: view str
+    pub drafts: view Drafts
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field { Host, Port, SecretName, SecretHosts, EnvVar }
+
+@derive(Copy, Eq, Show)
+pub enum Tick { AllowsHosts, ReadsHosts }
+
+/// Something to ask of the engine. A host and an extension are named by the `ui.key` of their text.
+@derive(Copy, Eq)
+pub enum Ask {
+    Mode(ravine.presenter.NetworkMode)
+    AskUnlisted(bool)
+    /// Allow the host typed, and open the port typed.
+    AllowTyped
+    OpenTyped
+    Allow(ui.Id)
+    Revoke(ui.Id)
+    Read { host: ui.Id, on: bool }
+    ClosePort(u64)
+    Preview(u16)
+    Grant(u16)
+    RevokeService(u16)
+    /// Attach the secret picked, as ticked.
+    Attach
+    Detach(u64)
+    /// Add the secret typed. Its value goes beside the action, from the Mac's field, and never through here.
+    AddSecret
+    DeleteSecret(u64)
+    Extension { id: ui.Id, on: bool }
+}
+
+pub enum Event {
+    /// A message the window's state takes as it is. One built in each frame owns no text.
+    State(ravine.state.Msg)
+    Text { field: Field, text: str }
+    Tick(Tick)
+    /// The secret to attach.
+    Pick(u64)
+    /// Copy the address of a port of this Mac.
+    CopyPort(u16)
+    /// `ask`, in the history `pin` was drawn in.
+    Ask { pin: ravine.chrome.Pin, ask: Ask }
+}
+
+/// What `e` asks of the window's state, read from the `data` it was drawn from: nothing for a change of a
+/// draft, for what a form cannot send yet, and for an action drawn in a history its host has left. Deleting a
+/// secret becomes a question, and a form that sent its request closes.
+pub fn Event.msgs(e: Event, s: ravine.state.State, data: DockData) -> Vec<ravine.state.Msg> {
+    match e {
+        .State(msg) => [msg.clone()]
+        .Text { .. } | .Tick(_) | .Pick(_) => []
+        .CopyPort(port) => [.Copy("localhost:$port")]
+        .Ask { pin, ask } => {
+            let .Some(do) = ask.to_do(data) else { return [] }
+            let .Some(action) = pin.action(s, data.host, move do) else { return [] }
+            match ask {
+                .DeleteSecret(secret) => {
+                    let name = [row.name.clone() for row in data.secrets if row.id == secret]
+                    [.Confirm(.Some(ravine.state.Confirm { title: "Delete ${std.text.join(name, "")}?", action }))]
+                }
+                .AllowTyped | .OpenTyped | .Attach | .AddSecret => [.Act(action), .Form(.None)]
+                .Mode(_) | .AskUnlisted(_) | .Allow(_) | .Revoke(_) | .Read { .. } | .ClosePort(_) | .Preview(_)
+                | .Grant(_) | .RevokeService(_) | .Detach(_) | .Extension { .. } => [.Act(action)]
+            }
+        }
+    }
+}
+
+/// Takes a change of what is typed or ticked, and empties a form whose request was sent. Call it after
+/// `Event.msgs`, which reads the drafts as they were drawn.
+pub fn Drafts.apply(mut d: Drafts, move e: Event) {
+    match move e {
+        .Text { field, text } => match field {
+            .Host => d.host = text
+            .Port => d.port = text
+            .SecretName => d.secret_name = text
+            .SecretHosts => d.secret_hosts = text
+            .EnvVar => d.env_var = text
+        }
+        .Tick(.AllowsHosts) => d.allows_hosts = !d.allows_hosts
+        .Tick(.ReadsHosts) => d.reads_hosts = !d.reads_hosts
+        .Pick(secret) => d.attach = .Some(secret)
+        .Ask { ask: .AllowTyped, .. } => d.host = ""
+        .Ask { ask: .OpenTyped, .. } => d.port = ""
+        .Ask { ask: .AddSecret, .. } => d = Drafts { secret_name: "", secret_hosts: "", ..move d }
+        .Ask { ask: .Attach, .. } => d = Drafts { attach: .None, env_var: "", allows_hosts: false, reads_hosts: false, ..move d }
+        .Ask { .. } | .State(_) | .CopyPort(_) => {}
+    }
+}
+
+/// The port typed, when it is one a computer may have opened: 1024 to 65535.
+priv fn typed_port(d: Drafts) -> Option<u16> {
+    let port = std.num.parse_u64(d.port) ?? 0
+    if port >= 1024 && port <= 65535 { .Some(port.to_u16()) } else { .None }
+}
+
+/// The text among `names` whose key is `id`.
+priv fn named(names: [str], id: ui.Id) -> Option<str> {
+    for name in names { if ui.key(name) == id { return .Some(name.clone()) } }
+    .None
+}
+
+/// What `ask` asks of the engine, or nothing while what it names is not there.
+priv fn Ask.to_do(ask: Ask, data: DockData) -> Option<ravine.presenter.Do> {
+    let d = data.drafts
+    match ask {
+        .AddSecret => {
+            let hosts = [host.trim() for host in d.secret_hosts.split(",") if !host.trim().is_empty()]
+            if d.secret_name.trim().is_empty() { return .None }
+            return .Some(.Call(.Secrets(.Add(ravine.presenter.SecretAdd { name: d.secret_name.trim(), allowed_hosts: hosts }))))
+        }
+        .DeleteSecret(secret) => return .Some(.Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret }))))
+        _ => {}
+    }
+    let c = data.computer?
+    let computer = c.id
+    let network: ravine.presenter.NetworkCall = match ask {
+        .Mode(mode) => {
+            if mode == c.network_mode || ravine.chrome.is_under_way(data.actions, .NetworkMode, computer, 0) { return .None }
+            .SetMode(ravine.presenter.SetMode { computer, mode })
+        }
+        .AskUnlisted(on) => .AskUnlisted(ravine.presenter.AskUnlisted { computer, on })
+        .AllowTyped => {
+            if d.host.trim().is_empty() { return .None }
+            .AllowHost(ravine.presenter.HostChange { computer, host: d.host.trim() })
+        }
+        .Allow(id) => .AllowHost(ravine.presenter.HostChange { computer, host: named(data.hosts?.denied, id)? })
+        .Revoke(id) => .RevokeHost(ravine.presenter.HostChange { computer, host: named(c.hosts, id)? })
+        .Read { host, on } => {
+            let change = ravine.presenter.HostChange { computer, host: named(c.hosts, host)? }
+            if on { .ReadHost(move change) } else { .UnreadHost(move change) }
+        }
+        .Grant(port) => {
+            let name = [preset.name.clone() for preset in data.presets if preset.port == port]
+            if name.is_empty() { return .None }
+            .GrantService(ravine.presenter.ServiceGrant { computer, port, name: name[0].clone() })
+        }
+        .RevokeService(port) => .RevokeService(ravine.presenter.ServiceRef { computer, port })
+        .OpenTyped => {
+            let open = ravine.presenter.PortOpen { computer, guest_port: typed_port(d)?, kind: .Forward }
+            return .Some(.Call(.Ports(.Open(open))))
+        }
+        .ClosePort(port) => return .Some(.Call(.Ports(.Close(ravine.presenter.PortRef { port }))))
+        .Preview(guest_port) => return .Some(.Preview(ravine.presenter.PreviewPort { computer, guest_port }))
+        .Attach => {
+            let secret = d.attach?
+            let env_var = if d.env_var.is_empty() { std.text.join([row.name.clone() for row in data.secrets if row.id == secret], "") } else { d.env_var.clone() }
+            return .Some(.Attach(ravine.presenter.AttachSecret {
+                secret, computer, env_var, allows_hosts: d.allows_hosts, reads_hosts: d.reads_hosts
+            }))
+        }
+        .Detach(secret) => return .Some(.Call(.Secrets(.Detach(ravine.presenter.Detachment { secret, computer }))))
+        .Extension { id, on } => {
+            for extension in data.extensions {
+                if ui.key(extension.id) != id { continue }
+                let install = ravine.presenter.ExtensionInstall { computer, id: extension.id.clone(), shown_digest: extension.digest.clone() }
+                let off = ravine.presenter.ExtensionOn { computer, id: extension.id.clone() }
+                return .Some(.Call(.Extensions(if on { .Enable(move install) } else { .Disable(move off) })))
+            }
+            return .None
+        }
+        .AddSecret | .DeleteSecret(_) => return .None
+    }
+    .Some(.Call(.Network(move network)))
+}
+
+// Parts of a dock
+
+priv const PAD: f32 = 12.0
+/// What a dock has across between its margins.
+priv const INNER: f32 = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD
+priv const HEAD: f32 = 40.0
+priv const CAPTION: f32 = 14.0
+priv const FIELD: f32 = 28.0
+priv const FORM_GAP: f32 = 8.0
+
+/// A caption over a recessed field that holds `value` and sends each change of it.
+@inline
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: ravine.parts.Look, send: |move str| -> Msg) {
+    let p = look.palette
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("caption", caption, .Fill, .Fixed(CAPTION), ravine.chrome.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+        let recess = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+            border: .Some(p.line_on_e0), color: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        })
+        v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD), style: recess }) { move text => send(move text) }
+    }
+}
+
+/// The heading of a part of the dock, with one key at its right when `key` is not empty.
+priv fn heading<Msg>(mut v: ui.View<Msg>, title: str, key: str, look: ravine.parts.Look, move msg: Msg) {
+    v.row("head", ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center }) { mut v =>
+        ravine.parts.small_caps_label(mut v, "title", title, look)
+        v.spacer("room", .Fill, .Fixed(0.0))
+        if !key.is_empty() { ravine.parts.optical_button(mut v, "key", key, .Raised, .Ready, move msg, look) }
+    }
+}
+
+/// A row of the dock: one line with keys at its right.
+priv fn line() -> ui.Box { ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), gap: 6.0, align: .Center } }
+
+/// A part of the dock, over a hairline.
+priv fn part() -> ui.Box { ui.Box { gap: 6.0, pad: ui.Insets.all(PAD) } }
+
+priv fn frame<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> ui.Box {
+    ui.Box { w: .Fixed(ravine.theme.LAYOUT_DOCK_WIDTH), h: .Fill, style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }
+}
+
+/// A switch as the engine holds it, beside what was asked while `is_busy`.
+priv fn setting(is_on: bool, is_busy: bool) -> ravine.parts.Setting { ravine.parts.Setting { done: is_on, sent: is_on != is_busy } }
+
+priv fn key_state(is_ready: bool) -> ravine.parts.ButtonState { if is_ready { .Ready } else { .Disabled } }
+
+/// Whether an action on the thing `name` of `computer` is under way.
+priv fn is_named_under_way(actions: ravine.presenter.Actions, what: ravine.presenter.KeyWhat, computer: u64, name: str) -> bool {
+    actions.under_way.any { a => a.key.what == what && a.key.computer == computer && a.key.name == name }
+}
+
+// Boundary
+
+/// A computer's boundary: its network mode and the hosts it may reach, its ports, the services of this Mac it
+/// was granted, its secrets and its extensions. A knob stands where the engine has it, and a dashed one where it
+/// was asked to go. Nothing in Overview.
+pub fn draw_boundary_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let .Some(c) = data.computer else { return }
+    let pin = ravine.chrome.Pin.of(s, data.host)
+    v.scroll("boundary", frame(mut v, look)) { mut v =>
+        draw_hosts(mut v, s, data, c, pin, look, send)
+        ravine.chrome.hairline(mut v, "ports-edge", look.palette.line)
+        draw_ports(mut v, s, data, c, pin, look, send)
+        ravine.chrome.hairline(mut v, "services-edge", look.palette.line)
+        draw_services(mut v, data, pin, look, send)
+        ravine.chrome.hairline(mut v, "secrets-edge", look.palette.line)
+        draw_attached(mut v, s, data, c, pin, look, send)
+        ravine.chrome.hairline(mut v, "extensions-edge", look.palette.line)
+        draw_extensions(mut v, data, c, pin, look, send)
+    }
+}
+
+priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    v.col("hosts", part()) { mut v =>
+        heading(mut v, ravine.copy.HOSTS_TITLE, ravine.copy.HOSTS_ALLOW_HOST, look, send(.State(.Form(.Some(.AllowHost)))))
+        let is_changing = ravine.chrome.is_under_way(data.actions, .NetworkMode, c.id, 0)
+        v.row("mode", ui.Box { gap: 6.0 }) { mut v =>
+            for (mode, label, sent) in [
+                (ravine.presenter.NetworkMode.Closed, "Closed", "\"mode\":\"closed\""), (.Limited, "Limited", "\"mode\":\"limited\""),
+                (.Open, "Open", "\"mode\":\"open\""),
+            ] {
+                let is_asked = data.actions.under_way.any { a => a.key.what == .NetworkMode && a.key.computer == c.id && a.call.contains(sent) }
+                let state: ravine.parts.ButtonState = if is_asked { .InFlight } else if is_changing && c.network_mode != mode { .Disabled } else { .Ready }
+                let tone: ravine.parts.ButtonTone = if c.network_mode == mode { .Primary } else { .Raised }
+                ravine.parts.optical_button(mut v, label, label, tone, state, send(.Ask { pin, ask: .Mode(mode) }), look)
+            }
+        }
+        if c.network_mode == .Limited {
+            let asks = setting(c.ask_unlisted, ravine.chrome.is_under_way(data.actions, .AskUnlisted, c.id, 0))
+            ravine.parts.optical_toggle(mut v, "asks", ravine.copy.ASKS_TOGGLE, ravine.copy.PROGRESS_ASK_UNLISTED, INNER, asks, send(.Ask { pin, ask: .AskUnlisted(!c.ask_unlisted) }), look)
+        }
+        if c.hosts.is_empty() {
+            v.text("none", if c.network_mode == .Limited { ravine.copy.HOSTS_EMPTY_LIMITED } else { ravine.copy.HOSTS_EMPTY }, quiet)
+        } else {
+            ravine.parts.small_caps_label(mut v, "read", ravine.copy.HOSTS_READ_COLUMN, look)
+        }
+        for i in 0..c.hosts.len() {
+            let host = c.hosts[i]
+            let is_read = c.read_hosts.contains(host)
+            let is_busy = is_named_under_way(data.actions, .Host, c.id, host)
+            let progress = if is_read { ravine.copy.PROGRESS_UNREAD } else { ravine.copy.PROGRESS_READ }
+            v.row_at("host", i, line()) { mut v =>
+                ravine.parts.optical_toggle(mut v, "read", host, progress, INNER - 80.0, setting(is_read, is_busy), send(.Ask { pin, ask: .Read { host: ui.key(host), on: !is_read } }), look)
+                v.spacer("room", .Fill, .Fixed(0.0))
+                ravine.parts.optical_button(mut v, "revoke", "Revoke", .Raised, key_state(!is_busy), send(.Ask { pin, ask: .Revoke(ui.key(host)) }), look)
+            }
+        }
+        for a in data.actions.under_way {
+            if a.key.what == .Host && a.key.computer == c.id && !c.hosts.contains(a.key.name) {
+                ravine.parts.ghost_row(mut v, "allowing", ravine.copy.PROGRESS_ALLOW, INNER, look)
+                break
+            }
+        }
+        if s.dock_form == .Some(.AllowHost) {
+            field(mut v, "host", ravine.copy.HOSTS_ALLOW_HOST, data.drafts.host, look) { move text => send(.Text { field: .Host, text }) }
+            v.row("allow", ui.Box { justify: .End }) { mut v =>
+                ravine.parts.optical_button(mut v, "key", ravine.copy.HOSTS_ALLOW, .Primary, key_state(!data.drafts.host.is_empty()), send(.Ask { pin, ask: .AllowTyped }), look)
+            }
+        }
+        if data.hosts is .Some(lists) {
+            for i in 0..lists.denied.len() {
+                let host = lists.denied[i]
+                if c.hosts.contains(host) { continue }
+                v.row_at("refused", i, line()) { mut v =>
+                    ravine.parts.optical_badge(mut v, "chip", ravine.copy.HOSTS_NOT_ALLOWED, .Damaged, look)
+                    v.text_box("name", host, .Fill, .Hug, quiet)
+                    ravine.parts.optical_button(mut v, "allow", ravine.copy.HOSTS_ALLOW, .Raised, .Ready, send(.Ask { pin, ask: .Allow(ui.key(host)) }), look)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ports<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let mono = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    v.col("ports", part()) { mut v =>
+        heading(mut v, ravine.copy.PORTS_TITLE, ravine.copy.PORTS_OPEN, look, send(.State(.Form(.Some(.ForwardPort)))))
+        let listed: u64 = 0
+        for port in data.ports {
+            if port.computer != c.id { continue }
+            listed += 1
+            if port.state != .Open {
+                let progress = if port.state == .Opening { ravine.copy.PROGRESS_OPEN_PORT } else { ravine.copy.PROGRESS_CLOSE_PORT }
+                v.row_at("moving", port.id, ui.Box {}) { mut v => ravine.parts.ghost_row(mut v, "ghost", progress, INNER, look) }
+                continue
+            }
+            v.row_at("port", port.id, line()) { mut v =>
+                v.text("guest", "${port.guest_port}", mono)
+                let kind = match port.kind {
+                    .Forward => ravine.copy.PORT_KINDS_FORWARD
+                    .OneshotCallback => ravine.copy.PORT_KINDS_ONESHOT_CALLBACK
+                    .Preview => ravine.copy.PORT_KINDS_PREVIEW
+                }
+                v.text_box("kind", kind, .Fill, .Hug, quiet)
+                if port.kind == .Forward {
+                    ravine.parts.optical_button(mut v, "preview", "Preview", .Raised, .Ready, send(.Ask { pin, ask: .Preview(port.guest_port) }), look)
+                }
+                ravine.parts.optical_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready, send(.CopyPort(port.host_port)), look)
+                ravine.parts.optical_button(mut v, "close", "Close", .Raised, .Ready, send(.Ask { pin, ask: .ClosePort(port.id) }), look)
+            }
+        }
+        if listed == 0 { v.text("none", ravine.copy.PORTS_NONE, quiet) }
+        if s.dock_form == .Some(.ForwardPort) {
+            field(mut v, "port", ravine.copy.PORTS_RANGE_PLACEHOLDER, data.drafts.port, look) { move text => send(.Text { field: .Port, text }) }
+            v.row("open", ui.Box { justify: .End }) { mut v =>
+                ravine.parts.optical_button(mut v, "key", ravine.copy.PORTS_OPEN, .Primary, key_state(typed_port(data.drafts) is .Some(_)), send(.Ask { pin, ask: .OpenTyped }), look)
+            }
+        }
+    }
+}
+
+priv fn draw_services<Msg>(mut v: ui.View<Msg>, data: DockData, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    v.col("services", part()) { mut v =>
+        ravine.parts.small_caps_label(mut v, "title", ravine.copy.HOSTS_SERVICE_TITLE, look)
+        if data.services.is_empty() && data.presets.is_empty() { v.text_box("none", ravine.copy.HOSTS_SERVICE_NONE, .Fill, .Hug, quiet) }
+        for service in data.services {
+            v.row_at("service", service.port.to_u64(), line()) { mut v =>
+                v.text("port", "${service.port}", ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+                v.text("name", service.name, name)
+                let rules = if service.all_calls { ravine.copy.HOSTS_SERVICE_ALL_CALLS } else if service.rules == 1 { ravine.copy.HOSTS_SERVICE_RULES_ONE } else { "${service.rules} rules" }
+                v.text_box("rules", rules, .Fill, .Hug, quiet)
+                ravine.parts.optical_button(mut v, "revoke", ravine.copy.HOSTS_SERVICE_REVOKE, .Raised, .Ready, send(.Ask { pin, ask: .RevokeService(service.port) }), look)
+            }
+        }
+        for preset in data.presets {
+            if (data.services.any { service => service.port == preset.port }) { continue }
+            v.row_at("preset", preset.port.to_u64(), line()) { mut v =>
+                ravine.parts.optical_badge(mut v, "chip", ravine.copy.PRESETS_PICK, .Quiet, look)
+                v.text("port", "${preset.port}", ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+                v.text_box("name", preset.name, .Fill, .Hug, name)
+                ravine.parts.optical_button(mut v, "grant", ravine.copy.HOSTS_SERVICE_GRANT, .Raised, .Ready, send(.Ask { pin, ask: .Grant(preset.port) }), look)
+            }
+        }
+    }
+}
+
+/// The secrets the computer has, and the form that attaches one: what attaching may do beside is off until ticked.
+priv fn draw_attached<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    v.col("attached", part()) { mut v =>
+        heading(mut v, ravine.copy.ONBOARDING_ROW_SECRETS, "Attach", look, send(.State(.Form(.Some(.AttachSecret)))))
+        for a in data.attachments {
+            if a.computer != c.id { continue }
+            if ravine.chrome.is_under_way(data.actions, .Attachment, c.id, a.secret) {
+                v.row_at("moving", a.secret, ui.Box {}) { mut v =>
+                    ravine.parts.ghost_row(mut v, "ghost", ravine.copy.PROGRESS_DETACH, INNER, look)
+                }
+                continue
+            }
+            v.row_at("secret", a.secret, line()) { mut v =>
+                v.text_box("name", a.env_var, .Fill, .Hug, ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+                ravine.parts.optical_button(mut v, "detach", "Detach", .Raised, .Ready, send(.Ask { pin, ask: .Detach(a.secret) }), look)
+            }
+        }
+        if s.dock_form == .Some(.AttachSecret) { draw_attach_form(mut v, data, c, pin, look, send) }
+    }
+}
+
+priv fn draw_attach_form<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let quiet = ravine.chrome.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let (allows, reads) = (data.drafts.allows_hosts, data.drafts.reads_hosts)
+    v.row("pick", ui.Box { gap: 6.0 }) { mut v =>
+        for secret in data.secrets {
+            if secret.attached_computers.contains(c.id) { continue }
+            let tone: ravine.parts.ButtonTone = if data.drafts.attach == .Some(secret.id) { .Primary } else { .Raised }
+            ravine.parts.optical_button(mut v, secret.name, secret.name, tone, .Ready, send(.Pick(secret.id)), look)
+        }
+    }
+    field(mut v, "env", ravine.copy.PRESETS_ENV_VAR, data.drafts.env_var, look) { move text => send(.Text { field: .EnvVar, text }) }
+    ravine.parts.optical_toggle(mut v, "allows", ravine.copy.HOSTS_ATTACH_ALLOW, "", INNER, setting(allows, false), send(.Tick(.AllowsHosts)), look)
+    v.text_box("allows-why", ravine.copy.HOSTS_ATTACH_ALLOW_WHY, .Fill, .Hug, quiet)
+    ravine.parts.optical_toggle(mut v, "reads", ravine.copy.HOSTS_ATTACH_READ, "", INNER, setting(reads, false), send(.Tick(.ReadsHosts)), look)
+    v.text_box("reads-why", ravine.copy.HOSTS_ATTACH_READ_WHY, .Fill, .Hug, quiet)
+    v.row("attach", ui.Box { justify: .End }) { mut v =>
+        ravine.parts.optical_button(mut v, "key", "Attach", .Primary, key_state(data.drafts.attach is .Some(_)), send(.Ask { pin, ask: .Attach }), look)
+    }
+}
+
+priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.chrome.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    v.col("extensions", part()) { mut v =>
+        heading(mut v, ravine.copy.EXTENSIONS_TITLE, ravine.copy.EXTENSIONS_OPEN_ALL, look, send(.State(.Toggle(.Extensions))))
+        if data.extensions.is_empty() {
+            v.text("none", ravine.copy.EXTENSIONS_EMPTY, ravine.chrome.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
+        }
+        for i in 0..data.extensions.len() {
+            let extension = data.extensions[i]
+            let is_busy = is_named_under_way(data.actions, .ExtensionOn, c.id, extension.id)
+            let progress = if extension.is_enabled { ravine.copy.PROGRESS_DISABLE } else { ravine.copy.PROGRESS_ENABLE }
+            let flip = Event.Ask { pin, ask: .Extension { id: ui.key(extension.id), on: !extension.is_enabled } }
+            v.row_ix(i, ui.Box {}) { mut v =>
+                ravine.parts.optical_toggle(mut v, "on", extension.name, progress, INNER, setting(extension.is_enabled, is_busy), send(move flip), look)
+            }
+        }
+    }
+}
+
+// Secrets
+
+/// Where the Mac's own field for a secret's value goes while the form that adds one is open, from the dock's top
+/// left: the form stands over the list, which scrolls under it, so the field stays where it is put.
+pub fn secret_slot(s: ravine.state.State) -> Option<ui.Rect> {
+    if !(s.dock is .Some(.Secrets { .. })) || s.dock_form != .Some(.AddSecret) { return .None }
+    .Some(ui.Rect.new(PAD, HEAD + 3.0 * (CAPTION + 2.0) + 2.0 * (FIELD + FORM_GAP), INNER, FIELD))
+}
+
+/// The secrets of the host: the form that adds one, held at the top, over the list of them all. Deleting one
+/// is asked again in its row. Returns `secret_slot`.
+pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, look: ravine.parts.Look, send: |move Event| -> Msg) -> Option<ui.Rect> {
+    let p = look.palette
+    let pin = ravine.chrome.Pin.of(s, data.host)
+    let is_adding = s.dock_form == .Some(.AddSecret)
+    v.col("secrets", frame(mut v, look)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            ravine.parts.small_caps_label(mut v, "title", ravine.copy.ONBOARDING_ROW_SECRETS, look)
+            v.spacer("room", .Fill, .Fixed(0.0))
+            if is_adding {
+                ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Form(.None))), look)
+            } else {
+                ravine.parts.optical_button(mut v, "add", "Add secret", .Raised, .Ready, send(.State(.Form(.Some(.AddSecret)))), look)
+            }
+        }
+        if is_adding {
+            v.col("form", ui.Box { gap: FORM_GAP, pad: ui.Insets { left: PAD, right: PAD, bottom: PAD } }) { mut v =>
+                field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.secret_name, look) { move text => send(.Text { field: .SecretName, text }) }
+                field(mut v, "hosts", ravine.copy.HOSTS_TITLE, data.drafts.secret_hosts, look) { move text => send(.Text { field: .SecretHosts, text }) }
+                v.col("value", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text_box("caption", "Value", .Fill, .Fixed(CAPTION), ravine.chrome.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+                    v.spacer("slot", .Fill, .Fixed(FIELD))
+                }
+                v.row("keys", ui.Box { justify: .End }) { mut v =>
+                    ravine.parts.optical_button(mut v, "add", "Add", .Primary, key_state(!data.drafts.secret_name.is_empty()), send(.Ask { pin, ask: .AddSecret }), look)
+                }
+            }
+        }
+        ravine.chrome.hairline(mut v, "edge", p.line)
+        let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+        if !data.root_reads_on.is_empty() {
+            v.row("root", ui.Box { gap: 4.0, pad: ui.Insets.xy(PAD, 8.0) }) { mut v =>
+                v.text("on", "Stored on", quiet)
+                v.text("host", data.root_reads_on, quiet)
+                v.text_box("why", "where root can read them.", .Fill, .Hug, quiet)
+            }
+        }
+        v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+            let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face)
+            if data.secrets.is_empty() { v.text("none", ravine.copy.HOSTS_EMPTY, quiet) }
+            for secret in data.secrets {
+                // A secret is of its host, not of a computer.
+                let is_leaving = data.actions.under_way.any { a => a.key.what == .Secret && a.key.id == secret.id }
+                v.row_at("secret", secret.id, ui.Box { h: .Fixed(HEAD), gap: 6.0, align: .Center }) { mut v =>
+                    v.text("name", secret.name, name)
+                    if secret.value_missing { ravine.parts.optical_badge(mut v, "missing", ravine.copy.EXTENSIONS_MISSING, .Damaged, look) }
+                    v.text_box("hosts", if secret.allowed_hosts.is_empty() { "" } else { secret.allowed_hosts[0] }, .Fill, .Hug, quiet)
+                    if delete_is_asked(s, secret.id) {
+                        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Confirm(.None))), look)
+                        ravine.parts.optical_button(mut v, "delete", "Delete", .Danger, .Ready, send(.State(.Confirmed)), look)
+                    } else if is_leaving {
+                        v.text("busy", ravine.copy.PROGRESS_DELETE_SECRET, quiet)
+                    } else {
+                        ravine.parts.optical_button(mut v, "delete", "Delete", .Raised, .Ready, send(.Ask { pin, ask: .DeleteSecret(secret.id) }), look)
+                    }
+                }
+            }
+        }
+    }
+    secret_slot(s)
+}
+
+/// Whether the question that waits is the deletion of this secret.
+priv fn delete_is_asked(s: ravine.state.State, secret: u64) -> bool {
+    let .Some(confirm) = s.confirm else { return false }
+    confirm.action.do is .Call(.Secrets(.Delete(of))) && of.secret == secret
+}
