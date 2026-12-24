@@ -409,8 +409,8 @@ extension RecordLine {
 }
 
 extension RecordLine {
-    /// The line `raw`, which `ravine_record_read` read as `row`; nil when `row` is of no line read.
-    fileprivate init?(raw: UnsafeRawBufferPointer, row: [String: JSONValue]) {
+    /// The line `raw`, which `ravine_record_read` or a presenter read as `row`; nil when `row` is of no line read.
+    init?(raw: UnsafeRawBufferPointer, row: [String: JSONValue]) {
         guard let timeNs = row["time_ns"]?.int64Value, var members = try? RavineJSON.object(raw) else { return nil }
         guard let v = members.removeValue(forKey: "v")?.int64Value, let seq = members.removeValue(forKey: "seq")?.uint64Value,
               let prev = members.removeValue(forKey: "prev")?.stringValue, let time = members.removeValue(forKey: "time")?.stringValue,
@@ -433,9 +433,6 @@ public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
     public static let formatVersion = 1
-    /// The newest version this build reads: version 2 adds sources inside the computer,
-    /// `{"inside":...}`, and only their lines are written in it.
-    public static let newestVersion = 2
 
     public let v: Int
     public let seq: UInt64

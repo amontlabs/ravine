@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import RavineTestSupport
 import Testing
 
 @testable import RavineAppCore

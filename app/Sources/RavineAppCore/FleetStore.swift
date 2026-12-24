@@ -294,6 +294,8 @@ public final class FleetStore {
         _ remoteDataDir: String?
     ) throws(RavineError) -> ServerUninstallResult
     public typealias BundleDirectoryProvider = @Sendable () -> URL?
+    /// Makes the presenter that follows this Mac's engine and `servers`.
+    public typealias PresenterFactory = @MainActor (_ servers: [HostEntry]) throws(RavineError) -> PresenterBridge
 
     private nonisolated static let linuxPayloadFiles = [
         "ravine",
@@ -328,6 +330,8 @@ public final class FleetStore {
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
+    /// Why the presenter follows a server of the fleet no more, or not yet.
+    public private(set) var presenterErrors: [HostID: RavineError] = [:]
     /// The servers one of whose computers has the name of a host in the person's own SSH settings, as the last
     /// sync said: which one it did not.
     private var serversWithNamesTaken: Set<HostID> = []
@@ -362,6 +366,10 @@ public final class FleetStore {
     private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
+    @ObservationIgnored private let presenterFactory: PresenterFactory?
+    /// The presenter, once something asked for it, and whether the app is done with it.
+    @ObservationIgnored private var openPresenter: PresenterBridge?
+    @ObservationIgnored private var isPresenterClosed = false
     @ObservationIgnored let registry: HostRegistry?
     /// Whether the servers of `hosts.json` were read. Until they are, that they could not be stays said.
     @ObservationIgnored private var registryLoaded = false
@@ -577,6 +585,7 @@ public final class FleetStore {
         bundleDirectoryProvider: BundleDirectoryProvider? = nil,
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
+        presenterFactory: PresenterFactory? = nil,
         recheckAfter: Duration = .seconds(60),
         syncAgainAfter: [Duration] = [.seconds(5), .seconds(10), .seconds(20), .seconds(40)],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
@@ -587,6 +596,7 @@ public final class FleetStore {
         self.registry = registry
         self.transportFactory = transportFactory
         self.storeFactory = storeFactory
+        self.presenterFactory = presenterFactory
         let resolvedData = dataDirectory ?? registry?.fileURL.deletingLastPathComponent().path
         let resolvedHome = Self.resolvedHomeDirectory()
         let resolvedUserSshConfig = userSshConfig
@@ -943,6 +953,10 @@ public final class FleetStore {
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
         slept[host] = nil
+        presenterErrors[host] = nil
+        do throws(RavineError) { try openPresenter?.unfollow(host) } catch {
+            // It is closed, and follows nothing.
+        }
         let store = remoteStores.removeValue(forKey: name)
         store?.connectionObserver = nil
         store?.projectionObserver = nil
@@ -997,6 +1011,44 @@ public final class FleetStore {
         if let seen = entry.lastSeenNs { lastSeenNs[entry.id] = seen }
         if let cached = entry.cachedPlatform { observedPlatforms[entry.id] = cached }
         observe(store, as: entry.id)
+        followInPresenter(entry)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The presenter
+    // -----------------------------------------------------------------------------------------
+
+    /// The one presenter of every host of the fleet, made the first time it is asked for, which follows from then
+    /// on the servers the fleet does. It has a connection of its own to each engine beside that of the host's
+    /// store, so nothing makes it before a view reads from it. Nil once the fleet let go of it, and for a fleet
+    /// made with none.
+    public func presenter() throws(RavineError) -> PresenterBridge? {
+        // One a quit closed is let go of when the person stayed after all.
+        if let openPresenter, !openPresenter.isClosed { return openPresenter }
+        guard !isPresenterClosed, let presenterFactory else { return nil }
+        let made = try presenterFactory(remoteHosts)
+        openPresenter = made
+        return made
+    }
+
+    /// Closes the presenter, if there is one, and makes no other until the fleet starts again. This Mac's engine is
+    /// left to whoever stops it.
+    public func closePresenter() async {
+        isPresenterClosed = true
+        guard let open = openPresenter else { return }
+        openPresenter = nil
+        do throws(RavineError) { try await open.close() } catch {
+            // It is closed whatever it says, and it was asked to stop no engine.
+        }
+    }
+
+    /// Has the presenter reach `entry` as it says, once there is one. Where it cannot, whoever looks for the host
+    /// there finds why.
+    private func followInPresenter(_ entry: HostEntry) {
+        do throws(RavineError) {
+            try openPresenter?.follow(entry.id, entry.presenterConfig)
+            if presenterErrors[entry.id] != nil { presenterErrors[entry.id] = nil }
+        } catch { presenterErrors[entry.id] = error }
     }
 
     private struct ComputerSyncKey: Equatable {
@@ -1842,6 +1894,7 @@ public final class FleetStore {
         if kept.remoteDataDir != remoteHosts[index].remoteDataDir { registryChanges += 1 }
         if kept != remoteHosts[index] { remoteHosts[index] = kept }
         transports[host.name]?.updateEndpoint(kept.endpoint)
+        followInPresenter(kept)
         guard let registry else { return }
         do throws(HostRegistryError) {
             let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
@@ -2006,6 +2059,7 @@ public final class FleetStore {
     public func start() {
         started = true
         remoteHostsStopped = false
+        isPresenterClosed = false
         local.start()
         for host in remoteHosts { remoteStores[host.name]?.start() }
     }

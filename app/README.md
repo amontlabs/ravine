@@ -9,7 +9,7 @@ and let an agent drive it.
 |---|---|
 | `Sources/CRavineClient` | The C interface to the engine's client library, `libravine_client.a` |
 | `Sources/RavineClient` | The Swift client that talks to the engine through that library |
-| `Sources/RavineAppCore` | The store, the view models and `AppTracer` |
+| `Sources/RavineAppCore` | The store, the view models, `PresenterBridge` over the library's presenter, and `AppTracer` |
 | `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
@@ -61,7 +61,8 @@ On a fresh checkout, `swift test` needs the engine's library first:
 app/Scripts/build-engine-lib.sh
 ```
 
-`RavineE2ETests` also needs the mock engine, `ravine-e2e-engine`:
+Its tests against an engine on a real socket, in every test target, also need the mock engine,
+`ravine-e2e-engine`:
 
 ```sh
 (cd engine && zig build e2e-engine --prefix ../app/.zig-out)

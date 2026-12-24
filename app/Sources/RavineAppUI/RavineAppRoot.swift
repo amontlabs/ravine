@@ -87,7 +87,8 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         self.fleet = FleetStore(
             local: store, registry: HostRegistry(dataDirectory: data),
             transportFactory: FleetStore.sshTransports,
-            dataDirectory: data)
+            dataDirectory: data,
+            presenterFactory: { servers throws(RavineError) in try PresenterBridge(dataDirectory: data, servers: servers) })
         self.quitSurface = QuitSurface()
         super.init()
     }

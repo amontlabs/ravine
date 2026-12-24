@@ -127,9 +127,7 @@ public struct ActiveComputersSummary: Equatable, Sendable {
             parts.append("Keep the engine running in the background or wait for it to finish before quitting Ravine.")
         }
         if !settingUp.isEmpty {
-            let setupNames = settingUp.map(\.name).joined(separator: ", ")
-            let verb = settingUp.count == 1 ? "is" : "are"
-            parts.append("\(setupNames) \(verb) still setting up and cannot be stopped until setup finishes.")
+            parts.append(StopAllWords.settingUp(settingUp.map(\.name)))
         }
         return parts.joined(separator: "\n\n")
     }
@@ -336,6 +334,55 @@ public enum StopAllOutcome: Equatable, Sendable {
     case failed(String)
 }
 
+/// Why computers could not all be stopped, whoever stops them.
+private enum StopAllWords {
+    static let lostConnection = "Lost connection to Ravine's engine."
+    static let otherHistory = "Ravine's engine switched to a different history while stopping computers."
+
+    static func settingUp(_ names: [String]) -> String {
+        "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") still setting up and cannot be stopped until setup finishes."
+    }
+}
+
+extension QuitPlan {
+    /// How a presenter closes to carry this out; nil while something is still to be asked. An engine out of reach
+    /// is waited for only to stop computers that may run: `stopAll` reaches for it until the time is over, where
+    /// `stopIdle` lets it be.
+    var presenterQuitMode: PresenterQuitMode? {
+        switch self {
+        case .quitUnconnected, .stopIdleEngineAndQuit: .stopIdle
+        case .keepRunningAndQuit: .detach
+        case .stopComputersAndQuit: .stopAll
+        case .prompt, .confirmStopping: nil
+        }
+    }
+}
+
+extension PresenterBridge {
+    /// Closes as `plan` says, and says what a stop came to, as `QuitStopCoordinator` does. The bridge is closed
+    /// whatever it says: a person who stays has the fleet open another. `cancelled`, with nothing closed, for a
+    /// plan that is still to be asked about.
+    public func close(carryingOut plan: QuitPlan, within limit: Duration) async -> StopAllOutcome {
+        guard let mode = plan.presenterQuitMode else { return .cancelled }
+        let settingUp = (host(.local)?.computers ?? []).filter { $0.state == .settingUp }.map(\.name)
+        let ms = limit.components.seconds * 1_000 + limit.components.attoseconds / 1_000_000_000_000_000
+        do throws(RavineError) {
+            try await close(quitMode: mode, timeoutMs: UInt32(clamping: ms))
+            return .allStopped
+        } catch {
+            let why = switch error.code {
+            case .engineUnreachable: UserText.notConnected
+            case .historyChanged: StopAllWords.otherHistory
+            case .outcomeUnknown: StopAllWords.lostConnection
+            case .operationUnderWay where !settingUp.isEmpty: StopAllWords.settingUp(settingUp)
+            case .operationUnderWay: "Timed out waiting for every computer to stop."
+            default: error.userMessage
+            }
+            return .failed(why)
+        }
+    }
+}
+
 /// Coordinates stopping every active computer through `RavineStore` during "Stop Computers and Quit".
 ///
 /// Reads live `store.projection` on each tick so computers started concurrently (e.g. by CLI) are
@@ -368,10 +415,10 @@ public enum QuitStopCoordinator {
         while true {
             if Task.isCancelled { return .cancelled }
             guard store.connectionState.isLive, let projection = store.projection else {
-                return .failed("Lost connection to Ravine's engine.")
+                return .failed(StopAllWords.lostConnection)
             }
             if projection.history != initialHistory {
-                return .failed("Ravine's engine switched to a different history while stopping computers.")
+                return .failed(StopAllWords.otherHistory)
             }
 
             // Inspect every stop action we submitted so any refusal, failure, or unknown outcome
@@ -397,9 +444,7 @@ public enum QuitStopCoordinator {
             }
 
             if !summary.settingUp.isEmpty {
-                let names = summary.settingUp.map(\.name).joined(separator: ", ")
-                let verb = summary.settingUp.count == 1 ? "is" : "are"
-                return .failed("\(names) \(verb) still setting up and cannot be stopped until setup finishes.")
+                return .failed(StopAllWords.settingUp(summary.settingUp.map(\.name)))
             }
 
             for computer in summary.stoppable
@@ -411,9 +456,9 @@ public enum QuitStopCoordinator {
                 case .notStarted(.alreadyUnderWay(let existingId)):
                     tracked[computer.id] = (computer, existingId, projection.seq)
                 case .notStarted(.notConnected):
-                    return .failed("Lost connection to Ravine's engine.")
+                    return .failed(StopAllWords.lostConnection)
                 case .notStarted(.otherHistory):
-                    return .failed("Ravine's engine switched to a different history while stopping computers.")
+                    return .failed(StopAllWords.otherHistory)
                 case .notStarted(.secretValueInUse), .notStarted(.attachRefused):
                     break
                 }
@@ -467,11 +512,13 @@ public enum QuitWork {
     ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
+        async let presenter: Void = fleet.closePresenter()
         let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
         await store.stop()
         if stopError == nil { await waitForEngineExit() }
         await remoteHosts
         await recipes
+        await presenter
     }
 
     /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
@@ -488,8 +535,10 @@ public enum QuitWork {
     public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
+        async let presenter: Void = fleet.closePresenter()
         await store.stop()
         await remoteHosts
         await recipes
+        await presenter
     }
 }

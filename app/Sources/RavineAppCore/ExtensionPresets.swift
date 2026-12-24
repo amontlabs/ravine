@@ -140,35 +140,10 @@ public struct ExtensionManifest: Equatable, Sendable, Decodable {
         }
     }
 
-    /// The limits of the engine's reader (`limits` in `engine/src/extensions/manifest.zig`).
+    /// The limits of the engine's reader the app asks about (`limits` in `engine/src/extensions/manifest.zig`).
     public enum Limits {
         public static let manifestBytes = 64 * 1024
-        public static let idBytes = 64
-        public static let nameBytes = 80
-        public static let aboutBytes = 200
-        public static let hosts = 32
-        public static let secrets = 8
-        public static let secretHosts = 8
-        public static let places = 8
-        public static let placeBytes = 72
-        public static let prefixBytes = 32
-        public static let rules = 64
-        public static let services = 8
-        public static let portMin = 1024
-        public static let portMax = 65535
-        public static let methodBytes = 16
-        public static let pathBytes = 256
-        public static let fieldValues = 8
-        public static let fieldBytes = 64
-        public static let askBytes = 200
-        public static let factBytes = 64
         public static let matchBytes = 64
-        public static let decoders = 16
-        public static let panels = 16
-        public static let fileBytes = 64
-        public static let panelDepth = 8
-        public static let depth = panelDepth + 4
-        public static let values = 4096
     }
 
     /// The largest manifest read, in bytes.

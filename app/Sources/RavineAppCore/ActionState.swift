@@ -235,6 +235,20 @@ public struct ActionStates: Equatable, Sendable {
 
     public init() {}
 
+    /// What another holds of the actions: how the last ones ended, oldest first, and what is under way. What
+    /// one that is past acted on is another since, so it is known by its id alone.
+    init(ended: [(ActionEnded, isPast: Bool)], underWay: [ActionUnderWay]) {
+        for (of, isPast) in ended.suffix(Self.endCapacity) {
+            ends[of.id] = of
+            endOrder.append(of.id)
+            forgetLastEnd(of.key)
+            guard !isPast else { continue }
+            lastEnds[of.key] = of
+            lastEndOrder.append(of.key)
+        }
+        for action in underWay { start(action) }
+    }
+
     /// The action under way on `key`.
     public subscript(key: ActionKey) -> ActionUnderWay? { byKey[key] }
 

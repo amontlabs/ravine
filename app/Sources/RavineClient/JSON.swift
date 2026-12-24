@@ -49,7 +49,7 @@ public enum JSONValue: Hashable, Sendable, Codable {
 
     /// The value as JSON text. Written by hand: `JSONEncoder` builds a tree of its own for each
     /// value, and History reads thousands of record lines through this text.
-    func json() -> Data {
+    public func json() -> Data {
         var out: [UInt8] = []
         write(to: &out)
         return Data(out)
