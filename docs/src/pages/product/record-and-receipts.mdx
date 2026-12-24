@@ -24,7 +24,7 @@ Ravine never mixes what it saw itself from outside the computer with what a prog
 
 Open any computer to inspect its activity through four focused views:
 
-- **Record (`1`):** Full filterable timeline of outside facts and dashed unverified guest reports, with sequence numbers and timestamps.
+- **Record (`1`):** Timeline of outside facts and gaps by default, with sequence numbers and timestamps. Consecutive bursts of file writes in the same folder or consecutive inside reports fold mechanically into expandable rows with exact counts. Click **Reports** in the bar to show or hide unverified inside reports (with their exact count on disk), scroll down to load older lines from disk, or filter across the full on-disk record.
 - **Diff (`2`):** Files created, modified or deleted between two checkpoints (paths, change kinds and sizes).
 - **Network (`3`):** Hosts reached and refused. Live held asks appear in the strip at the top of the window.
 - **Traffic (`4`):** Decoded model conversations, per-request token counts, provider-run tool calls and extension panels.
@@ -33,7 +33,10 @@ Open any computer to inspect its activity through four focused views:
 
 ### Exporting receipts
 
-A **receipt** summarizes everything that happened between two checkpoints (on one computer or across a fork). `Ravine.app` and `ravine receipts export` render the exact same bytes when given the same options (the app's Copy and Export buttons include both the record and diffs).
+A **receipt** summarizes everything that happened between two checkpoints (on one computer or across a fork). `Ravine.app` and `ravine receipts export` render the exact same bytes when given the same options:
+
+- **Copy receipt (`⌘⇧C`)** copies the clean Markdown receipt (all outside facts, hosts, gaps, and exact inside-report counts, without pasting megabytes of raw JSONL lines onto your clipboard).
+- **Export (`⌘⇧E`)** streams the complete, lossless receipt to disk as Markdown, JSONL, or a three-file bundle (`receipt.md`, `record.jsonl`, `diffs.json`) with no size limit.
 
 List checkpoints first (`ravine checkpoints list work`) to get `<before>` and `<after>` (checkpoint numbers are shared across all computers in the engine):
 
@@ -104,8 +107,8 @@ Ravine records only what crosses the network boundary or writes to the virtual d
 ## Current limits and gaps
 
 - **File diffs show paths and sizes, not line patches:** Today the Diff lens and exported receipts list changed file paths, change kinds and byte sizes. Line-by-line patch diffs are proposed on the [roadmap](/roadmap).
-- **The app holds 10,000 lines of each record:** The record on disk keeps every line. When a record is longer than the app holds (a Linux boot alone can report more), the app leaves out the oldest guest reports first, so facts stay visible, and says that lines are missing.
-- **A copied receipt stops at 64 MiB:** Save a longer one to a file, which has no such limit.
+- **The app keeps the newest 10,000 lines hot in memory and loads older lines from disk:** The record on disk keeps every line. When a record outgrows memory (a Linux boot alone logs over 17,000 inside reports), Ravine keeps facts ahead of reports in memory and lets you scroll back or search the full record directly on disk.
+- **Inline text export caps at 64 MiB:** **Copy receipt** copies the clean factual Markdown without the raw log dump; saving to a file (**Export Markdown / JSONL / bundle**) streams straight to disk with no size limit.
 - **No conversation prompt/reasoning view yet:** Model calls currently record models, token counts, stop reasons and tool calls; full conversation text capture is queued in the [backlog](/backlog).
 - **Receipts are local and unsigned today:** Off-machine anchoring, cryptographic signatures and a standalone offline verifier for PR reviews are staged later in the [backlog](/backlog).
 

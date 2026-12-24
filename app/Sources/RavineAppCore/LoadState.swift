@@ -258,6 +258,17 @@ public struct LRUCache<Key: Hashable & Sendable, Value: Sendable & Equatable>: E
     }
 }
 
+/// Exact on-disk line and report counts for a computer's record, returned by `record.browse`.
+public struct RecordDiskStats: Equatable, Sendable {
+    public let totalLines: UInt64
+    public let reportCount: UInt64
+
+    public init(totalLines: UInt64, reportCount: UInt64) {
+        self.totalLines = totalLines
+        self.reportCount = reportCount
+    }
+}
+
 /// The lines of one computer's record the app holds: sorted by `seq`, each `seq` once, at most
 /// `capacity` of them and at most `byteCapacity` bytes of them (the newest). Lines this build
 /// cannot read are held in their place beside them, and count toward both bounds.
@@ -299,12 +310,16 @@ public struct RecordLog: Equatable, Sendable {
     public private(set) var unreadable: [UnreadableRecordLine] = []
     /// Where the lines left out to stay within `capacity` and `byteCapacity` lie; nil when none was.
     public private(set) var leftOut: LeftOut?
+    /// Where facts (or unreadable lines) left out lie; nil when every fact stayed in memory.
+    public private(set) var factsLeftOut: LeftOut?
+    /// Where unverified inside reports left out lie; nil when every report stayed in memory.
+    public private(set) var reportsLeftOut: LeftOut?
     /// Lines were left out to stay within `capacity` and `byteCapacity`.
     public var isTruncated: Bool { leftOut != nil }
     /// The bytes of every line held, as stored, kept as lines come and go.
     public private(set) var byteCount = 0
     /// How many of `lines` are reports, and their bytes as stored.
-    private var reportCount = 0
+    public private(set) var heldReportCount = 0
     private var reportBytes = 0
     /// The highest seq read: a read that goes on from here asks for the lines past it. It stays
     /// when the line itself was left out to stay within the bounds.
@@ -321,6 +336,7 @@ public struct RecordLog: Equatable, Sendable {
 
     public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
         lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.leftOut == rhs.leftOut
+            && lhs.factsLeftOut == rhs.factsLeftOut && lhs.reportsLeftOut == rhs.reportsLeftOut
             && lhs.byteCount == rhs.byteCount && lhs.lastSeq == rhs.lastSeq && lhs.added == rhs.added
     }
 
@@ -494,7 +510,7 @@ public struct RecordLog: Equatable, Sendable {
             }
         }
 
-        lines = []; unreadable = []; byteCount = 0; reportCount = 0; reportBytes = 0
+        lines = []; unreadable = []; byteCount = 0; heldReportCount = 0; reportBytes = 0
         lines.reserveCapacity(merged.count)
         for entry in merged { append(entry) }
         leaveOutPastBounds()
@@ -513,7 +529,7 @@ public struct RecordLog: Equatable, Sendable {
         byteCount += entry.byteCount
         switch entry {
         case .line(let line):
-            if line.is == .report { reportCount += 1; reportBytes += entry.byteCount }
+            if line.is == .report { heldReportCount += 1; reportBytes += entry.byteCount }
             lines.append(line)
         case .unreadable(let u): unreadable.append(u)
         }
@@ -533,11 +549,11 @@ public struct RecordLog: Equatable, Sendable {
             while nextFact < lines.count, lines[nextFact].is == .report { nextFact += 1 }
             let reportsPastShare = byteCount > Self.byteCapacity
                 ? reportBytes > Self.byteCapacity / Self.reportShare
-                : reportCount > Self.capacity / Self.reportShare
+                : heldReportCount > Self.capacity / Self.reportShare
             let factsLeft = nextFact < lines.count || nextUnreadable < unreadable.count
             if nextReport < lines.count, reportsPastShare || !factsLeft {
                 let line = lines[nextReport], bytes = line.raw.utf8.count
-                byteCount -= bytes; reportBytes -= bytes; reportCount -= 1
+                byteCount -= bytes; reportBytes -= bytes; heldReportCount -= 1
                 noteLeftOut(line)
                 nextReport += 1
             } else if nextUnreadable < unreadable.count,
@@ -561,7 +577,7 @@ public struct RecordLog: Equatable, Sendable {
     }
 
     private mutating func noteLeftOut(_ line: RecordLine) {
-        noteLeftOut(seqs: line.seq...line.seq, times: line.timeNs...line.timeNs)
+        noteLeftOut(seqs: line.seq...line.seq, times: line.timeNs...line.timeNs, isReport: line.is == .report)
     }
 
     /// A line that cannot be read has no time: it lies between those of the lines beside it. One
@@ -571,11 +587,16 @@ public struct RecordLog: Equatable, Sendable {
         let before = at > 0 ? lines[at - 1].timeNs : Int64.min
         let after = at < lines.count ? lines[at].timeNs : Int64.max
         let seq = u.seq ?? (u.after ?? 0) &+ 1
-        noteLeftOut(seqs: seq...seq, times: min(before, after)...max(before, after))
+        noteLeftOut(seqs: seq...seq, times: min(before, after)...max(before, after), isReport: false)
     }
 
-    private mutating func noteLeftOut(seqs: ClosedRange<UInt64>, times: ClosedRange<Int64>) {
+    private mutating func noteLeftOut(seqs: ClosedRange<UInt64>, times: ClosedRange<Int64>, isReport: Bool) {
         if leftOut == nil { leftOut = LeftOut(seqs: seqs, times: times) } else { leftOut!.add(seqs: seqs, times: times) }
+        if isReport {
+            if reportsLeftOut == nil { reportsLeftOut = LeftOut(seqs: seqs, times: times) } else { reportsLeftOut!.add(seqs: seqs, times: times) }
+        } else {
+            if factsLeftOut == nil { factsLeftOut = LeftOut(seqs: seqs, times: times) } else { factsLeftOut!.add(seqs: seqs, times: times) }
+        }
     }
 
     /// The lines held that the app cannot read and that may lie after line `after` (nil: from

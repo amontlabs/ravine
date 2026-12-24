@@ -173,6 +173,8 @@ public final class RavineStore {
     /// change takes the next number of `lastRecordVersion`, so a number is never given twice,
     /// even to a record dropped and read again. A computer with no entry holds no line.
     public private(set) var recordVersionByComputer: [UInt64: UInt64] = [:]
+    /// Exact on-disk line and report totals reported by `record.browse` (for truncated records).
+    public private(set) var recordStatsByComputer: [UInt64: RecordDiskStats] = [:]
     /// The engine's own record, which holds every event: the secrets' too, and those of
     /// computers dropped before the app started.
     public private(set) var engineRecord: LoadState<RecordLog> = .idle
@@ -777,6 +779,7 @@ public final class RavineStore {
         recordReadings = recordReadings.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         recordReadIn = recordReadIn.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         keep(&recordVersionByComputer, recordsKept)
+        keep(&recordStatsByComputer, recordsKept)
         drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
         drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
         keep(&scopeByComputer); keep(&lensByComputer); keep(&importsByComputer)
@@ -829,7 +832,7 @@ public final class RavineStore {
         endEveryAction(newHistory: true)
         for feed in feeds.values { feed.setVerifyFailure(nil); feed.clearRecord() }
         fleetRecorderStatus = nil
-        checkpointsByComputer = [:]; recordsByComputer = [:]; recordVersionByComputer = [:]
+        checkpointsByComputer = [:]; recordsByComputer = [:]; recordVersionByComputer = [:]; recordStatsByComputer = [:]
         engineRecord = .idle; engineStatus = .idle; extensionList = .idle; trafficPanels = .idle
         secretList = .idle
         recordVerifyByComputer = [:]; recordHeadByComputer = [:]; opinionsByComputer = [:]
@@ -1463,6 +1466,29 @@ public final class RavineStore {
 
     /// Reads the engine's own record as `loadRecords` reads a computer's.
     @discardableResult public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
+    /// Reads one newest-first page from the record on disk (paging older lines or searching the
+    /// full record) and records the scope's exact on-disk totals.
+    public func browseRecord(_ query: RecordBrowseQuery) async -> Result<RecordBrowsePage, RavineError> {
+        guard case .live(let c) = phase else {
+            return .failure(.failed(.engineUnreachable, message: connectionState.userMessage))
+        }
+        let client = c.client, calls = c.calls, connId = c.id
+        let result = await calls.submit(.read) { () throws(RavineError) -> RecordBrowsePage in
+            try client.recordBrowse(query)
+        }
+        guard case .live(let now) = phase, now.id == connId else {
+            return .failure(.failed(.engineUnreachable, message: connectionState.userMessage))
+        }
+        if case .success(let page) = result, let computer = query.computer {
+            let stats = RecordDiskStats(totalLines: page.totalLines, reportCount: page.reportCount)
+            if recordStatsByComputer[computer] != stats { recordStatsByComputer[computer] = stats }
+        }
+        return result
+    }
+    /// Reads exact on-disk line and report counts for `computer` without scanning record blocks.
+    public func loadRecordStats(computer c: UInt64) async {
+        _ = await browseRecord(RecordBrowseQuery(computer: c, limit: 0))
+    }
     @discardableResult public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
     @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
     /// Reads the opinions on from those held.

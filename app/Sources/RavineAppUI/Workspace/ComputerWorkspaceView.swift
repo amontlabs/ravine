@@ -30,7 +30,7 @@ struct ComputerWorkspaceView: View {
     @State private var exportReceiptTrigger: UUID?
     @State private var filterFocusTrigger: UUID?
     @State private var filterText: String = ""
-    @State private var selectedKinds: Set<RecordKindFilter>? = nil
+    @State private var selectedKinds: Set<RecordKindFilter> = RecordKindFilter.defaultKinds
     @State private var foldToggleTrigger: UUID?
     @State private var recordSelectedSpan: SelectedRecordTimeSpan?
     @State private var lensSelectedSpan: SelectedRecordTimeSpan?
@@ -105,7 +105,8 @@ struct ComputerWorkspaceView: View {
             && !(narrowDock && dock != nil)
         let activeSelectedSpan = lens == .record ? recordSelectedSpan : lensSelectedSpan
         let workspaceSpan = spanCache.resolve(store: store, computerId: computerId, scope: scope)
-        let displayCounts = resolvedLensCounts(scope: scope, lens: lens, span: workspaceSpan)
+        let displayCounts = resolvedLensCounts(scope: scope, lens: lens, span: workspaceSpan, includeReports: selectedKinds.contains(.report))
+        let exactReportCount = resolvedReportCount(scope: scope, span: workspaceSpan)
         let receiptKey: ReceiptKey? = if case .receipt(let span) = scope {
             WorkspaceScoping.receiptKey(computer: computerId, span: span)
         } else {
@@ -174,7 +175,9 @@ struct ComputerWorkspaceView: View {
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock)
                                 store.selectLens(.traffic, computer: computerId)
                             },
-                            onClearFilters: { filterText = ""; selectedKinds = nil }
+                            onClearFilters: { filterText = ""; selectedKinds = RecordKindFilter.defaultKinds },
+                            onShowReports: { selectedKinds.insert(.report) },
+                            reportCount: exactReportCount
                         )
                         .opacity(lens == .record ? 1 : 0)
                         .allowsHitTesting(lens == .record)
@@ -246,6 +249,7 @@ struct ComputerWorkspaceView: View {
                         whole: SpanWholeness(workspaceSpan),
                         failure: failure,
                         narrow: narrow,
+                        reportCount: exactReportCount,
                         filterText: $filterText,
                         selectedKinds: $selectedKinds,
                         filterFocusTrigger: filterFocusTrigger,
@@ -352,6 +356,37 @@ struct ComputerWorkspaceView: View {
         )) {
             await followRecord(live: scope.isLive && computer.state != .stopped)
         }
+        .task(id: RecordStatsTrigger(
+            computer: computerId,
+            truncated: workspaceSpan.state?.value?.isTruncated == true,
+            lastSeq: workspaceSpan.state?.value?.lastSeq,
+            connected: store.connectionState.isLive,
+            epoch: store.epoch
+        )) {
+            guard store.connectionState.isLive,
+                  let log = workspaceSpan.state?.value, log.isTruncated,
+                  store.recordStatsByComputer[computerId]?.totalLines != log.lastSeq
+            else { return }
+            await store.loadRecordStats(computer: computerId)
+        }
+    }
+
+    private struct RecordStatsTrigger: Hashable {
+        let computer: UInt64
+        let truncated: Bool
+        let lastSeq: UInt64?
+        let connected: Bool
+        let epoch: UInt64
+    }
+
+    private func resolvedReportCount(scope: ComputerScope, span: WorkspaceSpan) -> UInt64 {
+        if scope.isLive, let log = span.state?.value {
+            if log.reportsLeftOut != nil, let stats = store.recordStatsByComputer[computerId] {
+                return stats.reportCount
+            }
+            return UInt64(log.heldReportCount)
+        }
+        return UInt64(span.receiptLines.reduce(0) { $0 + ($1.is == .report ? 1 : 0) })
     }
 
     static func suppressesInspector(width: CGFloat, dockOpen: Bool) -> Bool {
@@ -369,8 +404,8 @@ struct ComputerWorkspaceView: View {
             lastReceipt: lastReceipt)
     }
 
-    private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens, span: WorkspaceSpan) -> LensCounts {
-        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope, span: span)
+    private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens, span: WorkspaceSpan, includeReports: Bool) -> LensCounts {
+        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope, span: span, includeReports: includeReports)
         var counts = lensCounts
         if lens != .record || !hasRecordCount { counts.record = fallback.record }
         if !(lens == .diff && hasDiffCount) { counts.diff = fallback.diff }
@@ -559,6 +594,7 @@ final class WorkspaceLensCountCache {
         let window: WorkspaceWindow
         let recordVersions: [UInt64]
         let unreadableCount: Int
+        let includeReports: Bool
         let diffRowCount: Int?
         /// The checkpoints Diff compares live, and the versions of the records their span is read from,
         /// while their diff is not read.
@@ -569,7 +605,7 @@ final class WorkspaceLensCountCache {
     private var cachedKey: Key?
     private var cachedCounts = LensCounts()
 
-    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan) -> LensCounts {
+    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan, includeReports: Bool = false) -> LensCounts {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
         let diffRowCount = pair == nil && scope.isLive
@@ -579,6 +615,7 @@ final class WorkspaceLensCountCache {
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
             unreadableCount: span.unreadable.count,
+            includeReports: includeReports,
             diffRowCount: diffRowCount,
             compared: compared,
             comparedVersions: compared == nil ? [] : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId]).map(store.recordVersion))
@@ -586,7 +623,10 @@ final class WorkspaceLensCountCache {
 
         let lines = span.receiptLines
         var hosts = Set<String>()
-        for line in lines where line.is == .fact {
+        var visibleRecordCount = 0
+        for line in lines {
+            if includeReports || line.is != .report { visibleRecordCount += 1 }
+            guard line.is == .fact else { continue }
             switch line.kind {
             case .hostReached:
                 if let host = line.reachedHost {
@@ -597,7 +637,7 @@ final class WorkspaceLensCountCache {
             }
         }
         let next = LensCounts(
-            record: lines.count + span.unreadable.count,
+            record: visibleRecordCount + span.unreadable.count,
             diff: diffRowCount ?? Self.filesChanged(in: compared.map {
                 WorkspaceScoping.span(store: store, computer: computerId, scope: .receipt($0), receiptShown: false)
             } ?? span),
@@ -751,8 +791,9 @@ struct WorkspaceLensBar: View {
     let whole: SpanWholeness
     let failure: VerifyPin?
     let narrow: Bool
+    let reportCount: UInt64
     @Binding var filterText: String
-    @Binding var selectedKinds: Set<RecordKindFilter>?
+    @Binding var selectedKinds: Set<RecordKindFilter>
     let filterFocusTrigger: UUID?
     let effectiveInspectorOpen: Bool
     let onSelectLens: @MainActor (ComputerLens) -> Void
@@ -761,6 +802,7 @@ struct WorkspaceLensBar: View {
 
     @State private var showsKindsMenu = false
     @State private var hoveringKinds = false
+    @State private var hoveringReports = false
     @State private var hoveringInspector = false
     @FocusState private var filterFocused: Bool
     @Environment(\.palette) private var palette
@@ -784,6 +826,7 @@ struct WorkspaceLensBar: View {
             Spacer(minLength: 4)
 
             if lens == .record {
+                reportsToggleButton
                 kindsToolButton
             }
 
@@ -809,8 +852,66 @@ struct WorkspaceLensBar: View {
         }
     }
 
+    private var reportsIncluded: Bool {
+        selectedKinds.contains(.report)
+    }
+
+    private var reportsToggleButton: some View {
+        Button {
+            toggleReports()
+        } label: {
+            HStack(spacing: 5) {
+                EpistemicRail(kind: .report, alert: false)
+                    .frame(height: 12)
+                if !narrow {
+                    Text("Reports")
+                        .font(RavineFonts.font(size: 12.5, weight: reportsIncluded ? .medium : .regular))
+                }
+                if reportCount > 0 {
+                    Text(verbatim: narrow ? WorkbenchFormat.tokens(reportCount) : WorkbenchFormat.number(reportCount))
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(reportsIncluded ? palette.ink2 : palette.ink3)
+                }
+            }
+            .foregroundStyle(reportsIncluded || hoveringReports ? palette.ink : palette.ink2)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background {
+                if reportsIncluded {
+                    MachinedBackground(
+                        fill: palette.e3,
+                        layers: palette.shadow(.spec) + palette.shadow(.lip),
+                        radius: Metrics.Radius.control)
+                } else {
+                    RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                        .fill(hoveringReports ? palette.e2 : .clear)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(reportsIncluded ? "Hide unverified inside reports" : "Show unverified inside reports")
+        .accessibilityLabel(reportCount > 0 ? "Reports, \(reportCount)" : "Reports")
+        .accessibilityAddTraits(reportsIncluded ? .isSelected : [])
+        .onHover { hoveringReports = $0 }
+        .ravineAnimation(Motion.hover, value: hoveringReports || reportsIncluded)
+    }
+
+    private func toggleReports() {
+        if selectedKinds.contains(.report) {
+            var next = selectedKinds
+            next.remove(.report)
+            selectedKinds = next.isEmpty ? RecordKindFilter.defaultKinds : next
+        } else {
+            selectedKinds.insert(.report)
+        }
+    }
+
     private var kindsTitle: String {
-        guard let selectedKinds else { return "Kinds" }
+        if selectedKinds == RecordKindFilter.defaultKinds || selectedKinds == RecordKindFilter.allKinds {
+            return "Kinds"
+        }
         return selectedKinds.count == 1 ? "1 kind" : "\(selectedKinds.count) kinds"
     }
 
@@ -843,13 +944,16 @@ struct WorkspaceLensBar: View {
         .ravineAnimation(Motion.hover, value: hoveringKinds || showsKindsMenu)
         .accessibilityLabel("Kinds")
         .popover(isPresented: $showsKindsMenu, arrowEdge: .bottom) {
-            MachinedMenuSurface(minWidth: 200) {
-                MachinedMenuRow(title: "All kinds", checked: selectedKinds == nil) {
-                    selectedKinds = nil
+            MachinedMenuSurface(minWidth: 220) {
+                MachinedMenuRow(title: "Facts (default)", checked: selectedKinds == RecordKindFilter.defaultKinds) {
+                    selectedKinds = RecordKindFilter.defaultKinds
+                }
+                MachinedMenuRow(title: "All kinds (with reports)", checked: selectedKinds == RecordKindFilter.allKinds) {
+                    selectedKinds = RecordKindFilter.allKinds
                 }
                 MachinedMenuSeparator()
                 ForEach(RecordKindFilter.allCases) { kind in
-                    let isOn = selectedKinds == nil || selectedKinds!.contains(kind)
+                    let isOn = selectedKinds.contains(kind)
                     MachinedMenuRow(title: kind.title, checked: isOn, shortcut: kind.rawValue) {
                         toggleKind(kind)
                     }
@@ -860,17 +964,13 @@ struct WorkspaceLensBar: View {
     }
 
     private func toggleKind(_ kind: RecordKindFilter) {
-        var next = selectedKinds ?? Set(RecordKindFilter.allCases)
+        var next = selectedKinds
         if next.contains(kind) {
             next.remove(kind)
         } else {
             next.insert(kind)
         }
-        if next.isEmpty || next.count == RecordKindFilter.allCases.count {
-            selectedKinds = nil
-        } else {
-            selectedKinds = next
-        }
+        selectedKinds = next.isEmpty ? RecordKindFilter.defaultKinds : next
     }
 
     private var filterField: some View {
@@ -1395,13 +1495,17 @@ struct WorkspaceSpanNotices: View {
     var unreadableAutoExpand: Bool = false
     var failure: VerifyPin?
     let computerId: UInt64
+    var diskBrowser: RecordDiskBrowser? = nil
+    var showsStaticCutNotice: Bool? = nil
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         // One being read for the first time says so by its totals alone.
         let missing = span.notRead.flatMap { above in store.recordsByComputer[above]?.error.map { (above, $0) } }
-        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
+        let showStaticCut = showsStaticCutNotice ?? span.isCut
+        let showDiskBar = diskBrowser.map { $0.isSearchingDisk || $0.isLoadingOlder || $0.canLoadMore || $0.error != nil } ?? false
+        if span.gapCount > 0 || showStaticCut || showDiskBar || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
             VStack(spacing: 0) {
                 if let error = span.staleError {
                     RecordStaleBand(reason: store.readText(error), isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
@@ -1447,7 +1551,53 @@ struct WorkspaceSpanNotices: View {
                     .background(palette.crimsonWash)
                     .accessibilityElement(children: .combine)
                 }
-                if span.isCut {
+                if let browser = diskBrowser, showDiskBar {
+                    HStack(spacing: 8) {
+                        if browser.isSearchingDisk || browser.isLoadingOlder {
+                            BusySpinner(size: 10, color: palette.ink2)
+                            Text(browser.isSearchingDisk ? "Searching full record on disk…" : "Loading older lines from disk…")
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink2)
+                        } else if let error = browser.error {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.crimsonText)
+                                .accessibilityHidden(true)
+                            Text(error)
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink2)
+                                .lineLimit(2)
+                            Spacer(minLength: 8)
+                            if browser.canLoadMore && span.isConnected {
+                                ActionButton(title: "Try again", role: .secondary, size: .compact) {
+                                    browser.loadOlder(using: store)
+                                }
+                            }
+                        } else if browser.canLoadMore {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.ink3)
+                                .frame(width: EpistemicRailGeometry.width)
+                                .accessibilityHidden(true)
+                            Text(browser.context?.search.isEmpty == false
+                                ? "More matching lines exist earlier on disk."
+                                : "Older lines stay on disk. Scroll down or load them here.")
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink2)
+                            Spacer(minLength: 8)
+                            if span.isConnected {
+                                ActionButton(title: "Load older", role: .secondary, size: .compact) {
+                                    browser.loadOlder(using: store)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+                    .frame(minHeight: Metrics.rowHeight + 4)
+                    .background(palette.plane)
+                }
+                if showStaticCut {
                     HStack(spacing: 8) {
                         Image(systemName: "scissors")
                             .font(.system(size: 10, weight: .medium))

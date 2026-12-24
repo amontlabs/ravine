@@ -190,10 +190,10 @@ struct CheckpointSpineView: View {
             if let from = span.from {
                 result = await store.exportReceiptBetween(
                     computer: computerId, from: from, to: span.to, format: .markdown,
-                    includeRecord: true, includeDiffs: true, destPath: nil, history: pinnedHistory)
+                    includeRecord: false, includeDiffs: false, destPath: nil, history: pinnedHistory)
             } else {
                 result = await store.exportReceipt(
-                    span.to, format: .markdown, includeRecord: true, includeDiffs: true,
+                    span.to, format: .markdown, includeRecord: false, includeDiffs: false,
                     destPath: nil, history: pinnedHistory)
             }
             let cancelled = Task.isCancelled
@@ -572,6 +572,15 @@ struct CheckpointSpineView: View {
                     showsCopyMenu = false
                     copyReceiptMarkdown(span: span, history: pinnedHistory)
                 }
+                MachinedMenuSeparator()
+                MachinedMenuRow(
+                    title: "Export Markdown…", symbol: "square.and.arrow.down",
+                    isDisabled: !canExport || !toFiles || fileExport.isBusy
+                ) {
+                    showsCopyMenu = false
+                    saveExport(.markdown, span: span, history: pinnedHistory)
+                }
+                .help(toFiles ? "" : UserText.exportOnServer)
                 MachinedMenuRow(
                     title: "Export JSONL…", symbol: "square.and.arrow.down",
                     isDisabled: !canExport || !toFiles || fileExport.isBusy

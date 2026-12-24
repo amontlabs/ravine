@@ -109,6 +109,7 @@ struct LatestFirstTable: View {
     let onEscape: @MainActor @Sendable () -> Void
     var onToggleFold: (@MainActor (String, RecordLineID) -> Void)? = nil
     var onDoubleClick: (@MainActor (RecordLineID) -> Void)? = nil
+    var onNearBottom: (@MainActor () -> Void)? = nil
 
     @State private var newCount = 0
     @State private var topRequest: UUID?
@@ -119,7 +120,8 @@ struct LatestFirstTable: View {
             model: model, selection: $selection, newCount: $newCount, reveal: reveal, topRequest: topRequest,
             palette: palette, failedFrom: failedFrom, computerId: computerId, isActive: isActive,
             escapeToShellFirst: escapeToShellFirst, reduceMotion: reduceMotion,
-            onEscape: onEscape, onToggleFold: onToggleFold, onDoubleClick: onDoubleClick)
+            onEscape: onEscape, onToggleFold: onToggleFold, onDoubleClick: onDoubleClick,
+            onNearBottom: onNearBottom)
             .overlay(alignment: .top) {
                 if newCount > 0 {
                     Button {
@@ -155,6 +157,7 @@ private struct Table: NSViewRepresentable {
     let onEscape: @MainActor @Sendable () -> Void
     let onToggleFold: (@MainActor (String, RecordLineID) -> Void)?
     let onDoubleClick: (@MainActor (RecordLineID) -> Void)?
+    let onNearBottom: (@MainActor () -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -309,11 +312,15 @@ private struct Table: NSViewRepresentable {
         }
 
         @objc private func boundsChanged() {
-            guard !isSyncing, let scroll,
-                  LatestFirstViewport.isAtTop(originY: scroll.contentView.bounds.minY, inset: scroll.contentInsets.top)
-            else { return }
-            viewport.clear()
-            publishCount()
+            guard !isSyncing, let scroll else { return }
+            if LatestFirstViewport.isAtTop(originY: scroll.contentView.bounds.minY, inset: scroll.contentInsets.top) {
+                viewport.clear()
+                publishCount()
+            }
+            if let table, !shown.entries.isEmpty,
+               scroll.documentVisibleRect.maxY >= table.bounds.height - table.rowHeight * 6 {
+                configuration?.onNearBottom?()
+            }
         }
 
         @objc private func frameChanged() {

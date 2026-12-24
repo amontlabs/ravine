@@ -15,7 +15,37 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
     case gap = "gap"
     case unreadable = "unreadable"
 
+    /// Default Record view: outside facts, gaps, and unreadable lines (inside reports stay one click away).
+    static let defaultKinds: Set<RecordKindFilter> = Set(allCases).subtracting([.report])
+    static let allKinds: Set<RecordKindFilter> = Set(allCases)
+
     var id: String { rawValue }
+
+    var queryKind: RecordQueryKind? {
+        switch self {
+        case .modelCall: .modelCall
+        case .toolCall: .toolCall
+        case .fileChange: .fileChange
+        case .hostReached: .hostReached
+        case .report: .report
+        case .control: .control
+        case .gap: .gap
+        case .unreadable: nil
+        }
+    }
+
+    /// Translates a selected set of UI filters into engine `RecordFilter` + optional kind bitmask.
+    static func diskFilter(for selected: Set<RecordKindFilter>?) -> (filter: RecordFilter, kinds: Set<RecordQueryKind>?) {
+        guard let selected, selected != allKinds else { return (.all, nil) }
+        if selected == defaultKinds { return (.facts, nil) }
+        if selected == [.report] { return (.reports, nil) }
+        let hasReport = selected.contains(.report)
+        let hasFacts = !selected.subtracting([.report]).isEmpty
+        let filter: RecordFilter = hasReport ? (hasFacts ? .all : .reports) : .facts
+        if selected.contains(.unreadable) { return (filter, nil) }
+        let queryKinds = Set(selected.compactMap(\.queryKind))
+        return (filter, queryKinds.isEmpty ? nil : queryKinds)
+    }
 
     var title: String {
         switch self {
@@ -309,9 +339,56 @@ enum WorkbenchFormat {
         }
     }
 
-    /// Key for folding ≥3 consecutive identical noisy record lines (`foldKey(l)` in workbench).
+    /// Splits a file path into its directory components (excluding the filename) and whether it
+    /// starts with `/`. Returns `nil` for bare filenames with no parent directory.
+    static func fileDirectoryParts(_ path: String) -> (absolute: Bool, dirs: [Substring])? {
+        guard !path.isEmpty else { return nil }
+        let absolute = path.hasPrefix("/")
+        var trimmed = path[...]
+        while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed = trimmed.dropLast() }
+        let rawParts = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+        guard rawParts.count >= 2 else { return nil }
+        return (absolute, Array(rawParts.dropLast()))
+    }
+
+    /// Mechanical directory bucket for folding ≥3 consecutive `file_change` facts without
+    /// hardcoding paths:
+    /// - bare filename (`foo` or `/foo`): exact path only
+    /// - 1-level directory (`/tmp/a` or `src/a.swift`): that directory (`/tmp` or `src`)
+    /// - 2+ level directory (`/var/log/journal/x`, `/home/u/app/node_modules/a/b.js`): first 2 components
+    static func fileFoldBucket(for path: String) -> String {
+        guard let parts = fileDirectoryParts(path) else { return "exact|\(path)" }
+        let prefix = parts.absolute ? "/" : ""
+        if parts.dirs.count == 1 {
+            return "dir1|\(prefix)\(parts.dirs[0])"
+        }
+        return "dir2|\(prefix)\(parts.dirs[0])/\(parts.dirs[1])"
+    }
+
+    /// Exact longest common directory prefix shared by `paths`, or the single path when all match.
+    static func commonFilePrefix(of paths: [String]) -> (text: String, isSingleFile: Bool)? {
+        guard let first = paths.first, !first.isEmpty else { return nil }
+        if paths.allSatisfy({ $0 == first }) { return (first, true) }
+        guard let firstParts = fileDirectoryParts(first) else { return (first, false) }
+        var common = firstParts.dirs
+        for path in paths.dropFirst() {
+            guard let next = fileDirectoryParts(path), next.absolute == firstParts.absolute else {
+                return nil
+            }
+            var k = 0
+            let limit = min(common.count, next.dirs.count)
+            while k < limit && common[k] == next.dirs[k] { k += 1 }
+            if k == 0 { return nil }
+            common = Array(common.prefix(k))
+        }
+        let prefix = firstParts.absolute ? "/" : ""
+        return ("\(prefix)\(common.joined(separator: "/"))/…", false)
+    }
+
+    /// Key for mechanically folding ≥3 consecutive noisy record lines (`foldKey(l)` in workbench).
+    /// Reports use a dedicated `r|` namespace so an unverified report never folds with a fact.
     static func foldKey(for line: RecordLine) -> String? {
-        guard line.is == .fact else { return nil }
+        if line.is == .report { return "r|report" }
         let f = line.fields
         switch line.kind {
         case .hostReached:
@@ -328,9 +405,8 @@ enum WorkbenchFormat {
             let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
             return tool.isEmpty ? nil : "t|\(tool)|\(side)|\(target)"
         case .fileChange:
-            let op = f["op"]?.stringValue ?? ""
             let path = f["path"]?.stringValue ?? ""
-            return path.isEmpty ? nil : "f|\(op)|\(path)"
+            return path.isEmpty ? nil : "f|\(fileFoldBucket(for: path))"
         default:
             return nil
         }

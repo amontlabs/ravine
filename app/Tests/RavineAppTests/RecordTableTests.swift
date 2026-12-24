@@ -198,7 +198,7 @@ import Testing
         try await h.start()
         let c = try await h.setUpComputer("web")
         h.engine.locked {
-            h.engine.extraRecordLines[c] = (1001...1300).map { Self.change($0, "/old/\($0)", c) }
+            h.engine.extraRecordLines[c] = (1001...1300).map { Self.change($0, "/old-\($0)", c) }
                 + (1301...1305).map { Self.change($0, "/app.log", c) }
         }
         #expect(await h.store.loadRecords(computer: c, full: true))

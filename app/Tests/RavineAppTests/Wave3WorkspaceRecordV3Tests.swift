@@ -365,7 +365,9 @@ import Testing
         let reportLine = Wire.recordLine(
             seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "host_reached",
             is: "report", fields: ["host": "api.anthropic.com:443"], outside: "agent")
-        #expect(WorkbenchFormat.foldKey(for: reportLine) == nil)
+        // Reports fold only in their own `r|` namespace and can never fold with a fact of the same kind.
+        #expect(WorkbenchFormat.foldKey(for: reportLine) == "r|report")
+        #expect(WorkbenchFormat.foldKey(for: reportLine) != WorkbenchFormat.foldKey(for: hostAllowed))
     }
 
     /// A count no whole number of 64 bits holds is no count, and a fraction counts its whole part.
