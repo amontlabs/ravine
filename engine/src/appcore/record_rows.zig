@@ -18,7 +18,7 @@ const Line = receipts.Line;
 const version_min = 1;
 const version_inside = 2;
 /// The deepest nesting read: the record's own forms nest a few levels.
-const depth_max = 64;
+pub const depth_max = 64;
 /// How many characters of a line that is none are shown, and read aloud.
 const shown_max = 2_000;
 const spoken_max = 200;
@@ -108,7 +108,7 @@ fn tells(l: *const Line) bool {
 }
 
 /// A line that is none. What is null is left out of the answer.
-const Unread = struct {
+pub const Unread = struct {
     /// Why, for a log: never what the line holds.
     unreadable: []const u8,
     /// The version it says it is of, when that is one not read.
@@ -124,13 +124,43 @@ const Unread = struct {
     spoken_more: usize = 0,
 };
 
+/// One stored line read.
+pub const Read = union(enum) {
+    /// `scope`: the computer whose record it is of; null for the engine's own.
+    line: struct { row: Row, line: Line, scope: ?u64 },
+    none: Unread,
+};
+
+/// Reads the lines of a record in their order, and places those that name no number.
+pub const Reader = struct {
+    /// The last line that named its number, or the one the read goes on after.
+    after: ?u64,
+    /// How many that name none came after it.
+    ordinal: u64 = 0,
+
+    /// Reads one line, in memory of `arena`. The text of one that is none is left to `write`.
+    pub fn next(r: *Reader, arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
+        var out = try read(arena, raw);
+        const seq = switch (out) {
+            .line => |*l| l.row.seq,
+            .none => |*none| none: {
+                none.after = r.after;
+                if (none.seq == null) none.ordinal = r.ordinal;
+                break :none none.seq;
+            },
+        };
+        r.ordinal = if (seq == null) r.ordinal + 1 else 0;
+        r.after = seq orelse r.after;
+        return out;
+    }
+};
+
 /// Writes a row for each line of `lines` that is not empty, in order, one per line. `after`: the line the
 /// read went on after, which places one that names no number.
 pub fn write(gpa: std.mem.Allocator, w: *std.Io.Writer, lines: []const u8, after: ?u64) error{ OutOfMemory, WriteFailed }!void {
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
-    var last = after;
-    var ordinal: u64 = 0;
+    var reader: Reader = .{ .after = after };
     var it = std.mem.splitScalar(u8, lines, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
@@ -138,34 +168,18 @@ pub fn write(gpa: std.mem.Allocator, w: *std.Io.Writer, lines: []const u8, after
         _ = state.reset(.free_all);
         const arena = state.allocator();
         var jw: json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
-        switch (try read(arena, raw)) {
-            .line => |row| {
-                try jw.write(row);
-                last = row.seq;
-                ordinal = 0;
-            },
+        switch (try reader.next(arena, raw)) {
+            .line => |l| try jw.write(l.row),
             .none => |none| {
                 var row = none;
-                const start = try startOf(arena, raw, shown_max);
-                const spoken = try startOf(arena, raw, spoken_max);
-                row.text, row.text_more = start;
-                row.spoken, row.spoken_more = spoken;
-                row.after = last;
-                if (row.seq) |seq| {
-                    last = seq;
-                    ordinal = 0;
-                } else {
-                    row.ordinal = ordinal;
-                    ordinal += 1;
-                }
+                row.text, row.text_more = try startOf(arena, raw, shown_max);
+                row.spoken, row.spoken_more = try startOf(arena, raw, spoken_max);
                 try jw.write(row);
             },
         }
         try w.writeByte('\n');
     }
 }
-
-const Read = union(enum) { line: Row, none: Unread };
 
 /// Reads one line, held to what the recorder writes.
 fn read(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
@@ -221,7 +235,7 @@ fn read(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
             error.Damaged => false,
         };
         if (makes_receipts and tells(&l)) row.tells = true;
-        return .{ .line = row };
+        return .{ .line = .{ .row = row, .line = l, .scope = scope.computer } };
     };
     return .{ .none = none };
 }
@@ -256,7 +270,7 @@ fn sourceOf(object: std.json.ObjectMap) ?Source {
     return if (receipts.strField(source, "inside") != null) .inside else .unknown;
 }
 
-fn deeperThan(v: std.json.Value, depth: usize) bool {
+pub fn deeperThan(v: std.json.Value, depth: usize) bool {
     const items = switch (v) {
         .array => |a| a.items,
         .object => |o| o.values(),

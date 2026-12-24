@@ -871,6 +871,108 @@ RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_d
                                    RavineStr ssh_path, RavineProgressCb progress_cb, void *progress_ctx, RavineBuf *out_json);
 RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr ssh_path, RavineBuf *out_json);
 
+/* What a window draws of the records of the engines it follows, written into memory the window keeps. It
+ * needs no ravine_client_init. A RavinePresenter is a handle, never issued twice; each function returns 0 or
+ * a RavineErrorCode, and never waits. A computer of which no record was read is RAVINE_UNKNOWN_COMPUTER, and
+ * a receipt that the lines held do not say where to cut is RAVINE_UNKNOWN_RECEIPT.
+ *
+ * ravine_presenter_open: cfg is {"hosts":[{},...]}, an object for each host, numbered from 0 in the calls
+ * below. ravine_presenter_close frees all it holds.
+ *
+ * ravine_presenter_grain_project: fills the cap columns at cols with the bench asked for, cap in out_len.
+ *
+ * ravine_presenter_stratum_counts: what the aperture shows of a computer at now_ns: the lines of the last
+ * five minutes by kind, and a particle for each of the last of them, those that must be seen first.
+ * ravine_presenter_receipt_aperture: the same of a receipt, from a checkpoint, 0 for the one before, to
+ * another, whose particles share out by its lines and are the same each time. Both write the first cap
+ * particles, of RAVINE_APERTURE_SLOTS at most, and how many there are in out_len.
+ *
+ * ravine_presenter_feed_meta: what is held of a computer's record, by numbers that move on as it does. */
+typedef uint64_t RavinePresenter;
+/* What a line is shown as. */
+typedef enum RavineLineKind {
+    RAVINE_LINE_MODEL = 0,
+    RAVINE_LINE_TOOL = 1,
+    RAVINE_LINE_FILE = 2,
+    RAVINE_LINE_HOST = 3,
+    RAVINE_LINE_DENIED = 4,
+    RAVINE_LINE_REPORT = 5,
+    RAVINE_LINE_GAP = 6,
+    RAVINE_LINE_UNREADABLE = 7
+} RavineLineKind;
+/* The marks of a column: a refusal, a control or an event of the engine's, a line that does not read and a
+ * gap in the record. */
+typedef enum RavineGrainFlag {
+    RAVINE_GRAIN_DENIED = 1,
+    RAVINE_GRAIN_CONTROL = 2,
+    RAVINE_GRAIN_UNREADABLE = 4,
+    RAVINE_GRAIN_GAP = 8
+} RavineGrainFlag;
+#define RAVINE_APERTURE_SLOTS 12
+typedef struct RavineGrainReq {
+    uint64_t computer;
+    int64_t t0_ns; /* the first moment drawn, and the last */
+    int64_t t1_ns;
+    uint64_t from_checkpoint; /* the receipt drawn; both 0 for the whole record */
+    uint64_t to_checkpoint;
+    uint32_t host;
+    bool keeps_later; /* the last column holds what came after t1_ns too */
+    uint8_t reserved[3];
+} RavineGrainReq;
+typedef struct RavineGrainCol {
+    uint64_t counts[5]; /* of models, tools, files, hosts and reports */
+    uint8_t flags;      /* RavineGrainFlag */
+    uint8_t reserved[7];
+} RavineGrainCol;
+typedef struct RavineStratumCounts {
+    uint32_t of_kind[8]; /* by RavineLineKind */
+    uint64_t total;
+    uint64_t overflow;      /* the lines no particle stands for */
+    int64_t next_change_ns; /* when they are others with no line come; INT64_MAX for never */
+    bool is_idle;
+    bool has_gap; /* a recent one */
+    uint8_t reserved[6];
+} RavineStratumCounts;
+typedef struct RavineApertureParticle {
+    uint64_t seq; /* its line, or the one before a line that names no number */
+    uint64_t computer;
+    double u; /* its place, from -1 to 1 */
+    double v;
+    uint32_t kind; /* RavineLineKind */
+    uint32_t summary_len;
+    uint8_t summary[184]; /* UTF-8, with nothing in it that goes unseen */
+} RavineApertureParticle;
+typedef struct RavineReceiptSlot {
+    float u;
+    float v;
+    uint32_t kind; /* RavineLineKind */
+    uint32_t reserved;
+} RavineReceiptSlot;
+typedef struct RavineFeedMeta {
+    uint64_t log_version;
+    uint64_t grain_version;
+    uint64_t last_seq; /* the highest line read; 0 for none */
+    int64_t first_ns;  /* the first moment of every line read; INT64_MIN for none */
+    uint64_t bad_seq;  /* the line the last check found wrong; 0 for none */
+    uint32_t lines;    /* held, and the reports among them */
+    uint32_t reports;
+    uint32_t pulses; /* moves on when models, tools or files came: pulse_stratum, 0, 1 or 2 */
+    uint32_t pulse_stratum;
+    uint32_t denials;  /* moves on when a refusal came */
+    bool is_bad;       /* the last check found the record wrong */
+    bool is_unchecked; /* the last check could not run */
+    bool may_lack_lines;
+    uint8_t reserved;
+} RavineFeedMeta;
+int32_t ravine_presenter_open(const uint8_t *cfg, size_t cfg_len, RavinePresenter *out);
+int32_t ravine_presenter_close(RavinePresenter p);
+int32_t ravine_presenter_grain_project(RavinePresenter p, const RavineGrainReq *req, RavineGrainCol *cols, size_t cap, size_t *out_len);
+int32_t ravine_presenter_stratum_counts(RavinePresenter p, uint32_t host_idx, uint64_t computer, int64_t now_ns,
+                                        RavineStratumCounts *out, RavineApertureParticle *particles, size_t cap, size_t *out_len);
+int32_t ravine_presenter_receipt_aperture(RavinePresenter p, uint32_t host_idx, uint64_t computer, uint64_t from_checkpoint, uint64_t to_checkpoint,
+                                          RavineStratumCounts *out, RavineReceiptSlot *slots, size_t cap, size_t *out_len);
+int32_t ravine_presenter_feed_meta(RavinePresenter p, uint32_t host_idx, uint64_t computer, RavineFeedMeta *out);
+
 #ifdef __cplusplus
 }
 #endif

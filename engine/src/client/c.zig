@@ -52,6 +52,14 @@ pub const RavineClient = u64;
 pub const RavineOptI64 = extern struct { present: bool, value: i64 };
 pub const RavineOptU32 = extern struct { present: bool, value: u32 };
 pub const RavineOptU64 = extern struct { present: bool, value: u64 };
+/// A window's presenter, a handle as `RavineClient` is, and what it writes into memory the window keeps.
+pub const RavinePresenter = u64;
+pub const RavineGrainReq = appcore.presenter.GrainRequest;
+pub const RavineGrainCol = appcore.grain.Column;
+pub const RavineStratumCounts = appcore.stratum.Counts;
+pub const RavineApertureParticle = appcore.stratum.Particle;
+pub const RavineReceiptSlot = appcore.stratum.Slot;
+pub const RavineFeedMeta = appcore.feed.Meta;
 pub const RavineFollow = extern struct {
     kind: i32,
     history_hi: u64,
@@ -2863,6 +2871,130 @@ pub export fn ravine_export_path(path: RavineStr, out_path: ?*RavineBuf) RavineS
 
 pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     return looseAnswer(appcore.validate.Preview, req_json, out_json);
+}
+
+/// The presenters open, by their handles, which are never issued twice. A call holds the lock to its end: it
+/// reads what is held, and waits for nothing.
+const Presenters = struct {
+    mutex: sys.Mutex = .{},
+    gpa: std.mem.Allocator = undefined,
+    open: std.AutoHashMapUnmanaged(u64, appcore.presenter.Presenter) = .empty,
+    next: u64 = 1,
+
+    /// The presenter `h` names, locked until `unlock`.
+    fn lock(p: *Presenters, h: RavinePresenter) ?*appcore.presenter.Presenter {
+        p.mutex.lock();
+        return p.open.getPtr(h) orelse {
+            p.mutex.unlock();
+            return null;
+        };
+    }
+};
+
+var presenters: Presenters = .{};
+
+/// Runs `with` on the presenter `h` names, for a test that puts a record there.
+pub fn withPresenter(h: RavinePresenter, ctx: anytype, comptime with: fn (@TypeOf(ctx), *appcore.presenter.Presenter) anyerror!void) !void {
+    const p = presenters.lock(h) orelse return error.InvalidHandle;
+    defer presenters.mutex.unlock();
+    return with(ctx, p);
+}
+
+fn presenterCode(err: appcore.presenter.Error) i32 {
+    return switch (err) {
+        error.OutOfMemory => @backingInt(Code.out_of_memory),
+        error.UnknownComputer => @backingInt(api.ErrorCode.unknown_computer),
+        error.UnknownReceipt => @backingInt(api.ErrorCode.unknown_receipt),
+    };
+}
+
+/// Copies the first of `from` into the `cap` at `to`, and says in `len` how many there are.
+fn copyOut(comptime T: type, from: []const T, to: ?[*]T, cap: usize, len: *usize) void {
+    len.* = from.len;
+    const n = @min(from.len, cap);
+    if (to) |out| @memcpy(out[0..n], from[0..n]);
+}
+
+pub export fn ravine_presenter_open(cfg_ptr: ?[*]const u8, cfg_len: usize, out: ?*RavinePresenter) i32 {
+    const o = out orelse return @backingInt(Code.invalid_argument);
+    o.* = 0;
+    const config = strOf(.{ .ptr = cfg_ptr, .len = cfg_len }) orelse return @backingInt(Code.invalid_argument);
+    const gpa = looseAllocator();
+    presenters.mutex.lock();
+    defer presenters.mutex.unlock();
+    if (presenters.open.count() == 0) presenters.gpa = gpa;
+    presenters.open.ensureUnusedCapacity(presenters.gpa, 1) catch |err| return presenterCode(err);
+    const p = appcore.presenter.Presenter.open(gpa, config) catch |err| {
+        dropPresentersIfNone();
+        return switch (err) {
+            error.OutOfMemory => @backingInt(Code.out_of_memory),
+            error.Damaged => @backingInt(Code.invalid_argument),
+        };
+    };
+    o.* = presenters.next;
+    presenters.next += 1;
+    presenters.open.putAssumeCapacity(o.*, p);
+    return 0;
+}
+
+pub export fn ravine_presenter_close(h: RavinePresenter) i32 {
+    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.mutex.unlock();
+    p.close();
+    _ = presenters.open.remove(h);
+    dropPresentersIfNone();
+    return 0;
+}
+
+/// Frees the table once it holds none, with the lock held: a test that checks every byte is freed sees it.
+fn dropPresentersIfNone() void {
+    if (presenters.open.count() > 0) return;
+    presenters.open.deinit(presenters.gpa);
+    presenters.open = .empty;
+}
+
+pub export fn ravine_presenter_grain_project(h: RavinePresenter, req: ?*const RavineGrainReq, cols: ?[*]RavineGrainCol, cap: usize, out_len: ?*usize) i32 {
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    const asked = req orelse return @backingInt(Code.invalid_argument);
+    const columns: []RavineGrainCol = if (cols) |c| c[0..cap] else if (cap == 0) &.{} else return @backingInt(Code.invalid_argument);
+    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.mutex.unlock();
+    p.project(asked, columns) catch |err| return presenterCode(err);
+    len.* = cap;
+    return 0;
+}
+
+pub export fn ravine_presenter_stratum_counts(h: RavinePresenter, host_idx: u32, computer: u64, now_ns: i64, out: ?*RavineStratumCounts, particles: ?[*]RavineApertureParticle, cap: usize, out_len: ?*usize) i32 {
+    const counts = out orelse return @backingInt(Code.invalid_argument);
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.mutex.unlock();
+    var shown: [appcore.stratum.slots_max]RavineApertureParticle = undefined;
+    const n = p.live(host_idx, computer, now_ns, counts, &shown) catch |err| return presenterCode(err);
+    copyOut(RavineApertureParticle, shown[0..n], particles, cap, len);
+    return 0;
+}
+
+pub export fn ravine_presenter_receipt_aperture(h: RavinePresenter, host_idx: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, out: ?*RavineStratumCounts, slots: ?[*]RavineReceiptSlot, cap: usize, out_len: ?*usize) i32 {
+    const counts = out orelse return @backingInt(Code.invalid_argument);
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.mutex.unlock();
+    var shown: [appcore.stratum.slots_max]RavineReceiptSlot = undefined;
+    const n = p.receipt(host_idx, computer, from_checkpoint, to_checkpoint, counts, &shown) catch |err| return presenterCode(err);
+    copyOut(RavineReceiptSlot, shown[0..n], slots, cap, len);
+    return 0;
+}
+
+pub export fn ravine_presenter_feed_meta(h: RavinePresenter, host_idx: u32, computer: u64, out: ?*RavineFeedMeta) i32 {
+    const o = out orelse return @backingInt(Code.invalid_argument);
+    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.mutex.unlock();
+    o.* = p.meta(host_idx, computer) catch |err| return presenterCode(err);
+    return 0;
 }
 
 pub export fn ravine_launcher_resolve(config_json: RavineStr, out_plan_json: ?*RavineBuf) RavineStatus {

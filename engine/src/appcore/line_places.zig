@@ -24,15 +24,18 @@ pub const Told = struct {
     places: []const Place,
     taps: tap.Taps,
 
+    /// What `lines` tell, oldest first, of the lines of `places`, in memory of `arena`.
+    pub fn of(arena: std.mem.Allocator, lines: []const Line, places: []const Place) error{OutOfMemory}!Told {
+        var taps: tap.Taps = .init(false);
+        for (lines) |*l| try taps.take(arena, l);
+        return .{ .lines = lines, .places = places, .taps = taps };
+    }
+
     /// Reads `lines`, each as stored, and `places` of `o`, in memory of `arena`.
     pub fn read(arena: std.mem.Allocator, o: ObjectMap) error{ Damaged, OutOfMemory }!Told {
         const stored = try arrayOf(o, "lines");
         const lines = try arena.alloc(Line, stored.len);
-        var taps: tap.Taps = .init(false);
-        for (lines, stored) |*l, v| {
-            l.* = try receipts.lineOf("", v);
-            try taps.take(arena, l);
-        }
+        for (lines, stored) |*l, v| l.* = try receipts.lineOf("", v);
         const named = try arrayOf(o, "places");
         const places = try arena.alloc(Place, named.len);
         for (places, named) |*place, v| {
@@ -43,7 +46,7 @@ pub const Told = struct {
                 .since = try json.reqInt(u64, p, "since"),
             };
         }
-        return .{ .lines = lines, .places = places, .taps = taps };
+        return .of(arena, lines, places);
     }
 
     /// The lines of `stretches`, which follow one another, the oldest first, and are cut after line

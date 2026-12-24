@@ -44,8 +44,13 @@ pub const Answer = struct {
         const given = try line_places.arrayOf(o, "records");
         const records = try arena.alloc(Record, given.len);
         for (records, given) |*r, v| r.* = try .read(arena, try line_places.objectOf(v));
+        return cut(arena, records, try json.reqInt(u64, o, "computer"), try line_places.optInt(o, "from"), try json.reqInt(u64, o, "to"));
+    }
+
+    /// The same, asked of `records` read already.
+    pub fn cut(arena: std.mem.Allocator, records: []const Record, computer: u64, from: ?u64, to: u64) error{OutOfMemory}!Answer {
         var way: Way = .{ .arena = arena, .records = records };
-        way.walk(try json.reqInt(u64, o, "computer"), try line_places.optInt(o, "from"), try json.reqInt(u64, o, "to")) catch |err| return switch (err) {
+        way.walk(computer, from, to) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.NeedsRecord => .{ .outcome = .needs_record, .computer = way.needed },
             error.UnknownCheckpoint => .{ .outcome = .not_on_the_way },
@@ -65,7 +70,7 @@ pub const Segment = struct {
 };
 
 /// What a host holds of one computer's record.
-const Record = struct {
+pub const Record = struct {
     computer: u64,
     /// Where the computer came from; null when nothing the host holds says so.
     origin: ?record_rows.Origin,
@@ -80,7 +85,7 @@ const Record = struct {
     unreadable: []const Unread,
 
     /// A line held that the host cannot read: its number, or, when it names none, that of the one before.
-    const Unread = struct { seq: ?u64, after: ?u64 };
+    pub const Unread = struct { seq: ?u64, after: ?u64 };
 
     fn read(arena: std.mem.Allocator, o: ObjectMap) error{ Damaged, OutOfMemory }!Record {
         const told: Told = try .read(arena, o);

@@ -15,7 +15,7 @@
 //! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
 //! interface opened with no engine; the list of hosts read and changed, the recipes listed, and
-//! what a window checks, through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
+//! what a window checks and draws, through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
 //! one folded over a computer's record, and a mutating call,
@@ -608,6 +608,46 @@ fn refusedOf(code: i32, st: ravine.RavineStatus) !void {
 
 test "what a window checks through the C interface, every allocation failed" {
     try failEach(checksOverC, .{});
+}
+
+/// A record read, put in a presenter and drawn through the C interface: its receipts are cut in memory.
+fn presenterOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try codeOf(ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p);
+    try ravine.withPresenter(p, {}, struct {
+        fn put(_: void, presenter: *ravine.appcore.presenter.Presenter) anyerror!void {
+            const head = "\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"source\":";
+            const f = try presenter.follow(0, 1);
+            var reading: ravine.appcore.feed.Reading = .ofAll(0);
+            defer reading.deinit(presenter.gpa);
+            try reading.take(presenter.gpa, "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"boundary\"},\"kind\":\"model_call\",\"model\":\"opus\"}\n" ++
+                "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}\n");
+            try f.settle(presenter.gpa, &reading);
+        }
+    }.put);
+    var len: usize = 0;
+    var counts: ravine.RavineStratumCounts = undefined;
+    var slots: [1]ravine.RavineReceiptSlot = undefined;
+    try codeOf(ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 1, &counts, &slots, slots.len, &len));
+    try testing.expectEqual(@as(u64, 1), counts.total);
+    var columns: [1]ravine.RavineGrainCol = undefined;
+    const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = 0, .t1_ns = std.math.maxInt(i64), .from_checkpoint = 0, .to_checkpoint = 1, .host = 0, .keeps_later = false };
+    try codeOf(ravine.ravine_presenter_grain_project(p, &asked, &columns, columns.len, &len));
+    try testing.expectEqual(@as(u64, 1), columns[0].counts[0]);
+}
+
+/// `statusOf` of a call that answers a code alone.
+fn codeOf(code: i32) !void {
+    if (code == @backingInt(ravine.Code.out_of_memory)) return error.OutOfMemory;
+    try testing.expectEqual(@as(i32, 0), code);
+}
+
+test "a record drawn through the C interface, every allocation failed" {
+    try failEach(presenterOverC, .{});
 }
 
 /// What a host reads of a record's lines, and asks of the files and the receipts they hold.

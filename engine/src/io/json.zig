@@ -305,7 +305,12 @@ pub fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u
 
 /// The whole number of type `T` that `obj` must hold under `key`.
 pub fn reqInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) error{Damaged}!T {
-    return switch (obj.get(key) orelse return error.Damaged) {
+    return intOf(T, obj.get(key) orelse return error.Damaged);
+}
+
+/// The whole number of type `T` that `v` must be.
+pub fn intOf(comptime T: type, v: std.json.Value) error{Damaged}!T {
+    return switch (v) {
         .integer => |n| std.math.cast(T, n) orelse error.Damaged,
         // One past an `i64`.
         .number_string => |n| std.fmt.parseInt(T, n, 10) catch error.Damaged,

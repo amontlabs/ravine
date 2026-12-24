@@ -2540,34 +2540,36 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",                  "ravine_client_deinit",         "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",                 "ravine_engine_status",         "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",                  "ravine_computers_setup",       "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",              "ravine_computers_stop",        "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",               "ravine_computers_ssh_info",    "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host",          "ravine_network_read_host",     "ravine_network_unread_host",     "ravine_network_list_hosts",
-    "ravine_secrets_add",                  "ravine_secrets_list",          "ravine_secrets_attach",          "ravine_secrets_detach",
-    "ravine_secrets_delete",               "ravine_checkpoints_create",    "ravine_checkpoints_list",        "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",             "ravine_checkpoints_diff",      "ravine_links_list_pending",      "ravine_links_approve",
-    "ravine_links_deny",                   "ravine_ports_list",            "ravine_ports_open",              "ravine_ports_close",
-    "ravine_record_query",                 "ravine_record_query_pages",    "ravine_record_browse",           "ravine_record_head",
-    "ravine_record_verify",                "ravine_record_opinions",       "ravine_receipts_list",           "ravine_receipts_get",
-    "ravine_receipts_get_between",         "ravine_receipts_export",       "ravine_receipts_export_between", "ravine_extension_manifest_read",
-    "ravine_network_add_rule",             "ravine_extension_files_check", "ravine_extension_refusal_about", "ravine_network_remove_rule",
-    "ravine_network_ask_unlisted",         "ravine_network_list_rules",    "ravine_network_list_asks",       "ravine_network_answer_ask",
-    "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule", "ravine_extensions_list",         "ravine_extensions_inspect",
-    "ravine_extensions_import",            "ravine_extensions_install",    "ravine_extensions_enable",       "ravine_extensions_disable",
-    "ravine_extensions_remove",            "ravine_panels_list",           "ravine_panels_show",             "ravine_computers_import",
-    "ravine_computers_setup_with_copy_in", "ravine_network_grant_service", "ravine_network_revoke_service",  "ravine_network_add_service_rule",
-    "ravine_ports_grant",                  "ravine_ports_revoke",          "ravine_client_open_ssh",         "ravine_client_open_ssh_at",
-    "ravine_client_protocol_version",      "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",
-    "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
-    "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
-    "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
-    "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",            "ravine_text_check",
-    "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",           "ravine_hosts_infer_name",
-    "ravine_record_read",                  "ravine_line_places",           "ravine_receipt_cut",             "ravine_launcher_resolve",
-    "ravine_launcher_spawn",               "ravine_launcher_lock_free",    "ravine_base_image_status",
+    "ravine_client_init",                  "ravine_client_deinit",           "ravine_buf_free",                 "ravine_client_open",
+    "ravine_client_close",                 "ravine_engine_status",           "ravine_engine_snapshot",          "ravine_engine_follow",
+    "ravine_engine_stop",                  "ravine_computers_setup",         "ravine_computers_list",           "ravine_computers_get",
+    "ravine_computers_start",              "ravine_computers_stop",          "ravine_computers_pause",          "ravine_computers_resume",
+    "ravine_computers_drop",               "ravine_computers_ssh_info",      "ravine_network_set_mode",         "ravine_network_allow_host",
+    "ravine_network_revoke_host",          "ravine_network_read_host",       "ravine_network_unread_host",      "ravine_network_list_hosts",
+    "ravine_secrets_add",                  "ravine_secrets_list",            "ravine_secrets_attach",           "ravine_secrets_detach",
+    "ravine_secrets_delete",               "ravine_checkpoints_create",      "ravine_checkpoints_list",         "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",             "ravine_checkpoints_diff",        "ravine_links_list_pending",       "ravine_links_approve",
+    "ravine_links_deny",                   "ravine_ports_list",              "ravine_ports_open",               "ravine_ports_close",
+    "ravine_record_query",                 "ravine_record_query_pages",      "ravine_record_browse",            "ravine_record_head",
+    "ravine_record_verify",                "ravine_record_opinions",         "ravine_receipts_list",            "ravine_receipts_get",
+    "ravine_receipts_get_between",         "ravine_receipts_export",         "ravine_receipts_export_between",  "ravine_extension_manifest_read",
+    "ravine_network_add_rule",             "ravine_extension_files_check",   "ravine_extension_refusal_about",  "ravine_network_remove_rule",
+    "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",        "ravine_network_answer_ask",
+    "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",          "ravine_extensions_inspect",
+    "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",        "ravine_extensions_disable",
+    "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",              "ravine_computers_import",
+    "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",   "ravine_network_add_service_rule",
+    "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",          "ravine_client_open_ssh_at",
+    "ravine_client_protocol_version",      "ravine_version_info",            "ravine_ssh_include_state",        "ravine_ssh_include_install",
+    "ravine_ssh_include_uninstall",        "ravine_cli_link_state",          "ravine_cli_link_install",         "ravine_cli_link_remove",
+    "ravine_host_sync_ssh",                "ravine_host_drop_ssh",           "ravine_host_platform",            "ravine_server_check",
+    "ravine_server_install",               "ravine_server_uninstall",        "ravine_record_disk_gap_is_loss",  "ravine_ports_preview_key",
+    "ravine_hosts_read",                   "ravine_hosts_change",            "ravine_recipes_list",             "ravine_text_check",
+    "ravine_attach_check",                 "ravine_export_path",             "ravine_preview_check",            "ravine_hosts_infer_name",
+    "ravine_record_read",                  "ravine_line_places",             "ravine_receipt_cut",              "ravine_launcher_resolve",
+    "ravine_launcher_spawn",               "ravine_launcher_lock_free",      "ravine_base_image_status",        "ravine_presenter_open",
+    "ravine_presenter_close",              "ravine_presenter_grain_project", "ravine_presenter_stratum_counts", "ravine_presenter_receipt_aperture",
+    "ravine_presenter_feed_meta",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2592,7 +2594,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 111), exported.len);
+    try testing.expectEqual(@as(usize, 117), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2625,6 +2627,11 @@ fn sameToC(comptime Z: type, comptime C: type) bool {
                 }
                 break :blk true;
             },
+            else => false,
+        },
+        .float => Z == C,
+        .array => |za| switch (@typeInfo(C)) {
+            .array => |ca| za.len == ca.len and sameToC(za.child, ca.child),
             else => false,
         },
         // A callback the caller passes, such as `RavineRecordPageFn`.
@@ -3726,6 +3733,7 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_launcher_lock_free")(str("/nonexistent/ravine/data"), &free));
     try testing.expect(free);
     var image_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try presentedOver(lib);
     try expectOk(lib("ravine_base_image_status")(str(data), .{ .present = false, .value = 0 }, &image_out));
     defer _ = lib("ravine_buf_free")(&image_out);
     try testing.expectEqualStrings("{\"v\":10,\"status\":null}", bufText(&image_out));
@@ -4880,6 +4888,108 @@ const cut_request = "{\"computer\":1,\"from\":null,\"to\":3,\"records\":[{\"comp
 
 /// Asks for the preview of computer 7 to load its one open forward.
 const preview_request = "{\"history\":\"0000000000000000000000000000abcd\",\"computer\":7,\"url\":\"http://3000.c7.localhost:49152/\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";
+
+/// Puts a record of two lines, the last the one of checkpoint 3, in the feed of computer 1.
+fn putRecord(_: void, p: *ravine.appcore.presenter.Presenter) anyerror!void {
+    const f = try p.follow(0, 1);
+    var reading: ravine.appcore.feed.Reading = .after(f, 0);
+    defer reading.deinit(p.gpa);
+    try reading.take(p.gpa, comptime tool: {
+        @setEvalBranchQuota(10_000);
+        const source = "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"tool_call\",\"tool\":\"bash\"}\n";
+        break :tool "{\"v\":1,\"seq\":4," ++ checkpoint_line[std.mem.indexOf(u8, checkpoint_line, "\"prev\"").?..std.mem.indexOf(u8, checkpoint_line, "\"source\"").?] ++ source;
+    });
+    try reading.take(p.gpa, checkpoint_line ++ "\n");
+    try f.settle(p.gpa, &reading);
+}
+
+/// Opens a presenter through the functions `lib` gives, and reads all it draws of a record.
+fn presentedOver(comptime of: anytype) !void {
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try testing.expectEqual(0, of("ravine_presenter_open")(config, config.len, &p));
+    try ravine.withPresenter(p, {}, putRecord);
+    const at = io.json.parseRfc3339("2026-11-28T10:00:00.000000000Z").?;
+
+    var meta: ravine.RavineFeedMeta = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_feed_meta")(p, 0, 1, &meta));
+    try testing.expectEqual(5, meta.last_seq);
+    try testing.expectEqual(2, meta.lines);
+    try testing.expectEqual(at, meta.first_ns);
+
+    var columns: [2]ravine.RavineGrainCol = undefined;
+    var len: usize = 0;
+    for ([_]u64{ 0, 3 }) |to| {
+        try testing.expectEqual(0, of("ravine_presenter_grain_project")(p, &.{ .computer = 1, .t0_ns = at, .t1_ns = at, .from_checkpoint = 0, .to_checkpoint = to, .host = 0, .keeps_later = false }, &columns, 2, &len));
+        try testing.expectEqual(2, len);
+        try testing.expectEqual([5]u64{ 0, 1, 0, 0, 0 }, columns[0].counts);
+        try testing.expectEqual(@as(u8, h.RAVINE_GRAIN_CONTROL), columns[0].flags);
+    }
+
+    var counts: ravine.RavineStratumCounts = undefined;
+    var particles: [h.RAVINE_APERTURE_SLOTS]ravine.RavineApertureParticle = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_stratum_counts")(p, 0, 1, at, &counts, &particles, particles.len, &len));
+    try testing.expectEqual(1, len);
+    try testing.expectEqual(1, counts.of_kind[h.RAVINE_LINE_TOOL]);
+    try testing.expectEqualStrings("Tool \u{b7} bash", particles[0].summary[0..particles[0].summary_len]);
+
+    var slots: [2]ravine.RavineReceiptSlot = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_receipt_aperture")(p, 0, 1, 0, 3, &counts, &slots, slots.len, &len));
+    // There are more than there is room for.
+    try testing.expectEqual(h.RAVINE_APERTURE_SLOTS, len);
+    try testing.expectEqual(@as(u32, h.RAVINE_LINE_TOOL), slots[1].kind);
+    try testing.expectEqual(0, of("ravine_presenter_close")(p));
+    try testing.expectEqual(@backingInt(ravine.Code.invalid_handle), of("ravine_presenter_close")(p));
+}
+
+/// The exported function `name`, not noted as called.
+fn calledDirectly(comptime name: []const u8) *const @TypeOf(@field(ravine, name)) {
+    return &@field(ravine, name);
+}
+
+test "a presenter draws a record into the caller's memory, without a started library, and refuses what it does not know" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try presentedOver(calledDirectly);
+
+    const kinds = [_]c_int{ h.RAVINE_LINE_MODEL, h.RAVINE_LINE_TOOL, h.RAVINE_LINE_FILE, h.RAVINE_LINE_HOST, h.RAVINE_LINE_DENIED, h.RAVINE_LINE_REPORT, h.RAVINE_LINE_GAP, h.RAVINE_LINE_UNREADABLE };
+    for (kinds, std.enums.values(ravine.appcore.grain.Kind)[0..kinds.len]) |of_header, kind| try testing.expectEqual(@as(c_int, @backingInt(kind)), of_header);
+    try testing.expectEqual(ravine.appcore.stratum.slots_max, h.RAVINE_APERTURE_SLOTS);
+    inline for (.{ .{ ravine.RavineGrainReq, 48 }, .{ ravine.RavineGrainCol, 48 }, .{ ravine.RavineStratumCounts, 64 }, .{ ravine.RavineApertureParticle, 224 }, .{ ravine.RavineReceiptSlot, 16 }, .{ ravine.RavineFeedMeta, 64 } }) |size| {
+        try testing.expectEqual(size[1], @sizeOf(size[0]));
+    }
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const none = @backingInt(ravine.Code.invalid_handle);
+    const unknown = @backingInt(api.ErrorCode.unknown_computer);
+    var p: ravine.RavinePresenter = 7;
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open("{}", 2, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open(null, 2, &p));
+    try testing.expectEqual(0, p);
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open("{}", 2, &p));
+    const config = "{\"hosts\":[{}]}";
+    try testing.expectEqual(0, ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p);
+    var len: usize = 9;
+    var meta: ravine.RavineFeedMeta = undefined;
+    var counts: ravine.RavineStratumCounts = undefined;
+    const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = 0, .t1_ns = 1, .from_checkpoint = 0, .to_checkpoint = 0, .host = 0, .keeps_later = false };
+    for ([_]struct { u64, i32 }{ .{ p, unknown }, .{ p + 1, none }, .{ 0, none } }) |case| {
+        try testing.expectEqual(case[1], ravine.ravine_presenter_feed_meta(case[0], 0, 1, &meta));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_stratum_counts(case[0], 0, 1, 0, &counts, null, 0, &len));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_receipt_aperture(case[0], 0, 1, 0, 1, &counts, null, 0, &len));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_grain_project(case[0], &asked, null, 0, &len));
+        try testing.expectEqual(0, len);
+    }
+    try testing.expectEqual(unknown, ravine.ravine_presenter_feed_meta(p, 1, 1, &meta));
+    try ravine.withPresenter(p, {}, putRecord);
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 9, &counts, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_feed_meta(p, 0, 1, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_stratum_counts(p, 0, 1, 0, null, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 3, &counts, null, 0, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, null, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, &asked, null, 1, &len));
+}
 
 /// Fails unless `status` refuses what was checked as `why`.
 fn expectRefused(why: []const u8, status: ravine.RavineStatus) !void {
