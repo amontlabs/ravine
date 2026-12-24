@@ -5,20 +5,40 @@
 #endif
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "ravine_mac.h"
+#include <limits.h>
 #include <string.h>
 
 @interface RavineSecretField : NSSecureTextField
 @end
 
 // Overwrites the characters of `text` where Core Foundation keeps them. A string short enough to be held
-// in its own pointer has no place to overwrite, and goes with the pointer.
+// in its own pointer has no place to overwrite, and goes with the pointer. A constant of the program is in
+// memory that cannot be written: Core Foundation counts its owners as LONG_MAX >> 3 or more.
 static void wipe_text(NSString *text) {
+    if (![text isKindOfClass:NSString.class] || text.length == 0) return;
     CFStringRef string = (__bridge CFStringRef)text;
+    if ((uint64_t)CFGetRetainCount(string) >= LONG_MAX >> 3) return;
     size_t length = text.length;
     void *wide = (void *)CFStringGetCharactersPtr(string);
-    void *bytes = wide ? NULL : (void *)CFStringGetCStringPtr(string, kCFStringEncodingASCII);
+    void *bytes = NULL;
+    // Core Foundation gives the bytes only for an encoding they can be read in, and each has one a character.
+    static const CFStringEncoding narrow[] = {kCFStringEncodingASCII, kCFStringEncodingMacRoman, kCFStringEncodingISOLatin1};
+    for (size_t i = 0; !wide && !bytes && i < sizeof narrow / sizeof *narrow; i++) {
+        bytes = (void *)CFStringGetCStringPtr(string, narrow[i]);
+    }
     if (wide) memset_s(wide, length * sizeof(UniChar), 0, length * sizeof(UniChar));
     if (bytes) memset_s(bytes, length, 0, length);
+}
+
+// Overwrites the `length` characters an editor holds or has just let go of, and empties it. Emptied alone,
+// it would keep them in its buffer.
+static void wipe_editor(NSTextView *editor, NSUInteger length) {
+    NSTextStorage *storage = editor.textStorage;
+    [editor.undoManager removeAllActionsWithTarget:storage];
+    [editor.undoManager removeAllActionsWithTarget:editor];
+    NSString *blank = [@"" stringByPaddingToLength:length withString:@"\0" startingAtIndex:0];
+    [storage.mutableString replaceCharactersInRange:NSMakeRange(0, storage.length) withString:blank];
+    editor.string = @"";
 }
 
 @implementation RavineSecretField
@@ -29,12 +49,7 @@ static void wipe_text(NSString *text) {
 - (void)wipe {
     wipe_text([self.cell objectValue]);
     NSTextView *editor = self.editor;
-    NSTextStorage *storage = editor.textStorage;
-    [editor.undoManager removeAllActionsWithTarget:storage];
-    [editor.undoManager removeAllActionsWithTarget:editor];
-    NSString *blank = [@"" stringByPaddingToLength:storage.length withString:@"\0" startingAtIndex:0];
-    [storage.mutableString replaceCharactersInRange:NSMakeRange(0, storage.length) withString:blank];
-    editor.string = @"";
+    wipe_editor(editor, editor.textStorage.length);
     self.stringValue = @"";
 }
 
@@ -73,8 +88,12 @@ static void wipe_text(NSString *text) {
     [self harden];
 }
 
+// The cell has the text now, and the window keeps the editor for its next field.
 - (void)textDidEndEditing:(NSNotification *)note {
+    NSTextView *editor = note.object;
+    NSUInteger length = editor.textStorage.length;
     [super textDidEndEditing:note];
+    wipe_editor(editor, length);
     rv_push(RAVINE_MAC_SECRET_FOCUS, 0);
 }
 
@@ -140,9 +159,11 @@ void ravine_mac_secret_hide(uint64_t host) {
     rv_remove(field);
 }
 
-uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, size_t *out_len) {
+uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, uint64_t *out_len) {
     RavineSecretField *field = field_of(host);
-    NSString *text = field.editor.textStorage.mutableString ?: field.stringValue;
+    // Asking the field for its text would make a copy that nothing overwrites.
+    id kept = [field.cell objectValue];
+    NSString *text = field.editor.textStorage.mutableString ?: ([kept isKindOfClass:NSString.class] ? kept : nil);
     NSRange left = NSMakeRange(0, text.length);
     NSUInteger used = 0;
     bool whole = out && cap > 0 && text.length > 0
@@ -150,6 +171,6 @@ uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, size_t 
         && left.length == 0;
     [field wipe];
     if (!whole && out) memset_s(out, cap, 0, cap);
-    *out_len = whole ? used : 0;
+    if (out_len) *out_len = whole ? used : 0;
     return whole;
 }

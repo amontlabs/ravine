@@ -39,6 +39,7 @@ static RavineTextPane *make_pane(void) {
 
 // UTF-8 with the bytes that are none of it replaced: a log can be cut in the middle of a character.
 static NSString *readable(const uint8_t *text, size_t len) {
+    if (!text || len == 0) return @"";
     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (string) return string;
     [NSString stringEncodingForData:[NSData dataWithBytes:text length:len] encodingOptions:@{
@@ -52,6 +53,7 @@ static NSString *readable(const uint8_t *text, size_t len) {
 void ravine_mac_text_pane_show(
     uint64_t host, float x, float y, float w, float h,
     const uint8_t *text, size_t text_len, bool mono, bool dark) {
+    if (!blood_mac_nswindow(host)) return;
     RavineTextPane *pane = rv_overlay(host, RavineTextPane.class) ?: make_pane();
     NSTextView *view = pane.text;
     rv_place(host, pane, NSMakeRect(x, y, w, h), dark, NSViewHeightSizable);
@@ -60,6 +62,8 @@ void ravine_mac_text_pane_show(
     view.textContainer.widthTracksTextView = !mono;
     view.textContainer.size = NSMakeSize(mono ? CGFLOAT_MAX : pane.contentSize.width, CGFLOAT_MAX);
     view.autoresizingMask = mono ? NSViewNotSizable : NSViewWidthSizable;
+    // Lines that scrolled sideways left the view as wide as the longest of them.
+    if (!mono) [view setFrameSize:NSMakeSize(pane.contentSize.width, NSHeight(view.frame))];
     // The same text keeps its selection and its place.
     NSString *string = readable(text, text_len);
     if ([string isEqualToString:view.string]) return;

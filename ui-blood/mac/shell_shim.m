@@ -25,9 +25,24 @@ static void wake_locked(void) {
 }
 
 // An appearance replaces the one that still waits, so a queue nobody reads fills only with what a
-// person did, and past EVENT_CAP of those the new ones are dropped.
-void rv_push(uint32_t kind, uint64_t arg) {
+// person did, and past EVENT_CAP of those the new ones are dropped. A quit and a closed preview are said
+// once and waited for, so they take the place of the oldest event that is neither.
+static bool must_arrive(uint32_t kind) { return kind == RAVINE_MAC_QUIT || kind == RAVINE_MAC_PREVIEW_CLOSED; }
+
+static void evict_locked(void) {
+    uint32_t gone = 0;
+    while (gone < g_count && must_arrive(g_events[(g_first + gone) % EVENT_CAP].kind)) gone++;
+    if (gone == g_count) return;
+    for (uint32_t i = gone; i + 1 < g_count; i++) {
+        g_events[(g_first + i) % EVENT_CAP] = g_events[(g_first + i + 1) % EVENT_CAP];
+    }
+    g_count--;
+}
+
+bool rv_push(uint32_t kind, uint64_t arg) {
     os_unfair_lock_lock(&g_lock);
+    bool queued = true;
+    if (g_count == EVENT_CAP && must_arrive(kind)) evict_locked();
     uint32_t last = (g_first + g_count + EVENT_CAP - 1) % EVENT_CAP;
     if (g_count > 0 && kind == RAVINE_MAC_APPEARANCE && g_events[last].kind == kind) {
         g_events[last].arg = arg;
@@ -36,14 +51,17 @@ void rv_push(uint32_t kind, uint64_t arg) {
         g_events[at].kind = kind;
         g_events[at].arg = arg;
         if (g_count == 1) wake_locked();
+    } else {
+        queued = false;
     }
     os_unfair_lock_unlock(&g_lock);
+    return queued;
 }
 
 uint32_t ravine_mac_poll_event(uint64_t *arg) {
     os_unfair_lock_lock(&g_lock);
     uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_MAC_NONE;
-    *arg = g_count > 0 ? g_events[g_first].arg : 0;
+    if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0;
     if (g_count > 0) {
         g_first = (g_first + 1) % EVENT_CAP;
         g_count--;
@@ -55,6 +73,7 @@ uint32_t ravine_mac_poll_event(uint64_t *arg) {
 // MARK: Shared by the views laid over Blood's
 
 NSString *rv_text(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0) return @"";
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
 }
 
@@ -101,10 +120,18 @@ void rv_place(uint64_t host, NSView *view, NSRect rect, bool dark, NSAutoresizin
     if (view.superview != root) [root addSubview:view];
 }
 
+static bool is_laid_over(NSResponder *responder) {
+    Class field = NSClassFromString(@"RavineSecretField"), pane = NSClassFromString(@"RavineTextPane");
+    NSView *view = [responder isKindOfClass:NSView.class] ? (NSView *)responder : nil;
+    while (view && ![view isKindOfClass:field] && ![view isKindOfClass:pane]) view = view.superview;
+    return view != nil;
+}
+
 // Blood's own view is the first that takes the keyboard. It must have it back, not the window: the
 // input methods and dead keys of Blood's fields go through the view that has the keyboard.
 void rv_resign(NSWindow *window) {
-    if (![window.firstResponder isKindOfClass:NSTextView.class]) return;
+    NSResponder *typing = window.firstResponder;
+    if (![typing isKindOfClass:NSTextView.class] && !is_laid_over(typing)) return;
     for (NSView *view in window.contentView.subviews) {
         if (view.acceptsFirstResponder && [window makeFirstResponder:view]) return;
     }
@@ -196,6 +223,8 @@ static uint32_t g_look, g_menu_state;
 static NSMenu *g_go;
 static NSStatusItem *g_status;
 static NSMutableArray<NSValue *> *g_quits;
+// Blood posts it for its window: AppKit tells only the window's delegate.
+static NSNotificationName const FULL_SCREEN_FAILED = @"BloodUiWindowDidFailToEnterFullScreenNotification";
 
 static void push_appearance(void) {
     NSWorkspace *mac = NSWorkspace.sharedWorkspace;
@@ -218,21 +247,24 @@ static void push_appearance(void) {
 }
 // A toolbar would lay a band of its own over the top bar of a full-screen window.
 - (void)fullScreenChanged:(NSNotification *)note {
-    ((NSWindow *)note.object).toolbar.visible = [note.name isEqualToString:NSWindowDidExitFullScreenNotification];
+    ((NSWindow *)note.object).toolbar.visible = ![note.name isEqualToString:NSWindowWillEnterFullScreenNotification];
 }
 - (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
     (void)event, (void)reply;
     rv_push(RAVINE_MAC_REOPEN, 0);
 }
 // The sender, the login window for a logout, waits for the reply until ravine_mac_answer_quit. AppKit's
-// own handler would ask Blood's delegate, which says no at once, and a no calls off the logout.
+// own handler would ask Blood's delegate, which says no at once, and a no calls off the logout. A quit
+// that Ravine will never hear of is answered no at once, so that its sender does not wait for nothing.
 - (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
-    (void)reply;
     NSAppleEventDescriptor *given = [event attributeDescriptorForKeyword:kAEQuitReason] ?: [event paramDescriptorForKeyword:kAEQuitReason];
     OSType why = given.enumCodeValue ?: given.typeCodeValue;
+    if (!rv_push(RAVINE_MAC_QUIT, why == kAEReallyLogOut || why == kAEShutDown || why == kAERestart)) {
+        [reply setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:userCanceledErr] forKeyword:keyErrorNumber];
+        return;
+    }
     NSAppleEventManagerSuspensionID waiting = [NSAppleEventManager.sharedAppleEventManager suspendCurrentAppleEvent];
     if (waiting) [g_quits addObject:[NSValue valueWithPointer:waiting]];
-    rv_push(RAVINE_MAC_QUIT, why == kAEReallyLogOut || why == kAEShutDown || why == kAERestart);
 }
 - (void)statusItem:(id)sender {
     (void)sender;
@@ -266,15 +298,16 @@ void ravine_mac_set_appearance(uint32_t look) {
 
 uint32_t ravine_mac_answer_quit(bool quit) {
     NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
-    uint32_t answered = (uint32_t)g_quits.count;
-    for (NSValue *value in g_quits) {
+    // Resuming one can bring in another, which waits for an answer of its own.
+    NSArray<NSValue *> *pending = [g_quits copy];
+    [g_quits removeAllObjects];
+    for (NSValue *value in pending) {
         NSAppleEventManagerSuspensionID waiting = value.pointerValue;
         NSAppleEventDescriptor *no = [NSAppleEventDescriptor descriptorWithInt32:userCanceledErr];
         if (!quit) [[events replyAppleEventForSuspensionID:waiting] setParamDescriptor:no forKeyword:keyErrorNumber];
         [events resumeWithSuspensionID:waiting];
     }
-    [g_quits removeAllObjects];
-    return answered;
+    return (uint32_t)pending.count;
 }
 
 // MARK: Menus
@@ -292,8 +325,10 @@ static NSMenu *add_menu(NSMenu *bar, NSInteger at, NSString *title) {
     return menu;
 }
 
-static void add_find(NSMenu *edit, NSString *title, NSString *key, NSTextFinderAction action) {
-    [edit addItemWithTitle:title action:@selector(performTextFinderAction:) keyEquivalent:key].tag = action;
+static NSMenuItem *add_find(NSMenu *edit, NSString *title, NSString *key, NSTextFinderAction action) {
+    NSMenuItem *item = [edit addItemWithTitle:title action:@selector(performTextFinderAction:) keyEquivalent:key];
+    item.tag = action;
+    return item;
 }
 
 // Blood's bar is App, Edit, View, Window, and it tells its Edit menu by the pointer to keep ⌘C and its
@@ -316,7 +351,8 @@ static bool build_menus(NSMenu *bar) {
     [edit addItem:NSMenuItem.separatorItem];
     add_find(edit, @"Find…", @"f", NSTextFinderActionShowFindInterface);
     add_find(edit, @"Find Next", @"g", NSTextFinderActionNextMatch);
-    add_find(edit, @"Find Previous", @"G", NSTextFinderActionPreviousMatch);
+    add_find(edit, @"Find Previous", @"G", NSTextFinderActionPreviousMatch).keyEquivalentModifierMask =
+        NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
     add(view, 0, RAVINE_MAC_INSPECTOR, @"Toggle Inspector", @"i");
     [view insertItem:NSMenuItem.separatorItem atIndex:1];
@@ -340,16 +376,24 @@ static bool build_menus(NSMenu *bar) {
 }
 
 uint32_t ravine_mac_install_menus(int32_t wake_fd) {
-    os_unfair_lock_lock(&g_lock);
-    if (g_wake >= 0) close(g_wake);
-    g_wake = wake_fd < 0 ? -1 : fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
     // A write must neither wait on a full pipe nor end the app when the other end is gone.
-    if (g_wake >= 0) {
-        (void)fcntl(g_wake, F_SETFL, fcntl(g_wake, F_GETFL) | O_NONBLOCK);
-        (void)fcntl(g_wake, F_SETNOSIGPIPE, 1);
+    int next = wake_fd < 0 ? -1 : fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
+    if (next >= 0) {
+        int flags = fcntl(next, F_GETFL);
+        if (flags < 0 || fcntl(next, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(next);
+            next = -1;
+        } else {
+            (void)fcntl(next, F_SETNOSIGPIPE, 1);
+        }
     }
+    if (wake_fd >= 0 && next < 0) return 0;
+    os_unfair_lock_lock(&g_lock);
+    int old = g_wake;
+    g_wake = next;
     if (g_count > 0) wake_locked();
     os_unfair_lock_unlock(&g_lock);
+    if (old >= 0) close(old);
     if (g_go) return 1;
 
     g_quits = [NSMutableArray new];
@@ -369,6 +413,7 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
 // The first seven computers have a key: ⌘2 to ⌘4, then ⌘6 to ⌘9, since ⌘5 is Secrets.
 void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
     g_menu_state = state;
+    if (!ids || !names || names_len == 0) count = 0;
     for (NSMenuItem *item in g_go.itemArray) {
         if (item.tag == RAVINE_MAC_COMPUTER) [g_go removeItem:item];
     }
@@ -396,7 +441,9 @@ uint32_t ravine_mac_configure_main_window(uint64_t host) {
     }
     window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
     window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
-    for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+    // Observed once however often this is called.
+    for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, FULL_SCREEN_FAILED]) {
+        [NSNotificationCenter.defaultCenter removeObserver:shim() name:name object:window];
         [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(fullScreenChanged:) name:name object:window];
     }
     return [window setFrameAutosaveName:@"ravine.main"];

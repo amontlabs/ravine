@@ -1,8 +1,8 @@
 // The windows that preview a computer's ports, one a computer. Each web view keeps web data of its own
 // and sends every request through the computer's preview proxy, so through the computer's rules. Its main
 // frame loads only the computer's open forwards, `<guest port>.c<computer>.localhost:<port of this Mac>`.
-// It opens no window and shows no dialog of the page, uploads no file of the Mac, and downloads nothing:
-// WebKit refuses each of these when its delegate does not answer for it.
+// It opens no window and shows no dialog of the page, and uploads no file of the Mac: WebKit refuses each
+// of these when its delegate does not answer for it. It downloads nothing: a download is cancelled.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
 #endif
@@ -14,14 +14,26 @@
 
 // MARK: What a page can load
 
+// Between the scheme and the path, WebKit reads a `\` as a `/` and Foundation does not, so the two would
+// not agree on the host.
+static bool has_backslash_in_authority(NSString *address) {
+    NSRange start = [address rangeOfString:@"://"];
+    if (start.location == NSNotFound) return false;
+    NSString *rest = [address substringFromIndex:NSMaxRange(start)];
+    NSRange end = [rest rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+    return [end.location == NSNotFound ? rest : [rest substringToIndex:end.location] containsString:@"\\"];
+}
+
 static bool allows_main_frame(NSURL *url, uint64_t computer, NSSet<NSNumber *> *ports) {
-    if (!url) return false;
+    if (!url || has_backslash_in_authority(url.absoluteString)) return false;
     NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
     NSString *scheme = parts.scheme.lowercaseString, *host = parts.percentEncodedHost.lowercaseString;
     bool tls = [scheme isEqualToString:@"https"];
     if (!(tls || [scheme isEqualToString:@"http"]) || parts.percentEncodedUser || parts.percentEncodedPassword) return false;
     if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
-    unsigned port = parts.port ? parts.port.unsignedIntValue : tls ? 443 : 80;
+    // Read whole: cut to 32 bits, a longer number would pass for an open port.
+    long long port = parts.port ? parts.port.longLongValue : tls ? 443 : 80;
+    if (port < 1 || port > 65535) return false;
     for (NSNumber *open in ports) {
         unsigned pair = open.unsignedIntValue;
         NSString *name = [NSString stringWithFormat:@"%u.c%llu.localhost", pair >> 16, computer];
@@ -85,13 +97,14 @@ static bool switch_off(WKPreferences *preferences, NSString *setter, NSString *g
 }
 
 // `guarded` says whether both ways WebKit has around the proxy are off: WebRTC, and the DNS lookups of
-// the names a page links to.
+// the names a page links to. The answer is nil when macOS makes no proxy: nothing may load without one.
 static WKWebViewConfiguration *web_configuration(NSUUID *store, uint16_t proxy_port, const uint8_t *key, size_t key_len, bool *guarded) {
     char port[6], password[65] = "none";
     snprintf(port, sizeof port, "%u", proxy_port);
+    nw_proxy_config_t proxy = nw_proxy_config_create_http_connect(nw_endpoint_create_host("127.0.0.1", port), NULL);
+    if (!proxy) return nil;
     // With no password, a proxy that asks for one has macOS ask the person. A wrong one is refused at once.
     if (key_len == 64) memcpy(password, key, key_len);
-    nw_proxy_config_t proxy = nw_proxy_config_create_http_connect(nw_endpoint_create_host("127.0.0.1", port), NULL);
     nw_proxy_config_set_username_and_password(proxy, "ravine", password);
     memset_s(password, sizeof password, 0, sizeof password);
     // Never around the proxy: a request it cannot carry fails.
@@ -112,7 +125,7 @@ static WKWebViewConfiguration *web_configuration(NSUUID *store, uint16_t proxy_p
 
 // MARK: One preview
 
-@interface RavinePreview : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+@interface RavinePreview : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate>
 @end
 
 static NSMutableArray<RavinePreview *> *g_previews;
@@ -125,11 +138,12 @@ static NSMutableArray<RavinePreview *> *g_previews;
     NSWindow *_window;
     WKWebView *_web;
     NSArray<NSString *> *_notices; // said after the address
-    NSURL *_asked;                 // where the main frame was last sent
+    NSURL *_asked;                 // where the main frame last went, or was to go when it shows no page
+    NSURL *_pending;               // what Ravine asked for since, until the policy answers for it
     NSView *_failure;              // covers the web view when the page did not load
     uint32_t _compiles;            // a compile that ends after a newer one began is dropped
     bool _ready, _compiling;       // the rules of _ports are in place, or on their way
-    bool _waits;                   // _asked loads once they are
+    bool _waits;                   // _pending, or _asked again, loads once they are
     bool _shows;                   // the main frame shows a page
     bool _explained;               // the policy that ended the last load said why
     bool _closed_by_app;
@@ -170,11 +184,11 @@ static NSMutableArray<RavinePreview *> *g_previews;
     [controller removeAllContentRuleLists];
     [controller addContentRuleList:list];
     _ready = YES;
-    if (_waits) [self load:_asked];
+    if (_waits) [self load:_pending ?: _asked];
 }
 
 - (void)load:(NSURL *)url {
-    _asked = url;
+    _pending = url;
     _waits = !_ready;
     if (_ready) [_web loadRequest:[NSURLRequest requestWithURL:url]];
     else if (!_compiling) [self allow:_ports];
@@ -182,7 +196,7 @@ static NSMutableArray<RavinePreview *> *g_previews;
 
 - (void)retry:(NSButton *)button {
     button.enabled = NO;
-    [self load:_asked];
+    [self load:_pending ?: _asked];
 }
 
 - (void)clear {
@@ -224,6 +238,8 @@ static NSMutableArray<RavinePreview *> *g_previews;
     NSURL *url = action.request.URL;
     bool main = action.targetFrame.mainFrame, allowed = action.targetFrame && !action.shouldPerformDownload
         && (main ? allows_main_frame(url, _computer, _ports) : allows_subframe(url));
+    // One that waits for the rules has not been asked of WebKit yet.
+    if (main && !_waits) _pending = nil;
     if (main && allowed) {
         _asked = url;
         _explained = NO;
@@ -247,6 +263,26 @@ static NSMutableArray<RavinePreview *> *g_previews;
         [self fail:[NSString stringWithFormat:@"The server answered %ld with an empty page.", http.statusCode] short:@"Not loaded"];
     }
     decide(!empty && answer.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+}
+
+// The policies above refuse every download they are asked about. One that WebKit starts all the same ends
+// here, and is given no place to write to.
+- (void)webView:(WKWebView *)web navigationAction:(WKNavigationAction *)action didBecomeDownload:(WKDownload *)download {
+    (void)web, (void)action;
+    download.delegate = self;
+    [download cancel:nil];
+}
+
+- (void)webView:(WKWebView *)web navigationResponse:(WKNavigationResponse *)answer didBecomeDownload:(WKDownload *)download {
+    (void)web, (void)answer;
+    download.delegate = self;
+    [download cancel:nil];
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
+    suggestedFilename:(NSString *)name completionHandler:(void (^)(NSURL *))answer {
+    (void)download, (void)response, (void)name;
+    answer(nil);
 }
 
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
@@ -301,6 +337,8 @@ static NSMutableArray<RavinePreview *> *g_previews;
     [_web.configuration.userContentController removeAllContentRuleLists];
     [_web removeFromSuperview];
     [self clear];
+    _web = nil;
+    _window.delegate = nil;
     _window = nil;
     if (!_closed_by_app) rv_push(RAVINE_MAC_PREVIEW_CLOSED, _preview);
     [g_previews removeObjectIdenticalTo:self];
@@ -320,14 +358,17 @@ static RavinePreview *find(uint64_t preview) {
 }
 
 static NSSet<NSNumber *> *set_of(const uint32_t *ports, size_t count) {
+    if (!ports) return [NSSet set];
     NSMutableSet *set = [NSMutableSet new];
     for (size_t i = 0; i < count; i++) [set addObject:@(ports[i])];
     return set;
 }
 
 static bool is_key(const uint8_t *key, size_t len) {
+    if (len == 0) return true;
+    if (len != 64 || !key) return false;
     for (size_t i = 0; i < len; i++) if (!(key[i] >= '0' && key[i] <= '9') && !(key[i] >= 'a' && key[i] <= 'f')) return false;
-    return len == 64 || len == 0;
+    return true;
 }
 
 uint32_t ravine_mac_preview_open(
@@ -337,18 +378,19 @@ uint32_t ravine_mac_preview_open(
     const uint8_t *name, size_t name_len, const uint8_t *url, size_t url_len) {
     NSUUID *data = [[NSUUID alloc] initWithUUIDString:rv_text(store, store_len)];
     NSURL *address = [NSURL URLWithString:rv_text(url, url_len)];
-    if (!data || !address || !is_key(key, key_len)) return 0;
+    if (!data || !address || !is_key(key, key_len) || proxy_port == 0) return 0;
     RavinePreview *it = find(preview);
     if (!it) {
         // The computer's proxy was opened again: the window of the last opening has a key that is gone.
         for (RavinePreview *old in g_previews.copy) if ([old->_store isEqual:data]) [old close];
+        bool guarded = false;
+        WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
+        if (!config) return 0;
         if (!g_previews) g_previews = [NSMutableArray new];
         [g_previews addObject:it = [RavinePreview new]];
         it->_preview = preview;
         it->_computer = computer;
         it->_store = data;
-        bool guarded = false;
-        WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
         NSRect frame = NSMakeRect(0, 0, 1100, 760);
         it->_web = [[WKWebView alloc] initWithFrame:frame configuration:config];
         it->_web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -369,12 +411,15 @@ uint32_t ravine_mac_preview_open(
         NSWindow *over = NSApp.mainWindow;
         NSRect at = [it->_window frameRectForContentRect:frame], on = over.frame;
         at.origin = NSMakePoint(round(NSMidX(on) - NSWidth(at) / 2), round(NSMidY(on) - NSHeight(at) / 2));
-        if (over) [it->_window setFrame:[it->_window constrainFrameRect:at toScreen:over.screen] display:NO];
+        if (over.visible && over.screen) [it->_window setFrame:[it->_window constrainFrameRect:at toScreen:over.screen] display:NO];
         else [it->_window center];
     }
     it->_window.title = [rv_text(name, name_len) stringByAppendingString:@" · Preview in Ravine"];
-    it->_asked = address;
-    [it say:nil];
+    // A page that is there keeps its address until another takes its place: this one may be refused.
+    if (!it->_shows) {
+        it->_asked = address;
+        [it say:nil];
+    }
     [it allow:set_of(ports, port_count)];
     [it load:address];
     [it->_window makeKeyAndOrderFront:nil];
@@ -390,15 +435,36 @@ void ravine_mac_preview_close_all(void) {
     for (RavinePreview *it in g_previews.copy) [it close];
 }
 
-// The stores to keep are read once WebKit has answered: a computer made meanwhile may have web data.
+static NSArray<NSString *> *g_keep;
+static bool g_sweeping, g_sweep_again;
+
+// The stores to keep are read once WebKit has answered: a computer made meanwhile may have web data. The
+// sweep ends once WebKit has answered for each store it was to remove, so no store is removed twice at once.
+static void sweep(void) {
+    g_sweeping = true;
+    g_sweep_again = false;
+    [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *all) {
+        dispatch_group_t removals = dispatch_group_create();
+        for (NSUUID *store in all) {
+            if ([g_keep containsObject:store.UUIDString]) continue;
+            dispatch_group_enter(removals);
+            [WKWebsiteDataStore removeDataStoreForIdentifier:store completionHandler:^(NSError *error) {
+                (void)error;
+                dispatch_group_leave(removals);
+            }];
+        }
+        dispatch_group_notify(removals, dispatch_get_main_queue(), ^{
+            g_sweeping = false;
+            if (g_sweep_again) sweep();
+        });
+    }];
+}
+
 void ravine_mac_preview_sweep(const uint8_t *stores, size_t stores_len) {
-    static NSArray<NSString *> *keep;
-    keep = [rv_text(stores, stores_len).uppercaseString componentsSeparatedByString:@"\n"];
+    g_keep = [rv_text(stores, stores_len).uppercaseString componentsSeparatedByString:@"\n"];
+    g_sweep_again = g_sweeping;
+    if (g_sweeping) return;
     // Making a data store sets WebKit up; listing them before that crashes in its run loop.
     (void)WKWebsiteDataStore.defaultDataStore;
-    [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *all) {
-        for (NSUUID *store in all) {
-            if (![keep containsObject:store.UUIDString]) [WKWebsiteDataStore removeDataStoreForIdentifier:store completionHandler:^(NSError *e) { (void)e; }];
-        }
-    }];
+    sweep();
 }

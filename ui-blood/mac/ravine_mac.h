@@ -56,7 +56,8 @@ uint32_t ravine_mac_configure_main_window(uint64_t host);
 
 // Adds Ravine's menus to Blood's and starts sending events, the first of which is
 // RAVINE_MAC_APPEARANCE. Call it once Blood has opened a window. `wake_fd` is the write end of a pipe; it
-// is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none).
+// is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none). It
+// answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated.
 uint32_t ravine_mac_install_menus(int32_t wake_fd);
 
 // What the menus show: the computers of the Go menu in their order, by id and by name (one name a
@@ -84,7 +85,7 @@ void ravine_mac_secret_show(uint64_t host, float x, float y, float w, float h, b
 void ravine_mac_secret_focus(uint64_t host);
 void ravine_mac_secret_resign(uint64_t host);
 void ravine_mac_secret_hide(uint64_t host);
-uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, size_t *out_len);
+uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, uint64_t *out_len);
 
 // The read-only text pane, placed as the secret field is, and as tall as the window lets it. `mono` text
 // keeps its lines and scrolls sideways; other text wraps.
@@ -120,7 +121,8 @@ uint32_t blood_mac_register_material(
     uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
 
 // Shared by the files of this folder.
-void rv_push(uint32_t kind, uint64_t arg);
+// Says whether the event is in the queue.
+bool rv_push(uint32_t kind, uint64_t arg);
 NSString *rv_text(const uint8_t *bytes, size_t len);
 NSColor *rv_color(uint32_t light, uint32_t dark);
 NSFont *rv_font(NSString *face, CGFloat size);
@@ -130,7 +132,8 @@ uint32_t rv_key(SEL command);
 __kindof NSView *rv_overlay(uint64_t host, Class kind);
 // Mounts `view` over Blood's if it is not yet, at a rectangle given from the top left of the window.
 void rv_place(uint64_t host, NSView *view, NSRect rect, bool dark, NSAutoresizingMaskOptions sizing);
-// Gives the keyboard back to Blood when text laid over it has it.
+// Gives the keyboard back to Blood when text laid over it has it, or anything else in the secret field or
+// the text pane, such as a button of the find bar.
 void rv_resign(NSWindow *window);
 // Takes `view` off the window, and the keyboard with it when it has it.
 void rv_remove(NSView *view);

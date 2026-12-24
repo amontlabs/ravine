@@ -128,6 +128,7 @@ static void test_menus(NSMenu *edit, NSInteger edit_items) {
     [titles removeObjectAtIndex:0];
     CHECK([titles isEqual:@[@"File", @"Edit", @"View", @"Go", @"Window"]]);
     CHECK([menu(@"View") indexOfItemWithTitle:@"Enter Full Screen"] > 0);
+    CHECK([edit itemWithTitle:@"Find Previous"].keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
 
     uint64_t ids[9] = {70, 71, 72, 73, 74, 75, 76, 77, 78};
     const char *names = "a\nb\nc\nd\ne\nf\ng\nh\ni";
@@ -144,6 +145,9 @@ static void test_menus(NSMenu *edit, NSInteger edit_items) {
     press(kVK_ANSI_R, kCGEventFlagMaskCommand); // nothing to reconnect
     CHECK(next_is(RAVINE_MAC_NONE, 0));
     ravine_mac_set_menus(ids, 0, NULL, 0, RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
+    CHECK(menu(@"Go").numberOfItems == 5);
+    ravine_mac_set_menus(NULL, 2, (const uint8_t *)names, strlen(names), RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
+    ravine_mac_set_menus(ids, 2, NULL, 0, RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
     CHECK(menu(@"Go").numberOfItems == 5);
     CHECK(press(kVK_ANSI_R, kCGEventFlagMaskCommand) && next_is(RAVINE_MAC_RECONNECT, 0));
     NSMenu *app = [NSApp.mainMenu itemAtIndex:0].submenu;
@@ -172,6 +176,14 @@ static void test_wake(int wake_r) {
     for (uint32_t i = 0; i < 1000; i++) rv_push(RAVINE_MAC_PANE_KEY, i); // more than it holds: the oldest stay
     CHECK(next_is(RAVINE_MAC_PANE_KEY, 0));
     drain();
+    CHECK(ravine_mac_poll_event(NULL) == RAVINE_MAC_NONE && rv_text(NULL, 4).length == 0);
+    int closed = dup(wake_r);
+    close(closed);
+    CHECK(ravine_mac_install_menus(closed) == 0); // and the pipe it had still wakes
+    while (read(wake_r, byte, sizeof byte) > 0) {}
+    rv_push(RAVINE_MAC_PANE_KEY, 0);
+    CHECK(read(wake_r, byte, sizeof byte) == 1);
+    drain();
 
     ravine_mac_set_appearance(RAVINE_MAC_LOOK_DARK);
     ravine_mac_set_appearance(RAVINE_MAC_LOOK_LIGHT);
@@ -196,6 +208,45 @@ static NSTask *start_asking(AEEventID what) {
     return [NSTask launchedTaskWithExecutableURL:NSBundle.mainBundle.executableURL arguments:arguments error:nil terminationHandler:nil];
 }
 
+// Has a process ask this one to quit, and returns once RavineShim has handled it, with no event read.
+static NSTask *asked_to_quit(void) {
+    static bool handled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL quit = @selector(quit:reply:);
+        Method method = class_getInstanceMethod(NSClassFromString(@"RavineShim"), quit);
+        void (*handle)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id self, id event, id reply) {
+            handle(self, quit, event, reply);
+            handled = true;
+        }));
+    });
+    handled = false;
+    NSTask *asking = start_asking(kAEQuitApplication);
+    CHECK(wait_for(^bool { return handled; }));
+    return asking;
+}
+
+// A queue that nobody reads still hears of the quit, in the place of its oldest key. Full of events that
+// must all arrive, it has no place, and the quit is answered no at once.
+static void test_quit_when_full(void) {
+    drain();
+    for (uint32_t i = 0; i < 256; i++) rv_push(i == 0 ? RAVINE_MAC_PREVIEW_CLOSED : RAVINE_MAC_PANE_KEY, i);
+    NSTask *asking = asked_to_quit();
+    CHECK(asking.running && next_is(RAVINE_MAC_PREVIEW_CLOSED, 0));
+    bool in_order = true;
+    for (uint32_t i = 2; i < 256; i++) in_order = in_order && next_is(RAVINE_MAC_PANE_KEY, i);
+    CHECK(in_order && next_is(RAVINE_MAC_QUIT, 1) && next_is(RAVINE_MAC_NONE, 0));
+    CHECK(ravine_mac_answer_quit(true) == 1);
+    CHECK(wait_for(^bool { return !asking.running; }) && asking.terminationStatus == 0);
+
+    for (uint32_t i = 0; i < 256; i++) rv_push(RAVINE_MAC_PREVIEW_CLOSED, i);
+    NSTask *refused = asked_to_quit();
+    CHECK(wait_for(^bool { return !refused.running; }) && refused.terminationStatus == 1);
+    CHECK(ravine_mac_answer_quit(true) == 0 && next_is(RAVINE_MAC_PREVIEW_CLOSED, 0));
+    drain();
+}
+
 static void test_quit(void) {
     drain();
     for (int quit = 0; quit < 2; quit++) {
@@ -209,6 +260,7 @@ static void test_quit(void) {
     NSTask *clicking = start_asking(kAEReopenApplication);
     CHECK(wait_for(^bool { uint64_t arg; return ravine_mac_poll_event(&arg) == RAVINE_MAC_REOPEN; }));
     CHECK(wait_for(^bool { return !clicking.running; }) && clicking.terminationStatus == 0);
+    test_quit_when_full();
 }
 
 static void test_window(void) {
@@ -218,6 +270,11 @@ static void test_window(void) {
     CGFloat top = NSHeight(window().frame), center = NSMidY([close convertRect:close.bounds toView:nil]);
     CHECK(top - NSHeight(window().contentLayoutRect) == 40 && fabs(top - center - 20) <= 0.5);
     CHECK([window().frameAutosaveName isEqualToString:@"ravine.main"]);
+    // Full screen that fails leaves the toolbar where it was.
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowWillEnterFullScreenNotification object:window()];
+    CHECK(!window().toolbar.visible);
+    [NSNotificationCenter.defaultCenter postNotificationName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION object:window()];
+    CHECK(window().toolbar.visible);
 }
 
 // How often a text is in the memory this process holds. `masked` is the text with each byte turned over,
@@ -253,6 +310,45 @@ static void type(const uint8_t *masked, size_t len) {
     wipe_text(text);
 }
 
+struct form { const uint8_t *bytes; size_t len, stride; };
+
+// Types a secret, gives the keyboard back, then takes it: the editor it was typed in belongs to no field by
+// then. `text` is the secret in UTF-8 and `forms` are the ways a string can hold it, each turned over.
+static void check_nothing_left(const uint8_t *text, size_t len, const struct form *forms, size_t count) {
+    uint8_t out[64];
+    uint64_t taken = 0;
+    @autoreleasepool {
+        ravine_mac_secret_focus(g_host);
+        type(text, len);
+        ravine_mac_secret_resign(g_host);
+        CHECK(!field_of(g_host).currentEditor && ravine_mac_secret_take(g_host, out, sizeof out, &taken) == 1 && taken == len);
+        bool same = true;
+        for (size_t i = 0; i < len; i++) same = same && out[i] == (uint8_t)~text[i];
+        CHECK(same);
+        memset_s(out, sizeof out, 0, sizeof out);
+    }
+    for (size_t i = 0; i < count; i++) CHECK(SANITIZED || copies_in_memory(forms[i].bytes, forms[i].len, forms[i].stride) == 0);
+}
+
+static void test_secret_let_go(void) {
+    uint8_t plain[20];
+    for (size_t i = 0; i < sizeof plain; i++) plain[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
+    check_nothing_left(plain, sizeof plain, (struct form[]){{plain, sizeof plain, 1}, {plain, sizeof plain, 2}}, 2);
+
+    // Every character fits in eight bits and none is ASCII alone: é is E9 in Latin-1 and in the low byte of
+    // UTF-16, and 8E in Mac Roman; £ is A3 in all three.
+    uint8_t utf8[40], latin[20], roman[20];
+    size_t len = 0;
+    for (size_t i = 0; i < sizeof latin; i++) {
+        bool pound = arc4random_uniform(2);
+        latin[i] = (uint8_t)~(pound ? 0xa3 : 0xe9);
+        roman[i] = (uint8_t)~(pound ? 0xa3 : 0x8e);
+        utf8[len++] = (uint8_t)~(pound ? 0xc2 : 0xc3);
+        utf8[len++] = (uint8_t)~(pound ? 0xa3 : 0xa9);
+    }
+    check_nothing_left(utf8, len, (struct form[]){{utf8, len, 1}, {latin, sizeof latin, 1}, {latin, sizeof latin, 2}, {roman, sizeof roman, 1}}, 4);
+}
+
 static void test_secret(void) {
     ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
     RavineSecretField *field = field_of(g_host);
@@ -273,7 +369,7 @@ static void test_secret(void) {
     CHECK(!editor.automaticTextCompletionEnabled && !editor.automaticTextReplacementEnabled);
 
     uint8_t masked[40], out[64];
-    size_t len = 0;
+    uint64_t len = 0;
     for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
     // Typed, let go of, taken up again and typed on: the text has been in the field and in its editor.
     @autoreleasepool {
@@ -302,6 +398,12 @@ static void test_secret(void) {
     CHECK(held.length == 40 && ravine_mac_secret_take(g_host, out, sizeof out, &len) == 1 && len == 40);
     for (NSUInteger i = 0; i < 40; i++) CHECK([held characterAtIndex:i] == 0);
     memset_s(out, sizeof out, 0, sizeof out);
+    test_secret_let_go();
+    NSString *constant = @"a constant cannot be written", *wide = @"é constant";
+    wipe_text(constant);
+    wipe_text(wide);
+    wipe_text((id)@5);
+    CHECK([constant characterAtIndex:0] == 'a' && [wide characterAtIndex:0] == 0xe9);
     ravine_mac_secret_focus(g_host);
     editor = (NSTextView *)field.currentEditor;
 
@@ -324,6 +426,7 @@ static void test_secret(void) {
     CHECK(!field_of(g_host) && field.stringValue.length == 0);
     ravine_mac_secret_hide(g_host);
     CHECK(ravine_mac_secret_take(g_host, out, sizeof out, &len) == 0);
+    CHECK(ravine_mac_secret_take(g_host, NULL, 0, NULL) == 0);
 }
 
 static void draw(NSView *view) {
@@ -346,6 +449,10 @@ static void test_pane(void) {
     ravine_mac_text_pane_show(g_host, 440, 120, 340, 380, text, log.length, true, true);
     CHECK(NSEqualRanges(view.selectedRange, NSMakeRange(5, 7)) && NSHeight(pane.frame) == 380);
 
+    // The same text, wrapped now, is no wider than the pane.
+    ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, text, log.length, false, true);
+    CHECK(NSWidth(view.frame) <= pane.contentSize.width);
+
     ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, (const uint8_t *)"cut \xe2\x82", 6, false, false);
     CHECK(rv_overlay(g_host, kind) == pane && [view.string hasPrefix:@"cut "] && view.textContainer.widthTracksTextView);
     draw(pane);
@@ -354,6 +461,14 @@ static void test_pane(void) {
     [window() makeFirstResponder:view];
     [view performTextFinderAction:[menu(@"Edit") itemWithTitle:@"Find…"]];
     CHECK(pane.findBarVisible);
+    // Any part of the find bar gives the keyboard back, not only its text.
+    NSView *part = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+    [pane.findBarView addSubview:part];
+    method_setImplementation(class_getInstanceMethod(NSButton.class, @selector(acceptsFirstResponder)), imp_implementationWithBlock(^BOOL(id self) { (void)self; return YES; }));
+    CHECK([window() makeFirstResponder:part] && window().firstResponder == part);
+    ravine_mac_secret_resign(g_host);
+    CHECK([window().firstResponder isKindOfClass:NSClassFromString(@"UiMetalView")]);
+    [part removeFromSuperview];
     [window() makeFirstResponder:view];
     [view doCommandBySelector:@selector(cancelOperation:)];
     CHECK(next_is(RAVINE_MAC_PANE_KEY, 27) && window().firstResponder != view);
@@ -363,6 +478,10 @@ static void test_pane(void) {
     ravine_mac_text_pane_hide(g_host);
     ravine_mac_text_pane_hide(g_host);
     CHECK(!rv_overlay(g_host, kind));
+    ravine_mac_text_pane_show(0, 440, 100, 340, 400, text, log.length, true, true);
+    ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, NULL, 9, true, true);
+    CHECK([((NSTextView *)((NSScrollView *)rv_overlay(g_host, kind)).documentView).string isEqualToString:@""]);
+    ravine_mac_text_pane_hide(g_host);
 }
 
 static void test_deck(void) {
@@ -397,6 +516,7 @@ static void test_preview_policy(void) {
                             @"http://evil.example\\.3000.c7.localhost:49152/", @"http://3000.c2.localhost:49152/", @"http://3000.c77.localhost:49152/",
                             @"http://3000.c7.localhostx:49152/", @"http://3000.c7.localhost.evil.example:49152/", @"http://a.3000.c7.localhost:49152/",
                             @"http://03000.c7.localhost:49152/", @"http://68536.c7.localhost:49152/", @"http://3000.c7.localhost:114688/", @"http://localhost:3000/",
+                            @"http://3000.c7.localhost:4295016448/", @"http://3000.c7.localhost:0/", @"http://3000.c7.localhost:49152\\@evil.example/",
                             @"http://[::1]:49152/", @"ws://3000.c7.localhost:49152/", @"about:blank", @""]) {
         bool allowed = allows_main_frame([NSURL URLWithString:url], 7, ports);
         if (allowed) printf("  allowed %s\n", url.UTF8String);
@@ -404,6 +524,7 @@ static void test_preview_policy(void) {
     }
     for (NSString *url in @[@"https://cdn.example/x.js", @"HTTP://a/", @"about:blank", @"data:text/html,x", @"blob:http://a/1"]) CHECK(allows_subframe([NSURL URLWithString:url]));
     for (NSString *url in @[@"file:///etc/hosts", @"mailto:a@b.c", @"vscode://open", @"httpx://a", @""]) CHECK(!allows_subframe([NSURL URLWithString:url]));
+    CHECK(has_backslash_in_authority(@"http://a\\b:1/") && has_backslash_in_authority(@"http://a\\") && !has_backslash_in_authority(@"http://a/b\\c"));
 }
 
 // A preview proxy: it asks for the key, and answers every request it carries with a page that looks for a
@@ -470,7 +591,8 @@ static void test_preview(void) {
     const char *url = "http://3000.c7.localhost:49152/";
     NSMutableArray *asked = [NSMutableArray new];
     uint16_t proxy = start_proxy(key, asked);
-    CHECK(open_preview(1, proxy, "not a key", url) == 0);
+    CHECK(open_preview(1, proxy, "not a key", url) == 0 && open_preview(1, 0, key, url) == 0 && !find(1));
+    CHECK(is_key(NULL, 0) && !is_key(NULL, 64) && set_of(NULL, 2).count == 0);
     CHECK(open_preview(1, proxy, key, url) == 1);
     RavinePreview *first = find(1);
     CHECK(first->_notices.count == 0); // both ways around the proxy are off in this WebKit
@@ -482,7 +604,9 @@ static void test_preview(void) {
 
     // Another computer's address does not load, and the page that is there stays.
     CHECK(open_preview(1, proxy, key, "http://3000.c2.localhost:49152/") == 1 && find(1) == first);
-    CHECK(wait_for(^bool { return first->_ready && !first->_web.loading; }));
+    CHECK([first->_window.subtitle isEqualToString:@"3000.c7.localhost"]);
+    CHECK(wait_for(^bool { return first->_ready && !first->_pending && !first->_web.loading; }));
+    CHECK([first->_window.subtitle isEqualToString:@"3000.c7.localhost"] && [first->_asked.host isEqualToString:@"3000.c7.localhost"]);
     CHECK([first->_web.URL.host isEqualToString:@"3000.c7.localhost"] && !first->_failure);
 
     // The proxy was opened again with another key: the old window goes, and the old key is refused at once.
