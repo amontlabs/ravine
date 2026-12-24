@@ -329,12 +329,13 @@ static NSMutableArray<RavinePreview *> *g_previews;
     decide(WKPermissionDecisionDeny);
 }
 
+// The content rules stay: a service worker outlives the window, and WebKit gives the workers of the
+// computer's next preview the rules of this one. Without them a worker would reach the ports of the Mac.
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
     [_web stopLoading];
     _web.navigationDelegate = nil;
     _web.UIDelegate = nil;
-    [_web.configuration.userContentController removeAllContentRuleLists];
     [_web removeFromSuperview];
     [self clear];
     _web = nil;

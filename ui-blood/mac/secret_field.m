@@ -1,5 +1,6 @@
 // The field a secret is typed in. AppKit holds the text in the field and in its editor; both are
-// overwritten and emptied as soon as the bytes are taken, and whenever the field leaves the window.
+// overwritten and emptied as soon as the bytes are taken, whenever the field leaves the window, and when the
+// window closes or the app hides.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
 #endif
@@ -53,10 +54,31 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
     self.stringValue = @"";
 }
 
+- (void)stopWatching {
+    for (NSNotificationName name in @[NSWindowWillCloseNotification, NSApplicationWillHideNotification]) {
+        [NSNotificationCenter.defaultCenter removeObserver:self name:name object:nil];
+    }
+}
+
+// A window that closes and an app that hides keep their views where they are, and tell them nothing.
 - (void)viewWillMoveToWindow:(NSWindow *)window {
-    if (!window) [self wipe];
+    [self stopWatching];
+    if (window) {
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(goesAway:) name:NSWindowWillCloseNotification object:window];
+        [center addObserver:self selector:@selector(goesAway:) name:NSApplicationWillHideNotification object:NSApp];
+    } else {
+        [self wipe];
+    }
     [super viewWillMoveToWindow:window];
 }
+
+- (void)goesAway:(NSNotification *)note {
+    (void)note;
+    [self wipe];
+}
+
+- (void)dealloc { [self stopWatching]; }
 
 - (void)viewDidHide {
     [super viewDidHide];

@@ -166,7 +166,9 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
 // corners. rv_recess: the same ring over a shadow of strength `border.x` inside the edge. The light and the
 // shadow are as opaque as the fill, so they fade with it. rv_ridge: one column of the timeline, whose crest
 // runs from `radii.x` to `border.x` points above the bottom, drawn as eight contours over a faint fill: the
-// crest is the strongest, and the ones below it grow stronger toward the rail.
+// crest is the strongest, and the ones below it grow stronger toward the rail. Given the color it
+// stands on in `second_ink`, it blends its ink over that in sRGB, as Core Graphics does, and draws the
+// result as opaque as the fill. Without one it is a translucent ink, which Blood blends in linear light.
 static const char MATERIALS[] =
     "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n"
     "static float clip_of(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {\n"
@@ -206,6 +208,13 @@ static const char MATERIALS[] =
     "  float4 c = float4(q.fill);\n"
     "  return ringed(s, float4(c.rgb * (1 - dim), c.a), float4(q.second_ink));\n"
     "}\n"
+    "static float3 rv_lin_to_srgb(float3 c) {\n"
+    "  c = clamp(c, 0.0f, 1.0f);\n"
+    "  return select(1.055f * pow(c, 1 / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
+    "}\n"
+    "static float3 rv_srgb_to_lin(float3 c) {\n"
+    "  return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
+    "}\n"
     "fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                           constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                           constant float2 &target_px [[buffer(4)]]) {\n"
@@ -221,7 +230,12 @@ static const char MATERIALS[] =
     "    float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k));\n"
     "    a = c + a * (1 - c);\n"
     "  }\n"
-    "  return quad_over(float4(q.fill) * a * clip);\n"
+    "  float4 ink = float4(q.fill), under = float4(q.second_ink);\n"
+    "  if (under.a <= 0.0005f) return quad_over(ink * (a * clip));\n"
+    "  float fade = clamp(ink.a, 0.0f, 1.0f);\n"
+    "  if (a <= 0.0005f || fade <= 0.0005f) discard_fragment();\n"
+    "  float3 fg = rv_lin_to_srgb(ink.rgb / max(ink.a, 0.0005f)), bg = rv_lin_to_srgb(under.rgb / under.a);\n"
+    "  return quad_over(float4(rv_srgb_to_lin(mix(bg, fg, a)) * (fade * clip), fade * clip));\n"
     "}\n";
 
 uint32_t ravine_mac_register_materials(uint64_t host) {
@@ -434,7 +448,9 @@ void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *name
     for (NSMenuItem *item in g_go.itemArray) {
         if (item.tag == RAVINE_MAC_COMPUTER) [g_go removeItem:item];
     }
-    NSArray<NSString *> *lines = [rv_text(names, names_len) componentsSeparatedByString:@"\n"];
+    // Split at the character itself: searched for as text, a newline before a combining mark is not found.
+    NSCharacterSet *newline = [NSCharacterSet characterSetWithCharactersInString:@"\n"];
+    NSArray<NSString *> *lines = [rv_text(names, names_len) componentsSeparatedByCharactersInSet:newline];
     NSUInteger shown = g_go ? MIN(count, lines.count) : 0;
     for (NSUInteger i = 0; i < shown; i++) {
         NSString *key = i < 7 ? [NSString stringWithFormat:@"%lu", i + (i < 3 ? 2 : 3)] : @"";

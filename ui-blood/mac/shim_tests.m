@@ -133,7 +133,7 @@ static int apart(const Shot *a, const Shot *b) {
     return most;
 }
 
-static float linear(uint8_t level) {
+static float linear(float level) {
     float e = level / 255.0f;
     return e <= 0.04045f ? e / 12.92f : powf((e + 0.055f) / 1.055f, 2.4f);
 }
@@ -240,6 +240,55 @@ static void test_material_edges(void) {
     blood_ui_close(host);
 }
 
+// The ink of a quad for an sRGB color, given in levels, at an opacity.
+static blood_f16x4 ink_of(const float rgb[3], float alpha) {
+    return (blood_f16x4){(_Float16)(linear(rgb[0]) * alpha), (_Float16)(linear(rgb[1]) * alpha), (_Float16)(linear(rgb[2]) * alpha), (_Float16)alpha};
+}
+
+// Given the surface it stands on, rv_ridge blends in sRGB as Core Graphics does: the levels are those of a
+// running computer's lane, its ink at 0.94, where the ridge is 0.09, 0.32 and 0.96 of that ink.
+static void test_material_ridge_on_surface(void) {
+    static Shot bare, shot;
+    static const struct { float surface[3], ink[3]; int want[3][3]; } looks[] = {
+        {{0x12, 0x14, 0x18}, {0xa1, 0xa8, 0xb5}, {{0x1e, 0x21, 0x25}, {0x3d, 0x41, 0x47}, {0x93, 0x9a, 0xa6}}},
+        {{0xf5, 0xf5, 0xf3}, {0x52, 0x59, 0x65}, {{0xe7, 0xe8, 0xe7}, {0xc4, 0xc6, 0xc8}, {0x62, 0x68, 0x73}}},
+    };
+    uint64_t host = open_canvas();
+    for (int i = 0; i < 2; i++) {
+        float ink[3];
+        for (int c = 0; c < 3; c++) ink[c] = looks[i].surface[c] + 0.94f * (looks[i].ink[c] - looks[i].surface[c]);
+        QuadInst ground = quad(0, 0, SHOT_W, SHOT_H, 0, 0, 0, 0, 0);
+        ground.fill = ink_of(looks[i].surface, 1);
+        shoot(host, &bare, 0, &ground, 1, NULL, 0);
+        // Flat ridges 32 points high, each placed so that a pixel's centre has one of the opacities: between
+        // two contours, where the soft edge of the crest is a third of it, and in the middle of the crest.
+        static const struct { float y; int row; } at[] = {{10.25f, 72}, {10.79333f, 36}, {10.25f, 36}};
+        for (int fades = 0; fades < 2; fades++) {
+            float alpha = fades ? 0.5f : 1;
+            QuadInst quads[4] = {ground};
+            for (int k = 0; k < 3; k++) {
+                quads[k + 1] = quad(10 + 60 * (float)k, at[k].y, 50, 40, RIDGE, 32, 32, 0, 0);
+                quads[k + 1].fill = ink_of(ink, alpha);
+                quads[k + 1].second_ink = ink_of(looks[i].surface, alpha);
+            }
+            shoot(host, &shot, 0, quads, 4, NULL, 0);
+            for (int k = 0; k < 3; k++) {
+                const uint8_t *got = shot.at[at[k].row][70 + 120 * k];
+                int off = 0;
+                for (int c = 0; c < 3; c++) {
+                    float want = linear((float)looks[i].want[k][c]);
+                    off = MAX(off, abs(got[2 - c] - level(want * alpha + linear(looks[i].surface[c]) * (1 - alpha))));
+                }
+                if (off > 1) printf("  look %d, part %d at %.1f: #%02x%02x%02x\n", i, k, (double)alpha, got[2], got[1], got[0]);
+                CHECK(off <= 1);
+            }
+            // Above the crest the ground stays as it was.
+            CHECK(!memcmp(shot.at[30], bare.at[30], sizeof bare.at[30]));
+        }
+    }
+    blood_ui_close(host);
+}
+
 static void test_material_ridge(void) {
     static Shot bare, shot, whole;
     uint64_t host = open_canvas();
@@ -324,6 +373,12 @@ static void test_menus(NSMenu *edit, NSInteger edit_items) {
     CHECK(press(kVK_ANSI_I, kCGEventFlagMaskCommand) && next_is(RAVINE_MAC_INSPECTOR, 0));
     press(kVK_ANSI_R, kCGEventFlagMaskCommand); // nothing to reconnect
     CHECK(next_is(RAVINE_MAC_NONE, 0));
+    // A mark that combines with the character before it joins no line break: each name keeps its own item.
+    const char *marked = "atlas\n\u0301foo";
+    ravine_mac_set_menus(ids, 2, (const uint8_t *)marked, strlen(marked), 0);
+    NSMenuItem *one = [menu(@"Go") itemAtIndex:2], *two = [menu(@"Go") itemAtIndex:3];
+    CHECK([one.title isEqualToString:@"atlas"] && [one.representedObject isEqual:@70]);
+    CHECK([two.title isEqualToString:@"\u0301foo"] && [two.representedObject isEqual:@71]);
     ravine_mac_set_menus(ids, 0, NULL, 0, RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
     CHECK(menu(@"Go").numberOfItems == 5);
     ravine_mac_set_menus(NULL, 2, (const uint8_t *)names, strlen(names), RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
@@ -609,6 +664,40 @@ static void test_secret(void) {
     CHECK(ravine_mac_secret_take(g_host, NULL, 0, NULL) == 0);
 }
 
+// A secret nobody took goes with the window it was typed in, however that closes, and when the app hides.
+static void test_secret_window_goes(void) {
+    enum { CLOSES, CLOSES_WITHOUT_KEYBOARD, CLOSED_BY_BLOOD, APP_HIDES, WAYS };
+    uint64_t main_host = g_host;
+    for (int way = 0; way < WAYS; way++) {
+        uint8_t masked[20];
+        for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
+        g_host = blood_ui_open(500, 300, (const uint8_t *)"goes", 4, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        @autoreleasepool {
+            ravine_mac_secret_show(g_host, 200, 60, 200, 28, true);
+            ravine_mac_secret_focus(g_host);
+            type(masked, sizeof masked);
+            RavineSecretField *field = field_of(g_host);
+            NSTextView *editor = (NSTextView *)field.currentEditor;
+            CHECK(editor.textStorage.length == sizeof masked);
+            if (way == CLOSES_WITHOUT_KEYBOARD) {
+                ravine_mac_secret_resign(g_host);
+                CHECK([[field.cell objectValue] length] == sizeof masked);
+            }
+            CHECK(SANITIZED || copies_in_memory(masked, sizeof masked, 1) + copies_in_memory(masked, sizeof masked, 2) > 0);
+            if (way == APP_HIDES) [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationWillHideNotification object:NSApp];
+            else if (way == CLOSED_BY_BLOOD) blood_ui_close(g_host);
+            else [window() close];
+            CHECK(editor.textStorage.length == 0 && [[field.cell objectValue] length] == 0);
+        }
+        int left = SANITIZED ? 0 : copies_in_memory(masked, sizeof masked, 1) + copies_in_memory(masked, sizeof masked, 2);
+        if (left) printf("  way %d: %d copies left\n", way, left);
+        CHECK(left == 0);
+        if (way != CLOSED_BY_BLOOD) blood_ui_close(g_host);
+    }
+    g_host = main_host;
+    drain();
+}
+
 static void draw(NSView *view) {
     [view cacheDisplayInRect:view.bounds toBitmapImageRep:[view bitmapImageRepForCachingDisplayInRect:view.bounds]];
 }
@@ -707,8 +796,34 @@ static void test_preview_policy(void) {
     CHECK(has_backslash_in_authority(@"http://a\\b:1/") && has_backslash_in_authority(@"http://a\\") && !has_backslash_in_authority(@"http://a/b\\c"));
 }
 
-// A preview proxy: it asks for the key, and answers every request it carries with a page that looks for a
-// port of the Mac, then puts what it has of WebRTC in its title. `asked` gets what it was asked for.
+// What the preview proxy at `port` answers for `path`: a page that looks for a port of the Mac, then puts what
+// it has of WebRTC in its title. /quiet asks for nothing. /worker starts a service worker that looks for that
+// port, then asks for /worker-done. /beating starts one that looks for it as /mac-<n> and asks for /beat-<n>,
+// again and again for as long as it lives.
+static NSString *served(NSString *path, uint16_t port) {
+    NSString *type = @"text/html", *body;
+    if ([path isEqualToString:@"/quiet"]) {
+        body = @"<title>quiet</title>";
+    } else if ([path isEqualToString:@"/worker"] || [path isEqualToString:@"/beating"]) {
+        body = [NSString stringWithFormat:@"<title>starts</title><script>navigator.serviceWorker.register('%@.js')</script>", path];
+    } else if ([path isEqualToString:@"/worker.js"]) {
+        type = @"text/javascript";
+        body = [NSString stringWithFormat:@"addEventListener('install', (e) => e.waitUntil(Promise.allSettled("
+            "['127.0.0.1', 'localhost'].map((host) => fetch(`http://${host}:%u/mac-${host}`, { mode: 'no-cors' })))"
+            ".then(() => fetch('/worker-done'))));", port];
+    } else if ([path isEqualToString:@"/beating.js"]) {
+        type = @"text/javascript";
+        body = [NSString stringWithFormat:@"addEventListener('install', (e) => e.waitUntil((async () => { for (let n = 0; n < 400; n++) {"
+            "await fetch('http://127.0.0.1:%u/mac-' + n, { mode: 'no-cors' }).catch(() => {});"
+            "await fetch('/beat-' + n).catch(() => {}); await new Promise((done) => setTimeout(done, 25)); } })()));", port];
+    } else {
+        body = [NSString stringWithFormat:@"<img src='http://127.0.0.1:%u/x' onerror=\"document.title = 'rtc ' + typeof RTCPeerConnection\">", port];
+    }
+    return [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: %@\r\nContent-Length: %lu\r\n\r\n%@", type, body.length, body];
+}
+
+// A preview proxy: it asks for the key, and serves every request it carries. A request that went around it
+// to its port on the Mac is served too. `asked` gets what it was asked for.
 static uint16_t start_proxy(const char *password, NSMutableArray<NSString *> *asked) {
     int server = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -729,9 +844,7 @@ static uint16_t start_proxy(const char *password, NSMutableArray<NSString *> *as
                         dispatch_sync(dispatch_get_main_queue(), ^{ [asked addObject:target]; });
                     }
                     if (![request hasPrefix:@"CONNECT "]) {
-                        NSString *page = [NSString stringWithFormat:
-                            @"<img src='http://127.0.0.1:%u/x' onerror=\"document.title = 'rtc ' + typeof RTCPeerConnection\">", ntohs(at.sin_port)];
-                        answer = [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %lu\r\n\r\n%@", page.length, page];
+                        answer = served(target, ntohs(at.sin_port));
                     } else if ([request containsString:credential]) {
                         answer = @"HTTP/1.1 200 OK\r\n\r\n";
                     } else {
@@ -824,6 +937,44 @@ static void test_preview_sweep(void) {
     CHECK(wait_for(^bool { return ![stores() containsObject:other]; }));
 }
 
+static bool has_prefix(NSArray<NSString *> *asked, NSString *prefix) {
+    for (NSString *one in asked) if ([one hasPrefix:prefix]) return true;
+    return false;
+}
+
+// A service worker outlives the window that started it, and WebKit gives the worker of a later window the
+// rules of the first. So the rules must hold after a window closes, or a worker reaches the ports of the Mac.
+static void test_preview_reopened(void) {
+    const char *key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    NSMutableArray *asked = [NSMutableArray new];
+    uint16_t proxy = start_proxy(key, asked);
+    @autoreleasepool {
+        CHECK(open_preview(4, proxy, key, "http://3000.c7.localhost:49152/quiet") == 1);
+        CHECK(wait_for(^bool { return [find(4)->_web.title isEqualToString:@"quiet"]; }));
+        ravine_mac_preview_close(4);
+        CHECK(!find(4) && open_preview(5, proxy, key, "http://3000.c7.localhost:49152/worker") == 1);
+        CHECK(wait_for(^bool { return [asked containsObject:@"/worker-done"]; }));
+        if (has_prefix(asked, @"/mac-")) printf("  a worker of the reopened preview reached the Mac\n");
+        CHECK(!has_prefix(asked, @"/mac-"));
+
+        // The worker goes on after its window closes: it asks through the proxy, and still not the Mac.
+        CHECK(open_preview(5, proxy, key, "http://3000.c7.localhost:49152/beating") == 1);
+        CHECK(wait_for(^bool { return has_prefix(asked, @"/beat-"); }));
+        ravine_mac_preview_close(5);
+        [asked removeAllObjects];
+        CHECK(wait_for(^bool { return has_prefix(asked, @"/beat-"); }));
+        wait_up_to(1, ^bool { return has_prefix(asked, @"/mac-"); });
+        if (has_prefix(asked, @"/mac-")) printf("  a worker whose preview closed reached the Mac\n");
+        CHECK(!has_prefix(asked, @"/mac-"));
+    }
+    // Its web data goes, with the workers in it.
+    CHECK(wait_up_to(20, ^bool {
+        ravine_mac_preview_sweep(NULL, 0);
+        wait_up_to(0.5, ^bool { return false; });
+        return ![stores() containsObject:STORE];
+    }));
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
@@ -848,16 +999,19 @@ int main(int argc, char **argv) {
         RUN(test_material_fades());
         RUN(test_material_edges());
         RUN(test_material_ridge());
+        RUN(test_material_ridge_on_surface());
         RUN(test_window());
         RUN(test_menus(edit, edit_items));
         RUN(test_wake(wake[0]));
         RUN(test_quit());
         RUN(test_secret());
+        RUN(test_secret_window_goes());
         RUN(test_pane());
         RUN(test_deck());
         RUN(test_preview_policy());
         RUN(test_preview());
         RUN(test_preview_sweep());
+        RUN(test_preview_reopened());
         blood_ui_close(g_host);
         NSString *name = NSProcessInfo.processInfo.processName;
         [NSUserDefaults.standardUserDefaults removePersistentDomainForName:name];
