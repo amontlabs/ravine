@@ -9,6 +9,11 @@ import Testing
 // The AppKit primitives every view is built from: what they look like in each look, what one press
 // does, what VoiceOver finds, and that none of them needs SwiftUI or a native menu.
 
+/// A window that has the keys, whatever the Mac shows.
+private final class KeyWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
 /// Views in a window far from every screen, with events delivered through the app as AppKit does.
 @MainActor private final class Bench {
     let window: NSWindow
@@ -16,7 +21,7 @@ import Testing
 
     init(_ appearance: NSAppearance.Name = .darkAqua, width: CGFloat = 480, height: CGFloat = 480) {
         _ = NSApplication.shared
-        window = NSWindow(
+        window = KeyWindow(
             contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height), styleMask: [.borderless],
             backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -46,14 +51,10 @@ import Testing
     }
 
     /// Gives one event to the window, as the app's current one, which the click guard and focus read.
-    /// It is set by hand: asking the app for its next event stops the run loop the tests run on, and
-    /// ends the process.
+    /// Asking the app for its next event would stop the run loop the tests run on, and end the process.
     private func send(_ event: NSEvent?) throws {
         let event = try #require(event)
-        NSApp.setValue(event, forKey: "currentEvent")
-        #expect(NSApp.currentEvent === event)
-        window.sendEvent(event)
-        NSApp.setValue(nil, forKey: "currentEvent")
+        window.take(event)
     }
 
     func mouse(_ type: NSEvent.EventType, at point: NSPoint, count: Int = 1) throws {
@@ -122,7 +123,7 @@ private struct Row: Identifiable, Equatable {
     @Test func thePrimitivesNeedNoSwiftUIAndNoNativeMenu() throws {
         let files = try FileManager.default.contentsOfDirectory(at: primitives, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        #expect(files.count == 9)
+        #expect(files.count >= 11)
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
             for word in ["SwiftUI\n", "NSHostingView", "NSMenu", "NSPopUpButton", "NSComboBox"] {
@@ -167,13 +168,8 @@ private struct Row: Identifiable, Equatable {
     @Test func everyPaintIsTheColorOfThePalette() {
         for look in Look.all {
             let palette = Palette(scheme: look.isDark ? .dark : .light, highContrast: look.highContrast)
-            for token in Palette.Token.allCases {
-                guard let paint = Paint.allCases.first(where: { "\($0)" == "\(token)" }) else { continue }
-                #expect(paint.swatch(look) == palette.swatch(token), "\(paint) in \(look)")
-            }
+            for paint in Paint.allCases { #expect(paint.swatch(look) == palette.swatch(paint), "\(paint) in \(look)") }
         }
-        let known = Set(Palette.Token.allCases.map { "\($0)" })
-        #expect(Paint.allCases.filter { !known.contains("\($0)") } == [.onDanger])
     }
 
     @Test func aPaintFollowsTheAppearanceItIsDrawnIn() throws {
@@ -473,15 +469,22 @@ private struct Row: Identifiable, Equatable {
 
     @Test func anEscapeTheFieldDoesNotUseGoesOn() throws {
         final class Around: Pane {
-            var keys: [UInt16] = []
-            override func keyDown(with event: NSEvent) { keys.append(event.keyCode) }
+            var escapes = 0
+            override func takeEscape() -> Bool {
+                escapes += 1
+                return true
+            }
         }
         let bench = Bench(), around = Around(), field = OpticalField("Name")
         around.pin(field)
         bench.add(around)
         field.focus()
         try bench.key(53, "\u{1B}")
-        #expect(around.keys == [53])
+        #expect(around.escapes == 1)
+        // One the field uses goes no further.
+        _ = field.leavingOnEscape()
+        try bench.key(53, "\u{1B}")
+        #expect(around.escapes == 1 && !field.isEditing)
     }
 
     // MARK: Switches and marks
@@ -590,7 +593,7 @@ private struct Row: Identifiable, Equatable {
         #expect(heading.stringValue == "THIS MAC" && heading.accessibilityLabel() == "This Mac")
         #expect(descendants(pill).contains { $0.accessibilityLabel() == "Remove api.example.com" && $0.accessibilityRole() == .button })
         #expect(badge.tone.ink == .carmine && badge.background == .carmineWash)
-        let empty = EmptyStateView("No lines match", action: OpticalButton("Show all", compact: true))
+        let empty = EmptyStateView("No lines match", actions: [OpticalButton("Show all", compact: true)])
         empty.frame = bench.content.bounds
         bench.content.addSubview(empty)
         bench.show()

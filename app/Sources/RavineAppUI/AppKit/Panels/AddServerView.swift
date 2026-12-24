@@ -35,7 +35,7 @@ final class AppKitAddServerView: PanelPane {
         rows = [(Copy.targetField, target), (Copy.nameField, name), (Copy.dataFolderField, dataDir)].map { title, field in
             Stack.column([OpticalLabel(title, .ink3, size: Plex.Size.caption), field], spacing: 5)
         }
-        sendingHead = Stack.row([Spinner(size: 13), sendingTitle, panelGap(), percent], spacing: 10)
+        sendingHead = Stack.bar([Spinner(size: 13), sendingTitle], [percent], spacing: 10)
         super.init(model, background: nil)
         pin(page)
         bar.setAccessibilityElement(true)
@@ -47,6 +47,8 @@ final class AppKitAddServerView: PanelPane {
         dataDir.onChange = { fleet.addServerDataDir = $0 }
         for field in [target, name, dataDir] { field.onSubmit = { [weak self] in self?.check() } }
     }
+
+    isolated deinit { task?.cancel() }
 
     private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// The name the server gets: the one typed, else the one its address gives.
@@ -85,7 +87,7 @@ final class AppKitAddServerView: PanelPane {
 
     /// A name or a folder that is refused shows the fields it is typed in.
     override func follow() -> [Task<Void, Never>] {
-        [followShell { [model] in model.fleet.addServerError } _: { [model] _, error in
+        [followValue { [model] in model.fleet.addServerError } _: { [model] _, error in
             guard model.fleet.addServerStage == .target, let error, !error.localizedCaseInsensitiveContains("SSH destination") else { return }
             model.fleet.addServerShowOptions = true
         }]
@@ -99,16 +101,8 @@ final class AppKitAddServerView: PanelPane {
         switch stage {
         case .target:
             let isOpen = fleet.addServerShowOptions
-            let options = PanelBlock("options.\(isOpen).\(host)") {
-                let toggle = OpticalButton(Copy.options, symbol: isOpen ? "chevron.down" : "chevron.right", style: .subtle, compact: true) {
-                    fleet.addServerShowOptions.toggle()
-                }
-                toggle.setAccessibilityValue(isOpen ? "expanded" : "collapsed")
-                let named: [NSView] = isOpen || host.isEmpty ? [] : [
-                    OpticalLabel(Copy.nameField, .ink3, size: Plex.Size.small), OpticalLabel(host, .ink2, face: .mono, size: Plex.Size.small),
-                ]
-                return Stack.row([toggle, panelGap()] + named)
-            }
+            let named: [PanelBlock] = isOpen || host.isEmpty ? [] : [.text(Copy.nameField, .ink3, lines: 1), .text(host, face: .mono, lines: 1)]
+            let options = PanelBlock.row("options", [.fold(Copy.options, isOpen: isOpen) { fleet.addServerShowOptions.toggle() }, .gap] + named)
             let more = isOpen ? [PanelBlock.kept("name", rows[1]), .kept("dataDir", rows[2])] : []
             return [PanelBlock.kept("target", rows[0]), options] + more
         case .checking(let target):
@@ -118,39 +112,39 @@ final class AppKitAddServerView: PanelPane {
             return [head(.ok, fill(Copy.planReadyTitle, ["host": host]), lines.compactMap { $0 })] + checked(check, warns: false) + files(check)
         case .planRoot(let check):
             let step = OnboardingCopy.rootStep(check, hostName: host, version: version)
-            return [head(.amber, step.title, step.lines)] + (step.command.map { [PanelBlock.command($0)] } ?? []) + checked(check, warns: true)
+            return [head(.attention, step.title, step.lines)] + (step.command.map { [PanelBlock.command($0)] } ?? []) + checked(check, warns: true)
         case .planInstalled(let check):
             let title = fill(Copy.planInstalledTitle, ["host": host, "version": check.installedVersion ?? version])
             return [head(.ok, title, [Copy.planInstalledDetail, OnboardingCopy.dataFolder(check, hostName: host)].compactMap { $0 })]
         case .versionMismatch(let check):
             let title = fill(Copy.planOtherVersionTitle, ["host": host, "remoteVersion": check.installedVersion ?? "?"])
-            return [head(.amber, title, OnboardingCopy.updatePlan(check, hostName: host, version: version))]
+            return [head(.attention, title, OnboardingCopy.updatePlan(check, hostName: host, version: version))]
         case .serverNewer(let check):
             let remote = check.installedVersion ?? "?"
             let newer = fill(Copy.hostNewer, ["host": host, "remoteVersion": remote, "localVersion": version])
-            return [head(.amber, fill(Copy.planNewerTitle, ["host": host, "remoteVersion": remote]), [newer])]
+            return [head(.attention, fill(Copy.planNewerTitle, ["host": host, "remoteVersion": remote]), [newer])]
         case .unsupportedPlatform(let os, let arch):
             let system = OnboardingCopy.systemDisplay(os: os, arch: arch) ?? "this system"
             guard ["darwin", "mac"].contains(os.lowercased()) else {
-                return [head(.amber, "Unsupported system: \(system)", ["Automatic setup supports Linux x86_64 servers."])]
+                return [head(.attention, "Unsupported system: \(system)", ["Automatic setup supports Linux x86_64 servers."])]
             }
             let how = "Automatic setup supports Linux x86_64 servers. Install Ravine on \(host) (\(system)), then check again."
-            return [head(.amber, "Install Ravine on \(host) first", [how])]
+            return [head(.attention, "Install Ravine on \(host) first", [how])]
         case .unreachable(let target):
             let lines = [fill(Copy.outsideRavineHint, ["target": target]), fleet.addServerError]
-            return [head(.bad, fill(Copy.hostUnreachable, ["target": target]), lines.compactMap { $0 })]
+            return [head(.alert, fill(Copy.hostUnreachable, ["target": target]), lines.compactMap { $0 })]
         case .sending(let progress):
             return sending(progress, on: host)
         case .failHash(let file):
-            return [head(.bad, Copy.failHashTitle, [fill(Copy.failHashDetail, ["file": file, "host": host])])]
+            return [head(.alert, Copy.failHashTitle, [fill(Copy.failHashDetail, ["file": file, "host": host])])]
         case .failStart(let journal, let said):
             let lines = [said, fill(Copy.failStartDetail, ["host": host]), journal.isEmpty ? fleet.addServerError : nil]
             let log = journal.isEmpty ? [] : [PanelBlock.command(journal)]
-            return [head(.bad, fill(Copy.failStartTitle, ["host": host]), lines.compactMap { $0 })] + log
+            return [head(.alert, fill(Copy.failStartTitle, ["host": host]), lines.compactMap { $0 })] + log
         case .leftAsIs(let title, let detail), .installUnknown(let title, let detail):
-            return [head(.amber, title, detail.isEmpty ? [] : [detail])]
+            return [head(.attention, title, detail.isEmpty ? [] : [detail])]
         case .failInstall(let title, let detail):
-            return [head(.bad, title, detail.isEmpty ? [] : [detail])]
+            return [head(.alert, title, detail.isEmpty ? [] : [detail])]
         case .live(let server):
             let isMac = fleet.addServerLastCheck?.platform == .mac || fleet.platform(of: .remote(server)) == .mac
             let detail = fill(isMac ? Copy.secretsKeychain : Copy.hostLiveDetail, ["host": server])
@@ -159,17 +153,20 @@ final class AppKitAddServerView: PanelPane {
     }
 
     /// What a step found, in one line under its mark, with what follows from it.
-    private func head(_ tone: PanelTone, _ title: String, _ lines: [String] = []) -> PanelBlock {
+    private func head(_ tone: OpticalNotice.Tone, _ title: String, _ lines: [String] = []) -> PanelBlock {
         PanelBlock("head.\(tone).\(title).\(lines.joined(separator: "|"))") {
-            let mark = Pane(background: tone == .busy ? nil : tone.wash)
+            let wash: Paint? = switch tone {
+            case .neutral, .busy: nil
+            case .ok: .emeraldWash
+            case .attention: .amberWash
+            case .alert: .carmineWash
+            }
+            let mark = Pane(background: wash)
             mark.layer?.cornerRadius = 10
             mark.fix(width: 20, height: 20)
             if let glyph = tone.mark(size: tone == .busy ? 13 : 10) { mark.center(glyph) }
             let words = [OpticalLabel(title, weight: .semibold, lines: 0)] + lines.map { OpticalLabel($0, .ink2, size: Plex.Size.small, lines: 0) }
-            for label in words { label.setContentHuggingPriority(.init(200), for: .horizontal) }
-            let row = Stack.row([mark, Stack.column(words, spacing: 4)], spacing: 10)
-            row.alignment = .top
-            return row
+            return Stack.led(by: mark, height: 20, [Stack.column(words, spacing: 4)], spacing: 10)
         }
     }
 
@@ -178,18 +175,16 @@ final class AppKitAddServerView: PanelPane {
         _ title: String, meta: String, warns: Bool = false, isOpen: Bool, toggle: @escaping @MainActor () -> Void,
         rows: [(symbol: String, paint: Paint, text: String, detail: String?)]
     ) -> [PanelBlock] {
-        let head = PanelBlock("list.\(title).\(isOpen).\(meta).\(warns)") {
-            let button = OpticalButton(title, symbol: isOpen ? "chevron.down" : "chevron.right", style: .subtle, compact: true, onPress: toggle)
-            button.setAccessibilityValue(isOpen ? "expanded" : "collapsed")
-            return Stack.row([button, panelGap(), OpticalLabel(meta, warns ? .amberText : .ink3, face: .mono, size: Plex.Size.micro)])
-        }
+        let head = PanelBlock.row("list.\(title)", [
+            .fold(title, isOpen: isOpen, toggle), .gap, .text(meta, warns ? .amberText : .ink3, size: Plex.Size.micro, face: .mono, lines: 1),
+        ])
         let lines = rows.map { row in
             PanelBlock("line.\(row.symbol).\(row.text).\(row.detail ?? "")") {
                 let mark = Glyph(row.symbol, size: 10, row.paint)
                 mark.fix(width: 14)
                 let detail = row.detail.map { OpticalLabel($0, .ink3, face: .mono, size: Plex.Size.micro) }
-                let parts: [NSView?] = [mark, OpticalLabel(row.text, size: Plex.Size.small, cut: .byTruncatingMiddle), panelGap(), detail]
-                return Stack.row(parts.compactMap { $0 }, spacing: 7)
+                return Stack.bar(
+                    [mark, OpticalLabel(row.text, size: Plex.Size.small, cut: .byTruncatingMiddle)], [detail].compactMap { $0 }, spacing: 7)
             }
         }
         return isOpen ? [head, .group("list.\(title)", lines, spacing: 5, x: 18, y: 0)] : [head]
@@ -247,13 +242,7 @@ final class AppKitAddServerView: PanelPane {
         let fleet = model.fleet, isSending = fleet.addServerSubmitting
         func button(
             _ title: String, _ style: OpticalButton.Style = .primary, id: String? = nil, isEnabled: Bool = true, _ press: @escaping @MainActor () -> Void
-        ) -> PanelBlock {
-            PanelBlock("button.\(title).\(isEnabled)") {
-                let button = OpticalButton(title, style: style, compact: true, id: id, onPress: press)
-                button.isEnabled = isEnabled
-                return button
-            }
-        }
+        ) -> PanelBlock { .button(title, style, id: id, isEnabled: isEnabled, press) }
         /// The way back to the address, then the one thing to do from here.
         func plan(_ next: PanelBlock, canGoBack: Bool = true) -> [PanelBlock] {
             [button(Copy.editAddress, .subtle, isEnabled: canGoBack) { fleet.resetAddServer(clearDraft: false) }, .gap, next]
@@ -338,7 +327,7 @@ final class StepBar: Pane {
     init(_ titles: [String]) {
         marks = titles.enumerated().map { index, title in
             (Pane(), OpticalLabel("\(index + 1)", face: .mono, size: 9.5, weight: .medium),
-             Glyph("checkmark", size: 8.5, weight: .bold, .emeraldText), OpticalLabel(title, size: Plex.Size.caption))
+             Glyph("checkmark", size: 8.5, weight: .bold, .emeraldText), OpticalLabel(title, size: Plex.Size.caption).holding())
         }
         super.init()
         var views: [NSView] = [], lines: [NSView] = []
@@ -353,10 +342,9 @@ final class StepBar: Pane {
             mark.disc.fix(width: 16, height: 16)
             mark.disc.center(mark.number)
             mark.disc.center(mark.tick)
-            mark.title.setContentCompressionResistancePriority(.required, for: .horizontal)
             views.append(Stack.row([mark.disc, mark.title], spacing: 6).hug())
         }
-        pin(Stack.row(views), x: 14)
+        pin(Stack.filled(views, spacing: 8), x: 14)
         // The lines between the steps share what room is left.
         for line in lines.dropFirst() { line.widthAnchor.constraint(equalTo: lines[0].widthAnchor).isActive = true }
         fix(height: 32)
@@ -397,7 +385,7 @@ final class InstallStep: Pane {
         let mark = Pane()
         mark.fix(width: 14, height: 14)
         for view in [tick, spinner, dot] { mark.center(view) }
-        pin(Stack.row([mark, title, panelGap(), meta], spacing: 7))
+        pin(Stack.bar([mark, title], [meta], spacing: 7))
     }
 
     func show(_ state: State, meta text: String?) {

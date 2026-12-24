@@ -39,19 +39,6 @@ import Testing
     var now = ContinuousClock.now
 }
 
-@MainActor private final class FakeLens: Lens {
-    var rows: any RowPage
-    var notices: [LensNotice] = []
-    var emptyMessage = "No lines yet"
-
-    init(_ rows: any RowPage) { self.rows = rows }
-
-    func inspect(_ id: RowID) -> [InspectorBlock] {
-        let seq = id.value(as: Int.self) ?? 0
-        return [.head("Line", detail: "\(seq)"), .fields([.init(name: "seq", value: "\(seq)")])]
-    }
-}
-
 private struct Dot: Hashable {
     let r, g, b, a: UInt8
 }
@@ -520,128 +507,49 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
     // MARK: Lens view
 
     @Test func eachLensKeepsItsTableAndOnlyTheLensShownIsInTheViewTree() throws {
-        let record = FakeLens(page(1...100))
-        let diff = FakeLens(page(1...5))
-        let view = LensView(frame: .zero)
+        final class Shown {}
+        let record = Shown(), diff = Shown(), view = LensView()
         let stage = Stage(view)
         defer { stage.close() }
-        view.show(record, label: "Record", identifier: "lens.record")
+        var chosen: [RowID?] = [], opened: [RowID] = []
+        view.onSelect = { chosen.append($0) }
+        view.onOpen = { opened.append($0) }
+        let recordTable = view.show(record, label: "Record", identifier: "lens.record")
+        recordTable.show(page(1...100))
         stage.layout()
-        let recordTable = try #require(view.table)
-        #expect(recordTable.superview === view)
+        #expect(recordTable.superview === view && view.table === recordTable)
         #expect(recordTable.table.numberOfRows == 100)
         #expect(recordTable.table.accessibilityIdentifier() == "lens.record")
         recordTable.select(RowID(90))
         scroll(recordTable, to: 280)
         #expect(stage.window.makeFirstResponder(recordTable.table))
 
-        view.show(diff, label: "Diff")
+        let diffTable = view.show(diff, label: "Diff")
+        diffTable.show(page(1...5))
         stage.layout()
-        let diffTable = try #require(view.table)
         #expect(diffTable !== recordTable)
         #expect(diffTable.superview === view && diffTable.table.numberOfRows == 5)
         #expect(recordTable.superview == nil && recordTable.window == nil)
         #expect(descendants(of: view).compactMap { $0 as? RowTable }.count == 1)
         // The keyboard went with the lens.
         #expect(stage.window.firstResponder === diffTable.table)
-
-        // The record grows while its lens is out of view: its table hears of nothing.
-        record.rows = page(1...104)
-        view.reload()
-        stage.layout()
-        #expect(recordTable.page.count == 100)
+        // Only the table shown says what was chosen.
+        diffTable.move(.down)
+        recordTable.onSelect?(RowID(3))
+        #expect(chosen == [RowID(5)])
 
         // Shown again, it is the same table, where it was, with what arrived above.
-        view.show(record, label: "Record")
+        #expect(view.show(record, label: "Record") === recordTable)
+        recordTable.show(page(1...104))
         stage.layout()
-        #expect(view.table === recordTable)
         #expect(recordTable.superview === view && diffTable.superview == nil)
         #expect(recordTable.page.count == 104)
         #expect(recordTable.selection == RowID(90))
         #expect(topSeq(recordTable) == 90)
         #expect(recordTable.newAbove == 4)
-
-        view.forget(diff)
-        view.show(diff, label: "Diff")
-        #expect(view.table !== diffTable)
-    }
-
-    @Test func aLensSaysItsNoticesAndThatItIsEmpty() throws {
-        let lens = FakeLens(LatestFirstPage(oldestFirst: []))
-        lens.notices = [LensNotice(tone: .gap, text: "3 lines are missing: totals may be short", identifier: "lens.notice.gap")]
-        let view = LensView(frame: .zero)
-        let stage = Stage(view)
-        defer { stage.close() }
-        view.show(lens, label: "Network")
-        stage.layout()
-        let notice = try #require(descendants(of: view).compactMap { $0 as? LensNoticeView }.first)
-        #expect(notice.accessibilityLabel() == "3 lines are missing: totals may be short")
-        #expect(notice.accessibilityIdentifier() == "lens.notice.gap")
-        #expect(notice.frame == NSRect(x: 0, y: 0, width: 640, height: 28))
-        #expect(isNear(try pixels(of: notice)[14][17], 0xE5A835))
-        #expect(view.table?.frame == NSRect(x: 0, y: 28, width: 640, height: 364))
-        let labels = descendants(of: view).compactMap { $0 as? NSTextField }
-        let empty = try #require(labels.first { $0.stringValue == "No lines yet" })
-        #expect(!empty.isHidden)
-
-        lens.rows = page(1...3)
-        lens.notices = []
-        view.reload()
-        stage.layout()
-        #expect(descendants(of: view).compactMap { $0 as? LensNoticeView }.isEmpty)
-        #expect(view.table?.frame == NSRect(x: 0, y: 0, width: 640, height: 392))
-        #expect(empty.isHidden)
-    }
-
-    @Test func commandIOpensAndClosesTheInspector() throws {
-        let lens = FakeLens(page(1...100))
-        let view = LensView(frame: .zero)
-        let stage = Stage(view, width: 900, height: 392)
-        defer { stage.close() }
-        var toggles: [Bool] = []
-        var chosen: [RowID?] = []
-        view.onInspectorToggle = { toggles.append($0) }
-        view.onSelect = { chosen.append($0) }
-        view.show(lens, label: "Record")
-        stage.layout()
-        let table = try #require(view.table)
-        // Closed, the inspector is not in the view tree and the list takes the whole width.
-        #expect(view.inspector.superview == nil)
-        #expect(table.frame.width == 900)
-
-        let commandI = try key("i", [.command], in: stage.window)
-        #expect(view.performKeyEquivalent(with: commandI))
-        stage.layout()
-        #expect(view.showsInspector && view.inspector.superview === view)
-        #expect(view.inspector.frame == NSRect(x: 560, y: 0, width: 340, height: 392))
-        #expect(table.frame.width == 560)
-        #expect(view.inspector.blocks.isEmpty)
-
-        // The inspector says what the lens knows of the selected row.
-        table.move(.down)
-        stage.layout()
-        #expect(chosen == [RowID(100)])
-        #expect(view.inspector.blocks == lens.inspect(RowID(100)))
-        // A link to a row of the lens selects it; a link to any other row is the caller's.
-        var elsewhere: [RowID] = []
-        view.onOpenElsewhere = { elsewhere.append($0) }
+        // Where a link of the inspector leads is for the owner of the lenses to say.
         view.inspector.onOpen?(RowID(42))
-        view.inspector.onOpen?(RowID(4_000))
-        stage.layout()
-        #expect(table.selection == RowID(42))
-        #expect(view.inspector.blocks == lens.inspect(RowID(42)))
-        #expect(elsewhere == [RowID(4_000)])
-
-        // A held key toggles once. Closed again, the inspector is out of the tree.
-        #expect(view.performKeyEquivalent(with: try key("i", [.command], repeats: true, in: stage.window)))
-        #expect(view.showsInspector)
-        #expect(view.performKeyEquivalent(with: commandI))
-        stage.layout()
-        #expect(!view.showsInspector && view.inspector.superview == nil)
-        #expect(table.frame.width == 900)
-        #expect(toggles == [true, false])
-        #expect(!view.performKeyEquivalent(with: try key("k", [.command], in: stage.window)))
-        #expect(!view.performKeyEquivalent(with: try key("i", [.command, .shift], in: stage.window)))
+        #expect(opened == [RowID(42)] && recordTable.selection == RowID(90))
     }
 
     // MARK: Inspector
@@ -666,20 +574,27 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
             .code(json),
         ])
         stage.layout()
-        func presses() -> [InspectorPress] { descendants(of: inspector).compactMap { $0 as? InspectorPress } }
-        func press(_ label: String) throws -> InspectorPress {
+        func presses() -> [Pressable] { descendants(of: inspector).compactMap { $0 as? Pressable } }
+        func press(_ label: String) throws -> Pressable {
             try #require(presses().first { $0.accessibilityLabel() == label }, "\(label)")
         }
         #expect(inspector.accessibilityIdentifier() == "lens.inspector")
-        #expect(descendants(of: inspector).contains { ($0 as? NSTextField)?.stringValue == "Model  1,204" })
-        // What Ravine knows of the row stands beside the rail that shows it.
-        #expect(descendants(of: inspector).compactMap { $0 as? RailView }.map(\.style) == [.dotted])
+        func says(_ words: String) -> Bool {
+            descendants(of: inspector).contains { ($0 as? NSTextField)?.stringValue == words && !$0.isHiddenOrHasHiddenAncestor }
+        }
+        #expect(says("Model") && says("1,204"))
+        // What Ravine knows of the row stands beside the rail that shows it. The rail is as wide as its marks
+        // however short the words are, which start right after it.
+        let rails = descendants(of: inspector).compactMap { $0 as? RailView }
+        #expect(rails.map(\.frame.width) == [Rail.width])
+        let said = try #require(descendants(of: inspector).first { ($0 as? NSTextField)?.stringValue == "Said by a program, not seen" })
+        #expect(said.alignmentRect(forFrame: said.frame).minX == Rail.width + 8, "the words stand away from their rail")
 
         // A click on a name copies its value, and a value that names a row is a link to it.
         let name = try press("Copy host")
         #expect(name.accessibilityPerformPress())
         #expect(board.string(forType: .string) == "api.example")
-        #expect(name.isMarked)
+        #expect(says("Copied"))
         #expect(try press("asked by: 1,203").accessibilityPerformPress())
         #expect(opened == [RowID(1_203)])
         let labels = descendants(of: inspector).compactMap { $0 as? NSTextField }
@@ -690,7 +605,7 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         let listed = presses().compactMap { $0.accessibilityLabel() }.filter { $0.hasSuffix(" request") && $0 != "Same request" }
         #expect(listed.count == 60)
         #expect(listed.first == "70 request" && listed.last == "11 request")
-        #expect(try press("70 request").isMarked)
+        #expect((try press("70 request") as? RowButton)?.isOn == true)
         #expect(try press("69 request").accessibilityPerformPress())
         #expect(opened.last == RowID(69))
         // Its heading folds it away and opens it again.
@@ -709,16 +624,16 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
             try #require(at.location != NSNotFound)
             return text.attribute(.foregroundColor, at: at.location, effectiveRange: nil) as? NSColor
         }
-        #expect(try ink("\"model\"") == LensPaint.jsonName)
-        #expect(try ink("\"m-1\"") == LensPaint.jsonString)
-        #expect(try ink("12") == LensPaint.jsonNumber)
-        #expect(try ink("true") == LensPaint.jsonWord)
-        #expect(try ink("{") == LensPaint.ink2)
+        #expect(try ink("\"model\"") == Paint.jsonName.color)
+        #expect(try ink("\"m-1\"") == Paint.jsonString.color)
+        #expect(try ink("12") == Paint.jsonNumber.color)
+        #expect(try ink("true") == Paint.jsonWord.color)
+        #expect(try ink("{") == Paint.ink2.color)
 
         // With no row selected it says so, and holds nothing else.
         inspector.show([], empty: "Nothing selected")
         #expect(presses().allSatisfy { $0.accessibilityLabel() == "Close inspector" })
-        #expect(descendants(of: inspector).contains { ($0 as? NSTextField)?.stringValue == "Nothing selected" && !$0.isHidden })
+        #expect(says("Nothing selected"))
         var closed = 0
         inspector.onClose = { closed += 1 }
         #expect(try press("Close inspector").accessibilityPerformPress())
@@ -731,8 +646,10 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
     private func secretField() throws -> (stage: Stage, field: SecretField, editor: NSTextView, tracer: AppTracer) {
         let tracer = AppTracer(
             config: TracerConfig(enabled: true, categories: .all, enableStepCapture: true, retainInMemory: true))
+        AppKitTracer.shared = AppKitTracer()
+        AppKitTracer.shared.install(tracer: tracer, answersSignal: false)
+        AppKitTracer.shared.secureInputIsOn = { false }
         let field = SecretField(placeholder: "Value", identifier: "secret.value")
-        field.tracer = tracer
         field.frame = NSRect(x: 20, y: 20, width: 200, height: 22)
         let holder = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
         holder.addSubview(field)
@@ -741,11 +658,19 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         return (stage, field, try #require(field.currentEditor() as? NSTextView), tracer)
     }
 
+    /// Every step from `secretField()` on is on the main actor, so no other test meets the tracer it puts in.
+    private func endTrace(_ before: AppKitTracer) {
+        AppKitTracer.shared.uninstall()
+        AppKitTracer.shared = before
+    }
+
     private func type(_ text: String, in editor: NSTextView) {
         editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
     @Test func aSecretGoesFromTheFieldIntoSecretBytesAndTheFieldIsEmptied() throws {
+        let before = AppKitTracer.shared
+        defer { endTrace(before) }
         let (stage, field, editor, tracer) = try secretField()
         defer { stage.close() }
         var changes = 0
@@ -774,6 +699,8 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
     }
 
     @Test func aFieldThatLeavesTheScreenIsEmptied() throws {
+        let before = AppKitTracer.shared
+        defer { endTrace(before) }
         // Hidden, as a panel that closes hides it.
         var (stage, field, editor, tracer) = try secretField()
         type("hunter2", in: editor)
@@ -792,6 +719,13 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         #expect(!tracer.isSecretFieldActive)
         stage.close()
 
+        // Its window closes and keeps its views: what was typed is gone all the same.
+        (stage, field, editor, tracer) = try secretField()
+        type("hunter2", in: editor)
+        stage.close()
+        #expect(field.window != nil && editor.textStorage?.length == 0 && field.stringValue.isEmpty && field.isEmpty)
+        #expect(!tracer.isSecretFieldActive && field.takeSecretBytesAndClear() == nil)
+
         // Disabled: AppKit drops the keyboard without a word, and the tracer still hears of it.
         (stage, field, editor, tracer) = try secretField()
         field.isEnabled = false
@@ -800,6 +734,8 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
     }
 
     @Test func nothingKeepsOrChangesWhatIsTyped() throws {
+        let before = AppKitTracer.shared
+        defer { endTrace(before) }
         let (stage, field, editor, _) = try secretField()
         defer { stage.close() }
         #expect(!editor.allowsUndo)
@@ -839,57 +775,52 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         #expect(!field.refusesLines)
     }
 
+    /// The field and the tracer together: each thing is told once, and nothing of what is typed.
     @Test func theTraceNamesOnlyTheKeysThatLeaveOrConfirmTheField() throws {
+        let before = AppKitTracer.shared
+        defer { endTrace(before) }
         let (stage, field, editor, tracer) = try secretField()
         defer { stage.close() }
         func events(_ name: String) -> [TraceEvent] { tracer.capturedEvents.filter { $0.name == name } }
+        func press(_ code: UInt16, _ typed: String, _ flags: NSEvent.ModifierFlags = []) throws {
+            AppKitTracer.shared.observe(try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: stage.window.windowNumber, context: nil,
+                characters: typed, charactersIgnoringModifiers: typed, isARepeat: false, keyCode: code)))
+        }
         #expect(tracer.isSecretFieldActive)
-        #expect(events("focus.secretField").map(\.fields) == [["secretFieldActive": "true"]])
 
-        // However much is typed, one mark says that something was.
-        for part in ["hun", "ter", "2"] { type(part, in: editor) }
+        // However much is typed, one mark says that something was. Keys that move or edit say how a secret is
+        // typed: they are not named.
+        for (code, typed) in [(4, "h"), (32, "u"), (45, "n"), (51, "\u{7f}"), (123, "\u{F702}")] as [(UInt16, String)] { try press(code, typed) }
+        type("hunter2", in: editor)
         #expect(events("input.secretInput").count == 1)
-        #expect(events("input.secretInput").first?.fields.isEmpty == true)
 
-        // Return is left to the window until the owner takes it.
+        // Return is left to the window until the owner takes it, and Escape always is.
         var submitted = 0
         #expect(!field.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
         field.onSubmit = { submitted += 1 }
         #expect(field.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
         #expect(submitted == 1)
-        for command in [
-            #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)),
-            #selector(NSResponder.cancelOperation(_:)),
-        ] {
-            #expect(!field.control(field, textView: editor, doCommandBy: command))
-        }
-        // Keys that move or edit say how a secret is typed: they are not named.
-        for command in [
-            #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.moveLeft(_:)),
-            #selector(NSResponder.moveToBeginningOfLine(_:)), #selector(NSResponder.selectAll(_:)),
-        ] {
-            #expect(!field.control(field, textView: editor, doCommandBy: command))
-        }
-        let keys = events("input.keyDown")
-        #expect(keys.map { $0.fields["keyName"] } == ["return", "return", "tab", "tab", "escape"])
+        #expect(!field.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        #expect(events("input.keyDown").isEmpty, "the field says nothing of its keys itself")
+
         // No modifier, no repeat, no width and no count.
-        for key in keys { #expect(key.fields == ["keyName": key.fields["keyName"] ?? "", "modifiers": "<redacted>"]) }
+        try press(36, "\r", .shift)
+        try press(48, "\t")
+        try press(53, "\u{1b}")
+        #expect(events("input.keyDown").map { $0.fields["keyName"] } == ["return", "tab", "escape"])
+        #expect(events("input.keyDown").allSatisfy { $0.fields["modifiers"] == "<redacted>" && $0.fields["isRepeat"] == nil })
 
         // While the field has the keyboard, what any other code says of typed text is kept out.
         tracer.record(category: .input, name: "probe", fields: ["text": "hunter2", "characters": "7"])
         #expect(events("probe").first?.fields == ["text": "<redacted>", "characters": "<redacted>"])
         let said = tracer.capturedEvents.flatMap { $0.fields.values }
         #expect(!said.contains { $0.contains("hunter2") || $0 == "7" })
-        #expect(Set(tracer.capturedEvents.map(\.name)) == ["focus.secretField", "input.secretInput", "input.keyDown", "probe"])
 
-        // AppKit itself brings a key's command to the field: Escape, pressed in the editor.
-        editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
-        #expect(events("input.keyDown").count == 6)
-        #expect(events("input.keyDown").last?.fields["keyName"] == "escape")
-
-        // The keyboard leaves the field: the tracer is told.
+        // The keyboard leaves the field, and keys have their names again.
         #expect(stage.window.makeFirstResponder(nil))
         #expect(!tracer.isSecretFieldActive)
-        #expect(events("focus.secretField").last?.fields == ["secretFieldActive": "false"])
+        try press(4, "h")
+        #expect(events("input.keyDown").last?.fields["keyName"] == "printable" && events("input.secretInput").count == 1)
     }
 }

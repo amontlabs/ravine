@@ -8,7 +8,7 @@ import QuartzCore
 /// It draws no frame at rest. A display link runs only while a line that arrived pulses, a refused host
 /// flashes on the gate or the computer is between two states, and only while the aperture is seen and
 /// Reduce Motion is off.
-final class ApertureView: NSView {
+final class ApertureView: DrawnView {
     let side: CGFloat
     /// Whether pointing at it opens its chamber in a preview, and a press pins the preview open.
     let opensPreview: Bool
@@ -21,7 +21,7 @@ final class ApertureView: NSView {
         }
     }
     /// The kind whose particles stand out.
-    var highlightKind: ApertureParticleKind? { didSet { if highlightKind != oldValue { needsDisplay = true } } }
+    var highlightKind: ApertureParticleKind? { didSet { if highlightKind != oldValue { redraw() } } }
 
     var onHoverParticle: ((ApertureParticleHit?) -> Void)?
     /// A press on a particle, here or in the preview: its line in the record.
@@ -47,6 +47,7 @@ final class ApertureView: NSView {
     var isAnimating: Bool { link != nil }
 
     private var preview: AperturePreview?
+    var hasPreview: Bool { preview != nil }
     /// What opens or closes the preview in a moment.
     private var previewTimer: Task<Void, Never>?
 
@@ -54,17 +55,16 @@ final class ApertureView: NSView {
         self.side = side
         self.opensPreview = opensPreview
         super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
-        addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self))
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(displayOptionsChanged),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        followPointer(.mouseMoved)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
+        setContentHuggingPriority(.required, for: .horizontal)
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    isolated deinit {
+        link?.invalidate()
+        previewTimer?.cancel()
+    }
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: side, height: side) }
@@ -101,7 +101,7 @@ final class ApertureView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let model, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let now = CACurrentMediaTime(), palette = palette(or: nil)
+        let now = CACurrentMediaTime(), palette = look
         let period = ApertureRenderer.spinnerPeriod
         ctx.saveGState()
         ctx.translateBy(x: square.minX, y: square.minY)
@@ -117,23 +117,17 @@ final class ApertureView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
         preview?.panel.appearance = effectiveAppearance
     }
 
-    @objc private func displayOptionsChanged() {
-        needsDisplay = true
+    override func redraw() {
+        super.redraw()
         updateMotion()
     }
 
     // MARK: Motion
 
-    private var mayMove: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-
-    private var isSeen: Bool {
-        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
-        return window.occlusionState.contains(.visible)
-    }
+    private var isSeen: Bool { mayMove && window?.occlusionState.contains(.visible) == true }
 
     private func progress(since start: CFTimeInterval?, over seconds: Double, at now: CFTimeInterval) -> Double {
         guard let start, mayMove else { return 1 }
@@ -155,7 +149,7 @@ final class ApertureView: NSView {
         let moves = pulse != nil || flashStart != nil || (model?.turns == true && mayMove)
         if moves, isSeen {
             guard link == nil else { return }
-            link = displayLink(target: self, selector: #selector(step))
+            link = displayLink(target: LinkTarget(self), selector: #selector(LinkTarget.step))
             link?.add(to: .main, forMode: .common)
         } else {
             link?.invalidate()
@@ -163,9 +157,12 @@ final class ApertureView: NSView {
         }
     }
 
-    @objc private func step() {
-        needsDisplay = true
-        updateMotion()
+    /// What the display link steps: the link holds its target for as long as it runs, and the target holds
+    /// no view.
+    @MainActor private final class LinkTarget: NSObject {
+        private weak var view: ApertureView?
+        init(_ view: ApertureView) { self.view = view }
+        @objc func step() { view?.redraw() }
     }
 
     // MARK: Pointer
@@ -206,7 +203,8 @@ final class ApertureView: NSView {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard opensPreview else { return false }
+        guard opensPreview, window != nil else { return false }
+        window?.makeFirstResponder(self)
         openPreview(pinned: true)
         return true
     }
@@ -218,8 +216,12 @@ final class ApertureView: NSView {
     override var canBecomeKeyView: Bool { false }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53, closePreview() { return }
-        super.keyDown(with: event)
+        if !Key.isEscape(event) || !closePreview() { super.keyDown(with: event) }
+    }
+
+    /// The window asks here too while something else has the keyboard, or nothing.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        Key.isEscape(event) && closePreview() || super.performKeyEquivalent(with: event)
     }
 
     /// The pointer came over the aperture or its preview, or left them. The preview opens once it rests on
@@ -241,7 +243,7 @@ final class ApertureView: NSView {
         if preview == nil {
             preview = AperturePreview(model, beside: self, in: window)
             preview?.chamber.onPointerInside = { [weak self] in self?.pointer(isInside: $0) }
-            preview?.chamber.onJumpToLine = { [weak self] line in
+            preview?.chamber.aperture.onJumpToLine = { [weak self] line in
                 self?.closePreview()
                 self?.onJumpToLine?(line)
             }
@@ -249,6 +251,13 @@ final class ApertureView: NSView {
                 self?.closePreview()
                 self?.onFilterKind?(kind)
             }
+            // The preview stands where its aperture stood.
+            for (name, object) in [
+                (NSView.boundsDidChangeNotification, enclosingScrollView?.contentView as AnyObject?), (NSWindow.didResizeNotification, window),
+            ] where object != nil {
+                NotificationCenter.default.addObserver(self, selector: #selector(apertureMoved), name: name, object: object)
+            }
+            enclosingScrollView?.contentView.postsBoundsChangedNotifications = true
         }
         if pinned { preview?.pin { [weak self] in self?.closePreview() } }
     }
@@ -261,6 +270,9 @@ final class ApertureView: NSView {
         previewTimer = nil
         guard let preview else { return false }
         self.preview = nil
+        for name in [NSView.boundsDidChangeNotification, NSWindow.didResizeNotification] {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+        }
         preview.close()
         return true
     }
@@ -279,21 +291,12 @@ final class ApertureView: NSView {
         }
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateMotion()
-    }
-
     override func viewDidHide() {
         super.viewDidHide()
-        updateMotion()
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
-        updateMotion()
+        closePreview()
     }
 
     @objc private func occlusionChanged() { updateMotion() }
     @objc private func windowResignedKey() { closePreview() }
+    @objc private func apertureMoved() { closePreview() }
 }

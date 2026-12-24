@@ -675,10 +675,11 @@ import Testing
 
         func press(_ place: CGPoint, _ flags: NSEvent.ModifierFlags = []) {
             canvas.mouseDown(with: mouse(.leftMouseDown, at: place, of: canvas, flags))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: place, of: canvas, flags))
         }
 
-        /// The tooltip's layer, the last over the lanes, while it shows.
-        var tooltip: CGRect? { canvas.layer?.sublayers?.last.flatMap { $0.isHidden ? nil : $0.frame } }
+        /// Where the tooltip lies over the lanes, while it shows.
+        var tooltip: CGRect? { canvas.subviews.last.flatMap { $0.isHidden ? nil : $0.frame } }
     }
 
     @Test(arguments: Theme.allCases) func theLanesDrawRidgesForksAndMarks(_ theme: Theme) throws {
@@ -772,6 +773,10 @@ import Testing
         lanes.canvas.setFrameSize(NSSize(width: 600, height: 300))
         lanes.press(CGPoint(x: 300, y: 200))
         #expect(lanes.cleared == 1)
+        // One let go of elsewhere than it began opens nothing.
+        lanes.canvas.mouseDown(with: Self.mouse(.leftMouseDown, at: CGPoint(x: lanes.x(100), y: 12), of: lanes.canvas))
+        lanes.canvas.mouseUp(with: Self.mouse(.leftMouseUp, at: CGPoint(x: 300, y: 48 + 10), of: lanes.canvas))
+        #expect(lanes.opened.count == 2 && lanes.picked.count == 2 && lanes.cleared == 1)
     }
 
     /// Every lane in view holds an image wherever the timeline is scrolled, and in a window made taller,

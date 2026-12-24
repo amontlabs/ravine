@@ -25,8 +25,12 @@ enum Plate {
         case accent
         /// A decision that waits for the owner.
         case amber
+        /// Something waits for the owner: a wash of amber in an amber edge.
+        case waiting
         /// An action that cannot be undone.
         case carmine
+        /// A boxed region: one color with a line around it, faint when the line has a color of its own.
+        case edged(Paint, Paint)
         /// A menu or a popover, with its long shadow.
         case popover
         /// What was sent and is not done yet: dashes and no fill, so it never looks like what is.
@@ -133,24 +137,31 @@ enum Plate {
         }
         let shaded = shade(
             look.isDark ? .white.opacity(0.12) : .black.opacity(0.10), .black.opacity(look.isDark ? 0.16 : 0.20))
+        func line(_ color: Swatch) -> ShadowLayer { ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: color) }
+        /// Light and shadow alone do not set a surface apart for someone who asked for more contrast.
+        let outline = look.highContrast ? [line(Paint.line2.swatch(look))] : []
 
         switch style {
         case .flat(let paint): return (paint.swatch(look), nil, [])
-        case .raised where phase == .pressed: return (Paint.e3.swatch(look), nil, pressed)
+        case .raised where phase == .pressed: return (Paint.e3.swatch(look), nil, pressed + outline)
         case .raised:
-            return ((phase == .hover ? Paint.e4 : .e3).swatch(look), nil, edges(D.spec + D.lip + D.contact, L.spec + L.lip + L.contact))
-        case .chip: return (Paint.e3.swatch(look), nil, edges(D.lip, L.lip))
-        case .recessed:
-            let outline = ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: Paint.line2.swatch(look))
-            return (Paint.e0.swatch(look), nil, edges(D.recess, L.recess) + (look.highContrast ? [outline] : []))
-        case .well: return (Paint.e4.swatch(look), nil, pressed)
+            let light = edges(D.spec + D.lip + D.contact, L.spec + L.lip + L.contact)
+            return ((phase == .hover ? Paint.e4 : .e3).swatch(look), nil, light + outline)
+        case .chip: return (Paint.e3.swatch(look), nil, edges(D.lip, L.lip) + outline)
+        case .recessed: return (Paint.e0.swatch(look), nil, edges(D.recess, L.recess) + outline)
+        case .well: return (Paint.e4.swatch(look), nil, pressed + outline)
         case .primary:
             let away: Swatch = look.isDark ? .black : .white
             return (Paint.inv.swatch(look), shade(away.opacity(look.isDark ? 0.10 : 0.14), away.opacity(look.isDark ? 0.20 : 0.24)), lip)
         case .accent: return (Paint.clay.swatch(look), shaded, lip)
         case .amber: return (Paint.amber.swatch(look), shaded, lip)
+        case .waiting:
+            let amber = Paint.amber.swatch(look)
+            return (phase == .rest ? Paint.amberWash.swatch(look) : amber.opacity(0.18), nil, [line(amber.opacity(look.highContrast ? 1 : 0.35))])
+        case .edged(let fill, let edge):
+            return (fill.swatch(look), nil, [line(edge.swatch(look).opacity(edge == .line || look.highContrast ? 1 : 0.35))])
         case .carmine: return (Paint.dangerBg.swatch(look), shade(.black.opacity(0.12), .black.opacity(0.20)), lip)
-        case .popover: return (Paint.e3.swatch(look), nil, edges(D.spec, L.spec) + pop(look).filter { $0.blur == 0 })
+        case .popover: return (Paint.e3.swatch(look), nil, edges(D.spec, L.spec) + pop(look).filter { $0.blur == 0 } + outline)
         case .ghost: return (.black.opacity(0), nil, [])
         }
     }
@@ -220,11 +231,11 @@ enum Plate {
 
 /// A plate behind the content of a view, with the ring of keyboard focus around it. It takes no
 /// clicks. Its alignment rect is the edge of the plate: constrain that to the view it stands behind.
-final class PlateView: NSView {
+final class PlateView: DrawnView {
     /// Nil shows nothing but the ring.
-    var style: Plate.Style? { didSet { if style != oldValue { redraw(fading: true) } } }
-    var phase: Plate.Phase = .rest { didSet { if phase != oldValue { redraw(fading: true) } } }
-    var isRinged = false { didSet { if isRinged != oldValue { redraw(fading: false) } } }
+    var style: Plate.Style? { didSet { if style != oldValue { fade() } } }
+    var phase: Plate.Phase = .rest { didSet { if phase != oldValue { fade() } } }
+    var isRinged = false { didSet { if isRinged != oldValue { redraw() } } }
     let radius: CGFloat
 
     private var dashes: CAShapeLayer?
@@ -235,15 +246,11 @@ final class PlateView: NSView {
         self.style = style
         self.radius = radius
         super.init(frame: .zero)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
 
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-
-    private func redraw(fading: Bool) {
-        fades = fades || fading
-        needsDisplay = true
+    private func fade() {
+        fades = true
+        redraw()
     }
 
     override var alignmentRectInsets: NSEdgeInsets {
@@ -251,13 +258,6 @@ final class PlateView: NSView {
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override var wantsUpdateLayer: Bool { true }
-    override func viewDidChangeBackingProperties() { needsDisplay = true }
-
-    /// A plate under the size of its corners has a sheet of its own, and dashes follow the edge.
-    override func setFrameSize(_ size: NSSize) {
-        if size != frame.size { needsDisplay = true }
-        super.setFrameSize(size)
-    }
 
     override func updateLayer() {
         guard let layer else { return }
@@ -307,13 +307,63 @@ final class PlateView: NSView {
     }
 }
 
+/// What floats over the window, on the plate of a popover, whose corners cut what it holds.
+final class FloatingCard: Pane {
+    init(_ content: NSView, insets: NSEdgeInsets = NSEdgeInsets()) {
+        super.init()
+        let clip = Pane()
+        clip.layer?.cornerRadius = DesignTokens.Radius.popover
+        clip.layer?.cornerCurve = .continuous
+        clip.layer?.masksToBounds = true
+        clip.pin(content, insets: insets)
+        pin(PlateView(.popover, radius: DesignTokens.Radius.popover))
+        pin(clip)
+    }
+}
+
+// MARK: - Motion
+
+@MainActor
 extension CALayer {
     /// Plays `animation` on the app's one curve, unless the person asked for less motion.
-    @MainActor func play(_ animation: CAAnimation, seconds: Double) {
+    func play(_ animation: CAAnimation, seconds: Double, key: String = "play") {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let (x1, y1, x2, y2) = DesignTokens.Motion.easeCubic
         animation.duration = seconds
         animation.timingFunction = CAMediaTimingFunction(controlPoints: Float(x1), Float(y1), Float(x2), Float(y2))
-        add(animation, forKey: "play")
+        add(animation, forKey: key)
+    }
+
+    /// Comes in from `start`, where its place and its clicks already are the final ones.
+    func appear(from start: CATransform3D, seconds: Double) {
+        let fade = CABasicAnimation(keyPath: "opacity"), move = CABasicAnimation(keyPath: "transform"), both = CAAnimationGroup()
+        fade.fromValue = 0
+        move.fromValue = start
+        both.animations = [fade, move]
+        play(both, seconds: seconds, key: "appear")
+    }
+
+    /// Leaves a picture of `view`, a subview of this layer's view, that fades out over `color`: over what
+    /// the view shows when it is `onTop`, and else under it.
+    func fadeOut(pictureOf view: NSView, over color: CGColor? = nil, onTop: Bool = false, seconds: Double) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, view.window?.isVisible == true,
+              let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: picture)
+        let whole = CALayer(), image = CALayer()
+        whole.frame = bounds
+        // Its places count from the top as this layer's do.
+        whole.isGeometryFlipped = isGeometryFlipped
+        whole.backgroundColor = color
+        whole.opacity = 0
+        image.frame = view.frame
+        image.contents = picture.cgImage
+        whole.addSublayer(image)
+        if onTop { addSublayer(whole) } else { insertSublayer(whole, at: 0) }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { whole.removeFromSuperlayer() }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        (fade.fromValue, fade.toValue) = (1, 0)
+        whole.play(fade, seconds: seconds)
+        CATransaction.commit()
     }
 }

@@ -21,7 +21,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         window.delegate = self
     }
 
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not from a nib") }
 
     /// The window made, with its content, and not on screen yet.
     @discardableResult
@@ -77,7 +77,7 @@ private final class SettingsPane: Pane {
         ], spacing: 20), x: 20, y: 20)
         fix(width: 440)
         // The menu bar and the question asked when quitting change the same choices.
-        NotificationCenter.default.addObserver(self, selector: #selector(changed), name: UserDefaults.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(changed), name: UserDefaults.didChangeNotification, object: defaults)
     }
 
     override func update() {

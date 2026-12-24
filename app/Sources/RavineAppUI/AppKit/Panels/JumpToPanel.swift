@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RavineAppCore
 import RavineClient
 
@@ -7,7 +8,6 @@ import RavineClient
 /// then Return never changes anything by itself, and an action that ends or erases something asks first.
 final class JumpToPanel: PanelPane {
     static let width: CGFloat = 560
-    private static let rowHeight: CGFloat = 32
 
     /// How the window shows it.
     static func panel(_ model: ShellModel) -> OverlayPanel {
@@ -21,25 +21,27 @@ final class JumpToPanel: PanelPane {
         symbol: "magnifyingglass", accessory: OpticalKeyCap("esc"))
     /// What is listed, as last written.
     private(set) var items: [JumpItem] = []
-    /// The row the arrows or the pointer chose; nil while Return opens the best match.
-    private(set) var cursor: String? { didSet { if cursor != oldValue { needsUpdateConstraints = true } } }
-    /// The destructive action picked, which waits for a second Return.
-    private(set) var confirming: DestructiveConfirmation? { didSet { if confirming != oldValue { needsUpdateConstraints = true } } }
-    private var query = "" {
-        didSet {
-            cursor = nil
-            confirming = nil
-            needsUpdateConstraints = true
-        }
+    /// What the person typed and chose.
+    @MainActor @Observable final class Chosen {
+        var query = "" { didSet { (cursor, confirming) = (nil, nil) } }
+        /// The row the arrows or the pointer chose; nil while Return opens the best match.
+        var cursor: String?
+        /// The destructive action picked, which waits for a second Return.
+        var confirming: DestructiveConfirmation?
     }
 
+    private let chosen = Chosen()
+    private var pointer = PointerRest()
+    var cursor: String? { chosen.cursor }
+    var confirming: DestructiveConfirmation? { chosen.confirming }
+
     private let rows = Stack.column(spacing: 0)
-    private let scroll: PanelScroll
+    private let scroll: OpticalScroll
     private let height: NSLayoutConstraint
 
     init(_ model: ShellModel) {
-        scroll = PanelScroll(rows, fills: true)
-        height = scroll.heightAnchor.constraint(equalToConstant: Self.rowHeight + 10)
+        scroll = OpticalScroll(rows, fills: true)
+        height = scroll.heightAnchor.constraint(equalToConstant: JumpToRow.height + 10)
         super.init(model)
         height.priority = .defaultHigh
         height.isActive = true
@@ -48,13 +50,9 @@ final class JumpToPanel: PanelPane {
         let list = Pane()
         list.pin(scroll, x: 5)
         pin(Stack.column([bar, OpticalDivider(), list], spacing: 0))
-        field.onChange = { [weak self] in self?.query = $0 }
+        field.onChange = { [chosen] in chosen.query = $0 }
         field.onArrow = { [weak self] in self?.move($0) }
         field.onSubmit = { [weak self] in self?.submit() }
-        field.onEscape = { [weak self] in
-            self?.escape()
-            return true
-        }
     }
 
     override func mounted(_ isMounted: Bool) {
@@ -76,16 +74,16 @@ final class JumpToPanel: PanelPane {
     // MARK: What it shows
 
     /// The row Return opens.
-    var picked: String? { JumpToPalette.picked(in: items, id: cursor, query: query) }
+    var picked: String? { JumpToPalette.picked(in: items, id: cursor, query: chosen.query) }
 
     /// The destructive action picked, while it still holds.
     var asking: DestructiveConfirmation? {
-        guard let confirming, model.store.activeComputerId == confirming.computer, confirming.holds(in: model.store) else { return nil }
+        guard let confirming = chosen.confirming, model.store.activeComputerId == confirming.computer, confirming.holds(in: model.store) else { return nil }
         return confirming
     }
 
     override func update() {
-        let store = model.store, needle = JumpToPalette.needle(query)
+        let store = model.store, needle = JumpToPalette.needle(chosen.query)
         // An action names a computer of the history the list is written in.
         let history = store.projection?.history
         items = JumpToPalette.matching(
@@ -95,25 +93,25 @@ final class JumpToPanel: PanelPane {
             height.constant = rows.fittingSize.height
             return
         }
-        if confirming != nil { confirming = nil }
         let picked = picked
         let heads = items.indices.map { $0 == 0 || items[$0 - 1].section != items[$0].section }
         var blocks: [PanelBlock] = []
         for (item, head) in zip(items, heads) {
             if head { blocks.append(PanelBlock("section.\(item.section.rawValue)") { JumpToPanel.heading(item.section.rawValue) }) }
-            blocks.append(PanelBlock("row.\(item.id)") { JumpToRow() })
+            blocks.append(PanelBlock("row.\(item.id)", make: { JumpToRow() }, update: { [weak self] row in
+                row.show(item, isPicked: item.id == picked && !item.isDisabled, in: store)
+                row.onPress = { self?.pick(item) }
+                row.onHover = { [weak row] in
+                    if let self, let place = row?.pointer, self.pointer.moved(to: place), !item.isDisabled { self.chosen.cursor = item.id }
+                }
+            }))
         }
         if items.isEmpty {
             let reads = JumpToPalette.checkpointReads(in: store)
-            blocks = [.group("empty", [.text(JumpToPalette.nothingMatches(reading: reads.reading, failed: reads.failed), .ink3, size: Plex.Size.body)], x: 9, y: 12)]
+            let said = JumpToPalette.nothingMatches(reading: reads.reading, failed: reads.failed)
+            blocks = [.group("empty", [.text(said, .ink3, size: Plex.Size.body)], x: 9, y: 12)]
         }
         rows.show(blocks)
-        let shown = rows.arrangedSubviews.compactMap { $0 as? JumpToRow }
-        for (row, item) in zip(shown, items) {
-            row.show(item, isPicked: item.id == picked && !item.isDisabled, in: store)
-            row.onPress = { [weak self] in self?.pick(item) }
-            row.onHover = { [weak self] in if !item.isDisabled { self?.cursor = item.id } }
-        }
         height.constant = items.isEmpty ? rows.fittingSize.height : JumpToPalette.snappedListHeight(sectionHeaders: heads)
     }
 
@@ -125,12 +123,13 @@ final class JumpToPanel: PanelPane {
 
     private func confirmation(_ asking: DestructiveConfirmation) -> [PanelBlock] {
         let name = model.store.computerName(asking.computer) ?? "computer #\(asking.computer)"
-        let cancel = OpticalButton("Cancel", compact: true) { [weak self] in _ = self?.cancelConfirmation() }
-        let confirm = OpticalButton(asking.kind.title, style: .carmine, compact: true) { [weak self] in self?.confirm(asking) }
-        return [.group("confirm.\(asking.id)", [
+        return [.group("confirm", [
             .text("\(asking.kind.title) \(name)?", .ink, size: Plex.Size.body, weight: .semibold),
             asking.kind.consequence.map { .text($0) },
-            PanelBlock("buttons") { Stack.row([panelGap(), cancel, confirm]) },
+            .row("answers", [
+                .gap, .button("Cancel") { [weak self] in self?.cancelConfirmation() },
+                .button(asking.kind.title, .carmine) { [weak self] in self?.confirm(asking) },
+            ]),
         ].compactMap { $0 }, spacing: 10, x: 9, y: 14)]
     }
 
@@ -258,22 +257,21 @@ final class JumpToPanel: PanelPane {
         switch event.keyCode {
         case Key.down: move(1)
         case Key.up: move(-1)
-        case Key.escape: escape()
-        case 36 where !event.isARepeat, 76 where !event.isARepeat: submit()
+        case _ where Key.returns.contains(event.keyCode) && event.held.isEmpty: if !event.isARepeat { submit() }
         default: super.keyDown(with: event)
         }
     }
 
     /// Moves along the rows that can be picked, and stops at the ends.
     func move(_ step: Int) {
-        guard confirming == nil else { return }
+        guard asking == nil else { return }
         let enabled = items.filter { !$0.isDisabled }
         guard !enabled.isEmpty else { return }
         let index = enabled.firstIndex { $0.id == picked } ?? (step > 0 ? -1 : enabled.count)
-        cursor = enabled[min(max(index + step, 0), enabled.count - 1)].id
+        chosen.cursor = enabled[min(max(index + step, 0), enabled.count - 1)].id
         // Only the keyboard scrolls the list: one that moved with the pointer would take the row from under it.
         layoutSubtreeIfNeeded()
-        let row = rows.arrangedSubviews.first { ($0 as? JumpToRow)?.item?.id == cursor }
+        let row = rows.arrangedSubviews.first { ($0 as? JumpToRow)?.item?.id == chosen.cursor }
         row?.scrollToVisible(row?.bounds ?? .zero)
     }
 
@@ -285,11 +283,11 @@ final class JumpToPanel: PanelPane {
 
     private func pick(_ item: JumpItem) {
         guard !item.isDisabled else { return }
-        if let confirm = item.confirm { confirming = confirm } else { item.run() }
+        if let confirm = item.confirm { chosen.confirming = confirm } else { item.run() }
     }
 
     private func confirm(_ asking: DestructiveConfirmation) {
-        confirming = nil
+        chosen.confirming = nil
         guard asking.holds(in: model.store) else { return }
         model.shell.close(.jumpTo)
         asking.send(in: model.store)
@@ -297,34 +295,30 @@ final class JumpToPanel: PanelPane {
 
     /// Whether a confirmation was open: it closes first, and the keyboard goes back to the field.
     @discardableResult func cancelConfirmation() -> Bool {
-        guard confirming != nil else { return false }
-        confirming = nil
+        guard asking != nil else { return false }
+        chosen.confirming = nil
         field.focus()
         return true
     }
 
-    private func escape() { if !cancelConfirmation() { model.shell.close(.jumpTo) } }
+    /// A question whose computer can no longer take the answer is not asked again once it can.
+    override func follow() -> [Task<Void, Never>] {
+        [followValue { [weak self] in self.map { $0.chosen.confirming != nil && $0.asking == nil } ?? false } _: { [chosen] _, isGone in
+            if isGone { chosen.confirming = nil }
+        }]
+    }
 }
 
 /// One row of Jump to: a place or an action, the computer it is about, and its shortcut.
-final class JumpToRow: Pressable {
-    private(set) var item: JumpItem?
-    var onHover: (@MainActor () -> Void)?
+final class JumpToRow: RowButton {
+    static let height: CGFloat = 32
 
-    private var aperture: ApertureView?
-    private let content: Stack
-    private let title = OpticalLabel()
-    private let waiting = OpticalBadge("", .attention), gap = OpticalBadge("gap", .attention), damaged = OpticalBadge("!", .alert)
-    private let detail = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
+    private(set) var item: JumpItem?
+    private let aperture = ApertureView(side: DesignGeometry.Aperture.titlebarSize), title = OpticalLabel().holding(.defaultHigh)
+    private let marks = PeerMarks(), detail = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
     private let keys = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.micro, weight: .medium)
 
-    init() {
-        content = Stack.row([title, panelGap(), waiting, gap, damaged, detail, keys], spacing: 10)
-        super.init(label: "", id: nil)
-        title.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        pin(content, x: 10)
-        fix(height: 32)
-    }
+    init() { super.init([aperture, title, Stack.gap(), marks, detail, keys], height: Self.height, x: 10, spacing: 10) }
 
     /// The field holds the keyboard, and moves the cursor along the rows.
     override var acceptsFirstResponder: Bool { false }
@@ -332,29 +326,19 @@ final class JumpToRow: Pressable {
     func show(_ item: JumpItem, isPicked: Bool, in store: RavineStore) {
         self.item = item
         title.text = item.title
-        detail.text = item.detail ?? ""
-        detail.isHidden = item.detail == nil
-        keys.text = item.shortcut ?? ""
-        keys.isHidden = item.shortcut == nil
-        let held = item.computer.map { store.heldRequests[$0.id, default: 0] + $0.waitingLinkCount } ?? 0
-        waiting.text = "\(held)"
-        waiting.isHidden = held == 0
-        gap.isHidden = item.computer?.hasRecentGap != true
-        damaged.isHidden = item.computer?.hasVerifyFailure != true
-        if let computer = item.computer {
-            let mark = aperture ?? ApertureView(side: DesignGeometry.Aperture.titlebarSize)
-            if aperture == nil { content.insertArrangedSubview(mark, at: 0) }
-            aperture = mark
-            mark.apply(ShellAperture.model(computer, waiting: nil, in: store))
-        }
+        detail.say(item.detail)
+        keys.say(item.shortcut)
+        marks.show(item.computer, in: store)
+        aperture.isHidden = item.computer == nil
+        if let computer = item.computer { aperture.apply(ShellAperture.model(computer, waiting: nil, in: store)) }
         isEnabled = !item.isDisabled
-        plate.style = isPicked ? .flat(.e4) : nil
+        isOn = isPicked
         setAccessibilityLabel([item.title, item.detail].compactMap { $0 }.joined(separator: ", "))
-        setAccessibilitySelected(isPicked)
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        if isHovering { onHover?() }
+    /// Only the row picked is lit, which the pointer moves too.
+    override func updateLayer() {
+        super.updateLayer()
+        plate.style = isOn ? .flat(.e4) : nil
     }
 }

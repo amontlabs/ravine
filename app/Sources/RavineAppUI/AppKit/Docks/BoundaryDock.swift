@@ -11,8 +11,8 @@ import RavineClient
 final class BoundaryDock: Pane {
     private let source: BoundarySource
     private let name = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
-    private let offline = DockNotice(nil, .neutral, symbol: "bolt.horizontal")
-    private let held = DockNotice(nil, .attention, symbol: "hourglass")
+    private let offline = OpticalNotice(nil, .neutral, symbol: "bolt.horizontal")
+    private let held = OpticalNotice(nil, .attention, symbol: "hourglass")
     private let notices: Stack
     private let ask: BoundaryAsk
     private let hosts: BoundaryHosts
@@ -35,8 +35,7 @@ final class BoundaryDock: Pane {
         super.init(background: .e2)
         setGroup(RavineAccessibilityID.dockBoundary, label: "Boundary")
 
-        let title = OpticalLabel("Boundary", weight: .semibold)
-        title.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let title = OpticalLabel("Boundary", weight: .semibold).holding()
         let close = OpticalButton(symbol: "xmark", style: .subtle, compact: true, tip: "Close (B)") {
             shell.closeDock(for: .computer(computer))
         }
@@ -53,7 +52,7 @@ final class BoundaryDock: Pane {
         name.text = computer.name
         offline.text = source.isLive ? nil : store.connectionState.userMessage
         held.text = source.isLive && store.computerIsHeld(computer.id) ? store.computerBusyTitle(computer) : nil
-        notices.isHidden = offline.isHidden && held.isHidden
+        notices.isHidden = offline.text == nil && held.text == nil
         // Open reaches every host and closed none: only limited has a host to ask about.
         ask.setShown(computer.networkMode == .limited)
 
@@ -110,7 +109,7 @@ extension Pane {
         // A pane runs from its top, so the dock opens on its first section.
         let inset = Pane()
         inset.pin(body, x: 14, y: 12)
-        let whole = Stack.column([bar, OpticalDivider()] + pinned + [DockScroll(inset)], spacing: 0)
+        let whole = Stack.column([bar, OpticalDivider()] + pinned + [OpticalScroll(inset, fills: true)], spacing: 0)
         whole.distribution = .fill
         pin(whole)
         let width = widthAnchor.constraint(equalToConstant: DesignTokens.Layout.dockWidth)
@@ -128,7 +127,7 @@ final class BoundarySource {
     let store: RavineStore
     let shell: ShellState
     let id: UInt64
-    private var last: ComputerRow?
+    private var last = HistoryPick<ComputerRow>()
 
     init(store: RavineStore, shell: ShellState, id: UInt64) {
         self.store = store
@@ -137,10 +136,11 @@ final class BoundarySource {
     }
 
     /// The computer as the engine has it now. The dock stays open while it changes, so one the engine
-    /// lists no more is the one last listed.
+    /// lists no more is the one last listed, in the same history: another gives its number to another.
     var computer: ComputerRow? {
-        if let now = store.projection?.computer(id) { last = now }
-        return last
+        let history = store.projection?.history
+        if let now = store.projection?.computer(id) { last.set(now, in: history) }
+        return last.value(in: history)
     }
 
     var isLive: Bool { store.connectionState.isLive }
@@ -184,7 +184,7 @@ class BoundarySection: Pane {
 final class BoundaryMode: BoundarySection {
     private let modes = OpticalSegments<NetworkMode>(
         [.closed, .limited, .open], active: nil, label: "Network mode", pendingLabel: DesignCopy.Progress.mode, title: \.rawValue)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     override init(_ source: BoundarySource) {
         super.init(source)
@@ -214,7 +214,7 @@ final class BoundaryMode: BoundarySection {
 /// refusing it at once.
 final class BoundaryAsk: BoundarySection {
     private let toggle = OpticalSwitch(label: DesignCopy.Asks.toggle, id: "boundary.askUnlisted")
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     override init(_ source: BoundarySource) {
         super.init(source)

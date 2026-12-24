@@ -20,7 +20,7 @@ final class SecretsDock: Pane {
     private let count = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
     private let add = OpticalButton("Add", symbol: "plus", compact: true, id: RavineAccessibilityID.panelSecretsAdd)
     private let disclosure = OpticalLabel("", size: Plex.Size.small, lines: 0)
-    private let disclosureBar = NSView()
+    private let disclosureBar = Pane(background: .amberWash)
     private let form: AddSecretForm
     private let reading = OpticalLabel("", .ink2, size: Plex.Size.small)
     private let readingRow: Stack
@@ -53,17 +53,13 @@ final class SecretsDock: Pane {
 
         back.isHidden = !returnsToBoundary
         back.widthAnchor.constraint(lessThanOrEqualToConstant: 130).isActive = true
-        let title = OpticalLabel("Secrets", weight: .semibold)
-        title.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let title = OpticalLabel("Secrets", weight: .semibold).holding()
         let close = OpticalButton(
             symbol: "xmark", style: .subtle, compact: true, id: RavineAccessibilityID.panelSecretsClose, tip: "Close"
         ) { shell.closeDock(for: host) }
 
         disclosure.setAccessibilityIdentifier(RavineAccessibilityID.secretsRootDisclosure)
-        let warning = Stack.filled([DockLead(Glyph("exclamationmark.triangle", .amberText), height: 16), disclosure])
-        warning.alignment = .top
-        disclosureBar.pin(PlateView(.flat(.amberWash), radius: 0))
-        disclosureBar.pin(warning, x: 14, y: 8)
+        disclosureBar.pin(Stack.led(by: Glyph("exclamationmark.triangle", .amberText), [disclosure]), x: 14, y: 8)
 
         add.onPress = { [weak self] in self?.toggleAdd() }
         form.onEdit = { [weak self] in self?.needsUpdateConstraints = true }
@@ -159,8 +155,13 @@ final class SecretsDock: Pane {
         return true
     }
 
-    /// Escape in the field of the value, which leaves the key to what is around it.
-    override func cancelOperation(_ sender: Any?) { shell.unwindEscape(in: store) }
+    /// Command-Return confirms the delete that is asked for, unless something over the dock has the keys.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard event.type == .keyDown, event.held == .command, Key.returns.contains(event.keyCode), !event.isARepeat,
+              shell.overlay == .none, shell.pendingConfirmation == nil, window?.isCovered == false else { return false }
+        return lines.arrangedSubviews.contains { ($0 as? SecretLine)?.confirmDelete() == true }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -184,12 +185,12 @@ private final class AddSecretForm: Pane {
     let name = OpticalField("github", id: RavineAccessibilityID.panelSecretsNameField, label: "Name", face: .mono)
     private let store: RavineStore
     private let hosts = OpticalField("api.github.com", id: RavineAccessibilityID.panelSecretsHostsField, face: .mono)
-    private let pills = DockPills(width: 236)
+    private let pills = DockPills()
     private let value = SecretField(placeholder: "Paste the value", identifier: RavineAccessibilityID.panelSecretsValueField)
-    private let presets = DockPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 112)
+    private let presets = OpticalPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 112)
     private let hint = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.caption, lines: 0)
     private let severalLines = OpticalLabel(DesignCopy.Hosts.secretLines, .carmine, size: Plex.Size.small, lines: 0)
-    private let said = OpticalLabel("", size: Plex.Size.small, lines: 0)
+    private let said = OpticalLabel("", size: Plex.Size.small, lines: 0).spreading(1)
     private let submit = OpticalButton("Add secret", symbol: "plus", style: .primary, id: RavineAccessibilityID.panelSecretsSubmitAdd)
 
     /// The add the form sent, until the form is edited or closed.
@@ -201,23 +202,15 @@ private final class AddSecretForm: Pane {
         self.store = store
         super.init(background: .e1)
         hint.isSelectable = true
-        let plate = PlateView(.recessed), box = NSView()
-        box.pin(plate)
-        box.pin(Stack.filled([value]), x: 9, y: 4)
-        box.fix(height: Metrics.regularHeight)
-        let never = OpticalBadge("NEVER SHOWN")
-        never.toolTip = "Never shown again"
+        let never = OpticalBadge("NEVER SHOWN", tip: "Never shown again"), box = SecretBox(value)
         never.setContentHuggingPriority(.required, for: .horizontal)
         let cancel = OpticalButton("Cancel", id: RavineAccessibilityID.panelSecretsCancelAdd) { [weak self] in self?.onCancel?() }
 
         func row(_ title: String, _ views: [NSView]) -> Stack {
             let words = OpticalLabel(title, .ink3, size: Plex.Size.small)
             words.fix(width: 86)
-            let row = Stack.filled([DockLead(words, height: Metrics.regularHeight), Stack.column(views, spacing: 4)], spacing: 10)
-            row.alignment = .top
-            return row
+            return Stack.led(by: words, height: Metrics.regularHeight, [Stack.column(views, spacing: 4)], spacing: 10)
         }
-        said.setContentHuggingPriority(.init(1), for: .horizontal)
         pin(Stack.column([
             DockTitle("Add secret", trailing: [presets]), row("Name", [name]), row("Allowed hosts", [pills, hosts, hint]),
             row("Secret value", [Stack.filled([box, never]), severalLines]), Stack.filled([said, cancel, submit]),
@@ -246,8 +239,13 @@ private final class AddSecretForm: Pane {
             self?.edited()
         }
         value.onChange = { [weak self] in self?.edited() }
-        value.onFocusChange = { plate.isRinged = $0 }
         isHidden = true
+    }
+
+    /// Escape in any of its fields closes the form, and what was typed is wiped.
+    override func takeEscape() -> Bool {
+        onCancel?()
+        return true
     }
 
     /// The secret the form sent is in the engine's state.
@@ -323,19 +321,37 @@ private final class AddSecretForm: Pane {
                 edited()
             }
         }, standing: list.value == nil && list.isLoading ? DesignCopy.Presets.loading : nil)
-        hint.isHidden = preset == nil
-        hint.text = preset.map { SecretsDockContent.templateHint($0.draft) } ?? ""
+        hint.say(preset.map { SecretsDockContent.templateHint($0.draft) })
         value.placeholderAttributedString = NSAttributedString(
             string: preset?.draft.knownPrefix.map { "\($0)…" } ?? "Paste the value",
             attributes: [.foregroundColor: Paint.ink3.color, .font: Plex.sans()])
     }
 }
 
+/// The recess around the field of a value: a press anywhere in it puts the keyboard in the field.
+private final class SecretBox: Pane {
+    private let value: SecretField
+
+    init(_ value: SecretField) {
+        self.value = value
+        super.init()
+        let plate = PlateView(.recessed)
+        pin(plate)
+        pin(Stack.filled([value]), x: 9, y: 4)
+        fix(height: Metrics.regularHeight)
+        value.onFocusChange = { plate.isRinged = $0 }
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) { value.focus() }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .iBeam) }
+}
+
 // MARK: - One secret
 
 /// One secret: its placeholder to copy, the hosts it is sent to, the computers it is attached to, and the
 /// form that attaches it to one more.
-private final class SecretLine: NSView {
+private final class SecretLine: Pane {
     var onEdit: (@MainActor () -> Void)? { didSet { attach.onEdit = onEdit } }
 
     private let store: RavineStore
@@ -344,15 +360,15 @@ private final class SecretLine: NSView {
     private let copy: Pressable
     private let trash = OpticalButton(symbol: "trash", style: .subtle, compact: true, tip: "Delete secret")
     private let sentTo: Stack
-    private let hosts = DockPills(width: 300)
+    private let hosts = DockPills()
     private let lost = OpticalLabel("", .amberText, size: Plex.Size.small, lines: 0)
     private let attachments = Stack.column(spacing: 0)
     private let attach: AttachForm
-    private let notice = DockNotice()
-    private let question = OpticalLabel("", size: Plex.Size.small, lines: 0)
+    private let notice = OpticalNotice()
+    private let question = OpticalLabel("", size: Plex.Size.small, lines: 0).spreading(1)
     private let cancel = OpticalButton("Cancel", compact: true), delete = OpticalButton("Delete", style: .carmine, compact: true)
-    private let confirm: DockCard
-    private var copying: Task<Void, Never>?
+    private let confirm: Pane
+    private let copying = Moment()
 
     init(_ secret: SecretRow, store: RavineStore) {
         self.store = store
@@ -361,21 +377,17 @@ private final class SecretLine: NSView {
         copy = Pressable(label: "Copy placeholder, \(written)", id: nil, tip: "Copy placeholder", plate: .recessed)
         copy.pin(Stack.filled([placeholder, Glyph("doc.on.doc", size: 10)], spacing: 5), x: 7)
         copy.fix(width: 158, height: Metrics.compactHeight)
-        sentTo = Stack.filled([DockLead(Glyph("shield"), height: 20), hosts])
-        sentTo.alignment = .top
+        sentTo = Stack.led(by: Glyph("shield"), height: 20, [hosts])
         attach = AttachForm(store, picks: "Computer", label: "Attach to computer")
-        question.setContentHuggingPriority(.init(1), for: .horizontal)
-        confirm = DockCard(Stack.filled([question, cancel, delete]), .carmineWash)
-        super.init(frame: .zero)
+        confirm = Pane(Stack.filled([question, cancel, delete]), on: .flat(.carmineWash))
+        super.init()
         let head = Stack.filled([Glyph("key.horizontal"), name, copy, trash])
-        name.setContentHuggingPriority(.init(1), for: .horizontal)
+        _ = name.spreading(1)
         pin(Stack.column([
             head, sentTo, lost, attachments, attach, notice, confirm, OpticalDivider(),
         ], spacing: 8), y: 5)
         copy.onPress = { [weak self] in self?.copied(written) }
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private struct Attached: Identifiable {
         let row: AttachmentRow
@@ -394,8 +406,7 @@ private final class SecretLine: NSView {
         hosts.hosts = secret.hosts
         sentTo.setGroup(nil, label: "Sent only to \(secret.hosts.joined(separator: ", "))")
         let isLost = store.secretsWithoutValue.contains(secret)
-        lost.text = isLost ? UserText.secretValueLost([secret.name]) : ""
-        lost.isHidden = !isLost
+        lost.say(isLost ? UserText.secretValueLost([secret.name]) : nil)
 
         attachments.isHidden = rows.isEmpty
         attachments.sync(rows.map(Attached.init), make: { _ in AttachmentLine() }, update: { line, item in
@@ -422,7 +433,7 @@ private final class SecretLine: NSView {
             store.lastProblem(.attachment(secret: secret.id, computer: $0.id))
         }.first)
 
-        confirm.isHidden = !isConfirming
+        confirm.setShown(isConfirming)
         question.text = ["Delete secret \(secret.name)?", UserAction.Kind.deleteSecret.consequence].compactMap { $0 }.joined(separator: " ")
         cancel.isEnabled = !isDeleting
         cancel.onPress = onToggleDelete
@@ -443,20 +454,9 @@ private final class SecretLine: NSView {
     /// Says for a moment that the placeholder was copied, in its place.
     private func copied(_ written: String) {
         Clipboard.copy(written)
-        placeholder.text = "Copied"
-        copying?.cancel()
-        copying = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            if !Task.isCancelled { self?.placeholder.text = written }
-        }
+        copying.show { placeholder.text = "Copied" } then: { [weak self] in self?.placeholder.text = written }
     }
 
-    /// Command Return confirms the delete that is asked for.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if super.performKeyEquivalent(with: event) { return true }
-        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        guard event.type == .keyDown, !event.isARepeat, event.keyCode == 36 || event.keyCode == 76, modifiers == .command,
-              !confirm.isHidden, !isHiddenOrHasHiddenAncestor else { return false }
-        return delete.accessibilityPerformPress()
-    }
+    /// Deletes the secret when that is asked here. Whether it was.
+    func confirmDelete() -> Bool { !confirm.isHidden && delete.accessibilityPerformPress() }
 }

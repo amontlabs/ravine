@@ -6,13 +6,6 @@ import RavineClient
 /// from the computer's record, the same values `ravine panels show` prints. A panel read before shows at
 /// once and is folded again as the record grows. With no panel to show, the strip takes no room.
 final class ExtensionStrip: FollowingPane {
-    private struct Shown: Identifiable {
-        let id: PanelKey
-        let title: String
-        /// The name of the extension that brings it, or its id when the list does not name it.
-        let badge: String
-    }
-
     private let store: RavineStore
     private let computer: UInt64
     private let cards = Stack.column(spacing: 12)
@@ -22,31 +15,32 @@ final class ExtensionStrip: FollowingPane {
     init(store: RavineStore, computer: UInt64) {
         self.store = store
         self.computer = computer
-        super.init()
+        super.init(background: .e1)
         let box = Pane()
         box.pin(cards, x: 14, y: 8)
-        let scroll = PanelScroll(box)
-        scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
-        pin(scroll)
-        edgeLine(atTop: false)
+        pin(OpticalScroll(box, cap: 260))
+        edgeLine(.bottom)
+        setGroup("ravine.workspace.panels", label: "Panels")
     }
+
+    isolated deinit { fold([]) }
 
     /// The Traffic panels of the extensions whose rules are on this computer, as the engine lists them.
     var keys: [PanelKey] { ExtensionPanelsStrip.keys(store.trafficPanels.value, projection: store.projection, computer: computer) }
 
     override func update() {
-        let listed = store.trafficPanels.value?.panels ?? [], names = ExtensionPanelsStrip.names(store.extensionList.value)
-        let shown = keys.map { key in
-            Shown(
-                id: key, title: listed.first { $0.extension == key.extension && $0.panel == key.panel }?.title ?? key.panel,
-                badge: names[key.extension] ?? key.extension)
-        }
-        isHidden = shown.isEmpty
-        cards.sync(shown, make: { _ in ExtensionPanelCard() }, update: { [store] card, panel in
-            card.show(store.panelViews[panel.id], title: panel.title, badge: panel.badge, readText: store.readText) {
-                Task { await store.loadPanel(panel.id) }
-            }
+        let listed = store.trafficPanels.value?.panels ?? [], names = ExtensionPanelsStrip.names(store.extensionList.value), keys = keys
+        isHidden = keys.isEmpty
+        cards.show(keys.map { [store] key in
+            let title = listed.first { $0.extension == key.extension && $0.panel == key.panel }?.title ?? key.panel
+            // The name of the extension that brings it, or its id when the list does not name it.
+            let badge = names[key.extension] ?? key.extension, blocks = Self.blocks(
+                store.panelViews[key], title: title, badge: badge, readText: store.readText
+            ) { Task { await store.loadPanel(key) } }
+            return .group("\(key.extension)/\(key.panel)", blocks, x: 0, y: 0)
         })
+        // What it says takes more or less room of the rows under it.
+        superview?.needsLayout = true
     }
 
     override func mounted(_ isMounted: Bool) { if !isMounted { fold([]) } }
@@ -65,58 +59,43 @@ final class ExtensionStrip: FollowingPane {
         return [
             // The list is read again when the extensions held change, and on every connection, state read
             // again or history changed.
-            followShell { [store, computer] in WorkspaceReload(id: store.projection?.extensions(of: computer), store: store) } _: { [store] _, _ in
-                guard store.connectionState.isLive else { return }
-                Task { await store.loadTrafficPanels() }
+            followTask { [store, computer] in WorkspaceReload(id: store.projection?.extensions(of: computer), store: store) } _: { [store] asked in
+                if asked.isLive { await store.loadTrafficPanels() }
             },
-            followShell { [weak self] in self.map { Reads(keys: $0.keys, reload: WorkspaceReload(id: "panels", store: $0.store)) } } _: {
+            followValue { [weak self] in self.map { Reads(keys: $0.keys, reload: WorkspaceReload(id: "panels", store: $0.store)) } } _: {
                 [weak self] before, reads in
                 guard let self, let reads else { return }
                 // A panel no longer listed, or of an extension no longer enabled here, is let go.
-                if self.store.trafficPanels.value != nil { self.store.keepPanels(of: self.computer, Set(reads.keys)) }
-                self.fold(Set(reads.keys))
-                guard self.store.connectionState.isLive else { return }
+                if store.trafficPanels.value != nil { store.keepPanels(of: computer, Set(reads.keys)) }
+                fold(Set(reads.keys))
+                guard store.connectionState.isLive else { return }
                 let again = before??.reload != reads.reload, known = Set(before??.keys ?? [])
-                for key in reads.keys where again || !known.contains(key) { Task { await self.store.loadPanel(key) } }
+                for key in reads.keys where again || !known.contains(key) { Task { [store] in await store.loadPanel(key) } }
             },
         ]
     }
-}
 
-/// One panel: its title and notes, then each widget. While it is first read its place holds bars, and a
-/// panel not read says so in its place.
-final class ExtensionPanelCard: Pane {
-    private let body = Stack.column(spacing: 8)
+    // MARK: One panel
 
-    init() {
-        super.init()
-        pin(body)
-    }
-
-    func show(
+    /// Its title and notes, then each widget. While it is first read its place holds bars, and a panel not
+    /// read says so in its place.
+    static func blocks(
         _ state: LoadState<PanelView>?, title: String, badge: String, readText: (RavineError) -> String, again: @escaping @MainActor () -> Void
-    ) {
+    ) -> [PanelBlock] {
         let view = state?.value, notes = view.map(PanelFormat.notes) ?? [], isReading = view == nil && (state == nil || state?.isLoading == true)
-        let name = ShownText.inRow(view?.title ?? title)
-        var blocks = [PanelBlock("head.\(name).\(badge).\(notes).\(isReading)") {
-            let from = OpticalBadge(badge.uppercased())
-            let said = notes.isEmpty ? nil : OpticalLabel(notes.joined(separator: " · "), .amberText, face: .mono, size: Plex.Size.micro)
-            let parts: [NSView?] = [
-                OpticalLabel(name, size: Plex.Size.small, weight: .semibold), from, panelGap(), said, isReading ? Spinner(size: 10, .ink3) : nil,
-            ]
-            return Stack.row(parts.compactMap { $0 })
-        }]
+        let head = [
+            PanelBlock.text(ShownText.inRow(view?.title ?? title), .ink, weight: .semibold, lines: 1),
+            PanelBlock("badge.\(badge)") { OpticalBadge(badge.uppercased()) }, .gap,
+        ] + (notes.isEmpty ? [] : [.text(notes.joined(separator: " · "), .amberText, size: Plex.Size.micro, face: .mono, lines: 1)])
+            + (isReading ? [PanelBlock("spinner") { Spinner(size: 10, .ink3) }] : [])
         func unread(_ text: String, _ paint: Paint) -> PanelBlock {
-            PanelBlock("unread.\(text)") {
-                let said = OpticalLabel(text, paint, size: Plex.Size.small, lines: 2)
-                said.setContentHuggingPriority(.init(200), for: .horizontal)
-                return Stack.row([said, OpticalButton(DesignCopy.Extensions.readAgain, compact: true, onPress: again)])
-            }
+            .row("unread", [.text(text, paint, lines: 2), .button(DesignCopy.Extensions.readAgain) { again() }])
         }
+        var blocks = [PanelBlock.row("head", head)]
         if let view {
             // What was read before stays in place while reading it again failed.
             if let error = state?.error { blocks.append(unread("\(DesignCopy.Panels.stale) · \(readText(error))", .ink3)) }
-            blocks += Self.widgets(view)
+            blocks += widgets(view)
         } else if let error = state?.error {
             blocks.append(unread("\(DesignCopy.Panels.notRead) · \(readText(error))", .carmine))
         } else if let reason = state?.unsupportedReason {
@@ -124,7 +103,7 @@ final class ExtensionPanelCard: Pane {
         } else {
             blocks.append(.reading(DesignCopy.Panels.loading, widths: [440, 320, 280]))
         }
-        body.show(blocks)
+        return blocks
     }
 
     /// Every widget the engine folded, in its order: a summary as one line of labelled values that
@@ -134,22 +113,7 @@ final class ExtensionPanelCard: Pane {
         guard !PanelWidgets.showsEmpty(view) else { return [.text(DesignCopy.Panels.empty, .ink3)] }
         return view.widgets.enumerated().flatMap { index, widget -> [PanelBlock] in
             switch widget {
-            case .summary(let summary):
-                return [PanelBlock("summary.\(index).\(summary.hashValue)") {
-                    let line = NSMutableAttributedString()
-                    for item in summary.items {
-                        let unpriced = PanelSummaryStrip.unpriced(item).map { " \($0)" } ?? ""
-                        line.append(NSAttributedString(string: "\(ShownText.inRow(item.label)) ", attributes: [
-                            .font: Plex.sans(Plex.Size.small), .foregroundColor: Paint.ink3.color,
-                        ]))
-                        line.append(NSAttributedString(string: "\(PanelFormat.text(item.value))\(unpriced)     ", attributes: [
-                            .font: Plex.mono(Plex.Size.small, .medium), .foregroundColor: (item.value == .null ? Paint.ink3 : .ink).color,
-                        ]))
-                    }
-                    let label = OpticalLabel(lines: 0)
-                    label.attributedStringValue = line
-                    return label
-                }]
+            case .summary(let summary): return [PanelBlock("summary.\(index).\(summary.hashValue)") { said(summary.items) }]
             case .table(let table):
                 let more = PanelMore.text(truncated: table.truncated, total: table.groups, shown: table.rows.count, capped: true)
                 return grid("table.\(index).\(table.hashValue)", table.columns, table.rows, more: more)
@@ -160,35 +124,46 @@ final class ExtensionPanelCard: Pane {
         }
     }
 
+    /// Each name and its value, on as many lines as they take: none is left out.
+    private static func said(_ items: [PanelSummaryWidget.Item]) -> NSView {
+        let text = NSMutableAttributedString()
+        func add(_ words: String, _ paint: Paint, _ font: NSFont) {
+            // A line ends between two items, never inside one.
+            let whole = words.replacingOccurrences(of: " ", with: "\u{A0}")
+            text.append(NSAttributedString(string: whole, attributes: [.font: font, .foregroundColor: paint.color]))
+        }
+        for item in items {
+            if text.length > 0 { text.append(NSAttributedString(string: "    ", attributes: [.font: Plex.sans(Plex.Size.small)])) }
+            add("\(ShownText.inRow(item.label)) ", .ink3, Plex.sans(Plex.Size.small))
+            add(PanelFormat.text(item.value), item.value == .null ? .ink3 : .ink, Plex.mono(12.5, .medium))
+            if let left = PanelSummaryStrip.unpriced(item) { add(" \(left)", .ink3, Plex.mono(11)) }
+        }
+        let label = OpticalLabel(lines: 0)
+        label.attributedStringValue = text
+        return label
+    }
+
     /// Column titles, then one line for each row, numbers on the right, and how many rows were left out.
     private static func grid(_ id: String, _ columns: [PanelColumn], _ rows: [[JSONValue]], more: String?) -> [PanelBlock] {
         guard !rows.isEmpty else { return [.text(DesignCopy.Panels.empty, .ink3)] }
         let table = PanelBlock(id) {
-            let titles = columns.map { OpticalLabel(ShownText.inRow($0.label), .ink3, size: Plex.Size.micro, weight: .medium) }
-            let cells = rows.map { row in
+            let titles = columns.map { OpticalLabel(ShownText.inRow($0.label), .ink3, size: Plex.Size.micro, weight: .medium).holding() }
+            let grid = NSGridView(views: [titles] + rows.map { row in
                 columns.indices.map { index -> NSView in
                     let label = OpticalLabel(
                         PanelFormat.text(index < row.count ? row[index] : .null), index == 0 ? .ink : .ink2, face: .mono,
-                        size: Plex.Size.small, cut: .byTruncatingMiddle)
-                    label.isSelectable = true
+                        size: Plex.Size.small, cut: .byTruncatingMiddle).selectable()
                     label.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
                     return label
                 }
-            }
-            let grid = NSGridView(views: [titles] + cells)
+            })
             (grid.columnSpacing, grid.rowSpacing, grid.rowAlignment) = (12, 4, .firstBaseline)
             for index in columns.indices where rows.contains(where: { index < $0.count && PanelFormat.isNumber($0[index]) }) {
                 grid.column(at: index).xPlacement = .trailing
             }
-            return Stack.row([grid, panelGap()])
+            return Stack.bar([grid])
         }
-        let left = more.map { text in
-            PanelBlock("more.\(text)") {
-                let badge = OpticalBadge(text)
-                badge.toolTip = DesignCopy.Panels.moreWhy
-                return Stack.row([badge, panelGap()])
-            }
-        }
+        let left = more.map { text in PanelBlock("more.\(text)") { Stack.bar([OpticalBadge(text, tip: DesignCopy.Panels.moreWhy)]) } }
         return [table] + (left.map { [$0] } ?? [])
     }
 }

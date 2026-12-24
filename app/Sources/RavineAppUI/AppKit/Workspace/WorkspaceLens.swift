@@ -36,14 +36,21 @@ struct WorkspaceScene {
 /// From which line on each record shown is damaged: from there up, nothing in it can be relied on. The
 /// records of the computers this one was forked from count too, each for its own lines.
 struct RecordDamage: Equatable {
-    private var from: [RecordScope: UInt64] = [:]
+    /// The first line that does not hold, by record; nil inside when a check found damage and named no line,
+    /// so none of the record holds.
+    private var from: [RecordScope: UInt64?] = [:]
 
-    @MainActor init(_ store: RavineStore, computers: [UInt64]) {
-        for id in computers { from[.computer(id)] = store.feed(id).verifyFailure?.seq }
+    /// The damage to `computer` and to those it was forked from. A check that could not run found none.
+    @MainActor init(_ store: RavineStore, of computer: UInt64) {
+        for id in store.forkAncestors(of: computer) + [computer] {
+            if let pin = store.feed(id).verifyFailure, !pin.couldNotCheck { from[.computer(id)] = .some(pin.seq) }
+        }
     }
 
-    func covers(_ line: RecordLineID) -> Bool { RecordIntegrity.isTampered(seq: line.seq, failedFrom: from[line.scope]) }
-    func begins(at line: RecordLineID) -> Bool { from[line.scope] == line.seq }
+    func covers(_ line: RecordLineID) -> Bool {
+        from[line.scope].map { RecordIntegrity.isTampered(seq: line.seq, failedFrom: $0 ?? 0) } ?? false
+    }
+    func begins(at line: RecordLineID) -> Bool { from[line.scope] == .some(line.seq) }
 }
 
 /// What a link of the inspector leads to when it is no row of the lens shown. A line of a record is named by
@@ -61,7 +68,7 @@ enum WorkspaceLink: Hashable, Sendable {
 /// One of the four ways to read what a computer did. It is an adapter: `read` turns the scene into the rows,
 /// the remarks and the counts that `WorkspaceView` puts on screen, and `inspect` says what is known of a row.
 @MainActor @Observable
-class WorkspaceLens: Lens {
+class WorkspaceLens {
     let kind: ComputerLens
     let store: RavineStore
     let computer: UInt64
@@ -71,6 +78,7 @@ class WorkspaceLens: Lens {
     /// Whether the inspector shows the line as it is stored, and for a moment that it was copied.
     private(set) var showsRaw = false
     private(set) var saysCopied = false
+    @ObservationIgnored private let copied = Moment()
     /// Set when the row picked is to be brought into view, until it is.
     @ObservationIgnored var reveals = false
 
@@ -119,11 +127,7 @@ class WorkspaceLens: Lens {
         case .raw: showsRaw.toggle()
         case .copy(let text):
             Clipboard.copy(text)
-            saysCopied = true
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.4))
-                self?.saysCopied = false
-            }
+            copied.show { saysCopied = true } then: { [weak self] in self?.saysCopied = false }
         case .diff, .network, .boundary, .traffic, .fold, .member: break
         }
     }
@@ -131,10 +135,6 @@ class WorkspaceLens: Lens {
     func follow() -> [Task<Void, Never>] { [] }
     /// Another history numbers its lines anew: nothing picked in the one before is picked in it.
     func forget() { picked = nil }
-
-    // `LensView` draws the rows; the workspace says the rest around them.
-    var notices: [LensNotice] { [] }
-    var emptyMessage: String { "" }
 
     // MARK: Shared words
 
@@ -210,21 +210,5 @@ final class ListPages<Key: Equatable> {
             ?? ListPage(generation: (last?.page.revision.generation ?? 0) + 1, made)
         last = (key, page)
         return page
-    }
-}
-
-/// Runs `work` for each new value of `read`, and ends the run for the value before, until it is cancelled.
-@MainActor
-func followTask<Key: Equatable>(
-    _ read: @escaping @MainActor () -> Key, _ work: @escaping @MainActor (Key) async -> Void
-) -> Task<Void, Never> {
-    Task { @MainActor in
-        var run: Task<Void, Never>?
-        let follow = followShell(read) { _, key in
-            run?.cancel()
-            run = Task { await work(key) }
-        }
-        await withTaskCancellationHandler { await follow.value } onCancel: { follow.cancel() }
-        run?.cancel()
     }
 }

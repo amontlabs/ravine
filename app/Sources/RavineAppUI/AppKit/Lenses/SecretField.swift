@@ -11,9 +11,8 @@ import RavineClient
 // undo actions as soon as the bytes are taken, and whenever it leaves the screen.
 //
 // Nothing tells how a secret is typed. The field says whether it holds something, never how
-// much, and it calls nobody on each key. Of the keys pressed in it the trace names Escape, Return
-// and Tab alone, without their modifiers and without saying whether a key repeats. Anything else
-// typed leaves one `input.secretInput` mark for the whole time the field has the keyboard.
+// much, and it calls nobody on each key. It tells `AppKitTracer` when it takes and loses the keyboard,
+// and records nothing itself: what the trace says of the keys pressed meanwhile is said there alone.
 
 /// A single-line field for a secret. Its owner reads the secret with `takeSecretBytesAndClear()`
 /// when the person confirms.
@@ -30,16 +29,11 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
     var onFocusChange: ((Bool) -> Void)?
     /// Takes the keyboard as soon as the field is in a window.
     var focusWhenAttached = false
-    /// The tracer told that a secret's field has the keyboard, so that it keeps nothing typed.
-    var tracer = AppTracer.shared
 
-    private var marksInput = true
     private var hasKeyboard = false {
         didSet {
             guard hasKeyboard != oldValue else { return }
-            tracer.setSecretFieldActive(hasKeyboard)
-            tracer.record(category: .focus, name: "focus.secretField", fields: ["secretFieldActive": String(hasKeyboard)])
-            marksInput = true
+            AppKitTracer.shared.noteSecret(self, hasKeyboard: hasKeyboard)
             onFocusChange?(hasKeyboard)
         }
     }
@@ -56,19 +50,18 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
         lineBreakMode = .byClipping
         cell?.usesSingleLineMode = true
         cell?.isScrollable = true
-        let font = LensFont.sans(compact ? DesignTokens.FontSize.small : DesignTokens.FontSize.body)
+        let font = Plex.sans(compact ? DesignTokens.FontSize.small : DesignTokens.FontSize.body)
         self.font = font
-        textColor = LensPaint.ink
+        textColor = Paint.ink.color
         placeholderAttributedString = NSAttributedString(
-            string: placeholder, attributes: [.foregroundColor: LensPaint.ink3, .font: font])
+            string: placeholder, attributes: [.foregroundColor: Paint.ink3.color, .font: font])
         setAccessibilityLabel(placeholder)
         setAccessibilityIdentifier(identifier)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     /// The field is its own delegate from the start and stays it, so it alone hears the commands
     /// typed in it. Nothing is set here, not even the field again: AppKit lets the delegate go
@@ -124,7 +117,7 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
             editor.string = ""
         }
         stringValue = ""
-        // Editing ended with no word from AppKit: the tracer is told that the keyboard left.
+        // Editing ended with no word from AppKit.
         if currentEditor() == nil { hasKeyboard = false }
         note(isEmpty: true, refusesLines: false)
     }
@@ -144,10 +137,16 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
 
     // MARK: Leaving the screen
 
+    /// A window that closes may keep what it holds.
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil, window != nil { leaveScreen() }
         super.viewWillMove(toWindow: newWindow)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        guard let newWindow else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(leaveScreen), name: NSWindow.willCloseNotification, object: newWindow)
     }
+
+    isolated deinit { NotificationCenter.default.removeObserver(self) }
 
     override func viewDidHide() {
         super.viewDidHide()
@@ -163,8 +162,8 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
 
     /// The field left the window or was hidden, as a dock or a panel that closes takes it off
     /// the screen: its text is emptied at once. AppKit may not end the editing of a field that
-    /// leaves the screen, so the tracer is told here that the keyboard left it.
-    private func leaveScreen() {
+    /// leaves the screen, so that the keyboard left it is said here.
+    @objc private func leaveScreen() {
         clear()
         hasKeyboard = false
     }
@@ -193,10 +192,6 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
 
     override func textDidChange(_ notification: Notification) {
         super.textDidChange(notification)
-        if marksInput {
-            marksInput = false
-            tracer.record(category: .input, name: "input.secretInput")
-        }
         note(isEmpty: ((currentEditor() as? NSTextView)?.textStorage?.length ?? 0) == 0, refusesLines: false)
     }
 
@@ -207,7 +202,7 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
 
     /// The field editor is shared by the fields of a window and takes back its defaults each
     /// time it moves. Everything that would keep or change what is typed is turned off: undo,
-    /// spelling, substitutions, completions and rich text.
+    /// spelling, substitutions, completions, rich text and Writing Tools.
     func hardenEditor() {
         guard let editor = currentEditor() as? NSTextView else { return }
         editor.allowsUndo = false
@@ -222,7 +217,8 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
         editor.isAutomaticTextCompletionEnabled = false
         editor.isContinuousSpellCheckingEnabled = false
         editor.isGrammarCheckingEnabled = false
-        editor.insertionPointColor = LensPaint.ink
+        editor.writingToolsBehavior = .none
+        editor.insertionPointColor = Paint.ink.color
     }
 
     /// Takes what is pasted as `ravine secrets add` does: one newline at the end is the end of
@@ -241,28 +237,10 @@ final class SecretField: NSSecureTextField, NSTextFieldDelegate {
         return false
     }
 
-    /// The keys that leave or confirm the field are the only ones the trace names.
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        switch commandSelector {
-        case #selector(NSResponder.cancelOperation(_:)):
-            trace(key: "escape")
-        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
-            trace(key: "tab")
-        case #selector(NSResponder.insertNewline(_:)):
-            trace(key: "return")
-            if let onSubmit {
-                onSubmit()
-                return true
-            }
-        default:
-            break
-        }
-        return false
-    }
-
-    private func trace(key: String) {
-        tracer.record(
-            category: .input, name: "input.keyDown",
-            fields: ["keyName": key, "modifiers": TraceRedaction.redactedToken])
+    /// Every key but Return is left to the editor, and Escape to what is around the field.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        guard command == #selector(NSResponder.insertNewline(_:)), let onSubmit else { return false }
+        onSubmit()
+        return true
     }
 }

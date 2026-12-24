@@ -480,7 +480,7 @@ extension Harness {
         #expect(s.all(DockRow.self).filter(\.isLit).count == 1)
 
         // What macOS does when a mouse is plugged in, or scroll bars are always shown.
-        let scroll = try #require(s.all(DockScroll.self).first)
+        let scroll = try #require(s.all(OpticalScroll.self).first)
         scroll.scrollerStyle = .legacy
         s.draw()
         #expect(scroll.contentView.frame.width == DesignTokens.Layout.dockWidth && s.view.frame.width == DesignTokens.Layout.dockWidth)
@@ -573,7 +573,7 @@ extension Harness {
         for id in form { #expect(s.ids.filter { $0 == id }.count == 1, "\(id)") }
         #expect(s.view("ravine.panel.secrets.valueField") is NSSecureTextField)
         #expect((s.window.firstResponder as? NSTextView)?.delegate === s.view("ravine.panel.secrets.nameField"), "the name takes the keyboard")
-        let list = try #require(s.all(DockScroll.self).first), name = try #require(s.view("ravine.panel.secrets.nameField"))
+        let list = try #require(s.all(OpticalScroll.self).first), name = try #require(s.view("ravine.panel.secrets.nameField"))
         #expect(!name.isDescendant(of: list), "the form does not scroll with the list")
         try s.press("ravine.panel.secrets.cancelAdd")
         #expect(form.allSatisfy { s.view($0) == nil } && s.window.firstResponder === s.window)
@@ -658,7 +658,7 @@ extension Harness {
         let h = Harness()
         try await h.start()
         _ = try await h.addSecret("github")
-        let s = secrets(h)
+        let shell = ShellState(), s = secrets(h, shell: shell)
         defer { s.close() }
         func commandReturn(repeats: Bool = false) throws -> Bool {
             s.window.performKeyEquivalent(with: try #require(NSEvent.keyEvent(
@@ -669,7 +669,17 @@ extension Harness {
         try s.press("Delete github")
         #expect(s.reads("Delete secret github?"))
         #expect(try !commandReturn(repeats: true), "a key held down confirms nothing")
-        #expect(h.store.actions.isEmpty)
+        // Under a panel, a question or a menu the key is not the dock's.
+        shell.open(.jumpTo)
+        #expect(try !commandReturn())
+        shell.close()
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: 1, history: h.store.projection?.history))
+        #expect(try !commandReturn())
+        shell.cancelConfirmation()
+        let menu = try #require(MenuSurface.open([.init(id: "one", title: "One")], from: s.view, label: "Menu"))
+        _ = try commandReturn()
+        menu.close()
+        #expect(h.store.actions.isEmpty, "a secret was deleted behind what lay over it")
         #expect(try commandReturn())
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.deleteSecret), github"] }
         h.engine.finishAll()
@@ -685,13 +695,18 @@ extension Harness {
         shell.openDock(.secrets(returnToBoundary: false), for: .overview)
         let s = secrets(h, shell: shell)
         defer { s.close() }
-        try s.press("ravine.panel.secrets.add")
-        try s.type("example-value", in: "ravine.panel.secrets.valueField")
-        let value = try #require(s.view("ravine.panel.secrets.valueField") as? SecretField)
-        // As Escape typed in the field of the value comes.
-        (value.currentEditor() as? NSTextView)?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
-        s.draw()
-        #expect(s.view("ravine.panel.secrets.valueField") == nil && value.isEmpty && shell.dock(for: .overview) != nil)
+        // As Escape typed in each of its fields comes: the form closes, and the value typed is gone.
+        for id in ["valueField", "nameField", "hostsField"] {
+            try s.press("ravine.panel.secrets.add")
+            try s.type("example-value", in: "ravine.panel.secrets.valueField")
+            let value = try #require(s.view("ravine.panel.secrets.valueField") as? SecretField)
+            #expect(!value.isEmpty)
+            let field = try #require(s.view("ravine.panel.secrets.\(id)") as? NSTextField, "no \(id) among \(s.ids)")
+            #expect(s.window.makeFirstResponder(field))
+            (field.currentEditor() as? NSTextView)?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            s.draw()
+            #expect(s.view("ravine.panel.secrets.valueField") == nil && value.isEmpty && shell.dock(for: .overview) != nil, "\(id)")
+        }
         try s.press("Delete github")
         shell.unwindEscape(in: h.store)
         s.draw()

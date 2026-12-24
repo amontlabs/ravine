@@ -27,7 +27,7 @@ final class DiffLens: WorkspaceLens {
         var gaps: [DiffGapItem] = []
     }
     private struct FactsKey: Equatable {
-        let span: WorkspaceSpanCache.Key, scope: ComputerScope, gaps: [ReceiptFact]?, omitted: UInt32, pin: VerifyPin?
+        let span: WorkspaceSpanCache.Key, scope: ComputerScope, gaps: [ReceiptFact]?, omitted: UInt32, damage: RecordDamage
     }
     private struct PageKey: Equatable {
         let facts: FactsKey?, files: [DiffRow]?, search: String
@@ -91,10 +91,9 @@ final class DiffLens: WorkspaceLens {
             }
             scope = .receipt(ReceiptSpan(from: pair.from, to: pair.to))
         }
-        let pin = store.feed(computer).verifyFailure
         let key = FactsKey(
             span: WorkspaceSpanCache.makeKey(store: store, computerId: computer, scope: scope), scope: scene.scope, gaps: diff?.gaps,
-            omitted: diff?.omittedGaps ?? 0, pin: pin)
+            omitted: diff?.omittedGaps ?? 0, damage: scene.damage)
         facts = kept.value(for: key) {
             let isLive = scene.scope.isLive
             var facts = Facts(), receiptGaps: [PresentedFact] = []
@@ -115,7 +114,7 @@ final class DiffLens: WorkspaceLens {
             computers.append(computer)
             facts.gaps = DiffGapItem.of(
                 lines: span.receiptLines, receiptGaps: receiptGaps, diff: diff,
-                fileGaps: computers.flatMap { store.recordsByComputer[$0]?.value?.fileGaps ?? [] }, computer: computer, pin: pin,
+                fileGaps: computers.flatMap { store.recordsByComputer[$0]?.value?.fileGaps ?? [] }, computer: computer, pin: nil,
                 acrossAFork: DiffGapItem.crossesAFork(
                     window: span.window, from: pair?.from, computer: computer,
                     own: Set((store.checkpointsByComputer[computer]?.value ?? []).map(\.id)), forkedAt: scene.computer.parentCheckpoint),
@@ -123,7 +122,13 @@ final class DiffLens: WorkspaceLens {
                 receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq,
                 mayHideFiles: { fields, of in
                     (of.map { [$0] } ?? computers).contains { store.recordsByComputer[$0]?.value?.mayHideFiles(fields) ?? true }
-                })
+                }
+            ).map { gap in
+                // A gap is damaged with the record it is a line of, which can be that of a computer above.
+                var gap = gap
+                gap.tampered = gap.line.map(scene.damage.covers) ?? false
+                return gap
+            }
             facts.span?.gapCount = facts.gaps.count
             return facts
         }
@@ -355,7 +360,7 @@ private final class DiffHead: Pane {
         super.init(background: .e1)
         noneRow.pin(none, x: 16)
         noneRow.fix(height: DesignTokens.Layout.rowHeight)
-        noneRow.edgeLine(atTop: false)
+        noneRow.edgeLine(.bottom)
         height.isActive = true
         pin(Stack.column([recent, table, noneRow, ends], spacing: 0))
         recent.title.paint = .ink2
@@ -386,9 +391,9 @@ private final class DiffHead: Pane {
         let since = scene.scope.isLive ? state?.value.flatMap { log in
             kept.value(for: key) { DiffSince(log: log, forkedAt: key.forkedAt, isStale: key.isStale) }
         } : nil
-        for view in [recent, table, noneRow] { view.isHidden = since == nil }
-        guard let since else { return }
+        guard let since else { return [recent, table, noneRow].forEach { $0.setShown(false) } }
         let count = since.files.count
+        recent.isHidden = false
         recent.title.text = "Since #\(since.checkpoint), from the record"
         recent.figures[0].text = since.whole.prefix(count == 0) + (count == 1 ? "1 file" : "\(WorkbenchFormat.number(count)) files")
         recent.show(since.whole)
@@ -402,7 +407,7 @@ private final class DiffHead: Pane {
         }
         none.text = since.emptyText(filtered: !search.isEmpty)
         noneRow.isHidden = page.count > 0
-        table.isHidden = page.count == 0
+        table.setShown(page.count > 0)
         height.constant = CGFloat(min(page.count, Self.shown)) * DesignTokens.Layout.rowHeight
         table.show(page)
     }

@@ -13,7 +13,7 @@ import RavineAppCore
 
 @MainActor
 final class AppKitTracer {
-    static let shared = AppKitTracer()
+    static var shared = AppKitTracer()
 
     /// Longer than a panel takes to come or go.
     static let settleDelay: Duration = .milliseconds(350)
@@ -32,6 +32,8 @@ final class AppKitTracer {
     private var settle: Task<Void, Never>?
     private var closedByEscape = false
     private var saidSecretInput = false
+    /// The secret's field that says it has the keyboard, before AppKit says it of the window.
+    private weak var secretField: NSView?
 
     /// What the checks ask of the system.
     var appIsActive: () -> Bool = { NSApp?.isActive ?? false }
@@ -162,8 +164,16 @@ final class AppKitTracer {
         Task { [weak self] in self?.check(trigger: "firstResponder") }
     }
 
+    /// A secret's field took or lost the keyboard, also in a window that is not followed.
+    func noteSecret(_ field: NSView, hasKeyboard: Bool) {
+        // One field takes the keyboard before the other has said that it lost it.
+        if hasKeyboard { secretField = field } else if secretField === field { secretField = nil }
+        syncSecret()
+    }
+
+    /// The one place that says whether what is typed is a secret.
     private func syncSecret() {
-        let active = secureInputIsOn() || Self.isSecret(window?.firstResponder)
+        let active = secretField != nil || secureInputIsOn() || Self.isSecret(window?.firstResponder)
         tracer?.setSecretFieldActive(active)
         if !active { saidSecretInput = false }
     }
@@ -244,7 +254,8 @@ final class AppKitTracer {
             tracer.assert(
                 hit?.isDescendant(of: root.overlay) != true, kind: .staleOverlayHit, "a click landed on an overlay with nothing open",
                 fields: ["trigger": trigger, "point": Self.text(click), "hitView": Self.describe(hit)])
-            if let control = control(at: click) {
+            // What lies over the window takes the clicks meant for what is under it.
+            if let control = control(at: click), !window.isCovered {
                 tracer.assert(
                     hit?.isDescendant(of: control) == true, kind: .topBarClickIntercepted,
                     "a click inside a top bar control went elsewhere",

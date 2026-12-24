@@ -8,23 +8,17 @@ struct TimelineCrosshair: Equatable {
 
 /// The bar over Overview's lanes: the ticks of their clock, now at the right, and the moment of the
 /// crosshair on a Clay pill, which hides the ticks it would cover.
-final class TimelineAxisView: NSView {
+final class TimelineAxisView: DrawnView {
     private var range = OverviewTimeRange(t0Ns: 0, t1Ns: OverviewTimeRange.hourNs)
     private var recorderBehind = false
     /// The same as the lanes' (`TimelineCanvas.crosshair`).
-    var crosshair: TimelineCrosshair? { didSet { if crosshair != oldValue { needsDisplay = true } } }
+    var crosshair: TimelineCrosshair? { didSet { if crosshair != oldValue { redraw() } } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         // The lanes under it say what they hold; a clock's scale says nothing more.
         setAccessibilityElement(false)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(contrastChanged),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize {
@@ -35,13 +29,13 @@ final class TimelineAxisView: NSView {
         guard range != self.range || recorderBehind != self.recorderBehind else { return }
         self.range = range
         self.recorderBehind = recorderBehind
-        needsDisplay = true
+        redraw()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext, bounds.width > 10 else { return }
         let width = bounds.width, floor = bounds.height
-        let palette = palette(or: nil), font = RavineFonts.monoNSFont(size: 10)
+        let palette = look, font = RavineFonts.monoNSFont(size: 10)
         func stands(_ timeNs: Int64) -> CGFloat { range.x(for: timeNs, width: width) }
 
         let pill = crosshair.map { crosshair in
@@ -79,16 +73,4 @@ final class TimelineAxisView: NSView {
         // Down to the lanes, where the crosshair goes on.
         ctx.fill([CGRect(x: pill.x.rounded(), y: 20, width: 1, height: floor - 20)], clay)
     }
-
-    override func setFrameSize(_ size: NSSize) {
-        super.setFrameSize(size)
-        needsDisplay = true
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    @objc private func contrastChanged() { needsDisplay = true }
 }

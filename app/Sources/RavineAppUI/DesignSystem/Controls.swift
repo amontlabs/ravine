@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 import SwiftUI
 
 // MARK: - Hairline and surfaces
@@ -59,73 +58,6 @@ struct Surface<Content: View>: View {
 }
 
 // MARK: - Focus ring
-
-/// Whether the person is moving through the app with the keyboard. A click on a control gives it
-/// focus as Tab does, but only Tab and the arrow keys should show where that focus is: a mouse
-/// press turns the rings off and one of those keys turns them back on.
-@MainActor @Observable
-final class KeyboardFocusTracker {
-    static let shared = KeyboardFocusTracker()
-
-    private(set) var isKeyboardNavigating = false {
-        didSet {
-            // AppKit views that draw their own ring listen for this instead of observing.
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
-    }
-
-    /// Posted on the main thread whenever `isKeyboardNavigating` changes.
-    static let didChangeNotification = Notification.Name("RavineKeyboardFocusTrackerDidChange")
-
-    @ObservationIgnored private var monitor: Any?
-
-    private init() {}
-
-    /// Starts watching events, and drops every repeat of a held key that would act (`KeyRepeat`)
-    /// before a button, a field or a menu sees it. The app calls it as it starts, so the first Tab of
-    /// a fresh window already counts; calling it again does nothing.
-    func install() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { event in
-            // Only plain values leave the event: it is not Sendable.
-            let (type, keyCode) = Self.values(of: event)
-            let press = type == .keyDown ? KeyRepeat.Press(event) : nil
-            // A local monitor runs on the main thread, where AppKit delivers events.
-            let dropped = MainActor.assumeIsolated {
-                KeyboardFocusTracker.shared.note(type: type, keyCode: keyCode)
-                return press.map { KeyRepeat.acts($0, in: NSApp.window(withWindowNumber: $0.windowNumber)) } ?? false
-            }
-            return dropped ? nil : event
-        }
-    }
-
-    /// The type of an event and, for a key event only, its key. `keyCode` exists only on a key
-    /// event: AppKit raises an exception when it is read on a mouse event.
-    nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
-        let type = event.type
-        return (type, type == .keyDown ? event.keyCode : nil)
-    }
-
-    /// Takes one event: a mouse press turns the rings off, Tab or an arrow key turns them on.
-    /// `keyCode` is the key of a key event and nil for any other event.
-    func note(type: NSEvent.EventType, keyCode: UInt16?) {
-        switch type {
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            if isKeyboardNavigating { isKeyboardNavigating = false }
-        case .keyDown:
-            if let keyCode, Self.navigationKeys.contains(keyCode), !isKeyboardNavigating {
-                isKeyboardNavigating = true
-            }
-        default:
-            break
-        }
-    }
-
-    /// Tab, and the left, right, down and up arrows.
-    static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
-}
 
 /// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings. By default
 /// it shows only while the person moves with the keyboard, never after a click; a text field
@@ -225,7 +157,7 @@ struct ClickSeries {
     /// `takes` for the event being handled. Anything but a click of the mouse, a key or VoiceOver among
     /// them, acts on what it is on.
     @MainActor static func takesEvent(by owner: UUID) -> Bool {
-        guard let event = NSApp?.currentEvent, event.type == .leftMouseUp || event.type == .leftMouseDown else { return true }
+        guard let event = CurrentEvent.read(), event.type == .leftMouseUp || event.type == .leftMouseDown else { return true }
         // The next click of a series starts within the interval, and ends when the button is let go.
         return shared.takes(
             count: event.clickCount, at: event.timestamp, interval: 2 * NSEvent.doubleClickInterval, by: owner)

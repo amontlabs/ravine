@@ -8,7 +8,7 @@ import RavineClient
 ///
 /// A lane is one image, drawn again only when the lane changed, and only lanes in view have one. What
 /// follows the pointer or the crosshair is a layer over them: moving it draws no image.
-final class TimelineCanvas: NSView {
+final class TimelineCanvas: DrawnView {
     /// What is under a place: a lane, and the checkpoint there if any.
     struct Hit: Equatable {
         let lane: Int
@@ -52,23 +52,16 @@ final class TimelineCanvas: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
         layerContentsRedrawPolicy = .never
         clipsToBounds = true
         for (ring, width) in [(hoverRing, 1), (anchorRing, 1.5), (crosshairRing, 1.5)] {
             ring.fillColor = nil
             ring.lineWidth = width
         }
-        layer?.sublayers = [litLayer, lanesLayer, nowLayer, hoverRing, anchorRing, crosshairLayer, crosshairRing, tooltip.layer]
-        addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(contrastChanged),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        layer?.sublayers = [litLayer, lanesLayer, nowLayer, hoverRing, anchorRing, crosshairLayer, crosshairRing]
+        addSubview(tooltip)
+        followPointer(.mouseMoved, when: .activeInKeyWindow)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize {
@@ -99,7 +92,7 @@ final class TimelineCanvas: NSView {
 
     private func render() {
         guard bounds.width > 10 else { return }
-        let palette = palette(or: nil), scale = pixelScale
+        let palette = look, scale = pixelScale
         self.palette = palette
         let forks = TimelineForks(model, width: bounds.width), seen = lanesInView
         CATransaction.still {
@@ -167,8 +160,8 @@ final class TimelineCanvas: NSView {
             crosshairRing.strokeColor = palette.cgColor(.clay)
             crosshairRing.fillColor = palette.cgColor(.e1)
 
-            tooltip.show(hover.flatMap(words), at: hover?.place ?? .zero, in: bounds.size, palette: palette, scale: scale)
         }
+        tooltip.show(hover.flatMap(words), at: hover?.place ?? .zero, in: bounds.size)
     }
 
     private var hoveredCheckpoint: TimelineNodeKey? {
@@ -213,14 +206,21 @@ final class TimelineCanvas: NSView {
         (hover == nil ? NSCursor.arrow : .pointingHand).set()
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard let hit = hit(at: convert(event.locationInWindow, from: nil)) else {
-            onClear?()
-            return
-        }
+    /// What the mouse went down on; nil inside for no lane, and outside while no press is under way.
+    private var pressed: Hit??
+    private let clicks = UUID()
+
+    override func mouseDown(with event: NSEvent) { pressed = .some(hit(at: convert(event.locationInWindow, from: nil))) }
+
+    /// A press counts where it is let go on what it went down on.
+    override func mouseUp(with event: NSEvent) {
+        let place = convert(event.locationInWindow, from: nil), end = hit(at: place)
+        defer { pressed = nil }
+        guard let pressed, pressed == end, bounds.contains(place), ClickSeries.takesEvent(by: clicks) else { return }
+        guard let end else { return onClear?() ?? () }
         // A computer still being set up has nothing to open.
-        guard let computer = model.lanes[hit.lane].computerId else { return }
-        if let checkpoint = hit.checkpoint {
+        guard let computer = model.lanes[end.lane].computerId else { return }
+        if let checkpoint = end.checkpoint {
             onPickCheckpoint?(computer, checkpoint, event.modifierFlags.contains(.shift))
         } else {
             onOpenComputer?(computer)
@@ -250,7 +250,7 @@ final class TimelineCanvas: NSView {
         if Set(lanesInView) != Set(strips.keys) { render() }
     }
 
-    @objc private func contrastChanged() { render() }
+    override func redraw() { render() }
 
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
@@ -258,84 +258,50 @@ final class TimelineCanvas: NSView {
     }
 
     override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
         followClip()
         hover = nil
-        render()
-    }
-
-    override func setFrameSize(_ size: NSSize) {
-        let isNew = size != frame.size
-        super.setFrameSize(size)
-        if isNew { render() }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        render()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        render()
+        super.viewDidMoveToWindow()
     }
 }
 
 // MARK: - Tooltip
 
-/// The line beside the pointer, on a plate of its own. Its text is one image, drawn again only when it
-/// says something else.
-@MainActor
-private final class TimelineTooltip {
+/// The line beside the pointer, on a plate of its own. Its text is laid out again only when it says
+/// something else.
+private final class TimelineTooltip: Pane {
     struct Words: Equatable {
         var number: String?
         let headline: String
         let meta: String
     }
 
-    let layer = CALayer()
-    private let plate = PopoverPlate(radius: DesignTokens.Radius.control)
-    private let text = CALayer()
-    private var drawn: (words: Words, palette: Palette, scale: CGFloat)?
+    private let number = OpticalLabel("", size: Plex.Size.small, weight: .semibold), headline = OpticalLabel("", size: Plex.Size.small)
+    private let meta = OpticalLabel("", .ink3, face: .mono, size: 11.5)
+    private var words: Words?
 
     init() {
-        layer.isHidden = true
-        layer.sublayers = [plate.layer, text]
+        super.init()
+        pin(PlateView(.popover))
+        pin(Stack.row([number, headline, meta], spacing: 4), x: 8)
+        fix(height: 26)
+        isHidden = true
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     /// Shows `words` under `place`, held whole inside `room` while it fits there, or nothing.
-    func show(_ words: Words?, at place: CGPoint, in room: CGSize, palette: Palette, scale: CGFloat) {
-        layer.isHidden = words == nil
+    func show(_ words: Words?, at place: CGPoint, in room: CGSize) {
+        isHidden = words == nil
         guard let words else { return }
-        if drawn.map({ $0 != (words, palette, scale) }) ?? true {
-            drawn = (words, palette, scale)
-            draw(words, palette: palette, scale: scale)
+        if words != self.words {
+            self.words = words
+            number.say(words.number)
+            (headline.text, meta.text) = (words.headline, words.meta)
+            setFrameSize(fittingSize)
         }
-        let size = layer.bounds.size
-        let left = max(4, min(place.x + 12, room.width - size.width - 4))
+        let left = max(4, min(place.x + 12, room.width - frame.width - 4))
         let top = max(4, place.y + 38 > room.height ? place.y - 32 : place.y + 14)
-        layer.frame = CGRect(origin: CGPoint(x: left.rounded(), y: top.rounded()), size: size)
-    }
-
-    private func draw(_ words: Words, palette: Palette, scale: CGFloat) {
-        let small = DesignTokens.FontSize.small
-        let pieces = [
-            words.number.map { (CanvasLabel($0, RavineFonts.nsFont(size: small, weight: .semibold)), Palette.Token.ink) },
-            (CanvasLabel(words.headline, RavineFonts.nsFont(size: small)), .ink),
-            (CanvasLabel(words.meta, RavineFonts.monoNSFont(size: 11.5)), .ink3),
-        ].compactMap { $0 }
-        let size = CGSize(width: (pieces.map(\.0.width).reduce(12, +) + CGFloat(pieces.count) * 4).rounded(.up), height: 26)
-        layer.bounds.size = size
-        plate.lay(size, palette: palette)
-        text.frame = CGRect(origin: .zero, size: size)
-        text.contentsScale = scale
-        text.contents = CGImage.raster(width: size.width, height: size.height, scale: scale) { ctx in
-            var x: CGFloat = 8
-            for (label, token) in pieces {
-                label.draw(in: ctx, x: x, middle: size.height / 2, palette.swatch(token))
-                x += label.width + 4
-            }
-        }
+        setFrameOrigin(NSPoint(x: left.rounded(), y: top.rounded()))
     }
 }
 

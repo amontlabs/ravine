@@ -13,7 +13,7 @@ final class ServersPage: Pane {
         super.init()
         let box = Pane()
         box.pin(body, x: x, y: y)
-        let parts: [NSView?] = [top, top == nil ? nil : OpticalDivider(), PanelScroll(box, minHeight: 132), foot]
+        let parts: [NSView?] = [top, top == nil ? nil : OpticalDivider(), OpticalScroll(box, least: 132), foot]
         pin(Stack.column(parts.compactMap { $0 }, spacing: 0))
     }
 }
@@ -27,17 +27,25 @@ final class ServersPanel: PanelPane {
 
     /// How the window shows it.
     static func panel(_ model: ShellModel) -> OverlayPanel {
-        OverlayPanel(view: ServersPanel(model), title: Copy.hostsTitle, id: ID.panelHosts, width: width, top: 52, dims: false)
+        let view = ServersPanel(model)
+        // An uninstall that is under way says how it ends here.
+        return OverlayPanel(view: view, title: Copy.hostsTitle, id: ID.panelHosts, width: width, top: 52, dims: false) {
+            [weak view] in view?.asks.isUninstalling != true
+        }
     }
 
     /// What the person opened or asked on the page of one server.
     @MainActor @Observable final class Asks {
-        var growOpen = false
+        /// The server whose store is made larger, and the size typed for it.
+        var growing: String?
         var growSize = ""
         /// The server whose removal waits for an answer.
         var remove: String?
         var removeError: String?
         var isUninstalling = false
+        /// The server is being taken off the list.
+        var isRemoving = false
+        var isBusy: Bool { isUninstalling || isRemoving }
         /// The servers whose update was asked for here and has not ended.
         var updating: Set<String> = []
     }
@@ -55,11 +63,11 @@ final class ServersPanel: PanelPane {
         add = AppKitAddServerView(model)
         thisMac = AppKitThisMacView(model)
         growSize.fix(width: 88)
-        growRow = Stack.row([OpticalLabel("New size in GiB", .ink2, size: Plex.Size.small), growSize, panelGap()])
+        growRow = Stack.bar([OpticalLabel("New size in GiB", .ink2, size: Plex.Size.small), growSize])
         super.init(model)
         pin(Stack.column([header, OpticalDivider(), pages], spacing: 0))
-        header.back?.onPress = { [weak self] in self?.model.shell.serversRoute = .list }
-        header.close.onPress = { [weak self] in self?.model.shell.close(.hosts) }
+        header.back?.onPress = { [asks] in if !asks.isUninstalling { model.shell.serversRoute = .list } }
+        header.close.onPress = { [asks] in if !asks.isUninstalling { model.shell.close(.hosts) } }
         growSize.onChange = { [weak self] in self?.asks.growSize = $0 }
     }
 
@@ -112,10 +120,10 @@ final class ServersPanel: PanelPane {
     }
 
     override func follow() -> [Task<Void, Never>] {
-        [followShell { [model] in model.shell.serversRoute } _: { [weak self] _, route in
+        [followValue { [model] in model.shell.serversRoute } _: { [weak self] _, route in
             guard let self else { return }
             let fleet = self.model.fleet
-            (self.asks.growOpen, self.asks.growSize, self.asks.remove, self.asks.removeError) = (false, "", nil, nil)
+            (self.asks.growing, self.asks.growSize, self.asks.remove, self.asks.removeError) = (nil, "", nil, nil)
             self.growSize.text = ""
             if route != .list { self.model.shell.serversFeedback = nil }
             // A server added before is done with: the steps start again for the next one.
@@ -131,34 +139,28 @@ final class ServersPanel: PanelPane {
 
     private func showList() {
         let fleet = model.fleet, shell = model.shell, hasNone = fleet.remoteHosts.isEmpty
-        var rows = [PanelBlock("this-mac") {
-            ServerRow(id: ID.panelHostsThisMac, mark: .lit, said: "Connected", name: Copy.thisMac) { shell.serversRoute = .thisMac }
-        }]
+        var rows = [PanelBlock("this-mac", make: { ServerRow(id: ID.panelHostsThisMac) }, update: { row in
+            row.show(.lit, "Connected", name: Copy.thisMac)
+            row.onPress = { shell.serversRoute = .thisMac }
+        })]
         for host in fleet.remoteHosts {
             let reach = fleet.reachability(of: host.id), badge = fleet.badge(of: host.id)
-            let paint: Paint = badge != reach.badge() ? .amberText : Self.paint(reach)
-            let update = Self.updateTitle(fleet, host.id), isBusy = asks.updating.contains(host.name)
-            let id = "server.\(host.name).\(host.sshTarget).\(badge).\(paint).\(reach.connectionMark).\(update ?? "").\(isBusy)"
-            rows.append(PanelBlock(id) { [weak self] in
-                let row = ServerRow(
-                    id: nil, mark: Self.mark(reach), said: badge, name: host.name, target: host.sshTarget, badge: (badge, paint)
-                ) { shell.serversRoute = .server(host.name) }
-                guard let self, let update else { return row }
-                return Stack.row([row, self.updateButton(update, host.name, isBusy: isBusy)], spacing: 6)
+            let row = PanelBlock("server", make: { ServerRow(id: nil) }, update: { row in
+                row.show(
+                    .init(reach.connectionMark), badge, name: host.name, target: host.sshTarget,
+                    badge: badge != reach.badge() ? .amberText : Self.paint(reach))
+                row.onPress = { shell.serversRoute = .server(host.name) }
             })
+            rows.append(.row("server.\(host.name)", [row] + (Self.updateTitle(fleet, host.id).map { [updateButton($0, host.name)] } ?? []), spacing: 6))
         }
         var blocks = [PanelBlock.group("rows", rows, spacing: 1, x: 0, y: 0)]
         if let problem = ServersListView.problem(fleet.registryError, path: Self.listPath) {
-            blocks.append(.group("problem", [.note(.amber, problem.text, detail: problem.fix)], x: 5, y: 0))
+            blocks.append(.group("problem", [.note(.attention, problem.text, detail: problem.fix)], x: 5, y: 0))
         }
         if let feedback = shell.serversFeedback {
-            blocks.append(PanelBlock("feedback.\(feedback)") {
-                let note = NoteBox(.ok, feedback)
-                let dismiss = OpticalButton(symbol: "xmark", style: .subtle, compact: true, tip: "Dismiss") { shell.serversFeedback = nil }
-                let box = Pane()
-                box.pin(Stack.row([note, dismiss]), x: 5)
-                return box
-            })
+            blocks.append(.group("feedback", [.row("feedback", [
+                .note(.ok, feedback), .button(symbol: "xmark", .subtle, label: "Dismiss", tip: "Dismiss") { shell.serversFeedback = nil },
+            ])], x: 5, y: 0))
         }
         if ServersListView.saysNoServer(fleet) {
             blocks.append(PanelBlock("empty") {
@@ -170,20 +172,10 @@ final class ServersPanel: PanelPane {
             })
         }
         list.body.show(blocks)
-        list.foot.row.show([PanelBlock("add.\(hasNone)") {
-            OpticalButton(Copy.addHost, symbol: "plus", style: hasNone ? .primary : .raised, compact: true, id: ID.panelHostsAddServer) {
-                if case .live = fleet.addServerStage { fleet.resetAddServer() }
-                shell.serversRoute = .add
-            }
+        list.foot.row.show([.button(Copy.addHost, symbol: "plus", hasNone ? .primary : .raised, id: ID.panelHostsAddServer) {
+            if case .live = fleet.addServerStage { fleet.resetAddServer() }
+            shell.serversRoute = .add
         }, .gap])
-    }
-
-    static func mark(_ reach: HostReachability) -> StatusDot.Mark {
-        switch reach.connectionMark {
-        case .connected: .lit
-        case .connecting: .turning
-        case .disconnected: .slashed
-        }
     }
 
     static func paint(_ reach: HostReachability) -> Paint {
@@ -205,16 +197,14 @@ final class ServersPanel: PanelPane {
     }
 
     /// It is busy from the press until the end is known: the server is asked for its version first.
-    private func updateButton(_ title: String, _ name: String, isBusy: Bool) -> OpticalButton {
-        let button = OpticalButton(title, compact: true, label: "\(title): update Ravine on \(name)") { [weak self] in
-            self?.asks.updating.insert(name)
-            Task { [weak self] in
-                await self?.model.fleet.updateServer(name)
-                self?.asks.updating.remove(name)
+    private func updateButton(_ title: String, _ name: String) -> PanelBlock {
+        .button(title, label: "\(title): update Ravine on \(name)", isBusy: asks.updating.contains(name)) { [asks, fleet = model.fleet] in
+            guard asks.updating.insert(name).inserted else { return }
+            Task {
+                await fleet.updateServer(name)
+                asks.updating.remove(name)
             }
         }
-        button.isBusy = isBusy
-        return button
     }
 
     // MARK: One server
@@ -227,17 +217,16 @@ final class ServersPanel: PanelPane {
             PanelBlock("pair.\(key).\(value).\(paint).\(mark.map { "\($0)" } ?? "")") {
                 let title = OpticalLabel(key, .ink3, size: Plex.Size.small)
                 title.fix(width: 72)
-                let said = OpticalLabel(value, paint, face: face, size: face == .mono ? Plex.Size.caption : Plex.Size.small, lines: 0)
+                let said = OpticalLabel(value, paint, face: face, size: face == .mono ? Plex.Size.caption : Plex.Size.small, lines: 0).spreading()
                 said.isSelectable = face == .mono
-                said.setContentHuggingPriority(.init(200), for: .horizontal)
                 let parts: [NSView?] = [title, mark.map { StatusDot($0, label: value) }, said]
-                let row = Stack.row(parts.compactMap { $0 }, spacing: 10)
+                let row = Stack.filled(parts.compactMap { $0 }, spacing: 10)
                 row.alignment = mark == nil ? .firstBaseline : .centerY
                 return row
             }
         }
 
-        var blocks = [pair("Status", reach.badge(), mark: Self.mark(reach)), pair(Copy.rowAddress, host.sshTarget, face: .mono)]
+        var blocks = [pair("Status", reach.badge(), mark: .init(reach.connectionMark)), pair(Copy.rowAddress, host.sshTarget, face: .mono)]
         if let system = OnboardingCopy.systemDisplay(os: host.os, arch: host.arch) { blocks.append(pair(Copy.rowSystem, system)) }
         if let version = OnboardingCopy.versionDisplay(for: host, fleet: fleet) {
             blocks.append(pair(Copy.rowRavine, version.text, version.isAmber ? .amberText : .ink, face: .mono))
@@ -248,31 +237,28 @@ final class ServersPanel: PanelPane {
 
         func failed(_ from: String?, _ to: String, _ needs: ServerNeed?, _ why: ServerInstallResult?) -> [PanelBlock] {
             let note = OnboardingCopy.updateFailedNote(hostName: name, from: from, to: to, needs: needs, why: why, isLive: reach.isLive)
-            return [PanelBlock.note(.amber, note)] + ((needs?.command ?? why?.journalCommand).map { [PanelBlock.command($0)] } ?? [])
+            return [PanelBlock.note(.attention, note)] + ((needs?.command ?? why?.journalCommand).map { [PanelBlock.command($0)] } ?? [])
         }
         switch reach {
         case .updating(_, let to): blocks.append(.note(.busy, fill(Copy.updatingNote, ["host": name, "version": to])))
         case .updateMacApp(let local, let remote):
-            blocks.append(.note(.amber, OnboardingCopy.updateMacAppNote(hostName: name, localVersion: local, remoteVersion: remote)))
-        case .noSharedProtocol(let local): blocks.append(.note(.amber, OnboardingCopy.noSharedProtocolNote(hostName: name, localVersion: local)))
-        case .otherEngine(let version): blocks.append(.note(.amber, OnboardingCopy.otherEngineNote(hostName: name, version: version)))
+            blocks.append(.note(.attention, OnboardingCopy.updateMacAppNote(hostName: name, localVersion: local, remoteVersion: remote)))
+        case .noSharedProtocol(let local): blocks.append(.note(.attention, OnboardingCopy.noSharedProtocolNote(hostName: name, localVersion: local)))
+        case .otherEngine(let version): blocks.append(.note(.attention, OnboardingCopy.otherEngineNote(hostName: name, version: version)))
         case .updateFailed(let from, let to, let needs, let why): blocks += failed(from, to, needs, why)
         case .live, .connecting, .offline:
             if fleet.cutUpdates.contains(host.id) {
-                blocks.append(.note(.amber, OnboardingCopy.cutUpdateNote(hostName: name)))
+                blocks.append(.note(.attention, OnboardingCopy.cutUpdateNote(hostName: name)))
             } else if let last = fleet.failedUpdates[host.id] {
                 blocks += failed(last.from, last.to, last.needs, last.why)
             }
         }
         if let title = Self.updateTitle(fleet, host.id) {
-            let isBusy = asks.updating.contains(name)
-            blocks.append(PanelBlock("update.\(title).\(isBusy)") { [weak self] in
-                Stack.row([self?.updateButton(title, name, isBusy: isBusy), panelGap()].compactMap { $0 })
-            })
+            blocks.append(.row("update", [updateButton(title, name), .gap]))
         }
-        if let syncError = fleet.sshSyncErrors[host.id] { blocks.append(.note(.amber, syncError)) }
+        if let syncError = fleet.sshSyncErrors[host.id] { blocks.append(.note(.attention, syncError)) }
 
-        if isLinux, asks.growOpen, let command = fleet.storeGrowCommand(for: host.id, size: asks.growSize) {
+        if isLinux, asks.growing == name, let command = fleet.storeGrowCommand(for: host.id, size: asks.growSize) {
             blocks += [.line, .heading(Copy.growStore), .kept("growSize", growRow), .text(Copy.growStoreWhy), .command(command)]
         }
         if isAsking {
@@ -281,46 +267,41 @@ final class ServersPanel: PanelPane {
                 : [.text(fill(Copy.removeHostAsk, ["host": name]), .ink, size: Plex.Size.body, weight: .semibold),
                    .text(fill(Copy.removeHostWhy, ["host": name]))]
             if let error = asks.removeError { says.append(.text(error, .carmine)) }
-            blocks.append(PanelBlock("removal.\(says.map(\.id).joined(separator: "|"))") {
-                let column = Stack.column(spacing: 8)
-                column.show(says)
-                let box = BoxPane()
-                box.pin(column, x: 12, y: 10)
-                return box
-            })
+            blocks.append(.group("removal", says, x: 12, y: 10, on: .edged(.e2, .line)))
         }
         server.body.show(blocks)
 
-        func button(_ title: String, _ style: OpticalButton.Style, _ id: String?, symbol: String? = nil, _ press: @escaping @MainActor () -> Void) -> PanelBlock {
-            PanelBlock("button.\(title).\(name)") { OpticalButton(title, symbol: symbol, style: style, compact: true, id: id, onPress: press) }
-        }
         var foot: [PanelBlock] = [.gap]
         if isAsking, !asks.isUninstalling {
-            foot = [button(Copy.cancel, .subtle, nil) { (asks.remove, asks.removeError) = (nil, nil) }, .gap]
-            foot.append(button(Copy.removeFromMac, .raised, ID.panelHostsRemoveFromMac) { [weak self] in self?.removeFromMac(name) })
+            let isFree = !asks.isRemoving
+            foot = [.button(Copy.cancel, .subtle, isEnabled: isFree) { (asks.remove, asks.removeError) = (nil, nil) }, .gap]
+            foot.append(.button(Copy.removeFromMac, id: ID.panelHostsRemoveFromMac, isBusy: asks.isRemoving) { [weak self] in self?.removeFromMac(name) })
             if isLinux {
-                foot.append(button(Copy.removeAndUninstall, .carmine, ID.panelHostsUninstall) { [weak self] in self?.uninstall(host) })
+                foot.append(.button(Copy.removeAndUninstall, .carmine, id: ID.panelHostsUninstall, isEnabled: isFree) { [weak self] in self?.uninstall(host) })
             }
         } else if !isAsking {
             if isLinux, fleet.storeGrowCommand(for: host.id) != nil {
-                foot.insert(button(Copy.growStore, .subtle, ID.panelHostsGrowStore, symbol: "externaldrive") { asks.growOpen.toggle() }, at: 0)
+                foot.insert(.button(Copy.growStore, symbol: "externaldrive", .subtle, id: ID.panelHostsGrowStore) {
+                    asks.growing = asks.growing == name ? nil : name
+                }, at: 0)
             }
-            foot.append(button(Copy.removeHost, .subtle, ID.panelHostsRemove) { (asks.removeError, asks.remove) = (nil, name) })
+            foot.append(.button(Copy.removeHost, .subtle, id: ID.panelHostsRemove) { (asks.removeError, asks.remove) = (nil, name) })
         }
         server.foot.row.show(foot)
     }
 
     /// Takes the server off this Mac's list, and leaves Ravine and its computers on it.
     private func removeFromMac(_ name: String) {
-        asks.removeError = nil
-        Task { [weak self] in
-            guard let self else { return }
+        guard !asks.isBusy else { return }
+        (asks.removeError, asks.isRemoving) = (nil, true)
+        Task { [asks, model] in
+            defer { asks.isRemoving = false }
             do {
-                try await self.model.fleet.removeHost(name)
-                self.asks.remove = nil
-                self.model.shell.serverRemoved(name, feedback: nil)
+                try await model.fleet.removeHost(name)
+                if asks.remove == name { asks.remove = nil }
+                model.shell.serverRemoved(name, feedback: nil)
             } catch {
-                self.asks.removeError = error.localizedDescription
+                if asks.remove == name { asks.removeError = error.localizedDescription }
             }
         }
     }
@@ -328,7 +309,7 @@ final class ServersPanel: PanelPane {
     /// Removes Ravine's programs and service on the server, then takes it off the list. What it says is
     /// about the question that is still open: one closed since, or of another server, is told nothing.
     private func uninstall(_ host: HostEntry) {
-        guard !asks.isUninstalling else { return }
+        guard !asks.isBusy else { return }
         let name = host.name
         (asks.removeError, asks.isUninstalling) = (nil, true)
         Task { [weak self] in
@@ -356,27 +337,22 @@ final class ServersPanel: PanelPane {
 }
 
 /// A row of the list of servers: how it stands, its name and where it is, and the way into its page.
-final class ServerRow: Pressable {
-    init(
-        id: String?, mark: StatusDot.Mark, said: String, name: String, target: String? = nil, badge: (text: String, paint: Paint)? = nil,
-        onPress: @escaping @MainActor () -> Void
-    ) {
-        super.init(label: badge == nil ? name : "\(name), \(said)", id: id)
-        self.onPress = onPress
-        let title = OpticalLabel(name, weight: .semibold)
-        let place = target.map { OpticalLabel($0, .ink3, face: .mono, size: Plex.Size.caption, cut: .byTruncatingMiddle) }
-        let state = badge.map { OpticalLabel($0.text, $0.paint, face: .mono, size: Plex.Size.caption) }
-        for label in [title, state] { label?.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal) }
-        let parts: [NSView?] = [
-            StatusDot(mark, label: said), title, place, panelGap(), state, Glyph("chevron.right", size: 10, weight: .semibold, .ink3),
-        ]
-        pin(Stack.row(parts.compactMap { $0 }, spacing: 9), x: 9)
-        fix(height: 36)
-        setContentHuggingPriority(.init(1), for: .horizontal)
+final class ServerRow: RowButton {
+    private let mark = StatusDot(.lit, label: ""), name = OpticalLabel("", weight: .semibold).holding(.defaultHigh)
+    private let place = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.caption, cut: .byTruncatingMiddle)
+    private let badge = OpticalLabel("", face: .mono, size: Plex.Size.caption).holding(.defaultHigh)
+
+    init(id: String?) {
+        super.init([mark, name, place, Stack.gap(), badge, Glyph("chevron.right", size: 10, weight: .semibold, .ink3)], id: id, height: 36)
     }
 
-    override func updateLayer() {
-        super.updateLayer()
-        plate.style = phase == .rest ? nil : .flat(.e4)
+    /// `said` is written at the end in `paint`, or read from the mark alone when that is nil.
+    func show(_ mark: StatusDot.Mark, _ said: String, name: String, target: String? = nil, badge paint: Paint? = nil) {
+        self.mark.show(mark, label: said)
+        self.name.text = name
+        place.say(target)
+        badge.say(paint == nil ? nil : said)
+        if let paint { badge.paint = paint }
+        setAccessibilityLabel(paint == nil ? name : "\(name), \(said)")
     }
 }

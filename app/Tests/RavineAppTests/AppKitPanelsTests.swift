@@ -36,7 +36,7 @@ private final class KeyWindow: NSWindow {
         let content = NSView()
         content.wantsLayer = true
         window.contentView = content
-        overlay.pinShell(in: content)
+        content.pin(overlay)
         window.orderFrontRegardless()
         fleet.fleet.start()
         try await fleet.settle(.local, engine, "this Mac live")
@@ -111,9 +111,7 @@ private final class KeyWindow: NSWindow {
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
             isARepeat: false, keyCode: code))
-        NSApp.setValue(event, forKey: "currentEvent")
-        window.sendEvent(event)
-        NSApp.setValue(nil, forKey: "currentEvent")
+        window.take(event)
         settle()
     }
 
@@ -401,6 +399,12 @@ private final class Answer: @unchecked Sendable {
         #expect(fleet.addServerTarget == "me@gpu-box" && (desk.view("\(hosts).add") as? OpticalButton)?.isEnabled == true)
         try desk.press(desk.button(DesignCopy.Onboarding.options))
         #expect(desk.ids().isSuperset(of: ["\(hosts).nameField", "\(hosts).dataDirField"]) && panel.add.target.isEditing)
+        // Escape typed in a field of the panel is the panel's: it goes back, as Escape anywhere in it does.
+        try desk.key(53, "\u{1B}")
+        #expect(desk.shell.serversRoute == .list && desk.shell.panel == .hosts)
+        try desk.press("\(hosts).addServer")
+        #expect(fleet.addServerTarget == "me@gpu-box")
+        panel.add.target.focus()
         try desk.enter()
         try await desk.shows("the plan") { fleet.addServerStage == .planReady(ready) && desk.ids().contains("\(self.hosts).installAndAdd") }
         #expect(desk.text().contains("gpu-box is ready") && desk.text().contains("4 of 4 ready"))
@@ -433,6 +437,30 @@ private final class Answer: @unchecked Sendable {
         desk.shell.serversRoute = .server("devbox")
         try await desk.shows("the server's page again") { desk.ids().contains("\(self.hosts).remove") }
         try desk.press("\(hosts).remove")
+
+        // While Ravine is being removed there, nothing closes the panel that will say how it ended.
+        var closes = 0
+        desk.overlay.onBackdropClick = { closes += 1 }
+        func clickBeside() throws {
+            desk.overlay.mouseDown(with: try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: 5, y: 5), modifierFlags: [], timestamp: 0, windowNumber: desk.window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        }
+        panel.asks.isUninstalling = true
+        desk.settle()
+        try clickBeside()
+        for id in ["close", "back"] {
+            let way = try #require(desk.view("\(hosts).\(id)") as? Pressable)
+            #expect(!way.accessibilityPerformPress(), "\(id) takes a press")
+            way.onPress?()
+        }
+        desk.escape()
+        #expect(closes == 0 && desk.shell.panel == .hosts && desk.shell.serversRoute == .server("devbox") && panel.asks.remove == "devbox")
+        panel.asks.isUninstalling = false
+        desk.settle()
+        try clickBeside()
+        #expect(closes == 1)
+
         try desk.press("\(hosts).removeFromMac")
         try await desk.shows("the server is off the list") { fleet.remoteHosts.isEmpty && desk.shell.serversRoute == .list }
         #expect(desk.text().contains(DesignCopy.Onboarding.hostsEmpty) && !desk.text().contains("me@devbox"))
@@ -503,7 +531,7 @@ private final class Answer: @unchecked Sendable {
         try await desk.fleet.eventually("the new history") { desk.store.projection.map { $0.history != before } ?? false }
         let calls = desk.engine.locked { desk.engine.extensionCalls }
         disable.onPress?()
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<20 { await Task.yield() }
         #expect(desk.engine.locked { desk.engine.extensionCalls } == calls, "a call of the history before reached the engine")
         #expect(desk.store.toasts.items.contains { $0.message == UserText.otherHistory })
 
@@ -523,8 +551,8 @@ private final class Answer: @unchecked Sendable {
         desk.settle()
         #expect(strip.keys.isEmpty && strip.isHidden, "no extension is enabled on the computer")
 
-        let card = ExtensionPanelCard()
-        card.show(nil, title: "Traffic", badge: "Anthropic", readText: { _ in "" }) {}
+        let card = Stack.column()
+        card.show(ExtensionStrip.blocks(nil, title: "Traffic", badge: "Anthropic", readText: { _ in "" }) {})
         let words = descendants(card).compactMap { ($0 as? NSTextField)?.stringValue }
         #expect(words.contains("Traffic") && words.contains("ANTHROPIC"))
         #expect(descendants(card).contains { $0.accessibilityLabel() == DesignCopy.Panels.loading }, "bars where its values go")
@@ -576,6 +604,7 @@ private final class Answer: @unchecked Sendable {
         // The line under the spine: the copy under way, then how it ended, with the way to hide it.
         var hidden = 0
         let line = ImportLineView { hidden += 1 }
+        desk.window.contentView?.addSubview(line)
         line.show(.copying(op: 1))
         #expect(line.accessibilityIdentifier() == "ravine.import.line" && desk.text(in: line).contains(DesignCopy.Imports.copying))
         #expect(!desk.ids(in: line).contains("ravine.import.line.hide"), "a copy under way is not set aside")

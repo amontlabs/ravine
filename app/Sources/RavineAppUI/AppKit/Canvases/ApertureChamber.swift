@@ -1,113 +1,65 @@
 import AppKit
-import QuartzCore
 
 /// What an aperture's preview holds: the 96 point chamber, the line of the particle under the pointer,
 /// and a row for each kind of line, which filters the record to it.
-final class ApertureChamber: NSView {
-    var onJumpToLine: ((UInt64) -> Void)? {
-        get { aperture.onJumpToLine }
-        set { aperture.onJumpToLine = newValue }
-    }
+final class ApertureChamber: Pane {
     var onFilterKind: ((ApertureParticleKind) -> Void)?
     var onPointerInside: ((Bool) -> Void)?
 
     let aperture = ApertureView(side: DesignGeometry.Aperture.popoverSize)
     private(set) var model: ApertureModel
-    private let plate = PopoverPlate(radius: DesignTokens.Radius.popover)
-    private let name = NSTextField(labelWithString: "")
-    private let state = NSTextField(labelWithString: "")
-    private let period = NSTextField(labelWithString: "")
-    private let line = ApertureLineWell()
+    private let name = OpticalLabel(weight: .semibold), state = OpticalLabel("", .ink2, face: .mono, size: 11.5, weight: .medium)
+    private let period = OpticalLabel("", .ink3, size: 11.5)
+    private let hint = OpticalLabel("", .ink3, size: 11), line = OpticalLabel("", face: .mono, size: 11, weight: .medium)
+    private let well: Pane
     private let rows = ApertureParticleKind.allCases.map { ApertureKindRow($0) }
-
-    private static let width: CGFloat = 292
-    private static let padding: CGFloat = 12
 
     init(_ model: ApertureModel) {
         self.model = model
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.addSublayer(plate.layer)
-        for label in [name, state, period] { label.lineBreakMode = .byTruncatingTail }
-        name.font = .ravine(.body, weight: .semibold)
-        state.font = RavineFonts.monoNSFont(size: 11.5, weight: .medium)
-        period.font = RavineFonts.nsFont(size: 11.5)
-        subviews = [aperture, name, state, period, line] + rows
+        well = Pane(Stack.column([hint, line], spacing: 0), on: .recessed, x: 8, y: 5)
+        super.init()
+        well.fix(height: 26)
+        for label in [hint, line] { label.heightAnchor.constraint(equalToConstant: 16).isActive = true }
+        let words = Stack.column([name, state, period], spacing: 2), kinds = NSView()
+        words.setCustomSpacing(3, after: name)
+        // The fill of a row reaches past the text on both sides.
+        kinds.pin(Stack.column(rows, spacing: 0), x: -8)
+        pin(PlateView(.popover, radius: DesignTokens.Radius.popover))
+        pin(Stack.column([Stack.filled([aperture, words], spacing: 12), well, kinds], spacing: 8), x: 12, y: 12)
+        fix(width: 292)
         aperture.onHoverParticle = { [weak self] in self?.say($0) }
         for row in rows {
-            row.onPress = { [weak self] in self?.onFilterKind?($0) }
-            row.onHover = { [weak self] kind, isInside in
-                guard let aperture = self?.aperture else { return }
-                if isInside { aperture.highlightKind = kind } else if aperture.highlightKind == kind { aperture.highlightKind = nil }
+            row.onPress = { [weak self] in self?.onFilterKind?(row.kind) }
+            row.onHover = { [weak self, weak row] in
+                guard let row, let aperture = self?.aperture else { return }
+                if row.pointer != nil { aperture.highlightKind = row.kind } else if aperture.highlightKind == row.kind { aperture.highlightKind = nil }
             }
         }
-        addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+        followPointer()
+        say(nil)
         show(model)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    override var isFlipped: Bool { true }
 
     func show(_ model: ApertureModel) {
         self.model = model
         aperture.isInteractive = model.lifecycle == .running || model.isReceipt
         aperture.apply(model)
-        name.stringValue = model.computerName
-        state.stringValue = model.isReceipt
+        name.text = model.computerName
+        state.text = model.isReceipt
             ? ["Receipt", model.receiptSpanText ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
             : "\(model.stateText) · \(model.boundaryMode.word)"
-        period.stringValue = model.isReceipt ? "Frozen span" : model.lifecycle == .running ? "Last 5 min" : "Inactive"
+        period.text = model.isReceipt ? "Frozen span" : model.lifecycle == .running ? "Last 5 min" : "Inactive"
         for row in rows { row.show(model.count(of: row.kind), refused: row.kind == .host ? model.refusedCount : 0) }
-        if line.line == nil { say(nil) }
-        place()
+        hint.text = model.particles.isEmpty ? "No recent recorded lines" : "Hover a particle to inspect line"
+        well.isHidden = !aperture.isInteractive
+        setFrameSize(fittingSize)
     }
 
     /// The line of the particle under the pointer, or what to do to read one.
     private func say(_ hit: ApertureParticleHit?) {
-        line.line = hit?.text
-        line.hint = model.particles.isEmpty ? "No recent recorded lines" : "Hover a particle to inspect line"
-    }
-
-    private func place() {
-        let side = DesignGeometry.Aperture.popoverSize, inner = Self.width - 2 * Self.padding
-        aperture.frame = CGRect(x: Self.padding, y: Self.padding, width: side, height: side)
-        // The three lines beside the chamber, together in its middle.
-        let texts: [(NSTextField, gap: CGFloat)] = [(name, 0), (state, 3), (period, 2)]
-        var y = Self.padding + (side - texts.reduce(0) { $0 + $1.0.intrinsicContentSize.height + $1.gap }) / 2
-        for (label, gap) in texts {
-            let height = label.intrinsicContentSize.height
-            // A text field sets its text 2 points in.
-            label.frame = CGRect(x: 2 * Self.padding + side - 2, y: y + gap, width: inner - side - Self.padding + 4, height: height)
-            y += gap + height
-        }
-        y = Self.padding + side + 8
-        line.isHidden = !aperture.isInteractive
-        if aperture.isInteractive {
-            line.frame = CGRect(x: Self.padding, y: y, width: inner, height: 26)
-            y += 26 + 8
-        }
-        for row in rows {
-            row.frame = CGRect(x: Self.padding - 8, y: y, width: inner + 16, height: 26)
-            y += 26
-        }
-        setFrameSize(NSSize(width: Self.width, height: y + Self.padding))
-        restyle()
-    }
-
-    private func restyle() {
-        let palette = palette(or: nil)
-        name.textColor = palette.nsInk
-        state.textColor = palette.nsInk2
-        period.textColor = palette.nsInk3
-        CATransaction.still { plate.lay(bounds.size, palette: palette) }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        restyle()
+        line.say(hit?.text)
+        hint.isHidden = hit != nil
+        layoutSubtreeIfNeeded()
     }
 
     override func mouseEntered(with event: NSEvent) { onPointerInside?(true) }
@@ -138,190 +90,28 @@ extension ApertureModel {
     }
 }
 
-// MARK: - Pieces
-
-/// A recess that holds one line of the record, or a hint while there is none.
-private final class ApertureLineWell: NSView {
-    var line: String? { didSet { if line != oldValue { changed() } } }
-    var hint = "" { didSet { if hint != oldValue { changed() } } }
-
-    override var isFlipped: Bool { true }
-
-    private func changed() {
-        needsDisplay = true
-        setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
-        setAccessibilityValue(line ?? hint)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let palette = palette(or: nil)
-        func shape(inset: CGFloat) -> CGPath {
-            let radius = DesignTokens.Radius.control - inset
-            return CGPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), cornerWidth: radius, cornerHeight: radius, transform: nil)
-        }
-        ctx.saveGState()
-        ctx.addPath(shape(inset: 0))
-        ctx.clip()
-        ctx.fill([bounds], palette.swatch(.e0))
-        // Each edge is the plate around the well: a line where it stands in, or the shadow it casts there.
-        for edge in palette.shadow(.recess) {
-            ctx.saveGState()
-            if edge.blur > 0 {
-                ctx.setShadow(offset: CGSize(width: edge.x, height: -edge.y), blur: edge.blur, color: edge.color.cgColor)
-            }
-            ctx.addRect(bounds.insetBy(dx: -8, dy: -8))
-            ctx.addPath(shape(inset: edge.spread))
-            ctx.setFillColor(edge.blur > 0 ? palette.cgColor(.e3) : edge.color.cgColor)
-            ctx.fillPath(using: .evenOdd)
-            ctx.restoreGState()
-        }
-        ctx.restoreGState()
-
-        let font = line == nil ? RavineFonts.nsFont(size: 11) : RavineFonts.monoNSFont(size: 11, weight: .medium)
-        drawLine(line ?? hint, font, line == nil ? palette.nsInk3 : palette.nsInk, in: bounds.insetBy(dx: 8, dy: 0))
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
 /// A kind of line and how many there are, which a press filters the record to.
-private final class ApertureKindRow: NSView {
+private final class ApertureKindRow: RowButton {
     let kind: ApertureParticleKind
-    var onPress: ((ApertureParticleKind) -> Void)?
-    var onHover: ((ApertureParticleKind, Bool) -> Void)?
-    private var count = 0
-    private var refused = 0
-    private var isLit = false { didSet { if isLit != oldValue { needsDisplay = true } } }
+    private let title: String
+    private let refusals = OpticalLabel("", .carmine, face: .mono, size: 12), total = OpticalLabel("", .ink2, face: .mono, size: 12)
 
     init(_ kind: ApertureParticleKind) {
         self.kind = kind
-        super.init(frame: .zero)
-        toolTip = "Show \(title) in Record"
-        addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    private var title: String {
-        switch kind {
+        title = switch kind {
         case .report: "Reports"
         case .gap: "Gaps"
         default: kind.title
         }
+        super.init([OpticalLabel(title, size: 12.5), Stack.gap(), refusals.holding(), total.holding()], height: 26, x: 8, spacing: 4)
+        tip = "Show \(title) in Record"
     }
 
     func show(_ count: Int, refused: Int) {
-        guard (count, refused) != (self.count, self.refused) || accessibilityLabel() == nil else { return }
-        self.count = count
-        self.refused = refused
-        needsDisplay = true
+        total.text = WorkbenchFormat.number(count)
+        total.paint = kind == .gap && count > 0 ? .amber : .ink2
+        refusals.say(refused > 0 ? "(refused \(WorkbenchFormat.number(refused)))" : nil)
         setAccessibilityLabel("\(title), \(count)" + (refused > 0 ? ", \(refused) refused" : ""))
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let palette = palette(or: nil), mono = RavineFonts.monoNSFont(size: 12), inside = bounds.insetBy(dx: 8, dy: 0)
-        if isLit {
-            palette.nsE4.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: DesignTokens.Radius.badge, yRadius: DesignTokens.Radius.badge).fill()
-        }
-        drawLine(title, RavineFonts.nsFont(size: 12.5), palette.nsInk, in: inside)
-        var right = inside
-        if refused > 0 {
-            right.size.width -= 4 + drawLine("(refused \(WorkbenchFormat.number(refused)))", mono, palette.nsCarmine, in: right, atRight: true)
-        }
-        drawLine(WorkbenchFormat.number(count), mono, kind == .gap && count > 0 ? palette.nsAmber : palette.nsInk2, in: right, atRight: true)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    private func light(_ isInside: Bool) {
-        isLit = isInside
-        onHover?(kind, isInside)
-    }
-
-    override func mouseEntered(with event: NSEvent) { light(true) }
-    override func mouseExited(with event: NSEvent) { light(false) }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onPress?(kind) }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onPress?(kind)
-        return true
-    }
-}
-
-extension NSView {
-    /// Draws one line of text in the middle of `room`, cut at its end when it is too long. Returns its width.
-    @discardableResult
-    fileprivate func drawLine(_ text: String, _ font: NSFont, _ color: NSColor, in room: CGRect, atRight: Bool = false) -> CGFloat {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
-        let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
-        let size = line.size(), width = min(room.width, size.width.rounded(.up))
-        line.draw(in: CGRect(x: atRight ? room.maxX - width : room.minX, y: room.midY - size.height / 2, width: width, height: size.height))
-        return width
-    }
-}
-
-/// The plate of a popover or a tooltip: `e3` with a hairline of light on its top edge, a lip and the
-/// shadow of a popover. y runs down in its layer.
-@MainActor
-final class PopoverPlate {
-    let layer = CALayer()
-    private let lip = CALayer()
-    private let face = CALayer()
-    private let light = CALayer()
-    private let radius: CGFloat
-
-    init(radius: CGFloat) {
-        self.radius = radius
-        layer.sublayers = [lip, face]
-        face.sublayers = [light]
-        face.masksToBounds = true
-        for (shape, radius) in [(face, radius), (lip, radius + 1)] {
-            shape.cornerRadius = radius
-            shape.cornerCurve = .continuous
-        }
-        lip.borderWidth = 1
-    }
-
-    func lay(_ size: CGSize, palette: Palette) {
-        let bounds = CGRect(origin: .zero, size: size)
-        layer.frame = bounds
-        face.frame = bounds
-        face.backgroundColor = palette.cgColor(.e3)
-        light.frame = CGRect(x: 0, y: 0, width: size.width, height: 1)
-        light.backgroundColor = palette.shadow(.spec).first?.color.cgColor
-        lip.frame = bounds.insetBy(dx: -1, dy: -1)
-        for edge in palette.shadow(.pop) {
-            if edge.blur == 0 {
-                lip.borderColor = edge.color.cgColor
-            } else {
-                layer.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
-                layer.shadowColor = edge.color.opacity(1 / edge.color.alpha).cgColor
-                layer.shadowOpacity = Float(edge.color.alpha)
-                layer.shadowRadius = edge.blur / 2
-                layer.shadowOffset = CGSize(width: edge.x, height: edge.y)
-            }
-        }
     }
 }
 
@@ -338,7 +128,7 @@ final class AperturePreview {
     var isPinned: Bool { backdrop != nil }
 
     /// The room of the plate's shadow around the chamber.
-    private static let bleed: CGFloat = 18
+    private static let bleed: CGFloat = 48
 
     init(_ model: ApertureModel, beside aperture: ApertureView, in window: NSWindow) {
         self.aperture = aperture
@@ -397,14 +187,15 @@ final class AperturePreview {
 }
 
 /// Covers a window while a preview is pinned over it. A press closes the preview, then goes on to what it
-/// hit; one on the aperture is the aperture's.
-private final class PreviewBackdrop: NSView {
-    weak var aperture: NSView?
-    var onPress: (() -> Void)?
+/// hit; one on what is seen of the aperture is the aperture's.
+final class PreviewBackdrop: NSView {
+    fileprivate weak var aperture: NSView?
+    fileprivate var onPress: (() -> Void)?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let aperture, let superview else { return super.hitTest(point) }
-        return aperture.bounds.contains(aperture.convert(point, from: superview)) ? nil : super.hitTest(point)
+        let seen = aperture.visibleRect.intersection(aperture.bounds)
+        return seen.contains(aperture.convert(point, from: superview)) ? nil : super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

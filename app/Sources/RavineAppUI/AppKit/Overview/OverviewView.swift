@@ -17,11 +17,14 @@ final class OverviewView: Pane {
     private let store: RavineStore
     private let shell: ShellState
     private let defaults: UserDefaults
-    private let welcome = Pane(background: .e1), lanes = FlippedView(), column = Stack.column(spacing: 0)
-    private lazy var scroll = NSScrollView(over: lanes)
-    private let rules = [OpticalDivider(), OpticalDivider(vertical: true)], notePlate = PlateView(.popover)
+    private let welcome = Pane(background: .e1), lanes = Pane(), column = Stack.column(spacing: 0)
+    private lazy var scroll = OpticalScroll(over: lanes)
+    private lazy var notePlate = Pane(note, on: .popover, x: 10, y: 6)
+    private let rules = [OpticalDivider(), OpticalDivider(vertical: true)]
     private let restores = OverviewRestoreArcCache()
     private var model = OverviewWorkbenchModel(lanes: [], range: .fit(earliestNs: nil, latestNs: nil, nowNs: 0))
+    /// The history the lanes were drawn in: their numbers name other computers in the next.
+    private var drawnIn: String?
     private var nowNs = GrainBenchClock.nowNs() { didSet { needsUpdateConstraints = true } }
     private var clock: Task<Void, Never>?
     /// The computers whose checkpoints were asked for and are not here yet.
@@ -46,12 +49,11 @@ final class OverviewView: Pane {
         let start = Stack.column([BrandMarkView(side: 44, isEmpty: true), none, newComputer], spacing: 14, fills: false)
         start.alignment = .centerX
         welcome.center(start)
-        notePlate.pin(note, x: 10 + Plate.margin, y: 6 + Plate.margin)
         [axis, rules[0], scroll, notePlate, divider, history, modes, welcome].forEach(addSubview)
 
         newComputer.onPress = { shell.open(.newComputer) }
         canvas.onHoverLane = { [weak self] in self?.light($0) }
-        canvas.onOpenComputer = { store.openComputer($0) }
+        canvas.onOpenComputer = { [weak self] in if self?.isDrawnNow == true { store.openComputer($0) } }
         canvas.onPickCheckpoint = { [weak self] in self?.pick($0, $1.id, joins: $2) }
         canvas.onClear = { [weak self] in _ = self?.letGo() }
         history.isFolded = defaults.bool(forKey: Saved.isFolded)
@@ -70,6 +72,7 @@ final class OverviewView: Pane {
     // MARK: What it shows
 
     override func update() {
+        drawnIn = store.projection?.history
         model = .build(store: store, nowNs: nowNs, restoreArcCache: restores)
         welcome.isHidden = !model.lanes.isEmpty
         for view in [axis, scroll, divider, history, modes] + rules { view.isHidden = model.lanes.isEmpty }
@@ -83,6 +86,8 @@ final class OverviewView: Pane {
         readCheckpoints()
         needsLayout = true
     }
+
+    private var isDrawnNow: Bool { store.projection?.history == drawnIn }
 
     /// Asks for the checkpoints of each computer that has none read, once.
     private func readCheckpoints() {
@@ -153,18 +158,15 @@ final class OverviewView: Pane {
 
         rules[0].frame = NSRect(x: 0, y: bar - 1, width: room.width, height: 1 / pixelScale)
         let height = CGFloat(model.lanes.count) * TimelineLayout.laneHeight
-        lanes.setFrameSize(NSSize(width: lanes.frame.width, height: height))
         scroll.frame = NSRect(x: 0, y: bar, width: room.width, height: max(0, top - bar))
-        // A Mac that always shows scroll bars takes the room of one, from the clock too.
-        let width = scroll.contentSize.width
-        lanes.setFrameSize(NSSize(width: width, height: height))
+        lanes.setFrameSize(NSSize(width: room.width, height: height))
         column.frame = NSRect(x: 0, y: 0, width: rail, height: height)
-        canvas.frame = NSRect(x: rail, y: 0, width: width - rail, height: height)
-        axis.frame = NSRect(x: rail, y: 0, width: width - rail, height: bar)
+        canvas.frame = NSRect(x: rail, y: 0, width: room.width - rail, height: height)
+        axis.frame = NSRect(x: rail, y: 0, width: room.width - rail, height: bar)
         rules[1].frame = NSRect(x: rail, y: 0, width: 1 / pixelScale, height: height)
         let size = notePlate.fittingSize
         notePlate.isHidden = note.text.isEmpty || isWhole || model.lanes.isEmpty
-        notePlate.frame = NSRect(x: room.width - size.width - 10, y: top - size.height - 6, width: size.width, height: size.height)
+        notePlate.frame = NSRect(x: room.width - size.width - 14, y: top - size.height - 10, width: size.width, height: size.height)
     }
 
     private func fold(_ isFolded: Bool? = nil) {
@@ -197,7 +199,8 @@ final class OverviewView: Pane {
     /// Opens the receipt that ends at a checkpoint, or with Shift the one between it and the checkpoint
     /// picked with Shift before it.
     private func pick(_ computer: UInt64, _ checkpoint: UInt64, joins: Bool) {
-        let history = store.projection?.history, key = TimelineNodeKey(lane: computer, checkpoint: checkpoint)
+        guard isDrawnNow else { return }
+        let history = drawnIn, key = TimelineNodeKey(lane: computer, checkpoint: checkpoint)
         let first = anchor.value(in: history)
         anchor.set(joins && first == nil ? key : nil, in: history)
         canvas.anchor = anchor.value(in: history)
@@ -252,29 +255,31 @@ final class OverviewView: Pane {
 
     override var acceptsFirstResponder: Bool { true }
 
-    override func keyDown(with event: NSEvent) {
-        if !take(event) { super.keyDown(with: event) }
-    }
+    /// Whether the keys are for what is here, and not for what floats over it.
+    private var hasKeys: Bool { !model.lanes.isEmpty && shell.overlay == .none && shell.pendingConfirmation == nil }
+
+    override func takeEscape() -> Bool { hasKeys && letGo() }
+    override func keyDown(with event: NSEvent) { if !take(event) { super.keyDown(with: event) } }
 
     /// The window asks here for a key while nothing in it has the keyboard, and for every Command key.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if super.performKeyEquivalent(with: event) { return true }
-        let isAnswer = event.modifierFlags.contains(.command)
-        return (isAnswer || window?.firstResponder === window) && take(event)
+        guard window?.isCovered != true else { return false }
+        let isLeft = window?.firstResponder === window
+        return Key.isEscape(event) ? isLeft && takeEscape() : (isLeft || event.held.contains(.command)) && take(event)
     }
 
     /// Up and Down, or J and K, go through History, and Left and Right, or H and L, through the checkpoints.
-    /// Return opens what is picked, Command-Return answers the question asked, and Escape lets go.
+    /// Return opens what is picked, and Command-Return answers the question asked.
     private func take(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, !model.lanes.isEmpty, shell.overlay == .none, shell.pendingConfirmation == nil else { return false }
-        let held = event.modifierFlags.intersection([.command, .option, .control]), isReturn = [36, 76].contains(event.keyCode)
-        guard held.isEmpty else { return held == .command && isReturn && !event.isARepeat && history.answer() }
+        guard event.type == .keyDown, hasKeys else { return false }
+        let isReturn = Key.returns.contains(event.keyCode)
+        guard event.isPlain else { return event.held == .command && isReturn && !event.isARepeat && history.answer() }
         switch (event.keyCode, event.charactersIgnoringModifiers?.lowercased()) {
         case (Key.down, _), (_, "j"): history.move(by: 1)
         case (Key.up, _), (_, "k"): history.move(by: -1)
         case (Key.right, _), (_, "l"): step(1)
         case (Key.left, _), (_, "h"): step(-1)
-        case (Key.escape, _): return letGo()
         case _ where isReturn: if !event.isARepeat { history.openSelected() }
         default: return false
         }
@@ -293,10 +298,6 @@ final class OverviewView: Pane {
     }
 
     @objc private func tick() { if window?.occlusionState.contains(.visible) == true { nowNs = GrainBenchClock.nowNs() } }
-}
-
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
 }
 
 // MARK: - Card
@@ -332,6 +333,9 @@ final class OverviewCard: Pane {
     private lazy var forkForm = Stack.column([forkName, forkFrom], spacing: 2)
     /// The checkpoint a fork is being named from.
     private var fork = HistoryPick<UInt64>() { didSet { needsUpdateConstraints = true } }
+    /// The history the card was drawn in, in which its numbers name what it shows.
+    private var drawnIn: String?
+    private var isDrawnNow: Bool { store.projection?.history == drawnIn }
 
     init(_ store: RavineStore, _ shell: ShellState) {
         self.store = store
@@ -356,7 +360,7 @@ final class OverviewCard: Pane {
             line.leadingAnchor.constraint(equalTo: leadingAnchor), line.trailingAnchor.constraint(equalTo: trailingAnchor),
             line.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+        followPointer()
         aperture.onJumpToLine = { [weak self] in self?.show(.jump($0)) }
         aperture.onFilterKind = { [weak self] in self?.show(.filter($0)) }
         forkName.onEscape = { [weak self] in
@@ -368,22 +372,28 @@ final class OverviewCard: Pane {
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        isLit = false
+    }
+
     /// Opens the record of the computer, live, at a line or on one kind of line.
     private func show(_ action: PendingRecordAction) {
-        guard let id = lane?.computerId else { return }
+        guard let id = lane?.computerId, isDrawnNow else { return }
         shell.requestRecordNavigation(computer: id, action: action)
         store.openComputer(id)
         store.selectLens(.record, computer: id)
     }
 
     override func update() {
+        drawnIn = store.projection?.history
         guard let lane else { return }
-        let row = lane.computerId.flatMap { id in store.projection?.computer(id) }, history = store.projection?.history
+        let row = lane.computerId.flatMap { id in store.projection?.computer(id) }, history = drawnIn
         name.text = lane.name
         name.paint = lane.isGhost ? .ink2 : lane.state == .stopped ? .ink3 : .ink
         spinner.isHidden = row != nil
         aperture.isHidden = row == nil
-        more.isHidden = row == nil
+        more.setShown(row != nil)
         // The image of a new computer is downloaded and unpacked first.
         let base = lane.state == .settingUp && lane.parentComputerId == nil ? store.baseImageStatus?.compactSubtitle : nil
         detail.text = base ?? lane.ghostSubtitle ?? (lane.state == .settingUp ? DesignCopy.StateWord.settingUp : "")
@@ -396,7 +406,7 @@ final class OverviewCard: Pane {
         let state = detail.isHidden ? lane.state.workbenchWord(lane.pauseCause) : detail.text
         face.setAccessibilityLabel(([lane.name, state] + marks.map(\.text)).joined(separator: ", "))
         face.setAccessibilityHelp(row == nil ? nil : "Opens the computer live")
-        face.onPress = { [store] in if let row { store.openComputer(row.id) } }
+        face.onPress = { [weak self] in if let self, let row, isDrawnNow { store.openComputer(row.id) } }
         offers = row.map { actions(on: $0, history) } ?? []
         more.setAccessibilityLabel("Actions for \(lane.name)")
         more.onPress = { [weak self] in
@@ -461,7 +471,8 @@ final class OverviewCard: Pane {
         ) { [weak self] in
             self?.fork.set(last?.id, in: history)
             self?.updateConstraintsForSubtreeIfNeeded()
-            self?.forkName.focus()
+            // One offered in another history asks for no name.
+            if self?.forkForm.isHidden == false { self?.forkName.focus() }
         })
         return items
     }
@@ -484,7 +495,7 @@ final class OverviewCard: Pane {
     private func ask(forkOf row: ComputerRow?, _ history: String?) {
         let from = fork.value(in: history)
         words.isHidden = from != nil
-        forkForm.isHidden = from == nil
+        forkForm.setShown(from != nil)
         guard let row, let from else {
             forkName.text = ""
             return forkName.onSubmit = nil
@@ -517,7 +528,7 @@ final class OverviewDivider: Pane {
         super.init(background: .e1)
         frame.size = NSSize(width: 960, height: OverviewSplit.dividerHeight)
         pin(line, y: 3)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+        followPointer()
         toolTip = "Drag to resize · double-click to fold"
         setAccessibilityElement(true)
         setAccessibilityRole(.splitter)
@@ -526,6 +537,10 @@ final class OverviewDivider: Pane {
 
     override func mouseEntered(with event: NSEvent) { line.background = .ink3 }
     override func mouseExited(with event: NSEvent) { line.background = .line2 }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        line.background = .line2
+    }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
     override var mouseDownCanMoveWindow: Bool { false }
 

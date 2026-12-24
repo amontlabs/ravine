@@ -31,7 +31,7 @@ private final class Shell {
         init(_ name: String) {
             self.name = name
             super.init(frame: .zero)
-            field.pinShell(in: self, insets: NSEdgeInsets(top: 60, left: 20, bottom: 60, right: 20))
+            pin(field, x: 20, y: 60)
         }
 
         required init?(coder: NSCoder) { nil }
@@ -92,8 +92,8 @@ private final class Shell {
         views(NSTextField.self, in: view).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue).joined(separator: " ")
     }
 
-    func button(_ words: String, in view: NSView? = nil) -> ShellButton? {
-        views(ShellButton.self, in: view).first { $0.accessibilityLabel() == words && !$0.isHiddenOrHasHiddenAncestor }
+    func button(_ words: String, in view: NSView? = nil) -> Pressable? {
+        views(Pressable.self, in: view).first { $0.accessibilityLabel() == words && !$0.isHiddenOrHasHiddenAncestor }
     }
 
     /// The view a click at `point` of `view` is sent to.
@@ -183,11 +183,12 @@ private final class Shell {
         #expect(s.topBar.accessibilityIdentifier() == "ravine.topBar")
 
         func shown() -> [String] { s.topBar.controls.filter { !$0.isHidden }.map { $0.accessibilityIdentifier() } }
+        func place(_ control: NSView) -> NSRect { control.convert(control.bounds, to: s.topBar) }
         func checkClicks() {
             var last: CGFloat = 0
-            for control in s.topBar.controls.filter({ !$0.isHidden }).sorted(by: { $0.frame.minX < $1.frame.minX }) {
-                #expect(control.frame.minX >= last, "\(control.accessibilityIdentifier()) covers the one before it")
-                last = control.frame.maxX
+            for control in s.topBar.controls.filter({ !$0.isHidden }).sorted(by: { place($0).minX < place($1).minX }) {
+                #expect(place(control).minX >= last, "\(control.accessibilityIdentifier()) covers the one before it")
+                last = place(control).maxX
                 for x in [2, control.bounds.midX, control.bounds.maxX - 2] {
                     #expect(s.hit(control, at: NSPoint(x: x, y: control.bounds.midY)) === control, "\(control.accessibilityIdentifier())")
                 }
@@ -206,7 +207,7 @@ private final class Shell {
         checkClicks()
 
         // Between two controls is the bar, which a drag moves the window by.
-        let gap = NSPoint(x: (s.topBar.ssh.frame.maxX + s.topBar.jumpTo.frame.minX) / 2, y: 20)
+        let gap = NSPoint(x: (place(s.topBar.ssh).maxX + place(s.topBar.jumpTo).minX) / 2, y: 20)
         #expect(s.hit(s.topBar, at: gap) === s.topBar)
         await s.close()
     }
@@ -219,24 +220,24 @@ private final class Shell {
             let light = try #require(s.window.standardWindowButton(button))
             let frame = s.topBar.convert(light.bounds, from: light)
             #expect(frame.midY == 20)
-            #expect(frame.maxX < s.topBar.overview.frame.minX)
+            #expect(frame.maxX < s.topBar.overview.convert(NSPoint.zero, to: s.topBar).x)
         }
         await s.close()
     }
 
     @Test func theTopBarOpensWhatItsControlsName() async throws {
         let s = try await Shell(computers: ["api"])
-        s.topBar.newComputer.performClick(nil)
+        s.topBar.newComputer.onPress?()
         #expect(s.shell.panel == .newComputer)
-        s.topBar.jumpTo.performClick(nil)
+        s.topBar.jumpTo.onPress?()
         #expect(s.shell.panel == .jumpTo)
         s.shell.close()
-        s.topBar.secrets.performClick(nil)
+        s.topBar.secrets.onPress?()
         try await s.shows("the secrets") { s.root.dock?.content.isSecrets == true && s.topBar.secrets.isOn }
         s.store.openComputer(s.id("api"))
-        s.topBar.switcher.performClick(nil)
+        s.topBar.switcher.onPress?()
         #expect(s.shell.showsSwitcher)
-        s.topBar.overview.performClick(nil)
+        s.topBar.overview.onPress?()
         #expect(s.shell.overlay == .none && s.store.activeView == .overview)
         await s.close()
     }
@@ -301,7 +302,7 @@ private final class Shell {
 
     @Test func aHeldKeyMovesAndTypesButActsOnce() async throws {
         let s = try await Shell()
-        let keys = AppKitKeyboardFocusTracker.shared
+        let keys = KeyboardFocusTracker.shared
         func passes(_ code: UInt16, _ typed: String, _ modifiers: NSEvent.ModifierFlags = [], repeats: Bool = true) -> Bool {
             keys.passes(KeyRepeat.Press(s.key(code, typed, modifiers, repeats: repeats)), in: s.window)
         }
@@ -319,6 +320,14 @@ private final class Shell {
     }
 
     // MARK: The window
+
+    /// Without it macOS 15 tracks nothing a view reads, and no view would draw what changed.
+    @Test func theAppAsksForObservationTracking() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Info.plist")
+        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any]
+        #expect(plist?["NSObservationTrackingEnabled"] as? Bool == true)
+    }
 
     @Test func aClosedWindowHoldsNothingAndOpensAgainAsItWas() async throws {
         let s = try await Shell(computers: ["api"])
@@ -380,13 +389,13 @@ private final class Shell {
         try await s.shows("the strip") { s.text(in: s.root).contains("Record damaged at line 9") }
         #expect(HealthRow.rows(s.model).map(\.tone) == [.bad])
         s.store.selectLens(.traffic, computer: id)
-        s.button("Show")?.performClick(nil)
+        s.button("Show")?.onPress?()
         #expect(s.store.lens(of: id) == .record)
         #expect(s.shell.consumeRecordNavigation(for: id)?.action == .jump(9))
 
         s.engine.pauseForDisk(id, .diskFull)
         try await s.shows("why it is paused") { s.text(in: s.root).contains("api was paused: this Mac's disk was full.") }
-        s.views(ShellButton.self, in: s.views(HealthStrip.self)[0]).first { $0.accessibilityLabel() == "Resume" }?.performClick(nil)
+        s.views(Pressable.self, in: s.views(HealthStrip.self)[0]).first { $0.accessibilityLabel() == "Resume" }?.onPress?()
         #expect(s.store.actions[.computer(id)]?.kind == .resume)
 
         s.engine.crash()
@@ -402,9 +411,9 @@ private final class Shell {
         _ = s.engine.holdRequest(id, host: "registry.npmjs.org", path: "/left-pad")
         let strip = try #require(s.views(WaitingStrip.self).first)
         try await s.shows("both") {
-            s.button("Deny", in: strip) != nil && s.views(ShellButton.self, in: strip).contains { $0.accessibilityIdentifier() == "ask.1.deny" }
+            s.button("Deny", in: strip) != nil && s.views(Pressable.self, in: strip).contains { $0.accessibilityIdentifier() == "ask.1.deny" }
         }
-        func deny() -> ShellButton { s.views(ShellButton.self, in: strip).first { $0.accessibilityIdentifier() == "ask.1.deny" }! }
+        func deny() -> Pressable { s.views(Pressable.self, in: strip).first { $0.accessibilityIdentifier() == "ask.1.deny" }! }
         #expect(s.text(in: strip).contains("registry.npmjs.org"))
         #expect(s.hit(deny())?.isDescendant(of: deny()) != true, "it has only just come")
         try await s.shows("a click taken") { s.hit(deny()) === deny() }
@@ -415,7 +424,7 @@ private final class Shell {
         try await s.shows("the row moved") { deny().convert(NSPoint.zero, to: s.root).y < before }
         #expect(s.hit(deny())?.isDescendant(of: deny()) != true)
         // The keyboard and VoiceOver do not wait.
-        deny().performClick(nil)
+        deny().onPress?()
         #expect(s.store.actions[.askLine(computer: id, line: 1)]?.kind == .answerAsk)
         await s.close()
     }
@@ -426,7 +435,7 @@ private final class Shell {
         let strip = try #require(s.views(WaitingStrip.self).first)
         try await s.shows("three and the rest") { s.button("2 more waiting", in: strip) != nil }
         #expect(s.views(StandingControls.self, in: strip).count == 3)
-        s.button("2 more waiting", in: strip)?.performClick(nil)
+        s.button("2 more waiting", in: strip)?.onPress?()
         try await s.shows("all") { s.views(StandingControls.self, in: strip).count == 5 && s.button("Show fewer", in: strip) != nil }
         #expect(strip.frame.height <= (s.root.bounds.height / 3).rounded() + 28)
         await s.close()
@@ -445,8 +454,8 @@ private final class Shell {
         #expect(s.hit(toasts, at: NSPoint(x: 3, y: 3))?.isDescendant(of: toasts) == false, "beside it is the stage")
         let close = try #require(s.button("Close", in: toasts))
         #expect(s.hit(close) === close)
-        close.performClick(nil)
-        try await s.shows("no notice") { s.views(ShellPlate.self, in: toasts).isEmpty }
+        close.onPress?()
+        try await s.shows("no notice") { s.views(NoticeCard.self, in: toasts).isEmpty }
         await s.close()
     }
 
@@ -459,9 +468,9 @@ private final class Shell {
         let list = try #require(s.views(Switcher.self).first)
         #expect(s.root.overlay.plate?.accessibilityIdentifier() == "ravine.switcher.list")
         #expect(s.window.firstResponder === list)
-        try await s.shows("the held request") { s.views(ShellButton.self, in: list).first?.accessibilityLabel()?.hasPrefix("db") == true }
-        #expect(s.views(ShellButton.self, in: list).map { $0.accessibilityLabel()!.prefix(3) } == ["db,", "api", "web", "New"])
-        #expect(s.views(ShellButton.self, in: list)[0].accessibilityLabel()?.contains("1 held request") == true)
+        try await s.shows("the held request") { s.views(Pressable.self, in: list).first?.accessibilityLabel()?.hasPrefix("db") == true }
+        #expect(s.views(Pressable.self, in: list).map { $0.accessibilityLabel()!.prefix(3) } == ["db,", "api", "web", "New"])
+        #expect(s.views(Pressable.self, in: list)[0].accessibilityLabel()?.contains("1 held request") == true)
         #expect(s.root.overlay.plate!.frame.minX == s.topBar.switcher.frame.minX)
 
         #expect(list.cursor == .computer(s.id("api")))
@@ -482,10 +491,10 @@ private final class Shell {
         let sidebar = try #require(s.views(HostSidebar.self).first)
         #expect(!sidebar.isHidden && sidebar.accessibilityIdentifier() == "ravine.hosts.sidebar")
         #expect(s.root.stage?.superview?.frame.minX == 208)
-        let manage = try #require(s.views(ShellButton.self, in: sidebar).first { $0.accessibilityIdentifier() == "ravine.hosts.sidebar.manage" })
-        manage.performClick(nil)
+        let manage = try #require(s.views(Pressable.self, in: sidebar).first { $0.accessibilityIdentifier() == "ravine.hosts.sidebar.manage" })
+        manage.onPress?()
         #expect(s.shell.panel == .hosts)
-        s.views(ShellButton.self, in: sidebar).first { $0.accessibilityLabel()?.hasPrefix("devbox") == true }?.performClick(nil)
+        s.views(Pressable.self, in: sidebar).first { $0.accessibilityLabel()?.hasPrefix("devbox") == true }?.onPress?()
         #expect(s.model.host == .remote("devbox"))
         await s.close()
     }

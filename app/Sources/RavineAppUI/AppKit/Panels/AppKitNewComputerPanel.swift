@@ -26,17 +26,20 @@ final class AppKitNewComputerPanel: PanelPane {
         var mode = NetworkMode.limited
         var source = ComputerSource.blank
         var mine: Submission?
-        var asked: (name: String, history: String?)?
+        /// What was sent last, where and in which history: what comes of it is looked for there alone.
+        var asked: Asked?
         /// The computer a set-up with a copy-in made, while its start and its copy run.
         var chain: UInt64?
 
         init(host: HostID) { self.host = host }
+
+        struct Asked { let host: HostID, name: String, history: String? }
     }
 
     let draft: Draft
     let name = OpticalField("name", id: ID.panelNewComputerNameField, label: "Name", face: .mono)
-    let hosts = PanelPicker<HostID>(label: "Server", id: ID.panelNewComputerHostPicker)
-    let source = PanelPicker<ComputerSource>(label: "Starts from", id: ID.panelNewComputerSource, placeholder: ComputerSource.blankTitle)
+    let hosts = OpticalPicker("", label: "Server", id: ID.panelNewComputerHostPicker)
+    let source = OpticalPicker(ComputerSource.blankTitle, label: "Starts from", id: ID.panelNewComputerSource)
     let network = OpticalSegments<NetworkMode>([.closed, .limited, .open], active: .limited, label: "Network", title: \.title)
     let copyIn = ImportSourceForm(ids: .newComputer)
     let cancel = OpticalButton("Cancel", id: ID.panelNewComputerCancel)
@@ -62,26 +65,17 @@ final class AppKitNewComputerPanel: PanelPane {
         let formBox = Pane()
         formBox.pin(form, x: 14, y: 14)
         saidBox.pin(said, x: 14, y: 8)
-        pin(Stack.column([header, OpticalDivider(), PanelScroll(formBox), saidBox, footer], spacing: 0))
-        copyIn.setAccessibilityElement(true)
-        copyIn.setAccessibilityRole(.group)
-        copyIn.setAccessibilityIdentifier(ID.panelNewComputerCopyIn)
+        pin(Stack.column([header, OpticalDivider(), OpticalScroll(formBox), saidBox, footer], spacing: 0))
+        copyIn.setGroup(ID.panelNewComputerCopyIn)
 
         header.close.onPress = { [weak self] in self?.close() }
         cancel.onPress = { [weak self] in self?.close() }
-        hosts.onPick = { [weak self] in self?.draft.host = $0 }
         name.onChange = { [weak self] in
             self?.draft.name = $0
             self?.formChanged()
         }
         network.onSelect = { [weak self] in
             self?.draft.mode = $0
-            self?.formChanged()
-        }
-        source.onPick = { [weak self] in
-            // A computer made from a recipe takes no copy-in: one chosen before is let go.
-            if $0.recipeName != nil { self?.copyIn.choice = ImportChoice() }
-            self?.draft.source = $0
             self?.formChanged()
         }
         copyIn.onChange = { [weak self] _ in
@@ -98,6 +92,13 @@ final class AppKitNewComputerPanel: PanelPane {
         run.reset()
     }
 
+    private func start(from source: ComputerSource) {
+        // A computer made from a recipe takes no copy-in: one chosen before is let go.
+        if source.recipeName != nil { copyIn.choice = ImportChoice() }
+        draft.source = source
+        formChanged()
+    }
+
     // MARK: What the form says
 
     /// The server picked, or the one the window shows once that one is taken off the list.
@@ -109,15 +110,21 @@ final class AppKitNewComputerPanel: PanelPane {
     private var pickedRecipe: RecipeEntry? { draft.source.recipeName.flatMap { name in recipes.first { $0.name == name } } }
     private var copyInProblem: String? { copyIn.choice.destProblem.map(ImportWording.destProblem) }
 
+    /// What was sent, while the server and the history it was sent to are those shown: in another the same
+    /// numbers and names are of other computers.
+    private var asked: Draft.Asked? {
+        draft.asked.flatMap { $0.host == host && store.projection?.history == $0.history ? $0 : nil }
+    }
+
     /// The computer a recipe run made, once the server's state shows it.
     private var recipeMade: UInt64? {
-        guard case .made(let name) = run.phase else { return nil }
+        guard asked != nil, case .made(let name) = run.phase else { return nil }
         return store.projection?.computers.first { $0.name == name }?.id
     }
 
     /// A recipe run under way, or done with its computer not shown by the server yet.
     private var recipeBusy: Bool {
-        if case .made = run.phase { return recipeMade == nil }
+        if case .made = run.phase { return asked != nil && recipeMade == nil }
         return run.isRunning
     }
 
@@ -126,7 +133,7 @@ final class AppKitNewComputerPanel: PanelPane {
 
     /// Where the set-up's copy-in is, once the set-up made its computer.
     private var chainPhase: CopyInPhase? {
-        draft.chain.map { CopyInPhase.of(computer: $0, in: store.projection, imports: store.importsByComputer) }
+        asked == nil ? nil : draft.chain.map { CopyInPhase.of(computer: $0, in: store.projection, imports: store.importsByComputer) }
     }
 
     /// The one-time set-up of the base Linux image, while this dialog waits on it.
@@ -138,14 +145,16 @@ final class AppKitNewComputerPanel: PanelPane {
     override func update() {
         let store = store, host = host, busy = isBusy, taken = isTaken, recipe = pickedRecipe, sent = store.sent(draft.mine)
         let choices = model.fleet.newComputerHosts, base = baseImage, live = store.connectionState.isLive
-        // The set-up is sent in the history the form was written in.
+        // The set-up is sent to the server and in the history the form was written for.
         let history = store.projection?.history
 
         var blocks: [PanelBlock] = []
         func section(_ title: String) { blocks.append(.section(title, isFirst: blocks.isEmpty)) }
         if choices.count > 1 {
             section("Server")
-            hosts.show(choices.map { .init(value: $0, title: $0.displayName) }, selected: host)
+            hosts.show(choices.map { choice in
+                .init(id: choice.displayName, title: choice.displayName, isChecked: choice == host) { [draft] in draft.host = choice }
+            })
             hosts.isEnabled = !busy
             blocks.append(.kept("hosts", hosts))
         }
@@ -154,10 +163,14 @@ final class AppKitNewComputerPanel: PanelPane {
         blocks.append(.kept("name", name))
         if !recipes.isEmpty || !older.isEmpty {
             section("Starts from")
-            var sources = [PanelPicker<ComputerSource>.Option(value: .blank, title: ComputerSource.blankTitle)]
-            sources += recipes.map { .init(value: .recipe($0.name), title: $0.name, detail: $0.system) }
-            sources += older.map { .init(value: .recipe($0), title: $0, detail: "from an earlier Ravine", isEnabled: false) }
-            source.show(sources, selected: draft.source)
+            func item(_ id: String, _ title: String, _ from: ComputerSource, detail: String? = nil, isEnabled: Bool = true) -> MenuSurface.Item {
+                .init(id: id, title: title, detail: detail, isChecked: draft.source == from, isEnabled: isEnabled) { [weak self] in
+                    self?.start(from: from)
+                }
+            }
+            source.show([item("source.blank", ComputerSource.blankTitle, .blank)]
+                + recipes.map { item("source.\($0.name)", $0.name, .recipe($0.name), detail: $0.system) }
+                + older.map { item("older.\($0)", $0, .recipe($0), detail: "from an earlier Ravine", isEnabled: false) })
             source.isEnabled = !busy
             blocks.append(.kept("source", source))
             if let recipe { blocks.append(Self.summary(recipe)) }
@@ -199,7 +212,7 @@ final class AppKitNewComputerPanel: PanelPane {
             says = [.text(store.connectionState.userMessage)]
         }
         said.show(says)
-        saidBox.isHidden = says.isEmpty
+        saidBox.setShown(!says.isEmpty)
 
         var foot: [PanelBlock] = []
         if let phase = chainPhase, let text = phase.progressText {
@@ -210,14 +223,12 @@ final class AppKitNewComputerPanel: PanelPane {
                 return row
             })
         } else if busy, sent?.text == nil, base == nil {
-            foot.append(PanelBlock("busy") {
-                Stack.row([Spinner(size: 11), OpticalLabel(UserAction.Kind.setUpComputer.progressText, .ink2, size: Plex.Size.small)], spacing: 6)
-            })
+            foot.append(.busy(UserAction.Kind.setUpComputer.progressText))
         }
         footer.row.show(foot + [.gap, .kept("cancel", cancel), .kept("create", create)])
         create.isBusy = busy && base == nil
         create.isEnabled = create.isBusy || !(busy || trimmedName.isEmpty || !live || copyInProblem != nil)
-        create.onPress = { [weak self] in self?.send(history: history) }
+        create.onPress = { [weak self] in self?.send(to: host, history: history) }
         name.onSubmit = create.onPress
     }
 
@@ -227,17 +238,13 @@ final class AppKitNewComputerPanel: PanelPane {
             let rows = recipe.summary.map { row -> NSView in
                 let key = OpticalLabel(row.title, .ink3, size: Plex.Size.small)
                 key.fix(width: 104)
-                let value = OpticalLabel(row.text, row.values.isEmpty ? .ink3 : .ink, face: .mono, size: Plex.Size.caption, lines: 0)
-                value.setContentHuggingPriority(.init(200), for: .horizontal)
-                let line = Stack.row([key, value])
+                let value = OpticalLabel(row.text, row.values.isEmpty ? .ink3 : .ink, face: .mono, size: Plex.Size.caption, lines: 0).spreading()
+                let line = Stack.filled([key, value], spacing: 8)
                 line.alignment = .firstBaseline
                 return line
             }
-            let box = BoxPane()
-            box.pin(Stack.column(rows, spacing: 5), x: 10, y: 10)
-            box.setAccessibilityElement(true)
-            box.setAccessibilityRole(.group)
-            box.setAccessibilityIdentifier(ID.panelNewComputerRecipeSummary)
+            let box = Pane(Stack.column(rows, spacing: 5), on: .edged(.e2, .line), x: 10, y: 10)
+            box.setGroup(ID.panelNewComputerRecipeSummary)
             return box
         }
     }
@@ -252,24 +259,26 @@ final class AppKitNewComputerPanel: PanelPane {
 
     override func follow() -> [Task<Void, Never>] {
         [
-            followShell { [weak self] in self.map { $0.store.sent($0.draft.mine)?.isDone == true } ?? false } _: { [weak self] _, done in
+            followValue { [weak self] in self.map { $0.store.sent($0.draft.mine)?.isDone == true } ?? false } _: { [weak self] _, done in
                 if done { self?.openMade() }
             },
-            followShell { [weak self] in self?.chainPhase } _: { [weak self] _, phase in
+            followValue { [weak self] in self?.chainPhase } _: { [weak self] _, phase in
                 if phase?.isOver == true { self?.openChainComputer() }
             },
             // Dropped before its copy ended: nothing is left to open.
-            followShell { [weak self] in self.flatMap { panel in panel.draft.chain.map { panel.store.projection?.computer($0) == nil } } ?? false } _: {
+            followValue { [weak self] in self.flatMap { panel in panel.draft.chain.map { panel.store.projection?.computer($0) == nil } } ?? false } _: {
                 [weak self] _, gone in if gone { self?.close() }
             },
-            followShell { [weak self] in self?.recipeMade } _: { [weak self] _, made in
+            followValue { [weak self] in self?.recipeMade } _: { [weak self] _, made in
                 guard let self, let made else { return }
                 let host = self.host
                 self.close()
                 self.model.fleet.open(FleetComputerRef(host: host, computer: made))
             },
-            followShell { [weak self] in self?.host } _: { [weak self] before, host in
+            followValue { [weak self] in self?.host } _: { [weak self] before, host in
                 guard let self, before != nil, let host else { return }
+                // What was sent to the other server goes on there: the dialog waits on nothing here.
+                (self.draft.chain, self.draft.asked, self.draft.mine) = (nil, nil, nil)
                 if !NewComputerPanel.takesCopyIn(on: host) { self.copyIn.choice = ImportChoice() }
                 self.formChanged()
             },
@@ -283,10 +292,10 @@ final class AppKitNewComputerPanel: PanelPane {
         model.shell.close(.newComputer)
     }
 
-    private func send(history: String?) {
+    private func send(to pinned: HostID, history: String?) {
         let name = trimmedName, store = store
-        guard !isBusy, !name.isEmpty, copyInProblem == nil else { return }
-        draft.asked = (name, history)
+        guard host == pinned, !isBusy, !name.isEmpty, copyInProblem == nil else { return }
+        draft.asked = Draft.Asked(host: pinned, name: name, history: history)
         if let recipe = pickedRecipe {
             draft.mine = nil
             model.fleet.makeFromRecipe(run, computer: name, mode: draft.mode, recipe: recipe.name, host: host, service: service)
@@ -301,9 +310,9 @@ final class AppKitNewComputerPanel: PanelPane {
     /// The set-up is done. With a copy-in, the dialog stays through the start and the copy.
     private func openMade() {
         let store = store, host = host
-        guard case .started(let id)? = draft.mine, case .ended(let ended)? = store.actions[id], case .done(let accepted) = ended.end
+        guard let asked, case .started(let id)? = draft.mine, case .ended(let ended)? = store.actions[id], case .done(let accepted) = ended.end
         else { return }
-        let made = draft.asked.flatMap { NewComputerPanel.computerToOpen(after: accepted, name: $0.name, askedIn: $0.history, store: store) }
+        let made = NewComputerPanel.computerToOpen(after: accepted, name: asked.name, askedIn: asked.history, store: store)
         if copyIn.choice.source != nil, let made {
             draft.chain = made
             if CopyInPhase.of(computer: made, in: store.projection, imports: store.importsByComputer).isOver { openChainComputer() }
@@ -315,7 +324,7 @@ final class AppKitNewComputerPanel: PanelPane {
 
     /// The copy-in ended, placed or not: the computer opens, and its screen shows the result.
     private func openChainComputer() {
-        guard let made = draft.chain else { return }
+        guard asked != nil, let made = draft.chain else { return }
         let store = store, host = host
         close()
         if store.projection?.computer(made) != nil { model.fleet.open(FleetComputerRef(host: host, computer: made)) }
@@ -324,7 +333,7 @@ final class AppKitNewComputerPanel: PanelPane {
 
 /// The one-time set-up of the base Linux image, while a set-up waits on it: its step, how far it is,
 /// and what it is for.
-final class BaseImageCard: BoxPane {
+final class BaseImageCard: Pane {
     private let title = OpticalLabel(size: Plex.Size.small, weight: .medium)
     private let detail = OpticalLabel("", .ink2, face: .mono, size: Plex.Size.caption)
     private let caption = OpticalLabel("", .ink3, size: Plex.Size.caption, lines: 2)
@@ -332,11 +341,9 @@ final class BaseImageCard: BoxPane {
 
     init() {
         super.init()
-        let head = Stack.row([Spinner(size: 11, .clay), title, panelGap(), detail], spacing: 7)
-        pin(Stack.column([head, bar, caption], spacing: 7), x: 10, y: 10)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        setAccessibilityIdentifier(RavineAccessibilityID.panelNewComputerProgress)
+        pin(PlateView(.edged(.e2, .line)))
+        pin(Stack.column([Stack.bar([Spinner(size: 11, .clay), title], [detail], spacing: 7), bar, caption], spacing: 7), x: 10, y: 10)
+        setGroup(RavineAccessibilityID.panelNewComputerProgress)
     }
 
     func show(_ status: BaseImageStatus) {

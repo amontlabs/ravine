@@ -36,7 +36,7 @@ final class WorkspaceView: FollowingPane {
     /// What the width was when everything was last read.
     private var isNarrow = false, isNarrowDock = false
 
-    /// The inspector stands beside the bar and not under it, so `LensView` never shows its own.
+    /// The inspector stands beside the bar and not under it.
     private var inspector: Inspector { lensView.inspector }
     var lenses: [WorkspaceLens] { [record, diff, network, traffic] }
     var lens: WorkspaceLens { lenses.first { $0.kind == store.lens(of: computer) } ?? record }
@@ -60,7 +60,7 @@ final class WorkspaceView: FollowingPane {
         bar.onLens = { store.selectLens($0, computer: computer) }
         bar.onInspector = { [weak self] in self?.toggleInspector() }
         bar.onPin = { [weak self] in self?.toggleReceipt() }
-        bar.onNewest = { [weak self] in 
+        bar.onNewest = { [weak self] in
             self?.lensView.table?.scrollToNewest(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         }
         bar.onRows = { [weak self] in self?.enterRows() }
@@ -70,7 +70,7 @@ final class WorkspaceView: FollowingPane {
             self?.pick($0)
             self?.setInspector(true)
         }
-        lensView.onOpenElsewhere = { [weak self] in self?.open($0) }
+        lensView.onOpen = { [weak self] in self?.open($0) }
         inspector.onClose = { [weak self] in self?.setInspector(false) }
     }
 
@@ -98,7 +98,7 @@ final class WorkspaceView: FollowingPane {
         let span = spans.resolve(store: store, computerId: computer, scope: scope)
         let scene = WorkspaceScene(
             computer: row, history: history, host: host, scope: scope, span: span,
-            damage: RecordDamage(store, computers: span.window.ancestors.map(\.computer) + [computer]))
+            damage: RecordDamage(store, of: computer))
         lens.read(scene)
         showRows(lens)
         showBar(scene, lens)
@@ -112,16 +112,20 @@ final class WorkspaceView: FollowingPane {
             line.show(status)
         }
         importLine?.setShown(status != nil)
-        for view in [spine, bar, lensView, over] { view.isHidden = false }
+        for view in [spine, bar, lensView, over] { view.setShown(true) }
         needsLayout = true
     }
 
-    /// The state is not read yet, or the computer was dropped.
+    /// The state is not read yet, or the computer was dropped: nothing of it can be seen or have the keyboard.
     private func showGone() {
-        for view in [spine, bar, lensView, over, importLine as NSView?].compactMap({ $0 }) { view.isHidden = true }
+        while spine.closePopovers() {}
+        for view in [spine, bar, lensView, over, importLine] as [NSView?] { view?.setShown(false) }
+        // It comes back with the lens: `update()` puts in the one the lens has.
+        head?.leaveShell()
+        head = nil
         inspector.leaveShell()
         blank.show(store.projection == nil ? LensBlank("Reading Ravine's state.", isReading: true) : LensBlank("This computer no longer exists."))
-        blank.isHidden = false
+        blank.setShown(true)
         needsLayout = true
     }
 
@@ -132,11 +136,11 @@ final class WorkspaceView: FollowingPane {
             shown = lens
             follow(lens)
         }
-        lensView.show(lens, label: lens.kind.title, identifier: "ravine.workspace.\(lens.kind.rawValue)")
-        guard let table = lensView.table else { return }
+        let table = lensView.show(lens, label: lens.kind.title, identifier: "ravine.workspace.\(lens.kind.rawValue)")
         table.onNewAbove = { [weak bar] in bar?.arrived($0) }
         table.onNearOldest = { [weak record] in if lens === record { record?.reachOlder() } }
-        table.show(lens.rows)
+        // Rows that arrive while the window is resized wait for the end of it: a frame only moves what shows.
+        if !inLiveResize { table.show(lens.rows) }
         bar.arrived(table.newAbove)
         let wanted = lens.selected
         // Rows held back while the person scrolls do not have the row yet: it is selected once they do.
@@ -153,7 +157,7 @@ final class WorkspaceView: FollowingPane {
                 inspector.layer?.appear(
                     from: CATransform3DMakeTranslation(Inspector.width, 0, 0), seconds: DesignTokens.Motion.selectSeconds)
             }
-            inspector.show(lens.subject.map(lens.inspect) ?? [], empty: lens.nothingPicked)
+            if !inLiveResize { inspector.show(lens.subject.map(lens.inspect) ?? [], empty: lens.nothingPicked) }
         } else if inspector.superview === self {
             // The keyboard goes back to the list, never to a view that is gone.
             let hadKeys = (window?.firstResponder as? NSView)?.isDescendant(of: inspector) == true
@@ -174,7 +178,8 @@ final class WorkspaceView: FollowingPane {
         }
         let receipt: ReceiptSpan? = if case .receipt(let span) = scene.scope { span } else { nil }
         bar.show(LensBar.Shown(
-            lens: lens.kind, counts: all, whole: scene.whole, isDamaged: store.feed(computer).verifyFailure?.couldNotCheck == false,
+            lens: lens.kind, counts: all, whole: scene.whole,
+            isDamaged: store.feed(computer).verifyFailure?.couldNotCheck == false || store.damagedAncestor(of: computer) != nil,
             reports: RecordLens.reports(scene, store), pinned: receipt, canPin: nextReceipt != nil, hasInspector: showsInspector,
             isNarrow: isNarrow))
     }
@@ -183,7 +188,7 @@ final class WorkspaceView: FollowingPane {
         over.sync(said, make: RemarkRow.init, update: { $0.show($1) })
         remarks = over.arrangedSubviews.compactMap { $0 as? RemarkRow }
         if let nothing { blank.show(nothing) }
-        blank.isHidden = nothing == nil
+        blank.setShown(nothing != nil)
         if head !== shown?.head {
             head?.leaveShell()
             head = shown?.head
@@ -199,6 +204,11 @@ final class WorkspaceView: FollowingPane {
         if (size.width < Metrics.narrowBreakpoint) != isNarrow || shell.isNarrowDock != isNarrowDock { needsUpdateConstraints = true }
     }
 
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        needsUpdateConstraints = true
+    }
+
     override func layout() {
         super.layout()
         let room = max(0, bounds.width - safeAreaInsets.right)
@@ -212,7 +222,7 @@ final class WorkspaceView: FollowingPane {
         inspector.frame = NSRect(x: list, y: y, width: Inspector.width, height: max(0, bounds.height - y))
         bar.frame = NSRect(x: 0, y: y, width: list, height: Metrics.lensbarHeight)
         y = bar.frame.maxY
-        for view in [over, head].compactMap({ $0 }) {
+        for case let view? in [over, head] where !view.isHidden {
             view.setFrameSize(NSSize(width: list, height: view.frame.height))
             let height = view.fittingSize.height
             view.frame = NSRect(x: 0, y: y, width: list, height: height)
@@ -248,7 +258,8 @@ final class WorkspaceView: FollowingPane {
         }
     }
 
-    /// Goes where a link of the inspector, or a row over the files, leads.
+    /// Goes where a link of the inspector, or a row over the files, leads. A line is asked for of the Record,
+    /// which opens the run it is folded in.
     private func open(_ id: RowID) {
         if let line: RecordLineID = id.value() {
             let of: UInt64? = if case .computer(let id) = line.scope { id } else { nil }
@@ -302,7 +313,7 @@ final class WorkspaceView: FollowingPane {
         if !store.scope(of: computer).isLive {
             store.returnToLive(computer: computer)
         } else if let nextReceipt {
-            store.openReceipt(computer: computer, span: nextReceipt)
+            spine.openReceipt(nextReceipt, in: history)
         }
     }
 
@@ -315,7 +326,7 @@ final class WorkspaceView: FollowingPane {
 
     /// Copies the receipt shown, or opens what it can be exported as. Whether there is one.
     func receipt(_ command: ShellSlots.ReceiptCommand) -> Bool {
-        guard let span = spine.receipt else { return false }
+        guard let span = spine.receipt, store.projection?.history == spine.history else { return false }
         switch command {
         case .copy: spine.copyReceipt(span, spine.history)
         case .export: spine.openExport()
@@ -325,30 +336,33 @@ final class WorkspaceView: FollowingPane {
 
     // MARK: Keys
 
+    /// Something lies over the workspace and has its keys: a panel, a question, or what opened from the spine.
+    private var isCovered: Bool {
+        shell.overlay != .none || shell.pendingConfirmation != nil || spine.hasPopover || window?.isCovered == true
+    }
+
     override func keyDown(with event: NSEvent) {
         if !take(event) { super.keyDown(with: event) }
     }
 
     /// The window asks here for every Command key, and for a key that what has the keyboard left alone.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown, !spine.hasPopover else { return super.performKeyEquivalent(with: event) }
-        let held = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        // Asked before `LensView`, whose own inspector is never shown.
-        if held == .command, event.charactersIgnoringModifiers == "i", !spine.isHidden {
+        guard event.type == .keyDown, !isCovered, !spine.isHidden else { return false }
+        if event.held == .command, event.charactersIgnoringModifiers == "i" {
             if !event.isARepeat { toggleInspector() }
             return true
         }
         return super.performKeyEquivalent(with: event) || (KeyRepeat.focus(in: window) == .nothing && take(event))
     }
 
+    /// Does what the key does here. Escape is asked for apart (`takeEscape`).
     private func take(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown, !spine.isHidden else { return false }
-        if event.keyCode == Key.escape { return unwind() }
-        guard shell.overlay == .none, shell.pendingConfirmation == nil, !spine.hasPopover else { return false }
         let responder = window?.firstResponder
         let shortcut = LensKeyMonitor.resolve(
             keyCode: event.keyCode, characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
-            isTextFocused: KeyRepeat.focus(in: window) != .nothing, isButtonFocused: responder is Pressable, isTableFocused: responder is RowTableView)
+            isTextFocused: KeyRepeat.focus(in: window) != .nothing, hasPresentation: isCovered, isButtonFocused: responder is Pressable,
+            isTableFocused: responder is RowTableView)
         return shortcut.map(perform) ?? false
     }
 
@@ -378,11 +392,12 @@ final class WorkspaceView: FollowingPane {
 
     /// Closes the topmost thing Escape closes here. What floats over the window, the dock and the receipt are
     /// the window's to close: they come after what is open over the spine, and the dock before a pick.
-    func unwind() -> Bool {
+    override func takeEscape() -> Bool {
+        guard !spine.isHidden, shell.overlay == .none, shell.pendingConfirmation == nil else { return false }
         if spine.closePopovers() { return true }
-        guard lens === record, shell.pendingConfirmation == nil else { return false }
+        guard lens === record else { return false }
         switch RecorderEscapeAction.resolve(
-            overlay: shell.overlay, dockOpen: shell.dock(for: .computer(computer)) != nil, hasSelection: record.selected != nil,
+            overlay: nil, dockOpen: shell.dock(for: .computer(computer)) != nil, hasSelection: showsInspector || record.selected != nil,
             hasSearch: !filter.search.isEmpty) {
         case .shell: return false
         case .clearSelection: if showsInspector { setInspector(false) } else { record.picked = nil }
@@ -400,11 +415,11 @@ final class WorkspaceView: FollowingPane {
 
     override func mounted(_ isMounted: Bool) {
         if let shown { follow(shown) }
-        if !isMounted { record.disk.cancel() }
+        if !isMounted { record.cancel() }
     }
 
     override func follow() -> [Task<Void, Never>] {
-        [readCheckpoints(), readReceipt(), readRecord(), countRecord(), followShell { [shell] in shell.pendingRecordNavigation?.id } _: {
+        [readCheckpoints(), readReceipt(), readRecord(), countRecord(), followValue { [shell] in shell.pendingRecordNavigation?.id } _: {
             [weak self] _, _ in
             guard let self, let asked = shell.consumeRecordNavigation(for: computer) else { return }
             switch asked.action {

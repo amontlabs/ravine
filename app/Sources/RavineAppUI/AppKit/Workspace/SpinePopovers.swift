@@ -7,11 +7,17 @@ import UniformTypeIdentifiers
 // history it was opened in.
 
 extension SpineView {
-    /// Opens a menu under `control`, held down for as long as it is open.
+    /// Opens a menu under `control`, held down for as long as it is open, in the place of whatever was open.
     private func open(_ items: [MenuSurface.Item], under control: NSView, _ label: String, minWidth: CGFloat = 250) {
-        (control as? OpticalButton)?.isOn = true
+        while closePopovers() {}
         openMenu = MenuSurface.open(items, from: control, label: label, minWidth: minWidth) { (control as? OpticalButton)?.isOn = false }
-        if openMenu == nil { (control as? OpticalButton)?.isOn = false }
+        (control as? OpticalButton)?.isOn = openMenu != nil
+    }
+
+    private func open(_ content: NSView, under control: NSView, _ label: String, focus: NSView? = nil) {
+        while closePopovers() {}
+        card = AnchoredCard.open(content, from: control, id: "ravine.spine.card", label: label, focus: focus)
+        card?.onClose = { [weak self] in self?.needsUpdateConstraints = true }
     }
 
     // MARK: The ends of the receipt
@@ -19,13 +25,14 @@ extension SpineView {
     /// The checkpoints the receipt can begin at, by the computer they are of, and those it can end at.
     func openEnds() {
         guard let row, let receipt, let model else { return }
+        let history = history
         let from = model.activeSpan?.from, way = Set(model.way.way(to: receipt.to)), ends = Set(model.way.ends(from: from))
         func item(_ mark: OpticalSpineMark, _ id: String, isOn: Bool, _ span: ReceiptSpan) -> MenuSurface.Item {
             let name = mark.name.flatMap { $0.isEmpty ? nil : $0 } ?? mark.trigger.title.lowercased()
             return .init(
                 id: "\(id).\(mark.id)", title: "#\(mark.id)", detail: "\(name) · \(WorkbenchFormat.moment(ns: mark.createdAtNs, seconds: false))",
                 isChecked: isOn
-            ) { [store, id = self.id] in store.openReceipt(computer: id, span: span) }
+            ) { [weak self] in self?.openReceipt(span, in: history) }
         }
         var items: [MenuSurface.Item] = [.heading("Start · on the way to #\(receipt.to)")]
         for stretch in model.lineage.reversed() {
@@ -134,84 +141,17 @@ extension SpineView {
             self?.card?.close()
             self?.note(forked: name, in: history)
         }
-        card = SpineCard.open(form, from: control, label: "Fork", focus: form.name)
+        open(form, under: control, "Fork", focus: form.name)
     }
 
     private func openSsh(_ row: ComputerRow) {
-        card = SpineCard.open(SshDetails(store, row, fleet, host), from: more, label: "SSH")
+        open(SshDetails(store, row, fleet, host), under: more, "SSH")
     }
 
     private func openImport(_ row: ComputerRow, _ history: String?) {
         let panel = AppKitImportPanel(store: store, computer: row, history: history) { [weak self] in self?.card?.close() }
-        card = SpineCard.open(panel, from: more, label: DesignCopy.Imports.title, focus: panel.form.choose)
+        open(panel, under: more, DesignCopy.Imports.title, focus: panel.form.choose)
     }
-}
-
-/// A card under the control that opened it, as `MenuSurface` is a menu: it lies in the window, a press
-/// outside closes it and reaches nothing else, and Escape gives the keyboard back to what had it.
-final class SpineCard: NSView {
-    private weak var anchor: NSView?
-    private weak var previous: NSResponder?
-    private let card = NSView()
-    /// False from the moment it closes, however long something still holds it.
-    var isOpen: Bool { superview != nil }
-
-    /// Nil when `anchor` is in no window. `focus` has the keyboard first: a field with its text selected.
-    static func open(_ content: NSView, from anchor: NSView, label: String, focus: NSView? = nil) -> SpineCard? {
-        guard let window = anchor.window, let root = window.contentView else { return nil }
-        let card = SpineCard(content, anchor)
-        let editor = window.firstResponder as? NSTextView
-        card.previous = editor?.isFieldEditor == true ? editor?.delegate as? NSView : window.firstResponder
-        card.setGroup("ravine.spine.card", label: label)
-        card.frame = root.bounds
-        root.addSubview(card)
-        card.layoutSubtreeIfNeeded()
-        if let field = focus as? OpticalField { field.focus() } else { window.makeFirstResponder(focus ?? card) }
-        return card
-    }
-
-    private init(_ content: NSView, _ anchor: NSView) {
-        self.anchor = anchor
-        super.init(frame: .zero)
-        autoresizingMask = [.width, .height]
-        card.pin(PlateView(.popover, radius: DesignTokens.Radius.popover))
-        card.pin(content, x: 1, y: 1)
-        content.wantsLayer = true
-        content.layer?.cornerRadius = DesignTokens.Radius.popover - 1
-        addSubview(card)
-    }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-
-    func close() {
-        guard let window else { return }
-        let holds = (window.firstResponder as? NSView)?.isDescendant(of: self) == true
-        removeFromSuperview()
-        guard holds else { return }
-        if !window.makeFirstResponder((previous as? NSView)?.window === window ? previous : nil) { window.takeKeyboardBack() }
-    }
-
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
-    override var mouseDownCanMoveWindow: Bool { false }
-
-    /// The control may move while the card is open, and what the card says may grow.
-    override func layout() {
-        super.layout()
-        guard let anchor, anchor.window === window else { return }
-        let from = convert(anchor.bounds, from: anchor), size = card.fittingSize
-        card.frame = NSRect(
-            x: max(8, min(from.minX, bounds.width - size.width - 8)), y: from.maxY + 4, width: size.width, height: size.height)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if !card.frame.contains(convert(event.locationInWindow, from: nil)) { close() }
-    }
-    override func rightMouseDown(with event: NSEvent) { mouseDown(with: event) }
-    override func scrollWheel(with event: NSEvent) {}
-
-    /// No key goes on to the window while the card is open.
-    override func keyDown(with event: NSEvent) { if event.keyCode == Key.escape { close() } }
 }
 
 /// Names a fork and makes it: from one checkpoint, in the history the form was opened in or not at all.
@@ -227,6 +167,7 @@ final class ForkForm: FollowingPane {
     private let checkpoint: UInt64
     private let history: String?
     private var mine: Submission? { didSet { needsUpdateConstraints = true } }
+    private var made: Task<Void, Never>?
 
     init(_ store: RavineStore, _ computer: ComputerRow, _ checkpoint: UInt64, _ history: String?) {
         (self.store, self.computer, self.checkpoint, self.history) = (store, computer, checkpoint, history)
@@ -249,6 +190,9 @@ final class ForkForm: FollowingPane {
         submit.onPress = { [weak self] in self?.send() }
     }
 
+    isolated deinit { made?.cancel() }
+    override func mounted(_ isMounted: Bool) { if !isMounted { made?.cancel() } }
+
     private var wanted: String { name.text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isBusy: Bool { store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: wanted)] != nil }
     private var canFork: Bool { !wanted.isEmpty && store.projection?.history == history && store.connectionState.isLive && !isBusy }
@@ -258,20 +202,19 @@ final class ForkForm: FollowingPane {
         submit.isBusy = isBusy
         submit.isEnabled = canFork || isBusy
         name.isEnabled = !isBusy
-        problem.text = store.sent(mine)?.text ?? (isSame ? "" : UserText.otherHistory)
-        problem.isHidden = problem.text.isEmpty
-        superview?.superview?.needsLayout = true
+        problem.say(store.sent(mine)?.text ?? (isSame ? nil : UserText.otherHistory))
     }
 
-    override func follow() -> [Task<Void, Never>] {
-        [followShell { [weak self] in self.map { $0.store.sent($0.mine)?.isDone == true } ?? false } _: { [weak self] _, isDone in
-            if isDone, let self { onForked?(wanted) }
-        }]
-    }
-
+    /// The fork is followed from here on, by the name it was sent with: the field can say another by the time
+    /// it is made.
     private func send() {
         guard canFork else { return }
-        mine.record(store.submit(.fork(computer: computer.id, checkpoint: checkpoint, name: wanted), history: history))
+        let name = wanted
+        mine.record(store.submit(.fork(computer: computer.id, checkpoint: checkpoint, name: name), history: history))
+        made?.cancel()
+        made = followValue { [store, mine] in store.sent(mine)?.isDone == true } _: { [weak self] _, isDone in
+            if isDone { self?.onForked?(name) }
+        }
     }
 }
 
@@ -300,13 +243,14 @@ final class SshDetails: FollowingPane {
 
     override func update() {
         typealias Copy = DesignCopy.Onboarding
+        // It can start, stop or take another name while the card is open.
+        let computer = store.projection?.computer(computer.id) ?? computer
         let said = SpineSshPresentation.resolve(store: store, computer: computer, fleet: fleet, host: host)
         var blocks: [PanelBlock] = [.heading("SSH · \(computer.name)")]
         blocks += [("alias", said.alias), ("user", said.user), ("config", said.configText), ("command", said.command)].map { name, value in
             PanelBlock("\(name) \(value)") {
-                let label = OpticalLabel(name, .ink3, size: Plex.Size.small), text = OpticalLabel(value, face: .mono, size: Plex.Size.small - 1)
+                let label = OpticalLabel(name, .ink3, size: Plex.Size.small), text = OpticalLabel(value, face: .mono, size: Plex.Size.small - 1).selectable()
                 label.fix(width: 86)
-                text.isSelectable = true
                 text.toolTip = value
                 return Stack.filled([label, text], spacing: 10)
             }
@@ -318,14 +262,13 @@ final class SshDetails: FollowingPane {
             if fleet.isCheckingLocalSsh {
                 blocks.append(.state(.neutral, OnboardingCopy.checkingThisMac))
             } else if include.needsManualEdit {
-                blocks += [.state(.amber, Copy.sshManualTitle), .text(Copy.sshManualWhy), .command(include.includeLine)]
+                blocks += [.state(.attention, Copy.sshManualTitle), .text(Copy.sshManualWhy), .command(include.includeLine)]
             } else {
-                let enable = OpticalButton(Copy.enableSsh, style: .primary, compact: true, id: "ravine.spine.enableSsh") { fleet.enableLocalSsh() }
+                let enable = PanelBlock.button(Copy.enableSsh, .primary, id: "ravine.spine.enableSsh") { fleet.enableLocalSsh() }
                 blocks += [.state(.neutral, Copy.sshAbsent, enable), .text(Copy.enableSshWhy)]
             }
-            if let error = SshEnableSection.inlineErrorMessage(for: include) ?? fleet.localSetupError { blocks.append(.note(.amber, error)) }
+            if let error = SshEnableSection.inlineErrorMessage(for: include) ?? fleet.localSetupError { blocks.append(.note(.attention, error)) }
         }
         column.show(blocks)
-        superview?.superview?.needsLayout = true
     }
 }

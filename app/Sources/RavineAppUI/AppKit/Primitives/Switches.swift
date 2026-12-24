@@ -60,9 +60,7 @@ final class OpticalCheck: Pressable {
         place.fix(width: 14, height: 14)
         place.pin(box)
         place.center(check)
-        let row = Stack.row([place, text])
-        row.alignment = .top
-        pin(row)
+        pin(Stack.led(by: place, height: 14, [text]))
         setAccessibilityRole(.checkBox)
         setAccessibilityHelp(why)
         show()
@@ -151,7 +149,7 @@ final class OpticalSegments<Option: Hashable>: Pane {
     /// computer off its network.
     override func keyDown(with event: NSEvent) {
         let step = event.keyCode == Key.right ? 1 : event.keyCode == Key.left ? -1 : 0
-        guard step != 0, let at = segments.firstIndex(where: { $0 === window?.firstResponder }) else {
+        guard step != 0, event.held.isEmpty, let at = segments.firstIndex(where: { $0 === window?.firstResponder }) else {
             return super.keyDown(with: event)
         }
         if segments.indices.contains(at + step) { window?.makeFirstResponder(segments[at + step]) }

@@ -4,18 +4,17 @@ import RavineClient
 
 /// Every computer of the server shown, hung under the name of the one on screen: those that need the
 /// owner first, then the ones being made, then the way to a new one. The arrows move, Return opens.
-final class Switcher: ShellPane {
+final class Switcher: ModelPane {
     static let width: CGFloat = 300
-    private static let rowHeight = DesignTokens.Layout.rowHeight
 
-    private let header = ShellTag()
-    private let rows = NSStackView(down: [], spacing: 0)
-    private let new = ShellButton(.row)
-    private lazy var scroll = ShellScroll(rows, cap: 12 * Self.rowHeight)
-    private var buttons = ShellRows<UInt64, ShellButton>()
-    private var ghosts = ShellRows<Making, NSView>()
-    /// The row the arrows are on.
-    private(set) var cursor: SwitcherCursor? { didSet { if cursor != oldValue { needsUpdateConstraints = true } } }
+    private let count = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.micro, weight: .medium)
+    private let peerRows = Stack.column(spacing: 0), madeRows = Stack.column(spacing: 0)
+    private let new = RowButton([
+        Glyph("plus", size: 10), OpticalLabel("New computer…", size: 12.5, weight: .medium), Stack.gap(), OpticalLabel("⌘N", .ink3, face: .mono, size: 11),
+    ], label: "New computer")
+    private lazy var scroll = OpticalScroll(Stack.column([peerRows, madeRows], spacing: 0), cap: 12 * DesignTokens.Layout.rowHeight)
+    /// The row the arrows were put on.
+    private var picked: SwitcherCursor? { didSet { if picked != oldValue { needsUpdateConstraints = true } } }
 
     /// How the window shows it, its left edge at `x`.
     static func panel(_ model: ShellModel, at x: CGFloat) -> OverlayPanel {
@@ -25,102 +24,33 @@ final class Switcher: ShellPane {
     }
 
     init(_ model: ShellModel) {
-        super.init(model, fill: .e3)
-        new.spacing = 9
-        new.pieces = [
-            .symbol("plus", 10, .shell(.ink2)), .text("New computer…", RavineFonts.nsFont(size: 12.5, weight: .medium), .shell(.ink)),
-            .gap, .text("⌘N", RavineFonts.monoNSFont(size: 11), .shell(.ink3)),
-        ]
-        new.setAccessibilityLabel("New computer")
+        super.init(model, background: .e3)
         new.onPress = { model.shell.open(.newComputer) }
-        NSStackView(down: [header, scroll, ShellBlock(.line, height: 1), new], spacing: 4)
-            .pinShell(in: self, insets: NSEdgeInsets(top: 8, left: 4, bottom: 4, right: 4))
-        header.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        cursor = model.store.activeComputerId.map(SwitcherCursor.computer)
+        let head = Stack.bar([OpticalLabel.heading("Computers"), count])
+        head.edgeInsets = NSEdgeInsets(top: 0, left: 9, bottom: 0, right: 9)
+        head.fix(height: 18)
+        pin(Stack.column([head, scroll, OpticalDivider(), new], spacing: 4), insets: NSEdgeInsets(top: 8, left: 4, bottom: 4, right: 4))
+        picked = model.store.activeComputerId.map(SwitcherCursor.computer)
     }
 
     private var peers: [FleetComputerSummary] {
         PeerSwitcherLayer.orderedPeers(model.store.fleetSummary.computers, held: model.store.heldRequests)
     }
 
-    override func refresh() {
-        let store = model.store, peers = peers
-        let caps = RavineFonts.nsFont(size: DesignTokens.FontSize.micro, weight: .semibold)
-        header.pieces = [.space(3), .text("COMPUTERS", caps, .shell(.ink3)), .text("\(peers.count)", caps, .shell(.ink3))]
-        // A computer dropped while the list shows leaves nothing for Return to open.
-        cursor = cursor?.reconciled(with: peers.map(\.id))
-        rows.arrange(buttons.keep(peers.map(\.id), make: row) + ghosts.keep(making, make: ghost))
-        for computer in peers { buttons[computer.id].map { show(computer, on: $0, store) } }
-        scroll.isHidden = rows.arrangedSubviews.isEmpty
+    /// The row the arrows are on. A computer dropped while the list shows leaves nothing for Return to open.
+    var cursor: SwitcherCursor? { picked?.reconciled(with: peers.map(\.id)) }
+
+    override func update() {
+        let store = model.store, peers = peers, cursor = cursor
+        count.text = "\(peers.count)"
+        peerRows.sync(peers, make: { _ in PeerRow() }, update: { row, computer in
+            row.show(computer, in: store)
+            row.isOn = cursor == .computer(computer.id)
+            row.onPress = { [weak self] in self?.open(computer.id) }
+        })
+        madeRows.sync(store.actions.underWay.compactMap { MadeRow.Made($0, in: store) }, make: { MadeRow($0) }, update: { _, _ in })
+        scroll.isHidden = peers.isEmpty && madeRows.arrangedSubviews.isEmpty
         new.isOn = cursor == .newComputer
-    }
-
-    private func row(_ id: UInt64) -> ShellButton {
-        let button = ShellButton(.row) { [weak self] in self?.open(id) }
-        button.spacing = 9
-        return button
-    }
-
-    private func show(_ computer: FleetComputerSummary, on button: ShellButton, _ store: RavineStore) {
-        let isCurrent = computer.id == store.activeComputerId
-        let held = store.heldRequests[computer.id, default: 0], waiting = held + computer.waitingLinkCount
-        var pieces: [ShellPiece] = [
-            .aperture(ShellAperture.model(computer, waiting: nil, in: store)),
-            .text(computer.name, RavineFonts.nsFont(size: 12.5, weight: isCurrent ? .semibold : .medium), .shell(.ink)),
-            .text("\(computer.stateWordBesideMark) · \(computer.networkMode.rawValue)", RavineFonts.monoNSFont(size: 11.5), .shell(.ink3)),
-            .gap,
-        ]
-        var said = [computer.name, computer.stateWord, computer.networkMode.rawValue]
-        if waiting > 0 {
-            pieces.append(.tag("\(waiting)", .shell(.amber), wash: .shell(.amberWash)))
-            said.append(WaitingWords.of(held: held, links: computer.waitingLinkCount))
-        }
-        if computer.hasRecentGap {
-            pieces.append(.tag("gap", .shell(.amber)))
-            said.append("Record gap near the end")
-        }
-        if computer.hasVerifyFailure {
-            pieces.append(.tag("!", .shell(.carmine), wash: .shell(.carmineWash)))
-            said.append("Record damaged")
-        }
-        button.pieces = pieces
-        button.isOn = cursor == .computer(computer.id)
-        button.toolTip = said.dropFirst().joined(separator: ", ")
-        button.setAccessibilityLabel(said.joined(separator: ", "))
-        button.setAccessibilitySelected(isCurrent)
-    }
-
-    // MARK: Computers being made
-
-    private struct Making: Hashable {
-        let action: ActionID, name: String, detail: String, progress: String
-    }
-
-    private var making: [Making] {
-        model.store.actions.underWay.compactMap { action in
-            switch action.intent {
-            case .setUpComputer(let name, _):
-                Making(action: action.id, name: name, detail: "new", progress: DesignCopy.Progress.setUp + "…")
-            case .forkComputer(let source, let checkpoint, let name):
-                Making(
-                    action: action.id, name: name,
-                    detail: "fork of \(model.store.computerName(source) ?? "#\(source)") #\(checkpoint)",
-                    progress: DesignCopy.Progress.fork + "…")
-            default: nil
-            }
-        }
-    }
-
-    private func ghost(_ making: Making) -> NSView {
-        let name = NSTextField.shell(RavineFonts.nsFont(size: 12.5, weight: .medium), .ink2)
-        let detail = NSTextField.shell(RavineFonts.monoNSFont(size: 11.5), .ink3)
-        let progress = NSTextField.shell(RavineFonts.monoNSFont(size: 10.5), .ink3)
-        for (label, text) in [(name, making.name), (detail, making.detail), (progress, making.progress)] { label.say(text) }
-        name.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        let row = GhostRow(across: [ShellSpinner(), name, detail, NSView(), progress], spacing: 9)
-        row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 9)
-        row.heightAnchor.constraint(equalToConstant: Self.rowHeight).isActive = true
-        return row
     }
 
     // MARK: Keys
@@ -128,23 +58,27 @@ final class Switcher: ShellPane {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
-        let ids = peers.map(\.id)
+        guard event.isPlain else { return super.keyDown(with: event) }
         switch event.keyCode {
-        case 125: move(1, ids)
-        case 126: move(-1, ids)
-        case 36, 76:
+        case Key.down: move(1)
+        case Key.up: move(-1)
+        case _ where Key.press.contains(event.keyCode):
+            guard !event.isARepeat else { return }
             switch cursor {
-            case .computer(let id) where ids.contains(id): open(id)
+            case .computer(let id): open(id)
             case .newComputer: model.shell.open(.newComputer)
-            default: break
+            case nil: break
             }
         default: super.keyDown(with: event)
         }
     }
 
-    private func move(_ delta: Int, _ ids: [UInt64]) {
-        cursor = SwitcherCursor.move(cursor, delta: delta, in: ids)
-        if case .computer(let id) = cursor, let button = buttons[id] { button.scrollToVisible(button.bounds) }
+    private func move(_ delta: Int) {
+        let ids = peers.map(\.id)
+        picked = SwitcherCursor.move(cursor, delta: delta, in: ids)
+        guard case .computer(let id) = picked, let at = ids.firstIndex(of: id), peerRows.arrangedSubviews.indices.contains(at) else { return }
+        let row = peerRows.arrangedSubviews[at]
+        row.scrollToVisible(row.bounds)
     }
 
     private func open(_ id: UInt64) {
@@ -153,13 +87,49 @@ final class Switcher: ShellPane {
     }
 }
 
+private final class PeerRow: RowButton {
+    private let aperture = ApertureView(side: DesignGeometry.Aperture.titlebarSize)
+    private let name = OpticalLabel("", size: 12.5, weight: .medium).holding(.defaultHigh)
+    private let state = OpticalLabel("", .ink3, face: .mono, size: 11.5), marks = PeerMarks()
+
+    init() { super.init([aperture, name, state, Stack.gap(), marks]) }
+
+    func show(_ computer: FleetComputerSummary, in store: RavineStore) {
+        aperture.apply(ShellAperture.model(computer, waiting: nil, in: store))
+        name.text = computer.name
+        name.font = Plex.sans(12.5, computer.id == store.activeComputerId ? .semibold : .medium)
+        state.text = "\(computer.stateWordBesideMark) · \(computer.networkMode.rawValue)"
+        let said = [computer.stateWord, computer.networkMode.rawValue] + marks.show(computer, in: store)
+        toolTip = said.joined(separator: ", ")
+        setAccessibilityLabel(([computer.name] + said).joined(separator: ", "))
+    }
+}
+
 /// A computer that is not there yet: its outline is dashed until the engine has made it.
-private final class GhostRow: NSStackView {
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = DesignTokens.Radius.badge
-        let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 2.5), xRadius: radius, yRadius: radius)
-        outline.setLineDash([3, 2], count: 2, phase: 0)
-        NSColor.shell(.ink3).setStroke()
-        outline.stroke()
+private final class MadeRow: Pane {
+    struct Made: Identifiable {
+        let id: ActionID, name: String, detail: String, progress: String
+
+        @MainActor init?(_ action: ActionUnderWay, in store: RavineStore) {
+            id = action.id
+            switch action.intent {
+            case .setUpComputer(let name, _):
+                (self.name, detail, progress) = (name, "new", DesignCopy.Progress.setUp + "…")
+            case .forkComputer(let source, let checkpoint, let name):
+                (self.name, progress) = (name, DesignCopy.Progress.fork + "…")
+                detail = "fork of \(store.computerName(source) ?? "#\(source)") #\(checkpoint)"
+            default: return nil
+            }
+        }
+    }
+
+    init(_ made: Made) {
+        super.init()
+        pin(PlateView(.ghost, radius: DesignTokens.Radius.badge), y: 2)
+        pin(Stack.bar([
+            Spinner(size: 11), OpticalLabel(made.name, .ink2, size: 12.5, weight: .medium).holding(.defaultHigh),
+            OpticalLabel(made.detail, .ink3, face: .mono, size: 11.5),
+        ], [OpticalLabel(made.progress, .ink3, face: .mono, size: 10.5)], spacing: 9), x: 9)
+        fix(height: DesignTokens.Layout.rowHeight)
     }
 }

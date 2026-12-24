@@ -6,7 +6,7 @@ final class OpticalField: Pane, NSTextFieldDelegate {
     /// The person changed the text. Setting `text` calls nothing.
     var onChange: (@MainActor (String) -> Void)?
     var onSubmit: (@MainActor () -> Void)?
-    /// Whether Escape was used here. When it was not, the key goes on to what is around the field.
+    /// Whether Escape was used here. When it was not, it goes on to what is around the field.
     var onEscape: (@MainActor () -> Bool)?
     /// Down is 1 and up is -1, for a field over a list.
     var onArrow: (@MainActor (Int) -> Void)?
@@ -21,8 +21,11 @@ final class OpticalField: Pane, NSTextFieldDelegate {
     var isEnabled: Bool {
         get { input.isEnabled }
         set {
+            guard newValue != input.isEnabled else { return }
+            if !newValue { blur() }
             input.isEnabled = newValue
             alphaValue = newValue ? 1 : Metrics.disabledOpacity
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -53,11 +56,20 @@ final class OpticalField: Pane, NSTextFieldDelegate {
         showPlaceholder()
     }
 
+    /// Escape takes the keyboard out of the field, and closes nothing around it.
+    func leavingOnEscape() -> OpticalField {
+        onEscape = { [weak self] in
+            self?.blur()
+            return true
+        }
+        return self
+    }
+
     /// Puts the keyboard in the field, with its text selected.
     func focus() { window?.makeFirstResponder(input) }
 
     /// Takes the keyboard out of the field and leaves its text.
-    func blur() { if isEditing { window?.makeFirstResponder(nil) } }
+    func blur() { if isEditing { window?.takeKeyboardBack() } }
 
     private func showPlaceholder() {
         input.placeholderAttributedString = NSAttributedString(
@@ -75,16 +87,16 @@ final class OpticalField: Pane, NSTextFieldDelegate {
     func controlTextDidChange(_ notification: Notification) { onChange?(text) }
     func controlTextDidEndEditing(_ notification: Notification) { isEditing = false }
 
+    override func takeEscape() -> Bool { onEscape?() ?? false }
+
     /// The keys that are not text. True for those used here, which the field then leaves alone.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
         switch command {
         case #selector(NSResponder.insertNewline(_:)):
             guard let onSubmit else { return false }
             onSubmit()
-        case #selector(NSResponder.cancelOperation(_:)):
-            if onEscape?() == true { return true }
-            // On its own the field would offer to complete the word.
-            if let event = NSApplication.shared.currentEvent, event.type == .keyDown { nextResponder?.keyDown(with: event) }
+        // On its own the field would offer to complete the word.
+        case #selector(NSResponder.cancelOperation(_:)): cancelOperation(control)
         case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
             guard let onArrow else { return false }
             onArrow(command == #selector(NSResponder.moveDown(_:)) ? 1 : -1)

@@ -40,6 +40,16 @@ final class RecordLens: WorkspaceLens {
 
     init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) { super.init(.record, store, computer, filter) }
 
+    isolated deinit { cancel() }
+
+    /// Ends what is being worked out or read. What the next `read()` needs is asked for again.
+    func cancel() {
+        building?.task.cancel()
+        building = nil
+        disk.cancel()
+        synced = nil
+    }
+
     override var nothingPicked: String { "No line selected" }
     override var isCurrent: Bool { isCurrentKey }
     /// Nothing is picked until the person picks it: the newest line would move under them.
@@ -164,9 +174,11 @@ final class RecordLens: WorkspaceLens {
         let ask = DiskAsk(context: context, isMissing: missing.isMissing, before: missing.before, isLive: scene.span.isConnected)
         guard ask != synced else { return }
         synced = ask
-        disk.clearIfContextChanged(context)
-        guard ask.isLive, window.isResolved else { return }
+        // `sync` tells a new context by the one the browser has: it is let go of here only when nothing is read.
+        guard ask.isLive, window.isResolved else { return disk.clearIfContextChanged(context) }
         disk.sync(context: context, hasMissing: ask.isMissing, initialBeforeSeq: ask.before, store: store)
+        // The older lines of a receipt come by themselves, also after the connection or the view was away.
+        if !scene.scope.isLive, filter.search.isEmpty, disk.extraLines.isEmpty, !disk.reachedStart { disk.loadOlder(using: store) }
     }
 
     /// The rows in view come near the oldest: more are read.
@@ -518,8 +530,8 @@ struct RecordPage: RowPage {
     // MARK: Words
 
     // A font never changes once it is made.
-    private nonisolated(unsafe) static let sans = LensFont.sans(12.5), medium = LensFont.sans(12.5, .medium)
-    private nonisolated(unsafe) static let slanted = LensFont.sans(12.5, italic: true), mono = LensFont.mono(12)
+    private nonisolated(unsafe) static let sans = RavineFonts.nsFont(size: 12.5), medium = RavineFonts.nsFont(size: 12.5, weight: .medium)
+    private nonisolated(unsafe) static let slanted = RavineFonts.nsFont(size: 12.5, italic: true), mono = RavineFonts.monoNSFont(size: 12)
     private static let palette = Palette(scheme: .dark)
     private static let tones: [(CGColor, RowContent.Tone)] = [
         (palette.nsInk.cgColor, .ink), (palette.nsInk2.cgColor, .ink2), (palette.nsInk3.cgColor, .ink3), (palette.nsCarmine.cgColor, .carmine),

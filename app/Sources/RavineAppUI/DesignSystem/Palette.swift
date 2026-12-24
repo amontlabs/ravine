@@ -41,7 +41,7 @@ struct ShadowLayer: Equatable, Sendable {
 ///
 /// With `highContrast` (the system's Increase Contrast setting) lines, rails and fills are
 /// stronger, `ink2` reaches 7:1 on every surface, and `ink3` takes the plain `ink2` value.
-struct Palette: Equatable, Sendable {
+struct Palette: Hashable, Sendable {
     let scheme: ColorScheme
     var highContrast: Bool = false
     var isDark: Bool { scheme == .dark }
@@ -49,7 +49,7 @@ struct Palette: Equatable, Sendable {
     enum Token: CaseIterable, Sendable {
         case e0, e1, e2, e3, e4
         case stage, stageInk, stageInk2, stageSel
-        case line2, clay, clayWash, carmine, carmineWash, dangerBg, mutedRing, inv, invInk
+        case line2, clay, clayWash, carmine, carmineWash, dangerBg, onDanger, mutedRing, inv, invInk
         case canvas, plane, elevated
         case hover, activeFill, inactiveActiveFill, thumb, thumbEdge
         case line, lineStrong, focusRing
@@ -85,6 +85,7 @@ struct Palette: Equatable, Sendable {
         case .carmineWash: v3(DesignTokens.Dark.carmineWash, DesignTokens.Light.carmineWash)
         // The fill of a button whose action cannot be undone.
         case .dangerBg: v3(DesignTokens.Dark.dangerBg, DesignTokens.Light.dangerBg)
+        case .onDanger: .white
         // The ring of a computer that is stopped or between two states.
         case .mutedRing: v3(DesignTokens.Dark.mutedRing, DesignTokens.Light.mutedRing)
         // An inverted surface and the ink on it.
@@ -276,11 +277,7 @@ extension NSView {
     /// `given`, the palette of the SwiftUI environment, or without one the palette of the view's
     /// own appearance and the Mac's Increase Contrast setting.
     func palette(or given: Palette?) -> Palette {
-        if let given { return given }
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return Palette(
-            scheme: dark ? .dark : .light,
-            highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        given ?? Palette(effectiveAppearance)
     }
 
     /// Pixels to a point where the view is shown, or on the main screen before it is.

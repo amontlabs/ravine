@@ -1,5 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
 import RavineAppCore
 import RavineClient
 
@@ -20,7 +19,7 @@ struct ShellSlots {
 
 /// Everything in the window: the top bar, the strips, then the servers beside the stage with its dock,
 /// and over them the notices and what floats.
-final class AppKitRootView: ShellPane {
+final class AppKitRootView: ModelPane {
     /// What the stage shows, by what makes it another one.
     private enum Stage: Equatable { case waiting(HostID), overview(HostID), computer(HostID, UInt64) }
     private struct Dock: Equatable { let stage: Stage, host: DockHost, content: DockContent }
@@ -45,29 +44,27 @@ final class AppKitRootView: ShellPane {
         confirm = ConfirmStrip(model)
         waiting = WaitingStrip(model)
         sidebar = HostSidebar(model)
-        super.init(model, fill: .e1)
-        let body = NSStackView(across: [sidebar, place], spacing: 0, align: .top)
-        place.setContentHuggingPriority(.init(1), for: .horizontal)
-        for view in [sidebar, place] { view.heightAnchor.constraint(equalTo: body.heightAnchor).isActive = true }
-        body.setHuggingPriority(.init(1), for: .vertical)
-        place.setContentHuggingPriority(.init(1), for: .vertical)
-        let whole = NSStackView(down: [topBar, confirm, health, waiting, body], spacing: 0)
+        super.init(model, background: .e1)
         // The body takes the height of the window: the window does not shrink to it.
-        whole.setHuggingPriority(.init(1), for: .vertical)
-        whole.pinShell(in: self)
+        let body = Stack.filled([sidebar, place], spacing: 0), whole = Stack.column([topBar, confirm, health, waiting, body], spacing: 0)
+        for view in [sidebar, place] { view.heightAnchor.constraint(equalTo: body.heightAnchor).isActive = true }
+        for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] { place.setContentHuggingPriority(.init(1), for: axis) }
+        for stack in [body, whole] { stack.setHuggingPriority(.init(1), for: .vertical) }
+        whole.distribution = .fill
+        pin(whole)
         let toasts = Toasts(model)
         toasts.translatesAutoresizingMaskIntoConstraints = false
         addSubview(toasts)
         toasts.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
         toasts.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
-        overlay.pinShell(in: self)
-        overlay.onBackdropClick = { [weak self] in
+        pin(overlay)
+        overlay.onBackdropClick = {
             AppKitTracer.shared.noteBackdropClick()
-            self?.model.shell.close()
+            model.shell.close()
         }
     }
 
-    override func refresh() { sidebar.isHidden = model.fleet.remoteHosts.isEmpty }
+    override func update() { sidebar.isHidden = model.fleet.remoteHosts.isEmpty }
 
     override func setFrameSize(_ size: NSSize) {
         super.setFrameSize(size)
@@ -77,11 +74,11 @@ final class AppKitRootView: ShellPane {
 
     // MARK: What the places show
 
-    override func startFollowing() -> [Task<Void, Never>] {
+    override func follow() -> [Task<Void, Never>] {
         [
-            followShell { [weak self] in self?.wantedStage } _: { [weak self] _, _ in self?.showStage() },
-            followShell { [weak self] in self?.wantedDock } _: { [weak self] _, _ in self?.showDock() },
-            followShell { [model] in model.shell.overlay } _: { [weak self] _, _ in self?.showOverlay() },
+            followValue { [weak self] in self?.wantedStage } _: { [weak self] _, _ in self?.showStage() },
+            followValue { [weak self] in self?.wantedDock } _: { [weak self] _, _ in self?.showDock() },
+            followValue { [model] in model.shell.overlay } _: { [weak self] _, _ in self?.showOverlay() },
         ] + followRecords { [model] in model.store } isShown: { FleetFollow.isVisible }
     }
 
@@ -121,16 +118,13 @@ final class AppKitRootView: ShellPane {
         // One dock that takes the place of another does not move.
         let slides = (dock == nil) != (wanted == nil)
         if let dock, wanted?.host != dock.host || wanted?.content != dock.content {
-            if slides { place.layer?.fadeOut(pictureOf: dock.view, over: nil, seconds: DesignTokens.Motion.dockSeconds) }
+            if slides { place.layer?.fadeOut(pictureOf: dock.view, onTop: true, seconds: DesignTokens.Motion.dockSeconds) }
             dock.view.leaveShell()
             place.dock = nil
             self.dock = nil
         }
         if dock == nil, let wanted, wanted.stage == shownStage, let view = slots.dock(wanted.host, wanted.content) {
-            view.setAccessibilityElement(true)
-            view.setAccessibilityRole(.group)
-            view.setAccessibilityIdentifier(
-                wanted.content.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
+            view.setGroup(wanted.content.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
             place.dockTop = if case .computer = wanted.host { DesignTokens.Layout.spineHeight } else { 0 }
             place.dock = view
             if slides {
@@ -157,17 +151,14 @@ final class AppKitRootView: ShellPane {
 
     // MARK: Keys that work wherever the keyboard is
 
-    /// The view that has the keyboard comes first: AppKit asks here once it left the key alone.
+    /// What lies over the window has its keys, and what is under it none.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let over = subviews.last(where: { $0 is AnchoredSurface }) { return over.performKeyEquivalent(with: event) }
+        if overlay.shown != .none { return overlay.performKeyEquivalent(with: event) }
         if super.performKeyEquivalent(with: event) { return true }
-        guard event.type == .keyDown, !hasPresentation else { return false }
-        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        switch Int(event.keyCode) {
-        case kVK_Escape where modifiers.subtracting(.shift).isEmpty: return unwind()
-        case kVK_Return where modifiers == .command: return model.shell.overlay == .none && ConfirmStrip.confirm(model)
-        default: break
-        }
-        guard modifiers == [.command, .shift], model.shell.overlay == .none, KeyRepeat.focus(in: window) == .nothing,
+        guard event.type == .keyDown, window?.isCovered != true, model.shell.overlay == .none else { return false }
+        if event.held == .command, Key.returns.contains(event.keyCode) { return !event.isARepeat && ConfirmStrip.confirm(model) }
+        guard event.held == [.command, .shift], model.shell.pendingConfirmation == nil, KeyRepeat.focus(in: window) == .nothing,
               let id = model.store.activeComputerId else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "c": return slots.receipt(.copy, id)
@@ -176,25 +167,9 @@ final class AppKitRootView: ShellPane {
         }
     }
 
-    /// A sheet or a popover takes the keys before the window does.
-    private var hasPresentation: Bool {
-        window?.attachedSheet != nil || window?.childWindows?.contains { child in
-            child.isVisible && (child is NSPanel || NSStringFromClass(Swift.type(of: child)).contains("Popover"))
-        } == true
-    }
-
-    /// Closes the topmost thing Escape closes. Whether there was one.
-    func unwind() -> Bool {
-        let shell = model.shell, store = model.store, host = shell.currentDockHost(for: store)
-        let opened = store.activeComputerId.map { id in
-            shell.isInspectorOpen(computer: id, lens: store.lens(of: id)) || !store.scope(of: id).isLive
-        } ?? false
-        guard shell.overlay != .none || shell.pendingConfirmation != nil || shell.dock(for: host) != nil || opened else { return false }
-        let before = shell.overlay
-        shell.unwindEscape(in: store)
-        AppKitTracer.shared.noteEscape(before: before, after: shell.overlay)
-        return true
-    }
+    /// Escape comes here once what has the keyboard left it alone. What is open over the stage closes before
+    /// the stage itself changes.
+    override func takeEscape() -> Bool { (stage as? Pane)?.takeEscape() == true || model.unwind() }
 }
 
 /// Where the stage and its dock are. It gives each its frame, so nothing they hold can make the window
@@ -312,8 +287,9 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
 
     /// A key nothing in the window took. A digit alone goes to a lens of the computer on screen.
     override func keyDown(with event: NSEvent) {
+        if Key.isEscape(event), root?.takeEscape() == true { return }
         guard let id = model.store.activeComputerId, model.shell.overlay == .none,
-              let lens = AppKitKeyboardFocusTracker.lens(for: KeyRepeat.Press(event))
+              let lens = KeyboardFocusTracker.lens(for: KeyRepeat.Press(event))
         else { return super.keyDown(with: event) }
         model.store.selectLens(lens, computer: id)
     }
@@ -323,12 +299,12 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
     private func followComputers() -> [Task<Void, Never>] {
         struct Place: Equatable { let host: HostID, history: String? }
         return [
-            followShell { [model] in Place(host: model.host, history: model.store.projection?.history) } _: { [model] before, _ in
+            followValue { [model] in Place(host: model.host, history: model.store.projection?.history) } _: { [model] before, _ in
                 guard before != nil else { return }
                 model.shell.retainComputerDocks(in: [])
                 model.shell.cancelConfirmation()
             },
-            followShell { [model] in model.store.projection == nil ? nil : model.store.peerTabOrder } _: { [model] _, order in
+            followValue { [model] in model.store.projection == nil ? nil : model.store.peerTabOrder } _: { [model] _, order in
                 guard let order else { return }
                 model.shell.retainComputerDocks(in: Set(order))
                 if let id = model.store.activeComputerId, !order.contains(id) { model.store.showOverview() }
@@ -337,67 +313,25 @@ final class AppKitMainWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
-/// Reads what is new in the records of the computers of `store` while `isShown`, and lets their apertures
-/// age.
-@MainActor
-func followRecords(
-    _ store: @escaping @MainActor () -> RavineStore, isShown: @escaping @MainActor () -> Bool
-) -> [Task<Void, Never>] {
-    struct Read: Equatable { let store: ObjectIdentifier, epoch: UInt64, isLive: Bool }
-    let reads = CancellableTask(), ages = CancellableTask()
-    return [
-        followShell { Read(store: ObjectIdentifier(store()), epoch: store().epoch, isLive: store().connectionState.isLive) } _: { _, _ in
-            reads.task = Task { [store = store()] in await FleetFollow.follow(store: store, while: isShown) }
-        },
-        followShell { FleetFollow.apertureClockKey(store: store()) } _: { _, _ in
-            ages.task = Task { [store = store()] in
-                guard let next = FleetFollow.nextApertureChange(store: store) else { return }
-                let wait = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
-                do { try await Task.sleep(for: .seconds(wait + 0.01)) } catch { return }
-                let now = GrainBenchClock.nowNs()
-                for computer in store.fleetSummary.computers where store.feed(computer.id).aperture.nextChangeNs.map({ $0 <= now }) == true {
-                    store.refreshApertureClock(computer: computer.id, nowNs: now)
-                }
-            }
-        },
-    ]
-}
-
-/// A task that ends when another takes its place, or with what holds it.
-@MainActor
-private final class CancellableTask {
-    var task: Task<Void, Never>? { didSet { oldValue?.cancel() } }
-    isolated deinit { task?.cancel() }
-}
-
 /// The stage before the engine's first state arrives.
-private final class EngineWaitPane: ShellPane {
-    private let title = NSTextField.shell(.ravine(.title, weight: .semibold), lines: 0)
-    private let detail = NSTextField.shell(.ravine(.body), .ink2, lines: 0)
-    private let spinner = ShellSpinner()
-    private let retry = ShellButton(.raised)
+private final class EngineWaitPane: ModelPane {
+    private let title = OpticalLabel("", size: Plex.Size.title, weight: .semibold, lines: 0), detail = OpticalLabel("", .ink2, lines: 0)
+    private let spinner = Spinner(), retry = OpticalButton("Reconnect now", symbol: "arrow.clockwise")
 
     init(_ model: ShellModel) {
         super.init(model)
-        retry.say("Reconnect now", symbol: "arrow.clockwise")
         retry.onPress = { model.store.reconnectNow() }
-        let mark = ShellTag([.mark(44)])
-        mark.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        let stack = NSStackView(views: [mark, spinner, title, detail, retry])
-        stack.orientation = .vertical
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor), stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
-        ])
+        for label in [title, detail] { label.alignment = .center }
+        let column = Stack.column([BrandMarkView(side: 44), spinner, title, detail, retry], spacing: 12, fills: false)
+        column.alignment = .centerX
+        center(column)
+        column.widthAnchor.constraint(lessThanOrEqualToConstant: 460).isActive = true
     }
 
-    override func refresh() {
+    override func update() {
         let state = model.store.connectionState
         spinner.isHidden = !state.isConnected
-        retry.isHidden = state.isConnected
+        retry.setShown(!state.isConnected)
         guard case .disconnected(let error) = state else {
             title.say(nil)
             return detail.say(state.userMessage)

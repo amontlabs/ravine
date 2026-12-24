@@ -78,7 +78,7 @@ struct LatestFirstPage: RowPage {
 /// Rows that arrive while the newest is in view come in at the top. Once the person has scrolled
 /// away, the rows in view stay where they are and `newAbove` counts what arrived above them. The
 /// selection follows its row by name, wherever the row goes.
-final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, NSUserInterfaceValidations {
+final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate, NSUserInterfaceValidations {
     /// Where a key takes the selection.
     enum Step { case up, down, pageUp, pageDown, newest, oldest }
 
@@ -116,7 +116,7 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
     var isAtNewest: Bool { contentView.bounds.minY + contentInsets.top <= 4 }
 
     init(label: String, identifier: String? = nil) {
-        super.init(frame: .zero)
+        super.init(over: table)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("row"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
@@ -129,30 +129,21 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
         table.gridStyleMask = []
         table.allowsTypeSelect = false
         table.focusRingType = .none
-        table.backgroundColor = LensPaint.e1
+        table.backgroundColor = Paint.e1.color
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.dataSource = self
         table.delegate = self
         table.setAccessibilityLabel(label)
         table.setAccessibilityIdentifier(identifier)
 
-        documentView = table
-        hasVerticalScroller = true
-        autohidesScrollers = true
-        scrollerStyle = .overlay
-        borderType = .noBorder
-        backgroundColor = LensPaint.e1
-        automaticallyAdjustsContentInsets = false
-        horizontalScrollElasticity = .none
+        drawsBackground = true
+        backgroundColor = Paint.e1.color
         let center = NotificationCenter.default
         center.addObserver(
             self, selector: #selector(liveScrollStarted), name: NSScrollView.willStartLiveScrollNotification, object: self)
         center.addObserver(
             self, selector: #selector(liveScrollEnded), name: NSScrollView.didEndLiveScrollNotification, object: self)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
 
     // MARK: Rows
 
@@ -212,8 +203,6 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
                     if arrived > 0 { table.insertRows(at: IndexSet(integersIn: 0..<arrived), withAnimation: []) }
                     table.endUpdates()
                     table.tile()
-                    // The rails count their pattern from the oldest row, which is another now.
-                    if left > 0 { refreshRows() }
                     if wasAtNewest {
                         newAbove = 0
                         scroll(toY: -top)
@@ -238,8 +227,14 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
         if let before, anchor().map({ $0.id != before.id || abs($0.offset - before.offset) >= 0.5 }) ?? true {
             standing = RowStanding(now: now())
         }
+        // Rows read at the oldest end put it out of reach again.
+        if toOldest > Self.nearOldest || (delta == .fullReload && next.count > old.count) { nearOldestArmed = true }
         table.hoverUnderPointer()
     }
+
+    private static let nearOldest = 8 * RowView.height
+    /// How far the oldest row stands under the rows in view.
+    private var toOldest: CGFloat { table.bounds.height - documentVisibleRect.maxY }
 
     /// The first row in view, and how far its top stands above the top of the view.
     private func anchor() -> (id: RowID, offset: CGFloat)? {
@@ -280,18 +275,11 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
         reflectScrolledClipView(clip)
     }
 
-    private func refreshRows() {
-        table.enumerateAvailableRowViews { view, row in
-            guard let view = view as? RowView, row < page.count else { return }
-            configure(view, row)
-        }
-    }
-
     private func configure(_ view: RowView, _ row: Int) {
         view.content = page.row(at: row)
-        // Counted from the oldest row, so the rails of the rows in view keep their pattern when
-        // newer rows arrive above them.
-        view.phase = -CGFloat(page.count - row) * RowView.height
+        // Counted from the first row the run ever held, so the rails of the rows in view keep their pattern
+        // when newer rows arrive above them and when the oldest ones leave.
+        view.phase = -CGFloat(page.revision.end - row) * RowView.height
         view.isHovered = table.hovered == row
     }
 
@@ -310,8 +298,7 @@ final class RowTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate, 
         super.reflectScrolledClipView(clipView)
         guard !isSyncing else { return }
         if isAtNewest { newAbove = 0 }
-        let toOldest = table.bounds.height - documentVisibleRect.maxY
-        if toOldest > 8 * RowView.height {
+        if toOldest > Self.nearOldest {
             nearOldestArmed = true
         } else if nearOldestArmed, toOldest <= 6 * RowView.height, page.count > 0 {
             nearOldestArmed = false

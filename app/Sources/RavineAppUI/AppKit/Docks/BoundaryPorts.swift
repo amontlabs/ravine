@@ -26,7 +26,7 @@ final class BoundaryPorts: BoundarySection {
     private let range = OpticalField(
         DesignCopy.Ports.rangePlaceholder, id: RavineAccessibilityID.boundaryPortsGrantField, face: .mono).leavingOnEscape()
     private let grant = OpticalButton(DesignCopy.Ports.preGrant, tip: DesignCopy.Ports.preGrantWhy)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     private let previews: PreviewRequests
     private var awaited = DockLast<PreviewRequests.Awaited>()
@@ -94,7 +94,7 @@ final class BoundaryPorts: BoundarySection {
         standing.isHidden = !isStopped && !isPaused && !isEmpty
 
         showListeners(heard.filter { l in !open.contains { $0.kind == .forward && $0.guestPort == l.port } }, of: computer, history)
-        reported.isHidden = isStopped
+        reported.setShown(!isStopped)
         showGrants(underWay, of: computer, history)
 
         // Carried out after the section is written: it sends what the preview needs.
@@ -113,9 +113,8 @@ final class BoundaryPorts: BoundarySection {
                 preview: { preview(port, with: $0, of: computer, history, why: DesignCopy.Ports.previewWhy) }
             ) { store.submit(.openPort(computer: computer.id, guestPort: port, kind: .forward), history: history) }
         })
-        more.superview?.isHidden = unopened.count <= Self.listenersShown
+        more.superview?.setShown(unopened.count > Self.listenersShown)
         more.title = showsAll ? DesignCopy.Ports.fewer : "\(unopened.count - Self.listenersShown) \(DesignCopy.Ports.more)"
-        more.setAccessibilityLabel(more.title)
     }
 
     private func showGrants(_ underWay: BoundaryGhosts, of computer: ComputerRow, _ history: String?) {
@@ -165,47 +164,39 @@ final class BoundaryPorts: BoundarySection {
 
 private extension OpticalLabel {
     static func port() -> OpticalLabel {
-        let label = OpticalLabel("", face: .mono, size: Plex.Size.small + 0.5, weight: .medium)
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return label
+        OpticalLabel("", face: .mono, size: Plex.Size.small + 0.5, weight: .medium).holding()
     }
 
     static func mark() -> OpticalLabel { OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small - 1) }
 
     /// A word on a port, and why under the pointer. Nil takes it away.
     func mark(_ said: (text: String, why: String)?, _ ink: Paint = .ink3) {
-        isHidden = said == nil
-        text = said?.text ?? ""
+        say(said?.text)
         toolTip = said?.why
         setAccessibilityLabel(said?.why)
         paint = ink
     }
 }
 
-private final class PortLine: NSView {
+private final class PortLine: Pane {
     private let number = OpticalLabel.port(), kind = OpticalLabel.mark(), gone = OpticalLabel.mark()
     private let address = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small - 1, cut: .byTruncatingMiddle)
-    private let progress = OpticalLabel("", .ink3, size: Plex.Size.small)
+    private let progress = OpticalLabel("", .ink3, size: Plex.Size.small).holding()
     private let copy = OpticalButton(symbol: "doc.on.doc", style: .subtle, compact: true, tip: DesignCopy.Ports.copy)
-    private let copied = Glyph("checkmark", size: 11, .ink)
+    private let copied = Moment()
     private let browser = OpticalButton(symbol: "arrow.up.right.square", style: .subtle, compact: true, tip: DesignCopy.Ports.browser)
     private let preview = OpticalButton(symbol: "eye", style: .subtle, compact: true, tip: DesignCopy.Ports.preview)
     private let close = DockRow.remove(tip: DesignCopy.Ports.close)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         address.isSelectable = true
-        progress.setContentCompressionResistancePriority(.required, for: .horizontal)
-        copied.fix(width: 22)
-        copied.isHidden = true
         let words = Stack.column([Stack.row([number, kind, gone]), address], spacing: 1, fills: false)
-        let tools = Stack.row([progress, copy, copied, browser, preview, close], spacing: 0)
+        let tools = Stack.row([progress, copy, browser, preview, close], spacing: 0)
         tools.setCustomSpacing(6, after: progress)
         pin(Stack.column([DockRow([words], [tools], high: true), notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ port: PortRow, on host: HostID, isHeard: Bool, isPaused: Bool, isLive: Bool, isClosing: Bool, problem: String?,
@@ -230,20 +221,19 @@ private final class PortLine: NSView {
         alphaValue = port.state == .open ? 1 : 0.75
 
         let offers = isBusy ? [] : BoundaryPortsSection.offers(port, on: host)
-        progress.isHidden = !isBusy
-        progress.text = port.state == .opening ? DesignCopy.Progress.openPort : DesignCopy.Progress.closePort
-        copy.isHidden = !offers.contains(.copy) || !copied.isHidden
+        progress.say(!isBusy ? nil : port.state == .opening ? DesignCopy.Progress.openPort : DesignCopy.Progress.closePort)
+        copy.setShown(offers.contains(.copy))
         copy.setAccessibilityLabel("\(DesignCopy.Ports.copy) \(port.guestPort)")
-        copy.onPress = { [weak self] in
+        copy.onPress = { [copied, weak copy] in
             Clipboard.copy(port.address)
-            self?.flash()
+            copied.show { copy?.glyph?.symbol = "checkmark" } then: { copy?.glyph?.symbol = "doc.on.doc" }
         }
-        browser.isHidden = !offers.contains(.browser)
+        browser.setShown(offers.contains(.browser))
         browser.isEnabled = !isPaused
         browser.tip = isPaused ? DesignCopy.Ports.paused : DesignCopy.Ports.browser
         browser.setAccessibilityLabel("\(DesignCopy.Ports.browser) \(port.guestPort)")
         browser.onPress = { if let url = URL(string: port.address) { NSWorkspace.shared.open(url) } }
-        preview.isHidden = !offers.contains(.preview)
+        preview.setShown(offers.contains(.preview))
         write(preview)
         close.isBusy = isBusy
         close.isEnabled = isLive || isBusy
@@ -252,27 +242,17 @@ private final class PortLine: NSView {
         close.onPress = onClose
         notice.text = problem
     }
-
-    /// Says for a moment that the address was copied, in the place of the button.
-    private func flash() {
-        (copy.isHidden, copied.isHidden) = (true, false)
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.2))
-            guard let self else { return }
-            (copy.isHidden, copied.isHidden) = (browser.isHidden, true)
-        }
-    }
 }
 
 /// A port a program of the computer reports it listens on, on a report's dotted rail.
-private final class ListenerLine: NSView {
+private final class ListenerLine: Pane {
     private let number = OpticalLabel.port(), loopback = OpticalLabel.mark()
     private let open = OpticalButton(DesignCopy.Ports.open, compact: true, tip: DesignCopy.Ports.openWhy)
     private let preview = OpticalButton(symbol: "eye", style: .subtle, compact: true, tip: DesignCopy.Ports.previewWhy)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         let row = DockRow([number, loopback], [Stack.row([open, preview], spacing: 2)])
         pin(Stack.column([row, notice], spacing: 0))
         let rail = RailView(.dotted)
@@ -283,8 +263,6 @@ private final class ListenerLine: NSView {
             rail.topAnchor.constraint(equalTo: row.topAnchor, constant: 4), rail.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -4),
         ])
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ listener: ListenerRow, on host: HostID, isLive: Bool, isOpening: Bool, problem: String?, preview write: (OpticalButton) -> Void,
@@ -298,23 +276,21 @@ private final class ListenerLine: NSView {
         // A server's name may take the sentence past what a tooltip holds.
         if host.isRemote { open.toolTip = CopyTemplate.fill(DesignCopy.Ports.openOnServerWhy, ["host": host.displayName]) }
         open.onPress = onOpen
-        preview.isHidden = host.isRemote
+        preview.setShown(!host.isRemote)
         write(preview)
         notice.text = problem
     }
 }
 
-private final class GrantLine: NSView {
+private final class GrantLine: Pane {
     private let ports = OpticalLabel("", face: .mono, size: Plex.Size.small)
     private let remove = DockRow.remove(tip: DesignCopy.Ports.preGrantRemove)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([DockRow([ports], [remove]), notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(_ text: String, isBusy: Bool, isLive: Bool, problem: String?, onRemove: @escaping @MainActor () -> Void) {
         ports.text = text

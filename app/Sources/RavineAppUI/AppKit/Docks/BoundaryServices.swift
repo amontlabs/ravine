@@ -17,7 +17,7 @@ final class BoundaryServices: BoundarySection {
     private let add = OpticalButton(DesignCopy.Hosts.serviceAdd, id: RavineAccessibilityID.boundaryServiceAdd)
     private let form: Stack
     private let confirm = GrantConfirm(id: RavineAccessibilityID.boundaryServiceGrant)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     /// The grant the form asks you to confirm: nothing is sent until you do.
     private var asked: ServiceGrantDraft? { didSet { needsUpdateConstraints = true } }
@@ -33,7 +33,12 @@ final class BoundaryServices: BoundarySection {
         port.fix(width: 72)
         confirm.words.setAccessibilityIdentifier(RavineAccessibilityID.boundaryServiceConfirm)
         [title, none, lines, ghosts, form, confirm, notice].forEach(content.addArrangedSubview)
-        for field in [port, name] { field.onChange = { [weak self] _ in self?.problem = nil } }
+        for field in [port, name] {
+            field.onChange = { [weak self] _ in
+                self?.problem = nil
+                self?.needsUpdateConstraints = true
+            }
+        }
     }
 
     private struct Service: Identifiable {
@@ -112,10 +117,10 @@ final class BoundaryServices: BoundarySection {
 
 /// Asks to confirm the grant of a port, and says before it what decides its calls from the moment it is
 /// granted: a rule outlives the grant it was made for, and an extension brings its own.
-final class GrantConfirm: NSView {
+final class GrantConfirm: Pane {
     let words = OpticalLabel("", size: Plex.Size.small, lines: 0)
     private let kept = OpticalLabel("", size: Plex.Size.small, lines: 0)
-    private let all = DockNotice(DesignCopy.Hosts.serviceAllCallsWarning, .attention)
+    private let all = OpticalNotice(DesignCopy.Hosts.serviceAllCallsWarning, .attention)
     private let rules: Stack
     private let cancel = OpticalButton(DesignCopy.Hosts.serviceCancel, compact: true)
     private let grant: OpticalButton
@@ -123,12 +128,10 @@ final class GrantConfirm: NSView {
     init(id: String) {
         grant = OpticalButton(DesignCopy.Hosts.serviceGrant, style: .primary, compact: true, id: id)
         rules = Stack.column([kept, all], spacing: 6)
-        super.init(frame: .zero)
-        pin(DockCard(Stack.column([words, rules, Stack.bar([], [cancel, grant], spacing: 6)], spacing: 6)))
+        super.init()
+        pin(Pane(Stack.column([words, rules, Stack.bar([], [cancel, grant], spacing: 6)], spacing: 6)))
         isHidden = true
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ sentence: String, port: UInt16, kept: (text: String, allCalls: Bool)?, isBusy: Bool, isLive: Bool,
@@ -149,32 +152,28 @@ final class GrantConfirm: NSView {
 // MARK: - One service
 
 /// One granted service: its line, with the menu that revokes it, and, open, what decides its calls.
-private final class ServiceLine: NSView {
+private final class ServiceLine: Pane {
     private let store: RavineStore
     private let row: DockRow
-    private let toggle: Pressable
-    private let count = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small - 1)
+    private let toggle: Pressable, name = OpticalLabel("", weight: .medium)
+    private let address = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
+    private let count = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small - 1).holding()
     private let more: OpticalButton
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
     private let detail: ServiceDetail
 
     init(_ grant: ServiceGrant, store: RavineStore) {
         self.store = store
-        toggle = Pressable(label: "\(grant.name), \(grant.address)", id: "service.\(grant.port)")
-        let name = OpticalLabel(grant.name, weight: .medium)
-        toggle.pin(Stack.filled([name, OpticalLabel(grant.address, .ink3, face: .mono, size: Plex.Size.small)], spacing: 8), y: 4)
+        toggle = Pressable(label: "", id: "service.\(grant.port)")
+        toggle.pin(Stack.filled([name, address], spacing: 8), y: 4)
         more = OpticalButton(
-            symbol: "ellipsis", style: .subtle, compact: true, id: "service.\(grant.port).menu",
-            label: "\(DesignCopy.Hosts.serviceMore) \(grant.name)", tip: DesignCopy.Hosts.serviceMore)
+            symbol: "ellipsis", style: .subtle, compact: true, id: "service.\(grant.port).menu", tip: DesignCopy.Hosts.serviceMore)
         more.setAccessibilityHelp(ServiceCopy.on(store.host, DesignCopy.Hosts.serviceRevokeWhy))
-        count.setContentCompressionResistancePriority(.required, for: .horizontal)
         row = DockRow([toggle], [count, more])
         detail = ServiceDetail(grant.port, store: store)
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([row, notice, detail], spacing: 4))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ view: ServiceView, of computer: ComputerRow, _ history: String?, isOpen: Bool, isRevoking: Bool,
@@ -182,6 +181,9 @@ private final class ServiceLine: NSView {
     ) {
         let store = store, port = view.grant.port, isLive = store.connectionState.isLive
         row.isLit = isOpen
+        (name.text, address.text) = (view.grant.name, view.grant.address)
+        toggle.setAccessibilityLabel("\(view.grant.name), \(view.grant.address)")
+        more.setAccessibilityLabel("\(DesignCopy.Hosts.serviceMore) \(view.grant.name)")
         toggle.onPress = onToggle
         toggle.setAccessibilityValue(isOpen ? "open" : "closed")
         count.text = ServiceCopy.rulesCount(view.rulesCount)
@@ -202,11 +204,11 @@ private final class ServiceLine: NSView {
 
 /// What decides the calls to one service: all of them, or only those its rules allow, the rules, and a
 /// form to add one.
-private final class ServiceDetail: NSView {
+private final class ServiceDetail: Pane {
     private let store: RavineStore
     private let port: UInt16
     private let all: DockChoice, only: DockChoice
-    private let warning = DockNotice(DesignCopy.Hosts.serviceAllCallsWarning, .attention)
+    private let warning = OpticalNotice(DesignCopy.Hosts.serviceAllCallsWarning, .attention)
     private let confirm: OpticalButton
     private let confirmRow: Stack
     private let refuses = OpticalLabel(DesignCopy.Hosts.serviceNoRules, .ink3, size: Plex.Size.small, lines: 0)
@@ -226,15 +228,13 @@ private final class ServiceDetail: NSView {
         let cancel = OpticalButton(DesignCopy.Hosts.serviceCancel, compact: true)
         confirmRow = Stack.bar([], [cancel, confirm], spacing: 6)
         form = ServiceRuleForm(port, store: store)
-        super.init(frame: .zero)
-        pin(DockCard(Stack.column([
+        super.init()
+        pin(Pane(Stack.column([
             Stack.column([all, only], spacing: 0), warning, confirmRow, refuses, rules, form,
         ], spacing: 8)))
         cancel.onPress = { [weak self] in self?.confirming(false) }
         isHidden = true
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private struct Listed: Identifiable {
         let rule: Rule
@@ -282,20 +282,16 @@ private final class ServiceDetail: NSView {
     }
 }
 
-private final class ServiceRuleLine: NSView {
+private final class ServiceRuleLine: Pane {
     private let badge = OpticalBadge("")
-    private let calls = OpticalLabel("", face: .mono, size: Plex.Size.small, lines: 0)
+    private let calls = OpticalLabel("", face: .mono, size: Plex.Size.small, lines: 0).spreading(1).selectable()
     private let remove = DockRow.remove(tip: DesignCopy.Hosts.serviceRemoveRule)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
-        calls.isSelectable = true
-        calls.setContentHuggingPriority(.init(1), for: .horizontal)
+        super.init()
         pin(Stack.column([Stack.filled([badge, calls, remove], spacing: 8), notice], spacing: 2))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(_ rule: Rule, isBusy: Bool, isLive: Bool, problem: String?, onRemove: @escaping @MainActor () -> Void) {
         badge.show(rule.action)
@@ -310,16 +306,16 @@ private final class ServiceRuleLine: NSView {
 
 /// A rule as a person writes it: what it does, and the method, the path and a field of the body it is
 /// about, any of them left out.
-private final class ServiceRuleForm: NSView {
+private final class ServiceRuleForm: Pane {
     private let store: RavineStore
     private let port: UInt16
-    private let action = DockPicker("", label: "Action", compact: true), compare = DockPicker("", label: "Compare", compact: true)
+    private let action = OpticalPicker("", label: "Action", compact: true), compare = OpticalPicker("", label: "Compare", compact: true)
     private let method = OpticalField("\(DesignCopy.Hosts.serviceMethod): GET", face: .mono, compact: true).leavingOnEscape()
     private let path = OpticalField("\(DesignCopy.Hosts.servicePath): /api/tags", face: .mono, compact: true).leavingOnEscape()
     private let key = OpticalField("\(DesignCopy.Hosts.serviceField): model", face: .mono, compact: true).leavingOnEscape()
     private let values = OpticalField(DesignCopy.Hosts.serviceValues, face: .mono, compact: true).leavingOnEscape()
     private let add: OpticalButton
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
     /// What the two menus hold. What is typed stays in the fields.
     private var picked = ServiceRuleDraft()
     private var again: (@MainActor () -> Void)?
@@ -328,14 +324,12 @@ private final class ServiceRuleForm: NSView {
         self.store = store
         self.port = port
         add = OpticalButton(DesignCopy.Hosts.serviceAddRule, compact: true, id: "service.\(port).addRule")
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([
             Stack.filled([action, method]), path, Stack.filled([key, compare]), values, Stack.bar([], [add]), notice,
         ], spacing: 6))
         for field in [method, path, key, values] { field.onChange = { [weak self] _ in self?.edited() } }
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private func edited() {
         notice.text = nil
@@ -426,20 +420,16 @@ final class BoundaryExtensions: BoundarySection {
     }
 }
 
-private final class ExtensionLine: NSView {
+private final class ExtensionLine: Pane {
     private let name = OpticalLabel("", face: .mono, size: Plex.Size.small)
     private let origin = OpticalBadge("")
-    private let standing = OpticalLabel("", face: .mono, size: Plex.Size.small - 1)
+    private let standing = OpticalLabel("", face: .mono, size: Plex.Size.small - 1).holding()
     private let presets = Stack.column(spacing: 6)
 
     init() {
-        super.init(frame: .zero)
-        standing.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let whole = Stack.column([DockRow([name], [origin, standing]), presets], spacing: 0)
-        pin(whole)
+        super.init()
+        pin(Stack.column([DockRow([name], [origin, standing]), presets], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private struct Preset: Identifiable {
         let preset: ExtensionServicePreset
@@ -467,23 +457,21 @@ private final class ExtensionLine: NSView {
 
 /// What a preset says of a port of your Mac, and the grant as a step of its own: enabling an extension
 /// never grants it. The step is offered once the extension is enabled, and asks you to confirm.
-private final class ServicePresetLine: NSView {
+private final class ServicePresetLine: Pane {
     private let words = OpticalLabel("", size: Plex.Size.small, lines: 0)
     private let have = OpticalLabel(DesignCopy.Extensions.serviceGrantedAlready, .ink3, face: .mono, size: Plex.Size.small - 1)
     private let step: OpticalButton
     private let confirm: GrantConfirm
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
     private var isConfirming = false
     private var again: (@MainActor () -> Void)?
 
     init(_ port: UInt16) {
         step = OpticalButton(DesignCopy.Extensions.serviceGrantStep, compact: true, id: "service.preset.\(port)")
         confirm = GrantConfirm(id: "service.preset.\(port).grant")
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([words, have, Stack.row([step]), confirm, notice], spacing: 4), y: 3)
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private func confirming(_ on: Bool) {
         isConfirming = on
@@ -502,8 +490,7 @@ private final class ServicePresetLine: NSView {
         have.isHidden = !isGranted
         step.title = CopyTemplate.fill(
             ServiceCopy.on(store.host, DesignCopy.Extensions.serviceGrantStep), ["computer": computer.name, "port": String(port)]) + "…"
-        step.setAccessibilityLabel(step.title)
-        step.superview?.isHidden = isGranted || !isOffered || isConfirming
+        step.superview?.setShown(!isGranted && isOffered && !isConfirming)
         step.isBusy = isBusy
         step.isEnabled = isLive || isBusy
         step.onPress = { [weak self] in self?.confirming(true) }

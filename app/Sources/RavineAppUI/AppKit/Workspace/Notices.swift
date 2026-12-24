@@ -110,11 +110,10 @@ final class RemarkRow: Pane {
         case .symbol(let name, let paint): Glyph(name, size: 10, paint)
         case .rail(let kind): RailView(Rail.Style(kind) ?? .dashed)
         }
-        if mark is RailView { mark.fix(width: Rail.width, height: 18) }
+        if mark is RailView { mark.fix(height: 18) }
         let tag = remark.tag.map { OpticalBadge($0, remark.id == "gap" ? .attention : .neutral, face: .sans) }
-        for label in [lead, tag as NSView?].compactMap({ $0 }) { label.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        pin(Stack.bar([mark, tag, lead, text].compactMap { $0 }, [act]), x: 14)
-        edgeLine(atTop: false)
+        pin(Stack.bar([mark, tag, lead.holding(), text].compactMap { $0 }, [act]), x: 14)
+        edgeLine(.bottom)
         fix(height: Self.height)
         setGroup("ravine.workspace.remark.\(remark.id)")
         show(remark)
@@ -128,7 +127,7 @@ final class RemarkRow: Pane {
         text.toolTip = remark.text
         background = remark.wash
         setAccessibilityLabel([remark.tag, remark.lead, remark.text].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " "))
-        act.isHidden = remark.act == nil
+        act.setShown(remark.act != nil)
         if let said = remark.act {
             act.title = said.title
             act.setAccessibilityLabel(said.title)
@@ -179,17 +178,14 @@ struct LensBlank {
     }
 }
 
-/// A `LensBlank` in the middle of the place of the rows.
+/// A `LensBlank` in the place of the rows.
 final class BlankView: Pane {
-    private(set) var acts: [OpticalButton] = []
-    private(set) var said = ""
-    private let column = Stack.column(spacing: 10, fills: false)
+    private var state: EmptyStateView?
+    private var said = ""
+    var acts: [OpticalButton] { state?.actions ?? [] }
 
     init() {
         super.init(background: .e1)
-        column.alignment = .centerX
-        center(column)
-        column.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -48).isActive = true
         setGroup("ravine.workspace.blank")
     }
 
@@ -197,13 +193,12 @@ final class BlankView: Pane {
         let key = "\(blank.isReading) \(blank.isAlert) \(blank.text) \(blank.acts.map(\.title))"
         if key != said {
             said = key
-            let text = OpticalLabel(blank.text, blank.isAlert ? .carmine : .ink2, weight: .medium, lines: 0)
-            text.alignment = .center
-            let words = Stack.row([blank.isReading ? Spinner() : nil, text].compactMap { $0 })
-            acts = blank.acts.map { OpticalButton($0.title, compact: true) }
-            column.arrangedSubviews.forEach { $0.removeFromSuperview() }
-            column.addArrangedSubview(words)
-            if !acts.isEmpty { column.addArrangedSubview(Stack.row(acts)) }
+            state?.leaveShell()
+            let next = EmptyStateView(
+                blank.text, blank.isAlert ? .carmine : .ink2, isReading: blank.isReading,
+                actions: blank.acts.map { OpticalButton($0.title, compact: true) })
+            pin(next)
+            state = next
             setAccessibilityLabel(blank.text)
         }
         // A button does what the blank says now, not what it said when the button was made.
@@ -230,15 +225,14 @@ final class ListHead: Pane {
             let label = OpticalLabel(column.name, .ink3, size: Plex.Size.small)
             label.alignment = .right
             if let width = column.width { label.fix(width: width) }
-            label.setContentCompressionResistancePriority(.required, for: .horizontal)
-            return label
+            return label.holding()
         }
         super.init(background: .e1)
         for view in [detail, gap, partial] { view.isHidden = true }
         let bar = Stack.bar([title, detail, gap, partial], [Stack.row(figures, spacing: 0)])
         bar.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
         pin(bar)
-        edgeLine(atTop: false)
+        edgeLine(.bottom)
         fix(height: Metrics.lensHeaderHeight)
         title.setAccessibilityRole(.staticText)
     }

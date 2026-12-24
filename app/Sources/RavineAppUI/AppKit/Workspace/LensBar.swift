@@ -46,13 +46,11 @@ final class LensBar: Pane {
     init(_ filter: LensFilter) {
         self.filter = filter
         field = OpticalField(
-            "Filter…", id: "ravine.lens.filter", label: "Filter", symbol: "line.3.horizontal.decrease", accessory: clear)
+            "Filter…", id: "ravine.lens.filter", label: "Filter", symbol: "line.3.horizontal.decrease", accessory: clear).leavingOnEscape()
         // Without room for all, the span gives way first, since the spine says it, then the kinds.
         room = Stack.row([reports, kinds, scope], spacing: 4)
         super.init(background: .e1)
-        let gap = NSView()
-        gap.setContentHuggingPriority(.init(1), for: .horizontal)
-        let bar = Stack.filled(tabs + [gap, newest, room, field, inspector], spacing: 4)
+        let bar = Stack.bar(tabs, [newest, room, field, inspector], spacing: 4)
         bar.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
         for view in tabs { bar.setCustomSpacing(2, after: view) }
         pin(bar)
@@ -60,7 +58,7 @@ final class LensBar: Pane {
         fieldWidth.priority = .init(740)
         fieldWidth.isActive = true
         field.widthAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
-        edgeLine(atTop: false)
+        edgeLine(.bottom)
         setGroup("ravine.lens.bar", label: "Lenses")
 
         for (tab, lens) in zip(tabs, ComputerLens.allCases) { tab.onPress = { [weak self] in self?.onLens?(lens) } }
@@ -73,10 +71,6 @@ final class LensBar: Pane {
         field.onChange = { filter.text = $0 }
         field.onSubmit = { [weak self] in self?.onRows?() }
         field.onArrow = { [weak self] in if $0 > 0 { self?.onRows?() } }
-        field.onEscape = { [weak self] in
-            self?.field.blur()
-            return true
-        }
         arrived(0)
     }
 
@@ -153,19 +147,14 @@ final class BarButton: Pressable {
     var alert: String? { didSet { if alert != oldValue { showWords() } } }
 
     private let words = OpticalLabel("", weight: .medium), figure = OpticalLabel("", .ink3, face: .mono)
-    private let dot = Pane(background: .carmine)
-    private let mark: NSView?
+    private let dot = Dot(.carmine)
 
     init(_ title: String, id: String, tip: String? = nil, mark: NSView? = nil, hasMenu: Bool = false) {
         self.title = title
-        self.mark = mark
         super.init(label: title, id: id, tip: tip)
-        if mark is RailView { mark?.fix(width: Rail.width, height: 12) }
-        dot.fix(width: 6, height: 6)
-        dot.layer?.cornerRadius = 3
+        if mark is RailView { mark?.fix(height: 12) }
         let chevron = hasMenu ? Glyph("chevron.down", size: 8.5, weight: .semibold) : nil
-        for label in [words, figure] { label.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        pin(Stack.row([mark, words, figure, dot, chevron].compactMap { $0 }, spacing: 6).hug(), x: 9)
+        pin(Stack.row([mark, words.holding(), figure.holding(), dot, chevron].compactMap { $0 }, spacing: 6).hug(), x: 9)
         fix(height: Metrics.controlHeight(compact: false))
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)

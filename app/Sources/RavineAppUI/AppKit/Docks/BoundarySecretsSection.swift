@@ -62,21 +62,18 @@ final class BoundarySecrets: BoundarySection {
 // MARK: - Attaching, in both docks
 
 /// One attachment: what it joins, `name → VARIABLE`, and the button that undoes it.
-final class AttachmentLine: NSView {
+final class AttachmentLine: Pane {
     private let name = OpticalLabel("", face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
     private let variable = OpticalLabel("", face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
     private let detach = OpticalButton("Detach", style: .subtle, compact: true)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         variable.isSelectable = true
-        let arrow = OpticalLabel("→", .ink3, face: .mono, size: Plex.Size.caption)
-        arrow.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let arrow = OpticalLabel("→", .ink3, face: .mono, size: Plex.Size.caption).holding()
         pin(Stack.column([DockRow([Stack.row([name, arrow, variable], spacing: 5)], [detach]), notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ name: String, _ variable: String, isBusy: Bool, isLive: Bool, problem: String?, onDetach: @escaping @MainActor () -> Void
@@ -92,7 +89,7 @@ final class AttachmentLine: NSView {
 
 /// Attaches a secret to a computer. The dock the form stands in gives one of the two, and the other is
 /// picked in the form.
-final class AttachForm: NSView {
+final class AttachForm: Pane {
     struct Choice {
         let id: UInt64
         let title: String
@@ -105,13 +102,13 @@ final class AttachForm: NSView {
     var problem: String? { notice.text }
 
     private let store: RavineStore
-    private let picker: DockPicker
+    private let picker: OpticalPicker
     private let variable = OpticalField("ENV_VAR", face: .mono).leavingOnEscape()
     private let attach = OpticalButton("Attach")
     private let row: Stack
     private let needs = AttachNeedsList()
     private let steps = DockGhosts()
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     /// What is picked, read only in the history it was picked in: the next one numbers others the same.
     private var picked = HistoryPick<UInt64>()
@@ -121,14 +118,12 @@ final class AttachForm: NSView {
 
     init(_ store: RavineStore, picks: String, label: String) {
         self.store = store
-        picker = DockPicker(picks, label: label, width: 112)
+        picker = OpticalPicker(picks, label: label, width: 112)
         row = Stack.filled([picker, variable, attach])
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([steps, row, needs, notice], spacing: 6))
         variable.onChange = { [weak self] _ in self?.edited() }
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     private func edited() {
         sent = nil
@@ -191,8 +186,8 @@ final class AttachForm: NSView {
         } ?? []
         notice.text = store.text(of: sequence)
         row.setShown(isOffered)
-        if !isOffered { needs.isHidden = true }
-        setShown(isOffered || !steps.isHidden || !notice.isHidden)
+        if !isOffered { needs.setShown(false) }
+        setShown(isOffered || !steps.ghosts.isEmpty || notice.text != nil)
     }
 
     private var typed: String { variable.text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -200,29 +195,30 @@ final class AttachForm: NSView {
 
 /// What attaching needs that the computer does not have yet: a box for each thing to turn on, and a word
 /// on a closed network. Every box starts unticked, and what is unticked is not turned on.
-final class AttachNeedsList: NSView {
+final class AttachNeedsList: Pane {
     private(set) var allows = false
     private(set) var reads = false
     private var needs: AttachNeeds?
     private let column = Stack.column(spacing: 6)
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         pin(column)
         isHidden = true
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func untick() {
         (allows, reads, needs) = (false, false, nil)
     }
 
     func show(_ needs: AttachNeeds?) {
-        isHidden = needs?.isEmpty ?? true
+        setShown(needs?.isEmpty == false)
         guard needs != self.needs else { return }
         self.needs = needs
-        column.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        // A box that comes back, as when the network mode went to open and back, comes back unticked.
+        if needs?.allow.isEmpty != false { allows = false }
+        if needs?.read.isEmpty != false { reads = false }
+        column.arrangedSubviews.forEach { $0.leaveShell() }
         guard let needs else { return }
         func box(_ title: String, _ hosts: [String], why: String, _ ticked: ReferenceWritableKeyPath<AttachNeedsList, Bool>) {
             guard !hosts.isEmpty else { return }
@@ -237,9 +233,7 @@ final class AttachNeedsList: NSView {
         box(DesignCopy.Hosts.attachRead, needs.read, why: DesignCopy.Hosts.attachReadWhy, \.reads)
         if needs.closed {
             let words = OpticalLabel(DesignCopy.Hosts.attachClosed, size: Plex.Size.small, lines: 0)
-            let line = Stack.filled([DockLead(Glyph("lock", .amberText), height: 16), words], spacing: 8)
-            line.alignment = .top
-            column.addArrangedSubview(DockCard(line, .amberWash))
+            column.addArrangedSubview(Pane(Stack.led(by: Glyph("lock", .amberText), [words]), on: .flat(.amberWash)))
         }
     }
 }

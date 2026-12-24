@@ -48,7 +48,7 @@ final class SpineView: Pane {
     let host: HostID
     /// The menu or the card open under one of its controls.
     weak var openMenu: MenuSurface?
-    weak var card: SpineCard?
+    weak var card: AnchoredCard?
     private(set) var model: OpticalSpineModel?
     /// The computer a fork made here has, once it is there.
     private var forkedName = HistoryPick<String>() { didSet { needsUpdateConstraints = true } }
@@ -68,7 +68,8 @@ final class SpineView: Pane {
 
     /// What a menu, a card or an export under way is about: it is let go of when this is another.
     private struct Shown: Equatable { let history: String?, scope: ComputerScope }
-    /// What the bench is drawn from, but for the lens and the lines selected.
+    /// What the bench is drawn from, but for the lens and the lines selected. `chain` is every computer in its
+    /// past, those dropped since too.
     private struct BenchKey: Equatable {
         let computer: ComputerRow, scope: ComputerScope, chain: [UInt64], names: [String]
         let logs: [UInt64], grains: [UInt64], checkpoints: [[CheckpointRow]], damage: [VerifyPin?], isBehind: Bool
@@ -109,13 +110,13 @@ final class SpineView: Pane {
                 equalTo: left.leadingAnchor, constant: SpineCapText.leading + SpineCapText.markSide + SpineCapText.gap),
             words.trailingAnchor.constraint(lessThanOrEqualTo: left.trailingAnchor, constant: -SpineCapText.trailing),
         ])
-        edgeLine(atTop: false)
+        edgeLine(.bottom)
         setGroup("ravine.spine", label: "Spine")
 
         aperture.onJumpToLine = { [weak self] in self?.onJump?($0, nil) }
         aperture.onFilterKind = { [weak self] in self?.onFilter?($0) }
         canvas.onReadout = { [weak self] in self?.read(out: $0) }
-        canvas.onOpenReceipt = { store.openReceipt(computer: id, span: $0) }
+        canvas.onOpenReceipt = { [weak self] in self?.openReceipt($0, in: self?.history) }
         canvas.onJump = { [weak self] in self?.jump(to: $0, near: $1) }
         live.onPress = { store.returnToLive(computer: id) }
         ends.onPress = { [weak self] in self?.openEnds() }
@@ -167,11 +168,11 @@ final class SpineView: Pane {
     }
 
     private func benchKey(_ row: ComputerRow, _ scope: ComputerScope) -> BenchKey {
-        let chain = ReceiptCut.ancestors(of: id, store: store) + [id]
+        let chain = store.forkAncestors(of: id) + [id]
         return BenchKey(
             computer: row, scope: scope, chain: chain, names: chain.map { store.computerName($0) ?? "" }, logs: chain.map { store.feed($0).logVersion },
             grains: chain.map { store.feed($0).grainVersion }, checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
-            damage: (store.forkAncestors(of: id) + [id]).map { store.feed($0).verifyFailure },
+            damage: chain.map { store.feed($0).verifyFailure },
             isBehind: store.fleetSummary.recorderState == .behind && store.connectionState.isLive)
     }
 
@@ -220,12 +221,14 @@ final class SpineView: Pane {
         forked.title = isNarrow ? made?.name ?? "" : "Open \(made?.name ?? "")"
         forked.setAccessibilityLabel("Open \(made?.name ?? "")")
         forked.onPress = { [weak self, store] in
-            guard let made else { return }
+            guard let made, store.projection?.history == history else { return }
             self?.forkedName.set(nil, in: nil)
             store.openComputer(made.id)
         }
 
-        busyRow.isHidden = !isBusy && !forking
+        // A card goes with its button, and says how the fork it sent stands: neither leaves before it does.
+        let isNaming = card?.isOpen == true && card?.anchor === fork
+        busyRow.isHidden = !isBusy && (!forking || isNaming)
         busy.text = forking && !isBusy ? "\(DesignCopy.Progress.fork)…" : (row.state == .settingUp && row.parentComputer == nil ? store.baseImageStatus?.compactSubtitle : nil) ?? row.stateWord
         start.isHidden = !isLive || isBusy || row.state != .stopped
         start.isEnabled = isFree
@@ -255,12 +258,12 @@ final class SpineView: Pane {
         boundary.isOn = shell.dock(for: .computer(id)) == .boundary
         boundary.style = isChanging ? .ghost : .raised
         boundary.setAccessibilityValue(isChanging ? "\(row.networkMode.rawValue), \(DesignCopy.Progress.mode)" : row.networkMode.rawValue)
-        showReceipt(row, history, isOnline: isOnline, isFree: isFree, isBusy: isBusy, hasFork: forking || made != nil)
+        showReceipt(row, history, isOnline: isOnline, isFree: isFree, canFork: isNaming || !isBusy && !forking && made == nil, isBusy: isBusy)
     }
 
-    private func showReceipt(_ row: ComputerRow, _ history: String?, isOnline: Bool, isFree: Bool, isBusy: Bool, hasFork: Bool) {
+    private func showReceipt(_ row: ComputerRow, _ history: String?, isOnline: Bool, isFree: Bool, canFork: Bool, isBusy: Bool) {
         for view in [copyPlace, export] { view.isHidden = receipt == nil }
-        fork.isHidden = receipt == nil || isBusy || hasFork
+        fork.isHidden = receipt == nil || !canFork
         restore.isHidden = receipt == nil || isBusy
         guard let receipt else { return }
         let isCopied = receiptCopy.showsCopied(.markdown)
@@ -288,7 +291,7 @@ final class SpineView: Pane {
     /// A menu, a card or an export is of the history and the span it was opened in.
     private func leave() {
         if last?.history != store.projection?.history { forkedName.set(nil, in: nil) }
-        closePopovers()
+        while closePopovers() {}
         copying?.cancel()
         copying = nil
         copyError = nil
@@ -313,9 +316,14 @@ final class SpineView: Pane {
         return aperture.closePreview()
     }
 
-    var hasPopover: Bool { openMenu?.isOpen == true || card?.isOpen == true }
+    var hasPopover: Bool { openMenu?.isOpen == true || card?.isOpen == true || aperture.hasPreview }
 
     // MARK: Doing
+
+    /// Shows a receipt that was offered in `history`: in another its checkpoints are others.
+    func openReceipt(_ span: ReceiptSpan, in history: String?) {
+        if store.projection?.history == history { store.openReceipt(computer: id, span: span) }
+    }
 
     /// Takes a checkpoint, unless the computer cannot be saved now or one is being taken.
     @discardableResult
@@ -353,7 +361,7 @@ final class SpineView: Pane {
     /// Writes the receipt to a file the person chooses, in the history it was shown in or not at all.
     func saveExport(_ format: ExportFormat, _ span: ReceiptSpan, _ history: String?) {
         let key = WorkspaceScoping.receiptKey(computer: id, span: span)
-        guard let round = fileExport.choose(key) else { return }
+        guard store.connectionState.isLive, store.projection?.history == history, let round = fileExport.choose(key) else { return }
         let base = span.from.map { "receipt-\($0)-\(span.to)" } ?? "receipt-\(span.to)"
         let name = switch format {
         case .markdown: "\(base).md"
@@ -361,14 +369,14 @@ final class SpineView: Pane {
         case .bundle: base
         }
         chooseFile(name, format, window) { [weak self, store, id] url in
-            guard let url, let history, store.projection?.history == history else {
-                self?.fileExport.dismiss(round: round)
-                return
+            guard let self else { return }
+            // While the person chose, the spine may have gone to another receipt or another history.
+            guard let url, let history, store.projection?.history == history, fileExport.begin(key, round: round) else {
+                return fileExport.dismiss(round: round)
             }
-            let isTracked = self?.fileExport.begin(key, round: round) == true
-            Task {
+            Task { [weak self] in
                 _ = await Self.write(store, id, span, format, to: url.path, history)
-                if isTracked { self?.fileExport.finish(key, round: round) }
+                self?.fileExport.finish(key, round: round)
             }
         }
     }
@@ -389,7 +397,7 @@ final class SpineView: Pane {
     /// Opens the line of `stratum` nearest to a moment of the bench. One that was let go of leads to the
     /// oldest line held after it.
     private func jump(to stratum: Int, near ns: Int64) {
-        guard let model else { return }
+        guard let model, store.projection?.history == history else { return }
         func distance(_ line: RecordLine) -> Double { abs(TimelineAxis.span(line.timeNs, ns)) }
         func owner(_ line: RecordLine) -> UInt64 { if case .computer(let id) = line.computer { id } else { id } }
         guard store.scope(of: id).isLive else {
@@ -417,6 +425,7 @@ final class SpineView: Pane {
             guard let own = model.marks.first(where: \.isOwn),
                   let from = model.way.way(to: own.id).first(where: { times[$0].map { $0 < near.timeNs } ?? false })
             else {
+                guard store.projection?.computer(of) != nil else { return }
                 shell.requestRecordNavigation(computer: of, action: .jump(near.seq))
                 store.openComputer(of)
                 return
@@ -498,7 +507,8 @@ extension OpticalSpineModel {
             let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: id)
             let forkedAt = isOwn ? nil : store.projection?.computer(chain[at + 1])?.parentCheckpoint
             let fork = forkedAt.flatMap { id in checkpoints.first { $0.id == id } ?? WorkspaceScoping.checkpoint(id, store: store) }
-            let end = isOwn ? nil : fork?.createdAtNs ?? feed.log.lines.last?.timeNs ?? checkpoints.last?.createdAtNs
+            let end = isOwn ? nil : fork?.createdAtNs ?? forkedAt.flatMap { SpineBench.taken($0, in: feed.log)?.timeNs }
+                ?? feed.log.lines.last?.timeNs ?? checkpoints.last?.createdAtNs
             let earliest = [feed.grain.firstNs, feed.log.lines.first?.timeNs, checkpoints.first?.createdAtNs].compactMap { $0 }.min()
             let before = lineage.last
             let start = before.map { max($0.startNs, $0.endNs ?? earliest ?? clock) } ?? earliest ?? end ?? clock
@@ -541,29 +551,45 @@ extension OpticalSpineModel {
 
     /// The earliest damage on the way to `computer`: to its own record, or to that of a computer it was forked
     /// from, one dropped since too, up to the fork. What such a computer did after the fork is not in its past.
+    /// Damage whose place is not known counts from the start of its record: it is never left out for that.
     @MainActor
     private static func damage(
         _ store: RavineStore, _ computer: UInt64, _ lineage: [OpticalSpineSegment]
-    ) -> (timeNs: Int64, seq: UInt64)? {
-        var child = computer, found: [(timeNs: Int64, seq: UInt64)] = []
+    ) -> (timeNs: Int64, seq: UInt64?)? {
+        var child = computer, found: [(timeNs: Int64, seq: UInt64?)] = []
         for id in [computer] + store.forkAncestors(of: computer) {
             defer { child = id }
-            guard let seq = store.feed(id).verifyFailure?.seq else { continue }
+            guard let pin = store.feed(id).verifyFailure, !pin.couldNotCheck else { continue }
             let log = store.feed(id).log, stretch = lineage.first { $0.computerId == id }
-            // The stretch of a computer the state shown no longer names ends where the bench begins.
-            let end = stretch == nil ? lineage.first?.startNs : stretch?.endNs
-            let time = SpineBench.timeNs(forSeq: seq, in: log)
+            // The bench has no stretch of a computer the state shown no longer names: its past ends where the
+            // bench begins.
+            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0, end = stretch == nil ? start : stretch?.endNs ?? .max
+            guard let seq = pin.seq else {
+                found.append((start, nil))
+                continue
+            }
+            // Of a line older than those held, only its own record says about when it was.
+            let isHeld = id == computer || log.lines.first.map { $0.seq <= seq } == true
+            let time = isHeld ? SpineBench.timeNs(forSeq: seq, in: log) : nil
             if id != computer, case .fork(_, let checkpoint) = ReceiptCut.origin(of: child, store: store) {
-                // By their numbers, since a clock can go back between two lines.
-                let fork = log.lines.first { $0.kind == .event(.computerCheckpoint) && $0.fields["checkpoint"]?.uint64Value == checkpoint }?.seq
-                if fork.map({ seq > $0 }) ?? time.flatMap({ time in end.map { time > $0 } }) ?? false { continue }
+                // By their numbers when both are held, since a clock can go back between two lines.
+                if let fork = SpineBench.taken(checkpoint, in: log)?.seq {
+                    if seq > fork { continue }
+                } else if let time, let forkedAt = WorkspaceScoping.checkpoint(checkpoint, store: store)?.createdAtNs, time > forkedAt {
+                    continue
+                }
             }
-            // A record of which no line can be read is damaged from its start.
-            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0
-            if time != nil || store.recordsByComputer[id]?.error != nil {
-                found.append((max(start, min(time ?? start, end ?? .max)), seq))
-            }
+            found.append((max(start, min(time ?? start, end)), seq))
         }
         return found.min { $0.timeNs < $1.timeNs }
+    }
+}
+
+extension SpineBench {
+    /// The line of `log` that says `checkpoint` was taken, and not gone back to.
+    nonisolated static func taken(_ checkpoint: UInt64, in log: RecordLog) -> RecordLine? {
+        log.lines.first {
+            $0.is == .fact && $0.kind == .event(.computerCheckpoint) && $0.taken != false && $0.fields["checkpoint"]?.uint64Value == checkpoint
+        }
     }
 }

@@ -27,6 +27,8 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         /// The width of the window, which decides whether the dock and the inspector fit side by side.
         var windowWidth: @MainActor () -> CGFloat = { RavineMainWindow.current?.contentLayoutRect.width ?? 0 }
         var isWindowShown: @MainActor () -> Bool = { RavineMainWindow.current?.isVisible == true }
+        /// Whether a menu, a card, a sheet or a popover has the keys of the window.
+        var isWindowCovered: @MainActor () -> Bool = { RavineMainWindow.current?.isCovered == true }
     }
 
     let menu = NSMenu()
@@ -34,7 +36,9 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private let app: App
     private let go = NSMenu(title: "Go")
     private let appMenu = NSMenu(title: "Ravine")
-    private let window = NSMenu(title: "Window")
+    private let window = NSMenu(title: "Window"), services = NSMenu(title: "Services")
+    /// Kept: a menu hangs from one item.
+    private lazy var servicesItem = holder(services)
     private var follow: Task<Void, Never>?
 
     init(_ model: ShellModel, app: App) {
@@ -56,7 +60,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
         // AppKit fills a menu before it opens, but not before it looks for a key in it: the key of a
         // computer made since would find nothing.
-        follow = followShell { model.store.fleetSummary.computers.map { "\($0.id) \($0.name)" } } _: { [weak self] _, _ in
+        follow = followValue { model.store.fleetSummary.computers.map { "\($0.id) \($0.name)" } } _: { [weak self] _, _ in
             self.map { $0.menuNeedsUpdate($0.go) }
         }
     }
@@ -67,6 +71,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func install() {
         NSApp.mainMenu = menu
         NSApp.windowsMenu = window
+        NSApp.servicesMenu = services
     }
 
     private func add(_ submenu: NSMenu) { menu.addItem(holder(submenu)) }
@@ -106,18 +111,19 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         return command.isOn()
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) { menu.items = menu === go ? goItems : appItems }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.items = menu === go ? goItems : appItems
+    }
 
     private var appItems: [NSMenuItem] {
-        let services = NSMenu(title: "Services")
-        NSApp?.servicesMenu = services
         // The other of the two ways to quit than the one the setting picks, read again when it is
         // chosen: its key works without the menu being opened since.
         let other = { QuitBehavior.load() == .stopComputers ? QuitBehavior.keepRunning : .stopComputers }
         return [
             plain("About Ravine", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
             item("Settings…", ",") { [app] in app.showSettings() }, .separator(),
-            holder(services), .separator(),
+            servicesItem, .separator(),
             plain("Hide Ravine", #selector(NSApplication.hide(_:)), "h"),
             plain("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             plain("Show All", #selector(NSApplication.unhideAllApplications(_:))), .separator(),
@@ -163,7 +169,10 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
             }
         }
         return [
-            item("Toggle Inspector", "i", isOn: { [model] in model.store.activeComputerId != nil }) { [model, app] in
+            // Behind a panel, a question or a menu there is no inspector to see.
+            item("Toggle Inspector", "i", isOn: { [model, app] in
+                model.store.activeComputerId != nil && model.shell.overlay == .none && model.shell.pendingConfirmation == nil && !app.isWindowCovered()
+            }) { [model, app] in
                 guard let id = model.store.activeComputerId else { return }
                 let width = app.windowWidth()
                 model.shell.toggleInspector(

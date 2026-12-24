@@ -26,7 +26,7 @@ final class ImportSourceForm: Pane {
     let remove: OpticalButton
     /// The three switches, shown once an item is chosen.
     let options: Stack
-    private let path = OpticalLabel("", size: Plex.Size.small, cut: .byTruncatingMiddle)
+    private let path = OpticalLabel("", size: Plex.Size.small, cut: .byTruncatingMiddle).spreading(1)
     private let switches: [(key: WritableKeyPath<ImportChoice, Bool>, knob: OpticalSwitch, words: OpticalLabel)]
 
     /// With `holdsOptions` false the switches are placed by what holds the form, under its own fields.
@@ -40,16 +40,15 @@ final class ImportSourceForm: Pane {
         switches = all.map { key, title, why, id in
             (key, OpticalSwitch(label: title, id: id, tip: why), OpticalLabel(title, size: Plex.Size.small))
         }
-        let pairs = switches.map { Stack.row([$0.knob, $0.words], spacing: 7).hug() }
+        let pairs = switches.map { SwitchWords($0.knob, $0.words) }
         options = Stack.column([Stack.row([pairs[0], pairs[1]], spacing: 14).hug(), pairs[2]], spacing: 6, fills: false)
         super.init()
         let well = Pane()
         well.pin(PlateView(.recessed))
-        well.pin(Stack.row([path, remove], spacing: 4), x: 8)
+        well.pin(Stack.filled([path, remove], spacing: 4), x: 8)
         well.fix(height: Metrics.controlHeight(compact: false))
-        path.setContentHuggingPriority(.init(1), for: .horizontal)
         let from = label.map { ImportSourceForm.fieldLabel($0) }
-        let source = Stack.row([from, well, choose].compactMap { $0 }, spacing: 6)
+        let source = Stack.filled([from, well, choose].compactMap { $0 })
         pin(Stack.column(holdsOptions ? [source, options] : [source], spacing: 6))
         choose.onPress = { [weak self] in
             guard let self, let chosen = self.chooser() else { return }
@@ -73,15 +72,32 @@ final class ImportSourceForm: Pane {
         path.paint = source == nil ? .ink3 : .ink
         path.font = source == nil ? Plex.sans(Plex.Size.small) : Plex.mono(Plex.Size.small - 1)
         path.toolTip = source
-        remove.isHidden = source == nil || !isEnabled
+        remove.setShown(source != nil && isEnabled)
         choose.title = source == nil ? Copy.choose : Copy.change
         choose.isEnabled = isEnabled
-        options.isHidden = source == nil
+        options.setShown(source != nil)
         for (key, knob, words) in switches {
             knob.isOn = choice[keyPath: key]
             knob.isEnabled = isEnabled
             words.paint = knob.isOn ? .ink : .ink2
         }
+    }
+}
+
+/// A switch and its words, which a press turns it by too.
+private final class SwitchWords: Pane {
+    private let knob: OpticalSwitch
+
+    init(_ knob: OpticalSwitch, _ words: OpticalLabel) {
+        self.knob = knob
+        super.init()
+        pin(Stack.row([knob, words], spacing: 7).hug())
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = knob.accessibilityPerformPress() }
     }
 }
 
@@ -109,39 +125,45 @@ final class AppKitImportPanel: FollowingPane {
         self.onClose = onClose
         super.init(background: .e3)
         let home = OpticalLabel(Copy.home, .ink3, face: .mono, size: Plex.Size.small)
-        let to = Stack.row([ImportSourceForm.fieldLabel(Copy.to), home, dest], spacing: 6)
+        let to = Stack.filled([ImportSourceForm.fieldLabel(Copy.to), home, dest])
         let column = Stack.column(
-            [OpticalLabel.heading("\(Copy.title) · \(computer.name)"), form, to, problem, form.options, Stack.row([panelGap(), submit])],
+            [OpticalLabel.heading("\(Copy.title) · \(computer.name)"), form, to, problem, form.options, Stack.bar([], [submit])],
             spacing: 8)
         pin(column, x: 12, y: 12)
         fix(width: Self.width)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        setAccessibilityIdentifier(RavineAccessibilityID.panelImport)
-        form.onChange = { [weak self] _ in self?.needsUpdateConstraints = true }
+        setGroup(RavineAccessibilityID.panelImport)
+        form.onChange = { [weak self] _ in
+            guard let self else { return }
+            // What was refused was the choice before.
+            if store.sent(mine)?.isBusy != true { mine = nil }
+            needsUpdateConstraints = true
+        }
         dest.onChange = { [weak self] in self?.form.choice.setDest($0) }
         dest.onSubmit = { [weak self] in self?.send() }
         submit.onPress = { [weak self] in self?.send() }
     }
 
+    private var isSameHistory: Bool { store.projection?.history == history }
+
+    /// The computer may stop, or go, while the panel is open.
     private var canImport: Bool {
-        form.choice.spec != nil && SpineImportOffer.isOpen(for: computer, in: store) && store.projection?.history == history
-            && store.sent(mine)?.isBusy != true
+        guard isSameHistory, form.choice.spec != nil, let computer = store.projection?.computer(computer.id) else { return false }
+        return SpineImportOffer.isOpen(for: computer, in: store) && store.sent(mine)?.isBusy != true
     }
 
     override func update() {
         let choice = form.choice, sent = store.sent(mine)
         if !dest.isEditing { dest.text = choice.dest }
         dest.isEnabled = choice.source != nil
-        problem.text = choice.destProblem.map(ImportWording.destProblem) ?? (sent?.isBusy == true ? nil : sent?.text) ?? ""
-        problem.isHidden = problem.text.isEmpty
+        problem.say(isSameHistory
+            ? choice.destProblem.map(ImportWording.destProblem) ?? (sent?.isBusy == true ? nil : sent?.text) : UserText.otherHistory)
         submit.isBusy = sent?.isBusy == true
         submit.isEnabled = canImport || submit.isBusy
     }
 
     /// Under way or already ended: the computer's import line shows the rest.
     override func follow() -> [Task<Void, Never>] {
-        [followShell { [store, computer] in store.importsByComputer[computer.id] } _: { [weak self] _, status in
+        [followValue { [store, computer] in store.importsByComputer[computer.id] } _: { [weak self] _, status in
             guard let self, importPanelCloses(status: status, sent: self.store.sent(self.mine) != nil) else { return }
             self.onClose()
         }]
@@ -152,8 +174,10 @@ final class AppKitImportPanel: FollowingPane {
         mine.record(store.submit(.importFiles(computer: computer.id, spec: spec), history: history))
     }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == Key.escape { onClose() } else { super.keyDown(with: event) }
+    override var acceptsFirstResponder: Bool { true }
+    override func takeEscape() -> Bool {
+        onClose()
+        return true
     }
 }
 
@@ -161,7 +185,7 @@ final class AppKitImportPanel: FollowingPane {
 /// left behind once the computer reports it in place, or why nothing was placed.
 final class ImportLineView: Pane {
     private typealias Copy = DesignCopy.Imports
-    private let row = Stack.row(spacing: 10)
+    private let row = Stack.filled([], spacing: 10)
     private let hide: OpticalButton
 
     init(onHide: @escaping @MainActor () -> Void) {
@@ -170,11 +194,9 @@ final class ImportLineView: Pane {
             tip: Copy.dismissWhy, onPress: onHide)
         super.init(background: .e1)
         pin(row, x: 12)
-        edgeLine(atTop: false)
+        edgeLine(.bottom)
         fix(height: 32)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        setAccessibilityIdentifier(RavineAccessibilityID.importLine)
+        setGroup(RavineAccessibilityID.importLine)
     }
 
     /// Shows where the import stands.
@@ -190,8 +212,7 @@ final class ImportLineView: Pane {
         func chips(_ chips: [ImportWording.Chip]) -> [PanelBlock] {
             chips.map { chip in
                 PanelBlock("chip.\(chip.text)") {
-                    let badge = OpticalBadge(chip.text, chip.warn ? .attention : .neutral, face: .sans)
-                    badge.toolTip = chip.help
+                    let badge = OpticalBadge(chip.text, chip.warn ? .attention : .neutral, face: .sans, tip: chip.help)
                     badge.setAccessibilityHelp(chip.help)
                     return badge
                 }

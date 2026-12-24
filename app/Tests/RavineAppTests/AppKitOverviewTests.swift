@@ -112,10 +112,7 @@ private final class Screen {
 
     /// Gives one event to the window, as the app's current one, which a click guard reads.
     private func send(_ event: NSEvent?) throws {
-        let event = try #require(event)
-        NSApp.setValue(event, forKey: "currentEvent")
-        window.sendEvent(event)
-        NSApp.setValue(nil, forKey: "currentEvent")
+        window.take(try #require(event))
         draw()
     }
 

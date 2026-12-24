@@ -4,20 +4,7 @@ import RavineAppCore
 /// One row of a lens as it is drawn. Record, Diff, Network, Traffic and History fill in the parts
 /// their rows have, and each part stands in the same place in every one of them.
 struct RowContent: Equatable, Sendable {
-    enum Tone: Sendable {
-        case ink, ink2, ink3, amber, carmine, emerald
-
-        var color: NSColor {
-            switch self {
-            case .ink: LensPaint.ink
-            case .ink2: LensPaint.ink2
-            case .ink3: LensPaint.ink3
-            case .amber: LensPaint.amber
-            case .carmine: LensPaint.carmine
-            case .emerald: LensPaint.emerald
-            }
-        }
-    }
+    typealias Tone = Paint
 
     /// One letter in the rail's place, as Diff marks a file added, modified or deleted.
     struct Glyph: Equatable, Sendable {
@@ -106,15 +93,15 @@ final class RowView: NSTableRowView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RowView")
     static let height = DesignTokens.Layout.rowHeight
 
-    private static let sans = LensFont.sans(12.5)
-    private static let sansMedium = LensFont.sans(12.5, .medium)
-    private static let sansItalic = LensFont.sans(12.5, italic: true)
-    private static let mono = LensFont.mono(12)
-    private static let monoItalic = LensFont.mono(12, italic: true)
-    private static let glyphFont = LensFont.mono(12, .semibold)
-    private static let tagFont = LensFont.mono(9.5, .medium)
-    private static let sectionFont = LensFont.sans(10.5, .medium)
-    private static let sectionDetailFont = LensFont.mono(11.5)
+    private static let sans = Plex.sans(12.5)
+    private static let sansMedium = Plex.sans(12.5, .medium)
+    private static let sansItalic = Plex.sans(12.5, italic: true)
+    private static let mono = Plex.mono(12)
+    private static let monoItalic = Plex.mono(12, italic: true)
+    private static let glyphFont = Plex.mono(12, .semibold)
+    private static let tagFont = Plex.mono(9.5, .medium)
+    private static let sectionFont = Plex.sans(10.5, .medium)
+    private static let sectionDetailFont = Plex.mono(11.5)
 
     var content = RowContent(spoken: "") {
         didSet {
@@ -199,13 +186,13 @@ final class RowView: NSTableRowView {
     /// The fill of a heading, of the selected row and of the row under the pointer. The selected
     /// row is edged while its table has the keyboard.
     private func drawFill(_ context: CGContext) {
-        let fill = content.isSection ? LensPaint.e0 : isSelected ? LensPaint.e3 : isHovered ? LensPaint.e2 : nil
+        let fill = content.isSection ? Paint.e0.color : isSelected ? Paint.e3.color : isHovered ? Paint.e2.color : nil
         if let fill {
             context.setFillColor(fill.cgColor)
             context.fill(bounds)
         }
         if isSelected, !content.isSection, window?.isKeyWindow == true, window?.firstResponder === superview {
-            context.setStrokeColor(LensPaint.line2.cgColor)
+            context.setStrokeColor(Paint.line2.color.cgColor)
             context.stroke(bounds.insetBy(dx: 0.5, dy: 0.5), width: 1)
         }
     }
@@ -216,7 +203,7 @@ final class RowView: NSTableRowView {
             let width = min(ceil(Self.width(line)), bounds.maxX - 14 - x)
             Self.draw(
                 line, in: CGRect(x: x, y: 0, width: width, height: bounds.height),
-                color: index == 0 ? LensPaint.ink3 : LensPaint.ink2, context: context)
+                color: index == 0 ? Paint.ink3.color : Paint.ink2.color, context: context)
             x += width + 8
         }
     }
@@ -224,7 +211,7 @@ final class RowView: NSTableRowView {
     private func drawLine(_ lines: Lines, _ context: CGContext) {
         let height = bounds.height
         if content.breaksChain {
-            context.setFillColor(LensPaint.carmine.cgColor)
+            context.setFillColor(Paint.carmine.color.cgColor)
             context.fill(CGRect(x: 0, y: 0, width: 2, height: height))
         }
 
@@ -283,7 +270,7 @@ final class RowView: NSTableRowView {
         // The color is that of the ellipsis: every run of the text names its own.
         Self.draw(
             lines.text, in: CGRect(x: x, y: 0, width: max(0, textRight - x), height: height),
-            color: content.kind == .report ? LensPaint.ink2 : LensPaint.ink3, ellipsis: lines.ellipsis,
+            color: content.kind == .report ? Paint.ink2.color : Paint.ink3.color, ellipsis: lines.ellipsis,
             context: context)
     }
 
@@ -294,10 +281,10 @@ final class RowView: NSTableRowView {
         let ink: NSColor
         let edge: NSColor?
         switch kind {
-        case nil: (ink, edge) = (LensPaint.carmine, LensPaint.carmine)
-        case .gap: (ink, edge) = (LensPaint.amber, LensPaint.amber)
-        case .report, .unreadable: (ink, edge) = (LensPaint.ink2, LensPaint.ink3)
-        case .fact, .opinion: (ink, edge) = (LensPaint.ink2, nil)
+        case nil: (ink, edge) = (Paint.carmine.color, Paint.carmine.color)
+        case .gap: (ink, edge) = (Paint.amber.color, Paint.amber.color)
+        case .report, .unreadable: (ink, edge) = (Paint.ink2.color, Paint.ink3.color)
+        case .fact, .opinion: (ink, edge) = (Paint.ink2.color, nil)
         }
         if let edge {
             let radius = DesignTokens.Radius.badge
@@ -336,7 +323,7 @@ final class RowView: NSTableRowView {
                 ? (slanted ? Self.monoItalic : Self.mono)
                 : slanted ? Self.sansItalic : run.medium ? Self.sansMedium : Self.sans
             // A report's text is slanted and a step quieter than a fact's.
-            let color = slanted && run.tone == .ink ? LensPaint.ink2 : run.tone.color
+            let color = slanted && run.tone == .ink ? Paint.ink2.color : run.tone.color
             text.append(
                 NSAttributedString(
                     string: run.text,
@@ -373,7 +360,7 @@ final class RowView: NSTableRowView {
     /// Draws `line` centered on the height of `rect`, in `color` where its runs name none, and
     /// cut with `ellipsis` when it is wider than `rect`.
     private static func draw(
-        _ line: CTLine, in rect: CGRect, color: NSColor = LensPaint.ink3, trailing: Bool = false,
+        _ line: CTLine, in rect: CGRect, color: NSColor = Paint.ink3.color, trailing: Bool = false,
         ellipsis: CTLine? = nil, context: CGContext
     ) {
         guard rect.width > 0 else { return }

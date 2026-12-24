@@ -13,7 +13,7 @@ import RavineClient
 /// Dragging a caliper trims the receipt, dragging between the two slides it, and dragging anywhere
 /// else opens one. With the keyboard in the bench the arrows move the receipt a checkpoint at a time,
 /// Option its start alone and Shift its end; Escape gives a drag up.
-final class SpineCanvas: NSView {
+final class SpineCanvas: DrawnView {
     /// What is under the pointer, or the receipt a drag would open; nil once the pointer leaves.
     var onReadout: ((OpticalSpineReadout?) -> Void)?
     var onOpenReceipt: ((ReceiptSpan) -> Void)?
@@ -79,7 +79,6 @@ final class SpineCanvas: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
         layerContentsRedrawPolicy = .never
         clipsToBounds = true
         for image in strata + [chromeLayer] { image.magnificationFilter = .nearest }
@@ -88,11 +87,7 @@ final class SpineCanvas: NSView {
         focusLayer.lineWidth = Metrics.focusRingWidth
         layer?.sublayers = [ancestryLayer, scaleLayer] + strata + [chromeLayer] + overlays
 
-        addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self))
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(contrastChanged),
-            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        followPointer(.mouseMoved)
         NotificationCenter.default.addObserver(
             self, selector: #selector(focusShownChanged), name: KeyboardFocusTracker.didChangeNotification, object: nil)
         setAccessibilityElement(true)
@@ -100,8 +95,7 @@ final class SpineCanvas: NSView {
         setAccessibilityLabel("Timeline bench")
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    isolated deinit { refresh?.cancel() }
 
     /// The shapes over the images, the lowest first.
     private var overlays: [CAShapeLayer] {
@@ -149,7 +143,7 @@ final class SpineCanvas: NSView {
 
     private func render() {
         guard let model, bounds.width >= 8 else { return }
-        let palette = palette(or: nil), scale = pixelScale, axis = imageAxis(for: model)
+        let palette = look, scale = pixelScale, axis = imageAxis(for: model)
         self.palette = palette
         drawnAxis = axis
 
@@ -208,7 +202,7 @@ final class SpineCanvas: NSView {
             model.lineage.contains { $0.computerId == line.computerId } ? Self.needle(of: line, on: axis) : nil
         }
         let sweep = drag.flatMap { $0.moved && $0.grip == .sweep ? GrainCaliper(a: $0.start.x, b: $0.x) : nil }
-        let showsFocus = hasKeys && KeyboardFocusTracker.shared.isKeyboardNavigating
+        let showsFocus = hasKeys && window?.isKeyWindow == true && KeyboardFocusTracker.shared.isKeyboardNavigating
 
         func fill(_ layer: CAShapeLayer, _ swatch: Swatch, _ path: CGPath?) {
             layer.path = path
@@ -322,12 +316,12 @@ final class SpineCanvas: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let drag, let model else { return }
         self.drag = nil
+        let end = convert(event.locationInWindow, from: nil)
         if drag.moved {
             if let receipt = drag.receipt { onOpenReceipt?(receipt) }
-        } else {
+        } else if bounds.contains(end) {
             press(at: drag.start, shift: drag.shift, in: model)
         }
-        let end = convert(event.locationInWindow, from: nil)
         point(at: bounds.contains(end) ? end : nil)
     }
 
@@ -415,10 +409,6 @@ final class SpineCanvas: NSView {
         if let next = model.way.nudged(receipt, end, by: event.keyCode == Key.left ? -1 : 1) { onOpenReceipt?(next) }
     }
 
-    private enum Key {
-        static let escape: UInt16 = 53, left: UInt16 = 123, right: UInt16 = 124
-    }
-
     private func giveUpDrag() {
         drag = nil
         point(at: nil)
@@ -455,40 +445,22 @@ final class SpineCanvas: NSView {
         scheduleRefresh()
     }
 
-    @objc private func contrastChanged() { render() }
     @objc private func occlusionChanged() { catchUp() }
 
-    override func setFrameSize(_ size: NSSize) {
-        let isNew = size != frame.size
-        super.setFrameSize(size)
-        guard isNew else { return }
+    override func redraw() {
         render()
         scheduleRefresh()
     }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        render()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        render()
-    }
-
     override func viewWillMove(toWindow next: NSWindow?) {
         super.viewWillMove(toWindow: next)
+        // What a drag took hold of stays in the window it was in.
+        if next == nil, drag != nil || pointer != nil { giveUpDrag() }
         let occlusion = NSWindow.didChangeOcclusionStateNotification
         NotificationCenter.default.removeObserver(self, name: occlusion, object: nil)
         if let next {
             NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged), name: occlusion, object: next)
         }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        render()
-        scheduleRefresh()
     }
 
     override func viewDidUnhide() {

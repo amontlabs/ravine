@@ -11,11 +11,11 @@ final class BoundaryHosts: BoundarySection {
     private let none = OpticalLabel("", .ink3, size: Plex.Size.small)
     private let lines = Stack.column(spacing: 0), rules = Stack.column(spacing: 0)
     private let ghosts = DockGhosts()
-    private let presets = DockPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 100)
+    private let presets = OpticalPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 100)
     private let field = OpticalField("host.example.com", face: .mono).leavingOnEscape()
     private let allow = OpticalButton(DesignCopy.Hosts.allowHost), readHost = OpticalButton(DesignCopy.Hosts.readHost)
     private let warning = SignInWarning(cancel: DesignCopy.Presets.addUnread)
-    private let notice = DockNotice(), presetNotice = DockNotice()
+    private let notice = OpticalNotice(), presetNotice = OpticalNotice()
     private let presetForm = HostPresetForm()
 
     /// The host this form sent, until the field is edited again.
@@ -95,7 +95,7 @@ final class BoundaryHosts: BoundarySection {
             needsUpdateConstraints = true
         }
         for (button, isShown) in [(allow, !reads), (readHost, reads)] {
-            button.isHidden = !isShown
+            button.setShown(isShown)
             button.isBusy = isBusy
             button.isEnabled = isBusy || (isLive && !typed.isEmpty && !warns)
             button.onPress = { add(reads, false) }
@@ -132,30 +132,27 @@ final class BoundaryHosts: BoundarySection {
 
 // MARK: - Its rows
 
-private final class HostLine: NSView {
+private final class HostLine: Pane {
     private(set) var host: String?
     private let name = OpticalLabel("", face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
-    private let standing = OpticalLabel("", face: .mono, size: Plex.Size.small - 1, weight: .medium)
+    private let standing = OpticalLabel("", face: .mono, size: Plex.Size.small - 1, weight: .medium).holding()
     private let allow = OpticalButton(DesignCopy.Hosts.allow, compact: true)
     private let read = OpticalSwitch(label: "")
     private let remove = DockRow.remove(tip: "Revoke")
     private let warning = SignInWarning(cancel: DesignCopy.Presets.keepUnread)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
     private let row: DockRow
 
     init() {
         name.isSelectable = true
-        standing.setContentCompressionResistancePriority(.required, for: .horizontal)
         // The button keeps its place when there is nothing to revoke, so the switches stay in one column.
         let place = NSView()
         place.fix(width: Metrics.compactHeight, height: Metrics.compactHeight)
         place.pin(remove)
         row = DockRow([name], [standing, allow, read, place])
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([row, warning, notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ row: BoundaryHostRow, of computer: ComputerRow, _ history: String?, store: RavineStore, ghosts: BoundaryGhosts,
@@ -169,10 +166,9 @@ private final class HostLine: NSView {
 
         // Said before the list and the switch: neither lets a request to a denied host through.
         let isLeftOut = computer.networkMode == .limited && !row.isAllowed && !row.isDenied
-        standing.text = row.isDenied ? DesignCopy.Hosts.alwaysDenied : DesignCopy.Hosts.notAllowed
+        standing.say(row.isDenied ? DesignCopy.Hosts.alwaysDenied : isLeftOut ? DesignCopy.Hosts.notAllowed : nil)
         standing.paint = row.isDenied ? .carmine : .amberText
-        standing.isHidden = !row.isDenied && !isLeftOut
-        allow.isHidden = !isLeftOut
+        allow.setShown(isLeftOut)
         allow.isBusy = underWay == .allowHost
         allow.isEnabled = isLive && (underWay == nil || allow.isBusy)
         allow.onPress = { store.submit(.allowHost(computer: c, host: host), history: history) }
@@ -204,7 +200,7 @@ private final class HostLine: NSView {
         let steps = row.revoke(computer: c)
         let isRevoking = ghosts.revoking.contains(host) || ghosts.revokedByRule.contains(host)
         remove.isBusy = isRevoking || store.isUnderWay(anyOf: steps)
-        remove.isHidden = steps.isEmpty && !remove.isBusy
+        remove.setShown(!steps.isEmpty || remove.isBusy)
         remove.isEnabled = remove.isBusy || (isLive && underWay == nil && !steps.isEmpty)
         let undoes = row.isDenied ? CopyTemplate.fill(DesignCopy.Hosts.removeDeny, ["what": host]) : "Revoke \(host)"
         remove.setAccessibilityLabel(isRevoking ? DesignCopy.Progress.revoke : undoes)
@@ -214,19 +210,17 @@ private final class HostLine: NSView {
 }
 
 /// A rule as the rules of a service are shown: what it does, to what, and a button to take it back.
-private final class HostRuleLine: NSView {
+private final class HostRuleLine: Pane {
     private let badge = OpticalBadge("")
     private let host = OpticalLabel("", face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
     private let what = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
     private let remove = DockRow.remove(tip: DesignCopy.Hosts.serviceRemoveRule)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([DockRow([Stack.row([badge, host, what], spacing: 6)], [remove]), notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(_ row: BoundaryRuleRow, of computer: ComputerRow, _ history: String?, store: RavineStore) {
         let key = ActionKey.serviceRule(computer: computer.id, id: row.id)
@@ -257,18 +251,16 @@ extension OpticalBadge {
 
 /// The warning before reading a subscription's sign-in (`google-sign-in-unread`), with the way out and
 /// the way to read it anyway. Nothing is sent until one is pressed.
-private final class SignInWarning: NSView {
+private final class SignInWarning: Pane {
     private let cancel: OpticalButton
     private let confirm = OpticalButton(DesignCopy.Presets.readAnyway, compact: true)
 
     init(cancel title: String) {
         cancel = OpticalButton(title, compact: true)
-        super.init(frame: .zero)
-        pin(Stack.column([DockNotice(DesignCopy.Presets.signInWarning, .attention), Stack.bar([], [cancel, confirm], spacing: 6)], spacing: 4))
+        super.init()
+        pin(Stack.column([OpticalNotice(DesignCopy.Presets.signInWarning, .attention), Stack.bar([], [cancel, confirm], spacing: 6)], spacing: 4))
         isHidden = true
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(_ isShown: Bool, isEnabled: Bool, onCancel: @escaping @MainActor () -> Void, onConfirm: @escaping @MainActor () -> Void) {
         setShown(isShown)
@@ -279,28 +271,26 @@ private final class SignInWarning: NSView {
 
 /// The hosts of a preset before they are added: one row per host, with its `Read traffic` switch and a
 /// button to leave it out, and a warning when a subscription's sign-in would be read.
-private final class HostPresetForm: NSView {
+private final class HostPresetForm: Pane {
     var onChange: (@MainActor (HostPresetDraft?) -> Void)?
     private let rows = Stack.column(spacing: 0)
-    private let warning = DockNotice(nil, .attention)
+    private let warning = OpticalNotice(nil, .attention)
     private let add = OpticalButton(DesignCopy.Presets.addHosts, style: .primary)
 
     init() {
-        super.init(frame: .zero)
+        super.init()
         let clear = OpticalButton(DesignCopy.Presets.clear) { [weak self] in self?.onChange?(nil) }
-        pin(DockCard(Stack.column([rows, warning, Stack.bar([], [clear, add], spacing: 6)], spacing: 6)))
+        pin(Pane(Stack.column([rows, warning, Stack.bar([], [clear, add], spacing: 6)], spacing: 6)))
         setGroup(nil)
         isHidden = true
     }
 
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-
-    private final class Row: NSView {
+    private final class Row: Pane {
         let read = OpticalSwitch(label: ""), leaveOut = DockRow.remove(tip: "Leave out")
         let listed = OpticalLabel(DesignCopy.Presets.listed, .ink3, face: .mono, size: Plex.Size.small - 1)
 
         init(_ host: String) {
-            super.init(frame: .zero)
+            super.init()
             read.setAccessibilityLabel("\(DesignCopy.Hosts.readToggle) \(host)")
             leaveOut.setAccessibilityLabel("Leave out \(host)")
             let name = OpticalLabel(host, face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
@@ -343,7 +333,7 @@ private final class HostPresetForm: NSView {
 /// have no row in the host list.
 final class BoundarySeen: BoundarySection {
     private let spinner = Spinner(size: 10)
-    private let failed = DockNotice(), unsupported = DockNotice(nil, .neutral, symbol: "info.circle")
+    private let failed = OpticalNotice(), unsupported = OpticalNotice(nil, .neutral, symbol: "info.circle")
     private let again = OpticalButton("Try again", compact: true)
     private let none = OpticalLabel("", .ink3, size: Plex.Size.small)
     private let lines = Stack.column(spacing: 0)
@@ -375,8 +365,7 @@ final class BoundarySeen: BoundarySection {
         if made.isNew(Made(log: feed.logVersion, lists: lists?.value, listed: listed)) {
             hosts = BoundarySeenHost.build(lists: lists?.value, lines: log, allowed: listed)
             let more = BoundarySeenHost.leftOut(lists: lists?.value, lines: log)
-            leftOut.text = more ?? ""
-            leftOut.isHidden = more == nil
+            leftOut.say(more)
         }
         spinner.isHidden = lists?.isLoading != true
         // A read that failed is said even over the lists an older one left: they may no longer stand.
@@ -402,24 +391,22 @@ final class BoundarySeen: BoundarySection {
     }
 }
 
-private final class SeenLine: NSView {
+private final class SeenLine: Pane {
     private(set) var host = ""
     private let name = OpticalLabel("", face: .mono, size: Plex.Size.small, cut: .byTruncatingMiddle)
     private let summary = OpticalLabel("", face: .mono, size: Plex.Size.small - 1)
     private let first = OpticalLabel("", .amberText, face: .mono, size: Plex.Size.small - 1)
     private let allow = OpticalButton(DesignCopy.Hosts.allow, compact: true)
-    private let notice = DockNotice()
+    private let notice = OpticalNotice()
     private let row: DockRow
     private static let freshNs: Int64 = 10 * 60 * 1_000_000_000
 
     init() {
         name.isSelectable = true
         row = DockRow([Stack.column([name, Stack.row([summary, first], spacing: 6)], spacing: 2, fills: false)], [allow], high: true)
-        super.init(frame: .zero)
+        super.init()
         pin(Stack.column([row, notice], spacing: 0))
     }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func show(
         _ seen: BoundarySeenHost, now: Int64, isLit: Bool, isBusy: Bool, isLive: Bool, problem: String?,
@@ -431,8 +418,7 @@ private final class SeenLine: NSView {
         summary.text = seen.summary
         summary.paint = seen.isRefused ? .carmine : .ink3
         let fresh = seen.firstSeenNs.flatMap { now >= $0 && now - $0 < Self.freshNs ? $0 : nil }
-        first.text = fresh.map { "first seen \(WorkbenchFormat.clock(ns: $0))" } ?? ""
-        first.isHidden = fresh == nil
+        first.say(fresh.map { "first seen \(WorkbenchFormat.clock(ns: $0))" })
         allow.isBusy = isBusy
         allow.isEnabled = isLive || isBusy
         allow.onPress = onAllow
