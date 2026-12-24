@@ -161,50 +161,67 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
     return registered;
 }
 
-// Fragment functions over Blood's quads. rv_raised: a fill, a ring of one point in `second_ink`, and a
-// top light of strength `border.x` that follows the corners. rv_recess: the same ring over a shadow of
-// strength `border.x` inside the edge. rv_ridge: one column of the timeline, whose crest runs from
-// `radii.x` to `border.x` points above the bottom, drawn as eight contours over a faint fill.
+// Fragment functions over Blood's quads, each cut to the quad's clip as Blood cuts its own. rv_raised: a
+// fill, a ring of one point in `second_ink`, and a top light of strength `border.x` that follows the
+// corners. rv_recess: the same ring over a shadow of strength `border.x` inside the edge. The light and the
+// shadow are as opaque as the fill, so they fade with it. rv_ridge: one column of the timeline, whose crest
+// runs from `radii.x` to `border.x` points above the bottom, drawn as eight contours over a faint fill: the
+// crest is the strongest, and the ones below it grow stronger toward the rail.
 static const char MATERIALS[] =
     "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n"
-    "struct Slab { float2 p, h; float r, aa, d, cov; };\n"
-    "static Slab slab_of(float2 pt, device const QuadInst &q, float scale) {\n"
-    "  Slab s; s.aa = 0.5f / scale; s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = float(q.radii.x);\n"
-    "  s.d = sdf_rrect(s.p, s.h, s.r, false); s.cov = cover(s.d, s.aa); return s;\n"
+    "static float clip_of(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {\n"
+    "  if ((q.flags & 32u) == 0u) return clip_reject(q.clip, pt) ? 0.0f : 1.0f;\n"
+    "  uint slot = q.flags >> 16u;\n"
+    "  return slot < 16384u ? clip_coverage(clips[slot], pt, aa) : 0.0f;\n"
+    "}\n"
+    "struct Slab { float2 p, h; float r, aa, d, cov, clip; };\n"
+    "static Slab slab_of(float4 pos, device const QuadInst &q, constant FrameUniforms &u,\n"
+    "                    device const ClipRect *clips, float2 target_px) {\n"
+    "  float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;\n"
+    "  Slab s; s.aa = 0.5f / max(u.scale, 1.0f); s.clip = clip_of(q, clips, pt, s.aa);\n"
+    "  s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = max(float(q.radii.x), 0.0f);\n"
+    "  s.d = sdf_rrect(s.p, s.h, s.r, false);\n"
+    "  s.cov = s.r > 0.01f ? cover(s.d, s.aa) : float(all(pt >= q.rect.xy) && all(pt < end));\n"
+    "  return s;\n"
     "}\n"
     "static QuadFOut ringed(Slab s, float4 c, float4 ink) {\n"
     "  float4 k = ink * clamp(s.cov - cover(s.d + 1, s.aa), 0.0f, 1.0f);\n"
-    "  return quad_over((k + c * (1 - k.a)) * s.cov);\n"
+    "  return quad_over((k + c * max(s.cov - k.a, 0.0f)) * s.clip);\n"
     "}\n"
     "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
-    "                            constant FrameUniforms &u [[buffer(1)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pt, q, u.scale);\n"
-    "  if (s.cov <= 0) discard_fragment();\n"
+    "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
+    "                            constant float2 &target_px [[buffer(4)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
+    "  if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
     "  float lip = cover(-sdf_rrect(s.p - float2(0, 1), s.h, s.r, false), s.aa) * float(q.border.x);\n"
-    "  return ringed(s, float4(q.fill) * (1 - lip) + float4(lip), float4(q.second_ink));\n"
+    "  float4 c = float4(q.fill);\n"
+    "  return ringed(s, float4(c.rgb * (1 - lip) + lip * c.a, c.a), float4(q.second_ink));\n"
     "}\n"
     "fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
-    "                            constant FrameUniforms &u [[buffer(1)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pt, q, u.scale);\n"
-    "  if (s.cov <= 0) discard_fragment();\n"
-    "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, false)) * float(q.border.x);\n"
+    "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
+    "                            constant float2 &target_px [[buffer(4)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
+    "  if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
+    "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, s.r <= 0.01f)) * float(q.border.x);\n"
     "  float4 c = float4(q.fill);\n"
-    "  return ringed(s, float4(c.rgb * (1 - dim), dim + c.a * (1 - dim)), float4(q.second_ink));\n"
+    "  return ringed(s, float4(c.rgb * (1 - dim), c.a), float4(q.second_ink));\n"
     "}\n"
     "fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
-    "                           constant FrameUniforms &u [[buffer(1)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; float x = in.pt.x - q.rect.x, w = q.rect.z;\n"
-    "  if (in.pt.x < q.rect.x || in.pt.x >= q.rect.x + w) discard_fragment();\n"
-    "  float aa = 0.5f / u.scale, h0 = float(q.radii.x), h1 = float(q.border.x);\n"
-    "  float h = mix(h0, h1, x / w), m = (h1 - h0) / w, y = q.rect.y + q.rect.w - in.pt.y;\n"
-    "  if (y < -1 || h < 0.05f) discard_fragment();\n"
+    "                           constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
+    "                           constant float2 &target_px [[buffer(4)]]) {\n"
+    "  device const QuadInst &q = qs[in.iid]; float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
+    "  float w = q.rect.z, y = q.rect.y + q.rect.w - pt.y;\n"
+    "  if (w <= 0 || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1 || y > q.rect.w) discard_fragment();\n"
+    "  float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);\n"
+    "  float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;\n"
+    "  if (clip <= 0.0005f || h < 0.05f) discard_fragment();\n"
     "  float a = 0.09f * cover(y - h, aa) * step(0.0f, y);\n"
     "  for (int k = 1; k <= 8; k++) {\n"
     "    float f = k / 8.0f, away = abs(y - h * f) / sqrt(1 + m * m * f * f);\n"
-    "    float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (k - 1));\n"
+    "    float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k));\n"
     "    a = c + a * (1 - c);\n"
     "  }\n"
-    "  return quad_over(float4(q.fill) * a);\n"
+    "  return quad_over(float4(q.fill) * a * clip);\n"
     "}\n";
 
 uint32_t ravine_mac_register_materials(uint64_t host) {

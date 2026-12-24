@@ -12,6 +12,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "secret_field.m"
 #include "preview_window.m"
+#include "../ui_clips.h"
 #include "ui_abi.h"
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
@@ -104,6 +105,185 @@ static void test_materials(const char *png) {
         CGContextRelease(context);
         CGColorSpaceRelease(space);
     }
+    blood_ui_close(host);
+}
+
+// What a frame drew, blue green red alpha, at two pixels a point.
+enum { SHOT_W = 200, SHOT_H = 60, RAISED = UI_QUAD_MATERIAL_BASE + 1, RECESS, RIDGE };
+typedef struct { uint8_t at[SHOT_H * 2][SHOT_W * 2][4]; } Shot;
+
+static uint64_t open_canvas(void) {
+    uint64_t host = blood_ui_open(SHOT_W, SHOT_H, (const uint8_t *)"m", 1, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+    CHECK(ravine_mac_register_materials(host) == 1);
+    return host;
+}
+
+// Draws `quads` over an opaque ground of the linear grey `ground`.
+static void shoot(uint64_t host, Shot *shot, float ground, const QuadInst *quads, size_t count, const ClipRect *clips, size_t clip_count) {
+    QuadInst all[8] = {quad(0, 0, SHOT_W, SHOT_H, 0, 0, 0, ground, 0)};
+    for (size_t i = 0; i < count; i++) all[i + 1] = quads[i];
+    blood_ui_present_frame(host, all, count + 1, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, clips, clip_count, 2 | UI_PRESENT_OFFSCREEN, 0);
+    CHECK(blood_ui_read_pixels(host, &shot->at[0][0][0], sizeof *shot) == sizeof *shot);
+}
+
+// How far apart the two shots are, at the pixel where they differ most.
+static int apart(const Shot *a, const Shot *b) {
+    int most = 0;
+    for (size_t i = 0; i < sizeof *a; i++) most = MAX(most, abs((&a->at[0][0][0])[i] - (&b->at[0][0][0])[i]));
+    return most;
+}
+
+static float linear(uint8_t level) {
+    float e = level / 255.0f;
+    return e <= 0.04045f ? e / 12.92f : powf((e + 0.055f) / 1.055f, 2.4f);
+}
+
+static int level(float light) {
+    return (int)lroundf(255 * (light <= 0.0031308f ? light * 12.92f : 1.055f * powf(light, 1 / 2.4f) - 0.055f));
+}
+
+// How far the pixel's centre is from the edge of a rounded rect, in points: below zero inside.
+static float from_edge(ClipRect c, int x, int y) {
+    float r = c.radii[0], hw = c.rect[2] / 2, hh = c.rect[3] / 2;
+    float dx = fabsf(x / 2.0f + 0.25f - c.rect[0] - hw) - hw + r, dy = fabsf(y / 2.0f + 0.25f - c.rect[1] - hh) - hh + r;
+    return hypotf(fmaxf(dx, 0), fmaxf(dy, 0)) + fminf(fmaxf(dx, dy), 0) - r;
+}
+
+static void test_material_clips(void) {
+    static Shot bare, whole, shot;
+    uint64_t host = open_canvas();
+    shoot(host, &bare, 0.2f, NULL, 0, NULL, 0);
+    QuadInst quads[] = {quad(10, 10, 50, 30, RAISED, 6, 0.5f, 0.05f, 0.3f), quad(10, 10, 50, 30, RECESS, 6, 0.9f, 0.5f, 0.3f), quad(10, 10, 50, 30, RIDGE, 28, 20, 1, 0)};
+    // The left and right halves, a band across the middle that stops at pixel centres, and no area at all.
+    float boxes[][4] = {{0, 0, 30, 60}, {30, 0, 170, 60}, {0, 15.25f, 200, 10}, {30, 0, 0, 60}, {0, 20, 200, 0}};
+    ClipRect clips[] = {{.rect = {0, 0, 200, 60}}, {.rect = {20, 13, 30, 25}, .radii = {12, 12, 12, 12}}};
+    for (int m = 0; m < 3; m++) {
+        shoot(host, &whole, 0.2f, &quads[m], 1, NULL, 0);
+        CHECK(apart(&whole, &bare) > 60);
+        for (int b = 0; b < 5; b++) {
+            QuadInst q = quads[m];
+            memcpy(&q.clip, boxes[b], sizeof boxes[b]);
+            shoot(host, &shot, 0.2f, &q, 1, NULL, 0);
+            int bled = 0, lost = 0;
+            for (int y = 0; y < SHOT_H * 2; y++) for (int x = 0; x < SHOT_W * 2; x++) {
+                float px = x / 2.0f + 0.25f - boxes[b][0], py = y / 2.0f + 0.25f - boxes[b][1];
+                bool in = px >= 0 && px < boxes[b][2] && py >= 0 && py < boxes[b][3];
+                if (memcmp(shot.at[y][x], in ? whole.at[y][x] : bare.at[y][x], 4)) *(in ? &lost : &bled) += 1;
+            }
+            CHECK(bled == 0);
+            CHECK(lost == 0);
+        }
+        QuadInst q = quads[m];
+        q.flags = UI_FLAG_CLIP_INDEX | 1u << 16;
+        shoot(host, &shot, 0.2f, &q, 1, clips, 2);
+        int bled = 0, lost = 0, soft = 0;
+        for (int y = 0; y < SHOT_H * 2; y++) for (int x = 0; x < SHOT_W * 2; x++) {
+            float d = from_edge(clips[1], x, y);
+            bool is_bare = !memcmp(shot.at[y][x], bare.at[y][x], 4), is_whole = !memcmp(shot.at[y][x], whole.at[y][x], 4);
+            if (d > 0.26f) bled += !is_bare;
+            else if (d < -0.26f) lost += !is_whole;
+            else soft += !is_bare && !is_whole;
+        }
+        CHECK(bled == 0);
+        CHECK(lost == 0);
+        CHECK(soft >= 8);
+        // A slot past the end of the clip table hides the quad, as does one the frame has no clip for.
+        for (uint32_t slot = 2; slot <= 16384; slot += 16382) {
+            q.flags = UI_FLAG_CLIP_INDEX | slot << 16;
+            shoot(host, &shot, 0.2f, &q, 1, clips, 2);
+            CHECK(apart(&shot, &bare) == 0);
+        }
+    }
+    blood_ui_close(host);
+}
+
+// A surface on its way out takes its light and its shadow with it.
+static void test_material_fades(void) {
+    static Shot bare, shot;
+    uint64_t host = open_canvas();
+    shoot(host, &bare, 0.2f, NULL, 0, NULL, 0);
+    for (uint32_t kind = RAISED; kind <= RECESS; kind++) {
+        for (int i = 0; i < 2; i++) {
+            float a = i * 0.05f;
+            QuadInst q = quad(10, 10, 50, 30, kind, 6, 0.9f, kind == RAISED ? 0 : a, 0);
+            q.fill[3] = (_Float16)a;
+            shoot(host, &shot, 0.2f, &q, 1, NULL, 0);
+            float least = 1, most = 0;
+            for (int y = 0; y < SHOT_H * 2; y++) for (int x = 0; x < SHOT_W * 2; x++) {
+                least = fminf(least, linear(shot.at[y][x][1]));
+                most = fmaxf(most, linear(shot.at[y][x][1]));
+            }
+            CHECK(least >= 0.2f * (1 - a) - 0.003f);
+            CHECK(most <= 0.2f * (1 - a) + a + 0.003f);
+            CHECK((apart(&shot, &bare) == 0) == (a == 0));
+        }
+    }
+    blood_ui_close(host);
+}
+
+// With neither light nor shadow, both surfaces are Blood's own quad with a border of one point.
+static void test_material_edges(void) {
+    static Shot blood, ours;
+    uint64_t host = open_canvas();
+    for (uint32_t kind = RAISED; kind <= RECESS; kind++) {
+        for (int sharp = 0; sharp < 2; sharp++) {
+            // The sharp ones share an edge that runs through pixel centres.
+            float r = sharp ? 0 : 9, x = sharp ? 10.25f : 10.1f;
+            QuadInst quads[] = {quad(x, 10.25f, 50, 30, 0, r, 1, 0.4f, 0.3f), quad(x + 50, 10.25f, 50.4f, 30.2f, 0, r, 1, 0.4f, 0.3f)};
+            for (int i = 0; i < 2; i++) quads[i].fill[3] = (_Float16)0.6f;
+            shoot(host, &blood, 0, quads, 2, NULL, 0);
+            for (int i = 0; i < 2; i++) quads[i].kind = kind, quads[i].border[0] = 0;
+            shoot(host, &ours, 0, quads, 2, NULL, 0);
+            CHECK(apart(&ours, &blood) <= 1);
+        }
+    }
+    blood_ui_close(host);
+}
+
+static void test_material_ridge(void) {
+    static Shot bare, shot, whole;
+    uint64_t host = open_canvas();
+    shoot(host, &bare, 0, NULL, 0, NULL, 0);
+    // Each contour of this flat ridge runs through pixel centres, so its middle has its full opacity: that
+    // of OverviewRidgeProfile.contourOpacity, over the fill's 0.09. Blood blends in linear light.
+    QuadInst flat = quad(10, 10.25f, 50, 40, RIDGE, 32, 32, 1, 0);
+    shoot(host, &shot, 0, &flat, 1, NULL, 0);
+    int lines[9] = {0};
+    for (int k = 1; k <= 8; k++) {
+        float line = k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k);
+        lines[k] = shot.at[(50 - 4 * k) * 2][70][1];
+        CHECK(abs(lines[k] - level(line + 0.09f * (1 - line))) <= 1);
+    }
+    CHECK(lines[1] > lines[7] + 20 && lines[8] > lines[1] + 20);
+    for (int k = 1; k < 7; k++) CHECK(lines[k] > lines[k + 1]);
+    CHECK(abs(shot.at[(50 - 14) * 2][70][1] - level(0.09f)) <= 1);
+
+    // Nothing is drawn beside or above its rect, and nothing at all when it has no width.
+    QuadInst tall = quad(10, 20, 50, 20, RIDGE, 20.5f, 20.5f, 1, 0), none = quad(30, 10, 0, 40, RIDGE, 32, 32, 1, 0);
+    shoot(host, &shot, 0, &tall, 1, NULL, 0);
+    int outside = 0;
+    for (int y = 0; y < SHOT_H * 2; y++) for (int x = 0; x < SHOT_W * 2; x++) {
+        if (x < 20 || x >= 120 || y < 40 || y >= 82) outside += memcmp(shot.at[y][x], bare.at[y][x], 4) != 0;
+    }
+    CHECK(outside == 0);
+    shoot(host, &shot, 0, &none, 1, NULL, 0);
+    CHECK(apart(&shot, &bare) == 0);
+
+    // Two columns on one slope are the same picture as one column twice as wide, wherever their shared
+    // edge falls: through a pixel's centre, where one draws it and the other must not, or beside it.
+    int worst = 0;
+    for (int i = 0; i < 40; i++) {
+        float x = 10.25f + (i % 2 ? i * 0.5f : i * 0.37f), w = 21.5f;
+        QuadInst pair[] = {quad(x, 10, w, 40, RIDGE, 8, 18, 1, 0), quad(x + w, 10, w, 40, RIDGE, 18, 28, 1, 0)};
+        for (int j = 0; j < 2; j++) for (int c = 0; c < 4; c++) pair[j].fill[c] = (_Float16)0.5f;
+        QuadInst one = pair[0];
+        one.rect[2] = 2 * w;
+        one.border[0] = 28;
+        shoot(host, &shot, 0, pair, 2, NULL, 0);
+        shoot(host, &whole, 0, &one, 1, NULL, 0);
+        worst = MAX(worst, apart(&shot, &whole));
+    }
+    CHECK(worst <= 1);
     blood_ui_close(host);
 }
 
@@ -664,6 +844,10 @@ int main(int argc, char **argv) {
 #define RUN(test) if (argc < 4 || strstr(#test, argv[3])) do { @autoreleasepool { int was = g_failed; test; printf("%-4s %s\n", was == g_failed ? "ok" : "FAIL", #test); } } while (0)
         test_fonts(argv[1]);
         RUN(test_materials(argc > 2 ? argv[2] : NULL));
+        RUN(test_material_clips());
+        RUN(test_material_fades());
+        RUN(test_material_edges());
+        RUN(test_material_ridge());
         RUN(test_window());
         RUN(test_menus(edit, edit_items));
         RUN(test_wake(wake[0]));
