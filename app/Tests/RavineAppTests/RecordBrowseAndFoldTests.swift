@@ -15,12 +15,21 @@ import Testing
         #expect(WorkbenchFormat.fileFoldBucket(for: "/tmp/a.tmp") == "dir1|/tmp")
         #expect(WorkbenchFormat.fileFoldBucket(for: "/tmp/b.tmp") == "dir1|/tmp")
         #expect(WorkbenchFormat.fileFoldBucket(for: "src/a.swift") == "dir1|src")
-        // 2+ level directories bucket by first two components; unrelated subtrees stay separate.
+        // 2+ level system directories bucket by first two components; unrelated subtrees stay separate.
         #expect(WorkbenchFormat.fileFoldBucket(for: "/var/log/syslog") == "dir2|/var/log")
         #expect(WorkbenchFormat.fileFoldBucket(for: "/var/log/journal/abc/sys.journal") == "dir2|/var/log")
         #expect(WorkbenchFormat.fileFoldBucket(for: "/var/cache/apt/pkg.deb") == "dir2|/var/cache")
         #expect(WorkbenchFormat.fileFoldBucket(for: "/var/log/a") != WorkbenchFormat.fileFoldBucket(for: "/var/cache/b"))
         #expect(WorkbenchFormat.fileFoldBucket(for: "/etc/hosts") != WorkbenchFormat.fileFoldBucket(for: "/var/log/syslog"))
+        // Under `/home/<user>` or `/Users/<user>`, direct dotfiles stay exact and subfolders bucket per top-level folder.
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/.bashrc") == "exact|/home/ubuntu/.bashrc")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/.gitconfig") == "exact|/home/ubuntu/.gitconfig")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/.ssh/authorized_keys") == "dir3|/home/ubuntu/.ssh")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/my-app/README.md") == "dir3|/home/ubuntu/my-app")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/my-app/node_modules/lodash/a.js") == "dir3|/home/ubuntu/my-app")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/.ssh/authorized_keys") != WorkbenchFormat.fileFoldBucket(for: "/home/ubuntu/my-app/README.md"))
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/Users/alice/.zshrc") == "exact|/Users/alice/.zshrc")
+        #expect(WorkbenchFormat.fileFoldBucket(for: "/Users/alice/repo/src/main.swift") == "dir3|/Users/alice/repo")
 
         // Common prefix displays the deepest shared folder, or exact path when all match.
         let single = WorkbenchFormat.commonFilePrefix(of: ["/var/log/syslog", "/var/log/syslog"])

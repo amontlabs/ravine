@@ -350,13 +350,19 @@ enum WorkbenchFormat {
         return (absolute, Array(rawParts.dropLast()))
     }
 
-    /// Mechanical directory bucket for folding ≥3 consecutive `file_change` facts without
-    /// hardcoding paths:
+    /// Mechanical directory bucket for folding ≥3 consecutive `file_change` facts:
     /// - bare filename (`foo` or `/foo`): exact path only
     /// - 1-level directory (`/tmp/a` or `src/a.swift`): that directory (`/tmp` or `src`)
-    /// - 2+ level directory (`/var/log/journal/x`, `/home/u/app/node_modules/a/b.js`): first 2 components
+    /// - under a user home (`/home/<user>/…` or `/Users/<user>/…`): direct files in `~` stay
+    ///   exact path only (so dotfiles like `.bashrc` never fold together), and subdirectories
+    ///   bucket by their top-level folder inside `~` (`/home/<user>/.ssh` vs `/home/<user>/app`)
+    /// - other 2+ level directories (`/var/log/journal/x`, `/var/lib/apt/…`): first 2 components
     static func fileFoldBucket(for path: String) -> String {
         guard let parts = fileDirectoryParts(path) else { return "exact|\(path)" }
+        if parts.absolute, parts.dirs.count >= 2, parts.dirs[0] == "home" || parts.dirs[0] == "Users" {
+            if parts.dirs.count == 2 { return "exact|\(path)" }
+            return "dir3|/\(parts.dirs[0])/\(parts.dirs[1])/\(parts.dirs[2])"
+        }
         let prefix = parts.absolute ? "/" : ""
         if parts.dirs.count == 1 {
             return "dir1|\(prefix)\(parts.dirs[0])"

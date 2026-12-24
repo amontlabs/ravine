@@ -2234,6 +2234,9 @@ const fileFoldBucket = p => {
   if (!p) return null;
   const info = fileDirParts(p);
   if (!info) return 'exact|' + p;
+  if (info.abs && info.dirs.length >= 2 && (info.dirs[0] === 'home' || info.dirs[0] === 'Users')) {
+    return info.dirs.length === 2 ? 'exact|' + p : 'dir3|/' + info.dirs[0] + '/' + info.dirs[1] + '/' + info.dirs[2];
+  }
   const pre = info.abs ? '/' : '';
   return info.dirs.length === 1 ? 'dir1|' + pre + info.dirs[0] : 'dir2|' + pre + info.dirs[0] + '/' + info.dirs[1];
 };
