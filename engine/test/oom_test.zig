@@ -533,6 +533,11 @@ fn hostsOverC(gpa: std.mem.Allocator) !void {
     defer ravine.useAllocator(null);
     var tmp = try support.TmpDir.make("oom-hosts");
     defer tmp.remove();
+    // The entries a new server's address is looked for in.
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{tmp.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    try sys.writeFileAtomic(ssh_dir, "config", "Host main\n");
     const data: ravine.RavineStr = .{ .ptr = tmp.path().ptr, .len = tmp.path().len };
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     for ([_][]const u8{ "check", "add", "seen", "update_path", "remove" }) |what| {
@@ -545,6 +550,8 @@ fn hostsOverC(gpa: std.mem.Allocator) !void {
         try statusOf(ravine.ravine_hosts_read(data, &out));
         try statusOf(ravine.ravine_buf_free(&out));
     }
+    try statusOf(ravine.ravine_hosts_infer_name(.{ .ptr = "me@dev.example.com", .len = 18 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
 }
 
 test "the list of hosts read and changed through the C interface, every allocation failed" {

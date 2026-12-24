@@ -2704,7 +2704,7 @@ fn changeHosts(gpa: std.mem.Allocator, data: []const u8, registry: *io.hosts.Reg
         .remove => if (!registry.remove(asked.name)) return "unknown",
         .seen => {
             if (sameHost(registry, asked) == null) return "unknown";
-            try registry.seen(asked.name, asked.last_seen_ns orelse return error.Damaged, asked.os, asked.arch);
+            try registry.seen(asked.name, asked.last_seen_ns.?, asked.os, asked.arch);
         },
         .update_path => {
             const held = sameHost(registry, asked) orelse return "unknown";
@@ -2752,6 +2752,17 @@ pub export fn ravine_hosts_change(data_dir: RavineStr, change_json: RavineStr, o
         error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
     };
     return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = refusal });
+}
+
+pub export fn ravine_hosts_infer_name(ssh_target: RavineStr, out_name: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_name orelse return looseArg(gpa, "out_name is NULL");
+    o.* = empty_buf;
+    var buf: [io.hosts.name_max]u8 = undefined;
+    o.* = looseBuf(gpa, appcore.hosts.inferName(&buf, strOf(ssh_target) orelse return looseArg(gpa, "ssh_target"))) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
 }
 
 /// What `ravine_recipes_list` answers.

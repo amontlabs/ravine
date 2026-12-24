@@ -692,9 +692,14 @@ RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, Ravin
  * end in that name, and its computers would hide them from ssh), "computer_here" (the address is the name
  * of a computer of this machine, which ssh would reach instead), "unknown", "damaged", "read_failed",
  * "not_whole" (the file is written only when all it names is read) or "write_failed". A change_json that
- * is no change is RAVINE_INVALID_ARGUMENT. */
+ * is no change is RAVINE_INVALID_ARGUMENT, and nothing is touched.
+ *
+ * ravine_hosts_infer_name: puts in out_name the name to offer for the server at ssh_target, one that "add"
+ * takes: the first label of its address, with -box after one that names this machine or that domains end
+ * in. Empty when nothing in the address makes a name. */
 RavineStatus ravine_hosts_read(RavineStr data_dir, RavineBuf *out_json);
 RavineStatus ravine_hosts_change(RavineStr data_dir, RavineStr change_json, RavineBuf *out_json);
+RavineStatus ravine_hosts_infer_name(RavineStr ssh_target, RavineBuf *out_name);
 /* the recipes registered in data_dir, as `ravine recipe list` reads them. Needs no engine, no handle and
  * no ravine_client_init. On RAVINE_OK, out_json holds {"v":10,"recipes":[{"name":"...","system":"...",
  * "packages":[{"name":"...","version":"..."},...],"allowed_hosts":["...",...],"required_secrets":["...",

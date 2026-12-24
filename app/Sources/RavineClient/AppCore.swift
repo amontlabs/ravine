@@ -57,7 +57,7 @@ public func exportPath(for path: String) throws(RavineError) -> String {
 /// What the preview of a computer's ports is held to, asked and answered as `ravine_preview_check` does.
 public func checkPreview<Answer: Decodable>(_ type: Answer.Type, request: Data) throws(RavineError) -> Answer {
     var out = emptyBuf
-    let status = withRavineStr(String(decoding: request, as: UTF8.self)) { ravine_preview_check($0, &out) }
+    let status = withRavineStr(request) { ravine_preview_check($0, &out) }
     return try decodeLooseJSON(type, status: status, out: &out, failureMessage: "unreadable answer to a preview's check")
 }
 

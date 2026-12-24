@@ -48,50 +48,8 @@ public enum HostID: Hashable, Sendable, Comparable {
     }
 }
 
-/// One remote host as `{data}/hosts.json` holds it, shared with `ravine` (`engine/src/io/hosts.zig`).
-public struct HostEntry: Hashable, Sendable, Codable {
-    public var name: String
-    public var sshTarget: String
-    public var remoteDataDir: String?
-    public var remoteRavinePath: String?
-    public var addedAtNs: Int64?
-    public var lastSeenNs: Int64?
-    public var arch: String?
-    public var os: String?
-
-    public init(
-        name: String,
-        sshTarget: String,
-        remoteDataDir: String? = nil,
-        remoteRavinePath: String? = nil,
-        addedAtNs: Int64? = nil,
-        lastSeenNs: Int64? = nil,
-        arch: String? = nil,
-        os: String? = nil
-    ) {
-        self.name = name
-        self.sshTarget = sshTarget
-        self.remoteDataDir = remoteDataDir
-        self.remoteRavinePath = remoteRavinePath
-        self.addedAtNs = addedAtNs
-        self.lastSeenNs = lastSeenNs
-        self.arch = arch
-        self.os = os
-    }
-
+extension HostEntry {
     public var id: HostID { .remote(name) }
-    public var endpoint: SSHEndpoint {
-        SSHEndpoint(sshTarget: sshTarget, remoteDataDir: remoteDataDir, remoteRavinePath: remoteRavinePath)
-    }
-
-    public var cachedPlatform: RemotePlatform? {
-        guard let os else { return nil }
-        switch os.lowercased() {
-        case "linux": return .linux
-        case "darwin", "mac": return .mac
-        default: return .other
-        }
-    }
 }
 
 /// Why a host cannot be registered.
@@ -143,41 +101,20 @@ public struct HostRegistry: Sendable {
 
     public var fileURL: URL { URL(fileURLWithPath: dataDirectory).appendingPathComponent("hosts.json") }
 
-    /// The longest host name, in bytes.
-    private static let nameMax = 32
-
     /// The most servers `ravine` reads.
     static let hostsMax = 64
 
-    /// Infers a server name from an SSH destination (`me@devbox.tail.ts.net` -> `devbox`).
-    public static func inferName(from target: String) -> String {
-        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostPart = trimmed.split(separator: "@", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-        let firstPart = hostPart.split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let lower = firstPart.lowercased()
-        let mapped = String(lower.unicodeScalars.map { scalar in
-            let v = scalar.value
-            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v == 0x2D
-            return ok ? Character(scalar) : "-"
-        })
-        let stripped = mapped.drop { ch in
-            guard let ascii = ch.asciiValue else { return true }
-            return ascii < 0x61 || ascii > 0x7A
-        }
-        return String(stripped.prefix(nameMax))
-    }
+    /// The name offered for the server at `target` (`me@devbox.tail.ts.net` -> `devbox`), one that `add`
+    /// takes; empty for none.
+    public static func inferName(from target: String) -> String { inferHostName(sshTarget: target) }
 
     /// The servers of the file, by name, without those Ravine does not take. No file is no server.
     public func load() throws(HostRegistryError) -> [HostEntry] { try read().hosts }
 
     /// The servers of the file, by name, and whether they are all it names.
     func read() throws(HostRegistryError) -> (hosts: [HostEntry], whole: Bool) {
-        let list: List
-        do {
-            list = try readHostsFile(List.self, dataDirectory: dataDirectory)
-        } catch {
-            throw .unreadable(error.userMessage)
-        }
+        let list: HostsList
+        do { list = try readHosts(dataDirectory: dataDirectory) } catch { throw .unreadable(error.userMessage) }
         if let refusal = list.error { throw refusal.error(for: HostEntry(name: "", sshTarget: "")) }
         return (list.hosts.sorted { $0.name < $1.name }, list.whole)
     }
@@ -226,82 +163,39 @@ public struct HostRegistry: Sendable {
             .updatePath, HostEntry(name: name, sshTarget: sshTarget, remoteDataDir: keptDataDir, remoteRavinePath: ravinePath))
     }
 
-    private func changeIfKnown(_ what: Change.What, _ host: HostEntry) throws(HostRegistryError) -> Bool {
+    private func changeIfKnown(_ change: HostsChange, _ host: HostEntry) throws(HostRegistryError) -> Bool {
         do throws(HostRegistryError) {
-            try change(what, host)
+            try self.change(change, host)
             return true
         } catch .unknown {
             return false
         }
     }
 
-    private func change(_ what: Change.What, _ host: HostEntry) throws(HostRegistryError) {
-        let outcome: Outcome
-        do {
-            let encoder = JSONEncoder()
-            encoder.keyEncodingStrategy = .convertToSnakeCase
-            outcome = try changeHostsFile(
-                Outcome.self, dataDirectory: dataDirectory, change: try encoder.encode(Change(change: what, host: host)))
-        } catch {
-            throw .writeFailed((error as? RavineError)?.userMessage ?? error.localizedDescription)
-        }
-        if let refusal = outcome.error { throw refusal.error(for: host) }
+    private func change(_ change: HostsChange, _ host: HostEntry) throws(HostRegistryError) {
+        let refusal: HostsRefusal?
+        do { refusal = try changeHosts(change, host, dataDirectory: dataDirectory) } catch { throw .writeFailed(error.userMessage) }
+        if let refusal { throw refusal.error(for: host) }
     }
+}
 
-    /// What `ravine_hosts_read` answers.
-    private struct List: Decodable {
-        let whole: Bool
-        let hosts: [HostEntry]
-        let error: Refusal?
-    }
-
-    /// What `ravine_hosts_change` takes, and what it answers.
-    private struct Change: Encodable {
-        enum What: String, Encodable {
-            case check, add, remove, seen
-            case updatePath = "update_path"
-        }
-
-        let change: What
-        let host: HostEntry
-    }
-
-    private struct Outcome: Decodable {
-        let error: Refusal?
-    }
-
-    /// Why the list was not read or not changed, as the library names it.
-    private enum Refusal: String, Decodable {
-        case reservedName = "reserved_name"
-        case invalidName = "invalid_name"
-        case invalidSSHTarget = "invalid_ssh_target"
-        case invalidRemoteDataDir = "invalid_remote_data_dir"
-        case invalidRemoteRavinePath = "invalid_remote_ravine_path"
-        case duplicate, full, unknown
-        case domainEnding = "domain_ending"
-        case computerHere = "computer_here"
-        case damaged
-        case notWhole = "not_whole"
-        case readFailed = "read_failed"
-        case writeFailed = "write_failed"
-
-        func error(for host: HostEntry) -> HostRegistryError {
-            switch self {
-            case .reservedName: .reservedName(host.name)
-            case .invalidName: .invalidName(host.name)
-            case .invalidSSHTarget: .invalidSSHTarget(host.sshTarget)
-            case .invalidRemoteDataDir: .invalidRemoteDataDir(host.remoteDataDir ?? "")
-            case .invalidRemoteRavinePath: .invalidRemoteDataDir(host.remoteRavinePath ?? "")
-            case .duplicate: .duplicate(host.name)
-            case .full: .full
-            case .unknown: .unknown(host.name)
-            case .domainEnding: .domainEnding(host.name)
-            case .computerHere: .computerHere(host.sshTarget.split(separator: "@").last.map(String.init) ?? "")
-            case .damaged: .unreadable("it is not a list of servers Ravine can read")
-            case .notWhole: .unreadable("it names a server twice, or one that is not a server")
-            case .readFailed: .unreadable("the file could not be opened")
-            case .writeFailed: .writeFailed("the save failed")
-            }
+extension HostsRefusal {
+    fileprivate func error(for host: HostEntry) -> HostRegistryError {
+        switch self {
+        case .reservedName: .reservedName(host.name)
+        case .invalidName: .invalidName(host.name)
+        case .invalidSSHTarget: .invalidSSHTarget(host.sshTarget)
+        case .invalidRemoteDataDir: .invalidRemoteDataDir(host.remoteDataDir ?? "")
+        case .invalidRemoteRavinePath: .invalidRemoteDataDir(host.remoteRavinePath ?? "")
+        case .duplicate: .duplicate(host.name)
+        case .full: .full
+        case .unknown: .unknown(host.name)
+        case .domainEnding: .domainEnding(host.name)
+        case .computerHere: .computerHere(host.sshTarget.split(separator: "@").last.map(String.init) ?? "")
+        case .damaged: .unreadable("it is not a list of servers Ravine can read")
+        case .notWhole: .unreadable("it names a server twice, or one that is not a server")
+        case .readFailed: .unreadable("the file could not be read")
+        case .writeFailed: .writeFailed("could not lock or write the file")
         }
     }
 }

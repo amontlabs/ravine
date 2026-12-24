@@ -390,13 +390,15 @@ pub const Change = struct {
 
     pub const What = enum { check, add, remove, seen, update_path };
 
-    /// The texts of the change are of `arena`.
+    /// The texts of the change are of `arena`. A host seen says when.
     pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!Change {
         const obj = try json.objectOf(arena, text);
-        return .{
+        const change: Change = .{
             .what = std.meta.stringToEnum(What, try json.reqStr(obj, "change")) orelse return error.Damaged,
             .host = try Registry.hostOf(obj.get("host") orelse return error.Damaged),
         };
+        if (change.what == .seen and change.host.last_seen_ns == null) return error.Damaged;
+        return change;
     }
 };
 

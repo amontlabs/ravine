@@ -2565,7 +2565,7 @@ const exported = [_][]const u8{
     "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
     "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",            "ravine_text_check",
-    "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",
+    "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",           "ravine_hosts_infer_name",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2590,7 +2590,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 103), exported.len);
+    try testing.expectEqual(@as(usize, 104), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3683,6 +3683,10 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_hosts_read")(str(data), &hosts_out));
     defer _ = lib("ravine_buf_free")(&hosts_out);
     try expectHolds(bufText(&hosts_out), "\"whole\":true,\"hosts\":[]");
+    var name_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_infer_name")(str("me@dev.example.com"), &name_out));
+    defer _ = lib("ravine_buf_free")(&name_out);
+    try testing.expectEqualStrings("dev-box", bufText(&name_out));
     var recipes_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_recipes_list")(str(data), &recipes_out));
     defer _ = lib("ravine_buf_free")(&recipes_out);
@@ -4671,12 +4675,34 @@ test "ravine_hosts_read and ravine_hosts_change refuse NULL and what is no chang
         "{\"change\":\"add\",\"host\":{\"name\":\"devbox\"}}",
         "{\"change\":\"rename\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
         "{\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+        // Seen, and not when.
+        "{\"change\":\"seen\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
     }) |bad| try expectCode(invalid, ravine.ravine_hosts_change(data, str(bad), &out));
-    // Seen, and not when.
-    try expectOk(ravine.ravine_hosts_change(data, add, &out));
-    try expectOk(ravine.ravine_buf_free(&out));
-    try expectCode(invalid, ravine.ravine_hosts_change(data, str("{\"change\":\"seen\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}"), &out));
+    // None of them touched the directory: not even the lock's file is there.
+    const left = try sys.listDir(gpa, tmp.path());
+    defer sys.freeNames(gpa, left);
+    try testing.expectEqual(@as(usize, 0), left.len);
     try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "ravine_hosts_infer_name offers a name ravine_hosts_change takes, or none" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-name");
+    defer tmp.remove();
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    for ([_][2][]const u8{ .{ "me@devbox.ts.net", "devbox" }, .{ "me@dev.example.com", "dev-box" }, .{ "me@10.0.0.7", "" } }) |case| {
+        try expectOk(ravine.ravine_hosts_infer_name(str(case[0]), &out));
+        try testing.expectEqualStrings(case[1], bufText(&out));
+        try expectOk(ravine.ravine_buf_free(&out));
+        if (case[1].len == 0) continue;
+        var entry_buf: [128]u8 = undefined;
+        try expectHostsChange(tmp.path(), "check", try std.fmt.bufPrint(&entry_buf, "\"name\":\"{s}\",\"ssh_target\":\"{s}\"", .{ case[1], case[0] }), null);
+    }
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    try expectCode(invalid, ravine.ravine_hosts_infer_name(str("devbox"), null));
+    try expectCode(invalid, ravine.ravine_hosts_infer_name(.{ .ptr = null, .len = 4 }, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 

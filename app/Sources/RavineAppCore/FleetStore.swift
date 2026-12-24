@@ -819,8 +819,9 @@ public final class FleetStore {
         if let registry {
             let now = nowNs()
             stamped = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
-        } else if stamped.addedAtNs == nil {
-            stamped.addedAtNs = nowNs()
+        } else {
+            try Self.noServers.checkAdding(entry)
+            stamped.addedAtNs = entry.addedAtNs ?? nowNs()
         }
         noteRegistryWritten()
         registryChanges += 1
@@ -1243,7 +1244,8 @@ public final class FleetStore {
         return (title, sentence(said, hostName: hostName))
     }
 
-    private func validateAddInputs(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
+    /// The server the Add server form names, with the name offered for it when none is typed.
+    private func addCandidate(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
         let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (trimmedName?.isEmpty == false ? trimmedName! : HostRegistry.inferName(from: trimmedTarget))
@@ -1253,10 +1255,14 @@ public final class FleetStore {
         return .success(candidate)
     }
 
+    /// The list of a fleet that keeps none: macOS keeps this folder empty. A server is held to what every
+    /// list takes all the same.
+    private static let noServers = HostRegistry(dataDirectory: "/var/empty")
+
     /// Why `hosts.json` would not take `entry`, as it is now: `ravine` writes it too. Asked before
     /// anything is done on the server; the add itself asks again under the lock.
     private func refusal(of entry: HostEntry) async -> HostRegistryError? {
-        guard let registry else { return nil }
+        let registry = registry ?? Self.noServers
         return await Self.runBlockingIO {
             do throws(HostRegistryError) {
                 try registry.checkAdding(entry)
@@ -1302,7 +1308,7 @@ public final class FleetStore {
         addServerGeneration &+= 1
         let gen = addServerGeneration
         let candidate: HostEntry
-        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        switch addCandidate(target: target, name: name, remoteDataDir: remoteDataDir) {
         case .success(let entry): candidate = entry
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
@@ -1366,7 +1372,7 @@ public final class FleetStore {
         defer { if addServerGeneration == gen { addServerSubmitting = false } }
 
         let candidate: HostEntry
-        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        switch addCandidate(target: target, name: name, remoteDataDir: remoteDataDir) {
         case .success(let entry): candidate = entry
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
@@ -1505,7 +1511,7 @@ public final class FleetStore {
         addServerSubmitting = true
         defer { if addServerGeneration == gen { addServerSubmitting = false } }
         addServerLastCheck = check
-        let candidate = try validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir).get()
+        let candidate = try addCandidate(target: target, name: name, remoteDataDir: remoteDataDir).get()
         try await finishAddHost(
             candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
             remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
@@ -1823,9 +1829,11 @@ public final class FleetStore {
     }
 
     /// Reaches `host` from now on by what an install said of it, and writes that in `hosts.json`: where
-    /// its `ravine` is, and the data folder its service kept, "" for the default one.
+    /// its `ravine` is, and the data folder its service kept, "" for the default one. A path no command can
+    /// be given, which `hosts.json` refuses, is not kept: the server is reached as before.
     private func keepPaths(of host: HostEntry, ravinePath: String?, keptDataDir: String?) async {
-        let ravinePath = ravinePath?.isEmpty == false ? ravinePath : nil
+        let ravinePath = ravinePath.flatMap { SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
+        let keptDataDir = keptDataDir.flatMap { $0.isEmpty || SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
         guard ravinePath != nil || keptDataDir != nil, let index = remoteHosts.firstIndex(where: { $0.name == host.name }) else { return }
         var kept = remoteHosts[index]
         if let ravinePath { kept.remoteRavinePath = ravinePath }

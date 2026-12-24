@@ -55,7 +55,8 @@ private func callCliLinkOp(
 }
 
 func decodeLooseJSON<T: Decodable>(
-    _ type: T.Type, status: RavineStatus, out: inout RavineBuf, failureMessage: String
+    _ type: T.Type, status: RavineStatus, out: inout RavineBuf, failureMessage: String,
+    decoder: JSONDecoder = RavineJSON.decoder()
 ) throws(RavineError) -> T {
     let answer = consumeBuffer(&out)
     var message = status.message
@@ -63,6 +64,6 @@ func decodeLooseJSON<T: Decodable>(
     if status.code != Int32(RAVINE_OK.rawValue) {
         throw RavineError.failed(RavineErrorCode(rawCode: status.code), message: String(decoding: text, as: UTF8.self))
     }
-    do { return try RavineJSON.decoder().decode(T.self, from: answer) }
+    do { return try decoder.decode(T.self, from: answer) }
     catch { throw RavineError.failed(.protocolViolation, message: failureMessage) }
 }

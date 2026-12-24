@@ -197,6 +197,15 @@ func withRavineStr<R>(_ text: String, _ body: (RavineStr) throws -> R) rethrows 
     }
 }
 
+/// Calls `body` with `bytes` as a borrowed `RavineStr`, as `withRavineStr` does with a text.
+func withRavineStr<R>(_ bytes: Data, _ body: (RavineStr) -> R) -> R {
+    bytes.withUnsafeBytes { raw in
+        withUnsafePointer(to: CChar(0)) { none in
+            body(RavineStr(ptr: raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none, len: raw.count))
+        }
+    }
+}
+
 /// Calls `body` with `text` as `withRavineStr` does, or with `{NULL, 0}` when there is none.
 func withOptionalRavineStr<R>(_ text: String?, _ body: (RavineStr) throws -> R) rethrows -> R {
     if let text { return try withRavineStr(text, body) }

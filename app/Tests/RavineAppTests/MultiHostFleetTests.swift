@@ -1616,6 +1616,8 @@ final class FleetHarness {
         #expect(HostRegistry.inferName(from: "devbox") == "devbox")
         #expect(HostRegistry.inferName(from: "123box.local") == "box")
         #expect(HostRegistry.inferName(from: "--My_Host.example") == "my-host")
+        #expect(HostRegistry.inferName(from: "me@dev.example.com") == "dev-box")
+        #expect(HostRegistry.inferName(from: "me@localhost") == "localhost-box")
         #expect(HostRegistry.inferName(from: "999") == "")
         #expect(HostRegistry.inferName(from: "me@") == "")
         #expect(HostRegistry.inferName(from: "") == "")
@@ -2301,23 +2303,60 @@ final class FleetHarness {
     /// that one from then on, also after the app opens again.
     @Test func anUpdateRegistersTheDataFolderTheServiceKept() async throws {
         let ravinePath = "/home/me/.local/bin/ravine"
-        let kept = Mutex("/srv/ravine")
+        let said = Mutex(ravinePath), kept = Mutex("/srv/ravine")
         let h = try FleetHarness(
             serverChecker: { _, _, _ throws(RavineError) in
                 ServerCheckResult(outcome: .olderInstalled, platform: .linux, installedVersion: "0.1.4", servesDataDir: false, relation: .older)
             },
             serverInstaller: { _, _, _, _, _ throws(RavineError) in
-                ServerInstallResult(outcome: .ok, remoteRavinePath: ravinePath, keptDataDir: kept.withLock { $0 })
+                ServerInstallResult(outcome: .ok, remoteRavinePath: said.withLock { $0 }, keptDataDir: kept.withLock { $0 })
             })
-        for (folder, registered) in [("/srv/ravine", "/srv/ravine"), ("", nil)] as [(String, String?)] {
+        for (path, folder, registered) in [
+            (ravinePath, "/srv/ravine", "/srv/ravine"),
+            // No command can be given these: the server is still reached by what is known of it.
+            ("/home/my user/ravine", "/srv/my data", "/srv/ravine"), ("ravine", "relative", "/srv/ravine"), ("", "/-flag", "/srv/ravine"),
+            (ravinePath, "", nil),
+        ] as [(String, String, String?)] {
+            said.withLock { $0 = path }
             kept.withLock { $0 = folder }
             await h.fleet.updateServer("devbox")
             let reached = SSHEndpoint(sshTarget: "me@devbox", remoteDataDir: registered, remoteRavinePath: ravinePath)
             #expect(try h.registry.load().first?.endpoint == reached)
             #expect(h.fleet.entry(for: devbox)?.endpoint == reached)
             #expect(h.transport("devbox")?.endpoint == reached)
+            #expect(h.fleet.registryError == nil)
         }
         await h.cleanUp()
+    }
+
+    /// A fleet that keeps no list holds a server to what every list takes, before anything is asked of it.
+    @Test func aServerIsHeldToWhatEveryListTakesWithNoList() async throws {
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux)
+        let checks = Mutex(0)
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: FakeEngine()), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: FleetHarness.noCliLink,
+            serverChecker: { _, _, _ throws(RavineError) in
+                checks.withLock { $0 += 1 }
+                return ready
+            },
+            localVersion: "0.2.0")
+        for (target, name, folder, why) in [
+            ("me@gpu box", nil, nil, .invalidSSHTarget("me@gpu box")), ("me@gpu", "dev", nil, .domainEnding("dev")),
+            ("me@gpu", "My Box", nil, .invalidName("My Box")), ("me@gpu", nil, "srv/ravine", .invalidRemoteDataDir("srv/ravine")),
+        ] as [(String, String?, String?, HostRegistryError)] {
+            #expect(await fleet.checkServerForAdd(target: target, name: name, remoteDataDir: folder) == .target)
+            #expect(fleet.addServerError == why.errorDescription)
+            #expect(await fleet.installAndAddServer(name: name ?? "gpu", target: target, remoteDataDir: folder, check: ready) == .target)
+            await #expect(throws: why) {
+                try await fleet.addAlreadyInstalledServer(name: name ?? "gpu", target: target, remoteDataDir: folder, check: ready)
+            }
+        }
+        #expect(fleet.remoteHosts.isEmpty && checks.withLock { $0 } == 0)
+        // The name offered for an address is one it is taken under.
+        #expect(await fleet.checkServerForAdd(target: "me@dev.example.com", name: nil, remoteDataDir: nil) == .planReady(ready))
+        await fleet.stopRemoteHosts()
     }
 
     /// An older server that speaks no version of the protocol this Mac does is updated in place, as
