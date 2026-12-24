@@ -1,0 +1,997 @@
+/// Drives Overview and a computer's workspace without a window, as the app does: what a screen tells goes
+/// through its `Screen.apply` and `ravine.state.reduce`, and the next frame shows what came of it.
+namespace ravine.state
+
+/// The window as it opens. `State` holds private fields, so it is made in its own namespace.
+pub fn State.for_screens() -> State { State {} }
+
+namespace ravine.screens_main_tests
+
+priv const HISTORY: str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+priv const OTHER_HISTORY: str = "ffffffffffffffffffffffffffffffff"
+/// 2026-12-24 10:00:00 UTC.
+priv const T0: i64 = 1_798_106_400_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .Light, .DarkHighContrast, .LightHighContrast]
+
+priv enum Msg { Overview(ravine.overview.Event), Workspace(ravine.workspace.Event) }
+
+priv struct App {
+    look: ravine.parts.Look
+    size: ui.Size = ui.Size { w: 1280.0, h: 760.0 }
+    state: ravine.state.State = ravine.state.State.for_screens()
+    fleet: ravine.presenter.Fleet
+    hosts: Vec<ravine.overview.HostState>
+    lanes: Vec<ravine.parts.Lane> = []
+    counts: Vec<ravine.presenter.StratumCounts> = []
+    entries: Vec<ravine.overview.Entry> = []
+    overview: ravine.overview.Screen = ravine.overview.Screen {}
+    workspace: ravine.workspace.Screen = ravine.workspace.Screen {}
+    meta: ravine.presenter.FeedMeta = ravine.presenter.FeedMeta { lines: 1204, last_seq: 1204 }
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn> = []
+    window: ravine.workspace.Window
+    inspected: Option<ravine.workspace.Inspected> = Option.None
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    totals: Vec<ravine.workspace.HostTotal> = []
+    exchanges: Vec<ravine.workspace.Exchange> = []
+    panels: Vec<ravine.workspace.Panel> = []
+    actions: Vec<ravine.presenter.ActionRow> = []
+    /// What `reduce` left to do, in order.
+    effects: Vec<ravine.state.Effect> = []
+}
+
+priv fn computer(id: u64, name: str, state: ravine.presenter.ComputerState) -> ravine.presenter.FleetComputer {
+    ravine.presenter.FleetComputer { id, name: name.clone(), state, network_mode: .Limited }
+}
+
+priv fn row(id: u64, name: str, state: ravine.presenter.ComputerState) -> ravine.presenter.ComputerRow {
+    ravine.presenter.ComputerRow {
+        id, name: name.clone(), state, network_mode: .Limited, last_checkpoint: .Some(12), hosts: ["pypi.org"], read_hosts: []
+    }
+}
+
+priv fn ask(line: u32, path: str) -> ravine.presenter.AskLineRow {
+    ravine.presenter.AskLineRow {
+        computer: 1, fingerprint: "ab".repeat(32), line, host: "api.github.com", port: 443, method: "POST", path: path.clone()
+        status: .Held, copies: 1, revision: 3
+    }
+}
+
+priv fn event(seq: u64, at: i64, computer: u64, category: ravine.presenter.HistoryCategory, title: str, revert: Option<ravine.presenter.Call>) -> ravine.presenter.HistoryRow {
+    ravine.presenter.HistoryRow { seq, history: .Some(HISTORY), time_ns: .Some(at), computer: .Some(computer), category, title: title.clone(), revert: revert.clone() }
+}
+
+/// A line of atlas's record as the engine stores it.
+priv fn line(seq: u64, shown: ravine.presenter.Shown, query: ravine.presenter.RecordKind, rest: str) -> ravine.presenter.RecordLine {
+    let is_refused = rest.contains("denied")
+    ravine.presenter.RecordLine {
+        seq, raw: "{\"v\":1,\"seq\":$seq,\"is\":\"fact\",$rest}"
+        row: .Some(ravine.presenter.RecordRow {
+            seq, time_ns: T0 + seq.to_i64() * 1_000_000_000, shown, query, outcome: if is_refused { .Some(.Refused) } else { .None }
+        })
+    }
+}
+
+priv const NEWEST: u64 = 1204
+priv const COUNT: u64 = 1204
+
+/// The newest lines of a record, one of each kind over and over.
+priv fn lines(n: u64) -> Vec<ravine.presenter.RecordLine> {
+    let out: Vec<ravine.presenter.RecordLine> = []
+    for i in 0..n {
+        let seq = NEWEST - i
+        let call = "\"conversation\":\"c1\",\"request\":${i / 9}"
+        out.push(match i % 9 {
+            0 => line(seq, .Fact, .ModelCall, "\"kind\":\"model_call\",\"status\":200,\"ms\":1840,$call")
+            1 => line(seq, .Fact, .ToolCall, "\"kind\":\"tool_call\",\"tool\":\"bash\",\"command\":\"pytest -q tests/test_api.py --maxfail=1\",$call")
+            2 => line(seq, .Fact, .ModelCall, "\"kind\":\"model_call\",\"model\":\"claude-opus-5-6\",\"bytes_out\":18230,$call")
+            3 => line(seq, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"/home/ravine/src/app/server/routes.py\"")
+            4 => line(seq, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"pypi.org\",\"bytes_out\":812,\"bytes_in\":2048000")
+            5 => line(seq, .Report, .Report, "\"kind\":\"report\",\"text\":\"All 214 tests pass and the server is ready to ship\"")
+            6 => line(seq, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"telemetry.example.com\",\"denied\":true")
+            7 => line(seq, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":3")
+            _ => ravine.presenter.RecordLine { seq, sub: 1, raw: "{\"v\":1,\"seq\":" }
+        })
+    }
+    out
+}
+
+priv fn record_rows(n: u64) -> ravine.presenter.RecordRows {
+    ravine.presenter.RecordRows {
+        v: 1, rows: lines(n), has_more: true, is_read: true, code: 0, held: n, may_lack_lines: false, total_lines: COUNT, total_reports: 9
+        disk: ravine.presenter.DiskReading {}
+    }
+}
+
+priv fn inspected(seq: u64) -> ravine.workspace.Inspected {
+    for l in lines(27) {
+        if l.seq == seq { return ravine.workspace.Inspected.of(ravine.presenter.InspectedLine { v: 1, seq, sub: l.sub, row: l.row, raw: l.raw.clone() }) }
+    }
+    ravine.workspace.Inspected.of(ravine.presenter.InspectedLine { v: 1, seq, raw: "" })
+}
+
+priv fn taken(id: u64, minute: i64) -> ravine.presenter.CheckpointRow {
+    ravine.presenter.CheckpointRow { id, created_at_ns: T0 + minute * MINUTE, trigger: .Asked }
+}
+
+/// atlas was forked from atlas-base at #5, and has the checkpoints #9 and #12 of its own.
+priv fn bench(base: Option<ravine.workspace.Damage>, own: Option<ravine.workspace.Damage>) -> ravine.workspace.Bench {
+    ravine.workspace.Bench.of([
+        ravine.workspace.Stretch {
+            computer: 7, name: "atlas-base", from_ns: T0, to_ns: T0 + 20 * MINUTE, damage: base
+            checkpoints: [taken(3, 10), taken(5, 20), taken(6, 40)]
+        },
+        ravine.workspace.Stretch {
+            computer: 1, name: "atlas", from_ns: T0 + 20 * MINUTE, to_ns: T0 + 60 * MINUTE, damage: own
+            checkpoints: [taken(9, 35), taken(12, 55)]
+        },
+    ], .None)
+}
+
+/// This Mac and one server, with a computer in each state that a card tells apart.
+priv fn App.new(appearance: ravine.theme.Appearance) -> App {
+    let atlas = ravine.presenter.FleetComputer { waiting_links: 1, ..computer(1, "atlas", .Running) }
+    let borealis = ravine.presenter.FleetComputer { pause_cause: .Some(.DiskFull), ..computer(2, "borealis", .Paused) }
+    let computers: Vec<ravine.presenter.FleetComputer> = [atlas, borealis, computer(3, "cygnus", .Starting), computer(4, "atlas-fork", .Stopped)]
+    let restore: ravine.presenter.Call = .Checkpoints(.Restore(ravine.presenter.Restore { computer: 1, checkpoint: 11 }))
+    let revoke: ravine.presenter.Call = .Network(.RevokeHost(ravine.presenter.HostChange { computer: 1, host: "files.pythonhosted.org" }))
+    let rows: Vec<ravine.presenter.HistoryRow> = [
+        event(40, T0 + 50 * MINUTE, 1, .Boundary, "Allowed files.pythonhosted.org", .Some(revoke)),
+        event(31, T0 + 30 * MINUTE, 1, .Checkpoint, "Checkpoint #12 taken", .None),
+        event(30, T0 + 20 * MINUTE, 1, .Checkpoint, "Checkpoint #11 taken", .Some(restore)),
+        event(12, T0 + 10 * MINUTE, 4, .Fork, "Forked from atlas #10", .None),
+    ]
+    let app = App {
+        // Half of the appearances are drawn with Ravine's Metal surfaces, as a window that holds them is.
+        look: ravine.parts.Look { materials: appearance is .DarkHighContrast | .LightHighContrast, ..ravine.parts.Look.of(appearance) }
+        fleet: ravine.presenter.Fleet { v: 1, hosts: [
+            ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some(HISTORY), computers },
+            ravine.presenter.FleetHost {
+                index: 1, name: .Some("build-box"), is_followed: true, phase: .Disconnected, reason: .None, code: 1
+                history: .Some(OTHER_HISTORY), computers: [computer(1, "remote", .Running)]
+            },
+        ] }
+        hosts: [
+            ravine.overview.HostState {
+                host: 0
+                projection: ravine.presenter.Projection {
+                    v: 1, history: HISTORY, seq: 40, secrets: [], attachments: [], links: [], ports: [], operations: []
+                    computers: [row(1, "atlas", .Running), row(2, "borealis", .Paused), row(3, "cygnus", .Starting), row(4, "atlas-fork", .Stopped)]
+                    ask_lines: [ask(0, "/v1/messages")]
+                }
+                history: ravine.presenter.HistoryRows { v: 1, rows, has_more: false, is_partial: false }
+            },
+            ravine.overview.HostState {
+                host: 1
+                projection: ravine.presenter.Projection {
+                    v: 1, history: OTHER_HISTORY, seq: 3, secrets: [], attachments: [], links: [], ports: [], operations: []
+                    computers: [row(1, "remote", .Running)], ask_lines: []
+                }
+                history: ravine.presenter.HistoryRows {
+                    v: 1, has_more: false, is_partial: true, rows: [event(3, T0 + 25 * MINUTE, 1, .Lifecycle, "Started", .None)]
+                }
+            },
+        ]
+        chamber: ravine.workspace.Chamber.live(ravine.presenter.StratumCounts { of_kind: [9, 4, 1, 3, 1, 2, 0, 0], overflow: 4 }, [
+            particle(1204, 0, -0.5, -0.4, "Model · reply 200"), particle(1203, 1, 0.3, 0.1, "Tool · bash pytest -q tests/test_api.py"),
+            particle(1199, 5, 0.1, 0.5, "Report · All 214 tests pass"),
+        ])
+        bench: bench(.None, .None)
+        window: ravine.workspace.Window.of(0, COUNT, record_rows(60))
+        diff: ravine.presenter.Kept<ravine.presenter.Diff> { v: 1, is_shown: true, value: .Some(ravine.presenter.Diff {
+            gaps: [ravine.presenter.Fact { kind: "gap", text: "{}" }]
+            rows: [
+                ravine.presenter.DiffRow { path: "src/app/server/routes.py", kind: .Changed, size_before: .Some(1200), size_after: .Some(5400) },
+                ravine.presenter.DiffRow { path: "src/app/server/legacy.py", kind: .Removed, size_before: .Some(90_000) },
+                ravine.presenter.DiffRow { path: "tests/test_api.py", kind: .Added, size_after: .Some(640) },
+            ]
+        }) }
+    }
+    let burst: Vec<u64> = [if i % 7 == 0 { i % 40 } else { 0 } for i in 0..421u64]
+    app.lanes = [
+        ravine.parts.Lane { name: "atlas", from: 0.0, to: 1.0, crest: ravine.parts.ridge_crest(burst) },
+        ravine.parts.Lane { name: "borealis", from: 0.2, to: 0.6, lifecycle: .Paused },
+        ravine.parts.Lane { name: "cygnus", from: 0.9, to: 1.0, lifecycle: .Changing },
+        ravine.parts.Lane { name: "atlas-fork", from: 0.4, to: 0.7, lifecycle: .Stopped, fork: .Some(ravine.parts.Fork { parent: 0, at: 0.35 }) },
+        ravine.parts.Lane { name: "remote", from: 0.1, to: 1.0, lifecycle: .Unobserved },
+    ]
+    app.counts = Vec.filled(5, ravine.presenter.StratumCounts { of_kind: [9, 4, 1, 0, 0, 0, 0, 0] })
+    app.entries = ravine.overview.latest_first(app.hosts)
+    app.columns = [ravine.presenter.GrainColumn { counts: [i % 5, i % 3, i % 2, i % 4, i % 6], flags: if i == 40 { 9 } else { 0 } } for i in 0..120u64]
+    app.totals = ravine.workspace.host_totals(app.window.answer.rows)
+    app.exchanges = ravine.workspace.exchanges(app.window.answer.rows, app.window.words)
+    app.panels = [ravine.workspace.Panel { title: "Spend today", value: "$$1.84" }]
+    app.told(.Fleet(ravine.state.seen(app.fleet)))
+    app
+}
+
+priv fn particle(seq: u64, kind: u32, u: f64, v: f64, words: str) -> ravine.presenter.ApertureParticle {
+    let p = ravine.presenter.ApertureParticle { seq, computer: 1, u, v, kind, summary_len: words.len().to_u32() }
+    for i in 0..words.len() { p.summary[i] = words.byte(i) }
+    p
+}
+
+/// The same window at atlas's workspace, on `lens`.
+priv fn App.at(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens) -> App {
+    let app = App.new(appearance)
+    app.told(.Open(.Workspace { host: 0, computer: 1 }))
+    app.told(.Lens(lens))
+    app
+}
+
+priv fn App.told(mut app: App, move msg: ravine.state.Msg) {
+    for effect in move ravine.state.reduce(mut app.state, move msg) { app.effects.push(move effect) }
+}
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    if app.state.place == .Overview {
+        let data = ravine.overview.OverviewData {
+            size: app.size, fleet: app.fleet, hosts: app.hosts, lanes: app.lanes, counts: app.counts
+            from_ns: T0, to_ns: T0 + 60 * MINUTE, history: app.entries, screen: app.overview
+        }
+        ravine.overview.draw_overview(mut v, app.state, data, app.look) { move event => .Overview(event) }
+        return
+    }
+    let _ = ravine.workspace.draw_workspace(mut v, app.state, workspace_data(app), app.look) { move event => .Workspace(event) }
+}
+
+priv fn workspace_data(app: App) -> ravine.workspace.WorkspaceData {
+    ravine.workspace.WorkspaceData {
+        size: app.size, host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.hosts[0].projection.computers[0]
+        actions: app.actions, meta: app.meta, chamber: app.chamber, bench: app.bench, columns: app.columns, window: app.window
+        inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }
+        diff: app.diff, hosts: app.totals, exchanges: app.exchanges, panels: app.panels, ssh: "ssh atlas", screen: app.workspace
+    }
+}
+
+priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Overview(event) => if move app.overview.apply(app.state, app.fleet, app.hosts, move event) is .Some(msg) { app.told(move msg) }
+        .Workspace(event) => {
+            let raw = if app.inspected is .Some(inspected) { inspected.line.raw.clone() } else { "" }
+            for msg in move app.workspace.apply(app.state, app.window, raw, move event) { app.told(move msg) }
+        }
+    }
+    cmds
+}
+
+priv fn open(app: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, app.size.w, app.size.h)
+    w.prefer(.Instant)
+    show(mut w, app)
+    w
+}
+
+/// Draws `app` after a change that no input made, such as an answer of the engine.
+priv fn show(mut w: ui.Scene<Msg>, app: App) {
+    w.invalidate()
+    let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+}
+
+priv fn play(mut w: ui.Scene<Msg>, mut app: App, move steps: Vec<ui.Input>) {
+    let _ = ui.Tape { steps: move steps }.run_with(mut w, mut app, mut ui.FakeShell {}, ui.OutlineText {}, draw, on)
+}
+
+/// What the strict layout lint and the contrast lint say: a rule, the words it is about and its detail on each line.
+priv fn findings(w: ui.Scene<Msg>, look: ravine.parts.Look) -> str {
+    let found = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    ui.lint_contrast(w, ui.ContrastConfig { theme: if look.appearance.is_dark() { .Dark } else { .Light } }, mut found)
+    let out = ""
+    for f in found { out.push("${f.rule.slug()}: ${spoken(w, f.node.to_u64())} ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} ${f.measured}\n") }
+    out
+}
+
+priv fn spoken(w: ui.Scene<Msg>, ix: u64) -> str {
+    let d = w.slab.v.decl
+    let at = d.text_at[ix].to_u64()
+    std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix].to_u64()])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_frames(mut w: ui.Scene<Msg>, app: App, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw)
+    }
+}
+
+/// Overview as it is met: at rest, with a card's menu open, asking about a restore, naming a fork, and as History alone.
+priv fn overviews(appearance: ravine.theme.Appearance) -> Vec<App> {
+    let (rest, menu, filters) = (App.new(appearance), App.new(appearance), App.new(appearance))
+    let (whole, folded, empty) = (App.new(appearance), App.new(appearance), App.new(appearance))
+    menu.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    menu.overview.lit = .Some(ravine.parts.Place { lane: 1, at: 0.4 })
+    filters.state.popover = .Some(.Menu(ravine.overview.MENU_FILTERS))
+    filters.overview.categories[1] = true
+    let restore = ravine.overview.RowId { host: 0, seq: 30, time_ns: .Some(T0 + 20 * MINUTE) }
+    let seen = ravine.overview.mark_of(whole.state, 0)
+    let _ = whole.overview.apply(whole.state, whole.fleet, whole.hosts, .Revert { row: restore, seen })
+    whole.overview.mode = .History
+    folded.overview.is_folded = true
+    folded.overview.naming = .Some(ravine.overview.Naming { host: 0, seen, computer: 1, checkpoint: .Some(12), name: "atlas-2" })
+    folded.overview.picked = .Some(restore)
+    empty.lanes = []
+    empty.fleet.hosts[0].computers = []
+    empty.fleet.hosts[1].computers = []
+    [rest, menu, filters, whole, folded, empty]
+}
+
+test "Overview passes the strict layout lint and can be read, in every appearance and at every width" {
+    for appearance in APPEARANCES {
+        let apps = overviews(appearance)
+        for app in mut apps {
+            for width in [960.0f32, 1280.0, 1920.0] {
+                app.size = ui.Size { w: width, h: 640.0 }
+                app.told(.Resized(ui.WindowInfo { w: width, h: 640.0, scale: 2.0, focused: true }))
+                assert findings(open(app), app.look) == ""
+            }
+        }
+    }
+}
+
+test "a warm frame of Overview allocates nothing on the heap" {
+    for app in overviews(.Dark) {
+        let w = open(app)
+        let shell = ui.FakeShell {}
+        for _ in 0..3u64 { show(mut w, app) }
+        warm_frames(mut w, app, mut shell)
+        assert shell.presented == 8
+    }
+}
+
+/// The workspace as it is met: each lens at rest, then damaged, scrolled away, inspecting, on a receipt and beside a dock.
+priv fn workspaces(appearance: ravine.theme.Appearance) -> Vec<App> {
+    let all: Vec<App> = []
+    for lens in [ravine.presenter.Lens.Record, .Diff, .Network, .Traffic] { all.push(App.at(appearance, lens)) }
+    let (damaged, docked, receipt) = (App.at(appearance, .Record), App.at(appearance, .Record), App.at(appearance, .Record))
+    damaged.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1199, at_ns: T0 + 50 * MINUTE }))
+    damaged.fleet.hosts[0].computers[0].pause_cause = .Some(.DiskFull)
+    damaged.fleet.hosts[0].computers[0].state = .Paused
+    damaged.told(.ToggleInspector)
+    damaged.told(.Select(.Some(1199)))
+    damaged.told(.Scrolled { dy: 40.0, count: COUNT, height: 400.0 })
+    damaged.workspace.arrived = 5
+    damaged.inspected = .Some(inspected(1199))
+    docked.told(.ToggleBoundary)
+    receipt.told(.Span(.Receipt { from: 9, to: 12 }))
+    receipt.told(.ToggleInspector)
+    receipt.told(.Select(.Some(1203)))
+    receipt.inspected = .Some(inspected(1203))
+    all.push(damaged)
+    all.push(docked)
+    all.push(receipt)
+    for menu in [ravine.workspace.MENU_KINDS, ravine.workspace.MENU_MORE, ravine.workspace.MENU_EXPORT, ravine.workspace.MENU_NAMING, ravine.workspace.MENU_SSH] {
+        let app = App.at(appearance, .Record)
+        app.state.popover = .Some(.Menu(menu))
+        app.workspace.naming = .Some(ravine.overview.Naming { host: 0, seen: 0, computer: 1, checkpoint: .Some(12), name: "atlas-2" })
+        all.push(app)
+    }
+    let chamber = App.at(appearance, .Record)
+    chamber.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    chamber.workspace.reading = .Some(1203)
+    all.push(chamber)
+    all
+}
+
+test "the workspace passes the strict layout lint and can be read, in every appearance and at every width" {
+    for appearance in APPEARANCES {
+        let apps = workspaces(appearance)
+        for i in 0..apps.len() {
+            for width in [960.0f32, 1280.0, 1920.0] {
+                apps[i].size = ui.Size { w: width, h: 640.0 }
+                apps[i].told(.Resized(ui.WindowInfo { w: width, h: 640.0, scale: 2.0, focused: true }))
+                let found = findings(open(apps[i]), apps[i].look)
+                if !found.is_empty() { assert "app $i at $width: $found" == "" }
+            }
+        }
+    }
+}
+
+test "a warm frame of the workspace allocates nothing on the heap" {
+    let apps = workspaces(.Dark)
+    for i in 0..apps.len() {
+        let w = open(apps[i])
+        let shell = ui.FakeShell {}
+        for _ in 0..3u64 { show(mut w, apps[i]) }
+        warm_frames(mut w, apps[i], mut shell)
+        assert shell.presented == 8
+    }
+}
+
+// Finding and pressing what is on the screen
+
+/// The first node of what floats over the screen, or of the screen when nothing does.
+priv fn topmost(w: ui.Scene<Msg>) -> u64 {
+    for ix in 0..w.slab.v.decl.len() { if w.slab.v.decl.styles[w.slab.v.decl.style[ix].to_u64()].overlay { return ix } }
+    0
+}
+
+/// Where the control or the words that say `label` can be pressed, the first of them when there are more.
+priv fn at(w: ui.Scene<Msg>, label: str) -> Option<ui.Rect> {
+    for ix in topmost(w)..w.slab.v.decl.len() {
+        if spoken(w, ix) == label && w.rect_of(w.slab.v.decl.id[ix]) is .Some(rect) && rect.w > 0.0 { return .Some(rect) }
+    }
+    .None
+}
+
+priv fn says(w: ui.Scene<Msg>, label: str) -> bool { at(w, label) is .Some(_) }
+
+/// Whether any words drawn hold `part`. What only VoiceOver reads does not count.
+priv fn draws(w: ui.Scene<Msg>, part: str) -> bool {
+    for ix in 0..w.slab.v.decl.len() { if w.slab.v.decl.kind[ix] is .Text && spoken(w, ix).contains(part) { return true } }
+    false
+}
+
+priv fn click(rect: ui.Rect) -> Vec<ui.Input> {
+    let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+}
+
+priv fn press(mut w: ui.Scene<Msg>, mut app: App, label: str) {
+    let .Some(rect) = at(w, label) else {
+        assert "nothing says $label" == ""
+        return
+    }
+    play(mut w, mut app, click(rect))
+}
+
+priv fn node(path: [str]) -> ui.Id {
+    let id = ui.key(path[0])
+    for i in 1..path.len() { id = id.child(path[i]) }
+    id
+}
+
+priv fn rect(w: ui.Scene<Msg>, path: [str]) -> ui.Rect { w.rect_of(node(path)) ?? ui.Rect.zero() }
+
+/// The calls the engine was asked for, with the history each was asked in.
+priv fn asked(app: App) -> Vec<(str, ravine.presenter.Do)> {
+    let out: Vec<(str, ravine.presenter.Do)> = []
+    for effect in app.effects { if effect is .Act(action) { out.push(((action.history ?? "").clone(), action.do.clone())) } }
+    out
+}
+
+// Overview
+
+test "the switch gives History the whole screen and takes it back" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let before = rect(w, ["overview", "page", "history"])
+    assert rect(w, ["overview", "page", "lanes"]).h > 100.0
+    press(mut w, mut app, "History")
+    assert app.overview.mode == .History
+    assert rect(w, ["overview", "page", "lanes"]).h == 0.0
+    assert rect(w, ["overview", "page", "history"]).h > before.h
+    press(mut w, mut app, "Timeline")
+    assert rect(w, ["overview", "page", "history"]) == before
+}
+
+test "History is dragged by its bar, folds away and comes back" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let bar = rect(w, ["overview", "page", "history_bar"])
+    let (x, y) = (bar.x + bar.w / 2.0, bar.y + 16.0)
+    play(mut w, mut app, [.Move { x, y }, .Down { x, y }, .Move { x, y: y - 50.0 }, .Move { x, y: y - 100.0 }, .Up { x, y: y - 100.0 }])
+    assert rect(w, ["overview", "page", "history_bar"]).y == bar.y - 100.0
+    press(mut w, mut app, "Hide")
+    assert rect(w, ["overview", "page", "history"]).h == 0.0
+    press(mut w, mut app, "Show")
+    assert rect(w, ["overview", "page", "history_bar"]).y == bar.y - 100.0
+}
+
+test "a card says a state only when its aperture cannot, and never that it runs" {
+    let w = open(App.new(.Dark))
+    for words in ["2 waiting", "Paused: disk full", "Starting…", "Not observed"] { assert draws(w, words) || words == "" }
+    assert !draws(w, "Running") && !draws(w, "Stopped")
+    let app = App.new(.Dark)
+    app.fleet.hosts[0].computers[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: false, bad_seq: .Some(7) })
+    assert draws(open(app), "Record damaged") && !draws(open(app), "waiting")
+}
+
+test "a card's menu answers what waits first, and offers Deny before Allow once" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    press(mut w, mut app, "…")
+    assert app.state.popover == .Some(.Aperture { host: 0, computer: 1 })
+    let (deny, allow, pause) = (at(w, "Deny"), at(w, "Allow once"), at(w, "Pause"))
+    assert deny is .Some(deny) && allow is .Some(allow) && pause is .Some(pause) && deny.y < allow.y && allow.y < pause.y
+    assert says(w, "/v1/messages")
+    // A request too long to be read whole here can be refused here, and allowed only where it is.
+    app.hosts[0].projection.ask_lines[0].path = "/v1/repos/".repeat(9)
+    show(mut w, app)
+    assert says(w, "Deny") && !says(w, "Allow once")
+}
+
+test "an answer is given to the request that was read, and only once it has stood still" {
+    let app = App.new(.Dark)
+    let ask = ravine.state.AskKey { host: 0, kind: .Line, id: 1, line: 0 }
+    app.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    let w = open(app)
+    app.told(.Asks { rows: [ravine.state.AskRow { key: ask, y: 100.0 }], at_ns: std.u64.MAX - ravine.state.STANDING_NS / 2 })
+    press(mut w, mut app, "Deny")
+    assert asked(app).is_empty()
+    app.told(.Asks { rows: [], at_ns: 0 })
+    app.told(.Asks { rows: [ravine.state.AskRow { key: ask, y: 100.0 }], at_ns: 0 })
+    play(mut w, mut app, [.Tick { now_ns: ravine.state.STANDING_NS * 2 }])
+    press(mut w, mut app, "Deny")
+    let calls = asked(app)
+    assert calls.len() == 1 && calls[0].0 == HISTORY
+    assert calls[0].1 is .Call(.Network(.AnswerAsk(answer))) && answer.action == .Deny && answer.revision == 3 && answer.fingerprint == "ab".repeat(32)
+    // The same line at another revision is another question, and an answer to the one before it is dropped.
+    let late = ravine.overview.Answer { ask, revision: 3, seen: ravine.overview.mark_of(app.state, 0), action: .AllowOnce }
+    app.hosts[0].projection.ask_lines[0].revision = 4
+    assert app.overview.apply(app.state, app.fleet, app.hosts, .Answer(late)) is .None
+}
+
+test "an action goes to the history its frame showed, and nowhere once that is gone" {
+    let app = App.new(.Dark)
+    app.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    let w = open(app)
+    press(mut w, mut app, "Pause")
+    let calls = asked(app)
+    assert calls.len() == 1 && calls[0].0 == HISTORY && calls[0].1 is .Call(.Computers(.Pause(of))) && of.computer == 1
+    // The engine went to another history, and no frame has shown it yet: computer 1 may be another one there.
+    app.effects = []
+    let .Some(button) = at(w, "Pause") else { return }
+    let (x, y) = (button.x + 20.0, button.y + 10.0)
+    play(mut w, mut app, [.Move { x, y }, .Down { x, y }])
+    app.state.histories.insert(0, OTHER_HISTORY.clone())
+    play(mut w, mut app, [.Up { x, y }])
+    assert asked(app).is_empty()
+    show(mut w, app)
+    press(mut w, mut app, "Pause")
+    assert asked(app).len() == 1 && asked(app)[0].0 == OTHER_HISTORY
+}
+
+test "nothing is asked of a host that is not reached" {
+    let app = App.new(.Dark)
+    app.fleet.hosts[0].phase = .Resyncing
+    let w = open(app)
+    assert !says(w, "Undo") && !says(w, "Restore…")
+    app.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    show(mut w, app)
+    app.told(.Asks { rows: [ravine.state.AskRow { key: ravine.state.AskKey { host: 0, kind: .Line, id: 1, line: 0 }, y: 100.0 }], at_ns: 0 })
+    play(mut w, mut app, [.Tick { now_ns: ravine.state.STANDING_NS * 2 }])
+    for label in ["Deny", "Pause", "Stop…", "Fork from #12…"] { press(mut w, mut app, label) }
+    assert asked(app).is_empty() && app.state.confirm is .None && app.overview.naming is .None
+}
+
+test "Stop asks by name before anything is stopped" {
+    let app = App.new(.Dark)
+    app.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    let w = open(app)
+    press(mut w, mut app, "Stop…")
+    assert asked(app).is_empty()
+    assert app.state.confirm is .Some(confirm) && confirm.title == "Stop atlas?" && confirm.action.history == .Some(HISTORY)
+}
+
+test "a restore is asked on its own line, and an undo is done at once" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    press(mut w, mut app, "Restore…")
+    assert asked(app).is_empty() && draws(w, "Restore atlas to #11?") && app.state.confirm is .None
+    press(mut w, mut app, "Cancel")
+    assert app.overview.restoring is .None && !draws(w, "Restore atlas to #11?")
+    press(mut w, mut app, "Restore…")
+    press(mut w, mut app, "Restore")
+    press(mut w, mut app, "Undo")
+    let calls = asked(app)
+    assert calls.len() == 2
+    assert calls[0].1 is .Call(.Checkpoints(.Restore(to))) && to.checkpoint == 11
+    assert calls[1].1 is .Call(.Network(.RevokeHost(change))) && change.host == "files.pythonhosted.org"
+}
+
+test "a fork takes the place of the name, and is made once it has one" {
+    let app = App.new(.Dark)
+    app.state.popover = .Some(.Aperture { host: 0, computer: 1 })
+    let w = open(app)
+    press(mut w, mut app, "Fork from #12…")
+    assert app.state.popover is .None && says(w, "New computer name")
+    let field: Option<ui.Id> = if app.overview.naming is .Some(naming) { ravine.overview.naming_field(ui.key("overview"), app.fleet, naming) } else { .None }
+    assert field is .Some(id) && w.rect_of(id) is .Some(_)
+    press(mut w, mut app, "Fork")
+    assert asked(app).is_empty() && app.overview.naming is .Some(_)
+    press(mut w, mut app, "New computer name")
+    play(mut w, mut app, [.Commit { text: "atlas-2" }, .Key { key: .Enter }])
+    let calls = asked(app)
+    assert calls.len() == 1 && calls[0].1 is .Call(.Checkpoints(.Fork(fork))) && fork.name == "atlas-2" && fork.checkpoint == 12
+    assert app.overview.naming is .None
+}
+
+test "History lists every host by time, and a line picked is a crosshair on its lane" {
+    let app = App.new(.Dark)
+    assert [app.hosts[e.host].history.rows[e.row].seq for e in app.entries] == [40, 31, 3, 30, 12]
+    let w = open(app)
+    press(mut w, mut app, "Started")
+    assert app.overview.picked is .Some(row) && row.host == 1 && row.seq == 3
+    assert rect(w, ["overview", "page", "lanes", "all", "ridge", "crosshair"]).h > 0.0
+}
+
+test "a click on a lane opens its computer, on whichever host it is" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let ridge = rect(w, ["overview", "page", "lanes", "all", "ridge"])
+    play(mut w, mut app, click(ui.Rect.new(ridge.x + 300.0, ridge.y + 4.0 * 48.0, 10.0, 48.0)))
+    assert app.state.place == .Workspace { host: 1, computer: 1 }
+}
+
+test "the wheel moves the lanes and History, each within its own, and a menu opens where its button is" {
+    let app = App.new(.Dark)
+    app.size.h = 330.0
+    let w = open(app)
+    let lanes = rect(w, ["overview", "page", "lanes"])
+    let (first, x) = (at(w, "atlas"), 400.0f32)
+    play(mut w, mut app, [.Wheel { x, y: lanes.y + 10.0, dy: 60.0 }, .Tick { now_ns: 1_000_000_000 }])
+    assert first is .Some(before) && at(w, "atlas") is .Some(after) && after.y == before.y - 60.0
+    let button = rect(w, ["overview", "page", "lanes", "all", "cards"])
+    play(mut w, mut app, click(ui.Rect.new(180.0, button.y + 2.0 * 48.0, 34.0, 48.0)))
+    assert app.state.popover == .Some(.Aperture { host: 0, computer: 3 })
+    assert (app.overview.menu_y - (button.y + 2.0 * 48.0 + 37.0)).abs() <= 1.0
+    app.told(.Popover(.None))
+    show(mut w, app)
+    let history = rect(w, ["overview", "page", "history"])
+    play(mut w, mut app, [.Wheel { x, y: history.y + 10.0, dy: 15.0 }])
+    assert app.overview.history_top == 15.0
+}
+
+test "with no computer there is one thing to do" {
+    let app = App.new(.Dark)
+    app.lanes = []
+    for host in mut app.fleet.hosts { host.computers = [] }
+    let w = open(app)
+    assert says(w, "No computers yet") && !says(w, "Timeline")
+    press(mut w, mut app, "New computer")
+    assert app.state.overlay == .Some(.NewComputer)
+    app.fleet.hosts = []
+    show(mut w, app)
+    assert says(w, "Reading Ravine's state") && !says(w, "New computer")
+}
+
+// The workspace
+
+priv fn body(w: ui.Scene<Msg>, path: [str]) -> ui.Rect {
+    let id = ui.key("workspace").child("page").child("body").child("stage")
+    for name in path { id = id.child(name) }
+    w.rect_of(id) ?? ui.Rect.zero()
+}
+
+/// What the row that says `summary` painted, which is its rail.
+priv fn rail_marks(w: ui.Scene<Msg>, summary: str) -> Vec<ui.PaintRect> {
+    let d = w.slab.v.decl
+    for ix in 0..d.len() {
+        if !(d.kind[ix] is .Button) || spoken(w, ix) != summary { continue }
+        // The cells follow the button that picks the row.
+        let marks = [p.mark for p in d.paints if p.node.to_u64() == ix + 1]
+        if !marks.is_empty() { return marks }
+    }
+    []
+}
+
+test "the four lenses are a press away, each with its own rows" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    assert draws(w, "reply 200") && draws(w, "UNVERIFIED REPORT") && draws(w, "RECORD GAP") && draws(w, "UNREADABLE LINE")
+    press(mut w, mut app, "Diff")
+    assert app.state.lens == .Diff && draws(w, "src/app/server/legacy.py") && draws(w, "−90 KB") && draws(w, "Disk changes may be missing here")
+    press(mut w, mut app, "Network")
+    assert app.state.lens == .Network && draws(w, "telemetry.example.com") && draws(w, "≥ 7") && draws(w, "≥ 6")
+    press(mut w, mut app, "Traffic")
+    assert app.state.lens == .Traffic && draws(w, "claude-opus-5-6") && draws(w, "≥ 1 tool call") && draws(w, "Spend today")
+    press(mut w, mut app, "Record")
+    assert app.state.lens == .Record && !draws(w, "Spend today")
+}
+
+test "the filter narrows the files of Diff, and keeps what the record is missing over them" {
+    let app = App.at(.Dark, .Diff)
+    let w = open(app)
+    press(mut w, mut app, "Filter")
+    play(mut w, mut app, [.Commit { text: "server" }])
+    assert draws(w, "routes.py") && draws(w, "legacy.py") && !draws(w, "tests/test_api.py") && draws(w, "RECORD GAP")
+    app.diff = ravine.presenter.Kept<ravine.presenter.Diff> { v: 1, is_shown: true, value: .Some(ravine.presenter.Diff { rows: [
+        ravine.presenter.DiffRow { path: "README.md", kind: .Added, size_after: .Some(1) },
+    ] }) }
+    show(mut w, app)
+    assert draws(w, "No files match")
+}
+
+test "a receipt with no checkpoint before it says how far it goes" {
+    let app = App.at(.Dark, .Record)
+    app.bench.checkpoints = [c for c in app.bench.checkpoints if c.number == 12]
+    app.told(.Span(.Receipt { from: 0, to: 12 }))
+    let w = open(app)
+    assert draws(w, "RECEIPT") && draws(w, "Up to #12") && says(w, "Restore #12…")
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+test "the words on the spine can be read on its well, which the lint does not see" {
+    for appearance in APPEARANCES {
+        let app = App.at(appearance, .Record)
+        app.told(.Span(.Receipt { from: 9, to: 12 }))
+        let w = open(app)
+        let d = w.slab.v.decl
+        let well = luminance(app.look.palette.e2)
+        let seen: u64 = 0
+        for ix in 0..d.len() {
+            if !["RECEIPT", "#9 → #12"].any({ words => words == spoken(w, ix) }) || !(d.kind[ix] is .Text) { continue }
+            let ink = luminance(d.styles[d.style[ix].to_u64()].color ?? app.look.palette.e2)
+            let ratio = (std.num.max<f32>(ink, well) + 0.05) / (std.num.min<f32>(ink, well) + 0.05)
+            seen += 1
+            assert ratio >= 4.5 || "$appearance ${spoken(w, ix)} $ratio" == ""
+        }
+        assert seen >= 2
+    }
+}
+
+test "a total is exact when the record is whole" {
+    let app = App.at(.Dark, .Network)
+    app.window.has_gap = false
+    let w = open(app)
+    assert draws(w, "pypi.org") && !draws(w, "≥") && !draws(w, "missing")
+}
+
+test "a report keeps its dots where the record is damaged, and never looks like a fact" {
+    let app = App.at(.Dark, .Record)
+    let report = "All 214 tests pass and the server is ready to ship"
+    let whole = rail_marks(open(app), report)
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
+    let w = open(app)
+    let (dots, fact) = (rail_marks(w, report), rail_marks(w, "write /home/ravine/src/app/server/routes.py"))
+    let bad = app.look.palette.bad
+    assert whole.len() >= 4 && dots.len() > whole.len() && fact.len() == 3
+    for mark in dots { assert mark.fill == bad && mark.at.h <= 2.0 }
+    assert fact[0].fill == bad && fact[0].at.h == ravine.theme.LAYOUT_ROW_HEIGHT
+    for mark in whole { assert mark.fill == app.look.palette.ink3 && mark.at.h <= 2.0 }
+}
+
+test "damage stands over every lens until it is gone, with no way to check it by hand" {
+    let app = App.at(.Dark, .Record)
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
+    let w = open(app)
+    for lens in ["Diff", "Network", "Traffic", "Record"] {
+        press(mut w, mut app, lens)
+        assert draws(w, "Record damaged at line 1,190")
+    }
+    assert draws(w, "VERIFY FAILED") && !says(w, "Verify") && !says(w, "Verify record")
+    press(mut w, mut app, "Show line")
+    assert app.state.rows[0].selected == .Some(1190) && app.state.rows[0].top == 14
+}
+
+test "damage of a computer it was forked from reaches it only from before the fork" {
+    let before = bench(.Some(ravine.workspace.Damage { seq: 7, at_ns: T0 + 5 * MINUTE }), .None)
+    let after = bench(.Some(ravine.workspace.Damage { seq: 90, at_ns: T0 + 30 * MINUTE }), .None)
+    assert before.damage is .Some(at) && (at - 5.0 / 60.0).abs() < 0.001 && before.notice == "Record damaged at line 7 of atlas-base"
+    assert after.damage is .None
+    let app = App.at(.Dark, .Record)
+    app.bench = before
+    let w = open(app)
+    assert rail_marks(w, "reply 200")[0].fill == app.look.palette.bad && !draws(w, "VERIFY FAILED") && !says(w, "Show line")
+    // One that was dropped says nothing of where: then nothing here is vouched for.
+    let dropped = ravine.workspace.Bench.of([ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T0, to_ns: T0 + MINUTE }], .Some(7))
+    assert dropped.damage == .Some(0.0) && !dropped.notice.is_empty()
+}
+
+test "a fork's bench holds the checkpoints up to it, and those of its own" {
+    let numbers = [c.number for c in bench(.None, .None).checkpoints]
+    let inherited = [c.number for c in bench(.None, .None).checkpoints if c.is_inherited]
+    assert numbers == [3, 5, 9, 12] && inherited == [3, 5]
+}
+
+test "the inspector opens on a line, and the slot of its raw text is where the Mac is told" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    assert raw_pane(app) is .None && w.surface(ravine.workspace.RAW_PANE) is .None
+    press(mut w, mut app, "bash pytest -q tests/test_api.py --maxfail=1")
+    press(mut w, mut app, "Inspector")
+    assert app.state.shows_inspector() && app.state.rows[0].selected == .Some(1203) && draws(w, "Reading the line")
+    app.inspected = .Some(inspected(1203))
+    show(mut w, app)
+    for width in [960.0f32, 1280.0] {
+        app.size.w = width
+        let w = open(app)
+        assert raw_pane(app) is .Some(told) && w.surface(ravine.workspace.RAW_PANE) is .Some(slot) && slot.visible && slot.rect == told
+    }
+    // The Mac's view lies over all that Blood draws: it makes way for what floats.
+    app.state.popover = .Some(.Menu(ravine.workspace.MENU_MORE))
+    assert raw_pane(app) is .None
+    app.state.popover = .None
+    app.state.overlay = .Some(.JumpTo)
+    assert raw_pane(app) is .None
+    app.state.overlay = .None
+    press(mut w, mut app, "Copy JSON")
+    assert app.effects.len() == 1 && app.effects[0] is .Copy(text) && text.contains("pytest")
+    press(mut w, mut app, "Inspector")
+    assert raw_pane(app) is .None && !draws(w, "RAW LINE")
+}
+
+priv fn raw_pane(app: App) -> Option<ui.Rect> {
+    let v = ui.View.new<Msg>(2048, app.size.w, app.size.h)
+    v.begin()
+    ravine.workspace.draw_workspace(mut v, app.state, workspace_data(app), app.look) { move event => .Workspace(event) }
+}
+
+test "a line leads to the others of its request" {
+    let app = App.at(.Dark, .Record)
+    app.told(.Select(.Some(1203)))
+    app.told(.ToggleInspector)
+    app.inspected = .Some(inspected(1203))
+    let w = open(app)
+    assert draws(w, "SAME REQUEST")
+    let same = ui.key("workspace").child("page").child("body").child("inspector").child("facts").child("same")
+    let link = w.rect_of(same.index(1202)) ?? ui.Rect.zero()
+    assert link.h > 0.0 && w.rect_of(same.index(1195)) is .None
+    play(mut w, mut app, click(link))
+    assert app.state.rows[0].selected == .Some(1202) && app.state.lens == .Record
+}
+
+test "what is not vouched for is said beside its own rail, no wider than it stands in a row" {
+    let app = App.at(.Dark, .Record)
+    app.told(.Select(.Some(1199)))
+    app.told(.ToggleInspector)
+    app.inspected = .Some(inspected(1199))
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
+    let w = open(app)
+    let pane = ui.key("workspace").child("page").child("body").child("inspector")
+    for note in ["report", "damaged"] {
+        let rail = w.rect_of(pane.child(note).child("rail")) ?? ui.Rect.zero()
+        assert rail.w == ravine.geometry.EPISTEMIC_RAIL_COLUMN_WIDTH && rail.h > 0.0
+    }
+}
+
+test "lines that arrive leave those in view where they are, and say how many came" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    let list = body(w, ["Record", "rows"])
+    play(mut w, mut app, [.Wheel { x: 300.0, y: list.y + 40.0, dy: 100.0 }])
+    assert app.state.rows[0].top == 3 && app.state.rows[0].within == 16.0 && !draws(w, "new ↑")
+    let row = ui.key("workspace").child("page").child("body").child("stage").child("Record").child("rows").index(COUNT - 1 - 10)
+    let before = w.rect_of(row)
+    let place = app.state.place
+    for msg in move app.workspace.apply(app.state, app.window, "", .Arrived { place, lens: .Record, lines: 2 }) { app.told(move msg) }
+    app.window.count += 2
+    app.window.first += 2
+    show(mut w, app)
+    assert before is .Some(_) && w.rect_of(row) == before && says(w, "2 new ↑")
+    press(mut w, mut app, "2 new ↑")
+    assert app.state.rows[0].top == 0 && app.state.rows[0].within == 0.0 && !says(w, "2 new ↑")
+}
+
+test "the dock leaves the spine whole and the lenses beside it" {
+    let app = App.at(.Dark, .Record)
+    app.size.w = 1600.0
+    app.told(.Resized(ui.WindowInfo { w: 1600.0, h: 760.0, scale: 2.0, focused: true }))
+    let w = open(app)
+    let wide = body(w, []).w
+    press(mut w, mut app, "Limited")
+    assert app.state.dock == .Some(.Boundary) && body(w, []).w == wide - ravine.theme.LAYOUT_DOCK_WIDTH
+    assert rect(w, ["workspace", "page", "spine"]).w == 1600.0
+    assert rect(w, ["workspace", "page", "lensbar"]).right() == 1600.0 - ravine.theme.LAYOUT_DOCK_WIDTH
+}
+
+test "at the narrowest window everything on the spine and the bar is inside it" {
+    for lens in [ravine.presenter.Lens.Record, .Diff] {
+        let app = App.at(.Dark, lens)
+        app.size = ui.Size { w: 960.0, h: 600.0 }
+        app.told(.Resized(ui.WindowInfo { w: 960.0, h: 600.0, scale: 2.0, focused: true }))
+        app.told(.Span(.Receipt { from: 9, to: 12 }))
+        let w = open(app)
+        for label in ["Copy receipt", "Export", "Fork #12", "Restore #12…", "…", "Live", "Inspector", "Filter"] {
+            assert at(w, label) is .Some(rect) && rect.x >= 0.0 && rect.right() <= 960.0 && rect.w >= 26.0
+        }
+        assert rect(w, ["workspace", "page", "spine", "bench"]).w >= 200.0
+    }
+}
+
+test "a sweep of the bench holds the lenses to a receipt, and Live lets go of it" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    let b = rect(w, ["workspace", "page", "spine", "bench"])
+    let (from, to, y) = (b.x + b.w * 35.0 / 60.0, b.x + b.w * 55.0 / 60.0, b.y + 30.0)
+    play(mut w, mut app, [.Move { x: from, y }, .Down { x: from, y }, .Move { x: to - 20.0, y }, .Move { x: to, y }])
+    assert app.workspace.preview == .Some(ravine.parts.Span { from: 9, to: 12 }) && app.state.span == .Live
+    play(mut w, mut app, [.Up { x: to, y }])
+    assert app.state.span == .Receipt { from: 9, to: 12 } && app.workspace.preview is .None && draws(w, "RECEIPT")
+    press(mut w, mut app, "Restore #12…")
+    assert asked(app).is_empty() && app.state.confirm is .Some(confirm) && confirm.title == "Restore atlas to #12?"
+    press(mut w, mut app, "Copy receipt")
+    assert asked(app).len() == 1 && asked(app)[0].1 is .ExportReceipt(export) && export.format == .Markdown
+    press(mut w, mut app, "Live")
+    assert app.state.span == .Live
+}
+
+test "a checkpoint is taken under a name or without one, and once" {
+    for name in ["", "before the refactor"] {
+        let app = App.at(.Dark, .Record)
+        let w = open(app)
+        press(mut w, mut app, "Checkpoint")
+        assert app.state.popover == .Some(.Menu(ravine.workspace.MENU_NAMING)) && w.rect_of(ravine.workspace.naming_field(ui.key("workspace"))) is .Some(_)
+        press(mut w, mut app, "Name, if it needs one")
+        if !name.is_empty() { play(mut w, mut app, [.Commit { text: name.clone() }]) }
+        play(mut w, mut app, [.Key { key: .Enter }])
+        let calls = asked(app)
+        assert calls.len() == 1 && calls[0].0 == HISTORY && calls[0].1 is .Call(.Checkpoints(.Create(create))) && (create.label ?? "") == name
+        assert app.state.popover is .None
+    }
+}
+
+test "what the engine would refuse now cannot be pressed" {
+    let app = App.at(.Dark, .Record)
+    app.hosts[0].projection.computers[0].op = .Some(9)
+    let w = open(app)
+    press(mut w, mut app, "Pause")
+    press(mut w, mut app, "…")
+    press(mut w, mut app, "Drop…")
+    assert asked(app).is_empty() && app.state.confirm is .None
+    app.hosts[0].projection.computers[0].op = .None
+    show(mut w, app)
+    press(mut w, mut app, "Drop…")
+    assert app.state.confirm is .Some(confirm) && confirm.title == "Drop atlas?"
+}
+
+test "the chamber reads the particle under the pointer, and a click goes to its line" {
+    let app = App.at(.Dark, .Diff)
+    let w = open(app)
+    press(mut w, mut app, "Aperture")
+    let chamber = rect(w, ["workspace", "chamber", "place", "card", "inside", "particles"])
+    assert chamber.w == 96.0 && draws(w, "Report")
+    // Ring.of(96): the particle of line 1203 is at (0.3, 0.1) of the inner radius.
+    let (x, y) = (chamber.x + 48.0 + 0.3 * 36.1, chamber.y + 48.0 + 0.1 * 36.1)
+    play(mut w, mut app, [.Move { x, y }])
+    assert app.workspace.reading == .Some(1203) && draws(w, "Tool · bash pytest")
+    play(mut w, mut app, [.Down { x, y }, .Up { x, y }])
+    assert app.state.popover is .None && app.state.lens == .Record && app.state.rows[0].selected == .Some(1203)
+}
+
+test "the kinds and the search narrow the record and nothing else of the filter" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    press(mut w, mut app, "Kinds")
+    press(mut w, mut app, "Tool")
+    press(mut w, mut app, "Gap")
+    press(mut w, mut app, "Facts only")
+    assert app.state.filter.kinds == .Some(2 | 32) && app.state.filter.shown == .Fact
+    app.told(.Popover(.None))
+    show(mut w, app)
+    press(mut w, mut app, "Kinds · 2")
+    press(mut w, mut app, "Tool")
+    press(mut w, mut app, "Gap")
+    assert app.state.filter.kinds is .None && app.state.filter.shown == .Fact
+    app.told(.Popover(.None))
+    show(mut w, app)
+    press(mut w, mut app, "Filter")
+    play(mut w, mut app, [.Commit { text: "pytest" }])
+    assert app.state.filter.search == "pytest"
+    assert app.state.filter.shown == .Fact
+}
+
+test "a line is put in words once, and says nothing the record does not hold" {
+    let words = [ravine.workspace.Words.of(l) for l in lines(9)]
+    assert [w.metric.clone() for w in words] == ["1.8 s", "", "↑ 18 KB", "", "↑ 812 B  ↓ 2.0 MB", "", "", "", ""]
+    assert words[6].summary == "telemetry.example.com refused" && words[7].summary == "3 lines missing" && words[8].kind == "—"
+    assert words[0].call == words[1].call && words[0].call == words[2].call && words[3].call == ""
+    assert ravine.workspace.size_words(999) == "999 B" && ravine.workspace.size_words(999_950) == "1.0 MB" && ravine.workspace.size_words(4_200) == "4.2 KB"
+    let calls = ravine.workspace.exchanges(lines(9), words)
+    assert calls.len() == 1 && calls[0].model == "claude-opus-5-6" && calls[0].status == "200" && calls[0].tools == 1
+}
+
+// What both screens draw with
+
+priv struct Cut { text: str, width: f32 }
+
+priv fn draw_cut(cut: Cut, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    ravine.parts.cut_text(mut v, "text", cut.text, cut.width, style)
+}
+
+test "text too long for its place is cut at a letter and says so, and text that fits is whole" {
+    for text in ["pypi.org", "a long name with a tail that does not fit", "données générées à l’été", "日本語のとても長い名前です"] {
+        for width in [1000.0f32, 90.0, 40.0, 4.0] {
+            let w = ui.Scene.open<Msg>(8, 1000.0, 40.0)
+            let _ = w.step_with(Cut { text: text.clone(), width }, mut ui.FakeShell {}, ui.OutlineText {}, draw_cut)
+            let shown = spoken(w, 0)
+            if width == 1000.0 { assert shown == text }
+            if shown != text { assert shown.ends_with("…") && text.starts_with(shown[0..shown.len() - 3]) }
+        }
+    }
+}

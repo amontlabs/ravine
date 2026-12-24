@@ -1,0 +1,1024 @@
+/// Overview: every computer on one axis of time, its card beside its lane, and History under them.
+///
+/// `draw_overview` draws what `OverviewData` lends it for one frame, and tells what the person did as an
+/// `Event`. `Screen.apply` keeps the part of an event that is Overview's alone and gives back the rest, for
+/// `ravine.state.reduce`.
+namespace ravine.overview
+
+/// What fills the screen under its header.
+@derive(Copy, Eq, Show)
+pub enum Mode { Timeline, History }
+
+/// What a host's engine last answered: its state, and its History as `Screen.history_query` asks for it.
+pub struct HostState {
+    pub host: u32
+    pub projection: ravine.presenter.Projection
+    pub history: ravine.presenter.HistoryRows
+}
+
+/// One line of History, by its host's place in `OverviewData.hosts` and its own in that host's rows.
+@derive(Copy, Eq)
+pub struct Entry { pub host: u64, pub row: u64 }
+
+/// The History of every host as one list, the latest first. Each host's own order is kept, whatever its clock
+/// did. Call it when a History was read, not in each frame.
+pub fn latest_first(hosts: [HostState]) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let next: Vec<u64> = Vec.filled(hosts.len(), 0)
+    loop {
+        let latest: Option<u64> = .None
+        for h in 0..hosts.len() {
+            if next[h] >= hosts[h].history.rows.len() { continue }
+            let is_later = match latest {
+                .Some(l) => when(hosts[h].history.rows[next[h]]) > when(hosts[l].history.rows[next[l]])
+                .None => true
+            }
+            if is_later { latest = .Some(h) }
+        }
+        let .Some(h) = latest else { return entries }
+        entries.push(Entry { host: h, row: next[h] })
+        next[h] += 1
+    }
+}
+
+/// An event the record does not hold yet has no time: it is later than all that have one.
+priv fn when(row: ravine.presenter.HistoryRow) -> i64 { row.time_ns ?? std.i64.MAX }
+
+/// A line of History that stays itself while others come over it.
+@derive(Copy, Eq, Show)
+pub struct RowId { pub host: u32, pub seq: u64, pub time_ns: Option<i64> }
+
+/// What Overview draws in one frame. `lanes` and `counts` have one item for each computer of `fleet`, in its
+/// order, and the axis of the lanes runs from `from_ns` to `to_ns`.
+pub struct OverviewData {
+    pub size: ui.Size
+    pub utc_offset_s: i64 = 0
+    pub fleet: view ravine.presenter.Fleet
+    pub hosts: [HostState]
+    pub lanes: [ravine.parts.Lane]
+    pub counts: [ravine.presenter.StratumCounts]
+    pub from_ns: i64
+    pub to_ns: i64
+    pub history: [Entry]
+    pub screen: view Screen
+}
+
+priv fn OverviewData.state_of(data: OverviewData, host: u32) -> Option<view HostState> {
+    for state in data.hosts { if state.host == host { return .Some(state) } }
+    .None
+}
+
+/// A computer of the fleet: its lane, and its place among its host's.
+@derive(Copy, Eq)
+priv struct Spot { lane: u64, host: u64, at: u64 }
+
+/// The first computer of `fleet`, lane by lane, that `is_it` takes by its lane, its host and its number.
+@inline
+priv fn find(fleet: ravine.presenter.Fleet, is_it: |u64, u32, u64| -> bool) -> Option<Spot> {
+    let lane: u64 = 0
+    for host in 0..fleet.hosts.len() {
+        for at in 0..fleet.hosts[host].computers.len() {
+            if is_it(lane, fleet.hosts[host].index, fleet.hosts[host].computers[at].id) { return .Some(Spot { lane, host, at }) }
+            lane += 1
+        }
+    }
+    .None
+}
+
+priv fn spot_of(fleet: ravine.presenter.Fleet, host: u32, computer: u64) -> Option<Spot> {
+    find(fleet) { _, h, id => h == host && id == computer }
+}
+
+/// Where the line picked in History stands on the lanes: nowhere when its computer or its time is not known.
+priv fn OverviewData.picked(data: OverviewData) -> Option<ravine.parts.Place> {
+    let id = data.screen.picked?
+    let row = row_of(data.hosts, id)?
+    let span = data.to_ns.to_f64() - data.from_ns.to_f64()
+    if span <= 0.0 { return .None }
+    let at = ((row.time_ns?).to_f64() - data.from_ns.to_f64()) / span
+    .Some(ravine.parts.Place { lane: spot_of(data.fleet, id.host, row.computer?)?.lane, at: ui.clamp01(at.to_f32()) })
+}
+
+priv fn row_of(hosts: [HostState], id: RowId) -> Option<view ravine.presenter.HistoryRow> {
+    for state in hosts {
+        if state.host != id.host { continue }
+        for row in state.history.rows { if row.seq == id.seq && row.time_ns == id.time_ns { return .Some(row) } }
+    }
+    .None
+}
+
+// What a frame offers
+
+/// An action as a frame offers it. A frame makes one for each of its buttons, so `seen` stands for the history
+/// that frame shows and no text is copied until the person asks for the action.
+@derive(Eq, Show)
+pub struct Offer { pub host: u32, pub seen: u64, pub do: ravine.presenter.Do }
+
+pub fn Offer.of(s: ravine.state.State, host: u32, move do: ravine.presenter.Do) -> Offer {
+    Offer { host, seen: mark_of(s, host), do }
+}
+
+/// The history `host` is in, as one number: 0 when it is not known.
+pub fn mark_of(s: ravine.state.State, host: u32) -> u64 {
+    let .Some(history) = s.histories.get_view(host) else { return 0 }
+    std.hash.xxh64(history, 0)
+}
+
+/// What the engine is asked. None when its host went to another history since the frame: the numbers in the
+/// action may name other things there.
+pub fn Offer.action(move offer: Offer, s: ravine.state.State) -> Option<ravine.presenter.Action> {
+    if mark_of(s, offer.host) != offer.seen { return .None }
+    s.action(offer.host, move offer.do)
+}
+
+pub fn Offer.act(move offer: Offer, s: ravine.state.State) -> Option<ravine.state.Msg> {
+    .Some(.Act(offer.action(s)?))
+}
+
+/// Has the window ask before the action, by the name of its computer.
+pub fn Offer.confirm(move offer: Offer, s: ravine.state.State) -> Option<ravine.state.Msg> {
+    let host = offer.host
+    let action = offer.action(s)?
+    let (verb, computer, end) = match action.do {
+        .Call(.Computers(.Stop(of))) => ("Stop", of.computer, "?")
+        .Call(.Computers(.Drop(of))) => ("Drop", of.computer, "?")
+        .Call(.Checkpoints(.Restore(to))) => ("Restore", to.computer, " to #${to.checkpoint}?")
+        _ => return .Some(.Act(action))
+    }
+    let name = "computer #$computer"
+    for seen in s.computers { if seen.host == host && seen.id == computer { name = seen.name.clone() } }
+    .Some(.Confirm(.Some(ravine.state.Confirm { title: "$verb $name$end", action })))
+}
+
+/// A fork from `checkpoint` that waits for its name, or with none a checkpoint, asked for in the history `seen`
+/// stands for.
+@derive(Eq, Show)
+pub struct Naming { pub host: u32, pub seen: u64, pub computer: u64, pub checkpoint: Option<u64>, pub name: str = "" }
+
+/// None for a fork while its name is empty. A checkpoint may go without one.
+pub fn Naming.offer(naming: Naming) -> Option<Offer> {
+    let (name, computer) = (naming.name.trim(), naming.computer)
+    let call: ravine.presenter.CheckpointsCall = match naming.checkpoint {
+        .Some(_) if name.is_empty() => return .None
+        .Some(checkpoint) => .Fork(ravine.presenter.Fork { computer, checkpoint, name })
+        .None => .Create(ravine.presenter.CheckpointCreate { computer, label: if name.is_empty() { .None } else { .Some(name) } })
+    }
+    .Some(Offer { host: naming.host, seen: naming.seen, do: .Call(.Checkpoints(call)) })
+}
+
+/// A restore that a line of History asks to confirm, in the words it asks with.
+@derive(Eq, Show)
+pub struct Restoring { pub row: RowId, pub question: str, pub offer: Offer }
+
+/// An answer to a line of an ask as a frame drew it. The engine refuses one given to an older `revision`.
+@derive(Copy, Eq, Show)
+pub struct Answer {
+    pub ask: ravine.state.AskKey
+    pub revision: u64
+    pub seen: u64
+    pub action: ravine.presenter.AskAction
+    /// When it was clicked, and none from the keyboard.
+    pub clicked_ns: Option<u64> = .None
+}
+
+priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [HostState]) -> Option<ravine.state.Msg> {
+    for state in hosts {
+        if state.host != answer.ask.host { continue }
+        for line in state.projection.ask_lines {
+            if line.computer != answer.ask.id || line.line != answer.ask.line || line.revision != answer.revision { continue }
+            let do: ravine.presenter.Do = .Call(.Network(.AnswerAsk(ravine.presenter.AskAnswer {
+                computer: line.computer, fingerprint: line.fingerprint.clone(), line: line.line
+                action: answer.action, revision: line.revision
+            })))
+            let action = Offer { host: state.host, seen: answer.seen, do }.action(s)?
+            return .Some(.Answer { ask: answer.ask, action, clicked_ns: answer.clicked_ns })
+        }
+    }
+    .None
+}
+
+/// What the person did on Overview.
+pub enum Event {
+    /// For `ravine.state.reduce`, as it is.
+    App(ravine.state.Msg)
+    Do(Offer)
+    /// Asked for, once the window's own question is answered.
+    Confirm(Offer)
+    Answer(Answer)
+    Show(Mode)
+    /// The pointer moved over the lanes, left them, or opened one.
+    Point(ravine.parts.Pointing<ravine.parts.Place>)
+    /// The menu of a computer was asked for by a button that ends at `y`.
+    Menu { host: u32, computer: u64, y: f32 }
+    /// The wheel moved over the rows of History, of which `most` points are out of sight.
+    Scroll { dy: f32, most: f32 }
+    Fold
+    /// History's bar was taken, then dragged `up` points from there: it can be `most` points tall.
+    Take
+    Drag { up: f32, most: f32 }
+    Search(str)
+    Filter(ravine.presenter.HistoryCategory)
+    ClearFilters
+    /// A line of History was picked, or let go of.
+    Pick(RowId)
+    /// Takes back what a line of History did, asking first when that is a restore.
+    Revert { row: RowId, seen: u64 }
+    Restore
+    Name(Naming)
+    Named(str)
+    Fork
+    /// Neither the restore asked about nor the fork being named.
+    LetGo
+}
+
+/// The field that names a fork, to give the keyboard to once `Event.Name` was taken. `overview` is the screen's own id.
+pub fn naming_field(overview: ui.Id, fleet: ravine.presenter.Fleet, naming: Naming) -> Option<ui.Id> {
+    let card = overview.child("page").child("lanes").child("all").child("cards").index(spot_of(fleet, naming.host, naming.computer)?.lane)
+    .Some(card.child("face").child("card").child("naming").child("name").child("field"))
+}
+
+/// What Overview keeps from one frame to the next.
+pub struct Screen {
+    pub mode: Mode = .Timeline
+    /// The place on the lanes under the pointer.
+    pub lit: Option<ravine.parts.Place> = .None
+    pub picked: Option<RowId> = .None
+    /// Where the button of the open menu ends, in points from the screen's top.
+    pub menu_y: f32 = 0.0
+    /// How far the rows of History are scrolled, in points.
+    pub history_top: f32 = 0.0
+    pub history_height: f32 = 260.0
+    pub is_folded: bool = false
+    /// How tall History was when its bar was taken.
+    pub taken: f32 = 0.0
+    pub search: str = ""
+    /// The categories listed, in `HistoryCategory`'s order: all when none is on.
+    pub categories: [bool; 5] = [false; 5]
+    pub restoring: Option<Restoring> = .None
+    pub naming: Option<Naming> = .None
+}
+
+priv const CATEGORIES: [(ravine.presenter.HistoryCategory, str); 5] = [
+    (.Checkpoint, "Checkpoint"), (.Fork, "Fork"), (.Restore, "Restore"), (.Boundary, "Boundary"), (.Lifecycle, "Lifecycle"),
+]
+
+/// The most lines of one host's History that are asked for.
+priv const HISTORY_ASKED: u32 = 2000
+
+/// How many categories are picked.
+priv fn Screen.filters(screen: Screen) -> u64 {
+    let on: u64 = 0
+    for is_on in screen.categories { if is_on { on += 1 } }
+    on
+}
+
+pub fn Screen.is_filtered(screen: Screen) -> bool { screen.filters() > 0 || !screen.search.trim().is_empty() }
+
+/// The read of `host`'s History that `HostState.history` answers.
+pub fn Screen.history_query(screen: Screen, host: u32) -> ravine.presenter.Query {
+    .HistoryRows(ravine.presenter.HistoryQuery {
+        host, count: HISTORY_ASKED, search: screen.search.trim()
+        categories: [CATEGORIES[i].0 for i in 0..CATEGORIES.len() if screen.categories[i]]
+    })
+}
+
+/// Takes `event` into the screen, and gives back what is left of it for `ravine.state.reduce`.
+pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [HostState], move event: Event) -> Option<ravine.state.Msg> {
+    match move event {
+        .App(msg) => return .Some(msg)
+        .Do(offer) => return .Some(offer.act(s)?)
+        .Confirm(offer) => return offer.confirm(s)
+        .Answer(answer) => return answer.message(s, hosts)
+        .Show(mode) => { screen.mode = mode }
+        .Point(did) => match did {
+            .Hover { at } => { screen.lit = .Some(at) }
+            .Leave => { screen.lit = .None }
+            .Open { at } => {
+                let spot = find(fleet) { lane, _, _ => lane == at.lane }?
+                return .Some(.Open(.Workspace { host: fleet.hosts[spot.host].index, computer: fleet.hosts[spot.host].computers[spot.at].id }))
+            }
+        }
+        .Menu { host, computer, y } => {
+            screen.menu_y = y
+            return .Some(.Popover(.Some(.Aperture { host, computer })))
+        }
+        .Scroll { dy, most } => if std.f32.is_finite(dy) {
+            screen.history_top = std.num.clamp<f32>(screen.history_top + dy, 0.0, std.num.max<f32>(most, 0.0))
+        }
+        .Fold => { screen.is_folded = !screen.is_folded }
+        .Take => { screen.taken = if screen.is_folded { 0.0 } else { screen.history_height } }
+        .Drag { up, most } => {
+            screen.is_folded = screen.taken + up < HISTORY_MIN / 2.0
+            screen.history_height = std.num.clamp<f32>(screen.taken + up, HISTORY_MIN, std.num.max<f32>(most, HISTORY_MIN))
+        }
+        .Search(text) => { screen.search = text; screen.history_top = 0.0 }
+        .Filter(category) => {
+            for i in 0..CATEGORIES.len() { if CATEGORIES[i].0 == category { screen.categories[i] = !screen.categories[i] } }
+            screen.history_top = 0.0
+        }
+        .ClearFilters => { screen.search = ""; screen.categories = [false; 5]; screen.history_top = 0.0 }
+        .Pick(row) => { screen.picked = if screen.picked == .Some(row) { .None } else { .Some(row) } }
+        .Revert { row, seen } => {
+            let call = (row_of(hosts, row)?.revert)?
+            let offer = Offer { host: row.host, seen, do: .Call(call.clone()) }
+            let .Checkpoints(.Restore(to)) = call else { return offer.act(s) }
+            let name = name_of(hosts, row.host, to.computer) ?? "computer #${to.computer}"
+            screen.restoring = .Some(Restoring { row, question: "Restore $name to #${to.checkpoint}?", offer })
+        }
+        .Restore => return std.mem.take(mut screen.restoring)?.offer.act(s)
+        .Name(naming) => { screen.naming = .Some(naming); return .Some(.Popover(.None)) }
+        .Named(name) => if screen.naming is .Some(naming) { screen.naming = .Some(Naming { name, ..naming.clone() }) }
+        .Fork => {
+            let offer = screen.naming?.offer()?
+            screen.naming = .None
+            return offer.act(s)
+        }
+        .LetGo => { screen.naming = .None; screen.restoring = .None }
+    }
+    .None
+}
+
+priv fn name_of(hosts: [HostState], host: u32, computer: u64) -> Option<str> {
+    for state in hosts {
+        if state.host != host { continue }
+        for row in state.projection.computers { if row.id == computer { return .Some(row.name.clone()) } }
+    }
+    .None
+}
+
+// The words and marks of a computer
+
+/// How `computer` of `host` is drawn as an aperture, from the lines it recorded lately.
+pub fn aperture_of(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, counts: ravine.presenter.StratumCounts) -> ravine.parts.Aperture {
+    ravine.parts.Aperture {
+        boundary: match computer.network_mode { .Open => .Open, .Limited => .Limited, .Closed => .Closed }
+        lifecycle: if host.phase != .Live { .Unobserved } else {
+            match computer.state {
+                .Running => .Running
+                .Paused => .Paused
+                .Stopped => .Stopped
+                .NotObserved => .Unobserved
+                .SettingUp | .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring => .Changing
+            }
+        }
+        is_idle: counts.is_idle, has_gap: counts.has_gap || computer.has_gap == .Some(true)
+        is_waiting: computer.waiting_links > 0
+        counts: [counts.of_kind[0], counts.of_kind[1], counts.of_kind[2]]
+    }
+}
+
+pub fn state_word(computer: ravine.presenter.FleetComputer) -> str {
+    match computer.state {
+        .SettingUp => ravine.copy.STATE_WORDS_SETTING_UP
+        .Stopped => ravine.copy.STATE_WORDS_STOPPED
+        .Starting => ravine.copy.STATE_WORDS_STARTING
+        .Running => ravine.copy.STATE_WORDS_RUNNING
+        .Stopping => ravine.copy.STATE_WORDS_STOPPING
+        .Pausing => ravine.copy.PROGRESS_PAUSE
+        .Paused => match computer.pause_cause {
+            .Some(.DiskFull) => ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
+            .Some(.DiskFailed) => ravine.copy.STATE_WORDS_PAUSED_DISK_FAILED
+            .None => ravine.copy.STATE_WORDS_PAUSED
+        }
+        .Resuming => ravine.copy.PROGRESS_RESUME
+        .Dropping => ravine.copy.STATE_WORDS_DROPPING
+        .Restoring => ravine.copy.STATE_WORDS_RESTORING
+        .NotObserved => ravine.copy.STATE_WORDS_NOT_OBSERVED
+    }
+}
+
+priv fn is_damaged(computer: ravine.presenter.FleetComputer) -> bool {
+    computer.damaged_above is .Some(_) || (computer.check is .Some(check) && !check.is_unchecked && check.bad_seq is .Some(_))
+}
+
+/// The one thing a card says beside a name: what is wrong, then a state its aperture cannot tell in full, then
+/// what waits. Running, paused and stopped are the aperture's to say.
+priv fn badge_of(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, waiting: u64) -> Option<(str, ravine.parts.BadgeTone)> {
+    if is_damaged(computer) { return .Some(("Record damaged", .Damaged)) }
+    if host.phase != .Live { return .Some((ravine.copy.STATE_WORDS_NOT_OBSERVED, .Quiet)) }
+    if computer.pause_cause is .Some(_) { return .Some((state_word(computer), .Waiting)) }
+    if !(computer.state is .Running | .Paused | .Stopped) { return .Some((state_word(computer), .Quiet)) }
+    if waiting > 0 { .Some(("$waiting waiting", .Waiting)) } else { .None }
+}
+
+/// The time of day of `ns` on a clock `offset` seconds east of UTC.
+pub fn clock(ns: i64, offset: i64) -> str {
+    std.time.format_time(std.time.at_offset(std.time.Timestamp { ns }, offset).time)
+}
+
+// The screen
+
+priv const HEADER: f32 = ravine.theme.LAYOUT_LENSBAR_HEIGHT
+priv const AXIS: f32 = 20.0
+priv const HISTORY_BAR: f32 = 32.0
+/// The rows of History are at least this tall together, and leave the lanes as much.
+priv const HISTORY_MIN: f32 = 120.0
+priv const LANE: f32 = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
+/// The number of the one menu of Overview that is not a computer's.
+pub const MENU_FILTERS: u64 = 1
+
+pub fn draw_overview<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    // The dock lies over the right edge: everything stays beside it.
+    let width = data.size.w - (if s.dock is .Some(_) { ravine.theme.LAYOUT_DOCK_WIDTH } else { 0.0 })
+    let page = v.style(ui.Style { bg: .Some(look.palette.e1) })
+    v.stack("overview", ui.Box { w: .Fixed(width), h: .Fixed(data.size.h), style: page }) { mut v =>
+        if data.lanes.is_empty() {
+            draw_welcome(mut v, data, look, send)
+            return
+        }
+        let is_whole = data.screen.mode == .History
+        let most = data.size.h - HEADER - AXIS - HISTORY_BAR - HISTORY_MIN
+        let rows = if is_whole { data.size.h - HEADER - HISTORY_BAR }
+            else if data.screen.is_folded { 0.0 }
+            else { std.num.clamp<f32>(data.screen.history_height, HISTORY_MIN, std.num.max<f32>(most, HISTORY_MIN)) }
+        let lanes = data.size.h - HEADER - AXIS - HISTORY_BAR - rows
+        v.col("page", ui.Box.fill()) { mut v =>
+            draw_header(mut v, s, data, width, look, send)
+            if !is_whole { draw_lanes(mut v, s, data, ui.Size { w: width, h: lanes }, look, send) }
+            draw_history_bar(mut v, data, width, most, look, send)
+            if rows > 0.0 { draw_history(mut v, s, data, ui.Size { w: width, h: rows }, look, send) }
+        }
+        match s.popover {
+            .Some(.Menu(MENU_FILTERS)) => draw_filters(mut v, data, width, look, send)
+            .Some(.Aperture { host, computer }) => if spot_of(data.fleet, host, computer) is .Some(spot) && !is_whole {
+                draw_card_menu(mut v, s, data, spot, look, send)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Before the first computer: what to do next, and nothing else.
+priv fn draw_welcome<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let title = v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.aligned(ravine.theme.FONT_SIZE_DISPLAY, look.label_face, .Center) })
+    let is_read = !data.fleet.hosts.is_empty() && data.fleet.hosts.all { host => host.history is .Some(_) || !host.is_followed }
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        ravine.parts.aperture_stratum_32(mut v, "mark", ravine.geometry.APERTURE_SIZES_SPINE_CAP, ravine.parts.Aperture { boundary: .Closed, lifecycle: .Stopped }, look)
+        v.text("title", if is_read { "No computers yet" } else { "Reading Ravine's state" }, title)
+        if is_read { ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.App(.Toggle(.NewComputer))), look) }
+    }
+}
+
+priv fn draw_header<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let quiet = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face) })
+    let bar = ui.Box { w: .Fixed(width), h: .Fixed(HEADER), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }
+    v.row("header", bar) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, HEADER - 1.0, width, 1.0), look)
+        let on: u64 = if data.screen.mode == .Timeline { 0 } else { 1 }
+        ravine.parts.optical_segments(mut v, "mode", ["Timeline", "History"], on, .None, look) { i =>
+            send(.Show(if i == 0 { .Timeline } else { .History }))
+        }
+        let (computers, servers) = (data.lanes.len(), 0u64)
+        // The host with no name is this Mac.
+        for host in data.fleet.hosts { if host.name is .Some(_) { servers += 1 } }
+        v.text("computers", if computers == 1 { "1 computer" } else { "$computers computers" }, quiet)
+        if servers > 0 { v.text("servers", if servers == 1 { "1 server" } else { "$servers servers" }, quiet) }
+        v.space()
+        let filters = data.screen.filters()
+        let is_open = s.popover == .Some(.Menu(MENU_FILTERS))
+        ravine.parts.flat_button(
+            mut v, "filters", if filters == 0 { "Filters" } else { "Filters · $filters" }
+            if is_open || filters > 0 { .On } else { .Off }
+            send(.App(.Popover(.Some(.Menu(MENU_FILTERS))))), look,
+        )
+        ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.App(.Toggle(.NewComputer))), look)
+    }
+}
+
+priv fn draw_filters<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let at = ui.Rect.new(width - 200.0 - 8.0, HEADER + 2.0, 200.0, 0.0)
+    ravine.parts.popover(mut v, "filters_menu", "Filter History", at, send(.App(.Popover(.None))), look) { mut v =>
+        for i in 0..CATEGORIES.len() {
+            let state: ravine.parts.RowState = if data.screen.categories[i] { .Picked } else { .Ready }
+            ravine.parts.menu_row(mut v, CATEGORIES[i].1, CATEGORIES[i].1, state, send(.Filter(CATEGORIES[i].0)), look)
+        }
+        ravine.parts.menu_rule(mut v, "rule", look)
+        let state: ravine.parts.RowState = if data.screen.is_filtered() { .Ready } else { .Disabled }
+        ravine.parts.menu_row(mut v, "clear", "Clear filters", state, send(.ClearFilters), look)
+    }
+}
+
+// Lanes and cards
+
+priv fn rail_of(s: ravine.state.State) -> f32 {
+    if s.breakpoint < .Medium { ravine.theme.LAYOUT_OVERVIEW_LABEL_NARROW_WIDTH } else { ravine.theme.LAYOUT_OVERVIEW_LABEL_WIDTH }
+}
+
+priv fn draw_lanes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, size: ui.Size, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let rail = rail_of(s)
+    draw_axis(mut v, data, rail, size.w, look)
+    v.scroll("lanes", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.row("all", ui.Box { h: .Fixed(data.lanes.len().to_f32() * LANE) }) { mut v =>
+            v.col("cards", ui.Box { w: .Fixed(rail), h: .Fill }) { mut v =>
+                let lane: u64 = 0
+                for host in data.fleet.hosts {
+                    for computer in host.computers {
+                        draw_card(mut v, s, data, host, computer, lane, rail, look, send)
+                        lane += 1
+                    }
+                }
+            }
+            ravine.parts.overview_ridge(mut v, "ridge", "Computers over time", size.w - rail, data.lanes, data.screen.lit, data.picked(), look) { did =>
+                send(.Point(did))
+            }
+        }
+    }
+}
+
+/// The time at each quarter of the axis, and over the cards the time under the pointer.
+priv fn draw_axis<Msg>(mut v: ui.View<Msg>, data: OverviewData, rail: f32, width: f32, look: ravine.parts.Look) {
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
+    let (quiet, lit) = (v.style(ui.Style { color: .Some(look.palette.ink3), font }), v.style(ui.Style { color: .Some(look.palette.ink), font }))
+    let span = data.to_ns.to_f64() - data.from_ns.to_f64()
+    v.row("axis", ui.Box { w: .Fixed(width), h: .Fixed(AXIS), align: .Center }) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, AXIS - 1.0, width, 1.0), look)
+        v.row("lit", ui.Box { w: .Fixed(rail), pad: ui.Insets { left: 54.0 } }) { mut v =>
+            if data.screen.lit is .Some(place) {
+                v.text("time", moment(data, data.from_ns + (span * place.at.to_f64()).to_i64()), lit)
+            }
+        }
+        for i in 0..4u64 {
+            v.text_box(QUARTERS[i], moment(data, data.from_ns + (span * i.to_f64() / 4.0).to_i64()), .Fill, .Hug, quiet)
+        }
+    }
+}
+
+priv const QUARTERS: [str; 4] = ["start", "quarter", "half", "last"]
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// A time on the axis: of day, or with its date on an axis longer than a day.
+priv fn moment(data: OverviewData, ns: i64) -> str {
+    let time = clock(ns, data.utc_offset_s)
+    if data.to_ns.to_f64() - data.from_ns.to_f64() <= DAY_NS.to_f64() { return time }
+    let date = std.time.at_offset(std.time.Timestamp { ns }, data.utc_offset_s).date
+    "${std.time.month_short(date.month)} ${date.day.to_u64()} ${time[0..5]}"
+}
+
+/// A computer beside its lane: its aperture, its name, the one thing it needs said, and a menu. A click opens it.
+priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, lane: u64, rail: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let place = ravine.state.Popover.Aperture { host: host.index, computer: computer.id }
+    let held: ravine.parts.Held = if s.popover == .Some(place) || (data.screen.lit is .Some(lit) && lit.lane == lane) { .On } else { .Off }
+    let ink = if computer.state == .Stopped { look.palette.ink3 } else { look.palette.ink }
+    let name = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face) })
+    let is_named = data.screen.naming is .Some(naming) && naming.host == host.index && naming.computer == computer.id
+    let lit = v.style(ui.Style { bg: .Some(if held == .On { look.palette.e2 } else { look.palette.e1 }) })
+    v.row_ix(lane, ui.Box { h: .Fixed(LANE), align: .Center, style: lit }) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, LANE - 1.0, rail, 1.0), look)
+        v.stack("face", ui.Box { h: .Fixed(LANE - 1.0) }) { mut v =>
+            if !is_named {
+                ravine.parts.pick_area(mut v, computer.name, state_word(computer), held, send(.App(.Open(.Workspace { host: host.index, computer: computer.id }))), look)
+            }
+            v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE, aperture_of(host, computer, data.counts[lane]), look)
+                if is_named {
+                    draw_naming(mut v, data, rail - 54.0 - 8.0, look, send)
+                    return
+                }
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.decorative()
+                    ravine.parts.cut_text(mut v, "name", computer.name, rail - 54.0 - 40.0, name)
+                    if badge_of(host, computer, waiting_on(data, host.index, computer)) is .Some((words, tone)) {
+                        ravine.parts.optical_badge(mut v, "badge", words, tone, look)
+                    }
+                }
+            }
+        }
+        if !is_named {
+            let (on, id) = (host.index, computer.id)
+            v.button_box("actions", "…", .Fixed(34.0), .Fixed(26.0), v.style(ravine.parts.flat_style(.Off, look)), send(.Menu { host: on, computer: id, y: HEADER + AXIS + LANE }))
+            // The lanes scroll, so only the button knows where it ends.
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Take
+                .Up { button: .Left } | .Key { key: .Enter | .Space, .. } => .Send(send(.Menu { host: on, computer: id, y: e.rect.y + e.rect.h }))
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+/// How many requests and sign-ins of `computer` wait for the person.
+priv fn waiting_on(data: OverviewData, host: u32, computer: ravine.presenter.FleetComputer) -> u64 {
+    let waiting = computer.waiting_links
+    if data.state_of(host) is .Some(state) {
+        for line in state.projection.ask_lines { if line.computer == computer.id && line.status == .Held { waiting += 1 } }
+    }
+    waiting
+}
+
+/// The field that names a fork, in the place of its computer's name: Return forks and Escape lets go.
+priv fn draw_naming<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let .Some(naming) = data.screen.naming else { return }
+    v.row("naming", ui.Box { w: .Fixed(width), align: .Center, gap: 6.0 }) { mut v =>
+        ravine.parts.text_input(mut v, "name", "New computer name", naming.name, width - 58.0, .Some(send(.Fork)), look) { move name => send(.Named(name)) }
+        v.key(.Escape, ui.Mods {}, send(.LetGo))
+        ravine.parts.flat_button(mut v, "fork", "Fork", .On, send(.Fork), look)
+    }
+}
+
+/// How long a request may be for its Allow once to be offered here: a longer one is answered where it is
+/// read whole.
+priv const ASK_SHOWN_MAX: u64 = 80
+priv const ASKS_SHOWN: u64 = 3
+priv const CARD_MENU_WIDTH: f32 = 280.0
+
+/// What can be done with one computer, under its card. What waits for an answer is first, and Deny before Allow.
+priv fn draw_card_menu<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, spot: Spot, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let host = data.fleet.hosts[spot.host]
+    let computer = host.computers[spot.at]
+    let (id, mark) = (computer.id, mark_of(s, host.index))
+    let state = data.state_of(host.index)
+    // It stands under its button, or as far up as it takes to be seen whole.
+    let y = std.num.clamp<f32>(data.screen.menu_y + 4.0, HEADER, std.num.max<f32>(data.size.h - 330.0, HEADER))
+    let at = ui.Rect.new(rail_of(s) - 40.0, y, CARD_MENU_WIDTH, 0.0)
+    ravine.parts.popover(mut v, "card_menu", computer.name, at, send(.App(.Popover(.None))), look) { mut v =>
+        let shown: u64 = 0
+        if state is .Some(state) {
+            for line in state.projection.ask_lines {
+                if line.computer != id || line.status != .Held || shown == ASKS_SHOWN { continue }
+                if shown == 0 { ravine.parts.menu_title(mut v, "waiting", "Waiting for you", look) }
+                draw_ask(mut v, line, host, mark, look, send)
+                shown += 1
+            }
+        }
+        if shown > 0 { ravine.parts.menu_rule(mut v, "asks_rule", look) }
+        let row: Option<view ravine.presenter.ComputerRow> = if state is .Some(state) { computer_row(state.projection, id) } else { .None }
+        // One operation at a time: the engine would refuse another.
+        let is_free = host.phase == .Live && row is .Some(row) && row.op is .None
+        let ready: ravine.parts.RowState = if is_free { .Ready } else { .Disabled }
+        let of = ravine.presenter.OfComputer { computer: id }
+        let turn: Option<(str, ravine.presenter.ComputersCall)> = match computer.state {
+            .Running => .Some(("Pause", .Pause(of)))
+            .Paused => .Some(("Resume", .Resume(of)))
+            .Stopped => .Some(("Start", .Start(of)))
+            _ => .None
+        }
+        if move turn is .Some((title, call)) {
+            ravine.parts.menu_row(mut v, "turn", title, ready, send(.Do(Offer { host: host.index, seen: mark, do: .Call(.Computers(move call)) })), look)
+        }
+        if computer.state is .Running | .Paused | .NotObserved {
+            ravine.parts.menu_row(mut v, "stop", "Stop…", ready, send(.Confirm(Offer { host: host.index, seen: mark, do: .Call(.Computers(.Stop(of))) })), look)
+        }
+        let last: Option<u64> = if row is .Some(row) { row.last_checkpoint } else { .None }
+        match last {
+            .Some(checkpoint) => {
+                let live: ravine.parts.RowState = if host.phase == .Live { .Ready } else { .Disabled }
+                ravine.parts.menu_row(mut v, "fork", "Fork from #$checkpoint…", live, send(.Name(Naming { host: host.index, seen: mark, computer: id, checkpoint: .Some(checkpoint) })), look)
+            }
+            .None => ravine.parts.menu_row(mut v, "fork", "Fork…", .Disabled, send(.App(.Popover(.None))), look)
+        }
+    }
+}
+
+pub fn computer_row(projection: ravine.presenter.Projection, id: u64) -> Option<view ravine.presenter.ComputerRow> {
+    for row in projection.computers { if row.id == id { return .Some(row) } }
+    .None
+}
+
+/// One request that waits, and its answers. A click tells its moment: a row that just came under the pointer
+/// takes none.
+priv fn draw_ask<Msg>(mut v: ui.View<Msg>, line: ravine.presenter.AskLineRow, host: ravine.presenter.FleetHost, seen: u64, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let ask = ravine.state.AskKey { host: host.index, kind: .Line, id: line.computer, line: line.line }
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let (words, quiet) = (v.style(ui.Style { color: .Some(look.palette.ink), font }), v.style(ui.Style { color: .Some(look.palette.ink2), font }))
+    let is_whole = line.method.len() + line.host.len() + line.path.len() + 2 <= ASK_SHOWN_MAX
+    v.col_ix(line.line.to_u64(), ui.Box { gap: 1.0 }) { mut v =>
+        v.row("request", ui.Box { gap: 6.0, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+            v.text("method", if line.method.is_empty() { ravine.copy.ASKS_CONNECTION } else { line.method }, quiet)
+            if is_whole { v.text_box("host", line.host, .Fill, .Hug, words) } else { ravine.parts.cut_text(mut v, "host", line.host, CARD_MENU_WIDTH - 110.0, words) }
+        }
+        if !line.path.is_empty() {
+            v.row("target", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 3.0 } }) { mut v =>
+                if is_whole { v.text_box("path", line.path, .Fill, .Hug, quiet) } else { ravine.parts.cut_text(mut v, "path", line.path, CARD_MENU_WIDTH - 28.0, quiet) }
+            }
+        }
+        for action in [ravine.presenter.AskAction.Deny, .AllowOnce] {
+            if action == .AllowOnce && !is_whole { continue }
+            let title = if action == .Deny { ravine.copy.ASKS_DENY } else { ravine.copy.ASKS_ALLOW_ONCE }
+            let answer = Answer { ask, revision: line.revision, seen, action }
+            if host.phase != .Live {
+                ravine.parts.menu_row(mut v, title, title, .Disabled, send(.Answer(answer)), look)
+                continue
+            }
+            ravine.parts.menu_row(mut v, title, title, .Ready, send(.Answer(answer)), look)
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Take
+                .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                    .Send(send(.Answer(Answer { clicked_ns: .Some(e.time_ns), ..answer })))
+                } else { .Take }
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+// History
+
+/// History's own bar. Taken anywhere but on its controls, it is dragged to make room for the lanes or the rows.
+priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, most: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let count = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face) })
+    let is_whole = data.screen.mode == .History
+    v.stack("history_bar", ui.Box { w: .Fixed(width), h: .Fixed(HISTORY_BAR) }) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, width, 1.0), look)
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, HISTORY_BAR - 1.0, width, 1.0), look)
+        if !is_whole {
+            v.rect("grip", ui.Box.fill())
+            v.on_drag { e => match e.kind {
+                .Start => .Some(send(.Take))
+                .Move => .Some(send(.Drag { up: 0.0 - e.dy, most }))
+                .End | .Cancel => .None
+            } }
+            v.decorative()
+        }
+        v.row("bar", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            if !is_whole {
+                ravine.parts.flat_button(mut v, "fold", if data.screen.is_folded { "Show" } else { "Hide" }, .Off, send(.Fold), look)
+            }
+            ravine.parts.small_caps_label(mut v, "title", "History", look)
+            v.text("count", ravine.parts.grouped(data.history.len()), count)
+            if (data.hosts.any { state => state.history.is_partial }) {
+                ravine.parts.optical_badge(mut v, "partial", "May be incomplete", .Waiting, look)
+            }
+            v.space()
+            ravine.parts.text_input(mut v, "search", "Search History", data.screen.search, 220.0, .None, look) { move text => send(.Search(text)) }
+        }
+    }
+}
+
+/// The styles of a row of History, made once for all of them.
+@derive(Copy)
+priv struct RowInks { time: ui.StyleId, name: ui.StyleId, quiet: ui.StyleId, title: ui.StyleId }
+
+priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, size: ui.Size, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let small = ravine.theme.FONT_SIZE_SMALL
+    let inks = RowInks {
+        time: v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(small, look.mono_face) })
+        name: v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.sized(small, look.label_face) })
+        quiet: v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(small, look.text_face) })
+        title: v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.sized(small, look.text_face) })
+    }
+    let count = data.history.len()
+    if count == 0 {
+        v.col("history", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            v.text("none", if data.screen.is_filtered() { "Nothing in History matches" } else { "Nothing in History yet" }, inks.quiet)
+            if data.screen.is_filtered() { ravine.parts.flat_button(mut v, "clear", "Clear filters", .On, send(.ClearFilters), look) }
+        }
+        return
+    }
+    let row = ravine.theme.LAYOUT_ROW_HEIGHT
+    let y = std.num.clamp<f32>(data.screen.history_top, 0.0, std.num.max<f32>(count.to_f32() * row - size.h, 0.0))
+    let top = (y / row).to_u64()
+    let at = ravine.state.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, count)
+    v.col("history", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.list("list", ui.Box.fill(), at) { mut v =>
+            for i in at.first..at.end {
+                let state = data.hosts[data.history[i].host]
+                // Counted from the oldest, a row keeps its key while others come over it.
+                draw_entry(mut v, s, data, state, state.history.rows[data.history[i].row], count - 1 - i, size.w, inks, look, send)
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => .Send(send(.Scroll { dy, most: count.to_f32() * row - e.rect.h }))
+            _ => .Pass
+        } }
+    }
+}
+
+priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, state: HostState, row: ravine.presenter.HistoryRow, key: u64, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let id = RowId { host: state.host, seq: row.seq, time_ns: row.time_ns }
+    let restoring = data.screen.restoring is .Some(asked) && asked.row == id
+    let is_reached = data.fleet.hosts.any { host => host.index == state.host && host.phase == .Live }
+    let revert = if is_reached && row.revert is .Some(call) { if call is .Checkpoints(.Restore(_)) { "Restore…" } else { "Undo" } } else { "" }
+    let side: f32 = if revert.is_empty() { 0.0 } else { ravine.parts.button_width(mut v, revert, look) + 8.0 }
+    let lit = v.style(ui.Style { bg: .Some(if data.screen.picked == .Some(id) { look.palette.e2 } else { look.palette.e1 }) })
+    v.row_ix(key, ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center, style: lit }) { mut v =>
+        if restoring {
+            draw_restoring(mut v, data, width, inks, look, send)
+            return
+        }
+        v.stack("entry", ui.Box { h: .Fill }) { mut v =>
+            ravine.parts.pick_area(mut v, row.title, "", if data.screen.picked == .Some(id) { .On } else { .Off }, send(.Pick(id)), look)
+            v.row("line", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.decorative()
+                v.text_box("time", if row.time_ns is .Some(ns) { clock(ns, data.utc_offset_s) } else { "Recent" }, .Fixed(64.0), .Fixed(16.0), inks.time)
+                let name = if row.computer is .Some(of) && computer_row(state.projection, of) is .Some(computer) { computer.name } else { "" }
+                ravine.parts.cut_text(mut v, "computer", name, 112.0, inks.name)
+                v.text_box("category", CATEGORIES[category_ix(row.category)].1, .Fixed(74.0), .Fixed(16.0), inks.quiet)
+                ravine.parts.cut_text(mut v, "title", row.title, width - side - 304.0, inks.title)
+            }
+        }
+        if side > 0.0 {
+            ravine.parts.flat_button(mut v, "revert", revert, .Off, send(.Revert { row: id, seen: mark_of(s, state.host) }), look)
+            v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
+        }
+    }
+}
+
+priv fn category_ix(category: ravine.presenter.HistoryCategory) -> u64 {
+    match category { .Checkpoint => 0, .Fork => 1, .Restore => 2, .Boundary => 3, .Lifecycle => 4 }
+}
+
+/// The question of a restore, on the line that asks it, and what a yes costs.
+priv fn draw_restoring<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    v.row("restoring", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let half = (width - 200.0) / 2.0
+        if data.screen.restoring is .Some(asked) { ravine.parts.cut_text(mut v, "question", asked.question, std.num.min<f32>(half, 240.0), inks.name) }
+        ravine.parts.cut_text(mut v, "cost", ravine.copy.CONSEQUENCES_RESTORE, width - 200.0 - std.num.min<f32>(half, 240.0), inks.quiet)
+        v.space()
+        ravine.parts.flat_button(mut v, "keep", "Cancel", .Off, send(.LetGo), look)
+        ravine.parts.optical_button(mut v, "restore", "Restore", .Primary, .Ready, send(.Restore), look)
+    }
+    v.key(.Enter, ui.Mods { cmd: true }, send(.Restore))
+    v.key(.Escape, ui.Mods {}, send(.LetGo))
+}
+
+/// Controls that more than one screen draws.
+namespace ravine.parts
+
+/// Whether a control that stays pressed is.
+@derive(Copy, Eq, Show)
+pub enum Held { Off, On }
+
+/// A one-point line in the open group, before its first child.
+pub fn hairline<Msg>(mut v: ui.View<Msg>, at: ui.Rect, look: Look) { fill(mut v, at.x, at.y, at.w, at.h, look.palette.line) }
+
+/// `n` with a comma between its thousands.
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (head, tail) = (grouped(n / 1000), n % 1000)
+    if tail < 10 { "$head,00$tail" } else if tail < 100 { "$head,0$tail" } else { "$head,$tail" }
+}
+
+priv fn label_font(look: Look) -> ui.Font { ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center) }
+
+/// How wide a button of these parts is for `label`.
+pub fn button_width<Msg>(mut v: ui.View<Msg>, label: str, look: Look) -> f32 { control_width(mut v, label, label_font(look)) }
+
+/// `text` on one line `width` wide, cut short with an ellipsis when it is longer.
+pub fn cut_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    let font = v.lookup_style(style).font
+    let end = fitting(mut v, text, font, width)
+    let shown: view str = text[0..end]
+    v.text_box(key, shown, .Fixed(width), .Fixed(std.f32.ceil(font.effective_pt() * 1.35)), style)
+    if end < text.len() { extend_label(mut v, "…") }
+}
+
+/// How many bytes of `text` fit in `width`, with room for an ellipsis when it is not all of them.
+priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let whole = v.measure_text(text, font)
+    if whole <= width { return text.len() }
+    let room = width - v.measure_text("…", font)
+    let end = text.floor_char_boundary((text.len().to_f32() * ui.clamp01(room / whole)).to_u64())
+    while end > 0 {
+        let shown: view str = text[0..end]
+        if v.measure_text(shown, font) <= room { break }
+        end = text.floor_char_boundary(end - 1)
+    }
+    end
+}
+
+/// One of a few views to show, as keys in one recess. The one numbered `on` stands out of it, and the one
+/// numbered `alert` carries a carmine dot.
+pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..names.len() {
+        let width = segment_width(mut v, names[i], alert == .Some(i), look)
+        if i == on { start = track; picked = width }
+        track += width
+    }
+    let style = ui.Style {
+        bg: .Some(ui.Color.clear()), radius, font: label_font(look)
+        color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
+    }
+    // The words of the alert stand left of its dot.
+    let pad = ui.Insets { right: SEGMENT_DOT }
+    let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
+    let (off, held) = (v.style(style), v.style(on_ink))
+    let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
+    v.stack(key, ui.Box { w: .Fixed(track), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, track, CONTROL_HEIGHT), radius, look)
+        plate_raised(mut v, ui.Rect.new(start + 2.0, 2.0, picked - 4.0, CONTROL_HEIGHT - 4.0), radius - 2.0, look)
+        v.row("names", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..names.len() {
+                let is_alert = alert == .Some(i)
+                let width = segment_width(mut v, names[i], is_alert, look)
+                v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+                    if is_alert { disc(mut v, width - 13.0, CONTROL_HEIGHT / 2.0, 3.0, look.palette.bad) }
+                    let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
+                    v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
+                    v.describe(if i == on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if is_alert { "damaged" } else { "" })
+                }
+            }
+        }
+    }
+}
+
+priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, is_alert: bool, look: Look) -> f32 {
+    button_width(mut v, name, look) + (if is_alert { SEGMENT_DOT } else { 0.0 })
+}
+
+/// How much wider a segment is for its dot.
+priv const SEGMENT_DOT: f32 = 14.0
+
+/// A button that is words alone until the pointer is on it, or a raised key while it is held.
+pub fn flat_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, move msg: Msg, look: Look) {
+    let width = button_width(mut v, label, look)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if held == .On { plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(flat_style(held, look)), move msg)
+    }
+}
+
+pub fn flat_style(held: Held, look: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(if held == .On { film(look.palette.e3, look.palette.e4) } else { look.palette.e3 })
+        color: .Some(if held == .On { look.palette.ink } else { look.palette.ink2 }), hover_color: .Some(look.palette.ink)
+        radius: ravine.theme.RADIUS_CONTROL, font: label_font(look)
+    }
+}
+
+/// The whole of the open stack as a row to pick, which lights under the pointer and stays lit while held.
+/// VoiceOver reads `label`, then `value`.
+pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, move msg: Msg, look: Look) {
+    v.button_box("pick", label, .Fill, .Fill, v.style(ui.Style {
+        bg: .Some(if held == .On { look.palette.e2 } else { ui.Color.clear() }), hover_bg: .Some(look.palette.e2)
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+    }), move msg)
+    v.describe(if held == .On { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, value)
+}
+
+/// A line of text to type in, cut into its surface. `label` stands in it until something is typed, and Return sends
+/// `enter`.
+pub fn text_input<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, move enter: Option<Msg>, look: Look, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        color: .Some(if value.is_empty() { look.palette.ink3 } else { look.palette.ink }), caret_ink: .Some(look.palette.ink)
+    })
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
+        v.field("field", label, value, ui.FieldSpec { h: .Fill, style }) { move text => send(text) }
+        if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
+    }
+}
+
+/// What hangs over the screen at `at`, as tall as what `body` draws. A press beside it sends `close`. It is
+/// mounted in the screen's own stack, over everything else.
+@inline
+pub fn popover<Msg>(mut v: ui.View<Msg>, key: str, label: str, at: ui.Rect, move close: Msg, look: Look, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.rect("beside", ui.Box.fill())
+        v.on_click(move close)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+            let card = v.style(ui.Style {
+                overlay: true, bg: .Some(look.palette.e2), radius: ravine.theme.RADIUS_POPOVER, pad: ui.Insets.all(6.0)
+                border_w: 1.0, border: .Some(look.palette.line2_on_e2)
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+            })
+            v.col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: card }) { mut v =>
+                v.describe(ui.EXPANDED, label)
+                body(mut v)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowState {
+    Ready
+    /// It is on.
+    Picked
+    /// It cannot be undone.
+    Danger
+    Disabled
+}
+
+/// One line of a menu.
+pub fn menu_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: RowState, move msg: Msg, look: Look) {
+    let ink = match state { .Ready | .Picked => look.palette.ink, .Danger => look.palette.bad, .Disabled => look.palette.ink3 }
+    let style = v.style(ui.Style {
+        bg: .Some(if state == .Picked { look.palette.e3 } else { ui.Color.clear() })
+        hover_bg: .Some(if state == .Disabled { ui.Color.clear() } else { look.palette.e4 })
+        color: .Some(ink), radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 0.0)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    })
+    v.button_box(key, label, .Fill, .Fixed(CONTROL_HEIGHT), style, move msg)
+    match state {
+        .Ready | .Danger => {}
+        .Picked => v.describe(ui.SELECTABLE | ui.SELECTED, "")
+        .Disabled => v.describe(ui.DISABLED, "")
+    }
+}
+
+/// What the lines under it are about.
+pub fn menu_title<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    v.row(key, ui.Box { pad: ui.Insets.xy(8.0, 5.0) }) { mut v => small_caps_label(mut v, "text", text, look) }
+}
+
+/// The line between two groups of a menu.
+pub fn menu_rule<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
+    let line = v.style(ui.Style { bg: .Some(look.palette.line_on_e2) })
+    v.row(key, ui.Box { h: .Fixed(9.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
