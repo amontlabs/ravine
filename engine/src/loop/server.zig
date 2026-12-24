@@ -3111,7 +3111,7 @@ pub const Engine = struct {
                 .created_at_ns = m.time_ns,
                 .trigger = triggerOf(line),
                 .label = labelOf(line),
-                .parent = switch (try idField(line, "parent")) {
+                .parent = switch (try receipts.idField(line, "parent")) {
                     .id => |parent| @fromBackingInt(parent),
                     .none => null,
                     // A line written before lines named their parent: the checkpoint taken
@@ -4100,27 +4100,12 @@ pub const Engine = struct {
     fn originOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, p: *const Indexed) RecordError!?Fork {
         const added = p.index.added orelse return self.liveOrigin(computer);
         const line = try self.lineAt(arena, loaded, p, added);
-        const parent = try idField(line, "parent_computer");
-        const checkpoint = try idField(line, "parent_checkpoint");
-        switch (checkpoint) {
-            .absent => switch (parent) {
-                .absent => return self.liveOrigin(computer),
-                .none, .id => return error.Damaged,
-            },
-            .none => switch (parent) {
-                .absent, .none => return null,
-                .id => return error.Damaged,
-            },
-            .id => |cp| switch (parent) {
-                .none => return error.Damaged,
-                .id => |pc| {
-                    const own: u64 = @backingInt(computer);
-                    if (pc == own) return error.Damaged;
-                    return .{ .computer = @fromBackingInt(pc), .checkpoint = cp };
-                },
-                .absent => return self.legacyParent(arena, computer, cp),
-            },
-        }
+        return switch (try receipts.Origin.of(line, @backingInt(computer))) {
+            .unsaid => self.liveOrigin(computer),
+            .set_up => null,
+            .fork => |f| .{ .computer = @fromBackingInt(f.computer), .checkpoint = f.checkpoint },
+            .fork_of_unnamed => |checkpoint| self.legacyParent(arena, computer, checkpoint),
+        };
     }
 
     /// Whether nothing says any more where `computer`, whose record is `p`, came from: it was removed, and
@@ -5334,25 +5319,6 @@ const SpanText = struct {
     }
 };
 
-/// What a line says of a computer or a checkpoint it may name.
-const IdField = union(enum) {
-    /// The line was written before lines named it.
-    absent,
-    none,
-    id: u64,
-};
-
-/// The id the field `name` of `l` names. A value that is there and is neither null nor an id is
-/// damage.
-fn idField(l: *const receipts.Line, name: []const u8) error{Damaged}!IdField {
-    const v = l.object.get(name) orelse return .absent;
-    return switch (v) {
-        .null => .none,
-        .integer => |n| if (n > 0) .{ .id = @intCast(n) } else error.Damaged,
-        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
-    };
-}
-
 /// Appends every row of `src` matching `computer` (or all rows when null) to `dst`.
 fn appendByComputer(dst: anytype, src: anytype, computer: ?api.ComputerId) void {
     for (src) |row| {
@@ -5382,41 +5348,6 @@ test {
     _ = runtime;
     _ = receipt_index;
     _ = panels_read;
-}
-
-test "a checkpoint's line names its parent, and one that does not falls back" {
-    const gpa = std.testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const lines = try receipts.parseLines(arena.allocator(),
-        \\{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":1,"parent":null,"taken":true,"label":null}
-        \\{"v":1,"seq":2,"prev":"","time":"2026-01-01T00:00:01.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":3,"parent":1,"taken":true,"label":null}
-        \\{"v":1,"seq":3,"prev":"","time":"2026-01-01T00:00:02.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":4,"taken":true,"label":null}
-        \\
-    );
-    try std.testing.expectEqual(@as(usize, 3), lines.len);
-    try std.testing.expectEqual(IdField.none, try idField(&lines[0], "parent"));
-    try std.testing.expectEqual(IdField{ .id = 1 }, try idField(&lines[1], "parent"));
-    try std.testing.expectEqual(IdField.absent, try idField(&lines[2], "parent"));
-}
-
-test "a parent that is there and does not read is damage, never a line written before parents" {
-    const gpa = std.testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const bad = [_][]const u8{ "0", "-1", "\"x\"", "\"1\"", "true", "false", "1.5", "{}", "[1]" };
-    for (bad) |value| {
-        const text = try std.fmt.allocPrint(arena.allocator(),
-            \\{{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{{"engine_event":1}},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":2,"parent":{s},"taken":true,"label":null}}
-            \\
-        , .{value});
-        const lines = try receipts.parseLines(arena.allocator(), text);
-        try std.testing.expectEqual(@as(usize, 1), lines.len);
-        std.testing.expectError(error.Damaged, idField(&lines[0], "parent")) catch |err| {
-            std.debug.print("parent {s}\n", .{value});
-            return err;
-        };
-    }
 }
 
 /// What the runtime hands out to a test that calls it without a socket: the answer to the last

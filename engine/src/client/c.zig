@@ -2169,6 +2169,49 @@ pub export fn ravine_record_disk_gap_is_loss(reason: RavineStr, out_loss: ?*bool
     return ok();
 }
 
+pub export fn ravine_record_read(lines: RavineStr, after_seq: RavineOptU64, out_jsonl: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_jsonl orelse return looseArg(gpa, "out_jsonl is NULL");
+    o.* = empty_buf;
+    const text = strOf(lines) orelse return looseArg(gpa, "lines");
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    appcore.record_rows.write(gpa, &aw.writer, text, if (after_seq.present) after_seq.value else null) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.OutOfMemory, error.WriteFailed => return looseOom(gpa),
+    };
+    const owned = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, owned) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
+}
+
+/// Answers `req_json`, a request that `Answer.of` reads, with what it answers.
+fn looseAnswer(comptime Answer: type, req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const request = strOf(req_json) orelse return looseArg(gpa, "req_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const answer = Answer.of(arena.allocator(), request) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseArg(gpa, "req_json"),
+    };
+    return looseJsonOut(gpa, o, answer);
+}
+
+pub export fn ravine_line_places(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.line_places.Files, req_json, out_json);
+}
+
+pub export fn ravine_receipt_cut(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.receipt_cut.Answer, req_json, out_json);
+}
+
 pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_text orelse return looseArg(gpa, "out_text is NULL");
@@ -2819,17 +2862,7 @@ pub export fn ravine_export_path(path: RavineStr, out_path: ?*RavineBuf) RavineS
 }
 
 pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
-    const gpa = looseAllocator();
-    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
-    o.* = empty_buf;
-    const request = strOf(req_json) orelse return looseArg(gpa, "req_json");
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const preview = appcore.validate.Preview.of(arena.allocator(), request) catch |err| return switch (err) {
-        error.OutOfMemory => looseOom(gpa),
-        error.Damaged => looseArg(gpa, "req_json"),
-    };
-    return looseJsonOut(gpa, o, preview);
+    return looseAnswer(appcore.validate.Preview, req_json, out_json);
 }
 
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {

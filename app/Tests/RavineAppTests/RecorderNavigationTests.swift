@@ -255,6 +255,16 @@ import Testing
         #expect(seen.allSatisfy { !$0.summary.contains("refused") && !$0.summary.contains("reached") })
     }
 
+    /// A line that says how a connection ended, and not that it was denied, still tells a refusal.
+    @Test func aConnectionThatEndedRefusedIsRefusedWithoutTheWordDenied() {
+        func ended(_ why: String) -> RecordLine {
+            Self.line(1, ["id": 1, "host": "db.example.com", "address": "203.0.113.9:443", "way": "refused", "why": why])
+        }
+        #expect(ended("denied-by-rule").hostOutcome == .refused)
+        #expect(ended("name-not-found").hostOutcome == .failed(why: "name-not-found"))
+        #expect(NetworkHostTally.of([ended("denied-by-rule")]).first?.reaches == 0)
+    }
+
     /// A host reached and then refused is said to have been both.
     @Test func aHostReachedAndRefusedSaysBoth() {
         let reached = (1...12).map { Self.line(UInt64($0), ["id": $0, "host": "paste.example", "way": "ended"]) }

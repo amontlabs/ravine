@@ -25,6 +25,7 @@ import Testing
         let zeros = zeros64
         let states = ["starting", "running", "stopping", "stopped"]
         let computerStateKind = RecordLineKind.event(.computerState)
+        let reading = ReceiptCutTests.Builder.state
         var records: [UInt64: [RecordLine]] = [:]
         records.reserveCapacity(computers)
         for c in 1...computers {
@@ -51,7 +52,7 @@ import Testing
                     computer: scope, source: .engineEvent(seq: seq, history: history), is: .fact,
                     kind: computerStateKind,
                     fields: ["computer_id": .int(Int64(id)), "state": .string(state)],
-                    raw: raw))
+                    raw: raw, reading: reading))
             }
             records[id] = lines
         }

@@ -296,6 +296,18 @@ pub const Taps = struct {
         return ts.of.getPtrConst(.disk_tap).stretchOf(id);
     }
 
+    /// What comes after the last checkpoint taken: no line says yet where it ends.
+    pub fn open(ts: *const Taps) Stretch {
+        const t = ts.of.getPtrConst(.disk_tap);
+        return .{ .id = Tap.no_end, .seq = Tap.no_end, .before = t.lastTaken(), .restored = t.went_back };
+    }
+
+    /// The first line from which those of the source `w` that name the checkpoint `since` in the count
+    /// `count`, if they name one, belong to the stretch `s`; null when none of them does.
+    pub fn firstOf(ts: *const Taps, w: Which, count: ?u64, since: u64, s: *const Stretch) ?u64 {
+        return ts.of.getPtrConst(w).firstOf(count, since, s);
+    }
+
     /// Whether `l` belongs to the stretch `s`; null for a line that is cut by its place or its
     /// number, as all others are. `told` is the stretch before `s` in the same answer, if any: a gap
     /// that reaches both is told there, once. The stretches a gap reaches follow one another, so
@@ -791,7 +803,7 @@ pub const Tap = struct {
         t.newest_mark = @max(t.newest_mark orelse 0, since);
     }
 
-    /// The mark of `since` is the line numbered `seq`, for what is sent again (`sentAgain`).
+    /// The mark of `since` is the line numbered `seq`, for what is sent again (`notSentAgain`).
     fn markRead(t: *Tap, seq: u64, count: u64, since: u64, unread: bool) void {
         const i = t.countAt(count) orelse return;
         const c = &t.counts.items[i];
@@ -857,24 +869,31 @@ pub const Tap = struct {
     fn holds(t: *const Tap, l: *const Line, s: *const Stretch) ?bool {
         if (isMark(l)) return false;
         const since = receipts.intField(l.object, "since") orelse return null;
-        if (since < s.before or since >= s.id) return false;
-        const counted = receipts.countedOf(l) orelse return true;
-        const c = t.countOf(counted.count) orelse return true;
-        if (sentAgain(c, l.seq, since)) return false;
-        // What a helper from before the save did after it was put away.
-        const h = c.helper orelse return true;
-        if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
-        return true;
+        const count = if (receipts.countedOf(l)) |c| c.count else null;
+        const first = t.firstOf(count, since, s) orelse return false;
+        return l.seq >= first;
     }
 
-    /// Whether the line numbered `seq` of the count `c`, which names the checkpoint `since`, is one the
-    /// record held in an earlier count. A helper sends its lines in order, so the record held every line
-    /// that is before a mark it held: those before that mark comes again, and those from before the
-    /// moment of a mark that left none to come. After a mark that says some may still come, a line from
+    /// `Taps.firstOf`, of this source.
+    fn firstOf(t: *const Tap, count: ?u64, since: u64, s: *const Stretch) ?u64 {
+        if (since < s.before or since >= s.id) return null;
+        const c = t.countOf(count orelse return 0) orelse return 0;
+        const first = notSentAgain(c, since) orelse return null;
+        // What a helper from before the save did after it was put away.
+        const h = c.helper orelse return first;
+        if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return null;
+        return first;
+    }
+
+    /// The first line of the count `c` that names the checkpoint `since` and that the record did not hold in
+    /// an earlier count; null when it held them all. A helper sends its lines in order, so the record held
+    /// every line that is before a mark it held: those before that mark comes again, and those from before
+    /// the moment of a mark that left none to come. After a mark that says some may still come, a line from
     /// before it may be one of those: it is shown, at worst twice, for no other line says what it does.
     /// Within a count no line is sent twice, and each is taken at its word whatever its place.
-    fn sentAgain(c: *const Count, seq: u64, since: u64) bool {
-        return seq < c.again or if (c.held.whole) |whole| since < whole else false;
+    fn notSentAgain(c: *const Count, since: u64) ?u64 {
+        if (c.held.whole) |whole| if (since < whole) return null;
+        return c.again;
     }
 
     /// The gap kept that the line numbered `seq` says, one of a count whose lines name checkpoints.

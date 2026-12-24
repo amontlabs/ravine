@@ -1,5 +1,5 @@
 import Foundation
-import RavineClient
+@testable import RavineClient
 
 @testable import RavineAppCore
 
@@ -165,5 +165,19 @@ enum Wire {
             format: "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
             tm.tm_hour, tm.tm_min, tm.tm_sec, frac)
+    }
+}
+
+extension UnreadableRecordLine {
+    /// A line that is none, shown as the library shows one it reads.
+    init(
+        seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String, bytes: Data? = nil
+    ) {
+        guard case .unreadable(let read)? = RecordLine.decodeEntries(bytes ?? Data(raw.utf8)).first else {
+            preconditionFailure("Wire: a line, or none at all: \(raw)")
+        }
+        self.init(
+            seq: seq, after: after, ordinal: seq == nil ? ordinal : 0, raw: raw, byteCount: max(byteCount ?? 0, raw.utf8.count),
+            reason: reason, shownText: read.shownText, spokenText: read.spokenText, version: nil)
     }
 }

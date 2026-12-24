@@ -594,6 +594,33 @@ test "what a window checks through the C interface, every allocation failed" {
     try failEach(checksOverC, .{});
 }
 
+/// What a host reads of a record's lines, and asks of the files and the receipts they hold.
+fn recordOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const head = "\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"source\":";
+    const opened = "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"recorder\"},\"kind\":\"mark\",\"mark\":\"count_open\",\"count\":{\"id\":7,\"source\":{\"outside\":\"disk_tap\"}},\"process\":70,\"source_version\":2}";
+    const taken = "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}";
+    const gap = "{\"v\":1,\"seq\":3," ++ head ++ "{\"outside\":\"recorder\"},\"kind\":\"gap\",\"count\":{\"id\":7},\"first\":1,\"missing\":1}";
+    const again = "{\"v\":1,\"seq\":4," ++ head ++ "{\"engine_event\":2},\"kind\":\"computer_checkpoint\",\"checkpoint\":2,\"parent\":1,\"taken\":true}";
+    const told = "\"lines\":[" ++ opened ++ "," ++ taken ++ "," ++ gap ++ "," ++ again ++ "],\"places\":[{\"source\":\"disk_tap\",\"count\":7,\"since\":0}]";
+    const cut = "{\"computer\":1,\"from\":1,\"to\":2,\"records\":[{\"computer\":1,\"origin\":{\"set_up\":{}}," ++ told ++ ",\"held_from\":0,\"first\":1,\"let_go\":null,\"unreadable\":[{\"seq\":null,\"after\":null}]}]}";
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const lines = opened ++ "\n{\"seq\":9,\"seq\":9}\n" ++ gap;
+    try statusOf(ravine.ravine_record_read(.{ .ptr = lines, .len = lines.len }, .{ .present = false, .value = 0 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    try statusOf(ravine.ravine_line_places(.{ .ptr = "{" ++ told ++ "}", .len = told.len + 2 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    try statusOf(ravine.ravine_receipt_cut(.{ .ptr = cut, .len = cut.len }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"after\":2,\"through\":4,\"kept\":{") != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "a record's lines read and its receipts cut through the C interface, every allocation failed" {
+    try failEach(recordOverC, .{});
+}
+
 /// A call, a read of the whole state and a read, each answered as it should be.
 fn clientSteps(c: *client_mod.Client, gpa: std.mem.Allocator, computer: api.ComputerId, mode: api.NetworkMode) !void {
     const set: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = computer, .mode = mode } } };

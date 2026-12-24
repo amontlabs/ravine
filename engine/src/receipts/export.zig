@@ -60,33 +60,38 @@ pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line 
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Damaged,
         };
-        const obj = switch (v) {
-            .object => |o| o,
-            else => return error.Damaged,
-        };
-        const seq = intField(obj, "seq") orelse return error.Damaged;
-        const time = strField(obj, "time") orelse return error.Damaged;
-        const is = strField(obj, "is") orelse return error.Damaged;
-        const is_fact = if (std.mem.eql(u8, is, "fact")) true else if (std.mem.eql(u8, is, "report")) false else return error.Damaged;
-        const kind = strField(obj, "kind") orelse return error.Damaged;
-        // Only the engine's own checkpoint line is a checkpoint: one from another source is
-        // shown as a report, whatever it holds (`never-shown-as-a-fact`).
-        const engine_checkpoint = is_fact and json.isEngineSource(obj) and std.mem.eql(u8, kind, "computer_checkpoint");
-        if (engine_checkpoint) {
-            const cp = intField(obj, "checkpoint") orelse return error.Damaged;
-            if (cp == 0) return error.Damaged;
-        }
-        try out.append(arena, .{
-            .raw = raw,
-            .seq = seq,
-            .time = time,
-            .time_ns = json.parseRfc3339(time) orelse return error.Damaged,
-            .is_fact = is_fact,
-            .kind = kind,
-            .object = obj,
-        });
+        try out.append(arena, try lineOf(raw, v));
     }
     return out.toOwnedSlice(arena);
+}
+
+/// The stored line `raw`, whose JSON is `v`, held to what `parseLines` says.
+pub fn lineOf(raw: []const u8, v: Value) error{Damaged}!Line {
+    const obj = switch (v) {
+        .object => |o| o,
+        else => return error.Damaged,
+    };
+    const seq = intField(obj, "seq") orelse return error.Damaged;
+    const time = strField(obj, "time") orelse return error.Damaged;
+    const is = strField(obj, "is") orelse return error.Damaged;
+    const is_fact = if (std.mem.eql(u8, is, "fact")) true else if (std.mem.eql(u8, is, "report")) false else return error.Damaged;
+    const kind = strField(obj, "kind") orelse return error.Damaged;
+    // Only the engine's own checkpoint line is a checkpoint: one from another source is
+    // shown as a report, whatever it holds (`never-shown-as-a-fact`).
+    const engine_checkpoint = is_fact and json.isEngineSource(obj) and std.mem.eql(u8, kind, "computer_checkpoint");
+    if (engine_checkpoint) {
+        const cp = intField(obj, "checkpoint") orelse return error.Damaged;
+        if (cp == 0) return error.Damaged;
+    }
+    return .{
+        .raw = raw,
+        .seq = seq,
+        .time = time,
+        .time_ns = json.parseRfc3339(time) orelse return error.Damaged,
+        .is_fact = is_fact,
+        .kind = kind,
+        .object = obj,
+    };
 }
 
 pub fn strField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
@@ -328,6 +333,50 @@ pub fn cutByNumbers(from_cuts: *const Cutoffs, end_cuts: *const Cutoffs) bool {
     return from_cuts.len > 0 or end_cuts.len > 0;
 }
 
+/// What a line says of a computer or a checkpoint it may name.
+pub const IdField = union(enum) {
+    /// The line was written before lines named it.
+    absent,
+    none,
+    id: u64,
+};
+
+/// The id the field `name` of `l` names. A value that is there and is neither null nor an id is
+/// damage.
+pub fn idField(l: *const Line, name: []const u8) error{Damaged}!IdField {
+    return switch (l.object.get(name) orelse return .absent) {
+        .null => .none,
+        .integer => |n| if (n > 0) .{ .id = @intCast(n) } else error.Damaged,
+        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
+    };
+}
+
+/// Where a computer came from, as the `computer_added` line of its record says. A parent named in part,
+/// one that is the computer itself, or one that is not a number is damage.
+pub const Origin = union(enum) {
+    /// Set up from nothing.
+    set_up,
+    fork: struct { computer: u64, checkpoint: u64 },
+    /// Forked at this checkpoint: a line written before lines named the parent computer.
+    fork_of_unnamed: u64,
+    /// The line, written before lines named parents, does not say.
+    unsaid,
+
+    pub fn of(l: *const Line, own: u64) error{Damaged}!Origin {
+        const parent = try idField(l, "parent_computer");
+        const checkpoint = switch (try idField(l, "parent_checkpoint")) {
+            .absent => return if (parent == .absent) .unsaid else error.Damaged,
+            .none => return if (parent == .id) error.Damaged else .set_up,
+            .id => |cp| cp,
+        };
+        return switch (parent) {
+            .none => error.Damaged,
+            .absent => .{ .fork_of_unnamed = checkpoint },
+            .id => |pc| if (pc == own) error.Damaged else .{ .fork = .{ .computer = pc, .checkpoint = checkpoint } },
+        };
+    }
+};
+
 /// A checkpoint the record shows taken, read as the engine's receipts read it: the parent its
 /// line names (the checkpoint taken before it when the line names none, as lines written before
 /// they named one), and, when it was taken after going back to its parent, the place of the line
@@ -369,12 +418,34 @@ pub fn causalMarks(arena: std.mem.Allocator, lines: []const Line) ParseError![]C
     return out.toOwnedSlice(arena);
 }
 
-fn causalOf(all: []const Causal, checkpoint: u64) ?Causal {
+pub fn causalOf(all: []const Causal, checkpoint: u64) ?Causal {
     for (all) |c| if (c.mark.checkpoint == checkpoint) return c;
     return null;
 }
 
 pub const AlongError = BoundsError || error{ OutOfMemory, Damaged };
+
+/// A stretch on the way to a checkpoint: up to `end`, from its parent `previous`, or from the record's
+/// first line when the record does not show one taken.
+pub const Step = struct { end: Causal, previous: ?Causal };
+
+/// The stretches on the way to `end` by the parents the checkpoints of `all` name, newest first: back to
+/// `start`, or as far as `all` shows when it is null. A `start` that is not on the way, as a sibling
+/// fork's, is `UnknownCheckpoint`.
+pub fn stepsTo(arena: std.mem.Allocator, all: []const Causal, start: ?Causal, end: Causal) AlongError![]const Step {
+    const start_at: ?usize = if (start) |s| s.mark.index else null;
+    var out: std.ArrayList(Step) = .empty;
+    var at = end;
+    while (start_at == null or at.mark.index != start_at.?) {
+        if (start_at) |s| if (at.mark.index < s) return error.UnknownCheckpoint;
+        const previous: ?Causal = if (at.parent) |p| causalOf(all, p) else null;
+        if (previous) |p| if (p.mark.index >= at.mark.index) return error.Damaged;
+        if (start_at) |s| if (previous == null or previous.?.mark.index < s) return error.UnknownCheckpoint;
+        try out.append(arena, .{ .end = at, .previous = previous });
+        at = previous orelse break;
+    }
+    return out.items;
+}
 
 /// The receipt that runs to `to` from `from` along the parents the checkpoints' lines name
 /// (`receipts-of-work`): from `to`'s own parent when `from` is null. It holds, oldest first, the
@@ -398,12 +469,9 @@ pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []c
     var unsaid: tap.Unsaid = .{};
     var stretches: std.ArrayList([]const Line) = .empty;
     var count: usize = 0;
-    var at = end;
-    while (start_at == null or at.mark.index != start_at.?) {
-        if (start_at != null and at.mark.index < start_at.?) return error.UnknownCheckpoint;
-        const previous: ?Causal = if (at.parent) |p| causalOf(all, p) else null;
-        if (previous) |p| if (p.mark.index >= at.mark.index) return error.Damaged;
-        if (start_at) |s| if (previous == null or previous.?.mark.index < s) return error.UnknownCheckpoint;
+    for (try stepsTo(arena, all, start, end)) |step| {
+        const at = step.end;
+        const previous = step.previous;
         const after_previous: usize = if (previous) |p| p.mark.index + 1 else 0;
         const first = @max(after_previous, at.restored_at orelse 0);
         const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
@@ -444,7 +512,6 @@ pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []c
             try stretches.append(arena, kept.items);
             count += kept.items.len;
         }
-        at = previous orelse break;
     }
     const out = try arena.alloc(Line, count);
     var n: usize = 0;
@@ -528,8 +595,7 @@ pub const Outcome = enum {
 };
 
 /// The boundary ends every connection that goes nowhere in one way, `refused`, and says why
-/// (`helper/boundary/relay.zig`). These are no refusal; the app holds the same list
-/// (`HostOutcome.swift`).
+/// (`helper/boundary/relay.zig`). These are no refusal.
 const failures = [_][]const u8{ "host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time", "program-left" };
 
 /// How the connection of the `host_reached` line `l` went.
@@ -3239,4 +3305,39 @@ test "Markdown summarizes high-volume kernel_ring reports by exact counts while 
     const jsonl = try render(arena, &r, .jsonl, true, true);
     try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"pid\":10") != null);
     try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"pid\":11") != null);
+}
+
+test "a checkpoint's line names its parent, and one that does not falls back" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const lines = try parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":1,"parent":null,"taken":true,"label":null}
+        \\{"v":1,"seq":2,"prev":"","time":"2026-01-01T00:00:01.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":3,"parent":1,"taken":true,"label":null}
+        \\{"v":1,"seq":3,"prev":"","time":"2026-01-01T00:00:02.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":4,"taken":true,"label":null}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expectEqual(IdField.none, try idField(&lines[0], "parent"));
+    try std.testing.expectEqual(IdField{ .id = 1 }, try idField(&lines[1], "parent"));
+    try std.testing.expectEqual(IdField.absent, try idField(&lines[2], "parent"));
+}
+
+test "a parent that is there and does not read is damage, never a line written before parents" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const bad = [_][]const u8{ "0", "-1", "\"x\"", "\"1\"", "true", "false", "1.5", "{}", "[1]" };
+    for (bad) |value| {
+        const text = try std.fmt.allocPrint(arena.allocator(),
+            \\{{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{{"engine_event":1}},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":2,"parent":{s},"taken":true,"label":null}}
+            \\
+        , .{value});
+        const lines = try parseLines(arena.allocator(), text);
+        try std.testing.expectEqual(@as(usize, 1), lines.len);
+        std.testing.expectError(error.Damaged, idField(&lines[0], "parent")) catch |err| {
+            std.debug.print("parent {s}\n", .{value});
+            return err;
+        };
+    }
 }

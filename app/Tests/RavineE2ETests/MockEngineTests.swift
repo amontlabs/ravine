@@ -608,8 +608,8 @@ extension RavineE2ETests {
         }
 
         /// The lines of a helper's sources come to the record late, twice, or after the computer went back:
-        /// the app puts each in the receipt the engine puts it in, whatever two checkpoints it is between.
-        /// What is missing of them is the engine's to say, and is left out of both sides here.
+        /// the app puts each in the receipt the engine puts it in, whatever two checkpoints it is between, and
+        /// each line that says some are missing too.
         /// `RAVINE_TAP_HISTORIES` is how many histories to make, for a longer run.
         @MainActor @Test func theAppAndTheEnginePutEachLineInTheSameReceipt() async throws {
             let histories = ProcessInfo.processInfo.environment["RAVINE_TAP_HISTORIES"].flatMap(UInt64.init) ?? 3
@@ -1327,7 +1327,7 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
         }
         guard let mine, let its else { return mine == nil && its == nil ? nil : "only \(mine == nil ? "the engine" : "the app") cuts it" }
         func placed(_ lines: [String]) -> Set<String> {
-            Set(lines.filter { !$0.contains(#""kind":"gap""#) && !$0.contains(#""control":"checkpoint_moment""#) })
+            Set(lines.filter { !$0.contains(#""control":"checkpoint_moment""#) })
         }
         let more = placed(mine).subtracting(placed(its)).sorted(), less = placed(its).subtracting(placed(mine)).sorted()
         return more.isEmpty && less.isEmpty ? nil : "the app alone has \(more), the engine alone \(less)"

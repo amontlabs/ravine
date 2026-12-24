@@ -535,6 +535,59 @@ RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBu
  * kernel found at its start and wrote in place, and true for a reason this build does not know. It
  * asks no engine. */
 RavineStatus ravine_record_disk_gap_is_loss(RavineStr reason, bool *out_loss);
+/* What the stored lines of a record are, and which of those a host holds a receipt has, by the rules the
+ * engine makes its receipts with. They ask no engine, and need no handle and no ravine_client_init.
+ *
+ * ravine_record_read: lines is stored lines, one per line, as ravine_record_query gives them; after_seq the
+ * number the read of them went on after. On RAVINE_OK, out_jsonl holds one JSON object per line that is not
+ * empty, in order. Of a line read: {"seq":N,"time_ns":N,"shown":"fact"|"report"|"gap","query":"<kind>"},
+ * what it is shown as and the kind a query asks for it by, and, each only when it holds:
+ *   "written_back":true  a disk_gap line that says nothing is missing;
+ *   "outcome":"refused"|"failed"  of host_reached: Ravine kept the computer from the host, or the host was
+ *     not reached and nobody refused it;
+ *   "moment":true  the mark of a checkpoint's moment, a word of Ravine's to itself, never shown;
+ *   "tells":true  the line says where others belong: a host keeps it, as long as it holds any line of the
+ *     record, to give it to the two calls below;
+ *   "place":{"source":"boundary"|"disk_tap"|"kernel_ring"|"program_account","count":N,"since":N}  the
+ *     checkpoint a line of a helper's source came after, and its count, left out when it names none;
+ *   "origin":{"set_up":{}}|{"fork":{"computer":N,"checkpoint":N}}  of computer_added: where the computer
+ *     came from.
+ * Of one that is no line of a version this library reads: {"unreadable":"<why>","v":N,"seq":N,"after":N,
+ * "ordinal":N,"text":"...","text_more":N,"spoken":"...","spoken_more":N}. "v" is there when it is of another
+ * version, "seq" when it still names its number, "after" when a line came before it; "ordinal" counts
+ * those with no number after that line. "text" and "spoken" are its start, long and short, with nothing in
+ * it that a screen obeys or does not show, and the bytes left out of each.
+ *
+ * Both calls below read what a host holds of a computer's record: "lines", every line read that "tells", as
+ * stored and oldest first, those let go of since among them, and "places", each "place" its lines name, once.
+ * They answer which lines are of a stretch with <kept>, null when each line is where it stands, or
+ * {"places":[[I,S],...],"with":[N,...],"without":[N,...]}: a line that names a place is of the stretch only
+ * when that place, the I-th given, is listed, and from line S on; a "moment" never is; and any other is
+ * when it stands in the stretch, but for "with", which stand elsewhere, and "without", which are of others.
+ *
+ * ravine_line_places: what the lines held say of the computer's files. req_json is {"lines":[...],
+ * "places":[...]}. On RAVINE_OK, out_json holds {"v":10,"at":null|{"checkpoint":N,"seq":N},"since":<kept>,
+ * "gaps":[N,...],"other_counts":[N,...]}: the checkpoint the disk was last at, taken or gone back to, and
+ * the line that says so; the lines since the last one taken, among those after that line; the lines that
+ * say changes of files are missing; and the counts whose lines, when missing, hide no file.
+ *
+ * ravine_receipt_cut: where the lines of a receipt lie. req_json is {"computer":N,"from":null|N,"to":N,
+ * "records":[<record>,...]}: the receipt of the computer up to its checkpoint "to", from the checkpoint
+ * "from", or from the one before when it is null. A <record> is {"computer":N,"origin":null|<origin>,
+ * "lines":[...],"places":[...],"held_from":N,"first":null|N,"let_go":null|N,"unreadable":[{"seq":null|N,
+ * "after":null|N},...]}: where the computer came from, null when nothing says; the line from which every
+ * line that "tells" is held; the first line held; the first let go to make room; and the lines held that
+ * ravine_record_read could not read. On RAVINE_OK, out_json holds {"v":10,"outcome":"cut"|"needs_record"|
+ * "unknown"|"not_on_the_way","computer":null|N,"segments":[{"computer":N,"after":N,"through":N,
+ * "kept":<kept>},...]}. "segments" are the stretches, oldest first: the lines of a computer after "after",
+ * up to "through". One whose lines were all let go says that lines are missing there. "needs_record" asks
+ * for the record of "computer", to be given with the others; "unknown" is that those given do not say; and
+ * "not_on_the_way" that the engine makes no such receipt.
+ *
+ * A req_json that is none is RAVINE_INVALID_ARGUMENT. */
+RavineStatus ravine_record_read(RavineStr lines, RavineOptU64 after_seq, RavineBuf *out_jsonl);
+RavineStatus ravine_line_places(RavineStr req_json, RavineBuf *out_json);
+RavineStatus ravine_receipt_cut(RavineStr req_json, RavineBuf *out_json);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
  * object per line. An opinion is never a fact. after_line is 1-based. The end of the file can be taken

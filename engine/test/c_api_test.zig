@@ -2566,6 +2566,7 @@ const exported = [_][]const u8{
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
     "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",            "ravine_text_check",
     "ravine_attach_check",                 "ravine_export_path",           "ravine_preview_check",           "ravine_hosts_infer_name",
+    "ravine_record_read",                  "ravine_line_places",           "ravine_receipt_cut",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2590,7 +2591,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 104), exported.len);
+    try testing.expectEqual(@as(usize, 107), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3701,6 +3702,18 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_preview_check")(str(preview_request), &preview_out));
     defer _ = lib("ravine_buf_free")(&preview_out);
     try expectHolds(bufText(&preview_out), "\"main_frame\":true");
+    var read_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_record_read")(str(checkpoint_line), .{ .present = false, .value = 0 }, &read_out));
+    defer _ = lib("ravine_buf_free")(&read_out);
+    try expectHolds(bufText(&read_out), "\"tells\":true");
+    var places_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_line_places")(str("{\"lines\":[" ++ checkpoint_line ++ "],\"places\":[]}"), &places_out));
+    defer _ = lib("ravine_buf_free")(&places_out);
+    try expectHolds(bufText(&places_out), "\"at\":{\"checkpoint\":3,\"seq\":5}");
+    var cut_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_receipt_cut")(str(cut_request), &cut_out));
+    defer _ = lib("ravine_buf_free")(&cut_out);
+    try expectHolds(bufText(&cut_out), "\"outcome\":\"cut\"");
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4706,6 +4719,43 @@ test "ravine_hosts_infer_name offers a name ravine_hosts_change takes, or none" 
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
+test "what a host reads of a record's lines and asks of a receipt is answered without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const after: ravine.RavineOptU64 = .{ .present = true, .value = 4 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_record_read(str("\n{\n" ++ checkpoint_line ++ "\n"), after, &out));
+    try testing.expectEqualStrings(
+        \\{"unreadable":"RecordLine: invalid JSON","after":4,"ordinal":0,"text":"{","text_more":0,"spoken":"{","spoken_more":0}
+        \\{"seq":5,"time_ns":1795860000000000000,"shown":"fact","query":"control","tells":true}
+        \\
+    , bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_record_read(str(""), after, &out));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    try expectOk(ravine.ravine_line_places(str("{\"lines\":[" ++ checkpoint_line ++ "],\"places\":[]}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"at\":{\"checkpoint\":3,\"seq\":5},\"since\":null,\"gaps\":[],\"other_counts\":[]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_receipt_cut(str(cut_request), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"outcome\":\"cut\",\"computer\":null,\"segments\":[{\"computer\":1,\"after\":0,\"through\":5,\"kept\":null}]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_receipt_cut(str("{\"computer\":2,\"from\":1,\"to\":3,\"records\":[]}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"outcome\":\"needs_record\",\"computer\":2,\"segments\":[]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    try expectCode(invalid, ravine.ravine_record_read(str(""), after, null));
+    try expectCode(invalid, ravine.ravine_record_read(nowhere, after, &out));
+    for ([_]*const fn (ravine.RavineStr, ?*ravine.RavineBuf) callconv(.c) ravine.RavineStatus{ ravine.ravine_line_places, ravine.ravine_receipt_cut, ravine.ravine_preview_check }) |ask| {
+        try expectCode(invalid, ask(str("{}"), null));
+        for ([_]ravine.RavineStr{ nowhere, str(""), str("[]"), str("{\"lines\":[1],\"places\":[]}") }) |bad| try expectCode(invalid, ask(bad, &out));
+    }
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
 test "ravine_recipes_list gives each recipe as registered and names those of an earlier Ravine, without a started library" {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
@@ -4735,6 +4785,12 @@ test "ravine_recipes_list gives each recipe as registered and names those of an 
     for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
+
+/// The line of a checkpoint, as the recorder writes it, and what a host asks of a record that is it alone.
+const checkpoint_line = "{\"v\":1,\"seq\":5,\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\"," ++
+    "\"source\":{\"engine_event\":9},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":3,\"parent\":null,\"taken\":true}";
+const cut_request = "{\"computer\":1,\"from\":null,\"to\":3,\"records\":[{\"computer\":1,\"origin\":{\"set_up\":{}},\"lines\":[" ++ checkpoint_line ++
+    "],\"places\":[],\"held_from\":0,\"first\":5,\"let_go\":null,\"unreadable\":[]}]}";
 
 /// Asks for the preview of computer 7 to load its one open forward.
 const preview_request = "{\"history\":\"0000000000000000000000000000abcd\",\"computer\":7,\"url\":\"http://3000.c7.localhost:49152/\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";

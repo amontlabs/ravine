@@ -81,7 +81,8 @@ import Testing
                 v: template.v, seq: UInt64(seq), prev: hash, time: template.time, timeString: template.timeString,
                 timeNs: template.timeNs, computer: template.computer, source: template.source, is: template.is,
                 kind: template.kind, fields: template.fields,
-                raw: "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(hash)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a.example\"}")
+                raw: "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(hash)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a.example\"}",
+                reading: template.reading)
         }
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,

@@ -229,6 +229,17 @@ enum RavineJSON {
         let rows: [Row]
     }
 
+    /// The members of the JSON object `bytes` are. `JSONDecoder` tries a value as each type in turn, which
+    /// for the lines of a record, thousands at a time, takes a hundred times as long.
+    static func object(_ bytes: UnsafeRawBufferPointer) throws(RavineError) -> [String: JSONValue] {
+        var reader = JSONReader(bytes: bytes)
+        reader.skipSpace()
+        guard case .object(let members) = try reader.value(depth: 0) else { throw JSONReader.failure }
+        reader.skipSpace()
+        guard reader.at == bytes.count else { throw JSONReader.failure }
+        return members
+    }
+
     /// Where a decoding failed, without the values it read: the path of keys, each key that is
     /// not a plain name of this build's forms shown as `?`, so no text the engine or a program
     /// inside a computer wrote is repeated.
@@ -295,4 +306,140 @@ public struct HistoryId: Hashable, Sendable, CustomStringConvertible {
     }
 
     public var description: String { hex }
+}
+
+/// Reads UTF-8 JSON in one pass, nested no deeper than `RavineJSON.maxDepth`.
+private struct JSONReader {
+    static let failure = RavineError.decodingFailed("not JSON")
+
+    let bytes: UnsafeRawBufferPointer
+    var at = 0
+
+    mutating func skipSpace() {
+        while at < bytes.count {
+            switch bytes[at] {
+            case 0x20, 0x09, 0x0A, 0x0D: at += 1
+            default: return
+            }
+        }
+    }
+
+    private mutating func next() throws(RavineError) -> UInt8 {
+        guard at < bytes.count else { throw Self.failure }
+        defer { at += 1 }
+        return bytes[at]
+    }
+
+    private mutating func expect(_ byte: UInt8) throws(RavineError) {
+        guard try next() == byte else { throw Self.failure }
+    }
+
+    private mutating func word(_ text: StaticString, _ value: JSONValue) throws(RavineError) -> JSONValue {
+        for i in 0..<text.utf8CodeUnitCount { try expect(text.utf8Start[i]) }
+        return value
+    }
+
+    mutating func value(depth: Int) throws(RavineError) -> JSONValue {
+        guard at < bytes.count else { throw Self.failure }
+        switch bytes[at] {
+        case UInt8(ascii: "\""): return .string(try string())
+        case UInt8(ascii: "{"):
+            var members: [String: JSONValue] = [:]
+            try items(until: UInt8(ascii: "}"), depth: depth) { r throws(RavineError) in
+                let key = try r.string()
+                r.skipSpace()
+                try r.expect(UInt8(ascii: ":"))
+                r.skipSpace()
+                members[key] = try r.value(depth: depth + 1)
+            }
+            return .object(members)
+        case UInt8(ascii: "["):
+            var values: [JSONValue] = []
+            try items(until: UInt8(ascii: "]"), depth: depth) { r throws(RavineError) in values.append(try r.value(depth: depth + 1)) }
+            return .array(values)
+        case UInt8(ascii: "t"): return try word("true", .bool(true))
+        case UInt8(ascii: "f"): return try word("false", .bool(false))
+        case UInt8(ascii: "n"): return try word("null", .null)
+        default: return try number()
+        }
+    }
+
+    /// The items of an array or an object, which opens here, each read by `item`, with commas between them.
+    private mutating func items(until end: UInt8, depth: Int, _ item: (inout JSONReader) throws(RavineError) -> Void) throws(RavineError) {
+        guard depth < RavineJSON.maxDepth else { throw Self.failure }
+        at += 1
+        skipSpace()
+        if at < bytes.count, bytes[at] == end { at += 1; return }
+        while true {
+            try item(&self)
+            skipSpace()
+            let byte = try next()
+            if byte == end { return }
+            guard byte == UInt8(ascii: ",") else { throw Self.failure }
+            skipSpace()
+        }
+    }
+
+    private mutating func string() throws(RavineError) -> String {
+        try expect(UInt8(ascii: "\""))
+        let start = at
+        while at < bytes.count, bytes[at] != UInt8(ascii: "\""), bytes[at] != UInt8(ascii: "\\") { at += 1 }
+        if at < bytes.count, bytes[at] == UInt8(ascii: "\"") {
+            defer { at += 1 }
+            return String(decoding: bytes[start..<at], as: UTF8.self)
+        }
+        var out = Array(bytes[start..<at])
+        while true {
+            let byte = try next()
+            if byte == UInt8(ascii: "\"") { return String(decoding: out, as: UTF8.self) }
+            guard byte == UInt8(ascii: "\\") else { out.append(byte); continue }
+            let escape = try next()
+            switch escape {
+            case UInt8(ascii: "b"): out.append(0x08)
+            case UInt8(ascii: "f"): out.append(0x0C)
+            case UInt8(ascii: "n"): out.append(0x0A)
+            case UInt8(ascii: "r"): out.append(0x0D)
+            case UInt8(ascii: "t"): out.append(0x09)
+            case UInt8(ascii: "u"):
+                var units = [try unit()]
+                if UTF16.isLeadSurrogate(units[0]) {
+                    try expect(UInt8(ascii: "\\"))
+                    try expect(UInt8(ascii: "u"))
+                    units.append(try unit())
+                }
+                out += String(decoding: units, as: UTF16.self).utf8
+            default: out.append(escape)
+            }
+        }
+    }
+
+    /// The four hex digits of an escape.
+    private mutating func unit() throws(RavineError) -> UInt16 {
+        guard at + 4 <= bytes.count, let unit = UInt16(String(decoding: bytes[at..<at + 4], as: UTF8.self), radix: 16) else { throw Self.failure }
+        at += 4
+        return unit
+    }
+
+    private mutating func number() throws(RavineError) -> JSONValue {
+        let start = at
+        var whole: UInt64? = 0
+        reading: while at < bytes.count {
+            switch bytes[at] {
+            case 0x30...0x39:
+                whole = whole.flatMap { n in
+                    let (tens, over) = n.multipliedReportingOverflow(by: 10)
+                    let (sum, more) = tens.addingReportingOverflow(UInt64(bytes[at] - 0x30))
+                    return over || more ? nil : sum
+                }
+            case UInt8(ascii: "-"), UInt8(ascii: "+"), UInt8(ascii: "."), UInt8(ascii: "e"), UInt8(ascii: "E"): whole = nil
+            default: break reading
+            }
+            at += 1
+        }
+        if at > start, let whole { return whole <= UInt64(Int64.max) ? .int(Int64(whole)) : .uint(whole) }
+        let text = String(decoding: bytes[start..<at], as: UTF8.self)
+        if let n = Int64(text) { return .int(n) }
+        guard let n = Double(text), n.isFinite else { throw Self.failure }
+        return .double(n)
+    }
 }

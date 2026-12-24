@@ -715,6 +715,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     }
 
     @Test func timesReadOnlyInTheEnginesForm() {
+        func parseRFC3339(_ time: String) -> Int64? {
+            let zeros = String(repeating: "0", count: 64)
+            return try? RecordLine.decode(line: #"{"v":1,"seq":1,"prev":"\#(zeros)","time":"\#(time)","computer":"c1","source":{"outside":"x"},"is":"fact","kind":"gap"}"#).timeNs
+        }
         #expect(parseRFC3339("1970-01-01T00:00:00.000000000Z") == 0)
         #expect(parseRFC3339("2000-02-29T00:00:00.000000000Z") == 951_782_400_000_000_000)
         #expect(parseRFC3339("2025-11-28T19:20:41.123456789Z") == 1_764_357_641_123_456_789)
