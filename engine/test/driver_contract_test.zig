@@ -107,7 +107,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 26) @compileError("expected 26 ReadCall variants; update contract matrix");
+        if (read_count != 27) @compileError("expected 27 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";

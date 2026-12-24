@@ -58,7 +58,7 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
             .preview_key => .server_only,
         },
         .record => |*r| switch (r.*) {
-            .query, .head, .verify, .opinions => .server_only,
+            .query, .head, .verify, .opinions, .browse => .server_only,
         },
         .receipts => |*r| switch (r.*) {
             .list, .get, .@"export" => .server_only,
@@ -269,7 +269,7 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
             .preview_key => out.* = .outside_the_core,
         },
         .record => |r| switch (r) {
-            .query, .head, .verify, .opinions => out.* = .outside_the_core,
+            .query, .head, .verify, .opinions, .browse => out.* = .outside_the_core,
         },
         .receipts => |r| switch (r) {
             .list, .get, .@"export" => out.* = .outside_the_core,
@@ -442,7 +442,7 @@ test "every read is answered from the tables exactly when it is classed as the c
     }
     // Of the core: engine.status, computers.list and get, network's three lists, secrets.list,
     // links.list_pending and ports.list. Of the loop: engine.snapshot, computers.ssh_info,
-    // ports.preview_key, checkpoints' two, record's four, receipts' three, extensions' three and panels' two.
+    // ports.preview_key, checkpoints' two, record's five, receipts' three, extensions' three and panels' two.
     try testing.expectEqual(@as(usize, 9), of_the_core);
-    try testing.expectEqual(@as(usize, 17), of_the_loop);
+    try testing.expectEqual(@as(usize, 18), of_the_loop);
 }

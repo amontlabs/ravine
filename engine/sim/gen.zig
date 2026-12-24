@@ -646,7 +646,7 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .service_name => text(T, service_name_pool[r.uintLessThan(usize, service_name_pool.len)]),
         .field_key => text(T, "model"),
         .field_value => text(T, field_value_pool[r.uintLessThan(usize, field_value_pool.len)]),
-        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk, .panel_id => text(T, "x"),
+        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .record_search, .receipt_title, .fact, .chunk, .panel_id => text(T, "x"),
         .manifest, .manifest_reason, .manifest_field, .preview_key => text(T, "x"),
     };
 }
