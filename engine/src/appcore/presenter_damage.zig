@@ -1,0 +1,172 @@
+//! What a host of a presenter does when a read meets damage (`mac-app-design-v4`): it has the engine check
+//! the record, and goes up the computers it was forked from until it finds which is damaged. Nobody asks for
+//! it, a record nothing met damage in is never checked, and one is checked once on a connection.
+
+const std = @import("std");
+const engine = @import("engine");
+const presenter = @import("presenter.zig");
+const presenter_engine = @import("presenter_engine.zig");
+const presenter_host = @import("presenter_host.zig");
+
+const api = engine.api;
+const raw = engine.core.ids.raw;
+const write = presenter_engine.write;
+const Code = presenter_engine.Code;
+const Failure = presenter_host.Failure;
+const Held = presenter_host.Held;
+const Host = presenter_host.Host;
+const Now = presenter.Now;
+
+/// The computer `computer` was forked from, by its row or by its record.
+fn parentOf(h: *const Host, computer: u64) ?u64 {
+    if (h.row(computer)) |c| if (c.parent_computer) |parent| return raw(parent);
+    const held = h.records.get(computer) orelse return null;
+    return switch (held.feed.log.origin() orelse return null) {
+        .fork => |f| f.computer,
+        .set_up => null,
+    };
+}
+
+/// Whether the record of `computer` is held: the engine's own, one shown, or one a computer shown was
+/// forked from, however far up.
+pub fn keeps(h: *const Host, computer: u64) bool {
+    if (computer == 0 or h.row(computer) != null) return true;
+    for (h.shown.?.computers.constSlice()) |*c| {
+        var at = raw(c.id);
+        // A way up that is longer than there are records goes round.
+        for (0..h.records.count() + 1) |_| {
+            at = parentOf(h, at) orelse break;
+            if (at == computer) return true;
+        }
+    }
+    return false;
+}
+
+/// The nearest computer above `computer` whose record is damaged.
+pub fn damagedAbove(h: *const Host, computer: u64) ?u64 {
+    var at = computer;
+    for (0..h.records.count() + 1) |_| {
+        at = parentOf(h, at) orelse return null;
+        if (h.records.get(at)) |held| if (held.isBad()) return at;
+    }
+    return null;
+}
+
+/// Checks again, on this connection, what was found damaged before, and goes on with a walk that was cut.
+pub fn lookAgain(held: *Held) void {
+    const before = held.probe;
+    const is_known = held.feed.check != null;
+    held.probe = .{
+        .walks = before.walks,
+        .awaits_origin = before.awaits_origin,
+        .is_tried = is_known or before.walks,
+        .is_located = is_known,
+        .is_silent = !is_known,
+        .is_asked = is_known or before.walks,
+    };
+}
+
+/// A read met damage in what the engine holds of `computer`, or `walks` of one above. `is_direct`: it read
+/// the record itself, so nothing is left to doubt but the line.
+pub fn noteDamage(h: *Host, computer: u64, is_direct: bool, walks: bool) error{OutOfMemory}!void {
+    h.p.mu.lock();
+    defer h.p.mu.unlock();
+    if (!h.keeps(computer)) return;
+    const held = try h.hold(computer);
+    const probe = &held.probe;
+    if (is_direct) {
+        held.feed.settleCheck(.{ .failed = .log_damaged });
+        h.p.bump(.record);
+        h.p.bump(.fleet);
+        probe.is_silent = false;
+    }
+    if (held.isBad()) {
+        if (held.feed.check.?.bad_seq != null or probe.is_located) return;
+        probe.is_located = true;
+        probe.is_tried = true;
+        probe.is_silent = false;
+        probe.is_asked = true;
+        return;
+    }
+    probe.walks = probe.walks or walks;
+    if (probe.is_asked) return;
+    if (!probe.is_tried) {
+        probe.is_tried = true;
+        probe.is_silent = held.feed.check == null;
+        probe.is_asked = true;
+    } else if (walks) {
+        probe.walks = false;
+        try walkUp(h, computer);
+    }
+}
+
+pub fn walkAbove(h: *Host, computer: u64) error{OutOfMemory}!void {
+    h.p.mu.lock();
+    defer h.p.mu.unlock();
+    return walkUp(h, computer);
+}
+
+/// Goes on, from a record found whole, to that of the computer above, and past each found whole already.
+/// With the lock held.
+fn walkUp(h: *Host, computer: u64) error{OutOfMemory}!void {
+    var at = computer;
+    for (0..h.records.count() + 1) |_| {
+        const parent = parentOf(h, at) orelse {
+            // The record of one that is gone says where it came from, once it is read.
+            const held = h.records.get(at) orelse return;
+            if (h.row(at) == null and !held.feed.is_read) {
+                held.probe.awaits_origin = true;
+                held.is_stale = true;
+            }
+            return;
+        };
+        if (parent == computer) return;
+        const held = try h.hold(parent);
+        const probe = &held.probe;
+        if (held.isBad()) return h.p.bump(.fleet);
+        if (!probe.is_tried or probe.is_asked) {
+            probe.walks = true;
+            if (!probe.is_asked) probe.is_silent = held.feed.check == null;
+            probe.is_tried = true;
+            probe.is_asked = true;
+            return;
+        }
+        // One that could not be checked says nothing of those above.
+        if (!probe.is_whole) return;
+        at = parent;
+    }
+}
+
+/// Checks one record that a read gave cause to.
+pub fn checkRecord(h: *Host, now: Now) Failure!bool {
+    const computer = for (h.records.keys(), h.records.values()) |computer, held| {
+        if (held.probe.is_asked) break computer;
+    } else return false;
+    write(h.read.?, .record, .verify, &.{ .computer = if (computer == 0) null else @fromBackingInt(computer) });
+    const got = try h.fetch(now) orelse return true;
+    const held = h.records.get(computer).?;
+    const probe = &held.probe;
+    h.p.mu.lock();
+    defer h.p.mu.unlock();
+    probe.is_asked = false;
+    const code: i32 = switch (got) {
+        .code => |code| code,
+        .answer => |answer| code: {
+            const verify = (h.reply(answer, "record_verify") orelse break :code @backingInt(Code.protocol_violation)).*;
+            held.feed.settleCheck(.{ .checked = verify });
+            probe.is_whole = verify.ok;
+            if (verify.ok) probe.is_located = false;
+            break :code 0;
+        },
+    };
+    if (code != 0) {
+        const failed = if (std.math.cast(u16, code)) |n| std.enums.fromInt(api.ErrorCode, n) orelse .invalid_input else .invalid_input;
+        if (failed == .log_damaged or !probe.is_silent or held.feed.check != null) held.feed.settleCheck(.{ .failed = failed }) else probe.is_tried = false;
+    }
+    const walks = probe.walks;
+    probe.walks = false;
+    if (code == 0 and probe.is_whole and walks) try walkUp(h, computer);
+    h.p.bump(.record);
+    h.p.bump(.fleet);
+    return true;
+}

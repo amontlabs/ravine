@@ -142,7 +142,9 @@ typedef enum RavineErrorCode {
     RAVINE_SOCKET_PATH_TOO_LONG = 1010,
     /* The engine was rebuilt with another history than the one the handle opened on: the
        caller closes the handle and opens a new one. */
-    RAVINE_HISTORY_CHANGED = 1011
+    RAVINE_HISTORY_CHANGED = 1011,
+    /* The answer is longer than the buffer it was to be written in. */
+    RAVINE_BUFFER_TOO_SMALL = 1012
 } RavineErrorCode;
 
 /* Borrowed text: read during the call only. */
@@ -871,13 +873,73 @@ RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_d
                                    RavineStr ssh_path, RavineProgressCb progress_cb, void *progress_ctx, RavineBuf *out_json);
 RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr ssh_path, RavineBuf *out_json);
 
-/* What a window draws of the records of the engines it follows, written into memory the window keeps. It
- * needs no ravine_client_init. A RavinePresenter is a handle, never issued twice; each function returns 0 or
- * a RavineErrorCode, and never waits. A computer of which no record was read is RAVINE_UNKNOWN_COMPUTER, and
- * a receipt that the lines held do not say where to cut is RAVINE_UNKNOWN_RECEIPT.
+/* What a window shows of the engines it follows, and all it asks of them. It needs no ravine_client_init. A
+ * RavinePresenter is a handle, never issued twice, and may be used from any thread; each function returns 0
+ * or a RavineErrorCode, and none waits but a close. Workers of the presenter's own wait on the engines, and
+ * the window on one descriptor:
  *
- * ravine_presenter_open: cfg is {"hosts":[{},...]}, an object for each host, numbered from 0 in the calls
- * below. ravine_presenter_close frees all it holds.
+ * ravine_presenter_wake_fd: readable once what may be shown is another, until ravine_presenter_poll_versions
+ * is called; -1 for no presenter. A window waits on it in its own loop, never reads it nor closes it, and
+ * waits on it no more before it closes the presenter. ravine_presenter_poll_versions says how many times each
+ * thing moved on, and in dirty_mask which did since it was last asked, a RavineTopic each.
+ *
+ * ravine_presenter_open: cfg is {"hosts":[HOST,...]}, numbered from 0. HOST is {"data_dir":"..."}, the engine
+ * of this Mac, or {"name":"...","ssh":{"target":"...","remote_data":null|"...","remote_ravine":null|"..."}}.
+ *
+ * ravine_presenter_close frees all it holds once every call asked for was answered, or timeout_ms passed, and
+ * with RAVINE_QUIT_STOP_IDLE and RAVINE_QUIT_STOP_ALL stops the engine of this Mac first, as
+ * ravine_engine_stop does: when no computer runs, or once it stopped them all. It returns why one did not
+ * stop, and the presenter is closed all the same. It waits for an operation of a server under way.
+ *
+ * ravine_presenter_show: view is what the window shows, all of it optional: {"host":N,"computer":ID,
+ * "lens":"record"|"diff"|"network"|"traffic","scope":{"from":CP,"to":CP},"record":FILTER,"selected":SEQ,
+ * "docks":[ASK,...],"visible_panels":[{"extension":"...","panel":"..."},...],"poll_fleet":bool}. All it takes
+ * is read, and kept up to date while it is shown; a scope "from" 0 is from the checkpoint before, and names
+ * no receipt nor diff to read. FILTER is {"kinds":BITS,"is":"all"|"fact"|"report",
+ * "search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
+ * {"kind":K,"data":{"computer":ID}} for "checkpoints", "hosts", "ssh_info" and "record_head", with "from" and
+ * "to" for "receipt" and "diff", "since_ns" and "until_ns" for "receipts", "id" for "extension", and
+ * "extension" and "panel" for "panel".
+ *
+ * ravine_presenter_act: action is {"host":N,"history":"...","do":{"kind":K,"data":D}}, where "history" is that
+ * of the state the person saw. The secret_len bytes at secret, the value of a secret the action adds and
+ * nothing else, are wiped before it returns, whatever it returns. It returns 0 once the action is queued,
+ * with its number in out_id, or why nothing of it was sent: RAVINE_ENGINE_UNREACHABLE,
+ * RAVINE_HISTORY_CHANGED, or RAVINE_OPERATION_UNDER_WAY, with the number of the one under way on the same
+ * thing. K and D are
+ *   "call" and CALL: a call of the engine, written {"kind":"computers"|...,"data":{"kind":"start"|...,
+ *     "data":{...}}} with the names of the functions above, and shown so in what is read of it;
+ *   "sequence" and [CALL,...]: each once the one before it ended done;
+ *   "attach" and {"secret":ID,"computer":ID,"env_var":"...","allows_hosts":bool,"reads_hosts":bool}, and
+ *   "preview" and {"computer":ID,"guest_port":N}: the calls that takes, as a sequence;
+ *   "preview_key", {"port":ID}; "export_receipt", {"target":{"kind":"by_id"|"between","data":...},"format":
+ *     "markdown"|"jsonl"|"bundle","include_record":bool,"include_diffs":bool,"dest_path":null|"..."};
+ *     "import_extension", {"manifest":"..."}; "stop_engine", {"force":bool,"app_managed_only":bool}; and
+ *     "local", {"op":"...","args":{...}}: jobs, whose result is read once. An op is the name of a function
+ *     above without its prefix, and its arguments have their names there: hosts_read, hosts_change (whose
+ *     "change" is the object), host_platform, host_sync_ssh, host_drop_ssh, ssh_include_state, _install and
+ *     _uninstall, cli_link_state, _install and _remove, server_check, _install, _update and _uninstall,
+ *     recipes_list and base_image_status;
+ *   "follow_host" and HOST, whose number is in out_id; "unfollow_host"; "read_older" and {"lines":N}, of the
+ *     record shown; "read_again"; "reconnect"; "dismiss_import" and {"computer":ID}.
+ *
+ * ravine_presenter_read: writes the answer to query, JSON, into the out_cap bytes at out, and its length in
+ * out_len. RAVINE_BUFFER_TOO_SMALL says that it is longer, and out_len how long: nothing is taken of a job.
+ * query is {"kind":K,"data":{"host":N,...}}, where K is
+ *   "fleet": each host, its connection, its computers and what is wrong with their records;
+ *   "projection": the state, as ravine_engine_snapshot gives it;
+ *   "actions": what is under way and how the last ones ended, with sequences, imports and jobs;
+ *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first;
+ *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, and the matcher's opinion of it;
+ *   "history_rows", {"first":N,"count":N,"computers":[ID,...],"categories":["checkpoint"|"fork"|"restore"|
+ *     "boundary"|"lifecycle",...],"search":"..."}: each with the CALL that takes it back, if one does;
+ *   "diff", {"computer":ID,"from":CP,"to":CP}; "network", {"computer":ID}; "traffic"; and "aux", {"ask":ASK}:
+ *     what the engine answered last to what the window shows;
+ *   "job_result", {"id":N}: a job, which is forgotten once it ended and was read.
+ *
+ * The four below are asked at the pace the window draws, and allocate nothing but for a receipt. A computer of
+ * which no record was read is RAVINE_UNKNOWN_COMPUTER, and a receipt that the lines held do not say where to
+ * cut is RAVINE_UNKNOWN_RECEIPT.
  *
  * ravine_presenter_grain_project: fills the cap columns at cols with the bench asked for, cap in out_len.
  *
@@ -889,6 +951,34 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *
  * ravine_presenter_feed_meta: what is held of a computer's record, by numbers that move on as it does. */
 typedef uint64_t RavinePresenter;
+/* What becomes of the engine of this Mac when the presenter closes. */
+typedef enum RavineQuitMode {
+    RAVINE_QUIT_DETACH = 0,
+    RAVINE_QUIT_STOP_IDLE = 1,
+    RAVINE_QUIT_STOP_ALL = 2
+} RavineQuitMode;
+/* The bits of dirty_mask. */
+typedef enum RavineTopic {
+    RAVINE_TOPIC_FLEET = 1,
+    RAVINE_TOPIC_PROJECTION = 2,
+    RAVINE_TOPIC_ACTIONS = 4,
+    RAVINE_TOPIC_RECORD = 8,
+    RAVINE_TOPIC_HISTORY = 16,
+    RAVINE_TOPIC_AUX = 32,
+    RAVINE_TOPIC_JOBS = 64
+} RavineTopic;
+typedef struct RavineVersions {
+    uint64_t total; /* moves on with any of those below */
+    uint64_t dirty_mask;
+    uint64_t fleet;
+    uint64_t projection;
+    uint64_t actions;
+    uint64_t record;
+    uint64_t history;
+    uint64_t aux;
+    uint64_t jobs;
+    uint64_t reserved[7];
+} RavineVersions;
 /* What a line is shown as. */
 typedef enum RavineLineKind {
     RAVINE_LINE_MODEL = 0,
@@ -965,7 +1055,12 @@ typedef struct RavineFeedMeta {
     uint8_t reserved;
 } RavineFeedMeta;
 int32_t ravine_presenter_open(const uint8_t *cfg, size_t cfg_len, RavinePresenter *out);
-int32_t ravine_presenter_close(RavinePresenter p);
+int32_t ravine_presenter_wake_fd(RavinePresenter p);
+int32_t ravine_presenter_close(RavinePresenter p, int32_t quit_mode, uint32_t timeout_ms);
+int32_t ravine_presenter_poll_versions(RavinePresenter p, RavineVersions *out);
+int32_t ravine_presenter_show(RavinePresenter p, const uint8_t *view, size_t view_len);
+int32_t ravine_presenter_act(RavinePresenter p, const uint8_t *action, size_t action_len, uint8_t *secret, size_t secret_len, uint64_t *out_id);
+int32_t ravine_presenter_read(RavinePresenter p, const uint8_t *query, size_t query_len, uint8_t *out, size_t out_cap, size_t *out_len);
 int32_t ravine_presenter_grain_project(RavinePresenter p, const RavineGrainReq *req, RavineGrainCol *cols, size_t cap, size_t *out_len);
 int32_t ravine_presenter_stratum_counts(RavinePresenter p, uint32_t host_idx, uint64_t computer, int64_t now_ns,
                                         RavineStratumCounts *out, RavineApertureParticle *particles, size_t cap, size_t *out_len);

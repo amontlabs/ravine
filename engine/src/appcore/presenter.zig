@@ -1,17 +1,33 @@
-//! What a window shows of the engines it follows: a feed for each computer of each host, which the C
-//! interface reads into memory the window keeps, at the pace the window draws. Whoever reads a host's
-//! records settles them into its feeds (`feed.Reading`).
+//! What a window shows of the engines it follows, and all it asks of them, with no call that waits. A
+//! worker for each engine waits on it (`presenter_host`), and one more on this Mac's own files, its
+//! settings and its servers; the window says what it shows, asks for actions, and is woken by one
+//! descriptor when what it may show is another (`Versions`).
+//!
+//! Locks are taken in this order, and none is held while anything is waited on: the table of the open
+//! presenters (`c.zig`), then `Presenter.mu`, then the one that guards a connection's descriptors.
 
 const std = @import("std");
+const engine = @import("engine");
 const io = @import("io");
+const actions = @import("presenter_actions.zig");
 const feed = @import("feed.zig");
 const grain = @import("grain.zig");
 const line_places = @import("line_places.zig");
+const presenter_ask = @import("presenter_ask.zig");
+const presenter_engine = @import("presenter_engine.zig");
+const presenter_host = @import("presenter_host.zig");
+const presenter_read = @import("presenter_read.zig");
 const receipt_cut = @import("receipt_cut.zig");
 const record_log = @import("record_log.zig");
 const stratum = @import("stratum.zig");
+const wire = @import("wire.zig");
 
-const Feed = feed.Feed;
+const api = engine.api;
+const socket = io.socket;
+const sys = io.sys;
+const Code = presenter_engine.Code;
+const Config = presenter_host.Config;
+const Host = presenter_host.Host;
 
 /// What a bench is asked for (`RavineGrainReq`).
 pub const GrainRequest = extern struct {
@@ -28,56 +44,705 @@ pub const GrainRequest = extern struct {
     reserved: [3]u8 = @splat(0),
 };
 
+/// What a window may show, each with a number that moves on when it is another.
+pub const Topic = enum(u6) { fleet, projection, actions, record, history, aux, jobs };
+
+/// `RavineVersions`: how many times each topic moved on.
+pub const Versions = extern struct {
+    total: u64 = 0,
+    /// A bit for each topic that moved on since they were last asked: the first is the lowest.
+    dirty_mask: u64 = 0,
+    fleet: u64 = 0,
+    projection: u64 = 0,
+    actions: u64 = 0,
+    record: u64 = 0,
+    history: u64 = 0,
+    aux: u64 = 0,
+    jobs: u64 = 0,
+    reserved: [7]u64 = @splat(0),
+};
+
 pub const Error = error{ OutOfMemory, UnknownComputer, UnknownReceipt };
+
+pub const Now = struct {
+    /// Since the machine started, while it was awake.
+    ms: i64,
+    /// Since 1970.
+    ns: i64,
+};
+
+pub const Clock = struct {
+    ctx: ?*anyopaque = null,
+    read: *const fn (ctx: ?*anyopaque) error{ClockFailed}!Now = system,
+
+    pub fn now(clock: Clock) error{ClockFailed}!Now {
+        return clock.read(clock.ctx);
+    }
+
+    fn system(_: ?*anyopaque) error{ClockFailed}!Now {
+        return .{ .ms = @intCast(try sys.tryAwakeNs() / std.time.ns_per_ms), .ns = try sys.tryWallNs() };
+    }
+};
+
+/// Makes the connection of each host: null for one with no engine to reach.
+pub const Connector = struct {
+    ctx: ?*anyopaque = null,
+    make: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, config: *const Config) error{OutOfMemory}!?presenter_engine.Engine = none,
+
+    fn none(_: ?*anyopaque, _: std.mem.Allocator, _: *const Config) error{OutOfMemory}!?presenter_engine.Engine {
+        return null;
+    }
+};
+
+/// Carries out what is asked of this Mac and of its servers, one at a time: its answer is JSON.
+pub const Local = struct {
+    run: *const fn (gpa: std.mem.Allocator, op: []const u8, args: *const std.json.ObjectMap, progress: *const Progress) error{OutOfMemory}!Answer = none,
+
+    pub const Answer = struct { code: i32, text: []u8 };
+
+    pub const Progress = struct {
+        p: *Presenter,
+        job: *Job,
+
+        pub fn say(progress: *const Progress, phase: []const u8, sent: u64, total: u64) void {
+            progress.p.mu.lock();
+            defer progress.p.mu.unlock();
+            var x: Job.Progress = .{ .phase = .{}, .sent = sent, .total = total };
+            x.phase = api.Label.init(phase[0..@min(phase.len, api.Label.capacity)]) catch return;
+            progress.job.progress = x;
+            progress.p.bump(.jobs);
+        }
+    };
+
+    fn none(_: std.mem.Allocator, _: []const u8, _: *const std.json.ObjectMap, _: *const Progress) error{OutOfMemory}!Answer {
+        return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+    }
+};
+
+pub const Options = struct {
+    clock: Clock = .{},
+    connector: Connector = .{},
+    local: Local = .{},
+    /// A test takes each step itself.
+    has_workers: bool = true,
+};
+
+/// Asked once, and answered once: its result is handed out, and then forgotten.
+pub const Job = struct {
+    id: u64,
+    host: ?u32,
+    what: What,
+    state: enum { queued, under_way, ended } = .queued,
+    progress: ?Progress = null,
+    code: i32 = 0,
+    result: []u8 = &.{},
+    /// The result is text, and no JSON.
+    is_text: bool = false,
+
+    pub const What = union(enum) {
+        preview_key: api.PortRef,
+        export_receipt: *api.ReceiptExport,
+        import_extension: *api.ExtensionImport,
+        stop_engine: struct { force: bool, app_managed_only: bool },
+        /// A JSON object: `op`, and `args`.
+        local: []u8,
+    };
+    pub const Progress = struct { phase: api.Label, sent: u64, total: u64 };
+
+    fn create(gpa: std.mem.Allocator, host: ?u32, do: *const Do) error{OutOfMemory}!*Job {
+        const job = try gpa.create(Job);
+        errdefer gpa.destroy(job);
+        job.* = .{ .id = 0, .host = host, .what = undefined };
+        switch (do.*) {
+            .preview_key => |x| job.what = .{ .preview_key = x },
+            .export_receipt => |*x| {
+                job.what = .{ .export_receipt = try gpa.create(api.ReceiptExport) };
+                job.what.export_receipt.* = x.*;
+            },
+            .import_extension => |x| {
+                job.what = .{ .import_extension = try gpa.create(api.ExtensionImport) };
+                const bytes = &job.what.import_extension.manifest;
+                bytes.len = @intCast(x.manifest.len);
+                @memcpy(bytes.bytes[0..x.manifest.len], x.manifest);
+            },
+            .stop_engine => |x| job.what = .{ .stop_engine = .{ .force = x.force, .app_managed_only = x.app_managed_only } },
+            .local => |*x| job.what = .{ .local = std.json.Stringify.valueAlloc(gpa, x, .{}) catch return error.OutOfMemory },
+            else => unreachable,
+        }
+        return job;
+    }
+
+    pub fn destroy(job: *Job, gpa: std.mem.Allocator) void {
+        switch (job.what) {
+            .export_receipt => |x| gpa.destroy(x),
+            .import_extension => |x| gpa.destroy(x),
+            .local => |text| gpa.free(text),
+            .preview_key, .stop_engine => {},
+        }
+        // A preview's key is a secret.
+        std.crypto.secureZero(u8, job.result);
+        gpa.free(job.result);
+        gpa.destroy(job);
+    }
+};
+
+/// What becomes of the engine of this Mac when the window's program ends.
+pub const Quit = enum(i32) {
+    /// It goes on.
+    detach = 0,
+    /// It stops when no computer runs.
+    stop_idle = 1,
+    /// Every computer stops, and then it does.
+    stop_all = 2,
+};
+
+/// A descriptor that a thread waits on, and any other makes readable.
+pub const Kick = struct {
+    ends: [2]sys.Fd,
+
+    pub fn open() error{OpenFailed}!Kick {
+        const kick: Kick = .{ .ends = try sys.pipe() };
+        errdefer kick.close();
+        for (kick.ends) |end| sys.setNonBlocking(end) catch return error.OpenFailed;
+        return kick;
+    }
+
+    pub fn close(kick: Kick) void {
+        for (kick.ends) |end| sys.close(end);
+    }
+
+    pub fn raise(kick: Kick) void {
+        sys.writeAll(kick.ends[1], "\x01") catch |err| switch (err) {
+            // It is full, so it is readable already.
+            error.WriteFailed => {},
+        };
+    }
+
+    pub fn drain(kick: Kick) void {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const n = socket.recvSome(kick.ends[0], &buf) catch return orelse return;
+            if (n < buf.len) return;
+        }
+    }
+
+    /// Waits until it is raised, `also` is readable, or `ms` passed.
+    pub fn wait(kick: Kick, also: ?sys.Fd, ms: u31) void {
+        var fds = [_]socket.PollFd{ .{ .fd = kick.ends[0], .events = socket.poll_in, .revents = 0 }, .{ .fd = also orelse -1, .events = socket.poll_in, .revents = 0 } };
+        _ = socket.pollMany(fds[0..if (also == null) 1 else 2], ms) catch return sys.sleepMs(1);
+        kick.drain();
+    }
+};
+
+/// Which lines of a record a window lists.
+pub const Filter = struct {
+    kinds: ?u64 = null,
+    is: api.RecordIs = .all,
+    search: []const u8 = "",
+    since_ns: ?i64 = null,
+    until_ns: ?i64 = null,
+
+    /// The same, asked of the disk; null when the text is longer than the engine looks for.
+    pub fn browse(f: *const Filter, computer: u64) ?api.RecordBrowse {
+        const search: ?api.RecordSearchText = if (f.search.len == 0) null else api.RecordSearchText.init(f.search) catch return null;
+        return .{ .computer = @fromBackingInt(computer), .since_ns = f.since_ns, .until_ns = f.until_ns, .kinds = f.kinds, .is = f.is, .limit = null, .after_seq = null, .before_seq = null, .search = search };
+    }
+};
+
+/// What a window shows: all that is read is read for it, and kept up to date while it is shown.
+pub const View = struct {
+    host: u32 = 0,
+    computer: ?u64 = null,
+    lens: enum { record, diff, network, traffic } = .record,
+    /// A receipt, from a checkpoint, 0 for the one before, to another; null for the record as it goes on.
+    scope: ?struct { from: u64 = 0, to: u64 } = null,
+    record: Filter = .{},
+    /// The line looked at.
+    selected: ?u64 = null,
+    docks: []const presenter_ask.Ask = &.{},
+    visible_panels: []const struct { extension: api.ExtensionId, panel: api.PanelId } = &.{},
+    /// The records of every computer that runs are read on, on every host.
+    poll_fleet: bool = false,
+};
+
+/// What a person asks for.
+const Do = union(enum) {
+    call: api.MutationCall,
+    /// Each once the one before it ended done.
+    sequence: []const api.MutationCall,
+    attach: struct { secret: api.SecretId, computer: api.ComputerId, env_var: api.EnvVar, allows_hosts: bool = false, reads_hosts: bool = false },
+    preview: struct { computer: api.ComputerId, guest_port: u16 },
+    preview_key: api.PortRef,
+    export_receipt: api.ReceiptExport,
+    import_extension: struct { manifest: []const u8 },
+    stop_engine: struct { force: bool = false, app_managed_only: bool = true },
+    local: struct { op: []const u8, args: std.json.Value },
+    follow_host: Config,
+    unfollow_host,
+    read_older: struct { lines: u32 },
+    read_again,
+    reconnect,
+    dismiss_import: api.ComputerRef,
+};
+
+const Asked = struct {
+    host: u32 = 0,
+    /// The history of what the person saw.
+    history: ?api.HistoryId = null,
+    do: Do,
+};
+
+/// How often what the engine says of the Linux image is read while it gets it ready.
+const image_poll_ms = 250;
+const worker_stack = 512 * 1024;
 
 pub const Presenter = struct {
     gpa: std.mem.Allocator,
-    hosts: []std.AutoArrayHashMapUnmanaged(u64, *Feed),
+    options: Options,
+    mu: sys.Mutex = .{},
+    wake: Kick,
+    is_wake_pending: bool = false,
+    versions: Versions = .{},
+    last_id: u64 = 0,
+    /// By their numbers, those followed no more too.
+    hosts: std.ArrayList(*Host) = .empty,
+    view: View = .{},
+    view_memory: std.heap.ArenaAllocator.State = .init,
+    view_version: u64 = 1,
+    jobs: std.ArrayList(*Job) = .empty,
+    /// The jobs of this Mac, in their order.
+    local_jobs: std.ArrayList(*Job) = .empty,
+    local_kick: Kick,
+    local_thread: ?std.Thread = null,
+    /// What the engine says of the Linux image it gets ready for a computer being set up, as JSON.
+    image: []u8 = &.{},
+    is_closing: bool = false,
 
-    /// Opens one of the hosts `config` lists, a JSON object: `{"hosts":[{},...]}`.
-    pub fn open(gpa: std.mem.Allocator, config: []const u8) error{ Damaged, OutOfMemory }!Presenter {
+    /// Follows the hosts `config` lists, a JSON object: `{"hosts":[Config,...]}`.
+    pub fn open(gpa: std.mem.Allocator, config: []const u8, options: Options) error{ Damaged, OutOfMemory, OpenFailed }!*Presenter {
         var state: std.heap.ArenaAllocator = .init(gpa);
         defer state.deinit();
-        const listed = try line_places.arrayOf(try io.json.objectOf(state.allocator(), config), "hosts");
-        for (listed) |host| _ = try line_places.objectOf(host);
-        const hosts = try gpa.alloc(std.AutoArrayHashMapUnmanaged(u64, *Feed), listed.len);
-        @memset(hosts, .empty);
-        return .{ .gpa = gpa, .hosts = hosts };
+        const asked = try wire.parse(struct { hosts: []const Config }, state.allocator(), config);
+        const p = try create(gpa, options);
+        errdefer p.end();
+        for (asked.hosts) |*host| _ = try p.follow(host);
+        if (options.has_workers) p.local_thread = std.Thread.spawn(.{ .stack_size = worker_stack }, workLocally, .{p}) catch return error.OpenFailed;
+        return p;
     }
 
-    pub fn close(p: *Presenter) void {
-        for (p.hosts) |*feeds| {
-            for (feeds.values()) |f| {
-                f.deinit(p.gpa);
-                p.gpa.destroy(f);
-            }
-            feeds.deinit(p.gpa);
-        }
-        p.gpa.free(p.hosts);
-        p.* = undefined;
+    fn create(gpa: std.mem.Allocator, options: Options) error{ OutOfMemory, OpenFailed }!*Presenter {
+        const p = try gpa.create(Presenter);
+        errdefer gpa.destroy(p);
+        const wake: Kick = try .open();
+        errdefer wake.close();
+        p.* = .{ .gpa = gpa, .options = options, .wake = wake, .local_kick = try .open() };
+        return p;
     }
+
+    /// Follows one host more, and gives its number.
+    fn follow(p: *Presenter, config: *const Config) error{ OutOfMemory, OpenFailed }!u32 {
+        p.mu.lock();
+        defer p.mu.unlock();
+        const index: u32 = @intCast(p.hosts.items.len);
+        try p.hosts.ensureUnusedCapacity(p.gpa, 1);
+        const h: *Host = try .create(p, index, config);
+        errdefer h.destroy();
+        // Its worker begins once the lock is let go.
+        if (p.options.has_workers and h.engine != null) h.thread = std.Thread.spawn(.{ .stack_size = worker_stack }, Host.work, .{h}) catch return error.OpenFailed;
+        p.hosts.appendAssumeCapacity(h);
+        p.bump(.fleet);
+        return index;
+    }
+
+    /// Ends what is under way, does as `quit` says with the engine of this Mac within `timeout_ms`, and frees
+    /// all of it: 0, or why the engine or a computer did not stop. Nothing else uses it any more.
+    pub fn close(p: *Presenter, quit: Quit, timeout_ms: u32) i32 {
+        p.mu.lock();
+        p.is_closing = true;
+        for (p.hosts.items) |h| {
+            if (h.engine == null or h.config.ssh != null or h.is_stopping or quit == .detach) h.is_quit_done = true else h.quit = quit;
+            h.quit_from = p.last_id;
+            h.kick.raise();
+        }
+        p.mu.unlock();
+        const code = p.settleDown(timeout_ms);
+        p.end();
+        return code;
+    }
+
+    /// Waits until every call asked for was answered and every engine told to stop did.
+    fn settleDown(p: *Presenter, timeout_ms: u32) i32 {
+        const deadline: ?socket.Deadline = if (p.options.has_workers) socket.Deadline.afterMs(timeout_ms) catch null else null;
+        while (true) {
+            var is_quiet = true;
+            var code: i32 = 0;
+            {
+                p.mu.lock();
+                defer p.mu.unlock();
+                for (p.hosts.items) |h| {
+                    if (h.isLive() and (h.is_calling or h.jobs.items.len > 0 or for (h.actions.under_way.items) |a| {
+                        if (a.phase == .sending) break true;
+                    } else false)) is_quiet = false;
+                    if (!h.is_quit_done) {
+                        is_quiet = false;
+                        code = if (h.isLive()) @backingInt(api.ErrorCode.operation_under_way) else @backingInt(api.ErrorCode.engine_unreachable);
+                        // One that is not there needs no stopping, unless computers were to stop first. One
+                        // that is being reached may be.
+                        if (h.phase == .disconnected and h.quit == .stop_idle) h.is_quit_done = true;
+                    } else if (h.quit_code != 0) code = h.quit_code;
+                }
+            }
+            if (is_quiet or deadline == null or deadline.?.expired()) return code;
+            sys.sleepMs(2);
+        }
+    }
+
+    /// Stops the workers, joins them, and frees all that is held.
+    fn end(p: *Presenter) void {
+        p.mu.lock();
+        p.is_closing = true;
+        for (p.hosts.items) |h| {
+            h.is_stopping = true;
+            h.kick.raise();
+            if (h.engine) |to| to.vtable.cancel(to.ctx);
+        }
+        p.mu.unlock();
+        p.local_kick.raise();
+        for (p.hosts.items) |h| if (h.thread) |thread| thread.join();
+        if (p.local_thread) |thread| thread.join();
+        for (p.hosts.items) |h| h.destroy();
+        p.hosts.deinit(p.gpa);
+        for (p.jobs.items) |job| job.destroy(p.gpa);
+        p.jobs.deinit(p.gpa);
+        p.local_jobs.deinit(p.gpa);
+        p.view_memory.promote(p.gpa).deinit();
+        p.gpa.free(p.image);
+        p.wake.close();
+        p.local_kick.close();
+        p.gpa.destroy(p);
+    }
+
+    pub fn nextId(p: *Presenter) u64 {
+        p.last_id += 1;
+        return p.last_id;
+    }
+
+    /// Says that `topic` is another now. With the lock held, which `pollVersions` takes to let the wake go: one
+    /// raised since is never lost.
+    pub fn bump(p: *Presenter, topic: Topic) void {
+        const v = &p.versions;
+        v.total += 1;
+        v.dirty_mask |= @as(u64, 1) << @backingInt(topic);
+        switch (topic) {
+            inline else => |t| @field(v, @tagName(t)) += 1,
+        }
+        if (p.is_wake_pending) return;
+        p.is_wake_pending = true;
+        p.wake.raise();
+    }
+
+    pub fn wakeFd(p: *const Presenter) sys.Fd {
+        return p.wake.ends[0];
+    }
+
+    /// What moved on, and lets the wake go: the descriptor is readable again once anything does.
+    pub fn pollVersions(p: *Presenter) Versions {
+        p.mu.lock();
+        defer p.mu.unlock();
+        if (p.is_wake_pending) p.wake.drain();
+        p.is_wake_pending = false;
+        defer p.versions.dirty_mask = 0;
+        return p.versions;
+    }
+
+    /// Shows `text`, a `View` as JSON, from now on.
+    pub fn show(p: *Presenter, text: []const u8) error{ Damaged, OutOfMemory }!void {
+        var memory: std.heap.ArenaAllocator = .init(p.gpa);
+        errdefer memory.deinit();
+        const view = try wire.parse(View, memory.allocator(), text);
+        if (view.record.search.len > api.RecordSearchText.capacity) return error.Damaged;
+        p.mu.lock();
+        defer p.mu.unlock();
+        p.view_memory.promote(p.gpa).deinit();
+        p.view = view.*;
+        p.view_memory = memory.state;
+        p.view_version += 1;
+        for (p.hosts.items) |h| h.kick.raise();
+        p.bump(.record);
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Actions
+    // -------------------------------------------------------------------------------------------
+
+    /// Does what `text`, an `Asked` as JSON, asks, or queues it: 0, or why nothing of it was sent. `id` is the
+    /// number of the action, the sequence, the job or the host; of the action under way on the same thing,
+    /// when that is why. `secret` is wiped, whatever happens.
+    pub fn act(p: *Presenter, text: []const u8, secret: []u8, id: *u64) i32 {
+        defer std.crypto.secureZero(u8, secret);
+        id.* = 0;
+        return p.carryOut(text, secret, id) catch |err| switch (err) {
+            error.Damaged => @backingInt(Code.invalid_argument),
+            error.OutOfMemory => @backingInt(Code.out_of_memory),
+            error.OpenFailed => @backingInt(api.ErrorCode.engine_unreachable),
+        };
+    }
+
+    fn carryOut(p: *Presenter, text: []const u8, secret: []const u8, id: *u64) error{ Damaged, OutOfMemory, OpenFailed }!i32 {
+        var memory: std.heap.ArenaAllocator = .init(p.gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        const asked = try wire.parse(Asked, arena, text);
+        const adds_secret = asked.do == .call and asked.do.call == .secrets and asked.do.call.secrets == .add;
+        if (secret.len > 0 and !adds_secret) return error.Damaged;
+        if (secret.len > api.SecretValue.capacity) return @backingInt(api.ErrorCode.invalid_input);
+        if (asked.do == .follow_host) {
+            if (p.isClosing()) return @backingInt(Code.handle_closed);
+            id.* = try p.follow(&asked.do.follow_host);
+            return 0;
+        }
+        if (asked.do == .local) return p.queueJob(null, &asked.do, id);
+        if (asked.do == .import_extension and asked.do.import_extension.manifest.len > api.ManifestBytes.capacity) return @backingInt(api.ErrorCode.manifest_refused);
+
+        p.mu.lock();
+        const h = if (asked.host < p.hosts.items.len) p.hosts.items[asked.host] else null;
+        const is_closing = p.is_closing;
+        p.mu.unlock();
+        if (is_closing) return @backingInt(Code.handle_closed);
+        const host = h orelse return error.Damaged;
+        if (host.engine == null) return @backingInt(api.ErrorCode.engine_unreachable);
+        switch (asked.do) {
+            .follow_host, .local => unreachable,
+            .preview_key, .export_receipt, .import_extension, .stop_engine => return p.queueJob(host, &asked.do, id),
+            .call, .sequence, .attach, .preview => {},
+            .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import => {
+                p.mu.lock();
+                defer p.mu.unlock();
+                defer host.kick.raise();
+                switch (asked.do) {
+                    .unfollow_host => {
+                        host.is_stopping = true;
+                        host.engine.?.vtable.cancel(host.engine.?.ctx);
+                    },
+                    .read_older => |x| host.older_lines = x.lines,
+                    .read_again => {
+                        host.reads_again = true;
+                        p.view_version += 1;
+                    },
+                    .reconnect => host.is_hurried = true,
+                    .dismiss_import => |x| host.dismissImport(@backingInt(x.computer)),
+                    else => unreachable,
+                }
+                return 0;
+            },
+        }
+
+        p.mu.lock();
+        defer p.mu.unlock();
+        const shown = host.state() orelse return @backingInt(api.ErrorCode.engine_unreachable);
+        const is_same = asked.history == null or asked.history == shown.history;
+        const steps: []const api.MutationCall = switch (asked.do) {
+            .call => |*call| call[0..1],
+            .sequence => |calls| calls,
+            .attach => |*x| steps: {
+                const attach: api.Attach = .{ .secret = x.secret, .computer = x.computer, .env_var = x.env_var };
+                // Refused before any of it is sent: no host is allowed for an attach that cannot be.
+                if (is_same) if (actions.attachRefusal(shown, &attach)) |code| return @backingInt(code);
+                break :steps try actions.attachSteps(arena, shown, &attach, x.allows_hosts, x.reads_hosts);
+            },
+            .preview => |x| try actions.previewSteps(arena, shown, x.computer, x.guest_port),
+            else => unreachable,
+        };
+        try host.actions.reserve(p.gpa);
+        var rest: std.ArrayList(*actions.Action) = .empty;
+        errdefer {
+            for (rest.items) |a| a.destroy(p.gpa);
+            rest.deinit(p.gpa);
+        }
+        try rest.ensureTotalCapacityPrecise(p.gpa, steps.len);
+        var i = steps.len;
+        while (i > 0) {
+            i -= 1;
+            rest.appendAssumeCapacity(try .create(p.gpa, &steps[i], secret));
+        }
+        if (asked.do == .call) {
+            defer rest.deinit(p.gpa);
+            return p.start(host, rest.pop().?, asked.history, id);
+        }
+        const sequence = p.nextId();
+        if (rest.pop()) |first| {
+            first.sequence = sequence;
+            const code = p.start(host, first, asked.history, id);
+            if (code != 0) {
+                for (rest.items) |a| a.destroy(p.gpa);
+                rest.deinit(p.gpa);
+                return code;
+            }
+        }
+        host.actions.keep(p.gpa, .{ .id = sequence, .steps = steps.len, .action = id.*, .rest = rest, .state = if (steps.len > 0) .running else .done });
+        id.* = sequence;
+        p.bump(.actions);
+        return 0;
+    }
+
+    fn isClosing(p: *Presenter) bool {
+        p.mu.lock();
+        defer p.mu.unlock();
+        return p.is_closing;
+    }
+
+    /// Starts `a` on `h`, or frees it. With the lock held.
+    fn start(p: *Presenter, h: *Host, a: *actions.Action, history: ?api.HistoryId, id: *u64) i32 {
+        const code = h.start(a, history);
+        if (code == 0) {
+            id.* = a.id;
+            return 0;
+        }
+        if (code == @backingInt(api.ErrorCode.operation_under_way)) id.* = h.actions.on(&a.key).?.id;
+        a.destroy(p.gpa);
+        return code;
+    }
+
+    /// Queues a job of `h`, or of this Mac when it is null.
+    fn queueJob(p: *Presenter, h: ?*Host, do: *const Do, id: *u64) error{OutOfMemory}!i32 {
+        const job: *Job = try .create(p.gpa, if (h) |host| host.index else null, do);
+        errdefer job.destroy(p.gpa);
+        p.mu.lock();
+        defer p.mu.unlock();
+        if (p.is_closing or (h != null and !h.?.isLive())) {
+            job.destroy(p.gpa);
+            return if (p.is_closing) @backingInt(Code.handle_closed) else @backingInt(api.ErrorCode.engine_unreachable);
+        }
+        try p.jobs.ensureUnusedCapacity(p.gpa, 1);
+        try (if (h) |host| &host.jobs else &p.local_jobs).append(p.gpa, job);
+        job.id = p.nextId();
+        p.jobs.appendAssumeCapacity(job);
+        id.* = job.id;
+        p.bump(.jobs);
+        if (h) |host| host.kick.raise() else p.local_kick.raise();
+        return 0;
+    }
+
+    /// Ends `job`, which owns `result` from now on.
+    pub fn endJob(p: *Presenter, job: *Job, code: i32, result: []u8, is_text: bool) void {
+        p.mu.lock();
+        defer p.mu.unlock();
+        job.state = .ended;
+        job.code = code;
+        job.result = result;
+        job.is_text = is_text;
+        p.bump(.jobs);
+    }
+
+    fn workLocally(p: *Presenter) void {
+        while (true) {
+            const wait_ms = p.stepLocally();
+            if (p.isClosing()) {
+                p.mu.lock();
+                defer p.mu.unlock();
+                // What was asked before it closed is done, as a host's calls are.
+                if (p.local_jobs.items.len == 0) return;
+                continue;
+            }
+            if (wait_ms > 0) p.local_kick.wait(null, wait_ms);
+        }
+    }
+
+    /// Does the next job of this Mac, or reads how far the Linux image is. How long to wait before the next.
+    pub fn stepLocally(p: *Presenter) u31 {
+        p.mu.lock();
+        const job = if (p.local_jobs.items.len > 0) p.local_jobs.orderedRemove(0) else null;
+        const data = p.setUpAt();
+        const had_image = p.image.len > 0;
+        if (job) |x| x.state = .under_way;
+        p.mu.unlock();
+        if (job) |x| {
+            p.runLocal(x) catch |err| switch (err) {
+                error.OutOfMemory => p.endJob(x, @backingInt(Code.out_of_memory), &.{}, false),
+            };
+            return 0;
+        }
+        if (data == null and !had_image) return 60_000;
+        p.readImage(data) catch |err| switch (err) {
+            // It is read again soon.
+            error.OutOfMemory => {},
+        };
+        return if (data == null) 60_000 else image_poll_ms;
+    }
+
+    /// The data directory of the engine of this Mac while it sets a computer up. With the lock held.
+    fn setUpAt(p: *const Presenter) ?[]const u8 {
+        for (p.hosts.items) |h| {
+            const data = h.config.data_dir orelse continue;
+            const shown = h.state() orelse continue;
+            for (h.actions.under_way.items) |a| if (a.call == .computers and a.call.computers == .setup) return data;
+            for (shown.computers.constSlice()) |*c| if (c.state == .setting_up and c.parent_computer == null) return data;
+        }
+        return null;
+    }
+
+    fn readImage(p: *Presenter, data: ?[]const u8) error{OutOfMemory}!void {
+        var memory: std.heap.ArenaAllocator = .init(p.gpa);
+        defer memory.deinit();
+        const status = if (data) |dir| try io.image_status.Status.read(memory.allocator(), dir, null) else null;
+        const text = if (status) |of| std.json.Stringify.valueAlloc(p.gpa, of, .{}) catch return error.OutOfMemory else try p.gpa.alloc(u8, 0);
+        p.mu.lock();
+        defer p.mu.unlock();
+        if (std.mem.eql(u8, text, p.image)) return p.gpa.free(text);
+        p.gpa.free(p.image);
+        p.image = text;
+        p.bump(.fleet);
+    }
+
+    fn runLocal(p: *Presenter, job: *Job) error{OutOfMemory}!void {
+        var memory: std.heap.ArenaAllocator = .init(p.gpa);
+        defer memory.deinit();
+        const said = io.json.objectOf(memory.allocator(), job.what.local) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => return p.endJob(job, @backingInt(Code.invalid_argument), &.{}, false),
+        };
+        const args = line_places.objectOf(said.get("args").?) catch return p.endJob(job, @backingInt(Code.invalid_argument), &.{}, false);
+        const answer = try p.options.local.run(p.gpa, said.get("op").?.string, &args, &.{ .p = p, .job = job });
+        p.endJob(job, answer.code, answer.text, false);
+    }
+
+    /// Writes the answer to `text`, a `presenter_read.Query` as JSON, into `out`, and its length in `len`: 0,
+    /// or `buffer_too_small` when it is longer, with nothing taken.
+    pub fn read(p: *Presenter, text: []const u8, out: []u8, len: *usize) i32 {
+        len.* = 0;
+        return presenter_read.answer(p, text, out, len) catch |err| switch (err) {
+            error.Damaged => @backingInt(Code.invalid_argument),
+            error.OutOfMemory => @backingInt(Code.out_of_memory),
+            error.UnknownComputer => @backingInt(api.ErrorCode.unknown_computer),
+            error.UnknownReceipt => @backingInt(api.ErrorCode.unknown_receipt),
+        };
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // What is drawn at the pace of the screen
+    // -------------------------------------------------------------------------------------------
 
     /// The feed of `computer` on host `host`, made when there is none.
-    pub fn follow(p: *Presenter, host: u32, computer: u64) error{OutOfMemory}!*Feed {
-        const of = try p.hosts[host].getOrPut(p.gpa, computer);
-        if (of.found_existing) return of.value_ptr.*;
-        errdefer _ = p.hosts[host].pop();
-        of.value_ptr.* = try p.gpa.create(Feed);
-        of.value_ptr.*.* = .{ .computer = computer };
-        return of.value_ptr.*;
+    pub fn feedFor(p: *Presenter, host: u32, computer: u64) error{OutOfMemory}!*feed.Feed {
+        return &(try p.hosts.items[host].hold(computer)).feed;
     }
 
-    fn feedOf(p: *const Presenter, host: u32, computer: u64) error{UnknownComputer}!*const Feed {
-        if (host >= p.hosts.len) return error.UnknownComputer;
-        return p.hosts[host].get(computer) orelse error.UnknownComputer;
+    fn feedOf(p: *const Presenter, host: u32, computer: u64) error{UnknownComputer}!*const feed.Feed {
+        if (host >= p.hosts.items.len) return error.UnknownComputer;
+        const held = p.hosts.items[host].records.get(computer) orelse return error.UnknownComputer;
+        return &held.feed;
     }
 
-    pub fn meta(p: *const Presenter, host: u32, computer: u64) error{UnknownComputer}!feed.Meta {
+    pub fn meta(p: *Presenter, host: u32, computer: u64) error{UnknownComputer}!feed.Meta {
+        p.mu.lock();
+        defer p.mu.unlock();
         return (try p.feedOf(host, computer)).meta();
     }
 
     /// Fills `columns` with the bench asked for. That of a record allocates nothing.
-    pub fn project(p: *const Presenter, asked: *const GrainRequest, columns: []grain.Column) Error!void {
+    pub fn project(p: *Presenter, asked: *const GrainRequest, columns: []grain.Column) Error!void {
+        p.mu.lock();
+        defer p.mu.unlock();
         const f = try p.feedOf(asked.host, asked.computer);
         if (asked.to_checkpoint == 0) return f.grain.project(columns, asked.t0_ns, asked.t1_ns, asked.keeps_later);
         var state: std.heap.ArenaAllocator = .init(p.gpa);
@@ -93,19 +758,24 @@ pub const Presenter = struct {
     }
 
     /// What the aperture shows of the computer at `now_ns` (`stratum.live`).
-    pub fn live(p: *const Presenter, host: u32, computer: u64, now_ns: i64, counts: *stratum.Counts, out: *[stratum.slots_max]stratum.Particle) error{UnknownComputer}!usize {
+    pub fn live(p: *Presenter, host: u32, computer: u64, now_ns: i64, counts: *stratum.Counts, out: *[stratum.slots_max]stratum.Particle) error{UnknownComputer}!usize {
+        p.mu.lock();
+        defer p.mu.unlock();
         return (try p.feedOf(host, computer)).live(now_ns, counts, out);
     }
 
     /// What the aperture shows of a receipt of the computer (`stratum.receipt`).
-    pub fn receipt(p: *const Presenter, host: u32, computer: u64, from: u64, to: u64, counts: *stratum.Counts, out: *[stratum.slots_max]stratum.Slot) Error!usize {
+    pub fn receipt(p: *Presenter, host: u32, computer: u64, from: u64, to: u64, counts: *stratum.Counts, out: *[stratum.slots_max]stratum.Slot) Error!usize {
         var state: std.heap.ArenaAllocator = .init(p.gpa);
         defer state.deinit();
+        p.mu.lock();
+        defer p.mu.unlock();
         return stratum.receipt(try p.cut(state.allocator(), host, computer, from, to), computer, to, counts, out);
     }
 
-    /// The lines held of a receipt, cut from the records of the computer and of those it was forked from.
-    fn cut(p: *const Presenter, arena: std.mem.Allocator, host: u32, computer: u64, from: u64, to: u64) Error![]const record_log.Cut {
+    /// The lines held of a receipt, cut from the records of the computer and of those it was forked from. With
+    /// the lock held.
+    pub fn cut(p: *const Presenter, arena: std.mem.Allocator, host: u32, computer: u64, from: u64, to: u64) Error![]const record_log.Cut {
         var records: std.ArrayList(receipt_cut.Record) = .empty;
         const segments = while (true) {
             const answer: receipt_cut.Answer = try .cut(arena, records.items, computer, if (from == 0) null else from, to);

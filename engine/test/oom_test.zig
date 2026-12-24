@@ -15,7 +15,7 @@
 //! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
 //! interface opened with no engine; the list of hosts read and changed, the recipes listed, and
-//! what a window checks and draws, through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
+//! what a window checks and draws, and shows, asks and reads of a presenter, through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
 //! one folded over a computer's record, and a mutating call,
@@ -610,18 +610,64 @@ test "what a window checks through the C interface, every allocation failed" {
     try failEach(checksOverC, .{});
 }
 
+/// An allocator for a step with threads of its own: it takes them one at a time, and never grows a block in
+/// its place, which would depend on what another took beside it. The step then allocates as often each time.
+const Steady = struct {
+    child: std.mem.Allocator,
+    mutex: sys.Mutex = .{},
+
+    fn allocator(s: *Steady) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Steady = @ptrCast(@alignCast(ctx));
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        return s.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const s: *Steady = @ptrCast(@alignCast(ctx));
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        s.child.rawFree(memory, alignment, ra);
+    }
+};
+
+/// How many descriptors this process has open.
+fn openDescriptors() usize {
+    var count: usize = 0;
+    for (0..256) |fd| count += @intFromBool(sys.isOpen(@intCast(fd)));
+    return count;
+}
+
 /// A record read, put in a presenter and drawn through the C interface: its receipts are cut in memory.
-fn presenterOverC(gpa: std.mem.Allocator) !void {
+fn presenterOverC(failing: std.mem.Allocator) !void {
+    var steady: Steady = .{ .child = failing };
+    const gpa = steady.allocator();
+    const descriptors = openDescriptors();
+    defer std.debug.assert(openDescriptors() == descriptors);
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
     const config = "{\"hosts\":[{}]}";
     var p: ravine.RavinePresenter = 0;
     try codeOf(ravine.ravine_presenter_open(config, config.len, &p));
-    defer _ = ravine.ravine_presenter_close(p);
+    defer _ = ravine.ravine_presenter_close(p, 0, 0);
     try ravine.withPresenter(p, {}, struct {
         fn put(_: void, presenter: *ravine.appcore.presenter.Presenter) anyerror!void {
             const head = "\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"source\":";
-            const f = try presenter.follow(0, 1);
+            presenter.mu.lock();
+            defer presenter.mu.unlock();
+            const f = try presenter.feedFor(0, 1);
             var reading: ravine.appcore.feed.Reading = .ofAll(0);
             defer reading.deinit(presenter.gpa);
             try reading.take(presenter.gpa, "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"boundary\"},\"kind\":\"model_call\",\"model\":\"opus\"}\n" ++
@@ -638,6 +684,33 @@ fn presenterOverC(gpa: std.mem.Allocator) !void {
     const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = 0, .t1_ns = std.math.maxInt(i64), .from_checkpoint = 0, .to_checkpoint = 1, .host = 0, .keeps_later = false };
     try codeOf(ravine.ravine_presenter_grain_project(p, &asked, &columns, columns.len, &len));
     try testing.expectEqual(@as(u64, 1), columns[0].counts[0]);
+
+    // What a window shows, asks and reads: another host followed, and a job of this Mac waited for.
+    const view = "{\"computer\":1,\"record\":{\"search\":\"opus\"},\"docks\":[{\"kind\":\"secrets\"}]}";
+    try codeOf(ravine.ravine_presenter_show(p, view, view.len));
+    var id: u64 = 0;
+    const follow = "{\"do\":{\"kind\":\"follow_host\",\"data\":{\"name\":\"dev\"}}}";
+    try codeOf(ravine.ravine_presenter_act(p, follow, follow.len, null, 0, &id));
+    try testing.expectEqual(@as(u64, 1), id);
+    const local = "{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"hosts_read\",\"args\":{\"data_dir\":\"/nonexistent\"}}}}";
+    try codeOf(ravine.ravine_presenter_act(p, local, local.len, null, 0, &id));
+    var out: [4096]u8 = undefined;
+    const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":1,\"count\":5}}";
+    try codeOf(ravine.ravine_presenter_read(p, rows, rows.len, &out, out.len, &len));
+    // From here on this thread allocates nothing, however often it looks.
+    var versions: ravine.RavineVersions = undefined;
+    while (true) {
+        try codeOf(ravine.ravine_presenter_poll_versions(p, &versions));
+        var query: [64]u8 = undefined;
+        const asks = try std.fmt.bufPrint(&query, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id});
+        try codeOf(ravine.ravine_presenter_read(p, asks.ptr, asks.len, &out, out.len, &len));
+        if (std.mem.indexOf(u8, out[0..len], "\"state\":\"ended\"") != null) {
+            const no_memory = std.fmt.comptimePrint("\"code\":{d}", .{@backingInt(ravine.Code.out_of_memory)});
+            if (std.mem.indexOf(u8, out[0..len], no_memory) != null) return error.OutOfMemory;
+            break;
+        }
+        try testing.expect(try io.socket.pollReadable(ravine.ravine_presenter_wake_fd(p), 5_000));
+    }
 }
 
 /// `statusOf` of a call that answers a code alone.

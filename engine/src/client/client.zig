@@ -685,6 +685,15 @@ pub const Client = struct {
 
     /// Connects to the engine at `target`, and opens a session.
     pub fn openAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*Client {
+        const self = try createAt(gpa, target, opts);
+        errdefer self.close();
+        try self.connect();
+        return self;
+    }
+
+    /// A client that has not connected yet. `cancel` reaches it from here on: a cancel before or
+    /// during `connect` ends it at once.
+    pub fn createAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*Client {
         const self = try gpa.create(Client);
         errdefer gpa.destroy(self);
         try self.reads.init(gpa, target, opts);
@@ -700,9 +709,13 @@ pub const Client = struct {
         self.unresolved = false;
         self.last_sends = 0;
         self.number_taken = true;
+        return self;
+    }
+
+    /// Connects, pins the client to the history the engine is in, and opens a session.
+    pub fn connect(self: *Client) Error!void {
         try self.reads.connect();
         try self.register();
-        return self;
     }
 
     pub fn close(self: *Client) void {
@@ -3007,6 +3020,58 @@ fn expectNoSession(fake: *RebuiltEngine, since: *const RebuiltEngine.Counts) !vo
             return error.TestUnexpectedResult;
         }
     }
+}
+
+/// A socket that takes a connection and says nothing on it.
+const Silent = struct {
+    fake: RebuiltEngine = .{},
+    fd: sys.Fd = -1,
+
+    fn cancelOnceTaken(s: *Silent, c: *Client) void {
+        while (true) {
+            const ready = socket.pollReadable(s.fake.listen_fd, 5000) catch return c.cancel();
+            if (!ready) return c.cancel();
+            s.fd = (socket.acceptNext(s.fake.listen_fd) catch return c.cancel()) orelse continue;
+            return c.cancel();
+        }
+    }
+};
+
+test "a cancel ends a client before it connects, and while it does" {
+    var fake: RebuiltEngine = .{};
+    try fake.start();
+    const opts: Options = .{ .retries = 50, .retry_delay_ms = 100, .io_timeout_ms = 30_000 };
+    {
+        defer fake.stop();
+        const c = try Client.createAt(testing.allocator, .{ .local = fake.data() }, opts);
+        defer c.close();
+        c.cancel();
+        try testing.expectError(error.EngineUnreachable, c.connect());
+        try testing.expectEqual(0, fake.countsNow().accepted);
+        // One that is not is as one opened at once.
+        const other = try Client.createAt(testing.allocator, .{ .local = fake.data() }, opts);
+        defer other.close();
+        try other.connect();
+        try testing.expectEqual(RebuiltEngine.historyId(1), other.history());
+        try testing.expectEqual(1, fake.countsNow().registered[1]);
+    }
+
+    var tmp = try io.testdir.make();
+    defer tmp.remove();
+    var buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/run", .{tmp.path()}));
+    var silent: Silent = .{};
+    silent.fake.listen_fd = try socket.listen(try dataSocketPath(&buf, tmp.path()));
+    defer sys.close(silent.fake.listen_fd);
+    const c = try Client.createAt(testing.allocator, .{ .local = tmp.path() }, opts);
+    defer c.close();
+    const canceller = try std.Thread.spawn(.{}, Silent.cancelOnceTaken, .{ &silent, c });
+    const t0 = try sys.tryAwakeNs();
+    try testing.expectError(error.EngineUnreachable, c.connect());
+    // Long before the engine's time to answer ran out.
+    try testing.expect(try sys.tryAwakeNs() - t0 < 10 * std.time.ns_per_s);
+    canceller.join();
+    if (silent.fd >= 0) sys.close(silent.fd);
 }
 
 test "a read client opens no session, and is pinned to the history it opened on" {

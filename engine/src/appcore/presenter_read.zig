@@ -1,0 +1,404 @@
+//! What a presenter answers a window that reads it: JSON written into the window's own buffer, of the rows
+//! it shows and no more. Each answer is of one moment.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const receipts = @import("receipts");
+const ask = @import("presenter_ask.zig");
+const disk_browser = @import("disk_browser.zig");
+const grain = @import("grain.zig");
+const history = @import("history.zig");
+const presenter = @import("presenter.zig");
+const presenter_engine = @import("presenter_engine.zig");
+const presenter_host = @import("presenter_host.zig");
+const record_log = @import("record_log.zig");
+const wire = @import("wire.zig");
+
+const api = engine.api;
+const raw = engine.core.ids.raw;
+const json = io.json;
+const Code = presenter_engine.Code;
+const Entry = record_log.Entry;
+const Host = presenter_host.Host;
+const Held = presenter_host.Held;
+const Presenter = presenter.Presenter;
+
+const OfComputer = struct { host: u32 = 0, computer: api.ComputerId };
+const OfHost = struct { host: u32 = 0 };
+
+pub const Query = union(enum) {
+    fleet,
+    /// The whole state, as `ravine_engine_snapshot` gives it.
+    projection: OfHost,
+    actions: OfHost,
+    /// The lines of a record, or of a receipt of it when `to` names one, newest first: `count` of them after
+    /// the `first` ones.
+    record_rows: struct { host: u32 = 0, computer: u64, from: u64 = 0, to: u64 = 0, first: u32 = 0, count: u32, filter: presenter.Filter = .{} },
+    record_inspector: struct { host: u32 = 0, computer: u64, seq: u64, sub: u64 = 0 },
+    history_rows: struct { host: u32 = 0, first: u32 = 0, count: u32, computers: []const u64 = &.{}, categories: []const history.Category = &.{}, search: []const u8 = "" },
+    diff: struct { host: u32 = 0, computer: api.ComputerId, from: api.CheckpointId, to: api.CheckpointId },
+    network: OfComputer,
+    traffic: OfHost,
+    aux: struct { host: u32 = 0, ask: ask.Ask },
+    /// A job, whose result is handed out once: it is forgotten with the answer that holds it.
+    job_result: struct { id: u64 },
+};
+
+const Error = error{ Damaged, OutOfMemory, UnknownComputer, UnknownReceipt };
+const Failure = Error || json.Error;
+
+pub fn answer(p: *Presenter, text: []const u8, out: []u8, len: *usize) Error!i32 {
+    // A window asks as often as it draws: what it asks fits on the stack.
+    var buf: [8 * 1024]u8 = undefined;
+    var first: std.heap.BufferFirstAllocator = .init(&buf, p.gpa);
+    var memory: std.heap.ArenaAllocator = .init(first.allocator());
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const query = try wire.parse(Query, arena, text);
+
+    p.mu.lock();
+    defer p.mu.unlock();
+    var fixed: std.Io.Writer = .fixed(out);
+    if (write(p, arena, &fixed, query)) |code| {
+        len.* = fixed.end;
+        if (query.* == .job_result and code == 0) forget(p, query.job_result.id);
+        return code;
+    } else |err| switch (err) {
+        error.WriteFailed => {},
+        error.Damaged, error.OutOfMemory, error.UnknownComputer, error.UnknownReceipt => |e| return e,
+    }
+    // What was written of it may hold a key.
+    if (query.* == .job_result) std.crypto.secureZero(u8, out);
+    var counting: std.Io.Writer.Discarding = .init(&.{});
+    _ = write(p, arena, &counting.writer, query) catch |err| switch (err) {
+        // It writes nowhere.
+        error.WriteFailed => return error.OutOfMemory,
+        error.Damaged, error.OutOfMemory, error.UnknownComputer, error.UnknownReceipt => |e| return e,
+    };
+    len.* = @intCast(counting.fullCount());
+    return @backingInt(Code.buffer_too_small);
+}
+
+fn write(p: *Presenter, arena: std.mem.Allocator, w: *std.Io.Writer, query: *const Query) Failure!i32 {
+    var jw: json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
+    switch (query.*) {
+        .fleet => try fleet(p, &jw),
+        .projection => |q| {
+            const shown = (try hostOf(p, q.host)).state() orelse return @backingInt(api.ErrorCode.engine_unreachable);
+            try json.writeVersioned(&jw, engine.core.projection.Projection, shown);
+        },
+        .actions => |q| try actionsOf(p, &jw, try hostOf(p, q.host)),
+        .record_rows => |*q| try recordRows(p, arena, &jw, q),
+        .record_inspector => |q| try inspector(arena, &jw, try heldOf(p, q.host, q.computer), .{ .seq = q.seq, .sub = q.sub }),
+        .history_rows => |*q| try historyRows(&jw, try hostOf(p, q.host), q),
+        .diff => |q| try kept(&jw, try hostOf(p, q.host), &.{ .diff = .{ .computer = q.computer, .from = q.from, .to = q.to } }),
+        .network => |q| try kept(&jw, try hostOf(p, q.host), &.{ .hosts = .{ .computer = q.computer } }),
+        .traffic => |q| try kept(&jw, try hostOf(p, q.host), &.panels),
+        .aux => |*q| try kept(&jw, try hostOf(p, q.host), &q.ask),
+        .job_result => |q| for (p.jobs.items) |job| {
+            if (job.id == q.id) break try jobResult(&jw, job);
+        } else return error.Damaged,
+    }
+    return 0;
+}
+
+fn hostOf(p: *const Presenter, index: u32) error{Damaged}!*Host {
+    return if (index < p.hosts.items.len) p.hosts.items[index] else error.Damaged;
+}
+
+fn heldOf(p: *const Presenter, host: u32, computer: u64) Error!*Held {
+    return (try hostOf(p, host)).records.get(computer) orelse error.UnknownComputer;
+}
+
+fn begin(jw: *json.Stringify) json.Error!void {
+    try jw.beginObject();
+    try field(jw, "v", json.form_version);
+}
+
+fn field(jw: *json.Stringify, name: []const u8, value: anytype) json.Error!void {
+    try jw.objectField(name);
+    try jw.write(value);
+}
+
+fn textField(jw: *json.Stringify, name: []const u8, text: []const u8) json.Error!void {
+    try jw.objectField(name);
+    try json.writeString(jw, text, null);
+}
+
+/// A value that is JSON already.
+fn rawField(jw: *json.Stringify, name: []const u8, text: []const u8) json.Error!void {
+    try jw.objectField(name);
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(text);
+    jw.endWriteRaw();
+}
+
+fn fleet(p: *const Presenter, jw: *json.Stringify) json.Error!void {
+    try begin(jw);
+    try jw.objectField("hosts");
+    try jw.beginArray();
+    for (p.hosts.items) |h| {
+        try jw.beginObject();
+        try field(jw, "index", h.index);
+        if (h.config.name) |name| try textField(jw, "name", name);
+        try field(jw, "is_followed", h.engine != null and !h.is_stopping);
+        try field(jw, "phase", h.phase);
+        try field(jw, "reason", h.reason);
+        try field(jw, "code", h.code);
+        if (h.status) |s| {
+            try field(jw, "engine_version", s.version);
+            try field(jw, "recorder_state", s.recorder_state);
+            try field(jw, "recorder_lag", raw(s.event_seq) -| raw(s.recorder_acked_seq));
+        }
+        if (h.records.get(0)) |held| try check(jw, held);
+        if (h.state()) |shown| {
+            try jw.objectField("history");
+            try json.writeHistory(jw, shown.history);
+            try field(jw, "secrets", shown.secrets.len);
+            try jw.objectField("computers");
+            try jw.beginArray();
+            for (shown.computers.constSlice()) |*c| try computerRow(jw, h, c);
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+    try jw.endArray();
+    if (p.image.len > 0) try rawField(jw, "image", p.image);
+    try jw.endObject();
+}
+
+fn computerRow(jw: *json.Stringify, h: *const Host, c: *const api.ComputerRow) json.Error!void {
+    const id = raw(c.id);
+    var links: usize = 0;
+    for (h.shown.?.links.constSlice()) |*link| links += @intFromBool(link.computer == c.id);
+    try jw.beginObject();
+    try field(jw, "id", id);
+    try textField(jw, "name", c.name.slice());
+    try field(jw, "state", c.state);
+    try field(jw, "network_mode", c.network_mode);
+    if (c.pause_cause) |cause| try field(jw, "pause_cause", cause);
+    try field(jw, "waiting_links", links);
+    if (h.records.get(id)) |held| {
+        try field(jw, "refused", held.counts.of_kind[@backingInt(grain.Kind.denied)]);
+        try field(jw, "has_gap", held.counts.has_gap);
+        try field(jw, "record_code", held.code);
+        try check(jw, held);
+    }
+    if (h.damagedAbove(id)) |above| try field(jw, "damaged_above", above);
+    try jw.endObject();
+}
+
+/// What the last check of a record found, when it did not find it whole.
+fn check(jw: *json.Stringify, held: *const Held) json.Error!void {
+    if (held.feed.check) |*c| try field(jw, "check", c.*);
+}
+
+fn actionsOf(p: *const Presenter, jw: *json.Stringify, h: *const Host) json.Error!void {
+    try begin(jw);
+    try field(jw, "under_way", h.actions.under_way.items);
+    try field(jw, "ended", h.actions.ended.items);
+    try jw.objectField("sequences");
+    try jw.beginArray();
+    for (h.actions.sequences.items) |*s| try jw.write(.{ .id = s.id, .steps = s.steps, .at = s.at, .action = s.action, .state = s.state, .code = s.code });
+    try jw.endArray();
+    try jw.objectField("imports");
+    try jw.beginArray();
+    for (h.imports.items) |*i| {
+        try jw.beginObject();
+        try field(jw, "computer", i.computer);
+        try field(jw, "op", i.op);
+        try field(jw, "state", i.state);
+        if (i.ended) |e| {
+            try jw.objectField("event");
+            try json.write(jw, api.FilesImported, e);
+            try field(jw, "ignored_folder_copied", i.notes.ignored);
+            try textField(jw, "why", i.notes.words);
+        }
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try field(jw, "failed", h.failed.items);
+    try jw.objectField("jobs");
+    try jw.beginArray();
+    for (p.jobs.items) |job| if (job.host == null or job.host == h.index) {
+        try jw.beginObject();
+        try jobFields(jw, job);
+        try jw.endObject();
+    };
+    try jw.endArray();
+    try jw.endObject();
+}
+
+fn jobFields(jw: *json.Stringify, job: *const presenter.Job) json.Error!void {
+    try field(jw, "id", job.id);
+    if (job.host) |host| try field(jw, "host", host);
+    try field(jw, "what", @tagName(job.what));
+    try field(jw, "state", job.state);
+    try field(jw, "code", job.code);
+    if (job.progress) |*x| {
+        try textField(jw, "progress", x.phase.slice());
+        try field(jw, "sent", x.sent);
+        try field(jw, "total", x.total);
+    }
+}
+
+fn jobResult(jw: *json.Stringify, job: *const presenter.Job) json.Error!void {
+    try begin(jw);
+    try jobFields(jw, job);
+    if (job.state == .ended and job.result.len > 0) try (if (job.is_text) textField(jw, "result", job.result) else rawField(jw, "result", job.result));
+    try jw.endObject();
+}
+
+/// Forgets the job `id`, when it ended.
+fn forget(p: *Presenter, id: u64) void {
+    for (p.jobs.items, 0..) |job, i| if (job.id == id) {
+        if (job.state != .ended) return;
+        _ = p.jobs.orderedRemove(i);
+        job.destroy(p.gpa);
+        p.bump(.jobs);
+        return;
+    };
+}
+
+fn kept(jw: *json.Stringify, h: *const Host, of: *const ask.Ask) json.Error!void {
+    const found = for (h.kept.items) |x| {
+        if (x.ask.eql(of)) break x;
+    } else null;
+    try begin(jw);
+    try field(jw, "is_shown", found != null and found.?.is_wanted);
+    if (found) |x| {
+        try field(jw, "code", x.code);
+        if (x.value.len > 0) try rawField(jw, "value", x.value);
+    }
+    try jw.endObject();
+}
+
+/// Whether a window that lists what `f` says lists `e`.
+fn lists(f: *const presenter.Filter, e: *const Entry) bool {
+    if (e.line) |*l| {
+        if (l.row.moment != null) return false;
+        if (f.kinds) |kinds| if (kinds >> @backingInt(l.row.query) & 1 == 0) return false;
+        const is_report = l.row.query == .report;
+        if (f.is == .fact and is_report or f.is == .report and !is_report) return false;
+        if (l.row.time_ns < f.since_ns orelse std.math.minInt(i64) or l.row.time_ns > f.until_ns orelse std.math.maxInt(i64)) return false;
+    } else if (f.kinds != null or f.is != .all) return false;
+    return f.search.len == 0 or std.ascii.findIgnoreCase(e.raw(), f.search) != null;
+}
+
+/// The rows of a window onto a list, as they are met: the lines before it, and one after it.
+const Window = struct {
+    jw: *json.Stringify,
+    first: usize,
+    count: usize,
+    met: usize = 0,
+
+    /// Takes the next line. Whether it takes more.
+    fn take(window: *Window, e: *const Entry, of: ?u64) json.Error!bool {
+        defer window.met += 1;
+        if (window.met < window.first) return true;
+        if (window.met >= window.first +| window.count) return false;
+        try window.jw.beginObject();
+        if (of) |id| try field(window.jw, "computer", id);
+        try line(window.jw, e);
+        try window.jw.endObject();
+        return true;
+    }
+};
+
+fn line(jw: *json.Stringify, e: *const Entry) json.Error!void {
+    try field(jw, "seq", e.at.seq);
+    try field(jw, "sub", e.at.sub);
+    if (e.line) |*l| try field(jw, "row", l.row);
+    try textField(jw, "raw", e.raw());
+}
+
+fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify, q: *const @FieldType(Query, "record_rows")) Failure!void {
+    const held = try heldOf(p, q.host, q.computer);
+    const f = &held.feed;
+    try begin(jw);
+    try jw.objectField("rows");
+    try jw.beginArray();
+    var window: Window = .{ .jw = jw, .first = q.first, .count = q.count };
+    if (q.to == 0) {
+        const is_whole = if (f.disk.scope) |*scope| scope.after_seq == null and scope.before_seq == null else true;
+        var newest: disk_browser.Newest = .{ .log = f.log.entries.list.items, .extra = if (is_whole) f.disk.extra.list.items else &.{} };
+        while (newest.next()) |e| {
+            if (lists(&q.filter, e) and !try window.take(e, null)) break;
+        }
+    } else {
+        const cuts = try p.cut(arena, q.host, q.computer, q.from, q.to);
+        var i = cuts.len;
+        outer: while (i > 0) {
+            i -= 1;
+            const cut = &cuts[i];
+            var held_in: std.ArrayList(Entry) = .empty;
+            var it = cut.iterate();
+            while (it.next()) |at| try held_in.append(arena, cut.log.entries.list.items[at]);
+            const is_own = cut.segment.computer == q.computer and f.disk.scope != null and f.disk.scope.?.before_seq != null;
+            var newest: disk_browser.Newest = .{ .log = held_in.items, .extra = if (is_own) f.disk.extra.list.items else &.{} };
+            while (newest.next()) |e| {
+                if (lists(&q.filter, e) and !try window.take(e, cut.segment.computer)) break :outer;
+            }
+        }
+    }
+    try jw.endArray();
+    try field(jw, "has_more", window.met > window.first +| window.count);
+    try field(jw, "is_read", f.is_read);
+    try field(jw, "code", held.code);
+    try field(jw, "held", f.log.entries.list.items.len + f.disk.extra.list.items.len);
+    try field(jw, "may_lack_lines", f.log.mayLackLines());
+    try field(jw, "total_lines", held.total_lines);
+    try field(jw, "total_reports", held.total_reports);
+    try jw.objectField("disk");
+    try jw.write(.{
+        .is_reading = f.disk.pass != null,
+        .has_older = f.disk.mayReadMore(),
+        .reached_start = f.disk.reached_start,
+        .searched_all = f.disk.searched_all,
+        .is_full = f.disk.is_full,
+        .is_unavailable = f.disk.is_unavailable,
+    });
+    try jw.endObject();
+}
+
+/// One line, and what the matcher says of it.
+fn inspector(arena: std.mem.Allocator, jw: *json.Stringify, held: *const Held, at: record_log.Position) Failure!void {
+    const f = &held.feed;
+    const e = for ([_]*const record_log.Entries{ &f.log.entries, &f.disk.extra }) |entries| {
+        const i = entries.from(at);
+        if (i < entries.list.items.len and entries.list.items[i].at.order(at) == .eq) break &entries.list.items[i];
+    } else return error.UnknownReceipt;
+    try begin(jw);
+    try line(jw, e);
+    if (e.line != null) {
+        const lines = try receipts.parseLines(arena, e.raw());
+        if (lines.len == 1) if (f.opinions.about(&lines[0])) |verdict| {
+            try jw.objectField("opinion");
+            try jw.write(verdict);
+        };
+    }
+    try jw.endObject();
+}
+
+fn historyRows(jw: *json.Stringify, h: *const Host, q: *const @FieldType(Query, "history_rows")) json.Error!void {
+    try begin(jw);
+    try jw.objectField("rows");
+    try jw.beginArray();
+    var met: usize = 0;
+    for (h.history.rows) |*row| {
+        if (q.computers.len > 0) if (std.mem.indexOfScalar(u64, q.computers, row.computer orelse 0) == null) continue;
+        if (q.categories.len > 0 and std.mem.indexOfScalar(history.Category, q.categories, row.category) == null) continue;
+        if (q.search.len > 0 and std.ascii.findIgnoreCase(row.title, q.search) == null) continue;
+        defer met += 1;
+        if (met < q.first) continue;
+        if (met >= q.first +| q.count) break;
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(row.text);
+        jw.endWriteRaw();
+    }
+    try jw.endArray();
+    try field(jw, "has_more", met > q.first +| q.count);
+    try field(jw, "is_partial", h.history.is_partial);
+    try jw.endObject();
+}

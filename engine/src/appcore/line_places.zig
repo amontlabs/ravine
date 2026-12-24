@@ -129,7 +129,11 @@ pub const Files = struct {
 };
 
 pub fn arrayOf(o: ObjectMap, key: []const u8) error{Damaged}![]const std.json.Value {
-    return switch (o.get(key) orelse return error.Damaged) {
+    return itemsOf(o.get(key) orelse return error.Damaged);
+}
+
+pub fn itemsOf(v: std.json.Value) error{Damaged}![]const std.json.Value {
+    return switch (v) {
         .array => |a| a.items,
         .null, .bool, .integer, .float, .number_string, .string, .object => error.Damaged,
     };

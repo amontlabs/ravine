@@ -2569,8 +2569,13 @@ const exported = [_][]const u8{
     "ravine_record_read",                  "ravine_line_places",             "ravine_receipt_cut",              "ravine_launcher_resolve",
     "ravine_launcher_spawn",               "ravine_launcher_lock_free",      "ravine_base_image_status",        "ravine_presenter_open",
     "ravine_presenter_close",              "ravine_presenter_grain_project", "ravine_presenter_stratum_counts", "ravine_presenter_receipt_aperture",
-    "ravine_presenter_feed_meta",
+    "ravine_presenter_feed_meta",          "ravine_presenter_wake_fd",       "ravine_presenter_poll_versions",  "ravine_presenter_show",
+    "ravine_presenter_act",                "ravine_presenter_read",
 };
+
+test {
+    _ = @import("presenter_c_test.zig");
+}
 
 fn isExported(comptime name: []const u8) bool {
     for (exported) |known| {
@@ -2594,7 +2599,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 117), exported.len);
+    try testing.expectEqual(@as(usize, 122), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -4893,7 +4898,9 @@ const preview_request = "{\"history\":\"0000000000000000000000000000abcd\",\"com
 
 /// Puts a record of two lines, the last the one of checkpoint 3, in the feed of computer 1.
 fn putRecord(_: void, p: *ravine.appcore.presenter.Presenter) anyerror!void {
-    const f = try p.follow(0, 1);
+    p.mu.lock();
+    defer p.mu.unlock();
+    const f = try p.feedFor(0, 1);
     var reading: ravine.appcore.feed.Reading = .after(f, 0);
     defer reading.deinit(p.gpa);
     try reading.take(p.gpa, comptime tool: {
@@ -4940,8 +4947,23 @@ fn presentedOver(comptime of: anytype) !void {
     // There are more than there is room for.
     try testing.expectEqual(h.RAVINE_APERTURE_SLOTS, len);
     try testing.expectEqual(@as(u32, h.RAVINE_LINE_TOOL), slots[1].kind);
-    try testing.expectEqual(0, of("ravine_presenter_close")(p));
-    try testing.expectEqual(@backingInt(ravine.Code.invalid_handle), of("ravine_presenter_close")(p));
+
+    try testing.expectEqual(0, of("ravine_presenter_show")(p, "{\"computer\":1}", 14));
+    try testing.expect(try io.socket.pollReadable(of("ravine_presenter_wake_fd")(p), 0));
+    var versions: ravine.RavineVersions = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_poll_versions")(p, &versions));
+    try testing.expectEqual(1, versions.record);
+    try testing.expect(!try io.socket.pollReadable(of("ravine_presenter_wake_fd")(p), 0));
+    var id: u64 = 7;
+    const again = "{\"do\":{\"kind\":\"reconnect\"}}";
+    try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), of("ravine_presenter_act")(p, again, again.len, null, 0, &id));
+    try testing.expectEqual(0, id);
+    var line: [1024]u8 = undefined;
+    const inspected = "{\"kind\":\"record_inspector\",\"data\":{\"computer\":1,\"seq\":5}}";
+    try testing.expectEqual(0, of("ravine_presenter_read")(p, inspected, inspected.len, &line, line.len, &len));
+    try expectHolds(line[0..len], "computer_checkpoint");
+    try testing.expectEqual(0, of("ravine_presenter_close")(p, h.RAVINE_QUIT_DETACH, 0));
+    try testing.expectEqual(@backingInt(ravine.Code.invalid_handle), of("ravine_presenter_close")(p, h.RAVINE_QUIT_DETACH, 0));
 }
 
 /// The exported function `name`, not noted as called.
@@ -4971,7 +4993,7 @@ test "a presenter draws a record into the caller's memory, without a started lib
     try testing.expectEqual(invalid, ravine.ravine_presenter_open("{}", 2, &p));
     const config = "{\"hosts\":[{}]}";
     try testing.expectEqual(0, ravine.ravine_presenter_open(config, config.len, &p));
-    defer _ = ravine.ravine_presenter_close(p);
+    defer _ = ravine.ravine_presenter_close(p, h.RAVINE_QUIT_DETACH, 0);
     var len: usize = 9;
     var meta: ravine.RavineFeedMeta = undefined;
     var counts: ravine.RavineStratumCounts = undefined;

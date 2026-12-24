@@ -7,6 +7,7 @@ const engine = @import("engine");
 const io = @import("io");
 const receipts = @import("receipts");
 const line_places = @import("line_places.zig");
+const wire = @import("wire.zig");
 
 const api = engine.api;
 const raw = engine.core.ids.raw;
@@ -91,7 +92,7 @@ const Event = union(enum) {
         const tag = std.meta.stringToEnum(Tag, kind) orelse return .other;
         const event = switch (tag) {
             .other => return .other,
-            inline else => |t| @unionInit(Event, @tagName(t), readAs(@FieldType(Event, @tagName(t)), arena, .{ .object = data }) catch |err| switch (err) {
+            inline else => |t| @unionInit(Event, @tagName(t), wire.read(@FieldType(Event, @tagName(t)), arena, .{ .object = data }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Damaged => return null,
             }),
@@ -105,54 +106,6 @@ const Event = union(enum) {
         return event;
     }
 };
-
-/// The value of `T` that `v` holds, written as `json.write` writes it.
-fn readAs(comptime T: type, arena: std.mem.Allocator, v: std.json.Value) error{ Damaged, OutOfMemory }!T {
-    if (T == Text) return switch (v) {
-        .string => |s| arena.dupe(u8, s),
-        .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
-    };
-    switch (@typeInfo(T)) {
-        .bool => return switch (v) {
-            .bool => |b| b,
-            .null, .integer, .float, .number_string, .string, .array, .object => error.Damaged,
-        },
-        .int => return json.intOf(T, v),
-        .@"enum" => return switch (v) {
-            .string => |s| std.meta.stringToEnum(T, s) orelse error.Damaged,
-            .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
-        },
-        .optional => |o| return if (v == .null) null else try readAs(o.child, arena, v),
-        .pointer => |p| {
-            const listed = switch (v) {
-                .array => |a| a.items,
-                .null, .bool, .integer, .float, .number_string, .string, .object => return error.Damaged,
-            };
-            const out = try arena.alloc(p.child, listed.len);
-            for (out, listed) |*to, from| to.* = try readAs(p.child, arena, from);
-            return out;
-        },
-        .@"struct" => |s| {
-            const o = try line_places.objectOf(v);
-            var out: T = undefined;
-            inline for (s.field_names, s.field_types, 0..) |name, F, i| {
-                @field(out, name) = if (o.get(name)) |field| try readAs(F, arena, field) else s.field_attrs[i].defaultValue(F) orelse if (@typeInfo(F) == .optional) null else return error.Damaged;
-            }
-            return out;
-        },
-        .@"union" => |u| {
-            const o = try line_places.objectOf(v);
-            const tag = std.meta.stringToEnum(u.tag_type.?, try json.reqStr(o, "kind")) orelse return error.Damaged;
-            switch (tag) {
-                inline else => |t| {
-                    const F = @FieldType(T, @tagName(t));
-                    return @unionInit(T, @tagName(t), if (F == void) {} else try readAs(F, arena, o.get("data") orelse return error.Damaged));
-                },
-            }
-        },
-        else => @compileError("no event holds a " ++ @typeName(T)),
-    }
-}
 
 /// One event, from a line of a record or as it was followed.
 pub const Item = struct {
@@ -216,6 +169,14 @@ pub const Item = struct {
         return .{ .memory = state.state, .event = event, .seq = seq, .history = history, .line = line };
     }
 
+    fn noteAdded(item: *const Item, arena: std.mem.Allocator, secrets: *std.AutoHashMapUnmanaged(u64, void), computers: *std.AutoHashMapUnmanaged(u64, void)) error{OutOfMemory}!void {
+        switch (item.event) {
+            .secret_added => |e| try secrets.put(arena, e.secret, {}),
+            .computer_added => |e| try computers.put(arena, e.computer, {}),
+            else => {},
+        }
+    }
+
     /// Names one event: its number in its history, or else its line in its record.
     const Key = struct { history: ?api.HistoryId, scope: ?u64, seq: u64 };
 
@@ -236,6 +197,23 @@ pub const Revert = union(enum) {
     set_network_mode: struct { computer: u64, mode: api.NetworkMode },
     detach_secret: struct { secret: u64, computer: u64 },
     revoke_service: struct { computer: u64, port: u16 },
+
+    /// The call itself; null for a host longer than any the engine takes.
+    fn call(revert: *const Revert) ?api.MutationCall {
+        return switch (revert.*) {
+            .restore_checkpoint => |x| .{ .checkpoints = .{ .restore = .{ .computer = @fromBackingInt(x.computer), .checkpoint = @fromBackingInt(x.checkpoint) } } },
+            .revoke_host => |x| .{ .network = .{ .revoke_host = hostChange(x) orelse return null } },
+            .read_host => |x| .{ .network = .{ .read_host = hostChange(x) orelse return null } },
+            .unread_host => |x| .{ .network = .{ .unread_host = hostChange(x) orelse return null } },
+            .set_network_mode => |x| .{ .network = .{ .set_mode = .{ .computer = @fromBackingInt(x.computer), .mode = x.mode } } },
+            .detach_secret => |x| .{ .secrets = .{ .detach = .{ .secret = @fromBackingInt(x.secret), .computer = @fromBackingInt(x.computer) } } },
+            .revoke_service => |x| .{ .network = .{ .revoke_service = .{ .computer = @fromBackingInt(x.computer), .port = x.port } } },
+        };
+    }
+
+    fn hostChange(x: Event.OfHost) ?api.HostChange {
+        return .{ .computer = @fromBackingInt(x.computer), .host = api.Host.init(x.host) catch return null };
+    }
 };
 
 pub const Entry = struct {
@@ -244,6 +222,29 @@ pub const Entry = struct {
     category: Category,
     title: []const u8,
     revert: ?Revert,
+
+    pub fn jsonStringify(e: *const Entry, jw: *json.Stringify) json.Error!void {
+        try jw.beginObject();
+        try jw.objectField("seq");
+        try jw.write(e.item.seq);
+        try jw.objectField("history");
+        if (e.item.history) |of| try json.writeHistory(jw, of) else try jw.write(null);
+        if (e.item.line) |line| {
+            try jw.objectField("time_ns");
+            try jw.write(line.time_ns);
+        }
+        try jw.objectField("computer");
+        try jw.write(e.computer);
+        try jw.objectField("category");
+        try jw.write(e.category);
+        try jw.objectField("title");
+        try jw.write(e.title);
+        try jw.objectField("revert");
+        // As a window asks a presenter for it.
+        const call = if (e.revert) |*revert| revert.call() else null;
+        if (call) |*c| try json.write(jw, api.MutationCall, c) else try jw.write(null);
+        try jw.endObject();
+    }
 };
 
 /// What History is built from.
@@ -305,6 +306,21 @@ pub fn build(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}![]c
     }
     std.mem.reverse(Entry, entries.items);
     return entries.items;
+}
+
+/// Whether `told` lacks an event that the state shown surely had: of a secret held, or of a computer gone
+/// whose setup is in none.
+pub fn lacksEvents(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}!bool {
+    const p = told.shown orelse return false;
+    var secrets: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var computers: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (told.records) |items| for (items) |*item| try item.noteAdded(arena, &secrets, &computers);
+    for (told.live) |*item| try item.noteAdded(arena, &secrets, &computers);
+    for (p.secrets.constSlice()) |*s| if (!secrets.contains(raw(s.id))) return true;
+    for (p.computers.constSlice()) |*c| try computers.put(arena, raw(c.id), {});
+    var names = told.names.keyIterator();
+    while (names.next()) |computer| if (!computers.contains(computer.*)) return true;
+    return false;
 }
 
 fn bySeq(_: void, a: *const Item, b: *const Item) bool {

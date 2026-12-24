@@ -12,6 +12,7 @@ const client_mod = @import("client");
 /// What the hosts of a window share beside the client; public for the test that holds the header's
 /// numbers to its own.
 pub const appcore = @import("appcore");
+const Live = @import("live.zig").Live;
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
 pub const extensions = @import("extensions");
@@ -60,6 +61,7 @@ pub const RavineStratumCounts = appcore.stratum.Counts;
 pub const RavineApertureParticle = appcore.stratum.Particle;
 pub const RavineReceiptSlot = appcore.stratum.Slot;
 pub const RavineFeedMeta = appcore.feed.Meta;
+pub const RavineVersions = appcore.presenter.Versions;
 pub const RavineFollow = extern struct {
     kind: i32,
     history_hi: u64,
@@ -70,23 +72,7 @@ pub const RavineFollow = extern struct {
 };
 
 /// The client's own failures, after the engine's (`api.ErrorCode`), which keep their numbers.
-pub const Code = enum(i32) {
-    ok = 0,
-    invalid_handle = 1001,
-    handle_closed = 1002,
-    invalid_argument = 1003,
-    out_of_memory = 1004,
-    not_initialized = 1005,
-    already_initialized = 1006,
-    left_open = 1007,
-    protocol_violation = 1008,
-    invalid_buffer = 1009,
-    socket_path_too_long = 1010,
-    /// The engine was rebuilt with another history than the one the handle opened on. The
-    /// handle stays open and fails every call but a follow or a snapshot: the caller closes it
-    /// with `ravine_client_close` and opens a new one, which works in the new history.
-    history_changed = 1011,
-};
+pub const Code = appcore.presenter_engine.Code;
 
 pub const follow_none: i32 = 0;
 pub const follow_events: i32 = 1;
@@ -2876,31 +2862,50 @@ pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) R
     return looseAnswer(appcore.validate.Preview, req_json, out_json);
 }
 
-/// The presenters open, by their handles, which are never issued twice. A call holds the lock to its end: it
-/// reads what is held, and waits for nothing.
+const Presenter = appcore.presenter.Presenter;
+
+/// The presenters open, by their handles, which are never issued twice. The lock is held for no call of one:
+/// a close waits until those under way are over.
 const Presenters = struct {
     mutex: sys.Mutex = .{},
     gpa: std.mem.Allocator = undefined,
-    open: std.AutoHashMapUnmanaged(u64, appcore.presenter.Presenter) = .empty,
+    open: std.AutoHashMapUnmanaged(u64, *Open) = .empty,
     next: u64 = 1,
+    unused: sys.Cond = .{},
 
-    /// The presenter `h` names, locked until `unlock`.
-    fn lock(p: *Presenters, h: RavinePresenter) ?*appcore.presenter.Presenter {
-        p.mutex.lock();
-        return p.open.getPtr(h) orelse {
-            p.mutex.unlock();
-            return null;
-        };
+    const Open = struct { p: *Presenter, uses: u32 = 0 };
+
+    /// The presenter `h` names, which `give` gives back.
+    fn take(all: *Presenters, h: RavinePresenter) ?*Open {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        const o = all.open.get(h) orelse return null;
+        o.uses += 1;
+        return o;
+    }
+
+    fn give(all: *Presenters, o: *Open) void {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        o.uses -= 1;
+        if (o.uses == 0) all.unused.broadcast();
+    }
+
+    /// Frees the table once it holds none, with the lock held: a test that checks every byte is freed sees it.
+    fn dropIfNone(all: *Presenters) void {
+        if (all.open.count() > 0) return;
+        all.open.deinit(all.gpa);
+        all.open = .empty;
     }
 };
 
 var presenters: Presenters = .{};
 
 /// Runs `with` on the presenter `h` names, for a test that puts a record there.
-pub fn withPresenter(h: RavinePresenter, ctx: anytype, comptime with: fn (@TypeOf(ctx), *appcore.presenter.Presenter) anyerror!void) !void {
-    const p = presenters.lock(h) orelse return error.InvalidHandle;
-    defer presenters.mutex.unlock();
-    return with(ctx, p);
+pub fn withPresenter(h: RavinePresenter, ctx: anytype, comptime with: fn (@TypeOf(ctx), *Presenter) anyerror!void) !void {
+    const o = presenters.take(h) orelse return error.InvalidHandle;
+    defer presenters.give(o);
+    return with(ctx, o.p);
 }
 
 fn presenterCode(err: appcore.presenter.Error) i32 {
@@ -2918,42 +2923,198 @@ fn copyOut(comptime T: type, from: []const T, to: ?[*]T, cap: usize, len: *usize
     if (to) |out| @memcpy(out[0..n], from[0..n]);
 }
 
+/// The connection to the engine `config` names, made by the worker that follows it.
+fn connectionOf(_: ?*anyopaque, gpa: std.mem.Allocator, config: *const appcore.presenter_host.Config) error{OutOfMemory}!?appcore.presenter_engine.Engine {
+    var opts = clientOptions();
+    if (config.ssh) |s| {
+        opts.reconnect_ms = remote_reconnect_ms;
+        return try Live.create(gpa, .{ .ssh = .{ .target = s.target, .remote_data = s.remote_data, .remote_ravine = s.remote_ravine } }, opts);
+    }
+    return try Live.create(gpa, .{ .local = config.data_dir orelse return null }, opts);
+}
+
+/// What a presenter does of this Mac's own files, its settings and its servers, off the window's thread:
+/// each as the function of the same name does, given its arguments by their names.
+const local_ops = .{
+    .{ "hosts_read", ravine_hosts_read, .{"data_dir"} },
+    .{ "hosts_change", ravine_hosts_change, .{ "data_dir", "change" } },
+    .{ "host_platform", ravine_host_platform, .{ "ssh_target", "ssh_path" } },
+    .{ "host_sync_ssh", ravine_host_sync_ssh, .{ "data_dir", "host_name", "ravine_path", "user_ssh_config" } },
+    .{ "host_drop_ssh", ravine_host_drop_ssh, .{ "data_dir", "host_name", "ravine_path", "user_ssh_config" } },
+    .{ "ssh_include_state", ravine_ssh_include_state, .{ "data_dir", "user_ssh_config" } },
+    .{ "ssh_include_install", ravine_ssh_include_install, .{ "data_dir", "user_ssh_config" } },
+    .{ "ssh_include_uninstall", ravine_ssh_include_uninstall, .{ "data_dir", "user_ssh_config" } },
+    .{ "cli_link_state", ravine_cli_link_state, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "cli_link_install", ravine_cli_link_install, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "cli_link_remove", ravine_cli_link_remove, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "server_check", ravine_server_check, .{ "ssh_target", "remote_data_dir", "local_version", "ssh_path" } },
+    // A server is updated as it is installed: its data stays.
+    .{ "server_install", ravine_server_install, .{ "ssh_target", "remote_data_dir", "version", "bundle_dir", "ssh_path" } },
+    .{ "server_update", ravine_server_install, .{ "ssh_target", "remote_data_dir", "version", "bundle_dir", "ssh_path" } },
+    .{ "server_uninstall", ravine_server_uninstall, .{ "ssh_target", "remote_data_dir", "ssh_path" } },
+    .{ "recipes_list", ravine_recipes_list, .{"data_dir"} },
+    .{ "base_image_status", ravine_base_image_status, .{ "data_dir", "since_ns" } },
+};
+
+const LocalAnswer = appcore.presenter.Local.Answer;
+const LocalProgress = appcore.presenter.Local.Progress;
+
+fn runLocal(gpa: std.mem.Allocator, op: []const u8, args: *const std.json.ObjectMap, progress: *const LocalProgress) error{OutOfMemory}!LocalAnswer {
+    inline for (local_ops) |of| {
+        if (std.mem.eql(u8, op, of[0])) return callLocal(gpa, of[1], of[2], args, progress);
+    }
+    return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+}
+
+fn callLocal(gpa: std.mem.Allocator, comptime function: anytype, comptime names: anytype, args: *const std.json.ObjectMap, progress: *const LocalProgress) error{OutOfMemory}!LocalAnswer {
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    var out = empty_buf;
+    defer _ = ravine_buf_free(&out);
+    var given: std.meta.ArgsTuple(@TypeOf(function)) = undefined;
+    comptime var named = 0;
+    inline for (&given) |*to| {
+        const T = @TypeOf(to.*);
+        if (T == ?*RavineBuf) {
+            to.* = &out;
+        } else if (T == ?RavineProgressCb) {
+            to.* = localProgress;
+        } else if (T == ?*anyopaque) {
+            to.* = @constCast(progress);
+        } else {
+            to.* = try argOf(T, memory.allocator(), args.get(names[named])) orelse return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+            named += 1;
+        }
+    }
+    comptime std.debug.assert(named == names.len);
+    var status = @call(.auto, function, given);
+    defer _ = ravine_buf_free(&status.message);
+    if (status.code == 0) return .{ .code = 0, .text = try gpa.dupe(u8, out.ptr.?[0..out.len]) };
+    const said = if (status.message.ptr) |text| text[0..status.message.len] else "";
+    return .{ .code = status.code, .text = std.json.Stringify.valueAlloc(gpa, said, .{}) catch return error.OutOfMemory };
+}
+
+/// The argument of type `T` that `value` is, which is empty when there is none; null for one of another type.
+fn argOf(comptime T: type, arena: std.mem.Allocator, value: ?std.json.Value) error{OutOfMemory}!?T {
+    const v = value orelse std.json.Value.null;
+    if (T == RavineStr) return switch (v) {
+        .null => .{ .ptr = null, .len = 0 },
+        .string => |text| .{ .ptr = text.ptr, .len = text.len },
+        .object => object: {
+            const text = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory;
+            break :object .{ .ptr = text.ptr, .len = text.len };
+        },
+        .bool, .integer, .float, .number_string, .array => null,
+    };
+    if (T == bool) return switch (v) {
+        .null => false,
+        .bool => |b| b,
+        .integer, .float, .number_string, .string, .array, .object => null,
+    };
+    comptime std.debug.assert(T == RavineOptI64);
+    return switch (v) {
+        .null => .{ .present = false, .value = 0 },
+        .integer => |n| .{ .present = true, .value = n },
+        .bool, .float, .number_string, .string, .array, .object => null,
+    };
+}
+
+fn localProgress(ctx: ?*anyopaque, phase: [*c]const u8, sent: u64, total: u64) callconv(.c) void {
+    const progress: *const LocalProgress = @ptrCast(@alignCast(ctx.?));
+    progress.say(std.mem.span(phase), sent, total);
+}
+
 pub export fn ravine_presenter_open(cfg_ptr: ?[*]const u8, cfg_len: usize, out: ?*RavinePresenter) i32 {
-    const o = out orelse return @backingInt(Code.invalid_argument);
-    o.* = 0;
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    to.* = 0;
     const config = strOf(.{ .ptr = cfg_ptr, .len = cfg_len }) orelse return @backingInt(Code.invalid_argument);
     const gpa = looseAllocator();
-    presenters.mutex.lock();
-    defer presenters.mutex.unlock();
-    if (presenters.open.count() == 0) presenters.gpa = gpa;
-    presenters.open.ensureUnusedCapacity(presenters.gpa, 1) catch |err| return presenterCode(err);
-    const p = appcore.presenter.Presenter.open(gpa, config) catch |err| {
-        dropPresentersIfNone();
+    const o = gpa.create(Presenters.Open) catch return @backingInt(Code.out_of_memory);
+    const p = Presenter.open(gpa, config, .{ .connector = .{ .make = connectionOf }, .local = .{ .run = runLocal } }) catch |err| {
+        gpa.destroy(o);
         return switch (err) {
-            error.OutOfMemory => @backingInt(Code.out_of_memory),
+            error.OutOfMemory, error.OpenFailed => @backingInt(Code.out_of_memory),
             error.Damaged => @backingInt(Code.invalid_argument),
         };
     };
-    o.* = presenters.next;
-    presenters.next += 1;
-    presenters.open.putAssumeCapacity(o.*, p);
-    return 0;
-}
-
-pub export fn ravine_presenter_close(h: RavinePresenter) i32 {
-    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
+    o.* = .{ .p = p };
+    presenters.mutex.lock();
     defer presenters.mutex.unlock();
-    p.close();
-    _ = presenters.open.remove(h);
-    dropPresentersIfNone();
+    if (presenters.open.count() == 0) presenters.gpa = gpa;
+    presenters.open.put(presenters.gpa, presenters.next, o) catch {
+        presenters.dropIfNone();
+        _ = p.close(.detach, 0);
+        gpa.destroy(o);
+        return @backingInt(Code.out_of_memory);
+    };
+    to.* = presenters.next;
+    presenters.next += 1;
     return 0;
 }
 
-/// Frees the table once it holds none, with the lock held: a test that checks every byte is freed sees it.
-fn dropPresentersIfNone() void {
-    if (presenters.open.count() > 0) return;
-    presenters.open.deinit(presenters.gpa);
-    presenters.open = .empty;
+pub export fn ravine_presenter_wake_fd(h: RavinePresenter) i32 {
+    const o = presenters.take(h) orelse return -1;
+    defer presenters.give(o);
+    return o.p.wakeFd();
+}
+
+pub export fn ravine_presenter_close(h: RavinePresenter, quit_mode: i32, timeout_ms: u32) i32 {
+    const quit = std.enums.fromInt(appcore.presenter.Quit, quit_mode) orelse return @backingInt(Code.invalid_argument);
+    presenters.mutex.lock();
+    const o = if (presenters.open.fetchRemove(h)) |of| of.value else {
+        presenters.mutex.unlock();
+        return @backingInt(Code.invalid_handle);
+    };
+    while (o.uses > 0) presenters.unused.wait(&presenters.mutex);
+    presenters.dropIfNone();
+    presenters.mutex.unlock();
+    const gpa = o.p.gpa;
+    defer gpa.destroy(o);
+    return o.p.close(quit, timeout_ms);
+}
+
+pub export fn ravine_presenter_poll_versions(h: RavinePresenter, out: ?*RavineVersions) i32 {
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    to.* = o.p.pollVersions();
+    return 0;
+}
+
+pub export fn ravine_presenter_show(h: RavinePresenter, view_ptr: ?[*]const u8, view_len: usize) i32 {
+    const view = strOf(.{ .ptr = view_ptr, .len = view_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    o.p.show(view) catch |err| return switch (err) {
+        error.Damaged => @backingInt(Code.invalid_argument),
+        error.OutOfMemory => @backingInt(Code.out_of_memory),
+    };
+    return 0;
+}
+
+pub export fn ravine_presenter_act(h: RavinePresenter, action_ptr: ?[*]const u8, action_len: usize, secret_ptr: ?[*]u8, secret_len: usize, out_id: ?*u64) i32 {
+    var none: [0]u8 = .{};
+    const secret: []u8 = if (secret_ptr) |s| s[0..secret_len] else &none;
+    // On every way out, those that never reach the presenter too.
+    defer std.crypto.secureZero(u8, secret);
+    const id = out_id orelse return @backingInt(Code.invalid_argument);
+    id.* = 0;
+    if (secret_ptr == null and secret_len != 0) return @backingInt(Code.invalid_argument);
+    const action = strOf(.{ .ptr = action_ptr, .len = action_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    return o.p.act(action, secret, id);
+}
+
+pub export fn ravine_presenter_read(h: RavinePresenter, query_ptr: ?[*]const u8, query_len: usize, out_ptr: ?[*]u8, out_cap: usize, out_len: ?*usize) i32 {
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    var none: [0]u8 = .{};
+    const out: []u8 = if (out_ptr) |to| to[0..out_cap] else if (out_cap == 0) &none else return @backingInt(Code.invalid_argument);
+    const query = strOf(.{ .ptr = query_ptr, .len = query_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    return o.p.read(query, out, len);
 }
 
 pub export fn ravine_presenter_grain_project(h: RavinePresenter, req: ?*const RavineGrainReq, cols: ?[*]RavineGrainCol, cap: usize, out_len: ?*usize) i32 {
@@ -2961,9 +3122,9 @@ pub export fn ravine_presenter_grain_project(h: RavinePresenter, req: ?*const Ra
     len.* = 0;
     const asked = req orelse return @backingInt(Code.invalid_argument);
     const columns: []RavineGrainCol = if (cols) |c| c[0..cap] else if (cap == 0) &.{} else return @backingInt(Code.invalid_argument);
-    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
-    defer presenters.mutex.unlock();
-    p.project(asked, columns) catch |err| return presenterCode(err);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    o.p.project(asked, columns) catch |err| return presenterCode(err);
     len.* = cap;
     return 0;
 }
@@ -2972,10 +3133,10 @@ pub export fn ravine_presenter_stratum_counts(h: RavinePresenter, host_idx: u32,
     const counts = out orelse return @backingInt(Code.invalid_argument);
     const len = out_len orelse return @backingInt(Code.invalid_argument);
     len.* = 0;
-    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
-    defer presenters.mutex.unlock();
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
     var shown: [appcore.stratum.slots_max]RavineApertureParticle = undefined;
-    const n = p.live(host_idx, computer, now_ns, counts, &shown) catch |err| return presenterCode(err);
+    const n = o.p.live(host_idx, computer, now_ns, counts, &shown) catch |err| return presenterCode(err);
     copyOut(RavineApertureParticle, shown[0..n], particles, cap, len);
     return 0;
 }
@@ -2984,19 +3145,19 @@ pub export fn ravine_presenter_receipt_aperture(h: RavinePresenter, host_idx: u3
     const counts = out orelse return @backingInt(Code.invalid_argument);
     const len = out_len orelse return @backingInt(Code.invalid_argument);
     len.* = 0;
-    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
-    defer presenters.mutex.unlock();
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
     var shown: [appcore.stratum.slots_max]RavineReceiptSlot = undefined;
-    const n = p.receipt(host_idx, computer, from_checkpoint, to_checkpoint, counts, &shown) catch |err| return presenterCode(err);
+    const n = o.p.receipt(host_idx, computer, from_checkpoint, to_checkpoint, counts, &shown) catch |err| return presenterCode(err);
     copyOut(RavineReceiptSlot, shown[0..n], slots, cap, len);
     return 0;
 }
 
 pub export fn ravine_presenter_feed_meta(h: RavinePresenter, host_idx: u32, computer: u64, out: ?*RavineFeedMeta) i32 {
-    const o = out orelse return @backingInt(Code.invalid_argument);
-    const p = presenters.lock(h) orelse return @backingInt(Code.invalid_handle);
-    defer presenters.mutex.unlock();
-    o.* = p.meta(host_idx, computer) catch |err| return presenterCode(err);
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    to.* = o.p.meta(host_idx, computer) catch |err| return presenterCode(err);
     return 0;
 }
 

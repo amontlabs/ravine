@@ -1162,7 +1162,7 @@ fn forked(p: *Presenter, allocator: std.mem.Allocator) !void {
         try lineFrom(arena, 3, 9, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":3,\"parent\":1,\"taken\":true"),
     } };
     for (pages, [_][]const u8{ "\"c1\"", "\"c2\"" }, 1..) |lines, scope, computer| {
-        const f = try p.follow(0, computer);
+        const f = try p.feedFor(0, computer);
         var reading: Reading = .after(f, 0);
         defer reading.deinit(allocator);
         for (lines) |page| try reading.take(allocator, try std.mem.replaceOwned(u8, arena, page, "\"c1\"", scope));
@@ -1171,9 +1171,9 @@ fn forked(p: *Presenter, allocator: std.mem.Allocator) !void {
 }
 
 test "a presenter gives a record's bench and aperture, and a receipt's, cut across a fork" {
-    var p: Presenter = try .open(gpa, "{\"hosts\":[{}]}");
-    defer p.close();
-    try forked(&p, gpa);
+    const p: *Presenter = try .open(gpa, "{\"hosts\":[{}]}", .{ .has_workers = false });
+    defer _ = p.close(.detach, 0);
+    try forked(p, gpa);
     try testing.expectEqual(6, (try p.meta(0, 1)).lines);
     try testing.expect((try p.meta(0, 1)).may_lack_lines);
 
@@ -1198,16 +1198,16 @@ test "a presenter gives a record's bench and aperture, and a receipt's, cut acro
     try testing.expectError(error.UnknownComputer, p.meta(1, 1));
     // A line of the stretch does not read, so nothing says where it was cut; and there is no checkpoint 9.
     try testing.expectError(error.UnknownReceipt, p.receipt(0, 1, 0, 9, &counts, &slots));
-    for ([_][]const u8{ "", "[]", "{}", "{\"hosts\":{}}", "{\"hosts\":[1]}" }) |bad| try testing.expectError(error.Damaged, Presenter.open(gpa, bad));
+    for ([_][]const u8{ "", "[]", "{}", "{\"hosts\":{}}", "{\"hosts\":[1]}" }) |bad| try testing.expectError(error.Damaged, Presenter.open(gpa, bad, .{}));
 }
 
 test "a receipt is cut from the lines a log let go of too, by the places its lines name" {
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    var p: Presenter = try .open(gpa, "{\"hosts\":[{}]}");
-    defer p.close();
-    const f = try p.follow(0, 1);
+    const p: *Presenter = try .open(gpa, "{\"hosts\":[{}]}", .{ .has_workers = false });
+    defer _ = p.close(.detach, 0);
+    const f = try p.feedFor(0, 1);
     const disk = "{\"outside\":\"disk_tap\"}";
     try read(f, false, 0, &.{
         try lineFrom(arena, 1, 1, "{\"outside\":\"recorder\"}", "fact", "mark", ",\"mark\":\"count_open\",\"count\":{\"id\":7,\"source\":" ++ disk ++ "},\"process\":70,\"source_version\":2"),
@@ -1234,9 +1234,9 @@ test "a report let go of takes no fact held before it from a receipt" {
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    var p: Presenter = try .open(gpa, "{\"hosts\":[{}]}");
-    defer p.close();
-    const f = try p.follow(0, 1);
+    const p: *Presenter = try .open(gpa, "{\"hosts\":[{}]}", .{ .has_workers = false });
+    defer _ = p.close(.detach, 0);
+    const f = try p.feedFor(0, 1);
     try read(f, false, 0, &.{
         try lineFrom(arena, 1, 1, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true"),
         try lineFrom(arena, 2, 1, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":2,\"parent\":1,\"taken\":true"),
@@ -1258,10 +1258,10 @@ test "a report let go of takes no fact held before it from a receipt" {
 
 /// Everything a host does with a record that takes memory, in memory of `allocator`.
 fn heldAndShown(allocator: std.mem.Allocator) !void {
-    var p: Presenter = try .open(allocator, "{\"hosts\":[{}]}");
-    defer p.close();
-    try forked(&p, allocator);
-    const f = try p.follow(0, 1);
+    const p: *Presenter = try .open(allocator, "{\"hosts\":[{}]}", .{ .has_workers = false });
+    defer _ = p.close(.detach, 0);
+    try forked(p, allocator);
+    const f = try p.feedFor(0, 1);
 
     var again: Reading = .ofAll(0);
     defer again.deinit(allocator);

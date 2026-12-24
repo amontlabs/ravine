@@ -1,0 +1,262 @@
+//! A presenter through the C interface, as a window uses it: it follows a real engine on its socket, waits on
+//! one descriptor and nothing else, shows, asks, reads, and closes. Reached from `c_api_test.zig`.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const drivers = @import("drivers");
+const ravine = @import("ravine_client");
+const h = @import("ravine_client_h");
+const support = @import("support");
+
+const api = engine.api;
+const sys = io.sys;
+const testing = std.testing;
+const gpa = testing.allocator;
+
+/// A window: a presenter, and the buffer it reads into, which grows when it is told to.
+const Window = struct {
+    p: ravine.RavinePresenter,
+    wake: i32,
+    seen: ravine.RavineVersions = std.mem.zeroes(ravine.RavineVersions),
+    buf: std.ArrayList(u8) = .empty,
+    /// How many times a read had to be asked again with a longer buffer.
+    grown: usize = 0,
+
+    fn open(data: []const u8) !Window {
+        const config = try std.fmt.allocPrint(gpa, "{{\"hosts\":[{{\"data_dir\":\"{s}\"}}]}}", .{data});
+        defer gpa.free(config);
+        var p: ravine.RavinePresenter = 0;
+        try testing.expectEqual(0, ravine.ravine_presenter_open(config.ptr, config.len, &p));
+        return .{ .p = p, .wake = ravine.ravine_presenter_wake_fd(p) };
+    }
+
+    fn deinit(w: *Window) void {
+        w.buf.deinit(gpa);
+    }
+
+    /// Waits on the descriptor until something moved on.
+    fn waitWake(w: *Window) !void {
+        if (!try io.socket.pollReadable(w.wake, 10_000)) return error.NeverWoken;
+        const before = w.seen.total;
+        try testing.expectEqual(0, ravine.ravine_presenter_poll_versions(w.p, &w.seen));
+        try testing.expect(w.seen.total > before);
+        try testing.expect(w.seen.dirty_mask != 0);
+    }
+
+    fn show(w: *Window, view: []const u8) !void {
+        try testing.expectEqual(0, ravine.ravine_presenter_show(w.p, view.ptr, view.len));
+    }
+
+    fn act(w: *Window, action: []const u8, secret: []u8) !u64 {
+        var id: u64 = 0;
+        try testing.expectEqual(0, ravine.ravine_presenter_act(w.p, action.ptr, action.len, secret.ptr, secret.len, &id));
+        try testing.expect(id > 0);
+        return id;
+    }
+
+    fn read(w: *Window, query: []const u8) ![]const u8 {
+        var len: usize = 0;
+        while (true) {
+            const code = ravine.ravine_presenter_read(w.p, query.ptr, query.len, w.buf.items.ptr, w.buf.items.len, &len);
+            if (code == 0) return w.buf.items[0..len];
+            if (code != h.RAVINE_BUFFER_TOO_SMALL) return error.NotRead;
+            // Another may have been longer meanwhile, and the length is that of one answer to the byte.
+            try testing.expect(len > w.buf.items.len);
+            try w.buf.resize(gpa, len);
+            w.grown += 1;
+        }
+    }
+
+    /// Waits until the answer to `query` holds `text`, reading it only when the window is woken.
+    fn waitRead(w: *Window, query: []const u8, text: []const u8) ![]const u8 {
+        while (true) {
+            const got = try w.read(query);
+            if (std.mem.indexOf(u8, got, text) != null) return got;
+            w.waitWake() catch |err| {
+                std.debug.print("{s}\nlacks {s}\n", .{ got, text });
+                return err;
+            };
+        }
+    }
+};
+
+const actions_query = "{\"kind\":\"actions\",\"data\":{}}";
+
+/// Waits until action `id` ended done: its id is among those ended, and it is not under way.
+fn waitDone(w: *Window, id: u64) !void {
+    while (true) {
+        const got = try std.json.parseFromSlice(std.json.Value, gpa, try w.read(actions_query), .{});
+        defer got.deinit();
+        for (got.value.object.get("ended").?.array.items) |a| if (a.object.get("id").?.integer == @as(i64, @intCast(id))) {
+            return testing.expectEqualStrings("done", a.object.get("end").?.string);
+        };
+        try w.waitWake();
+    }
+}
+
+test "a window follows an engine on its socket, asks it for a computer and a secret, and reads what came of it" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-presenter");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
+    errdefer r.stop(gpa) catch {};
+
+    var w: Window = try .open(tmp.path());
+    defer w.deinit();
+    errdefer _ = ravine.ravine_presenter_close(w.p, h.RAVINE_QUIT_DETACH, 0);
+    try testing.expect(w.wake >= 0);
+    _ = try w.waitRead("{\"kind\":\"fleet\"}", "\"phase\":\"live\"");
+    // A length told is that of the answer: the window asked again once, for each longer one.
+    try testing.expect(w.grown > 0);
+
+    const setup = "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"dev\",\"network_mode\":\"limited\"}}}}}";
+    try waitDone(&w, try w.act(setup, &.{}));
+    _ = try w.waitRead("{\"kind\":\"projection\",\"data\":{}}", "\"name\":\"dev\"");
+    try testing.expect(w.seen.projection > 0);
+
+    var value = "TOPSECRET_ALPHA_9999".*;
+    const add = "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"secrets\",\"data\":{\"kind\":\"add\",\"data\":{\"name\":\"KEY\",\"allowed_hosts\":[\"a.dev\"]}}}}}";
+    const added = try w.act(add, &value);
+    try testing.expect(std.mem.allEqual(u8, &value, 0));
+    try waitDone(&w, added);
+    const said = try w.read(actions_query);
+    try testing.expect(std.mem.indexOf(u8, said, "TOPSECRET") == null);
+    // Wiped too where nothing is asked, whatever is wrong.
+    var id: u64 = 9;
+    for ([_]struct { ravine.RavinePresenter, []const u8, ?*u64 }{ .{ w.p + 1, add, &id }, .{ 0, "{}", &id }, .{ w.p, "{", &id }, .{ w.p, add, null }, .{ w.p, "{\"host\":4,\"do\":{\"kind\":\"reconnect\"}}", &id } }) |case| {
+        value = "TOPSECRET_ALPHA_9999".*;
+        try testing.expect(ravine.ravine_presenter_act(case[0], case[1].ptr, case[1].len, &value, value.len, case[2]) != 0);
+        try testing.expect(std.mem.allEqual(u8, &value, 0));
+        try testing.expectEqual(0, id);
+    }
+
+    // The record of the computer, drawn and listed once it is read.
+    try w.show("{\"computer\":1,\"lens\":\"network\",\"docks\":[{\"kind\":\"secrets\"}],\"poll_fleet\":true}");
+    _ = try w.waitRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50}}", "computer_added");
+    var meta: ravine.RavineFeedMeta = undefined;
+    try testing.expectEqual(0, ravine.ravine_presenter_feed_meta(w.p, 0, 1, &meta));
+    try testing.expect(meta.lines > 0);
+    var columns: [4]ravine.RavineGrainCol = undefined;
+    var len: usize = 0;
+    const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = meta.first_ns, .t1_ns = std.math.maxInt(i64), .from_checkpoint = 0, .to_checkpoint = 0, .host = 0, .keeps_later = true };
+    try testing.expectEqual(0, ravine.ravine_presenter_grain_project(w.p, &asked, &columns, columns.len, &len));
+    try testing.expectEqual(4, len);
+    try testing.expect(columns[0].flags & h.RAVINE_GRAIN_CONTROL != 0);
+    var counts: ravine.RavineStratumCounts = undefined;
+    try testing.expectEqual(0, ravine.ravine_presenter_stratum_counts(w.p, 0, 1, try sys.tryWallNs(), &counts, null, 0, &len));
+    try testing.expect(!counts.is_idle);
+    _ = try w.waitRead("{\"kind\":\"network\",\"data\":{\"computer\":1}}", "\"value\":{\"v\":10,\"allowed\":[");
+    _ = try w.waitRead("{\"kind\":\"aux\",\"data\":{\"ask\":{\"kind\":\"secrets\"}}}", "\"name\":\"KEY\"");
+    _ = try w.waitRead("{\"kind\":\"history_rows\",\"data\":{\"count\":20}}", "dev");
+
+    // What is asked of this Mac is done off the window's thread, and handed out once.
+    const local = try std.fmt.allocPrint(gpa, "{{\"do\":{{\"kind\":\"local\",\"data\":{{\"op\":\"hosts_read\",\"args\":{{\"data_dir\":\"{s}\"}}}}}}}}", .{tmp.path()});
+    defer gpa.free(local);
+    var query: [80]u8 = undefined;
+    const job = try std.fmt.bufPrint(&query, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{try w.act(local, &.{})});
+    while (true) {
+        const got = w.read(job) catch break;
+        if (std.mem.indexOf(u8, got, "\"state\":\"ended\"") == null) {
+            try w.waitWake();
+            continue;
+        }
+        try testing.expect(std.mem.indexOf(u8, got, "\"result\":{\"v\":10,\"whole\":true,\"hosts\":[]") != null);
+        try testing.expectError(error.NotRead, w.read(job));
+        break;
+    }
+
+    // An engine that stops and starts again is followed again, and nothing is asked of the one gone.
+    try r.stop(gpa);
+    _ = try w.waitRead("{\"kind\":\"fleet\"}", "\"phase\":\"disconnected\"");
+    try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_presenter_act(w.p, setup, setup.len, null, 0, &id));
+    const again = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
+    _ = try w.waitRead("{\"kind\":\"fleet\"}", "\"phase\":\"live\"");
+    _ = try w.waitRead("{\"kind\":\"projection\",\"data\":{}}", "\"name\":\"dev\"");
+    try testing.expectEqual(0, ravine.ravine_presenter_close(w.p, h.RAVINE_QUIT_DETACH, 5_000));
+    try testing.expectEqual(-1, ravine.ravine_presenter_wake_fd(w.p));
+    try testing.expect(!sys.isOpen(w.wake));
+    try again.stop(gpa);
+}
+
+test "a window that closes stops the computers and the engine of this Mac when told to" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-quit");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .managed_by_app = true, .ops = &support.no_flush_sys });
+    errdefer r.stop(gpa) catch {};
+    var w: Window = try .open(tmp.path());
+    defer w.deinit();
+    _ = try w.waitRead("{\"kind\":\"fleet\"}", "\"phase\":\"live\"");
+    try waitDone(&w, try w.act("{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"dev\",\"network_mode\":\"open\"}}}}}", &.{}));
+    try waitDone(&w, try w.act("{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"start\",\"data\":{\"computer\":1}}}}}", &.{}));
+    _ = try w.waitRead("{\"kind\":\"fleet\"}", "\"state\":\"running\"");
+    try testing.expectEqual(0, ravine.ravine_presenter_close(w.p, h.RAVINE_QUIT_STOP_ALL, 20_000));
+    // The engine ended by itself, its computer stopped first.
+    for (0..2_000) |_| {
+        if (r.returned.load(.acquire)) break;
+        sys.sleepMs(5);
+    }
+    try testing.expect(r.returned.load(.acquire));
+    try testing.expectEqual(.stopped, r.engine.state().computers.constSlice()[0].state);
+    try r.stop(gpa);
+}
+
+test "the presenter's functions refuse what they are not given, and its numbers are those of the header" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try testing.expectEqual(128, @sizeOf(ravine.RavineVersions));
+    // No byte lies between two fields: what another language lays out by the same rule is the same.
+    inline for (.{ ravine.RavineVersions, ravine.RavineGrainReq, ravine.RavineGrainCol, ravine.RavineStratumCounts, ravine.RavineApertureParticle, ravine.RavineReceiptSlot, ravine.RavineFeedMeta }) |T| {
+        const s = @typeInfo(T).@"struct";
+        comptime var at = 0;
+        inline for (s.field_names, s.field_types) |name, F| {
+            try testing.expectEqual(at, @offsetOf(T, name));
+            at += @sizeOf(F);
+        }
+        try testing.expectEqual(at, @sizeOf(T));
+    }
+    const presenter = ravine.appcore.presenter;
+    const topics = [_]c_int{ h.RAVINE_TOPIC_FLEET, h.RAVINE_TOPIC_PROJECTION, h.RAVINE_TOPIC_ACTIONS, h.RAVINE_TOPIC_RECORD, h.RAVINE_TOPIC_HISTORY, h.RAVINE_TOPIC_AUX, h.RAVINE_TOPIC_JOBS };
+    for (std.enums.values(presenter.Topic), topics) |topic, bit| try testing.expectEqual(@as(u64, 1) << @backingInt(topic), @as(u64, @intCast(bit)));
+    for (std.enums.values(presenter.Quit), [_]c_int{ h.RAVINE_QUIT_DETACH, h.RAVINE_QUIT_STOP_IDLE, h.RAVINE_QUIT_STOP_ALL }) |quit, of_header| try testing.expectEqual(@as(c_int, @backingInt(quit)), of_header);
+    try testing.expectEqual(1012, h.RAVINE_BUFFER_TOO_SMALL);
+    try testing.expectEqual(1012, @backingInt(ravine.Code.buffer_too_small));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const none = @backingInt(ravine.Code.invalid_handle);
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    for ([_][]const u8{ "{\"hosts\":[{\"data\":\"/d\"}]}", "{\"hosts\":[],\"later\":1}" }) |bad| try testing.expectEqual(invalid, ravine.ravine_presenter_open(bad.ptr, bad.len, &p));
+    try testing.expectEqual(0, ravine.ravine_presenter_open(config, config.len, &p));
+    var versions: ravine.RavineVersions = undefined;
+    var id: u64 = 0;
+    var len: usize = 0;
+    var out: [16]u8 = undefined;
+    for ([_]u64{ 0, p + 1 }) |other| {
+        try testing.expectEqual(-1, ravine.ravine_presenter_wake_fd(other));
+        try testing.expectEqual(none, ravine.ravine_presenter_poll_versions(other, &versions));
+        try testing.expectEqual(none, ravine.ravine_presenter_show(other, "{}", 2));
+        try testing.expectEqual(none, ravine.ravine_presenter_act(other, "{}", 2, null, 0, &id));
+        try testing.expectEqual(none, ravine.ravine_presenter_read(other, "{}", 2, &out, out.len, &len));
+        try testing.expectEqual(none, ravine.ravine_presenter_close(other, 0, 0));
+    }
+    try testing.expectEqual(invalid, ravine.ravine_presenter_poll_versions(p, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_show(p, null, 2));
+    for ([_][]const u8{ "", "[]", "{\"lens\":\"later\"}", "{\"later\":1}" }) |bad| try testing.expectEqual(invalid, ravine.ravine_presenter_show(p, bad.ptr, bad.len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_act(p, null, 2, null, 0, &id));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_act(p, "{}", 2, null, 3, &id));
+    const start = "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"start\",\"data\":{\"computer\":1}}}}}";
+    try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_presenter_act(p, start, start.len, null, 0, &id));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_read(p, "{\"kind\":\"fleet\"}", 16, null, 3, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_read(p, "{\"kind\":\"fleet\"}", 16, &out, out.len, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_read(p, "{\"kind\":\"later\"}", 16, &out, out.len, &len));
+    try testing.expectEqual(h.RAVINE_BUFFER_TOO_SMALL, ravine.ravine_presenter_read(p, "{\"kind\":\"fleet\"}", 16, null, 0, &len));
+    try testing.expect(len > out.len);
+    try testing.expectEqual(invalid, ravine.ravine_presenter_close(p, 3, 0));
+    try testing.expectEqual(0, ravine.ravine_presenter_close(p, h.RAVINE_QUIT_STOP_ALL, 0));
+}
