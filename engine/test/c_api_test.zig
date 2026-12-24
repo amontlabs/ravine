@@ -5839,3 +5839,230 @@ test "ravine_record_browse refuses pre-v10 negotiated engines with not_supported
         ),
     );
 }
+
+/// An engine that welcomes each connection and answers its reads with `answer`, until it is stopped.
+const ReadsEngine = struct {
+    listen_fd: sys.Fd,
+    /// Writes the reply to a read.
+    answer: *const fn (asked: *const api.Read, reply: *api.ReadReply) void,
+    is_stopped: std.atomic.Value(bool) = .init(false),
+    failed: ?anyerror = null,
+    thread: std.Thread = undefined,
+
+    fn start(self: *ReadsEngine) !void {
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn stop(self: *ReadsEngine) void {
+        self.is_stopped.store(true, .release);
+        self.thread.join();
+        sys.close(self.listen_fd);
+    }
+
+    fn serve(self: *ReadsEngine) void {
+        while (!self.is_stopped.load(.acquire)) self.serveNext() catch |err| {
+            self.failed = err;
+            return;
+        };
+    }
+
+    fn serveNext(self: *ReadsEngine) !void {
+        if (!try io.socket.pollReadable(self.listen_fd, 20)) return;
+        const fd = (try io.socket.acceptNext(self.listen_fd)) orelse return;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const buf = try gpa.create(io.socket.FrameBuf);
+        defer gpa.destroy(buf);
+        const asked = try gpa.create(api.Read);
+        defer gpa.destroy(asked);
+        const reply = try gpa.create(api.ReplyBody);
+        defer gpa.destroy(reply);
+        while (true) {
+            var count: u64 = 0;
+            const msg = switch (io.socket.readFrame(fd, buf, &count)) {
+                .message => |m| m,
+                .closed, .bad, .refuse => return,
+            };
+            switch (msg.header.kind) {
+                .hello => {
+                    const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+                    try io.socket.sendMessage(fd, buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
+                },
+                .register => {
+                    const r: api.Registered = .{ .session = @fromBackingInt(1) };
+                    try io.socket.sendMessage(fd, buf, .registered, 1, 0, &io.socket.no_nonce, &r);
+                },
+                .read => {
+                    try io.socket.decodeBody(.read, &msg, asked);
+                    reply.* = .{ .read = undefined };
+                    self.answer(asked, &reply.read);
+                    // A client that takes no more of an answer closes the connection.
+                    io.socket.sendMessage(fd, buf, .reply, 0, 0, &io.socket.no_nonce, reply) catch return;
+                },
+                else => return error.UnexpectedKind,
+            }
+        }
+    }
+};
+
+/// An allocator that knows every block that is out, and what the block at `watched` held as it was freed.
+const BlocksHeld = struct {
+    mutex: sys.Mutex = .{},
+    blocks: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    watched: usize = 0,
+    freed_as: enum { not_freed, zeroes, other } = .not_freed,
+
+    fn allocator(b: *BlocksHeld) std.mem.Allocator {
+        return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(b: *BlocksHeld) void {
+        b.blocks.deinit(std.heap.smp_allocator);
+    }
+
+    fn of(ctx: *anyopaque) *BlocksHeld {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// How many of the blocks that are out hold `needle`.
+    fn holding(b: *BlocksHeld, needle: []const u8) usize {
+        b.mutex.lock();
+        defer b.mutex.unlock();
+        var n: usize = 0;
+        var it = b.blocks.iterator();
+        while (it.next()) |e| {
+            const p: [*]const u8 = @ptrFromInt(e.key_ptr.*);
+            if (std.mem.indexOf(u8, p[0..e.value_ptr.*], needle) != null) n += 1;
+        }
+        return n;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const b = of(ctx);
+        const p = gpa.rawAlloc(len, alignment, ra) orelse return null;
+        b.mutex.lock();
+        defer b.mutex.unlock();
+        b.blocks.put(std.heap.smp_allocator, @intFromPtr(p), len) catch @panic("no memory for a test's table");
+        return p;
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const b = of(ctx);
+        {
+            b.mutex.lock();
+            defer b.mutex.unlock();
+            if (@intFromPtr(memory.ptr) == b.watched) {
+                b.freed_as = if (std.mem.allEqual(u8, memory, 0)) .zeroes else .other;
+                b.watched = 0;
+            }
+            _ = b.blocks.remove(@intFromPtr(memory.ptr));
+        }
+        gpa.rawFree(memory, alignment, ra);
+    }
+};
+
+const held_key = "PREVIEW-KEY-7781";
+
+fn answerKey(_: *const api.Read, reply: *api.ReadReply) void {
+    reply.* = .{ .ports_preview_key = .{ .key = api.PreviewKeyText.init(held_key) catch unreachable } };
+}
+
+test "the key of a preview is in no memory of the library once its buffer is freed, and every buffer is freed as zeroes" {
+    var held: BlocksHeld = .{};
+    defer held.deinit();
+    var tmp = try support.TmpDir.make("c-key");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: ReadsEngine = .{ .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())), .answer = answerKey };
+    try engine_at.start();
+    defer engine_at.stop();
+    ravine.useAllocator(held.allocator());
+    defer ravine.useAllocator(null);
+    {
+        try expectOk(ravine.ravine_client_init());
+        defer _ = ravine.ravine_client_deinit();
+        var cl: ravine.RavineClient = 0;
+        try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+        defer _ = ravine.ravine_client_close(cl);
+        var out: ravine.RavineBuf = undefined;
+        try expectOk(ravine.ravine_ports_preview_key(cl, 3, &out));
+        try expectHolds(bufText(&out), "\"kind\":\"key\",\"data\":\"" ++ held_key ++ "\"");
+        // The caller's buffer alone has it: not the connection's, nor the reply it was read into.
+        try testing.expectEqual(1, held.holding(held_key));
+        held.watched = @intFromPtr(out.ptr.?);
+        try expectOk(ravine.ravine_buf_free(&out));
+        try testing.expectEqual(.zeroes, held.freed_as);
+        try testing.expectEqual(0, held.holding(held_key));
+        // An empty buffer, and one freed already, are freed as before.
+        try expectOk(ravine.ravine_buf_free(&out));
+    }
+    // A buffer of a call that needs no library started.
+    held.freed_as = .not_freed;
+    var info: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_version_info(&info));
+    held.watched = @intFromPtr(info.ptr.?);
+    try expectOk(ravine.ravine_buf_free(&info));
+    try testing.expectEqual(.zeroes, held.freed_as);
+    // A buffer the caller left to the stop of the library.
+    held.freed_as = .not_freed;
+    try expectOk(ravine.ravine_client_init());
+    var cl: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+    var left: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_ports_preview_key(cl, 3, &left));
+    held.watched = @intFromPtr(left.ptr.?);
+    try expectOk(ravine.ravine_client_close(cl));
+    try testing.expectEqual(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit().code);
+    try testing.expectEqual(.zeroes, held.freed_as);
+}
+
+/// The bytes of JSON one page of `answerDiff` comes to, at least: each byte of a path is written as six.
+const diff_page_json = 48 * api.Path.capacity * "\\u0001".len;
+const diff_pages_over = api.answer_size_max / diff_page_json + 1;
+
+/// A diff of computer 1 of one page, and of any other of more pages than an answer may hold.
+fn answerDiff(asked: *const api.Read, reply: *api.ReadReply) void {
+    const pages: usize = if (@backingInt(asked.call.checkpoints.diff.computer) == 1) 1 else diff_pages_over;
+    reply.* = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } };
+    const list = &reply.checkpoints_diff;
+    const after = asked.call.checkpoints.diff.after;
+    // An engine that cannot say what its record is missing answers with rows.
+    if (after == api.diff_gaps) return;
+    const page = after orelse 0;
+    const row: api.DiffRow = .{ .path = api.Path.init(&@as([api.Path.capacity]u8, @splat(1))) catch unreachable, .kind = .added, .size_before = null, .size_after = null };
+    for (0..48) |_| list.rows.append(row) catch unreachable;
+    if (page + 1 < pages) list.next = page + 1;
+}
+
+test "a list whose pages hold more than an answer may ends with RAVINE_PROTOCOL_VIOLATION and hands out nothing" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-pages");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: ReadsEngine = .{ .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())), .answer = answerDiff };
+    try engine_at.start();
+    defer engine_at.stop();
+    var cl: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+    defer _ = ravine.ravine_client_close(cl);
+    var out: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_checkpoints_diff(cl, 1, 1, 2, &out));
+    try testing.expect(out.len > diff_page_json);
+    try expectOk(ravine.ravine_buf_free(&out));
+    var st = ravine.ravine_checkpoints_diff(cl, 2, 1, 2, &out);
+    defer _ = ravine.ravine_buf_free(&st.message);
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expectEqual(@backingInt(ravine.Code.protocol_violation), st.code);
+    try testing.expectEqual(0, out.len);
+}

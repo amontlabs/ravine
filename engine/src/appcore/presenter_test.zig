@@ -1855,3 +1855,36 @@ test "whatever allocation fails, a presenter goes on, and ends with all of it" {
     }
     try testing.expect(at > 100);
 }
+
+test "a list whose pages hold more than an answer may is no answer, and one that just fits is" {
+    const reply = try gpa.create(api.ReadReply);
+    defer gpa.destroy(reply);
+    const Case = struct { over: usize, is_last: bool, want: ask.Reading.Taken };
+    for ([_]Case{
+        .{ .over = 0, .is_last = false, .want = .more },
+        .{ .over = 0, .is_last = true, .want = .ended },
+        .{ .over = 1, .is_last = false, .want = .unknown },
+        .{ .over = 1, .is_last = true, .want = .unknown },
+    }) |case| {
+        var kept: ask.Kept = .{ .ask = .{ .checkpoints = .{ .computer = @fromBackingInt(1) } } };
+        var r: ask.Reading = .begin(gpa, &kept);
+        defer r.deinit();
+        var page_len: usize = 0;
+        // The page is taken once to know its length, then again after as much as leaves it that room.
+        for ([_]u64{ 1, 2, 3 }) |id| {
+            const is_measured = id < 3;
+            reply.* = .{ .checkpoints_list = .{ .rows = .{}, .next = if (is_measured or !case.is_last) @fromBackingInt(id) else null } };
+            try reply.checkpoints_list.rows.append(.{ .id = @fromBackingInt(id), .created_at_ns = 5, .trigger = .asked, .label = null, .parent = null });
+            const before = r.out.written().len;
+            if (!is_measured) {
+                const end: usize = if (case.is_last) "]}".len else 0;
+                try r.out.writer.splatByteAll(' ', api.answer_size_max + case.over - before - page_len - end);
+            }
+            const taken = try r.take(gpa, .{ .reply = reply });
+            if (is_measured) {
+                try testing.expectEqual(.more, taken);
+                page_len = r.out.written().len - before;
+            } else try testing.expectEqual(case.want, taken);
+        }
+    }
+}

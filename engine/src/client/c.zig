@@ -283,6 +283,13 @@ fn adoptOwnedBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
     return .{ .ptr = owned.ptr, .len = owned.len };
 }
 
+/// Frees `mem`, a buffer handed out, wiped first: it may hold the key of a preview. Not through
+/// `Allocator.free`, which fills the memory with a pattern of its own before it lets go of it.
+fn wipeAndFree(gpa: std.mem.Allocator, mem: []u8) void {
+    std.crypto.secureZero(u8, mem);
+    gpa.rawFree(mem, .of(u8), @returnAddress());
+}
+
 /// The status of a failure of the library itself, with no message: for a moment when a message
 /// cannot be made, the library's lock being held or the library stopped.
 fn bare(code: Code) RavineStatus {
@@ -567,7 +574,7 @@ pub export fn ravine_client_deinit() RavineStatus {
     var bit = g.buffers.iterator();
     while (bit.next()) |b| {
         const p: [*]u8 = @ptrFromInt(b.key_ptr.*);
-        g.gpa.free(p[0..b.value_ptr.*]);
+        wipeAndFree(g.gpa, p[0..b.value_ptr.*]);
     }
     g.buffers.deinit(g.gpa);
     g.initialized = false;
@@ -591,7 +598,7 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
             return looseFail(lb.gpa, @backingInt(Code.invalid_buffer), "invalid_buffer");
         }
         _ = loose.buffers.remove(@intFromPtr(p));
-        lb.gpa.free(p[0..lb.len]);
+        wipeAndFree(lb.gpa, p[0..lb.len]);
         dropLooseTableIfEmpty();
         g.mutex.unlock();
         b.* = empty_buf;
@@ -615,7 +622,7 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
         return failCode(.invalid_buffer, "invalid_buffer");
     }
     _ = g.buffers.remove(@intFromPtr(p));
-    g.gpa.free(p[0..len]);
+    wipeAndFree(g.gpa, p[0..len]);
     g.mutex.unlock();
     b.* = empty_buf;
     return ok();
@@ -962,9 +969,12 @@ fn readActionBytes(
 }
 
 /// Writes every page of a paged read as `{"v":10,"rows":[...]}`. Returns the status to hand
-/// back when the engine or the protocol stops the read, null once every page is written.
-fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
+/// back when the engine or the protocol stops the read, null once every page is written. Pages that
+/// come to more than `api.answer_size_max` are a `protocol_violation`, whatever is still to come.
+fn writeAllRows(reads: *ReadClient, aw: *std.Io.Writer.Allocating, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
+    var stringify: json.Stringify = .{ .writer = &aw.writer };
+    const jw = &stringify;
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
@@ -985,11 +995,15 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     var pages = P.init(reads, first);
     defer pages.deinit();
     while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
-        .ok => |page| for (page.rows.constSlice()) |*row| try json.write(jw, P.Row, row),
+        .ok => |page| {
+            for (page.rows.constSlice()) |*row| try json.write(jw, P.Row, row);
+            if (aw.written().len > api.answer_size_max) return fromError(error.ProtocolViolation);
+        },
         .refused => |code| return refused(code),
     };
     try jw.endArray();
     try jw.endObject();
+    if (aw.written().len > api.answer_size_max) return fromError(error.ProtocolViolation);
     return null;
 }
 
@@ -1002,8 +1016,7 @@ fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api
     defer call.end();
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    const stopped = writeAllRows(&call.client.reads, &jw, tag, first) catch |err| switch (err) {
+    const stopped = writeAllRows(&call.client.reads, &aw, tag, first) catch |err| switch (err) {
         error.WriteFailed => return noMemory(),
     };
     if (stopped) |status| return status;
@@ -1696,7 +1709,35 @@ pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf
 }
 
 pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*RavineBuf) RavineStatus {
-    return readActionJson(h, out, .ports, .preview_key, &.{ .port = idOf(api.PortId, port) });
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const call = Call.begin(h, &st) orelse return st;
+    defer call.end();
+    const r = call.client.readActionReplyBorrowed(.ports, .preview_key, &.{ .port = idOf(api.PortId, port) }) catch |err| return fromError(err);
+    return switch (client_mod.replyAs(.ports_preview_key, r)) {
+        .answer => |key| handOutKey(o, key),
+        .refused => |code| refused(code),
+        .other => fromError(error.ProtocolViolation),
+    };
+}
+
+/// Hands `key` to the caller as JSON and wipes it. The buffer handed out is then the only copy: the JSON
+/// is written on the stack, wiped too, since memory that grows leaves what it held behind.
+fn handOutKey(o: *RavineBuf, key: *api.PreviewKey) RavineStatus {
+    defer std.crypto.secureZero(u8, std.mem.asBytes(key));
+    // Each byte of a key is written as six at most, as `\u0000` is.
+    var text: [64 + 6 * api.PreviewKeyText.capacity]u8 = undefined;
+    defer std.crypto.secureZero(u8, &text);
+    var w: std.Io.Writer = .fixed(&text);
+    var jw: json.Stringify = .{ .writer = &w };
+    json.writeVersioned(&jw, api.PreviewKey, key) catch |err| switch (err) {
+        error.WriteFailed => return fromError(error.ProtocolViolation),
+    };
+    o.* = newBuf(w.buffered()) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return ok();
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {

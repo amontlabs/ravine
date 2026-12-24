@@ -78,6 +78,9 @@ pub fn negotiateVersion(offered: []const u16) ?u16 {
 pub const magic = "RAVN".*;
 pub const header_size = 64;
 pub const body_size_max = 131072;
+/// The most bytes a client holds of one answer that comes in several messages: of a text in chunks as
+/// it came, and of a list read page by page as the JSON it is handed out as.
+pub const answer_size_max: usize = 64 << 20;
 
 pub const Kind = enum(u16) {
     hello = 1,

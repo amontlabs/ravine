@@ -1239,9 +1239,6 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
     return null;
 }
 
-/// The most bytes an answer in several messages may hold.
-const answer_size_max: usize = 64 << 20;
-
 const ChunkStream = enum {
     state,
     receipts_export,
@@ -1321,6 +1318,18 @@ fn decodeReplyChunkSlice(body: []const u8) error{ProtocolViolation}!?ReplyChunk 
     return .{ .stream = stream, .chunk = try decodeChunkTail(&r) };
 }
 
+/// Whether `body`, of a `.reply`, answers a read of a preview's key.
+fn holdsPreviewKey(body: []const u8) bool {
+    var r: api.Reader = .{ .bytes = body };
+    const top = std.enums.fromInt(std.meta.Tag(api.ReplyBody), r.int(u8) catch return false) orelse return false;
+    switch (top) {
+        .read => {},
+        .call, .stop_engine => return false,
+    }
+    const read = std.enums.fromInt(std.meta.Tag(api.ReadReply), r.int(u8) catch return false) orelse return false;
+    return std.meta.eql(read, .ports_preview_key);
+}
+
 fn appendChunk(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1339,7 +1348,7 @@ fn appendChunk(
         if (!std.meta.eql(prev, kind)) return error.ProtocolViolation;
     }
     if (chunk.count != expected.* or expected.* == 0) return error.ProtocolViolation;
-    if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
+    if (out.items.len + chunk.bytes.len > api.answer_size_max) return error.ProtocolViolation;
     if (index.* == 0 and expected.* == 1) return try gpa.dupe(u8, chunk.bytes);
     try out.appendSlice(gpa, chunk.bytes);
     index.* += 1;
@@ -1350,6 +1359,8 @@ fn appendChunk(
 /// Sends an already-encoded `.read` body in `conn.buf[api.header_size..][0..body_len]` and reads
 /// its answer. Single replies are decoded in place into `reply_slot.*`; chunked replies and `.state`
 /// chunks are sliced directly from `conn.buf` without allocating `ReplyBody` or `StateChunk`.
+/// The key of a preview is wiped from `conn.buf` once its reply is read. So is the whole buffer when
+/// the read fails, since what it holds then may be part of one.
 fn readBodyOn(
     gpa: std.mem.Allocator,
     conn: *Conn,
@@ -1361,6 +1372,7 @@ fn readBodyOn(
         error.SendFailed => return error.EngineUnreachable,
     };
     if (sent) |flag| flag.* = true;
+    errdefer std.crypto.secureZero(u8, conn.buf);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var stream: ?ChunkStream = null;
@@ -1371,6 +1383,7 @@ fn readBodyOn(
         switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .reply => {
+                    defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
                     if (try decodeReplyChunkSlice(msg.body)) |rc| {
                         if (try appendChunk(gpa, &out, &stream, &expected, &index, rc.stream, rc.chunk)) |done| {
                             return .{ .bytes = done };
@@ -3767,4 +3780,46 @@ test "a page of a record that holds no line and says there is more ends the read
     var pages: RecordPages = .init(reader, .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = 3, .after_seq = null });
     defer pages.deinit();
     try testing.expectError(error.ProtocolViolation, pages.next());
+}
+
+test "the key of a preview is left in no byte of the connection's buffer, whether its reply reads or not" {
+    const key = "PREVIEW-KEY-7781-" ++ @as([47]u8, @splat('k'));
+    const Sent = enum { whole, cut, trailing, bad_sum, other_version };
+    const buf = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(buf);
+    const frame = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(frame);
+    const reply = try testing.allocator.create(api.ReplyBody);
+    defer testing.allocator.destroy(reply);
+    reply.* = .{ .read = .{ .ports_preview_key = .{ .key = try .init(key) } } };
+    for (std.enums.values(Sent)) |sent| {
+        errdefer std.debug.print("a reply sent {t}\n", .{sent});
+        var ends: [2]c_int = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer for (ends) |fd| sys.close(fd);
+        @memset(frame, 0);
+        const body = try api.encodeToBuffer(api.ReplyBody, reply, frame[api.header_size..]);
+        const len = switch (sent) {
+            .whole, .bad_sum, .other_version => body.len,
+            .cut => body.len - 1,
+            .trailing => body.len + 1,
+        };
+        const version = if (sent == .other_version) api.version - 1 else api.version;
+        const bytes = socket.encodeRawVersioned(frame, version, .reply, 0, 0, &socket.no_nonce, len);
+        if (sent == .bad_sum) frame[bytes.len - 1] ^= 1;
+        try testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(ends[1], bytes.ptr, bytes.len));
+
+        @memset(buf, 0);
+        var conn: Conn = .{ .fd = ends[0], .buf = buf };
+        var slot: ?*api.ReplyBody = null;
+        defer if (slot) |r| testing.allocator.destroy(r);
+        const asked = try api.encodeReadAction(@fromBackingInt(1), .ports, .preview_key, &.{ .port = @fromBackingInt(3) }, buf[api.header_size..]);
+        const got = readBodyOn(testing.allocator, &conn, &slot, asked.len, null);
+        if (sent == .whole) {
+            const answer = try got;
+            try testing.expectEqualStrings(key, answer.reply.ports_preview_key.key.slice());
+        } else try testing.expect(std.meta.isError(got));
+        try testing.expect(std.mem.indexOf(u8, buf, key[0..8]) == null);
+        try testing.expect(std.mem.indexOf(u8, buf, key[key.len - 8 ..]) == null);
+    }
 }

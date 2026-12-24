@@ -93,8 +93,8 @@ pub const Options = struct {
     out_queue_max: usize = 8 << 20,
     /// The most bytes of exports handed back as text that the engine holds, those still being
     /// sent to every connection together. It is also the longest answer a client takes
-    /// (`answer_size_max` of `client/client.zig`); a longer export is written to a file.
-    export_text_max: usize = 64 << 20,
+    /// (`api.answer_size_max`); a longer export is written to a file.
+    export_text_max: usize = api.answer_size_max,
     /// For tests: stop as a crash would, right after this many inputs were flushed, before the
     /// last one's answer leaves and before its record lines are written.
     crash_after_flushes: ?u64 = null,

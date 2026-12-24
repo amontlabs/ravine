@@ -129,7 +129,8 @@ pub const Reading = struct {
 
     pub const Taken = enum { more, ended, unknown };
 
-    /// Takes the answer to the read `fill` wrote. `unknown`: it is none to that read.
+    /// Takes the answer to the read `fill` wrote. `unknown`: it is none to that read, or its pages come
+    /// to more than `api.answer_size_max`.
     pub fn take(r: *Reading, gpa: std.mem.Allocator, answer: presenter_engine.Answer) error{OutOfMemory}!Taken {
         defer answer.free(gpa);
         return r.takeAnswer(answer) catch return error.OutOfMemory;
@@ -191,10 +192,9 @@ pub const Reading = struct {
             r.has_rows = true;
             try r.write(@TypeOf(row.*), row);
         }
-        const next = page.next orelse {
-            try r.out.writer.writeAll("]}");
-            return .ended;
-        };
+        if (page.next == null) try r.out.writer.writeAll("]}");
+        if (r.out.written().len > api.answer_size_max) return .unknown;
+        const next = page.next orelse return .ended;
         const position: u64 = if (@typeInfo(@TypeOf(next)) == .@"enum") @backingInt(next) else next;
         // A page that does not move past the one before would be asked for again for ever.
         if (r.after) |before| if (position <= before) return .unknown;
