@@ -4835,12 +4835,14 @@ test "a window finds its engine, starts it, and sees its lock and its image's st
         try expectCode(invalid, ravine.ravine_launcher_resolve(bad, &out));
         try expectCode(invalid, ravine.ravine_launcher_spawn(bad, no_str, str("{}"), &pid));
     }
-    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), nowhere, str("{}"), &pid));
+    for ([_]ravine.RavineStr{ nowhere, str("/l\x00/engine.log") }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), bad, str("{}"), &pid));
+    }
     try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, nowhere, &pid));
     try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, str("{}"), null));
     try expectCode(invalid, ravine.ravine_launcher_lock_free(str(data), null));
     try expectCode(invalid, ravine.ravine_base_image_status(str(data), .{ .present = false, .value = 0 }, null));
-    for ([_]ravine.RavineStr{ nowhere, no_str }) |bad| {
+    for ([_]ravine.RavineStr{ nowhere, no_str, str("/nonexistent\x00/data") }) |bad| {
         try expectCode(invalid, ravine.ravine_launcher_lock_free(bad, &free));
         try expectCode(invalid, ravine.ravine_base_image_status(bad, .{ .present = false, .value = 0 }, &out));
     }

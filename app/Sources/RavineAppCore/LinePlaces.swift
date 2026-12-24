@@ -57,6 +57,7 @@ struct LinePlaces: Sendable {
     private struct Telling: Sendable {
         let seq: UInt64
         let raw: String
+        let isFact: Bool
         let isGap: Bool
     }
 
@@ -80,7 +81,7 @@ struct LinePlaces: Sendable {
 
     mutating func take(_ line: RecordLine) {
         if line.reading.tells {
-            telling.append(Telling(seq: line.seq, raw: line.raw, isGap: line.kind == .gap || line.kind == .diskGap))
+            telling.append(Telling(seq: line.seq, raw: line.raw, isFact: line.is == .fact, isGap: line.kind == .gap || line.kind == .diskGap))
             changed()
         }
         guard let place = line.reading.place else { return }
@@ -106,9 +107,10 @@ struct LinePlaces: Sendable {
         known.files.withLock { $0 = nil }
     }
 
-    /// The line from which on every line that tells is one `log` holds.
+    /// The line from which on every fact that tells is one `log` holds: a report goes before facts older than
+    /// it do.
     func heldFrom(in log: RecordLog) -> UInt64 {
-        telling.last { !log.holds(seq: $0.seq) }.map { $0.seq + 1 } ?? 0
+        telling.last { $0.isFact && !log.holds(seq: $0.seq) }.map { $0.seq + 1 } ?? 0
     }
 
     func span(of place: LinePlace) -> ClosedRange<UInt64>? { spans[place] }

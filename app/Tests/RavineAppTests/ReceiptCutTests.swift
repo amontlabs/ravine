@@ -794,6 +794,32 @@ extension ReceiptCut {
         #expect(log.sinceCheckpoint(forkedAt: nil)?.isCut == false, "every line since #4 is held")
     }
 
+    /// A report let go of takes no fact held before it from those a receipt is cut from.
+    @Test func aReportLetGoOfTakesNoFactHeldBeforeItFromAReceipt() throws {
+        var a = Builder(1)
+        a.added()
+        a.taken(1)
+        a.taken(2)
+        a.outside("kernel_ring", "control", ["control": "checkpoint_moment", "since": 2])
+        let moment = a.lastSeq
+        a.lines += (moment + 1...moment + UInt64(RecordLog.capacity)).map { RecordLogBoundsTests.line($0) }
+        let log = a.log
+        #expect(log.holds(seq: 2) && !log.holds(seq: moment))
+        #expect(Self.cut(ReceiptSpan(from: 1, to: 2), of: 1, logs: [1: log], origins: [1: .setUp])
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 2, throughSeq: 3)])))
+    }
+
+    /// The first line of all may be numbered 0.
+    @Test func aStretchHoldsALineOfItsPlaceNumbered0() throws {
+        let place = LinePlace(source: "disk_tap", count: 7, since: 1)
+        var a = Builder(1)
+        a.outside("disk_tap", "file_change", ["op": "create", "path": "/a", "since": 1, "count": ["id": 7, "n": 1]])
+        let log = RecordLog(lines: [try RecordLine.decode(line: a.lines[0].raw.replacingOccurrences(of: "\"seq\":1,", with: "\"seq\":0,"))])
+        #expect(log.places.span(of: place) == 0...0)
+        let segment = ReceiptCut.Segment(computer: 1, afterSeq: 3, throughSeq: 4, kept: .init(places: [place: 0], with: [], without: []))
+        #expect(log.lines(in: segment).map(\.seq) == [0])
+    }
+
     /// The same across a fork: neither the lines held of the computer above nor those that are not are
     /// left out in silence.
     @Test func aReceiptAcrossAForkOfALongRecordHoldsWhatIsHeldOfIt() {

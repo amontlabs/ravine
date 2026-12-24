@@ -23,19 +23,17 @@ pub const Status = struct {
     /// What the file of the data directory `data` says, in memory of `arena`. Null when there is none, when
     /// it is no status, and when it was last written before `since_ns`: it stays after the setup that wrote it.
     pub fn read(arena: std.mem.Allocator, data: []const u8, since_ns: ?i64) error{OutOfMemory}!?Status {
+        if (std.mem.indexOfScalar(u8, data, 0) != null) return null;
         var buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&buf, "{s}/base/{s}", .{ std.mem.trimEnd(u8, data, "/"), file_name }) catch |err| switch (err) {
-            error.NameTooLong => return null,
-        };
-        if (since_ns) |since| {
-            const info = sys.stat(path) catch return null;
-            if (info.mtime_ns < since) return null;
-        }
-        const text = sys.readFileAlloc(arena, path, file_max) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge, error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => return null,
-        };
-        return parse(arena, text) catch |err| switch (err) {
+        const path = sys.pathZ(&buf, "{s}/base/{s}", .{ std.mem.trimEnd(u8, data, "/"), file_name }) catch return null;
+        // The engine puts a new file in its place at any moment: what is looked at is what is read.
+        const fd = sys.open(path, .read) catch return null;
+        defer sys.close(fd);
+        const info = sys.fstat(fd) catch return null;
+        if (info.size > file_max or info.mtime_ns < since_ns orelse std.math.minInt(i64)) return null;
+        const text = try arena.alloc(u8, @intCast(info.size));
+        const read_len = sys.readFull(fd, text) catch return null;
+        return parse(arena, text[0..read_len]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => return null,
         };
@@ -70,6 +68,7 @@ test "the status of the image is read as it was written, and one written before 
     try std.testing.expectEqualDeep(written, (try Status.read(arena, dir.path(), null)).?);
     try std.testing.expectEqualDeep(written, (try Status.read(arena, dir.path(), now - std.time.ns_per_hour)).?);
     try std.testing.expectEqual(null, try Status.read(arena, dir.path(), now + std.time.ns_per_hour));
+    try std.testing.expectEqual(null, try Status.read(arena, try std.mem.concat(arena, u8, &.{ dir.path(), "/base/status.json\x00" }), null));
     for ([_][]const u8{ "", "{}", "{\"state\":\"later\",\"downloaded_bytes\":0,\"total_bytes\":0,\"image\":\"\",\"message\":\"\"}" }) |none| {
         try sys.writeFileAtomic(base, file_name, none);
         try std.testing.expectEqual(null, try Status.read(arena, dir.path(), null));

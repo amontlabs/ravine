@@ -70,14 +70,14 @@ const Opinion = struct {
     }
 };
 
-/// The object the JSON `text` is; null for any other, and for one too deep to write again, which are no
+/// The object the JSON `text` is; null for any other, and for one with a `record_rows.faultOf`, which are no
 /// opinions.
 fn objectOf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?ObjectMap {
     const o = json.objectOf(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Damaged => return null,
     };
-    return if (record_rows.deeperThan(.{ .object = o }, record_rows.depth_max)) null else o;
+    return if (record_rows.faultOf(.{ .object = o }, record_rows.depth_max) == null) o else null;
 }
 
 /// Whose line `l` is, by the name its source gives.

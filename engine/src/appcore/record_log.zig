@@ -374,7 +374,11 @@ pub const RecordLog = struct {
     pub fn record(log: *const RecordLog, arena: std.mem.Allocator, computer: u64, from: ?record_rows.Origin) error{ Damaged, OutOfMemory }!receipt_cut.Record {
         var lines: std.ArrayList(receipts.Line) = .empty;
         for (log.let_go.items) |raw| try lines.appendSlice(arena, try receipts.parseLines(arena, raw));
-        const held_from = if (lines.items.len > 0) std.sort.max(receipts.Line, lines.items, {}, isBefore).?.seq +| 1 else 0;
+        // A report goes before facts older than it do.
+        var held_from: u64 = 0;
+        for (lines.items) |*l| if (l.is_fact) {
+            held_from = @max(held_from, l.seq +| 1);
+        };
         var unreadable: std.ArrayList(receipt_cut.Record.Unread) = .empty;
         for (log.entries.list.items) |*e| {
             if (e.line == null) try unreadable.append(arena, if (e.at.sub == 0) .{ .seq = e.at.seq, .after = null } else .{ .seq = null, .after = e.at.seq });

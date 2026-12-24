@@ -1230,6 +1230,32 @@ test "a receipt is cut from the lines a log let go of too, by the places its lin
     try testing.expectEqualSlices(u32, &.{ 0, 0, 1, 0, 0, 0, 0, 0 }, &counts.of_kind);
 }
 
+test "a report let go of takes no fact held before it from a receipt" {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var p: Presenter = try .open(gpa, "{\"hosts\":[{}]}");
+    defer p.close();
+    const f = try p.follow(0, 1);
+    try read(f, false, 0, &.{
+        try lineFrom(arena, 1, 1, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true"),
+        try lineFrom(arena, 2, 1, by_engine, "fact", "computer_checkpoint", ",\"checkpoint\":2,\"parent\":1,\"taken\":true"),
+        try lineFrom(arena, 3, 1, "{\"inside\":\"kernel_ring\"}", "report", "control", ",\"control\":\"checkpoint_moment\",\"since\":2"),
+    });
+    const report = try rowOf(true);
+    var more: RecordLog = .{};
+    defer more.deinit(gpa);
+    for (4..record_log.lines_max + 2) |seq| try add(gpa, &more, &report, .{ .seq = seq }, 1, 'a');
+    try f.log.reserve(gpa, &more);
+    _ = f.log.take(gpa, &more);
+    try testing.expectEqual(1, f.log.let_go.items.len);
+    try testing.expect(f.log.entries.holds(.{ .seq = 1 }) and !f.log.entries.holds(.{ .seq = 3 }));
+
+    var counts: stratum.Counts = undefined;
+    var slots: [stratum.slots_max]stratum.Slot = undefined;
+    _ = try p.receipt(0, 1, 1, 2, &counts, &slots);
+}
+
 /// Everything a host does with a record that takes memory, in memory of `allocator`.
 fn heldAndShown(allocator: std.mem.Allocator) !void {
     var p: Presenter = try .open(allocator, "{\"hosts\":[{}]}");

@@ -2698,6 +2698,12 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     return looseJsonOut(gpa, a.o, DropAnswer{ .ok = conf.err_tag == null, .entries = conf.entries, .@"error" = conf.err_tag, .message = conf.message });
 }
 
+/// The data directory `text` names; null for none. What comes after a 0 is no part of a path opened.
+fn dataDirOf(text: RavineStr) ?[]const u8 {
+    const data = strOf(text) orelse return null;
+    return if (data.len == 0 or std.mem.indexOfScalar(u8, data, 0) != null) null else data;
+}
+
 /// What `ravine_hosts_read` answers.
 const HostsAnswer = struct {
     v: u16 = json.form_version,
@@ -2723,8 +2729,7 @@ pub export fn ravine_hosts_read(data_dir: RavineStr, out_json: ?*RavineBuf) Ravi
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
     var registry = io.hosts.Registry.read(gpa, data) catch |err| return hostsUnread(HostsAnswer, gpa, o, err);
     defer registry.deinit();
     return looseJsonOut(gpa, o, HostsAnswer{ .whole = registry.whole, .hosts = registry.hosts.items });
@@ -2771,8 +2776,7 @@ pub export fn ravine_hosts_change(data_dir: RavineStr, change_json: RavineStr, o
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
     const text = strOf(change_json) orelse return looseArg(gpa, "change_json");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -2828,8 +2832,7 @@ pub export fn ravine_recipes_list(data_dir: RavineStr, out_json: ?*RavineBuf) Ra
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0 or std.mem.indexOfScalar(u8, data, 0) != null) return looseArg(gpa, "data_dir");
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const list = appcore.recipes.list(arena.allocator(), data) catch |err| return switch (err) {
@@ -3012,7 +3015,7 @@ pub export fn ravine_launcher_spawn(plan_json: RavineStr, log_path: RavineStr, e
     defer arena.deinit();
     o.* = appcore.launch.spawn(arena.allocator(), plan, if (log.len > 0) log else null, env) catch |err| return switch (err) {
         error.OutOfMemory => looseOom(gpa),
-        error.Damaged => looseArg(gpa, "plan_json or env_json"),
+        error.Damaged => looseArg(gpa, "plan_json, log_path or env_json"),
         error.ExecFailed, error.SpawnFailed => looseFail(gpa, @backingInt(api.ErrorCode.engine_unreachable), "the engine could not be started"),
     };
     return ok();
@@ -3022,8 +3025,7 @@ pub export fn ravine_launcher_lock_free(data_dir: RavineStr, out_free: ?*bool) R
     const gpa = looseAllocator();
     const o = out_free orelse return looseArg(gpa, "out_free is NULL");
     o.* = false;
-    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
     o.* = appcore.launch.isLockFree(data);
     return ok();
 }
@@ -3035,8 +3037,7 @@ pub export fn ravine_base_image_status(data_dir: RavineStr, since_ns: RavineOptI
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const status = io.image_status.Status.read(arena.allocator(), data, optI64(since_ns)) catch |err| switch (err) {

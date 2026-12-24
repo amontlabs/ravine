@@ -22,6 +22,8 @@ pub const depth_max = 64;
 /// How many characters of a line that is none are shown, and read aloud.
 const shown_max = 2_000;
 const spoken_max = 200;
+/// The memory kept from one line of a page to the next: a page has thousands.
+pub const line_memory = 64 * 1024;
 
 /// A line read. What is null is left out of the answer.
 pub const Row = struct {
@@ -164,8 +166,7 @@ pub fn write(gpa: std.mem.Allocator, w: *std.Io.Writer, lines: []const u8, after
     var it = std.mem.splitScalar(u8, lines, '\n');
     while (it.next()) |raw| {
         if (raw.len == 0) continue;
-        // Keeping what it holds could fail to, unsaid.
-        _ = state.reset(.free_all);
+        if (!state.reset(.{ .retain_with_limit = line_memory })) return error.OutOfMemory;
         const arena = state.allocator();
         var jw: json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
         switch (try reader.next(arena, raw)) {
@@ -194,13 +195,15 @@ fn read(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
         error.Twice => return .{ .none = .{ .unreadable = "RecordLine: a field twice", .seq = try seqOf(arena, text) } },
         error.Invalid => return .{ .none = .{ .unreadable = "RecordLine: invalid JSON" } },
     };
-    if (deeperThan(value, depth_max)) return .{ .none = .{ .unreadable = "JSON nesting too deep" } };
+    const fault = faultOf(value, depth_max);
+    if (fault == .too_deep) return .{ .none = .{ .unreadable = "JSON nesting too deep" } };
     const object = switch (value) {
         .object => |o| o,
         .null, .bool, .integer, .float, .number_string, .string, .array => return .{ .none = .{ .unreadable = "RecordLine: invalid JSON" } },
     };
     var none: Unread = .{ .unreadable = undefined, .seq = json.reqInt(u64, object, "seq") catch null };
     none.unreadable = why: {
+        if (fault != null) break :why "RecordLine: a number too large";
         const v = json.reqInt(i64, object, "v") catch break :why "RecordLine: no v";
         if (v < version_min or v > version_inside) {
             none.v = v;
@@ -270,15 +273,18 @@ fn sourceOf(object: std.json.ObjectMap) ?Source {
     return if (receipts.strField(source, "inside") != null) .inside else .unknown;
 }
 
-pub fn deeperThan(v: std.json.Value, depth: usize) bool {
+/// The first of what keeps `v` from being read, however sound its JSON: it nests more than `depth` deep, or
+/// holds a number that is past 64 bits and past what floating point holds.
+pub fn faultOf(v: std.json.Value, depth: usize) ?enum { too_deep, too_large } {
     const items = switch (v) {
         .array => |a| a.items,
         .object => |o| o.values(),
-        .null, .bool, .integer, .float, .number_string, .string => return false,
+        .number_string => |s| return if (std.math.isFinite(std.fmt.parseFloat(f64, s) catch return .too_large)) null else .too_large,
+        .null, .bool, .integer, .float, .string => return null,
     };
-    if (depth == 0) return true;
-    for (items) |item| if (deeperThan(item, depth - 1)) return true;
-    return false;
+    if (depth == 0) return .too_deep;
+    for (items) |item| if (faultOf(item, depth - 1)) |fault| return fault;
+    return null;
 }
 
 fn parse(arena: std.mem.Allocator, text: []const u8, twice: @FieldType(std.json.ParseOptions, "duplicate_field_behavior")) error{ OutOfMemory, Twice, Invalid }!std.json.Value {
@@ -311,7 +317,7 @@ fn startOf(arena: std.mem.Allocator, bytes: []const u8, max: usize) error{OutOfM
     var shown: usize = 0;
     var used: usize = 0;
     while (it.next()) |item| : (used = it.at) {
-        var buf: [9]u8 = undefined;
+        var buf: [10]u8 = undefined;
         const escape = switch (item) {
             .byte => |b| std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{b}),
             .char => |c| switch (c.cp) {
@@ -322,7 +328,7 @@ fn startOf(arena: std.mem.Allocator, bytes: []const u8, max: usize) error{OutOfM
                 else => if (printable.isShown(c.cp)) "" else std.fmt.bufPrint(&buf, "\\u{{{x}}}", .{c.cp}),
             },
         } catch |err| switch (err) {
-            // The longest is that of U+E0FFF, nine characters.
+            // That of the last code point, the longest there could be, has ten characters.
             error.NoSpaceLeft => unreachable,
         };
         const width = if (escape.len > 0) escape.len else 1;
@@ -421,6 +427,13 @@ test "a line that is none says why, keeps its place among the others, and shows 
     const deep = @as([64]u8, @splat('[')) ++ @as([64]u8, @splat(']'));
     try testing.expect(std.mem.startsWith(u8, try rowsOf(arena, try std.mem.replaceOwned(u8, arena, good, "\"gap\"", "\"gap\",\"x\":" ++ deep), null), "{\"unreadable\":\"JSON nesting too deep\""));
     try testing.expect(!std.mem.startsWith(u8, try rowsOf(arena, try std.mem.replaceOwned(u8, arena, good, "\"gap\"", "\"gap\",\"x\":" ++ deep[1 .. deep.len - 1]), null), "{\"unreadable\""));
+
+    // A number past every type that holds one has nothing to be shown as; one of 64 bits has.
+    for ([_]struct { []const u8, bool }{ .{ "1e400", false }, .{ "[{\"y\":-1e400}]", false }, .{ "18446744073709551615", true }, .{ "1e30", true } }) |case| {
+        const row = try rowsOf(arena, try std.mem.replaceOwned(u8, arena, good, "\"gap\"", try std.fmt.allocPrint(arena, "\"gap\",\"x\":{s}", .{case[0]})), null);
+        errdefer std.debug.print("{s}\n", .{row});
+        try testing.expectEqual(!case[1], std.mem.startsWith(u8, row, "{\"unreadable\":\"RecordLine: a number too large\",\"seq\":8,"));
+    }
 
     // Those with no number come after the last line that had one, in order. What a screen would obey, or
     // not show, is written as an escape, and a backslash as two.

@@ -330,7 +330,7 @@ extension RecordLog {
         let bounds = (segment.afterSeq ?? 0) + 1...max(segment.throughSeq, (segment.afterSeq ?? 0) + 1)
         let elsewhere = kept.places.keys.compactMap(places.span) + kept.with.map { $0...$0 }
         let read = elsewhere.reduce(bounds) { min($0.lowerBound, $1.lowerBound)...max($0.upperBound, $1.upperBound) }
-        return slice(after: read.lowerBound - 1, through: read.upperBound).filter { line in
+        return slice(after: read.lowerBound > 0 ? read.lowerBound - 1 : nil, through: read.upperBound).filter { line in
             kept.holds(line, isWithin: line.seq >= bounds.lowerBound && line.seq <= segment.throughSeq)
         }[...]
     }

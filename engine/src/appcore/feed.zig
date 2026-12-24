@@ -260,7 +260,7 @@ pub const Reading = struct {
             try r.events.ensureUnusedCapacity(gpa, 1);
             // The line's own mark, and that of those before it that had no time.
             try r.grain.reserve(gpa, 2);
-            _ = state.reset(.free_all);
+            if (!state.reset(.{ .retain_with_limit = record_rows.line_memory })) return error.OutOfMemory;
             const read = try r.reader.next(state.allocator(), raw);
             const entry: record_log.Entry = try .of(gpa, raw, &read);
             _ = r.log.put(gpa, entry);

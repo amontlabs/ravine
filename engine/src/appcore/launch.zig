@@ -97,7 +97,7 @@ const Finder = struct {
             .executable = executable,
             .arguments = arguments.items,
             .uses_helper = uses_helper,
-            .log_path = if (log_path) |path| (if (try f.isInData(path)) null else path) else null,
+            .log_path = if (log_path) |path| (if (isPath(path) and std.fs.path.isAbsolute(path) and !try f.isInData(path)) path else null) else null,
         };
     }
 
@@ -135,7 +135,8 @@ const Finder = struct {
     }
 };
 
-/// Whether `path` is one: the engine would read a word that begins with `--` as a flag.
+/// Whether `path` is one: the engine would read a word that begins with `--` as a flag, and what comes after
+/// a 0 is no part of the path opened.
 fn isPath(path: []const u8) bool {
     return path.len > 0 and !std.mem.startsWith(u8, path, "--") and std.mem.indexOfScalar(u8, path, 0) == null;
 }
@@ -180,7 +181,7 @@ pub fn spawn(arena: std.mem.Allocator, plan_json: []const u8, log_path: ?[]const
         if (value.len > 0) try pairs.append(arena, try textZ(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ key, value })));
     }
 
-    const log = if (log_path) |path| openLog(path) else null;
+    const log = if (log_path) |path| try openLog(path) else null;
     defer if (log) |fd| sys.close(fd);
     return proc.spawn(.{
         .path = executable,
@@ -199,7 +200,8 @@ fn textZ(arena: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory
 }
 
 /// The log at `path`, to be added to; null when it cannot be had, or is not the person's own.
-fn openLog(path: []const u8) ?sys.Fd {
+fn openLog(path: []const u8) error{Damaged}!?sys.Fd {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.Damaged;
     if (!std.fs.path.isAbsolute(path)) return null;
     var buf: sys.PathBuf = undefined;
     var at: usize = 0;
@@ -222,8 +224,11 @@ fn openLog(path: []const u8) ?sys.Fd {
 
 /// Whether no engine runs on `data`: none holds its lock, or there is no such directory.
 pub fn isLockFree(data: []const u8) bool {
+    // With a `/` after its name, a link would be followed.
+    const name = std.mem.trimEnd(u8, data, "/");
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return false;
     var buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&buf, "{s}", .{data}) catch return false;
+    const path = sys.pathZ(&buf, "{s}", .{name}) catch return false;
     const fd = sys.openDir(path) catch |err| return switch (err) {
         error.NotFound => true,
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => false,
@@ -327,8 +332,10 @@ test "no engine is planned when none is to be started, and its log is never in i
         try testing.expectEqual(null, (try Resolved.of(arena, request)).plan);
     }
     for ([_]struct { []const u8, []const u8, ?bool }{
-        .{ "/d", "/l/engine.log", true },      .{ "/d", "/d/engine.log", false }, .{ "/d/", "/x/../d/engine.log", false }, .{ "/d", "/data/engine.log", true },
-        .{ "--keychain-in-memory", "", null }, .{ "", "", null },
+        .{ "/d", "/l/engine.log", true },                            .{ "/d", "/d/engine.log", false },        .{ "/d/", "/x/../d/engine.log", false }, .{ "/d", "/data/engine.log", true },
+        // What comes after a 0 is no part of the file opened.
+        .{ "/d", "/d/engine.log\\u0000/../../l/engine.log", false }, .{ "/d", "/l/engine.log\\u0000", false }, .{ "/d", "l/engine.log", false },        .{ "/d", "", false },
+        .{ "--keychain-in-memory", "", null },                       .{ "", "", null },
     }) |case| {
         const request = try std.fmt.allocPrint(arena, "{{\"data_dir\":\"{s}\",\"executable_dir\":null,\"environment\":{{\"RAVINE_ENGINE_BIN\":\"/bin/sh\",\"RAVINE_NO_AUTOSTART_ENGINE\":\"0\"}},\"keychain_in_memory\":true,\"log_path\":\"{s}\"}}", .{ case[0], case[1] });
         const plan = (try Resolved.of(arena, request)).plan;
@@ -373,6 +380,9 @@ test "the engine is given its arguments and what it has of the environment, and 
     for ([_][2][]const u8{ .{ "{}", "{}" }, .{ "{\"executable\":\"/bin/sh\",\"arguments\":[1]}", "{}" }, .{ "{\"executable\":\"/bin/sh\",\"arguments\":[\"a\\u0000b\"]}", "{}" }, .{ "{\"executable\":\"/bin/sh\",\"arguments\":[]}", "[]" } }) |bad| {
         try testing.expectError(error.Damaged, spawn(d.arena, bad[0], null, bad[1]));
     }
+    const cut = try std.mem.concat(d.arena, u8, &.{ try d.path("cut.log"), "\x00/../../elsewhere.log" });
+    try testing.expectError(error.Damaged, spawn(d.arena, "{\"executable\":\"/usr/bin/true\",\"arguments\":[]}", cut, "{}"));
+    try testing.expectError(error.NotFound, sys.stat(try d.path("cut.log")));
 }
 
 test "a data directory is free when no engine holds its lock, and one that is not there is" {
@@ -386,4 +396,14 @@ test "a data directory is free when no engine holds its lock, and one that is no
     try testing.expect(!isLockFree(dir.path()));
     sys.close(held);
     try testing.expect(isLockFree(dir.path()));
+
+    // The engine runs on no link, whatever comes after its name.
+    var link_buf: sys.PathBuf = undefined;
+    const link = try sys.pathZ(&link_buf, "{s}/link", .{dir.path()});
+    try testing.expectEqual(0, std.c.symlink(dir.path(), link));
+    for ([_][]const u8{ "", "/", "//" }) |after| {
+        try testing.expect(!isLockFree(try sys.pathZ(&buf, "{s}{s}", .{ link, after })));
+    }
+    try testing.expect(isLockFree(try sys.pathZ(&buf, "{s}//", .{dir.path()})));
+    for ([_][]const u8{ "", "/", "/nonexistent\x00/data" }) |none| try testing.expect(!isLockFree(none));
 }

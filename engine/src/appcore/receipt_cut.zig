@@ -275,7 +275,7 @@ const Way = struct {
     fn partOf(w: *Way, record: *const Record, end: Causal, previous: u64) Error!Part {
         const through = record.seqOf(end);
         if (previous >= through) return error.Unknown;
-        const restored = if (end.restored_at) |i| record.held[i].seq - 1 else 0;
+        const restored = if (end.restored_at) |i| record.held[i].seq -| 1 else 0;
         const stretch = record.told.taps.stretchOf(end.mark.checkpoint);
         const stretches = try w.arena.dupe(tap.Stretch, if (stretch) |*s| s[0..1] else &.{});
         return .{ .record = record, .after = @max(previous, restored), .through = through, .stretches = stretches };
@@ -567,4 +567,16 @@ test "the files since the last checkpoint are those that name it, and a gap coun
     var none: Script = .{ .arena = arena, .computer = 1 };
     try none.read();
     try testing.expectEqualDeep(line_places.Files{ .at = null, .since = null, .gaps = &.{}, .other_counts = &.{} }, try line_places.Files.of(arena, try none.record(set_up, 1)));
+}
+
+test "a receipt from the first of all lines, numbered 0, starts at the record's start" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const zeros: [64]u8 = @splat('0');
+    const line = "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"engine_event\":1}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":{d},\"parent\":1,\"taken\":{}}}";
+    const record = try std.fmt.allocPrint(arena, "{{\"computer\":1,\"origin\":{{\"set_up\":{{}}}},\"held_from\":0,\"first\":0,\"let_go\":null,\"unreadable\":[],\"lines\":[" ++ line ++ "," ++ line ++ "],\"places\":[]}}", .{ 0, &zeros, 1, false, 1, &zeros, 2, true });
+    const answer = try cutOf(arena, 1, null, 2, &.{record});
+    try testing.expectEqual(Answer.Outcome.cut, answer.outcome);
+    try testing.expectEqual(0, answer.segments[0].after);
 }

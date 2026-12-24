@@ -59,8 +59,16 @@ public func isEngineLockFree(dataDirectory: String) -> Bool {
 /// What the engine says of the Linux image it gets ready, as `ravine_base_image_status` answers it. What it
 /// said before `since` is not given.
 public func readBaseImageStatus<Answer: Decodable>(_ type: Answer.Type, dataDirectory: String, since: Date?) throws(RavineError) -> Answer {
-    let ns = since.map { RavineOptI64(present: true, value: Int64($0.timeIntervalSince1970 * 1_000_000_000)) } ?? RavineOptI64(present: false, value: 0)
+    let ns = since.map { RavineOptI64(present: true, value: nanoseconds($0)) } ?? RavineOptI64(present: false, value: 0)
     var out = emptyBuf
     let status = withRavineStr(dataDirectory) { ravine_base_image_status($0, ns, &out) }
     return try decodeLooseJSON(type, status: status, out: &out, failureMessage: "unreadable status of the Linux image")
+}
+
+/// `date` as the engine writes a time; the first or the last it can write for one before or after them all.
+private func nanoseconds(_ date: Date) -> Int64 {
+    let time = date.timeIntervalSince1970, seconds = time.rounded(.down)
+    guard seconds > -9_223_372_036 else { return .min }
+    guard seconds < 9_223_372_036 else { return .max }
+    return Int64(seconds) * 1_000_000_000 + Int64((time - seconds) * 1_000_000_000)
 }

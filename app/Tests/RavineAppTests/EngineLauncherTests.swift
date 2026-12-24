@@ -67,6 +67,14 @@ struct EngineLauncherTests {
         #expect(ready.failureDiagnostic == nil)
         #expect(!ready.isActive)
         #expect(ready.compactSubtitle == nil)
+
+        // What was said since then, however far from now.
+        for early in [Date.distantPast, Date(timeIntervalSince1970: -.infinity), Date(timeIntervalSinceNow: -3600)] {
+            #expect(BaseImageStatus.read(dataDirectory: dir.path, since: early) == ready)
+        }
+        for late in [Date.distantFuture, Date(timeIntervalSince1970: .infinity), Date(timeIntervalSinceNow: 3600)] {
+            #expect(BaseImageStatus.read(dataDirectory: dir.path, since: late) == nil)
+        }
     }
 
     @Test func baseImageStatusFormatsDownloadConversionAndPrepStages() {

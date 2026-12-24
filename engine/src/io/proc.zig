@@ -174,12 +174,10 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     }
     var empty_mask: c.sigset_t = 0;
     if (posix_spawnattr_setsigmask(&attr, &empty_mask) != 0) return error.SpawnFailed;
-    // Reset common signals to default (SIGPIPE, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGALRM).
-    var sigdef: c.sigset_t = 0;
-    inline for (.{ c.SIG.PIPE, c.SIG.TERM, c.SIG.INT, c.SIG.HUP, c.SIG.QUIT, c.SIG.ALRM }) |sig| {
-        sigdef |= @as(c.sigset_t, 1) << @intCast(@backingInt(sig) - 1);
-    }
-    if (posix_spawnattr_setsigdefault(&attr, &sigdef) != 0) return error.SpawnFailed;
+    // A program that ignores one leaves it so to those it starts: with SIGCHLD ignored, none could wait for
+    // its own.
+    const every_signal = ~@as(c.sigset_t, 0);
+    if (posix_spawnattr_setsigdefault(&attr, &every_signal) != 0) return error.SpawnFailed;
 
     var pid: Pid = -1;
     const envp = opts.env orelse c.environ;
@@ -317,9 +315,10 @@ fn resetSignalsChild() void {
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    inline for (.{ .PIPE, .TERM, .INT, .HUP, .QUIT, .ALRM }) |sig| {
-        std.posix.sigaction(sig, &dfl, null);
-    }
+    // No program changes what SIGKILL and SIGSTOP do.
+    for (1..32) |sig| if (sig != @backingInt(c.SIG.KILL) and sig != @backingInt(c.SIG.STOP)) {
+        std.posix.sigaction(@fromBackingInt(@intCast(sig)), &dfl, null);
+    };
     const empty = std.posix.sigemptyset();
     std.posix.sigprocmask(c.SIG.SETMASK, &empty, null);
 }
@@ -507,4 +506,23 @@ test "a program in a session of its own leads it, and one that is not is in its 
         defer reap(pid, 0, false);
         try testing.expectEqual(if (own) pid else getsid(0), getsid(pid));
     }
+}
+
+test "a program started takes every signal as a new one does, whatever its parent ignores" {
+    const ignored = [_]c.SIG{ .CHLD, .USR1, .USR2, .TSTP, .TTIN, .TTOU, .WINCH };
+    var before: [ignored.len]std.posix.Sigaction = undefined;
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for (ignored, &before) |sig, *was| std.posix.sigaction(sig, &ignore, was);
+    const ends = try sys.pipe();
+    defer sys.close(ends[0]);
+    // The shell lists the signals it traps, and cannot trap one that was ignored as it started.
+    var argv: Argv(4, 256) = .{};
+    for ([_][]const u8{ "/bin/bash", "-c", "for s in CHLD USR1 USR2 TSTP TTIN TTOU WINCH; do trap : $s; done; trap" }) |word| try argv.push(word);
+    const started = spawn(.{ .path = "/bin/bash", .argv = argv.ptr(), .stdin = .dev_null, .stdout = .{ .fd = ends[1] }, .stderr = .dev_null });
+    for (ignored, &before) |sig, *was| std.posix.sigaction(sig, was, null);
+    sys.close(ends[1]);
+    const pid = try started;
+    defer _ = wait(pid);
+    var out: [256]u8 = undefined;
+    try testing.expectEqual(ignored.len, std.mem.count(u8, try collectFixed(ends[0], &out, 5000), "\n"));
 }
