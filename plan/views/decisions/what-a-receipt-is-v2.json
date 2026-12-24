@@ -4,8 +4,6 @@
   "replaces": [
     "what-a-receipt-is"
   ],
-  "adds": [
-    "receipt"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "what-a-receipt-is-v3"
 }
