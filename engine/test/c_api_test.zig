@@ -1762,6 +1762,19 @@ test "the record's kinds and limits, and the details of a secret" {
     try expectOk(ravine.ravine_record_query(a, 1, none, none, .{ .present = true, .value = h.RAVINE_RECORD_KIND_REPORT }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 0), out.len);
     try expectOk(ravine.ravine_buf_free(&out));
+    // `ravine_record_browse`: limit 0 returns exact totals with no lines; paging and search work over the C API.
+    var next_before: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+    var total_lines: u64 = 0;
+    var report_count: u64 = 0;
+    try expectOk(ravine.ravine_record_browse(a, 1, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, no_str, &out, &next_before, &total_lines, &report_count));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try testing.expect(!next_before.present);
+    try testing.expect(total_lines >= 2);
+    try testing.expectEqual(@as(u64, 0), report_count);
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_record_browse(a, 1, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_FACT, .{ .present = true, .value = 1 }, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, str("GH_TOKEN"), &out, &next_before, &total_lines, &report_count));
+    try expectHolds(bufText(&out), "GH_TOKEN");
+    try expectOk(ravine.ravine_buf_free(&out));
     try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_ports_list(a, 99, &out));
     // The handle is checked before anything else, even for a query of no line.
     try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
@@ -2524,30 +2537,30 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",           "ravine_client_deinit",           "ravine_buf_free",                 "ravine_client_open",
-    "ravine_client_close",          "ravine_engine_status",           "ravine_engine_snapshot",          "ravine_engine_follow",
-    "ravine_engine_stop",           "ravine_computers_setup",         "ravine_computers_list",           "ravine_computers_get",
-    "ravine_computers_start",       "ravine_computers_stop",          "ravine_computers_pause",          "ravine_computers_resume",
-    "ravine_computers_drop",        "ravine_computers_ssh_info",      "ravine_network_set_mode",         "ravine_network_allow_host",
-    "ravine_network_revoke_host",   "ravine_network_read_host",       "ravine_network_unread_host",      "ravine_network_list_hosts",
-    "ravine_secrets_add",           "ravine_secrets_list",            "ravine_secrets_attach",           "ravine_secrets_detach",
-    "ravine_secrets_delete",        "ravine_checkpoints_create",      "ravine_checkpoints_list",         "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",      "ravine_checkpoints_diff",        "ravine_links_list_pending",       "ravine_links_approve",
-    "ravine_links_deny",            "ravine_ports_list",              "ravine_ports_open",               "ravine_ports_close",
-    "ravine_record_query",          "ravine_record_query_pages",      "ravine_record_head",              "ravine_record_verify",
-    "ravine_record_opinions",       "ravine_receipts_list",           "ravine_receipts_get",             "ravine_receipts_get_between",
-    "ravine_receipts_export",       "ravine_receipts_export_between", "ravine_extension_manifest_read",  "ravine_network_add_rule",
-    "ravine_extension_files_check", "ravine_extension_refusal_about", "ravine_network_remove_rule",      "ravine_network_ask_unlisted",
-    "ravine_network_list_rules",    "ravine_network_list_asks",       "ravine_network_answer_ask",       "ravine_network_dismiss_ask",
-    "ravine_network_add_tool_rule", "ravine_extensions_list",         "ravine_extensions_inspect",       "ravine_extensions_import",
-    "ravine_extensions_install",    "ravine_extensions_enable",       "ravine_extensions_disable",       "ravine_extensions_remove",
-    "ravine_panels_list",           "ravine_panels_show",             "ravine_computers_import",         "ravine_computers_setup_with_copy_in",
-    "ravine_network_grant_service", "ravine_network_revoke_service",  "ravine_network_add_service_rule", "ravine_ports_grant",
-    "ravine_ports_revoke",          "ravine_client_open_ssh",         "ravine_client_open_ssh_at",       "ravine_client_protocol_version",
-    "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",
-    "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",          "ravine_host_sync_ssh",
-    "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",             "ravine_server_install",
-    "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
+    "ravine_client_init",                  "ravine_client_deinit",         "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",                 "ravine_engine_status",         "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",                  "ravine_computers_setup",       "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",              "ravine_computers_stop",        "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",               "ravine_computers_ssh_info",    "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host",          "ravine_network_read_host",     "ravine_network_unread_host",     "ravine_network_list_hosts",
+    "ravine_secrets_add",                  "ravine_secrets_list",          "ravine_secrets_attach",          "ravine_secrets_detach",
+    "ravine_secrets_delete",               "ravine_checkpoints_create",    "ravine_checkpoints_list",        "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",             "ravine_checkpoints_diff",      "ravine_links_list_pending",      "ravine_links_approve",
+    "ravine_links_deny",                   "ravine_ports_list",            "ravine_ports_open",              "ravine_ports_close",
+    "ravine_record_query",                 "ravine_record_query_pages",    "ravine_record_browse",           "ravine_record_head",
+    "ravine_record_verify",                "ravine_record_opinions",       "ravine_receipts_list",           "ravine_receipts_get",
+    "ravine_receipts_get_between",         "ravine_receipts_export",       "ravine_receipts_export_between", "ravine_extension_manifest_read",
+    "ravine_network_add_rule",             "ravine_extension_files_check", "ravine_extension_refusal_about", "ravine_network_remove_rule",
+    "ravine_network_ask_unlisted",         "ravine_network_list_rules",    "ravine_network_list_asks",       "ravine_network_answer_ask",
+    "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule", "ravine_extensions_list",         "ravine_extensions_inspect",
+    "ravine_extensions_import",            "ravine_extensions_install",    "ravine_extensions_enable",       "ravine_extensions_disable",
+    "ravine_extensions_remove",            "ravine_panels_list",           "ravine_panels_show",             "ravine_computers_import",
+    "ravine_computers_setup_with_copy_in", "ravine_network_grant_service", "ravine_network_revoke_service",  "ravine_network_add_service_rule",
+    "ravine_ports_grant",                  "ravine_ports_revoke",          "ravine_client_open_ssh",         "ravine_client_open_ssh_at",
+    "ravine_client_protocol_version",      "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",
+    "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
+    "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
+    "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2572,7 +2585,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 95), exported.len);
+    try testing.expectEqual(@as(usize, 96), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3154,6 +3167,15 @@ fn everyFunction() !void {
         defer pages.deinit();
         try expectOk(lib("ravine_record_query_pages")(a, main, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, Pages.on, &pages));
         try testing.expectEqualStrings(lines, pages.text.items);
+        // Newest-first disk browse and substring search, plus exact totals.
+        var next_before: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+        var total_lines: u64 = 0;
+        var report_count: u64 = 0;
+        const browsed = try takeText(lib("ravine_record_browse")(a, main, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_FACT, .{ .present = true, .value = 3 }, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, str("computer_checkpoint"), &out, &next_before, &total_lines, &report_count), &out);
+        defer gpa.free(browsed);
+        try expectHolds(browsed, "\"kind\":\"computer_checkpoint\"");
+        try testing.expect(total_lines >= 5);
+        try testing.expectEqual(@as(u64, 0), report_count);
     }
     {
         const head = try takeText(lib("ravine_record_head")(a, main, &out), &out);

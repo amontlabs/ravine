@@ -371,6 +371,7 @@ pub const TextKind = enum {
     field_key,
     field_value,
     preview_key,
+    record_search,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -1192,6 +1193,32 @@ pub const RecordQuery = struct {
     /// The line to continue after, from the previous page.
     after_seq: ?u64,
 };
+/// Substring filter for `record.browse` (matched case-insensitively on ASCII bytes of stored lines).
+pub const RecordSearchText = Text(256, .record_search);
+/// Newest-first disk paging and substring search over a record (`record.browse`, protocol v10).
+pub const RecordBrowse = struct {
+    /// The computer whose record is read, or the engine's own record when null.
+    computer: ?ComputerId,
+    since_ns: ?i64,
+    until_ns: ?i64,
+    kinds: ?u64,
+    is: RecordIs,
+    limit: ?u32,
+    /// Exclusive lower bound: only lines with `seq > after_seq`.
+    after_seq: ?u64,
+    /// Exclusive upper bound: only lines with `seq < before_seq` (null starts from newest).
+    before_seq: ?u64,
+    /// Optional case-insensitive substring filter applied on disk.
+    search: ?RecordSearchText,
+};
+/// One page returned by `record.browse`: matching lines (ascending by `seq`), cursor to continue
+/// scanning older lines, and exact on-disk totals for the scope.
+pub const RecordBrowseLines = struct {
+    lines: RecordText,
+    next_before_seq: ?u64,
+    total_lines: u64,
+    report_count: u64,
+};
 /// Reads the matcher's opinions for one computer, stored apart from its record (`opinions.jsonl`).
 pub const OpinionsQuery = struct {
     computer: ComputerId,
@@ -1257,7 +1284,7 @@ pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef =
 /// no row, event or snapshot: this read is the one way out of the engine for a key.
 pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1, preview_key: PortRef = 6 };
 /// A null computer reads the engine's own record, which holds every event.
-pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
+pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4, browse: RecordBrowse = 5 };
 pub const ReceiptsRead = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
@@ -1850,6 +1877,7 @@ pub const ReadReply = union(enum(u8)) {
     /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
     panels_show: Chunk = 24,
     ports_preview_key: PreviewKey = 26,
+    record_browse: RecordBrowseLines = 27,
 };
 
 /// An extension imported: its id, and the digest of its manifest, which installing it shows.
@@ -2431,7 +2459,7 @@ fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
         .computers_get => .computers_get,
         .network_list_hosts => .network_list_hosts,
         .secrets_list => .secrets_list,
-        .engine_status, .ports_preview_key, .computers_ssh_info, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_browse, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2609,7 +2637,7 @@ fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody)
                             .imported => {},
                             .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,
                         },
-                        .engine_status, .ports_preview_key, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
+                        .engine_status, .ports_preview_key, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
                     };
                 },
             }

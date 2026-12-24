@@ -1310,6 +1310,120 @@ fn writeMdFacts(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: 
     if (!any) try w.writeAll("None.\n");
 }
 
+/// Summarizes high-volume `kernel_ring` inside reports in Markdown without hiding any other report.
+const KernelReportSummary = struct {
+    const ops = [_][]const u8{
+        "write",       "create",   "setattr",    "fork",    "exit",     "exec",        "rename", "unlink",
+        "rename_over", "connect",  "mmap_write", "tmpfile", "link",     "mmap_shared", "sync",   "blkwrite",
+        "tcp_syn",     "udp_send", "egress",     "ptrace",  "memwrite",
+    };
+    const kinds = [_][]const u8{ "file", "process", "connection" };
+
+    total: u64 = 0,
+    by_kind: [kinds.len]u64 = @splat(0),
+    by_op: [ops.len]u64 = @splat(0),
+    other_op: u64 = 0,
+
+    fn kindIndex(kind: []const u8) ?usize {
+        for (kinds, 0..) |k, i| if (std.mem.eql(u8, k, kind)) return i;
+        return null;
+    }
+
+    fn opIndex(op: []const u8) ?usize {
+        for (ops, 0..) |o, i| if (std.mem.eql(u8, o, op)) return i;
+        return null;
+    }
+
+    /// Tries to fold a canonical `{"inside":"kernel_ring"}` report line (`file`, `process`, or
+    /// `connection`) into the summary. Returns false for every other report so it prints verbatim.
+    fn takeRaw(self: *KernelReportSummary, raw: []const u8, src: anytype) !bool {
+        const marker = "\"source\":{\"inside\":\"kernel_ring\"},\"is\":\"report\",\"kind\":\"";
+        const pos = std.mem.indexOf(u8, raw, marker) orelse return false;
+        const after_kind = raw[pos + marker.len ..];
+        const kind_end = std.mem.indexOfScalar(u8, after_kind, '"') orelse return false;
+        const kind = after_kind[0..kind_end];
+        const ki = kindIndex(kind) orelse return false;
+
+        // Fast-path `"op":"..."`, falling back to parsed fields if formatted unusually.
+        const op_val: ?[]const u8 = blk: {
+            const op_key = "\"op\":\"";
+            if (std.mem.indexOf(u8, after_kind[kind_end..], op_key)) |op_at| {
+                const rest = after_kind[kind_end + op_at + op_key.len ..];
+                if (std.mem.indexOfScalar(u8, rest, '"')) |end| break :blk rest[0..end];
+            }
+            const parsed = try src.parseRaw(raw);
+            break :blk strField(parsed.object, "op");
+        };
+
+        self.total += 1;
+        self.by_kind[ki] += 1;
+        if (op_val) |op| {
+            if (opIndex(op)) |oi| self.by_op[oi] += 1 else self.other_op += 1;
+        } else {
+            self.other_op += 1;
+        }
+        return true;
+    }
+
+    fn writeMd(self: *const KernelReportSummary, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.total == 0) return;
+        try w.print("- `kernel_ring` {d} {s} (", .{ self.total, if (self.total == 1) "report" else "reports" });
+        var first_kind = true;
+        for (kinds, 0..) |k, i| {
+            if (self.by_kind[i] == 0) continue;
+            if (!first_kind) try w.writeAll(", ");
+            first_kind = false;
+            try w.print("`{s}`: {d}", .{ k, self.by_kind[i] });
+        }
+        // Sort non-zero ops descending by count (ties keep canonical order).
+        const Pair = struct { name: []const u8, count: u64 };
+        var ranked: [ops.len + 1]Pair = undefined;
+        var n: usize = 0;
+        for (ops, 0..) |name, i| {
+            if (self.by_op[i] > 0) {
+                ranked[n] = .{ .name = name, .count = self.by_op[i] };
+                n += 1;
+            }
+        }
+        if (self.other_op > 0) {
+            ranked[n] = .{ .name = "other", .count = self.other_op };
+            n += 1;
+        }
+        var a: usize = 1;
+        while (a < n) : (a += 1) {
+            const cur = ranked[a];
+            var b = a;
+            while (b > 0 and ranked[b - 1].count < cur.count) : (b -= 1) ranked[b] = ranked[b - 1];
+            ranked[b] = cur;
+        }
+        if (n > 0) {
+            try w.writeAll("; ");
+            for (ranked[0..n], 0..) |pair, idx| {
+                if (idx > 0) try w.writeAll(", ");
+                try w.print("`{s}`: {d}", .{ pair.name, pair.count });
+            }
+        }
+        try w.writeAll("; export with `--include-record`, JSONL, or bundle for every line)\n");
+    }
+};
+
+/// Writes Markdown `## Reports (unverified)`: summarizes high-volume `kernel_ring` tracepoint
+/// reports by exact kind/op count while printing every other report verbatim.
+fn writeMdReports(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: anytype) !void {
+    var any_other = false;
+    var kernel: KernelReportSummary = .{};
+    if (src.summary().has(.reports)) {
+        src.rewind(.reports);
+        while (try src.nextRaw()) |raw| {
+            if (try kernel.takeRaw(raw, src)) continue;
+            if (!try writeFactMdRaw(w, scratch_buf, raw)) try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
+            any_other = true;
+        }
+    }
+    try kernel.writeMd(w);
+    if (!any_other and kernel.total == 0) try w.writeAll("None.\n");
+}
+
 /// The receipt as Markdown.
 pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
     var src = try BucketSource.build(arena, r.lines);
@@ -1363,7 +1477,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Ravine has not checked them.\n\n");
-    try writeMdFacts(w, &scratch_buf, src, .reports);
+    try writeMdReports(w, &scratch_buf, src);
 
     if (include_diffs) {
         // The file changes' lines, as one JSON array.
@@ -3090,4 +3204,33 @@ test "a connection nobody refused is no refusal and no host reached: the host di
             try std.testing.expect(std.mem.indexOf(u8, jsonl, case.why) != null);
         }
     }
+}
+
+test "Markdown summarizes high-volume kernel_ring reports by exact counts while keeping other reports verbatim and JSONL lossless" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"inside":"kernel_ring"},"is":"report","kind":"file","op":"write","pid":10}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:01.000000000Z","computer":"c1","source":{"inside":"kernel_ring"},"is":"report","kind":"file","op":"write","pid":10}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:00:02.000000000Z","computer":"c1","source":{"inside":"kernel_ring"},"is":"report","kind":"process","op":"exec","pid":11}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:00:03.000000000Z","computer":"c1","source":{"inside":"probe"},"is":"report","kind":"report","text":"custom-probe-note"}
+        \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:00:04.000000000Z","computer":"c1","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"parent":null,"taken":true}
+        \\
+    ;
+    const lines = try parseLines(arena, text);
+    const r: Receipt = .{ .id = 1, .computer = "main", .from_checkpoint = null, .to_checkpoint = 1, .from_time = null, .to_time = "2026-11-28T10:00:04.000000000Z", .from_time_ns = null, .to_time_ns = 0, .lines = lines };
+    const md = try render(arena, &r, .markdown, false, false);
+    const reports_at = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    const reports = md[reports_at..];
+    try std.testing.expect(std.mem.indexOf(u8, reports, "custom-probe-note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reports, "`kernel_ring` 3 reports (`file`: 2, `process`: 1; `write`: 2, `exec`: 1;") != null);
+    // Individual kernel_ring JSON lines do not flood summary Markdown.
+    try std.testing.expect(std.mem.indexOf(u8, reports, "\"pid\":10") == null);
+    // Full export (Markdown with include_record, and JSONL) keeps every single line verbatim.
+    const full_md = try render(arena, &r, .markdown, true, true);
+    try std.testing.expect(std.mem.indexOf(u8, full_md, "\"pid\":10") != null);
+    const jsonl = try render(arena, &r, .jsonl, true, true);
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"pid\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"pid\":11") != null);
 }

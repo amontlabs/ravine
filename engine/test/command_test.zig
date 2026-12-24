@@ -3619,7 +3619,7 @@ fn answerNested(call: *const api.ReadCall, out: *api.ReplyBody) bool {
                 const lines = &out.read.record_opinions.lines;
                 lines.len = @intCast(nest(&lines.bytes, "{\"classifier\":\"c\",\"opinion\":{\"a\":", "}}\n"));
             },
-            .head, .verify => return false,
+            .head, .verify, .browse => return false,
         },
         .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .receipts => return false,
     }
@@ -7265,6 +7265,7 @@ test "checkpoints diff says what the record is missing of its files, in its text
 const OneRunning = struct {
     tmp: support.TmpDir,
     mock: drivers.MockDriver = .{},
+    export_text_max: usize = 64 << 20,
     r: *support.Running = undefined,
 
     fn start(self: *OneRunning, name: []const u8) !void {
@@ -7280,7 +7281,13 @@ const OneRunning = struct {
     }
 
     fn run(self: *OneRunning) !*support.Running {
-        return support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+        return support.Running.start(gpa, .{
+            .data = self.tmp.path(),
+            .driver = self.mock.driver(),
+            .clock_interval_ms = 3_600_000,
+            .export_text_max = self.export_text_max,
+            .ops = &support.no_flush_sys,
+        });
     }
 
     /// Stops the engine, writes the lines `write` gives into the record of `api`, and starts it.
@@ -7565,6 +7572,7 @@ test "an export too large to print is refused with the flag that writes it" {
     var e: OneRunning = undefined;
     try e.start("cmd-export-large");
     defer e.stop();
+    e.export_text_max = 4 << 20;
     const data = e.tmp.path();
     try e.withRecord(writeFiles20000);
     {

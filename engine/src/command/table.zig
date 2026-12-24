@@ -1102,7 +1102,9 @@ pub const Exit = enum(u8) {
 /// The reads the command has no action for, each for its reason.
 /// `ports_preview_key`: the key lets whoever holds it go out as the computer, with its secrets. It
 /// is for the window that shows the preview, and a terminal's text is kept, copied and piped.
-const not_said = [_][]const u8{"ports_preview_key"};
+/// `record_browse`: newest-first disk paging and substring search for the Mac app's Record view;
+/// the command already exposes the full record through `ravine record query` for ordinary tools.
+const not_said = [_][]const u8{ "ports_preview_key", "record_browse" };
 
 /// Which half of the protocol an action's call is in: a mutating call, a read, or an engine
 /// control/stream message of its own (`engine follow`, `engine stop`).

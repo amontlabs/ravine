@@ -344,6 +344,33 @@ public final class LiveRavineClient: RavineClientProtocol {
         try result.get()
     }
 
+    public func recordBrowse(_ query: RecordBrowseQuery) throws(RavineError) -> RecordBrowsePage {
+        let computer = query.computer ?? 0
+        let since = optI64(query.sinceNs)
+        let until = optI64(query.untilNs)
+        let kinds = RavineOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
+        let filter = query.filter.rawCode
+        let limit = RavineOptU32(present: query.limit != nil, value: query.limit ?? 0)
+        let afterSeq = RavineOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
+        let beforeSeq = RavineOptU64(present: query.beforeSeq != nil, value: query.beforeSeq ?? 0)
+        var nextBefore = RavineOptU64(present: false, value: 0)
+        var totalLines: UInt64 = 0
+        var reportCount: UInt64 = 0
+        let data = try read { rawHandle, outBuf in
+            withRavineStr(query.search ?? "") { searchStr in
+                ravine_record_browse(
+                    rawHandle, computer, since, until, kinds, filter, limit, afterSeq, beforeSeq,
+                    searchStr, outBuf, &nextBefore, &totalLines, &reportCount)
+            }
+        }
+        let entries = RecordLine.decodeEntries(data, after: query.afterSeq)
+        return RecordBrowsePage(
+            entries: entries,
+            nextBeforeSeq: nextBefore.present ? nextBefore.value : nil,
+            totalLines: totalLines,
+            reportCount: reportCount)
+    }
+
     public func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try readDecoded(RecordHead.self) { ravine_record_head($0, computer ?? 0, $1) } }
     public func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try readDecoded(RecordVerify.self) { ravine_record_verify($0, computer ?? 0, $1) } }
     public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {

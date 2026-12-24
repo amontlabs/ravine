@@ -80,6 +80,56 @@ public struct RecordQuery: Hashable, Sendable {
     }
 }
 
+/// Newest-first disk paging and substring search over a record (`ravine_record_browse`).
+public struct RecordBrowseQuery: Hashable, Sendable {
+    public var computer: UInt64?
+    public var sinceNs: Int64?
+    public var untilNs: Int64?
+    public var kinds: Set<RecordQueryKind>?
+    public var filter: RecordFilter
+    public var limit: UInt32?
+    public var afterSeq: UInt64?
+    public var beforeSeq: UInt64?
+    public var search: String?
+
+    public init(
+        computer: UInt64?, sinceNs: Int64? = nil, untilNs: Int64? = nil,
+        kinds: Set<RecordQueryKind>? = nil, filter: RecordFilter = .all,
+        limit: UInt32? = nil, afterSeq: UInt64? = nil, beforeSeq: UInt64? = nil,
+        search: String? = nil
+    ) {
+        self.computer = computer
+        self.sinceNs = sinceNs
+        self.untilNs = untilNs
+        self.kinds = kinds
+        self.filter = filter
+        self.limit = limit
+        self.afterSeq = afterSeq
+        self.beforeSeq = beforeSeq
+        self.search = search
+    }
+
+    var kindBits: UInt64? {
+        kinds.map { $0.reduce(0) { $0 | $1.bit } }
+    }
+}
+
+/// One page returned by `recordBrowse`, with matching lines ascending by `seq`, cursor to fetch
+/// older lines, and exact on-disk totals for the scope.
+public struct RecordBrowsePage: Equatable, Sendable {
+    public let entries: [RecordEntry]
+    public let nextBeforeSeq: UInt64?
+    public let totalLines: UInt64
+    public let reportCount: UInt64
+
+    public init(entries: [RecordEntry], nextBeforeSeq: UInt64?, totalLines: UInt64, reportCount: UInt64) {
+        self.entries = entries
+        self.nextBeforeSeq = nextBeforeSeq
+        self.totalLines = totalLines
+        self.reportCount = reportCount
+    }
+}
+
 /// The kind a record line names: an engine event, a kind Ravine's own sources write (the
 /// recorder, the disk tap, the boundary), or a kind this build does not know, kept as written.
 /// The named kinds are those of the engine's `api.StoredKind` (`engine/src/protocol/api.zig`),

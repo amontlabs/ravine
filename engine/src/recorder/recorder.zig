@@ -632,6 +632,9 @@ pub const Scope = struct {
     /// Times the room for one more block could not be made after a line: the next lines go on in
     /// the last block, past `block_size`, and the segment is not closed until there is room.
     blocks_unreserved: u64 = 0,
+    /// Lines in this scope written as reports (`is_report`), maintained across appends, recovery,
+    /// and rollback so callers can show exact report counts without reading the whole record.
+    report_count: u64 = 0,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -755,6 +758,7 @@ pub const Scope = struct {
         size: u64 = 0,
         blocks_len: usize = 0,
         last_block: ?Block = null,
+        report_count: u64 = 0,
     };
 
     /// Notes that every line written is durable.
@@ -769,6 +773,7 @@ pub const Scope = struct {
             .size = self.size,
             .blocks_len = self.blocks.items.len,
             .last_block = self.blocks.getLastOrNull(),
+            .report_count = self.report_count,
         };
     }
 
@@ -788,6 +793,7 @@ pub const Scope = struct {
         self.size = m.size;
         self.blocks.shrinkRetainingCapacity(m.blocks_len);
         if (m.last_block) |b| self.blocks.items[m.blocks_len - 1] = b;
+        self.report_count = m.report_count;
         self.dirty = m.next_seq - 1 > if (self.head_file) |h| h.seq else 0;
         self.cut_due = true;
         self.cutTail() catch |err| switch (err) {
@@ -1504,6 +1510,7 @@ pub const Scope = struct {
     /// follows that block's last line in the same segment and the block is not full, or else
     /// first in a block of its own. Room for one block more is made before.
     fn noteLine(self: *Scope, line: *const Line, prev: [32]u8) void {
+        if (line.is_report) self.report_count += 1;
         const frame_len = segment.frame_header_size + @as(u64, line.at.len);
         const kinds = kindBit(line.kind);
         const sections = sectionBit(line.section);
@@ -1718,6 +1725,106 @@ pub const Scope = struct {
         const from = if (q.after_seq) |a| std.math.add(u64, a, 1) catch return pager.page else 1;
         try self.walkWith(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q) }, null, cache, &pager, Pager.take);
         return pager.page;
+    }
+
+    /// Reads matching lines newest-first from disk, stopping at `limit`, `byte_budget`, or
+    /// `block_budget` verified blocks, and appends them to `out` in ascending `seq` order.
+    pub fn browse(self: *const Scope, gpa: std.mem.Allocator, q: BrowseQuery, out: *std.ArrayList(u8)) QueryError!BrowsePage {
+        return self.browseCached(gpa, q, null, out);
+    }
+
+    /// `browse`, optionally reusing a caller-owned `BlockCache`.
+    pub fn browseCached(self: *const Scope, gpa: std.mem.Allocator, q: BrowseQuery, cache_opt: ?*BlockCache, out: *std.ArrayList(u8)) QueryError!BrowsePage {
+        var page: BrowsePage = .{
+            .total_lines = self.next_seq - 1,
+            .report_count = self.report_count,
+        };
+        if (q.limit) |lim| if (lim == 0) return page;
+        const blocks = self.blocks.items;
+        if (blocks.len == 0 or self.next_seq <= 1) return page;
+        const lo_seq: u64 = if (q.after_seq) |a| std.math.add(u64, a, 1) catch return page else 1;
+        const hi_seq: u64 = @min(q.before_seq orelse self.next_seq, self.next_seq);
+        if (lo_seq >= hi_seq) return page;
+
+        const filter: Filter = .{
+            .since_ns = q.since_ns,
+            .until_ns = q.until_ns,
+            .kinds = kindsOf(.{ .kinds = q.kinds, .is = q.is }),
+        };
+        const needle = q.search orelse "";
+
+        const Picked = struct { off: usize, len: usize, seq: u64, clean_json: bool };
+        var picked: std.ArrayList(Picked) = .empty;
+        defer picked.deinit(gpa);
+        var picked_bytes: std.ArrayList(u8) = .empty;
+        defer picked_bytes.deinit(gpa);
+
+        var own_cache: BlockCache = .{};
+        defer own_cache.deinit(gpa);
+        const cache = cache_opt orelse &own_cache;
+        var own_seg_fd: SegmentFd = .{};
+        defer own_seg_fd.close();
+
+        var used: usize = 0;
+        var blocks_scanned: usize = 0;
+        var bi = self.blockOf(hi_seq - 1);
+        outer: while (true) {
+            const b = &blocks[bi];
+            if (b.seq + b.lines <= lo_seq) break;
+            if (filter.mayHold(b)) {
+                const lines = try self.readBlock(gpa, &own_seg_fd, cache, b, self.hashAfter(bi));
+                var j = lines.len;
+                while (j > 0) {
+                    j -= 1;
+                    const line = &lines[j];
+                    if (line.at.seq >= hi_seq) continue;
+                    if (line.at.seq < lo_seq) break :outer;
+                    if (!filter.lets(line)) continue;
+                    if (needle.len > 0 and !containsAsciiIgnoreCase(line.bytes, needle)) continue;
+                    const full = if (q.limit) |lim| picked.items.len >= lim else false;
+                    const over = if (q.byte_budget) |budget| used + line.bytes.len + 1 > budget else false;
+                    if (full or over) {
+                        if (picked.items.len == 0 and over) {
+                            page.oversized = true;
+                            page.next_before_seq = line.at.seq;
+                        } else if (picked.items.len > 0) {
+                            page.next_before_seq = picked.items[picked.items.len - 1].seq;
+                        }
+                        break :outer;
+                    }
+                    const off = picked_bytes.items.len;
+                    try picked_bytes.appendSlice(gpa, line.bytes);
+                    try picked.append(gpa, .{
+                        .off = off,
+                        .len = line.bytes.len,
+                        .seq = line.at.seq,
+                        .clean_json = line.clean_json,
+                    });
+                    used += line.bytes.len + 1;
+                }
+                blocks_scanned += 1;
+            }
+            if (bi == 0 or b.seq <= lo_seq) break;
+            if (q.block_budget > 0 and blocks_scanned >= q.block_budget) {
+                page.next_before_seq = b.seq;
+                break;
+            }
+            bi -= 1;
+        }
+
+        if (picked.items.len > 0) {
+            try out.ensureUnusedCapacity(gpa, used);
+            var k = picked.items.len;
+            while (k > 0) {
+                k -= 1;
+                const p = picked.items[k];
+                out.appendSliceAssumeCapacity(picked_bytes.items[p.off .. p.off + p.len]);
+                out.appendAssumeCapacity('\n');
+                if (!p.clean_json) page.all_clean_json = false;
+            }
+            page.lines = picked.items.len;
+        }
+        return page;
     }
 
     /// `verify` of the scope's files, against what this writer knows of them: they must end at the
@@ -2214,6 +2321,61 @@ pub const Page = struct {
     /// JSON validator (no escapes, unique keys, depth <= 2, valid envelope & checkpoint).
     all_clean_json: bool = true,
 };
+
+pub const BrowseQuery = struct {
+    since_ns: ?i64 = null,
+    until_ns: ?i64 = null,
+    kinds: ?u64 = null,
+    is: ?Is = null,
+    limit: ?u32 = null,
+    /// Exclusive lower bound: only lines with `seq > after_seq`.
+    after_seq: ?u64 = null,
+    /// Exclusive upper bound: only lines with `seq < before_seq` (null = from the newest line).
+    before_seq: ?u64 = null,
+    /// Case-insensitive ASCII substring matched against each stored line's bytes.
+    search: ?[]const u8 = null,
+    /// Maximum bytes of lines (including trailing newlines) to return in one page.
+    byte_budget: ?usize = null,
+    /// Maximum blocks read from disk per call (0 = unlimited). Keeps rare searches from stalling
+    /// the single-threaded engine loop while guaranteeing strictly decreasing `next_before_seq`.
+    block_budget: usize = 64,
+};
+
+pub const BrowsePage = struct {
+    lines: u64 = 0,
+    /// Pass as `before_seq` on the next call to continue scanning older lines; null at start of span.
+    next_before_seq: ?u64 = null,
+    /// Total lines currently stored in this scope (`next_seq - 1`).
+    total_lines: u64 = 0,
+    /// Total report lines (`is_report`) currently stored in this scope.
+    report_count: u64 = 0,
+    /// True when a single matching line exceeded `byte_budget` with no earlier line emitted.
+    oversized: bool = false,
+    all_clean_json: bool = true,
+};
+
+/// Case-insensitive ASCII substring search (non-ASCII bytes compare verbatim).
+pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const first_lo = std.ascii.toLower(needle[0]);
+    const first_hi = std.ascii.toUpper(needle[0]);
+    var i: usize = 0;
+    const end = haystack.len - needle.len + 1;
+    while (i < end) : (i += 1) {
+        const b = haystack[i];
+        if (b != first_lo and b != first_hi) continue;
+        var matched = true;
+        for (needle[1..], 1..) |nb, k| {
+            if (std.ascii.toLower(haystack[i + k]) != std.ascii.toLower(nb)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
 
 pub const QueryError = ReadError || error{ Damaged, VersionUnsupported };
 
@@ -5036,4 +5198,112 @@ test "planted: a kind the relay starts writing that the record does not know is 
     try testing.expectEqual(@as(usize, 2), missed.len);
     try testing.expectEqualStrings("tunnel_opened", missed[0]);
     try testing.expectEqualStrings("reply_delayed", missed[1]);
+}
+
+test "browse pages newest-first across blocks, skips non-matching blocks, searches case-insensitively, and tracks exact report_count" {
+    const gpa = testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+
+    var scope = try Scope.openWithSys(gpa, &ops, "/browse", 1);
+    defer scope.close();
+    scope.segment_size_max = 128 * 1024;
+
+    const TextFields = struct {
+        label: []const u8,
+        pub fn writeFields(self: @This(), jw: *json.Stringify) json.Error!void {
+            try jw.objectField("text");
+            try jw.write(self.label);
+        }
+    };
+
+    // Write 180 lines across multiple 64 KiB blocks: mix of facts and reports, with a rare needle early on.
+    var expected_facts: usize = 0;
+    var expected_reports: usize = 0;
+    const pad: [600]u8 = @splat('x');
+    var buf: [700]u8 = undefined;
+    for (1..181) |i| {
+        const is_rep = (i % 4 != 0);
+        const label = if (i == 12)
+            try std.fmt.bufPrint(&buf, "RareNeedle-Alpha-{s}", .{pad[0..]})
+        else if (i == 140)
+            try std.fmt.bufPrint(&buf, "rareneedle-beta-{s}", .{pad[0..]})
+        else
+            try std.fmt.bufPrint(&buf, "line-{d}-{s}", .{ i, pad[0..] });
+        const src: Source = if (is_rep) .{ .inside_report = .kernel_ring } else .{ .outside_fact = .disk_tap };
+        const kind = if (is_rep) "file" else "file_change";
+        try scope.append(@intCast(1_000_000 + i), kind, src, TextFields{ .label = label });
+        if (is_rep) expected_reports += 1 else expected_facts += 1;
+    }
+    try scope.commit();
+    try testing.expect(scope.blocks.items.len >= 3);
+    try testing.expectEqual(@as(u64, expected_reports), scope.report_count);
+
+    // Reopen and verify report_count survives recovery identically.
+    scope.close();
+    scope = try Scope.openWithSys(gpa, &ops, "/browse", 1);
+    try testing.expectEqual(@as(u64, expected_reports), scope.report_count);
+
+    // Limit 0 returns exact counts with 0 lines.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const meta = try scope.browse(gpa, .{ .limit = 0 }, &out);
+    try testing.expectEqual(@as(u64, 0), meta.lines);
+    try testing.expectEqual(@as(u64, 180), meta.total_lines);
+    try testing.expectEqual(@as(u64, expected_reports), meta.report_count);
+    try testing.expectEqual(@as(?u64, null), meta.next_before_seq);
+
+    // Page backward over facts only (limit 15) and confirm every fact is visited once in order.
+    var seen_facts: std.ArrayList(u64) = .empty;
+    defer seen_facts.deinit(gpa);
+    var cursor: ?u64 = null;
+    while (true) {
+        out.clearRetainingCapacity();
+        const p = try scope.browse(gpa, .{ .is = .fact, .limit = 15, .before_seq = cursor }, &out);
+        var it = std.mem.splitScalar(u8, out.items, '\n');
+        var prev_seq: u64 = 0;
+        while (it.next()) |raw| {
+            if (raw.len == 0) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+            defer parsed.deinit();
+            const seq: u64 = @intCast(parsed.value.object.get("seq").?.integer);
+            try testing.expect(seq > prev_seq);
+            prev_seq = seq;
+            try seen_facts.append(gpa, seq);
+        }
+        const next = p.next_before_seq orelse break;
+        if (cursor) |c| try testing.expect(next < c);
+        cursor = next;
+    }
+    try testing.expectEqual(expected_facts, seen_facts.items.len);
+
+    // Case-insensitive search with block_budget = 1 forces multi-hop scan and finds both needles.
+    var found_seqs: std.ArrayList(u64) = .empty;
+    defer found_seqs.deinit(gpa);
+    cursor = null;
+    var hops: usize = 0;
+    while (true) {
+        out.clearRetainingCapacity();
+        const p = try scope.browse(gpa, .{ .search = "RARENEEDLE", .limit = 10, .before_seq = cursor, .block_budget = 1 }, &out);
+        hops += 1;
+        var it = std.mem.splitScalar(u8, out.items, '\n');
+        while (it.next()) |raw| {
+            if (raw.len == 0) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+            defer parsed.deinit();
+            try found_seqs.append(gpa, @intCast(parsed.value.object.get("seq").?.integer));
+        }
+        const next = p.next_before_seq orelse break;
+        if (cursor) |c| try testing.expect(next < c);
+        cursor = next;
+    }
+    try testing.expect(hops >= 2);
+    try testing.expectEqualSlices(u64, &.{ 140, 12 }, found_seqs.items);
+
+    // Bounded window [after_seq=10, before_seq=20] finds only seq 12.
+    out.clearRetainingCapacity();
+    const bounded = try scope.browse(gpa, .{ .after_seq = 10, .before_seq = 20, .search = "alpha" }, &out);
+    try testing.expectEqual(@as(u64, 1), bounded.lines);
+    try testing.expectEqual(@as(?u64, null), bounded.next_before_seq);
 }

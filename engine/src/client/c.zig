@@ -1810,6 +1810,60 @@ pub export fn ravine_record_query_pages(h: RavineClient, computer: u64, since_ns
     return ok();
 }
 
+pub export fn ravine_record_browse(
+    h: RavineClient,
+    computer: u64,
+    since_ns: RavineOptI64,
+    until_ns: RavineOptI64,
+    kinds: RavineOptU64,
+    is: i32,
+    limit: RavineOptU32,
+    after_seq: RavineOptU64,
+    before_seq: RavineOptU64,
+    search: RavineStr,
+    out_jsonl: ?*RavineBuf,
+    out_next_before_seq: ?*RavineOptU64,
+    out_total_lines: ?*u64,
+    out_report_count: ?*u64,
+) RavineStatus {
+    const o = out_jsonl orelse return invalidArg("out_jsonl is NULL");
+    o.* = empty_buf;
+    if (out_next_before_seq) |p| p.* = .{ .present = false, .value = 0 };
+    if (out_total_lines) |p| p.* = 0;
+    if (out_report_count) |p| p.* = 0;
+    var st: RavineStatus = undefined;
+    const call = Call.begin(h, &st) orelse return st;
+    defer call.end();
+    const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
+    const search_slice = strOf(search) orelse return invalidArg("search is NULL with non-zero length");
+    const search_opt: ?api.RecordSearchText = if (search_slice.len > 0)
+        api.RecordSearchText.init(search_slice) catch return refused(.invalid_input)
+    else
+        null;
+    const query: api.RecordBrowse = .{
+        .computer = recordOf(computer),
+        .since_ns = optI64(since_ns),
+        .until_ns = optI64(until_ns),
+        .kinds = if (kinds.present) kinds.value else null,
+        .is = which,
+        .limit = if (limit.present) limit.value else null,
+        .after_seq = if (after_seq.present) after_seq.value else null,
+        .before_seq = if (before_seq.present) before_seq.value else null,
+        .search = search_opt,
+    };
+    const reply = call.client.reads.readActionReplyBorrowed(.record, .browse, &query) catch |err| return fromError(err);
+    const page = switch (client_mod.replyAs(.record_browse, reply)) {
+        .answer => |p| p,
+        .refused => |code| return refused(code),
+        .other => return fromError(error.ProtocolViolation),
+    };
+    const copied = g.gpa.dupe(u8, page.lines.slice()) catch return noMemory();
+    if (out_next_before_seq) |p| p.* = if (page.next_before_seq) |n| .{ .present = true, .value = n } else .{ .present = false, .value = 0 };
+    if (out_total_lines) |p| p.* = page.total_lines;
+    if (out_report_count) |p| p.* = page.report_count;
+    return handOutOwned(o, copied);
+}
+
 pub export fn ravine_record_head(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     return readActionJson(h, out, .record, .head, &.{ .computer = recordOf(computer) });
 }

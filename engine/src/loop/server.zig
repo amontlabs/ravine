@@ -2004,6 +2004,10 @@ pub const Engine = struct {
                     if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
                     return self.recordQuery(&q);
                 },
+                .browse => |q| {
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.recordBrowse(&q);
+                },
                 .head => |h| {
                     const scope = if (h.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
                         if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
@@ -2657,6 +2661,69 @@ pub const Engine = struct {
                         error.TooLong => return self.refuse(.source_full),
                     },
                     .next_seq = page.next_seq,
+                },
+            },
+        };
+        return .reply;
+    }
+
+    fn recordBrowse(self: *Engine, q: *const api.RecordBrowse) RecordError!Answered {
+        const scope = if (q.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
+            if (indexOf(&self.rt.store.state.computers, id) == null) return self.refuse(.unknown_computer);
+            self.reply.* = .{ .read = .{ .record_browse = .{ .lines = .{}, .next_before_seq = null, .total_lines = 0, .report_count = 0 } } };
+            return .reply;
+        } else &self.rt.recording.engine_scope;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        const search: ?[]const u8 = if (q.search) |*s| blk: {
+            const slice = s.checkedSlice() orelse return self.refuse(.invalid_input);
+            break :blk if (slice.len > 0) slice else null;
+        } else null;
+        var page = try scope.browseCached(self.gpa, .{
+            .since_ns = q.since_ns,
+            .until_ns = q.until_ns,
+            .kinds = q.kinds,
+            .is = switch (q.is) {
+                .all => null,
+                .fact => .fact,
+                .report => .report,
+            },
+            .limit = q.limit,
+            .after_seq = q.after_seq,
+            .before_seq = q.before_seq,
+            .search = search,
+            .byte_budget = api.RecordText.capacity,
+        }, &self.block_cache, &out);
+        try self.handOut(&out);
+        var slice: []const u8 = out.items;
+        if (slice.len > api.RecordText.capacity) {
+            // `handOut` expanded a computer name past the frame budget: drop complete oldest lines
+            // from the front so the newest lines stay contiguous and set `next_before_seq` to the
+            // first kept line's seq so the next page resumes immediately before it.
+            const excess = slice.len - api.RecordText.capacity;
+            const nl = std.mem.indexOfScalarPos(u8, slice, excess - 1, '\n') orelse return self.refuse(.source_full);
+            if (nl + 1 >= slice.len) return self.refuse(.source_full);
+            slice = slice[nl + 1 ..];
+            const first_end = std.mem.indexOfScalar(u8, slice, '\n') orelse slice.len;
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const parsed = try receipts.parseLines(arena.allocator(), slice[0..first_end]);
+            if (parsed.len == 0) return self.refuse(.log_damaged);
+            page.next_before_seq = parsed[0].seq;
+        }
+        if (slice.len > 0 and !(page.all_clean_json and self.clearOfSecrets(slice))) {
+            if (try self.textLeaks(slice)) return self.refuse(.not_allowed);
+        }
+        if (page.oversized) return self.refuse(.source_full);
+        self.reply.* = .{
+            .read = .{
+                .record_browse = .{
+                    .lines = api.RecordText.init(slice) catch |err| switch (err) {
+                        error.TooLong => return self.refuse(.source_full),
+                    },
+                    .next_before_seq = page.next_before_seq,
+                    .total_lines = page.total_lines,
+                    .report_count = page.report_count,
                 },
             },
         };
@@ -7067,7 +7134,9 @@ test "the receipt of a computer's first boot is handed back whole as text, past 
     defer gpa.destroy(e.read_request);
     defer for (&e.conns) |*c| e.closeConn(c);
     try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
-    try writeBoot(e, 1, 12_000, 2_500);
+    // Markdown summarizes `kernel_ring` reports cleanly, so 18,000 reports + 3,000 facts ensures
+    // the full `--include-record --include-diffs` export still exceeds the 4 MiB connection queue.
+    try writeBoot(e, 1, 18_000, 3_000);
     try host.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("booted") } } });
 
     var fds: [2]sys.Fd = undefined;
@@ -7119,6 +7188,72 @@ test "the receipt of a computer's first boot is handed back whole as text, past 
     try api.decodeAll(api.ReplyBody, refused[api.header_size..], reply);
     try std.testing.expectEqual(api.ErrorCode.source_full, reply.read.refused);
     try std.testing.expect(c.live());
+}
+
+test "record.browse pages newest-first, searches case-insensitively, reports exact report_count, and refuses secret leaks" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try writeBoot(e, 1, 15, 6);
+    const scope = try e.rt.recording.scopeFor(1);
+    try scope.append(1_800_000_000_000_000_100, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = "host=\"Special-Host.Example\";bytes_out=12;bytes_in=34" });
+    try scope.commit();
+
+    // Limit 0 returns exact totals with 0 lines.
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .all,
+        .limit = 0,
+        .after_seq = null,
+        .before_seq = null,
+        .search = null,
+    } } }, api.version));
+    try std.testing.expectEqual(@as(usize, 0), e.reply.read.record_browse.lines.slice().len);
+    try std.testing.expectEqual(@as(u64, 15), e.reply.read.record_browse.report_count);
+    try std.testing.expect(e.reply.read.record_browse.total_lines >= 22);
+
+    // Search finds the host case-insensitively across facts.
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 10,
+        .after_seq = null,
+        .before_seq = null,
+        .search = try api.RecordSearchText.init("special-host"),
+    } } }, api.version));
+    try std.testing.expect(std.mem.indexOf(u8, e.reply.read.record_browse.lines.slice(), "Special-Host.Example") != null);
+    try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_browse.next_before_seq);
+
+    // Facts-only paging skips all 15 kernel_ring reports.
+    try expectReply(try e.answerFor(&.{ .record = .{ .browse = .{
+        .computer = @fromBackingInt(1),
+        .since_ns = null,
+        .until_ns = null,
+        .kinds = null,
+        .is = .fact,
+        .limit = 3,
+        .after_seq = null,
+        .before_seq = null,
+        .search = null,
+    } } }, api.version));
+    try std.testing.expect(std.mem.indexOf(u8, e.reply.read.record_browse.lines.slice(), "\"is\":\"report\"") == null);
+    try std.testing.expect(e.reply.read.record_browse.next_before_seq != null);
 }
 
 test "a half-close during a frame drains replies owed for earlier requests" {

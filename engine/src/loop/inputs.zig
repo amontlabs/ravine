@@ -280,6 +280,8 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         .panel_id => false,
         // The key of a preview is the driver's, and in no input.
         .preview_key => false,
+        // A record search string is only on a read query and never enters the state.
+        .record_search => false,
     };
 }
 

@@ -498,6 +498,16 @@ typedef void (*RavineRecordPageFn)(const char *lines, size_t len, void *ctx);
 RavineStatus ravine_record_query_pages(RavineClient client, uint64_t computer, RavineOptI64 since_ns, RavineOptI64 until_ns,
                                    RavineOptU64 kinds, int32_t is, RavineOptU32 limit, RavineOptU64 after_seq,
                                    RavineRecordPageFn on_page, void *ctx);
+/* Newest-first disk paging and case-insensitive substring search over a record (protocol v10).
+ * Reads at most one page (bounded by limit, frame bytes, and block scan budget), writing matching
+ * lines ascending by seq into out_jsonl. When more older lines or unscanned blocks remain in the
+ * window, out_next_before_seq is present with a strictly smaller cursor to pass as before_seq on
+ * the next call. out_total_lines and out_report_count receive exact on-disk counts for the scope
+ * (limit 0 returns those counts with no disk scan). Any optional out pointer may be NULL. */
+RavineStatus ravine_record_browse(RavineClient client, uint64_t computer, RavineOptI64 since_ns, RavineOptI64 until_ns,
+                                  RavineOptU64 kinds, int32_t is, RavineOptU32 limit, RavineOptU64 after_seq,
+                                  RavineOptU64 before_seq, RavineStr search, RavineBuf *out_jsonl,
+                                  RavineOptU64 *out_next_before_seq, uint64_t *out_total_lines, uint64_t *out_report_count);
 RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Whether a line of kind "disk_gap" with this reason says that changes of the disk may be missing,
  * as the engine, its receipts and the command read it. It is false for "written_back", the log a

@@ -82,6 +82,7 @@ import Testing
         ("ravine_ports_revoke", { _ = try $0.portsRevoke(computer: 1, first: 3000, last: 3010) }),
         ("ravine_record_query", { _ = try $0.recordQuery(RecordQuery(computer: 1, kinds: [.gap], filter: .facts, limit: 5)) }),
         ("ravine_record_query_pages", { try $0.recordEntries(RecordQuery(computer: 1, limit: 5)) { _ in } }),
+        ("ravine_record_browse", { _ = try $0.recordBrowse(RecordBrowseQuery(computer: 1, filter: .facts, limit: 5, search: "needle")) }),
         ("ravine_record_head", { _ = try $0.recordHead(computer: 1) }),
         ("ravine_record_verify", { _ = try $0.recordVerify(computer: 1) }),
         ("ravine_record_opinions", { _ = try $0.recordOpinions(computer: 1, limit: 5, afterLine: nil) }),
@@ -147,7 +148,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 52)
+            #expect(FFI.everyCall.count == 53)
             FFI.stopClean()
         }
 
