@@ -1,6 +1,7 @@
 // Ravine Optical Hardware v4 design constants (pre-blended sRGB -> linear ui.Color, geometry, copy).
 
-/// Colors, sizes and motion from `design/tokens.json`. Lengths are in points.
+/// Colors, sizes and motion. Lengths are in points. Nothing generates this file: change a value here and in
+/// `app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift` together.
 ///
 /// Every color is opaque. Blood blends alpha in linear light, which renders a translucent token
 /// lighter than the browser and AppKit do, so each one is already blended in encoded sRGB over the
@@ -8,7 +9,6 @@
 namespace ravine.theme
 
 /// The colors of one appearance, as linear-light `ui.Color` values.
-@derive(Copy)
 pub struct Palette {
     pub stage: ui.Color
     pub stage_ink: ui.Color
@@ -154,8 +154,45 @@ pub const LIGHT: Palette = Palette {
     lip_on_e2: ui.Color { r: 0.7681513, g: 0.7681513, b: 0.76052463, a: 1.0 }, // #e3e3e2: #111318 at 0.1 over e2
 }
 
+/// How the Mac asks windows to look: dark or light, and whether Increase Contrast is on.
+@derive(Copy, Eq, Show)
+pub enum Appearance { Dark, Light, DarkHighContrast, LightHighContrast }
+
+pub fn Appearance.is_dark(a: Appearance) -> bool { a is .Dark | .DarkHighContrast }
+
+pub fn Appearance.palette(a: Appearance) -> Palette {
+    match a {
+        .Dark => DARK
+        .Light => LIGHT
+        .DarkHighContrast => high_contrast(move DARK, 0xffffff, 0xb4bbc8, 0xffc861)
+        .LightHighContrast => high_contrast(move LIGHT, 0x111318, 0x3f4654, 0x6b4500)
+    }
+}
+
 /// The palette of the dark appearance, or of the light one.
 pub fn palette(dark: bool) -> Palette { if dark { DARK } else { LIGHT } }
+
+/// `base` with stronger lines, drawn in `line`, and secondary text and amber further from its surfaces.
+priv fn high_contrast(move base: Palette, line: u32, ink2: u32, amber: u32) -> Palette {
+    let tint = ui.Color.from_rgb(line, 1.0)
+    Palette {
+        ink2: ui.Color.from_rgb(ink2, 1.0)
+        ink3: ui.Color.from_rgb(ink2, 1.0)
+        amber: ui.Color.from_rgb(amber, 1.0)
+        line: ui.Color.over_srgb(base.e1, tint, LINE_HIGH_CONTRAST)
+        line_on_e0: ui.Color.over_srgb(base.e0, tint, LINE_HIGH_CONTRAST)
+        line_on_e2: ui.Color.over_srgb(base.e2, tint, LINE_HIGH_CONTRAST)
+        line_on_e3: ui.Color.over_srgb(base.e3, tint, LINE_HIGH_CONTRAST)
+        line2: ui.Color.over_srgb(base.e1, tint, LINE2_HIGH_CONTRAST)
+        line2_on_e2: ui.Color.over_srgb(base.e2, tint, LINE2_HIGH_CONTRAST)
+        line2_on_e3: ui.Color.over_srgb(base.e3, tint, LINE2_HIGH_CONTRAST)
+        line2_on_e4: ui.Color.over_srgb(base.e4, tint, LINE2_HIGH_CONTRAST)
+        ..move base
+    }
+}
+
+priv const LINE_HIGH_CONTRAST: f32 = 0.24
+priv const LINE2_HIGH_CONTRAST: f32 = 0.36
 
 pub const LAYOUT_TITLEBAR_HEIGHT: f32 = 40.0
 pub const LAYOUT_SPINE_HEIGHT: f32 = 58.0
@@ -197,7 +234,7 @@ pub const MOTION_SELECT_MS: u64 = 180
 pub const MOTION_DOCK_MS: u64 = 240
 pub const MOTION_EASE_CUBIC: [f32; 4] = [0.22, 1.0, 0.36, 1.0]
 
-/// Shared optical geometry from `design/geometry.json`. Lengths are in points.
+/// Shared optical geometry. Lengths are in points.
 namespace ravine.geometry
 
 pub const BRAND_MARK_VIEW_BOX: f32 = 64.0
@@ -267,7 +304,7 @@ pub const EPISTEMIC_RAIL_DIAMOND_STROKE: f32 = 1.25
 pub const EPISTEMIC_RAIL_STEM_WIDTH: f32 = 1.0
 pub const EPISTEMIC_RAIL_STEM_GAP: f32 = 2.5
 
-/// Interface text from `design/copy.json`. `{name}` marks a value the caller fills in.
+/// Interface text. `{name}` marks a value the caller fills in.
 namespace ravine.copy
 
 pub const CONSEQUENCES_STOP: str = "Programs running in it end, and work held only in memory is lost."

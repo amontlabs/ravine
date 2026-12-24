@@ -13,7 +13,7 @@ the fork lists each change and where it stands upstream.
 | `PIN` | The fork's tag, the commit that tag points to and the version of the compiler | No, `bump.sh` writes it |
 | `package.blood` | The package and what it depends on | Yes, except `toolchain`, `url` and `rev`, which `bump.sh` writes |
 | `package.lock` | The commit and the hash of each package | No, `blood pkg lock` writes it |
-| `src/theme.blood` | Colors, sizes, geometry and interface text | No, `node tools/design/sync.mjs` writes it from `design/*.json` |
+| `src/theme.blood` | Colors, sizes, geometry and interface text | Yes. No tool writes it: change a value here and in `app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift` together |
 
 ## Check and test
 

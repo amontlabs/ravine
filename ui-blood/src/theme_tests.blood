@@ -1,4 +1,5 @@
-/// Checks the colors `tools/design/sync.mjs` writes into `theme.blood` against Blood's own tables.
+/// Checks the colors of `theme.blood` against Blood's own tables. That file is self-contained: no tool writes it,
+/// and a color changed there is changed by hand in the app's `DesignConstants.swift` too.
 namespace ravine.theme_tests
 
 /// Every color of `p`. Blood accepts a pattern that leaves fields out, so the first test below compares
@@ -26,26 +27,51 @@ priv fn is_srgb_byte(channel: f32) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn palettes_zero_alloc() -> (ravine.theme.Palette, ravine.theme.Palette) {
-    (ravine.theme.palette(true), ravine.theme.palette(false))
+priv fn palettes_zero_alloc() -> (ravine.theme.Palette, ravine.theme.Palette, ravine.theme.Palette, ravine.theme.Palette) {
+    (
+        ravine.theme.Appearance.Dark.palette(), ravine.theme.Appearance.Light.palette(),
+        ravine.theme.Appearance.DarkHighContrast.palette(), ravine.theme.Appearance.LightHighContrast.palette(),
+    )
 }
 
 test "colors() lists every color of Palette" {
     assert std.mem.size_of<ravine.theme.Palette>() == std.mem.size_of<[ui.Color; 39]>()
 }
 
-test "palette(dark) returns each appearance without a heap allocation" {
-    let (dark, light) = palettes_zero_alloc()
-    assert dark.e1 == ravine.theme.DARK.e1 && light.e1 == ravine.theme.LIGHT.e1
-    assert dark.e1 != light.e1
+test "each appearance has a palette, without a heap allocation" {
+    let (dark, light, dark_high, light_high) = palettes_zero_alloc()
+    assert dark.e1 == ravine.theme.DARK.e1 && light.e1 == ravine.theme.LIGHT.e1 && dark.e1 != light.e1
+    assert dark_high.e1 == dark.e1 && light_high.e1 == light.e1
+    assert ravine.theme.palette(true).e1 == dark.e1 && ravine.theme.palette(false).e1 == light.e1
 }
 
 test "every palette color is opaque and holds Blood's own linear value of an sRGB byte" {
-    for p in [ravine.theme.DARK, ravine.theme.LIGHT] {
+    for a in [ravine.theme.Appearance.Dark, .Light, .DarkHighContrast, .LightHighContrast] {
+        let p = a.palette()
         for c in colors(p) {
             assert c.a == 1.0
             assert is_srgb_byte(c.r) && is_srgb_byte(c.g) && is_srgb_byte(c.b)
         }
+    }
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b))
+    (std.num.max<f32>(la, lb) + 0.05) / (std.num.min<f32>(la, lb) + 0.05)
+}
+
+test "Increase Contrast steps secondary text to 7:1 and draws stronger lines" {
+    let (dark, light, dark_high, light_high) = palettes_zero_alloc()
+    assert dark_high.line_on_e3 == ui.Color.over_srgb(dark.e3, ui.Color.from_rgb(0xffffffu32, 1.0), 0.24)
+    assert light_high.line2_on_e4 == ui.Color.over_srgb(light.e4, ui.Color.from_rgb(0x111318u32, 1.0), 0.36)
+    for (base, high) in [(move dark, move dark_high), (move light, move light_high)] {
+        assert high.ink3 == high.ink2
+        for surface in [high.e0, high.e1, high.e2, high.e3] { assert contrast(high.ink2, surface) >= 7.0 }
+        assert contrast(high.line, high.e1) > contrast(base.line, base.e1)
+        assert contrast(high.line2, high.e1) > contrast(high.line, high.e1)
+        assert contrast(high.amber, high.amber_wash) > contrast(base.amber, base.amber_wash)
     }
 }
 
