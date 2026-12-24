@@ -15,16 +15,8 @@ import Testing
         system = "ubuntu-26.04"
 
         [packages]
-        claude-code = "latest"
         codex = "github:openai/codex"
         git = "latest"
-        nodejs_26 = "latest"
-        ripgrep = "latest"
-
-        [computer]
-        cpus = 4
-        memory = "8192M"
-        disk = "20480M"
 
         [rules]
         allow = ["api.anthropic.com", "github.com"]
@@ -43,27 +35,11 @@ import Testing
             {
               "id": "a",
               "branch": "nixpkgs-unstable",
-              "rev": "0123456789abcdef0123456789abcdef01234567",
+              "rev": "0123456789abcdef01230123456789abcdef0123",
               "nar_hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             }
           ],
           "packages": [
-            {
-              "name": "claude-code",
-              "origin": "nixpkgs",
-              "asks": "latest",
-              "version": "2.1.337",
-              "nixpkgs": "a",
-              "licence": "unfree",
-              "arm64": {
-                "prebuilt": false,
-                "downloads": ["https://downloads.claude.ai/claude-code-releases/2.1.337/linux-arm64/claude.zst"]
-              },
-              "x86_64": {
-                "prebuilt": false,
-                "downloads": ["https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude.zst"]
-              }
-            },
             {
               "name": "codex",
               "origin": "github",
@@ -74,12 +50,18 @@ import Testing
               "arm64": {
                 "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz",
                 "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-                "hosts": ["github.com", "release-assets.githubusercontent.com"]
+                "hosts": [
+                  "github.com",
+                  "release-assets.githubusercontent.com"
+                ]
               },
               "x86_64": {
                 "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
                 "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-                "hosts": ["github.com", "release-assets.githubusercontent.com"]
+                "hosts": [
+                  "github.com",
+                  "release-assets.githubusercontent.com"
+                ]
               }
             },
             {
@@ -89,32 +71,16 @@ import Testing
               "version": "2.49.0",
               "nixpkgs": "a",
               "licence": "free",
-              "arm64": { "prebuilt": true },
-              "x86_64": { "prebuilt": true }
-            },
-            {
-              "name": "nodejs_26",
-              "origin": "nixpkgs",
-              "asks": "latest",
-              "version": "26.14.0",
-              "nixpkgs": "a",
-              "licence": "free",
-              "arm64": { "prebuilt": true },
-              "x86_64": { "prebuilt": true }
-            },
-            {
-              "name": "ripgrep",
-              "origin": "nixpkgs",
-              "asks": "latest",
-              "version": "14.1.1",
-              "nixpkgs": "a",
-              "licence": "free",
-              "arm64": { "prebuilt": true },
-              "x86_64": { "prebuilt": true }
+              "arm64": {
+                "prebuilt": true
+              },
+              "x86_64": {
+                "prebuilt": true
+              }
             }
           ],
-          "recipe_sha256": "b958f07e52fbc5e66f622b70bc20723dfb77ae2911ee0f7e92ab5d8b60a1d2e5",
-          "content_hash": "235d8066d217469b8a2b294279eefd1d1537bf1c4672f36f1b9c7d149d19d315"
+          "recipe_sha256": "275fe7564717efdd027ac5927803a284d7e9de720f149a3752904411b3aa5eae",
+          "content_hash": "c169f553e60562fa4391b4a0acda2c4ff132051522cd86f55bb016d870eff6ab"
         }
 
         """
@@ -136,7 +102,7 @@ import Testing
           ],
           "packages": [],
           "recipe_sha256": "b605ef9898774e6fd38ae38f0623ced8ff676e5d55bbe256d6d8975c1245279f",
-          "content_hash": "637b2114c4f10e904b610cde40f64167b68b9dfe0899c29cf2346777c2db3c92"
+          "content_hash": "e48f82e2771046ed1ec8251da61ee9e29fdf382c60d856405e811b84fa3422ba"
         }
 
         """
@@ -170,99 +136,40 @@ import Testing
             try? FileManager.default.removeItem(atPath: path)
         }
 
-        /// Writes the folder `name` of the registry, with whichever of its two files are given.
-        func register(_ name: String, recipe: String?, lock: String?) throws {
+        /// Writes the folder `name` of the registry, with its two files.
+        func register(_ name: String, recipe: String, lock: String) throws {
             let folder = (path as NSString).appendingPathComponent("recipes/definitions/\(name)")
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-            if let recipe { try recipe.write(toFile: (folder as NSString).appendingPathComponent("recipe.toml"), atomically: true, encoding: .utf8) }
-            if let lock { try lock.write(toFile: (folder as NSString).appendingPathComponent("lock.json"), atomically: true, encoding: .utf8) }
+            try recipe.write(toFile: (folder as NSString).appendingPathComponent("recipe.toml"), atomically: true, encoding: .utf8)
+            try lock.write(toFile: (folder as NSString).appendingPathComponent("lock.json"), atomically: true, encoding: .utf8)
         }
     }
 
     // MARK: Loading
 
-    @Test func theCatalogListsTheRecipesRavineRegisteredByNameWithWhatTheirFilesSay() throws {
+    @Test func theCatalogListsTheRecipesRavineRegisteredByNameWithWhatTheDialogShowsOfEach() throws {
         let data = try DataDirectory()
+        let service = RecipeService(dataDirectory: data.path, run: nil)
+        // Nothing was ever registered: no folder at all.
+        #expect(service.catalog() == RecipeCatalog())
+
         try data.register("dev", recipe: Self.devRecipe, lock: Self.devLock)
         try data.register("bare", recipe: Self.bareRecipe, lock: Self.bareLock)
-        let catalog = RecipeCatalog(dataDirectory: data.path)
-
-        let recipes = catalog.recipes()
-        #expect(recipes.map(\.name) == ["bare", "dev"])
-        let dev = try #require(recipes.last)
-        #expect(dev.system == "ubuntu-26.04")
-        #expect(dev.packages == [
-            RecipeItem(name: "claude-code", version: "2.1.337", origin: "nixpkgs", isUnfree: true),
-            RecipeItem(name: "codex", version: "0.177.4", origin: "github", isUnfree: false),
-            RecipeItem(name: "git", version: "2.49.0", origin: "nixpkgs", isUnfree: false),
-            RecipeItem(name: "nodejs_26", version: "26.14.0", origin: "nixpkgs", isUnfree: false),
-            RecipeItem(name: "ripgrep", version: "14.1.1", origin: "nixpkgs", isUnfree: false),
-        ])
-        #expect(dev.allowedHosts == ["api.anthropic.com", "github.com"])
-        #expect(dev.requiredSecrets == ["GITHUB_TOKEN"])
-        #expect(dev.contentHash == "235d8066d217469b8a2b294279eefd1d1537bf1c4672f36f1b9c7d149d19d315")
-        #expect(dev.nixVersion == "2.31.3")
-        #expect(dev.nixpkgsRev == "0123456789abcdef0123456789abcdef01234567")
-
-        // The recipe that adds nothing is a recipe too, with nothing to allow or attach.
-        let bare = try #require(recipes.first)
-        #expect(bare.packages.isEmpty && bare.allowedHosts.isEmpty && bare.requiredSecrets.isEmpty)
-        #expect(catalog.entry(named: "dev") == dev)
-        #expect(catalog.entry(named: "missing") == nil)
-    }
-
-    @Test func aDataDirectoryWithNoRecipeGivesNoneAndWhatIsNoRecipeIsLeftOut() throws {
-        let data = try DataDirectory()
-        // Nothing was ever registered: no folder at all.
-        #expect(RecipeCatalog(dataDirectory: data.path).recipes().isEmpty)
-
-        try data.register("dev", recipe: Self.devRecipe, lock: Self.devLock)
-        // What `ravine` leaves beside the recipes: its lock, and a folder it is still writing.
-        let definitions = (data.path as NSString).appendingPathComponent("recipes/definitions")
-        #expect(FileManager.default.createFile(atPath: (definitions as NSString).appendingPathComponent(".lock"), contents: Data()))
-        try data.register(".new-4f2a", recipe: Self.devRecipe, lock: Self.devLock)
-        // A name no recipe is registered under, a recipe with no lock, a lock with no recipe,
-        // a lock that is no JSON, and a recipe whose list of hosts is no list.
-        try data.register("Dev_Box", recipe: Self.devRecipe, lock: Self.devLock)
-        try data.register("no-lock", recipe: Self.devRecipe, lock: nil)
-        try data.register("no-recipe", recipe: nil, lock: Self.devLock)
-        try data.register("bad-lock", recipe: Self.devRecipe, lock: "{ not json")
+        // One an earlier Ravine registered is no damaged one, as a lock of no form is.
         try data.register("old-v1", recipe: Self.bareRecipe, lock: Self.legacyV1Lock)
-        try data.register("bad-list", recipe: "system = \"ubuntu-26.04\"\n\n[rules]\nallow = \"github.com\"\n", lock: Self.bareLock)
+        try data.register("bad-lock", recipe: Self.devRecipe, lock: "{ not json")
 
-        #expect(RecipeCatalog(dataDirectory: data.path).recipes().map(\.name) == ["dev"])
-        #expect(RecipeCatalog(dataDirectory: data.path).entry(named: "../definitions/dev") == nil)
-        // Of those, the one an earlier Ravine registered is no damaged one.
-        #expect(RecipeCatalog(dataDirectory: data.path).recipesOfEarlierRavine() == ["old-v1"])
-        try data.register("newer", recipe: Self.bareRecipe, lock: #"{"lock_version": 3}"#)
-        #expect(RecipeCatalog(dataDirectory: data.path).recipesOfEarlierRavine() == ["old-v1"])
-    }
-
-    @Test func aNameIsARecipesOnlyAsRavineRegistersOne() {
-        for name in ["dev", "a", "node-22", "0day", String(repeating: "a", count: 63)] {
-            #expect(RecipeCatalog.validName(name), "\(name)")
-        }
-        for name in ["", "-dev", "Dev", "dev_box", "dev.toml", ".lock", "a/b", "..", "dév", String(repeating: "a", count: 64)] {
-            #expect(!RecipeCatalog.validName(name), "\(name)")
-        }
-    }
-
-    // MARK: What the dialog shows of the recipe picked
-
-    @Test func aRecipePickedShowsItsSystemPackagesAllowedHostsAndSecretsALineEach() throws {
-        let dev = try #require(RecipeCatalog.entry(name: "dev", recipe: Self.devRecipe, lock: Data(Self.devLock.utf8)))
+        let catalog = service.catalog()
+        #expect(catalog.earlierRavine == ["old-v1"])
+        #expect(catalog.recipes.map(\.name) == ["bare", "dev"])
+        let dev = try #require(catalog.recipes.last)
         #expect(dev.summary.map(\.kind) == RecipeSummaryRow.Kind.allCases)
         #expect(dev.summary.map(\.title) == ["System", "Packages", "Allowed hosts", "Secrets needed"])
         #expect(dev.summary.map(\.text) == [
-            "ubuntu-26.04",
-            "claude-code 2.1.337, codex 0.177.4, git 2.49.0, nodejs_26 26.14.0, ripgrep 14.1.1",
-            "api.anthropic.com, github.com",
-            "GITHUB_TOKEN",
+            "ubuntu-26.04", "codex 0.177.4, git 2.49.0", "api.anthropic.com, github.com", "GITHUB_TOKEN",
         ])
-
         // What a recipe leaves out is said, never left blank.
-        let bare = try #require(RecipeCatalog.entry(name: "bare", recipe: Self.bareRecipe, lock: Data(Self.bareLock.utf8)))
-        #expect(bare.summary.map(\.text) == ["ubuntu-26.04", "None", "None", "None"])
+        #expect(catalog.recipes.first?.summary.map(\.text) == ["ubuntu-26.04", "None", "None", "None"])
     }
 
     @Test func aComputerStartsBlankOrFromARecipe() {
@@ -270,51 +177,6 @@ import Testing
         #expect(ComputerSource.blank.recipeName == nil)
         #expect(ComputerSource.recipe("dev").recipeName == "dev")
         #expect(ComputerSource.recipe("dev") != ComputerSource.recipe("bare"))
-    }
-
-    @Test func theListsOfARecipeAreReadAsRavineWritesThemAndAsAPersonMay() {
-        // As `ravine` writes them.
-        #expect(RecipeText.strings(in: Self.devRecipe, section: "rules", key: "allow") == ["api.anthropic.com", "github.com"])
-        #expect(RecipeText.strings(in: Self.devRecipe, section: "secrets", key: "require") == ["GITHUB_TOKEN"])
-        // No such list: none, which is not a failure.
-        #expect(RecipeText.strings(in: Self.bareRecipe, section: "rules", key: "allow") == [])
-        #expect(RecipeText.strings(in: Self.devRecipe, section: "rules", key: "deny") == [])
-
-        // As a person may write one: over several lines, with comments, either quote, a quoted
-        // key and a comma after the last.
-        let written = """
-            system = "ubuntu-26.04"   # the base
-
-            [rules]   # what it may reach
-            "allow" = [
-              "api.anthropic.com",  # the model
-              'github.com',
-              "example.com#frag",
-            ]
-
-            [secrets]
-            require=['A','B']
-            """
-        #expect(RecipeText.strings(in: written, section: "rules", key: "allow") == ["api.anthropic.com", "github.com", "example.com#frag"])
-        #expect(RecipeText.strings(in: written, section: "secrets", key: "require") == ["A", "B"])
-        #expect(RecipeText.strings(in: "[rules]\nallow = []\n", section: "rules", key: "allow") == [])
-
-        // A key of that name in another section is another key.
-        let elsewhere = "system = \"ubuntu-26.04\"\n\n[packages]\nallow = \"latest\"\n\n[secrets]\nallow = [\"NOT_A_HOST\"]\n"
-        #expect(RecipeText.strings(in: elsewhere, section: "rules", key: "allow") == [])
-
-        // What is no list of strings is not read as one.
-        for bad in [
-            "[rules]\nallow = \"github.com\"\n",
-            "[rules]\nallow = [\"github.com\"\n",
-            "[rules]\nallow = [github.com]\n",
-            "[rules]\nallow = [\"a\" \"b\"]\n",
-            "[rules]\nallow = [,\"a\"]\n",
-            "[rules]\nallow = [\"a]\n",
-            "[rules\nallow = [\"a\"]\n",
-        ] {
-            #expect(RecipeText.strings(in: bad, section: "rules", key: "allow") == nil, "\(bad)")
-        }
     }
 
     // MARK: The command that makes the computer
@@ -370,19 +232,6 @@ import Testing
         let long = RavineCommandOutput(status: 2, text: (1...20).map { "line \($0)" }.joined(separator: "\n"))
         #expect(RecipeService.failureText(long) == (15...20).map { "line \($0)" }.joined(separator: "\n"))
         #expect(RecipeService.failureText(RavineCommandOutput(status: 3, text: " \n")) == "The computer was not made (ravine exited with 3).")
-    }
-
-    /// `ravine` takes a recipe whose lines end in CRLF: what it allows and needs is shown all the same. Nor is
-    /// a comment read as the recipe, whatever follows its `#`.
-    @Test func aRecipeOfAnyLineEndShowsWhatItAllowsAndNeeds() throws {
-        func hosts(_ recipe: String) -> [String]? {
-            RecipeCatalog.entry(name: "dev", recipe: recipe, lock: Data(Self.devLock.utf8))?.allowedHosts
-        }
-        let plain = try #require(RecipeCatalog.entry(name: "dev", recipe: Self.devRecipe, lock: Data(Self.devLock.utf8)))
-        #expect(!plain.allowedHosts.isEmpty && !plain.requiredSecrets.isEmpty)
-        let crlf = Self.devRecipe.replacingOccurrences(of: "\n", with: "\r\n")
-        #expect(RecipeCatalog.entry(name: "dev", recipe: crlf, lock: Data(Self.devLock.utf8)) == plain)
-        #expect(hosts("[rules]\nallow = [ #\u{301} \"none.example\"]\n  \"a.example\",\n]\n") == ["a.example"])
     }
 
     // MARK: A run, as the dialog follows it

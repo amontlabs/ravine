@@ -165,8 +165,9 @@ struct NewComputerPanel: View {
             nameFocused = true
             recipeRun.isShown = true
             // Read before the first frame, so the choice is there when the dialog is.
-            recipes = recipeService.catalog.recipes()
-            olderRecipes = recipeService.catalog.recipesOfEarlierRavine()
+            let catalog = recipeService.catalog()
+            recipes = catalog.recipes
+            olderRecipes = catalog.earlierRavine
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
         }
         .task {

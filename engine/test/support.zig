@@ -59,6 +59,37 @@ pub const TmpDir = struct {
     }
 };
 
+/// The lock `ravine recipe add` makes of the recipe `registerRecipe` writes.
+pub const bare_recipe_lock =
+    \\{
+    \\  "lock_version": 2,
+    \\  "system": "ubuntu-26.04",
+    \\  "nix_version": "2.31.3",
+    \\  "nixpkgs": [
+    \\    {
+    \\      "id": "a",
+    \\      "branch": "nixpkgs-unstable",
+    \\      "rev": "0123456789abcdef0123456789abcdef01234567",
+    \\      "nar_hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    \\    }
+    \\  ],
+    \\  "packages": [],
+    \\  "recipe_sha256": "b605ef9898774e6fd38ae38f0623ced8ff676e5d55bbe256d6d8975c1245279f",
+    \\  "content_hash": "e48f82e2771046ed1ec8251da61ee9e29fdf382c60d856405e811b84fa3422ba"
+    \\}
+    \\
+;
+
+/// Writes the recipe that adds nothing as registered under `name` in `data`, with `lock` as its lock.
+pub fn registerRecipe(data: []const u8, name: []const u8, lock: []const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "", "/definitions" }) |rel| try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/recipes{s}", .{ data, rel }));
+    const dir = try sys.pathZ(&buf, "{s}/recipes/definitions/{s}", .{ data, name });
+    try sys.mkdirPrivate(dir);
+    try sys.writeFileAtomic(dir, "recipe.toml", "system = \"ubuntu-26.04\"\n");
+    try sys.writeFileAtomic(dir, "lock.json", lock);
+}
+
 pub fn removeTree(gpa: std.mem.Allocator, p: [:0]const u8) void {
     const info = sys.stat(p) catch return;
     switch (info.kind) {

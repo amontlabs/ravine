@@ -9,6 +9,7 @@ const engine = @import("engine");
 const io = @import("io");
 const ssh = @import("ssh");
 const client_mod = @import("client");
+const appcore = @import("appcore");
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
 pub const extensions = @import("extensions");
@@ -2749,6 +2750,29 @@ pub export fn ravine_hosts_change(data_dir: RavineStr, change_json: RavineStr, o
         error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
     };
     return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = refusal });
+}
+
+/// What `ravine_recipes_list` answers.
+const RecipesAnswer = struct {
+    v: u16 = json.form_version,
+    recipes: []const appcore.recipes.Recipe = &.{},
+    earlier_ravine: []const []const u8 = &.{},
+    @"error": ?[]const u8 = null,
+};
+
+pub export fn ravine_recipes_list(data_dir: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const list = appcore.recipes.list(arena.allocator(), data) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.IoFailed => looseJsonOut(gpa, o, RecipesAnswer{ .@"error" = "read_failed" }),
+    };
+    return looseJsonOut(gpa, o, RecipesAnswer{ .recipes = list.recipes, .earlier_ravine = list.earlier_ravine });
 }
 
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {

@@ -2561,7 +2561,7 @@ const exported = [_][]const u8{
     "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
     "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
     "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
-    "ravine_hosts_read",                   "ravine_hosts_change",
+    "ravine_hosts_read",                   "ravine_hosts_change",          "ravine_recipes_list",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2586,7 +2586,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 98), exported.len);
+    try testing.expectEqual(@as(usize, 99), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3679,6 +3679,10 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_hosts_read")(str(data), &hosts_out));
     defer _ = lib("ravine_buf_free")(&hosts_out);
     try expectHolds(bufText(&hosts_out), "\"whole\":true,\"hosts\":[]");
+    var recipes_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_recipes_list")(str(data), &recipes_out));
+    defer _ = lib("ravine_buf_free")(&recipes_out);
+    try expectHolds(bufText(&recipes_out), "\"recipes\":[],\"earlier_ravine\":[]");
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4659,6 +4663,36 @@ test "ravine_hosts_read and ravine_hosts_change refuse NULL and what is no chang
     try expectOk(ravine.ravine_buf_free(&out));
     try expectCode(invalid, ravine.ravine_hosts_change(data, str("{\"change\":\"seen\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}"), &out));
     try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "ravine_recipes_list gives each recipe as registered and names those of an earlier Ravine, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-recipes");
+    defer tmp.remove();
+    const data = str(tmp.path());
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try support.registerRecipe(tmp.path(), "bare", support.bare_recipe_lock);
+    try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
+    try expectOk(ravine.ravine_recipes_list(data, &out));
+    try testing.expectEqualStrings(
+        "{\"v\":10,\"recipes\":[{\"name\":\"bare\",\"system\":\"ubuntu-26.04\",\"packages\":[],\"allowed_hosts\":[],\"required_secrets\":[]}],\"earlier_ravine\":[\"old\"],\"error\":null}",
+        bufText(&out),
+    );
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    // A file where the recipes are to be is no folder of them.
+    var other = try support.TmpDir.make("c-recipes-unread");
+    defer other.remove();
+    try sys.writeFileAtomic(other.path(), "recipes", "");
+    try expectOk(ravine.ravine_recipes_list(str(other.path()), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"recipes\":[],\"earlier_ravine\":[],\"error\":\"read_failed\"}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    try expectCode(invalid, ravine.ravine_recipes_list(data, null));
+    for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 

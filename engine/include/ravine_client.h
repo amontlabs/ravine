@@ -674,6 +674,14 @@ RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, Ravin
  * is no change is RAVINE_INVALID_ARGUMENT. */
 RavineStatus ravine_hosts_read(RavineStr data_dir, RavineBuf *out_json);
 RavineStatus ravine_hosts_change(RavineStr data_dir, RavineStr change_json, RavineBuf *out_json);
+/* the recipes registered in data_dir, as `ravine recipe list` reads them. Needs no engine, no handle and
+ * no ravine_client_init. On RAVINE_OK, out_json holds {"v":10,"recipes":[{"name":"...","system":"...",
+ * "packages":[{"name":"...","version":"..."},...],"allowed_hosts":["...",...],"required_secrets":["...",
+ * ...]},...],"earlier_ravine":["<name>",...],"error":null|"read_failed"}, both lists by name.
+ * "earlier_ravine" names those registered by a Ravine whose lock this one does not read: no computer is
+ * made from one until it is registered again. One that does not read is in neither: `ravine recipe list`
+ * says what is wrong with it. */
+RavineStatus ravine_recipes_list(RavineStr data_dir, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);

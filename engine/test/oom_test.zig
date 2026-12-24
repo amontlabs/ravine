@@ -14,8 +14,8 @@
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
-//! interface opened with no engine; the list of hosts read and changed through the C interface; a
-//! client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
+//! interface opened with no engine; the list of hosts read and changed, and the recipes listed,
+//! through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
 //! one folded over a computer's record, and a mutating call,
@@ -549,6 +549,25 @@ fn hostsOverC(gpa: std.mem.Allocator) !void {
 
 test "the list of hosts read and changed through the C interface, every allocation failed" {
     try failEach(hostsOverC, .{});
+}
+
+/// The recipes registered, listed through the C interface.
+fn recipesOverC(gpa: std.mem.Allocator, data: []const u8) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try statusOf(ravine.ravine_recipes_list(.{ .ptr = data.ptr, .len = data.len }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"name\":\"bare\"") != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "the recipes listed through the C interface, every allocation failed" {
+    var tmp = try support.TmpDir.make("oom-recipes");
+    defer tmp.remove();
+    try support.registerRecipe(tmp.path(), "bare", support.bare_recipe_lock);
+    try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
+    try failEach(recipesOverC, .{@as([]const u8, tmp.path())});
 }
 
 /// A call, a read of the whole state and a read, each answered as it should be.
