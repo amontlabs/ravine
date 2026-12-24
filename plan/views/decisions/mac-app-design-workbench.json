@@ -4,5 +4,5 @@
   "needs": [
     "mac-app-language"
   ],
-  "verdict": "take"
+  "verdict": "drop"
 }
