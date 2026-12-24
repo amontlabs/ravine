@@ -1,0 +1,589 @@
+/// Draws every part on one page, without a window, and drives it with recorded pointer input.
+namespace ravine.parts_tests
+
+@derive(Copy, Eq)
+priv enum Msg {
+    Read
+    Save
+    CopyAddress
+    Chamber { did: ravine.parts.Pointing<u64> }
+    Trim { caliper: ravine.parts.Caliper }
+    Overview { did: ravine.parts.Pointing<ravine.parts.Place> }
+}
+
+priv struct Page {
+    look: ravine.parts.Look
+    reads: ravine.parts.Setting = ravine.parts.Setting {}
+    save: ravine.parts.ButtonState = .Ready
+    aperture: ravine.parts.Aperture = ravine.parts.Aperture { boundary: .Limited, counts: [9, 4, 1] }
+    columns: Vec<ravine.parts.GrainColumn> = []
+    receipt: ravine.parts.Receipt = ravine.parts.Receipt {}
+    damage: Option<f32> = Option.None
+    lanes: Vec<ravine.parts.Lane> = []
+    line: Option<u64> = Option.None
+    opened_line: Option<u64> = Option.None
+    place: Option<ravine.parts.Place> = Option.None
+    picked: Option<ravine.parts.Place> = Option.None
+    is_controlled: bool = false
+    copies: u64 = 0
+    /// How many messages the parts sent.
+    heard: u64 = 0
+}
+
+priv const WIDTH: f32 = 800.0
+
+/// The bench is 791 points between its margins, so these stand at 85, 243, 402 and 718.
+priv const CHECKPOINTS: [ravine.parts.Checkpoint; 4] = [
+    ravine.parts.Checkpoint { number: 2, at: 0.1, is_inherited: true },
+    ravine.parts.Checkpoint { number: 5, at: 0.3 },
+    ravine.parts.Checkpoint { number: 6, at: 0.5 },
+    ravine.parts.Checkpoint { number: 9, at: 0.9 },
+]
+
+priv const PARTICLES: [ravine.parts.Particle; 8] = [
+    ravine.parts.Particle { seq: 11, kind: .Model, u: -0.6, v: -0.5 },
+    ravine.parts.Particle { seq: 12, kind: .Tool, u: -0.4, v: 0.0 },
+    ravine.parts.Particle { seq: 13, kind: .File, u: 0.2, v: 0.54 },
+    ravine.parts.Particle { seq: 14, kind: .Host, u: 0.62, v: 0.1 },
+    ravine.parts.Particle { seq: 15, kind: .Refused, u: 0.34, v: -0.2 },
+    ravine.parts.Particle { seq: 16, kind: .Report, u: -0.1, v: -0.22 },
+    ravine.parts.Particle { seq: 17, kind: .Gap, u: -0.3, v: 0.3 },
+    ravine.parts.Particle { seq: 18, kind: .Unreadable, u: 0.05, v: 0.3 },
+]
+
+priv const RAILS: [ravine.parts.Rail; 5] = [.Fact, .Report, .Gap, .Unreadable, .Damaged]
+
+priv fn Page.new(dark: bool, materials: bool) -> Page {
+    let burst: Vec<u64> = [if i % 7 == 0 { i % 40 } else { 0 } for i in 0..421u64]
+    Page {
+        look: ravine.parts.Look { palette: ravine.theme.palette(dark), materials }
+        columns: [
+            ravine.parts.GrainColumn { counts: [1, 0, 2, 0, 1] },
+            ravine.parts.GrainColumn {},
+            ravine.parts.GrainColumn { counts: [0, 7, 0, 1, 0], has_refusal: true, has_gap: true },
+            ravine.parts.GrainColumn { counts: [3, 0, 0, 0, 0] },
+        ]
+        lanes: [
+            ravine.parts.Lane { from: 0.0, to: 1.0, crest: ravine.parts.ridge_crest(burst) },
+            ravine.parts.Lane { from: 0.2, to: 0.6, lifecycle: .Stopped, crest: ravine.parts.ridge_crest([4, 0, 0, 9]) },
+            ravine.parts.Lane { from: 0.5, to: 1.0, lifecycle: .Paused, fork: .Some(ravine.parts.Fork { parent: 0, at: 0.4 }) },
+        ]
+    }
+}
+
+priv fn draw(page: Page, mut v: ui.View<Msg>) {
+    let look = page.look
+    v.col("page", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+        v.row("rails", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..RAILS.len() {
+                v.row_ix(i, ui.Box { w: .Fixed(12.0), h: .Fixed(28.0) }) { mut v =>
+                    ravine.parts.epistemic_rail(mut v, RAILS[i], 28.0, look)
+                }
+            }
+            v.stack("plates", ui.Box { w: .Fixed(150.0), h: .Fixed(28.0) }) { mut v =>
+                ravine.parts.plate_raised(mut v, ui.Rect.new(0.0, 0.0, 44.0, 28.0), 6.0, look)
+                ravine.parts.plate_recess(mut v, ui.Rect.new(50.0, 0.0, 44.0, 28.0), 6.0, look)
+                ravine.parts.plate_well(mut v, ui.Rect.new(100.0, 0.0, 44.0, 28.0), 6.0, look)
+            }
+        }
+        ravine.parts.small_caps_label(mut v, "heading", "Read à la carte", look)
+        ravine.parts.optical_toggle(mut v, "reads", "Read traffic", ravine.copy.PROGRESS_READ, 336.0, page.reads, .Read, look)
+        ravine.parts.ghost_row(mut v, "allowing", ravine.copy.PROGRESS_ALLOW, 336.0, look)
+        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ravine.parts.optical_button(mut v, "save", "Save", .Raised, page.save, .Save, look)
+            ravine.parts.optical_button(mut v, "start", "Start", .Primary, .Ready, .Save, look)
+            ravine.parts.optical_button(mut v, "drop", "Drop", .Danger, .Disabled, .Save, look)
+            ravine.parts.optical_pill(mut v, "ssh", "ssh atlas", .CopyAddress, look)
+            ravine.parts.optical_badge(mut v, "waiting", "2 waiting", .Waiting, look)
+            ravine.parts.optical_badge(mut v, "refused", "refused", .Damaged, look)
+            ravine.parts.optical_badge(mut v, "quiet", "idle", .Quiet, look)
+            if page.is_controlled { ravine.parts.optical_badge(mut v, "outside", "controlled", .Outside, look) }
+        }
+        v.row("apertures", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ravine.parts.aperture_glyph_18(mut v, "glyph", page.aperture, look)
+            ravine.parts.aperture_stratum_32(mut v, "lane", ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE, page.aperture, look)
+            ravine.parts.aperture_stratum_32(mut v, "spine", ravine.geometry.APERTURE_SIZES_SPINE_CAP, page.aperture, look)
+            ravine.parts.aperture_chamber_96(mut v, "chamber", page.aperture, PARTICLES, page.line, look) { did => .Chamber { did } }
+        }
+        ravine.parts.grain_bench(mut v, "bench", WIDTH, page.columns, CHECKPOINTS, page.receipt, page.damage, look) { caliper =>
+            .Trim { caliper }
+        }
+        ravine.parts.overview_ridge(mut v, "overview", WIDTH, page.lanes, page.place, page.picked, look) { did =>
+            .Overview { did }
+        }
+        v.stack("tip", ui.Box {}) { mut v => ravine.parts.tooltip(mut v, "text", "Copy the address", look) }
+    }
+}
+
+priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    page.heard += 1
+    match msg {
+        .Read => { page.reads.sent = !page.reads.done }
+        .Save => { page.save = .InFlight }
+        .CopyAddress => { page.copies += 1 }
+        .Chamber { did } => match did {
+            .Hover { at } => { page.line = .Some(at) }
+            .Leave => { page.line = .None }
+            .Open { at } => { page.opened_line = .Some(at) }
+        }
+        .Trim { caliper } => page.receipt.apply(caliper)
+        .Overview { did } => match did {
+            .Hover { at } => { page.place = .Some(at) }
+            .Leave => { page.place = .None }
+            .Open { at } => { page.picked = .Some(at) }
+        }
+    }
+    cmds
+}
+
+priv fn open(page: Page) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 840.0, 640.0)
+    w.prefer(.Instant)
+    show(mut w, page)
+    w
+}
+
+/// Draws `page` after a change that no input made, such as an answer of the engine.
+priv fn show(mut w: ui.Scene<Msg>, page: Page) {
+    w.invalidate()
+    let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+}
+
+priv fn play(mut w: ui.Scene<Msg>, mut page: Page, move steps: Vec<ui.Input>) {
+    let _ = ui.Tape { steps: move steps }.run_with(mut w, mut page, mut ui.FakeShell {}, ui.OutlineText {}, draw, on)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_frames(mut w: ui.Scene<Msg>, page: Page, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw)
+    }
+}
+
+/// What the strict layout lint says of the page: a rule and its detail on each line.
+priv fn findings(w: ui.Scene<Msg>) -> str {
+    let out = ""
+    for f in ui.lint_layout(w, ui.LayoutLintConfig.strict()) { out.push("${f.rule.slug()}: ${f.detail}\n") }
+    out
+}
+
+priv fn id(group: str, name: str) -> ui.Id { ui.key("page").child(group).child(name) }
+
+priv fn rect(w: ui.Scene<Msg>, node: ui.Id) -> ui.Rect { w.rect_of(node) ?? ui.Rect.zero() }
+
+priv fn click(at: ui.Rect) -> Vec<ui.Input> {
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+}
+
+/// The pointer pressed on the strata of the bench at `from`, moved to `to` in two steps, and let go.
+priv fn drag(w: ui.Scene<Msg>, from: f32, to: f32) -> Vec<ui.Input> {
+    let bench = rect(w, ui.key("page").child("bench"))
+    let y = bench.y + 30.0
+    [
+        .Move { x: bench.x + from, y }, .Down { x: bench.x + from, y },
+        .Move { x: bench.x + (from + to) / 2.0, y }, .Move { x: bench.x + to, y },
+    ]
+}
+
+/// What a part painted on its own group.
+priv fn marks(w: ui.Scene<Msg>, node: ui.Id) -> Vec<ui.PaintRect> {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return [] }
+    [p.mark for p in w.slab.v.decl.paints if p.node == ix]
+}
+
+/// The strokes of one canvas.
+priv fn strokes(w: ui.Scene<Msg>, node: ui.Id) -> u64 {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return 0 }
+    let n: u64 = 0
+    for c in w.slab.v.decl.canvases { if c.node == ix { n += (c.to - c.from).to_u64() } }
+    n
+}
+
+/// Whether every stroke of a canvas is dashed three points on, two points off.
+priv fn are_dashed(w: ui.Scene<Msg>, node: ui.Id) -> bool {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return false }
+    for c in w.slab.v.decl.canvases {
+        if c.node != ix { continue }
+        for i in c.from.to_u64()..c.to.to_u64() {
+            let stroke = w.slab.v.decl.strokes[i]
+            let meta = std.simd.u32x4.to_array(stroke.meta)
+            if (meta[2] & ui.CAP_DASH) == 0 || meta[1] != 153 { return false }
+            if std.simd.f16x4.to_array(stroke.arc)[3].to_f32() != 5.0 { return false }
+        }
+    }
+    true
+}
+
+/// Whether anything on the page is drawn in Clay.
+priv fn shows_clay(w: ui.Scene<Msg>, clay: ui.Color) -> bool {
+    for p in w.slab.v.decl.paints { if p.mark.fill == clay || p.mark.border_color == clay { return true } }
+    for s in w.slab.v.decl.styles { if s.color == .Some(clay) || s.bg == .Some(clay) || s.border == .Some(clay) { return true } }
+    for s in w.slab.v.decl.strokes {
+        let ink = std.simd.f16x4.to_array(s.ink)
+        if (ink[0].to_f32() - clay.r).abs() < 0.002 && (ink[1].to_f32() - clay.g).abs() < 0.002 { return true }
+    }
+    false
+}
+
+/// A page with everything in flight, held, damaged and pointed at.
+priv fn busy(dark: bool, materials: bool) -> Page {
+    let place = ravine.parts.Place { lane: 1, at: 0.3 }
+    Page {
+        reads: ravine.parts.Setting { done: false, sent: true }
+        save: .InFlight
+        aperture: ravine.parts.Aperture { boundary: .Open, is_waiting: true, has_gap: true, counts: [0, 3, 12] }
+        receipt: ravine.parts.Receipt { held: .Some(ravine.parts.Span { from: 5, to: 9 }) }
+        damage: .Some(0.7), line: .Some(15), place: .Some(place), picked: .Some(place), is_controlled: true
+        ..Page.new(dark, materials)
+    }
+}
+
+test "every part passes the strict layout lint, at rest and busy, in both appearances and on both kinds of surface" {
+    for dark in [true, false] {
+        for materials in [true, false] {
+            for page in [Page.new(dark, materials), busy(dark, materials)] {
+                assert findings(open(page)) == ""
+            }
+        }
+    }
+}
+
+test "a warm frame of every part allocates nothing on the heap" {
+    for page in [Page.new(true, false), busy(true, false), busy(false, true)] {
+        let w = open(page)
+        let shell = ui.FakeShell {}
+        for _ in 0..3u64 { show(mut w, page) }
+        warm_frames(mut w, page, mut shell)
+        assert shell.presented == 8
+    }
+}
+
+test "a surface is a palette fill in a one-point hairline until the window holds Ravine's materials" {
+    let page = Page.new(true, false)
+    let p = page.look.palette
+    let flat = marks(open(page), id("rails", "plates"))
+    let made = marks(open(Page.new(true, true)), id("rails", "plates"))
+    assert flat.len() == 3 && made.len() == 3
+    for m in flat { assert m.material == 0 && m.border_w == 1.0 }
+    assert flat[0].fill == p.e3 && flat[0].border_color == p.line_on_e3
+    assert flat[1].fill == p.e0 && flat[1].border_color == p.line_on_e0
+    assert flat[2].fill == p.e2 && flat[2].border_color == p.line_on_e2
+    assert made[0].material == 1 && made[1].material == 2 && made[2].material == 2
+    for i in 0..3u64 { assert made[i].fill == flat[i].fill && made[i].border_color == flat[i].border_color }
+}
+
+test "the light on a raised surface is the palette's own, and never drops its hairline" {
+    for dark in [true, false] {
+        let p = ravine.theme.palette(dark)
+        let raised = marks(open(Page.new(dark, true)), id("rails", "plates"))[0]
+        assert raised.border_w > 0.0
+        assert (p.e3.g + (1.0 - p.e3.g) * raised.border_w - p.spec_on_e3.g).abs() < 0.002
+    }
+}
+
+test "each of the five rails has a shape of its own" {
+    let page = Page.new(true, false)
+    let p = page.look.palette
+    let w = open(page)
+    let rails = [marks(w, ui.key("page").child("rails").index(i)) for i in 0..5u64]
+    assert rails[0].len() == 1 && rails[0][0].at == ui.Rect.new(5.0, 0.0, 2.0, 28.0)
+    assert rails[1].len() == 4 && rails[1][0].at.h == 2.0
+    assert rails[2].len() == 2 && rails[2][0].at.h == 10.0 && rails[2][0].fill == p.amber
+    assert rails[3].len() == 2 && rails[3][0].at.h == 28.0 && rails[3][0].at.w == 1.0
+    assert rails[4].len() == 3
+    for m in rails[4] { assert m.fill == p.bad }
+}
+
+test "the solid knob waits for the engine while a dashed one shows what was asked" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let ghost = id("reads", "sent")
+    let off = marks(w, ui.key("page").child("reads"))[1].at
+    assert w.rect_of(ghost) is .None
+
+    play(mut w, mut page, click(rect(w, id("reads", "action"))))
+    assert page.reads.in_flight()
+    assert marks(w, ui.key("page").child("reads"))[1].at == off
+    assert strokes(w, ghost) == 8
+    assert are_dashed(w, ghost)
+
+    page.reads.done = true
+    show(mut w, page)
+    assert w.rect_of(ghost) is .None
+    assert marks(w, ui.key("page").child("reads"))[1].at.x == off.x + 16.0
+}
+
+test "VoiceOver reads a switch as the engine holds it, and what is under way" {
+    let page = Page { reads: ravine.parts.Setting { done: true, sent: false }, ..Page.new(true, false) }
+    let w = open(page)
+    let .Some(node) = w.a11y.node(id("reads", "action")) else { assert false; return }
+    assert node.role is .Switch
+    assert (node.flags & ui.CHECKED) != 0
+    assert node.value_len.to_u64() == ravine.copy.PROGRESS_READ.len()
+}
+
+test "a pressed button turns into a dashed outline that cannot be pressed again" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let save = id("controls", "save")
+    assert marks(w, save).len() == 1
+
+    play(mut w, mut page, click(rect(w, save)))
+    assert page.save is .InFlight && page.heard == 1
+    assert marks(w, save).len() == 0 && strokes(w, save.child("sent")) == 8
+
+    play(mut w, mut page, click(rect(w, save)))
+    play(mut w, mut page, click(rect(w, id("controls", "drop"))))
+    assert page.heard == 1
+}
+
+test "a badge and a tooltip draw the surface their words sit on" {
+    let page = Page.new(true, false)
+    let p = page.look.palette
+    let w = ui.Scene.open<Msg>(256, 840.0, 640.0)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw)
+    for (node, surface) in [(id("controls", "waiting"), p.amber_wash), (id("controls", "refused"), p.carmine_wash), (id("tip", "text"), p.e3)] {
+        let at = rect(w, node)
+        let drawn = [q for q in shell.core.fb.quads if std.simd.f32x4.to_array(q.rect) == [at.x, at.y, at.w, at.h]]
+        assert drawn.len() == 1
+        assert (std.simd.f16x4.to_array(drawn[0].fill)[0].to_f32() - surface.r).abs() < 0.001
+    }
+}
+
+test "a disabled button gives up the color of its tone, so its dimmed label can be read" {
+    let page = Page.new(true, false)
+    let drop = marks(open(page), id("controls", "drop"))
+    assert drop.len() == 1 && drop[0].fill == page.look.palette.e3
+}
+
+test "a pill sends its message from the pointer and from the keyboard" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let ssh = id("controls", "ssh")
+    play(mut w, mut page, click(rect(w, ssh)))
+    play(mut w, mut page, [.Focus { id: ssh.child("action") }, .Key { key: .Enter }])
+    assert page.copies == 2
+}
+
+test "Clay shows only for outside control, a receipt and what the person points at or picks" {
+    let page = Page.new(true, false)
+    let clay = page.look.palette.clay
+    assert !shows_clay(open(page), clay)
+    page.is_controlled = true
+    assert shows_clay(open(page), clay)
+    page.is_controlled = false
+    page.receipt.held = .Some(ravine.parts.Span { from: 5, to: 6 })
+    assert shows_clay(open(page), clay)
+}
+
+test "a tracked label sets one capital in each node and keeps its text whole for VoiceOver" {
+    let w = open(Page.new(true, false))
+    let heading = ui.key("page").child("heading")
+    let .Some(node) = w.a11y.node(heading) else { assert false; return }
+    assert node.value_len.to_u64() == "Read à la carte".len()
+    // The test font is 7 points wide at 13 points, and a letter's box has room for its edge.
+    let first = rect(w, heading.child("0"))
+    assert first.w > 7.0 * 10.5 / 13.0
+    assert (rect(w, heading.child("1")).x - first.right() - 0.3).abs() < 0.05
+    let .Some(ix) = w.slab.v.decl.find(heading.child("5")) else { assert false; return }
+    let at = w.slab.v.decl.text_at[ix.to_u64()].to_u64()
+    let len = w.slab.v.decl.text_len[ix.to_u64()].to_u64()
+    assert std.text.from_utf8_lossy(w.slab.v.decl.bytes[at..at + len]) == "À"
+}
+
+test "the gate of an aperture says its network mode, and only a limited one has jambs" {
+    let ring = id("apertures", "glyph").child("ring")
+    let page = Page.new(true, false)
+    let sweeps: Vec<f32> = []
+    for boundary in [ravine.parts.Boundary.Closed, .Limited, .Open] {
+        page.aperture.boundary = boundary
+        let w = open(page)
+        assert strokes(w, ring) == (if boundary is .Limited { 3 } else { 1 })
+        let .Some(ix) = w.slab.v.decl.find(ring) else { assert false; return }
+        for c in w.slab.v.decl.canvases {
+            if c.node == ix {
+                let arc = std.simd.f32x4.to_array(w.slab.v.decl.strokes[c.from.to_u64()].ctrl)
+                sweeps.push(arc[3] - arc[2])
+            }
+        }
+    }
+    assert sweeps.len() == 3
+    assert (sweeps[0] - std.f32.TAU).abs() < 0.001
+    assert sweeps[0] > sweeps[1] && sweeps[1] > sweeps[2]
+}
+
+test "the stratum aperture draws a longer bar for a busier stratum and none when idle" {
+    let page = Page.new(true, false)
+    let lane = id("apertures", "lane")
+    let bars = [m for m in marks(open(page), lane) if m.fill == page.look.palette.ink]
+    assert bars.len() == 3 && bars[0].at.w > bars[1].at.w && bars[1].at.w > bars[2].at.w
+    page.aperture.is_idle = true
+    let idle = [m for m in marks(open(page), lane) if m.fill == page.look.palette.ink]
+    assert idle.len() == 0
+}
+
+test "hovering a particle reads its line, and clicking it jumps there" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let chamber = rect(w, id("apertures", "chamber"))
+    // Particle 15, a third of the way right and a fifth up from the center.
+    let (x, y) = (chamber.x + 48.0 + 0.34 * 36.1, chamber.y + 48.0 - 0.2 * 36.1)
+    let resting = marks(w, id("apertures", "chamber")).len()
+
+    play(mut w, mut page, [.Move { x, y }, .Move { x: x + 1.0, y }])
+    assert page.line == .Some(15) && page.heard == 1
+    let read = marks(w, id("apertures", "chamber"))
+    assert read.len() == resting + 1
+    assert [m for m in read if m.border_color == page.look.palette.clay].len() == 1
+
+    play(mut w, mut page, [.Down { x, y }, .Up { x, y }])
+    assert page.opened_line == .Some(15)
+
+    play(mut w, mut page, [.Move { x: chamber.x + 2.0, y: chamber.y + 2.0 }])
+    assert page.line is .None
+}
+
+test "a stopped or paused computer shows no particle to point at" {
+    for lifecycle in [ravine.parts.Lifecycle.Stopped, .Paused, .Changing] {
+        let page = Page.new(true, false)
+        page.aperture.lifecycle = lifecycle
+        let w = open(page)
+        play(mut w, mut page, click(rect(w, id("apertures", "chamber"))))
+        assert page.line is .None && page.opened_line is .None
+    }
+}
+
+test "sweeping the bench previews a receipt, then holds it" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    play(mut w, mut page, drag(w, 235.0, 700.0))
+    assert page.receipt.preview == .Some(ravine.parts.Span { from: 5, to: 9 })
+    assert page.receipt.held is .None
+
+    let bench = rect(w, ui.key("page").child("bench"))
+    play(mut w, mut page, [.Up { x: bench.x + 700.0, y: bench.y + 30.0 }])
+    assert page.receipt == ravine.parts.Receipt { held: .Some(ravine.parts.Span { from: 5, to: 9 }) }
+}
+
+test "a caliper moves alone, both slide from between them, and a receipt can begin before a fork" {
+    let held = ravine.parts.Span { from: 5, to: 6 }
+    // Each case drags from the first place to the second.
+    for (from, to, expected) in [
+        (243.0f32, 80.0f32, ravine.parts.Span { from: 2, to: 6 }),
+        (402.0, 730.0, ravine.parts.Span { from: 5, to: 9 }),
+        (320.0, 160.0, ravine.parts.Span { from: 2, to: 5 }),
+        (402.0, 90.0, ravine.parts.Span { from: 2, to: 5 }),
+    ] {
+        let page = Page.new(true, false)
+        page.receipt.held = .Some(held)
+        let w = open(page)
+        play(mut w, mut page, drag(w, from, to))
+        assert page.receipt.preview == .Some(expected)
+        assert page.receipt.held == .Some(held)
+    }
+}
+
+test "a cancelled drag and a click leave the receipt as it was" {
+    let held = ravine.parts.Span { from: 5, to: 6 }
+    let page = Page.new(true, false)
+    page.receipt.held = .Some(held)
+    let w = open(page)
+    play(mut w, mut page, drag(w, 402.0, 730.0))
+    play(mut w, mut page, [.Cancel])
+    assert page.receipt == ravine.parts.Receipt { held: .Some(held) }
+    play(mut w, mut page, click(rect(w, ui.key("page").child("bench"))))
+    assert page.receipt == ravine.parts.Receipt { held: .Some(held) }
+}
+
+test "the bench dots what a program reported, and turns carmine from where the record is damaged" {
+    let page = Page.new(true, false)
+    let p = page.look.palette
+    let bench = ui.key("page").child("bench")
+    let strata = ravine.geometry.GRAIN_BENCH_STRATA_TOP
+    let specks = [m for m in marks(open(page), bench) if m.at.y >= strata + 24.0 && m.at.y < strata + 30.0 && m.at.h == 1.0]
+    assert specks.len() == 2
+    assert [m for m in marks(open(page), bench) if m.fill == p.carmine_wash_on_e2].len() == 0
+
+    page.damage = .Some(0.5)
+    let band = [m for m in marks(open(page), bench) if m.fill == p.carmine_wash_on_e2]
+    assert band.len() == 1 && band[0].at.x == 402.0 && band[0].at.right() == 797.0
+}
+
+test "a click opens the lane under the pointer, and the crosshair follows it" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let overview = rect(w, ui.key("page").child("overview"))
+    let (x, y) = (overview.x + 200.0, overview.y + 60.0)
+    play(mut w, mut page, [.Move { x, y }])
+    assert page.place == .Some(ravine.parts.Place { lane: 1, at: 0.25 })
+    let hair = marks(w, ui.key("page").child("overview").child("crosshair"))
+    assert hair.len() == 1 && hair[0].at.x == 200.0 && hair[0].fill == page.look.palette.ink3
+
+    play(mut w, mut page, [.Down { x, y }, .Up { x, y }])
+    assert page.picked == .Some(ravine.parts.Place { lane: 1, at: 0.25 })
+    play(mut w, mut page, [.Move { x: 1.0, y: 1.0 }])
+    assert page.place is .None
+}
+
+test "each column of a ridge is one quad that carries the heights of its two edges" {
+    let page = Page.new(true, true)
+    page.lanes = [ravine.parts.Lane { from: 0.0, to: 1.0, crest: [0.0, 0.5, 1.0] }]
+    let quads = [m for m in marks(open(page), ui.key("page").child("overview")) if m.material == 3]
+    assert quads.len() == 2
+    assert quads[0].radius == 0.0 && quads[0].border_w == 14.0
+    assert quads[1].radius == 14.0 && quads[1].border_w == 28.0
+    assert quads[0].at.right() == quads[1].at.x
+
+    page.look.materials = false
+    let flat = [m for m in marks(open(page), ui.key("page").child("overview")) if m.material != 0]
+    assert flat.len() == 0
+}
+
+test "a ridge of 4096 columns draws without a layout finding or a dropped stroke" {
+    let page = Page.new(true, true)
+    let counts: Vec<u64> = [i % 11 for i in 0..ravine.parts.RIDGE_COLUMNS_MAX]
+    page.lanes[0].crest = ravine.parts.ridge_crest(counts)
+    let w = open(page)
+    let quads = [m for m in marks(w, ui.key("page").child("overview")) if m.material == 3]
+    assert quads.len() >= 4095
+    assert findings(w) == ""
+}
+
+test "a fork crosses each lane over a halo in that lane's color" {
+    let page = Page.new(true, false)
+    let forks = ui.key("page").child("overview").child("forks")
+    // The line itself is two bends, and so is the halo of each of the three lanes, less what lies outside it.
+    let drawn = strokes(open(page), forks)
+    assert drawn >= 6 && drawn <= 8
+    page.lanes.truncate(2)
+    assert open(page).rect_of(forks) is .None
+}
+
+test "a fork lands where its lane's rail begins, on the middle of it" {
+    let page = Page.new(true, false)
+    let w = open(page)
+    let overview = ui.key("page").child("overview")
+    // The fork leaves at 320, and bends over 18 points at most.
+    let rail = [m for m in marks(w, overview) if m.at.x == 338.0]
+    assert rail.len() == 1 && rail[0].at.right() == WIDTH
+    let .Some(ix) = w.slab.v.decl.find(overview.child("forks")) else { assert false; return }
+    for c in w.slab.v.decl.canvases {
+        if c.node == ix {
+            let line = w.slab.v.decl.strokes[c.to.to_u64() - 1]
+            let landing = std.simd.f32x4.to_array(line.end_w)
+            assert landing[0] == rail[0].at.x
+            assert (landing[1] - rail[0].at.y - rail[0].at.h / 2.0).abs() < 0.01
+        }
+    }
+}
+
+test "a ridge spreads a lone burst over its neighbors and keeps a silent record flat" {
+    let crest = ravine.parts.ridge_crest([0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0])
+    assert crest[8] > crest[7] && crest[7] > crest[6] && crest[2] == 0.0
+    for height in crest { assert height >= 0.0 && height <= 1.0 }
+    for height in ravine.parts.ridge_crest([0, 0, 0]) { assert height == 0.0 }
+    assert ravine.parts.ridge_crest([]).len() == 0
+}
