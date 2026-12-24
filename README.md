@@ -1,6 +1,6 @@
 # Ravine
 
-### Isolated computers for agents on an opinionated core of deterministic primitives.
+### Isolated computers for agents. Outside the machine, Ravine enforces deterministic controls and records every disk write and network call.
 
 Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, giving you reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch.
 
