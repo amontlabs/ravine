@@ -1,19 +1,14 @@
 /// What Ravine's window holds that the engine does not: where the person is looking. It is one value,
 /// changed by one function, `reduce`. All that is shown of a computer is the presenter's, which
-/// `build_show_json` tells what to keep fresh.
+/// `State.view` tells what to keep fresh.
 namespace ravine.state
 
 /// The first level and the second: every computer, or one.
 @derive(Copy, Eq, Hash, Show)
 pub enum Place { Overview, Workspace { host: u32, computer: u64 } }
 
-/// The four ways to read a computer's record.
-@derive(std.Json, Copy, Eq, Show)
-@std.Json(rename_all: "snake_case")
-pub enum Lens { Record, Diff, Network, Traffic }
-
 /// What the lenses read: the record as it grows, or what came between two checkpoints, `from` 0 for
-/// the start of the record.
+/// the one before `to`.
 @derive(Copy, Eq, Show)
 pub enum Span { Live, Receipt { from: u64, to: u64 } }
 
@@ -25,10 +20,18 @@ pub enum Dock { Boundary, Secrets { over_boundary: bool } }
 @derive(Copy, Eq, Show)
 pub enum DockForm { AllowHost, ForwardPort, AttachSecret, AddSecret, RemoveSecret }
 
-/// What floats over the window, one at a time.
-@derive(std.Json, Copy, Eq, Show)
-@std.Json(rename_all: "snake_case")
+/// What floats over the window, one at a time. `QuitConfirm` is opened by a quit and by nothing else.
+@derive(Copy, Eq, Show)
 pub enum Overlay { JumpTo, Switcher, NewComputer, Servers, Extensions, QuitConfirm }
+
+/// What hangs from one part of the window, over all the rest: one at a time.
+@derive(Copy, Eq, Show)
+pub enum Popover {
+    /// A computer's aperture, over its lane of Overview.
+    Aperture { host: u32, computer: u64 }
+    /// A menu, by the number its screen gives it.
+    Menu(u64)
+}
 
 /// How wide the window is. Below `Wide`, an open dock leaves no room for the inspector.
 @derive(Copy, Eq, Ord, Show)
@@ -47,86 +50,157 @@ pub struct Rows {
 }
 
 /// What a place is found with when the person comes back to it.
-pub struct Kept { pub lens: Lens, pub span: Span, pub rows: [Rows; 4], pub dock: Option<Dock> }
+pub struct Kept { pub lens: ravine.presenter.Lens, pub span: Span, pub rows: [Rows; 4], pub dock: Option<Dock> }
 
 /// An action that waits for a yes: the words to show, and the action to start.
 @derive(Eq, Show)
-pub struct Confirm { pub title: str, pub action: str }
+pub struct Confirm { pub title: str, pub action: ravine.presenter.Action }
 
-/// An ask's row, and since when it has stood where it is.
+/// What waits for the owner's answer: a line of a computer's ask, or a sign-in.
 @derive(Copy, Eq, Show)
-pub struct Standing { pub ask: u64, pub since_ns: u64 }
+pub enum AskKind { Line, Link }
+
+/// One ask, the same for as long as it waits. Of a `Line`, `id` is its computer and `line` its line of
+/// the ask; of a `Link`, `id` is the link, and `line` is 0.
+@derive(Copy, Eq, Show)
+pub struct AskKey { pub host: u32, pub kind: AskKind, pub id: u64, pub line: u32 }
+
+/// Where an ask's row was drawn: `y` is its top, in points.
+@derive(Copy, Eq, Show)
+pub struct AskRow { pub key: AskKey, pub y: f32 }
+
+/// An ask's row, and since when it has stood where it is: `UNSETTLED` for one that may have moved and
+/// was not drawn since.
+@derive(Copy, Eq, Show)
+pub struct Standing { pub key: AskKey, pub y: f32, pub since_ns: u64 }
 
 /// What quitting does while computers are active. Stopping them loses their work, so it asks unless told.
-@derive(std.Json, Copy, Eq, Show)
-@std.Json(rename_all: "snake_case")
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum QuitPolicy { Ask, KeepRunning, StopComputers }
 
 /// An answer to the question a quit asks. `remember` makes it the policy.
 @derive(Copy, Eq, Show)
 pub enum QuitChoice { KeepRunning { remember: bool }, StopComputers { remember: bool }, Cancel }
 
+/// How far a quit is: none is asked, its question is open, or the computers were told to stop and the
+/// app leaves once they did.
+@derive(Copy, Eq, Show)
+pub enum QuitPhase { Running, Asking, Stopping }
+
+/// Why the computers were not stopped for a quit.
+@derive(Copy, Eq, Show)
+pub enum QuitFailure {
+    /// The engine of this Mac is not reached, so nothing can be asked of it.
+    Disconnected
+    /// A computer is being set up, and cannot be stopped before it is.
+    SettingUp
+    /// A stop was refused or failed, with the engine's code.
+    Refused(i32)
+}
+
+/// A computer as the fleet last told it.
+@derive(Eq, Show)
+pub struct ComputerSeen { pub host: u32, pub id: u64, pub name: str, pub state: ravine.presenter.ComputerState }
+
+/// A host the window follows, as the fleet last told it. `history` is none while its engine has shown
+/// no state, `is_local` says it is the engine of this Mac, which a quit stops, and `operations` are
+/// those under way on it.
+@derive(Eq, Show)
+pub struct HostSeen {
+    pub host: u32, pub history: Option<str>, pub is_local: bool, pub is_live: bool
+    pub computers: Vec<ComputerSeen>, pub operations: u32 = 0
+}
+
 /// A row that waits for the owner takes a click once it has stood still this long: programs decide
 /// when such rows come, go and move, faster than a person aims.
 pub const STANDING_NS: u64 = 700_000_000
+priv const UNSETTLED: u64 = std.u64.MAX
+/// The keys that pick a lens, by their hardware codes (`kVK_ANSI_1` to `kVK_ANSI_4`): the first four of
+/// the top row, whatever a layout has them type.
+pub const KEY_LENS_1: u32 = 18
+pub const KEY_LENS_2: u32 = 19
+pub const KEY_LENS_3: u32 = 20
+pub const KEY_LENS_4: u32 = 21
 /// Rows drawn from the top one down: enough for the tallest display, so a live resize needs no new row.
 priv const ROWS_REALIZED: u64 = 58
 priv const ROWS_ABOVE: u64 = 4
-/// What a workspace draws above a lens's list: the titlebar, the spine and the lens bar.
-priv const CHROME_HEIGHT: f32 =
-    ravine.theme.LAYOUT_TITLEBAR_HEIGHT + ravine.theme.LAYOUT_SPINE_HEIGHT + ravine.theme.LAYOUT_LENSBAR_HEIGHT
 /// A record opens with the inspector shut, the other lenses with it open.
 priv const FRESH_ROWS: [Rows; 4] =
     [Rows { inspector: false }, Rows { inspector: true }, Rows { inspector: true }, Rows { inspector: true }]
 
 pub struct State {
     pub place: Place = .Overview
-    pub lens: Lens = .Record
+    pub lens: ravine.presenter.Lens = .Record
     pub span: Span = .Live
     /// By lens, in `Lens`'s order.
     pub rows: [Rows; 4] = FRESH_ROWS
+    /// Which lines the record's list holds.
+    pub filter: ravine.presenter.Filter = ravine.presenter.Filter {}
     pub dock: Option<Dock> = .None
     /// The places left, each as it was.
     pub kept: Map<Place, Kept> = Map.new()
     pub dock_form: Option<DockForm> = .None
     pub overlay: Option<Overlay> = .None
+    pub popover: Option<Popover> = .None
     pub confirm: Option<Confirm> = .None
     /// What is typed in Jump to.
     pub search: str = ""
     pub breakpoint: Breakpoint = .Wide
-    /// The height of a lens's list, in points.
-    pub list_height: f32 = 0.0
     pub dark: bool = true
+    pub more_contrast: bool = false
     pub reduced_motion: bool = false
+    /// The appearance chosen in the menu.
+    pub look: ravine.presenter.Look = .System
     pub window_visible: bool = true
     pub deck_open: bool = false
     pub settings_open: bool = false
     pub quit_policy: QuitPolicy = .Ask
-    /// Computers that are not stopped and operations under way, as the fleet last said.
+    pub quit_phase: QuitPhase = .Running
+    /// Why the last quit that was to stop the computers did not.
+    pub quit_failure: Option<QuitFailure> = .None
+    /// The Mac waits for an answer to a quit it asked for.
+    pub mac_quit_pending: bool = false
+    /// The engine of this Mac is reached.
+    pub is_connected: bool = false
+    /// The history each host is in, by its number. An action that changes a state is started only in
+    /// the history it was asked in.
+    pub histories: Map<u32, str> = Map.new()
+    /// Every computer of every host, in the fleet's order. The Go menu lists them so, each under its
+    /// place here.
+    pub computers: Vec<ComputerSeen> = []
+    /// Computers of this Mac that are not stopped and operations under way on it, as the fleet last said.
     pub active: u32 = 0
-    /// The asks that wait, in the order they are shown.
+    /// The asks that wait, each where its row was last drawn.
     pub asks: Vec<Standing> = []
+    /// The hosts that are engines of this Mac, and those that are not reached.
+    priv locals: Vec<u32> = []
+    priv unreached: Vec<u32> = []
+    /// The computers a quit told to stop.
+    priv stopping: Vec<Place> = []
 }
 
 pub enum Msg {
     Open(Place)
-    Lens(Lens)
+    Lens(ravine.presenter.Lens)
+    /// A receipt that ends at no checkpoint, or where it starts, is none.
     Span(Span)
+    Filter(ravine.presenter.Filter)
     Select(Option<u64>)
-    /// The wheel moved over the lens's list, which has `count` rows.
-    Scrolled { dy: f32, count: u64 }
-    /// `lines` new lines came at the top of `lens`.
-    Arrived { lens: Lens, lines: u64 }
+    /// The wheel moved over the lens's list, which has `count` rows and is `height` points tall.
+    Scrolled { dy: f32, count: u64, height: f32 }
+    /// `lines` new lines came at the top of `lens` of `place`.
+    Arrived { place: Place, lens: ravine.presenter.Lens, lines: u64 }
     ToggleInspector
     ToggleBoundary
     ToggleSecrets
     Form(Option<DockForm>)
     Toggle(Overlay)
+    Popover(Option<Popover>)
     Confirm(Option<Confirm>)
     /// Yes to what `confirm` asks.
     Confirmed
     Search(str)
-    /// A key typed with no modifier, outside any field.
+    /// A key pressed with no modifier, outside any field, by its hardware code.
     Key(u32)
     Escape
     /// A single value was clicked.
@@ -134,46 +208,50 @@ pub enum Msg {
     /// ⌘C.
     CopySelection
     /// Start an action in the engine.
-    Act(str)
-    /// The fleet was read again: how many computers are active, and the asks that wait in the order shown.
-    Fleet { active: u32, asks: Vec<u64>, at_ns: u64 }
+    Act(ravine.presenter.Action)
+    /// The fleet was read again: every host the window follows.
+    Fleet(Vec<HostSeen>)
+    /// The rows of the asks that wait were drawn, at `at_ns`.
+    Asks { rows: Vec<AskRow>, at_ns: u64 }
     /// An answer to an ask. A click gives its moment, the keyboard none.
-    Answer { ask: u64, action: str, clicked_ns: Option<u64> }
+    Answer { ask: AskKey, action: ravine.presenter.Action, clicked_ns: Option<u64> }
     Resized(ui.WindowInfo)
     WindowClosed
     Deck(bool)
     Settings(bool)
     Mac(ravine.presenter.MacEvent)
+    /// ⌘Q.
     Quit
     QuitChoice(QuitChoice)
     QuitPolicy(QuitPolicy)
+    /// A stop that a quit asked for was refused or failed, with the engine's code.
+    StopFailed(i32)
 }
 
-/// What `reduce` leaves its caller to do with the services it has none of.
+/// What `reduce` leaves its caller to do with the services it has none of, in this order.
 @derive(Eq, Show)
 pub enum Effect {
     /// Start this action in the engine.
-    Act(str)
+    Act(ravine.presenter.Action)
     Copy(str)
     /// Copy the line with this number, in the presenter's words.
     CopyLine(u64)
-    /// Close the presenter this way, and leave.
+    /// Close the presenter this way, and leave once what comes after it here is done.
     Quit(ravine.presenter.QuitMode)
-    /// Tell the Mac that the app stays open.
-    StayOpen
+    /// Answer the quits the Mac waits on: true lets it go on, false calls off a logout.
+    AnswerQuit(bool)
 }
 
-priv fn slot(lens: Lens) -> u64 {
+priv fn slot(lens: ravine.presenter.Lens) -> u64 {
     match lens { .Record => 0, .Diff => 1, .Network => 2, .Traffic => 3 }
 }
 
-/// The lens a bare key picks: a digit, or what its key types on an AZERTY keyboard.
-priv fn lens_of_key(key: u32) -> Option<Lens> {
-    match key {
-        '1' | '&' => .Some(.Record)
-        '2' | 0xE9 => .Some(.Diff)
-        '3' | '"' => .Some(.Network)
-        '4' | '\'' => .Some(.Traffic)
+priv fn lens_of_key(code: u32) -> Option<ravine.presenter.Lens> {
+    match code {
+        KEY_LENS_1 => .Some(.Record)
+        KEY_LENS_2 => .Some(.Diff)
+        KEY_LENS_3 => .Some(.Network)
+        KEY_LENS_4 => .Some(.Traffic)
         _ => .None
     }
 }
@@ -185,34 +263,88 @@ priv fn breakpoint_of(width: f32) -> Breakpoint {
     else { .Wide }
 }
 
+/// The hosts of a fleet read that the window follows, for `Msg.Fleet`. `operations` is 0 in each: the
+/// state of a host says how many are under way on it.
+pub fn seen(fleet: ravine.presenter.Fleet) -> Vec<HostSeen> {
+    [
+        HostSeen {
+            host: host.index, history: host.history.clone(), is_local: host.name is .None
+            is_live: host.phase == .Live
+            computers: [
+                ComputerSeen { host: host.index, id: computer.id, name: computer.name.clone(), state: computer.state }
+                for computer in host.computers
+            ]
+        }
+        for host in fleet.hosts if host.is_followed
+    ]
+}
+
 /// Whether the lens shown has its inspector open with room to show.
 pub fn State.shows_inspector(s: State) -> bool {
     s.place != .Overview && s.rows[slot(s.lens)].inspector && !(s.dock is .Some(_) && s.breakpoint < .Wide)
 }
 
-/// The rows to draw of a list of `count` rows, each `LAYOUT_ROW_HEIGHT` tall.
+/// How the window is drawn: `ravine.parts.Look.of` takes it.
+pub fn State.appearance(s: State) -> ravine.theme.Appearance {
+    if s.dark {
+        if s.more_contrast { .DarkHighContrast } else { .Dark }
+    } else if s.more_contrast { .LightHighContrast } else { .Light }
+}
+
+/// `do`, asked of `host` in the history the person sees. None when `do` changes a state and the
+/// history of `host` is not known: it would be carried out in whatever history the engine is in.
+pub fn State.action(s: State, host: u32, move do: ravine.presenter.Do) -> Option<ravine.presenter.Action> {
+    if !do.changes_state() { return .Some(ravine.presenter.Action { host, do }) }
+    let .Some(history) = s.histories.get_view(host) else { return .None }
+    .Some(ravine.presenter.Action { host, history: .Some(history.to_owned()), do })
+}
+
+/// Whether `action` is started: one that changes a state was asked in the history its host is still in.
+priv fn holds(s: State, action: ravine.presenter.Action) -> bool {
+    if !action.do.changes_state() { return true }
+    let .Some(asked) = action.history else { return false }
+    s.histories.get_view(action.host) is .Some(now) && now == asked
+}
+
+/// What the Mac's menus show now. A computer is listed under its place in `computers`, which
+/// `MacEvent.Computer` gives back: the number of a computer is of one host, and two hosts give the same.
+pub fn State.menus(s: State) -> ravine.presenter.Menus {
+    ravine.presenter.Menus {
+        computers: [
+            ravine.presenter.MenuComputer { id: i, name: s.computers[i].name.clone() } for i in 0..s.computers.len()
+        ]
+        can_inspect: s.place != .Overview, can_reconnect: !s.unreached.is_empty()
+        quit_stops: s.quit_policy == .StopComputers
+    }
+}
+
+/// The rows to draw of a list of `count` rows, each `LAYOUT_ROW_HEIGHT` tall. A list that lost the row
+/// it was scrolled to shows its last one at its edge.
 pub fn list_at(rows: Rows, count: u64) -> ui.ListAt {
     let anchor = if count == 0 { 0 } else { std.num.min(rows.top, count - 1) }
-    let first = if anchor > ROWS_ABOVE { anchor - ROWS_ABOVE } else { 0 }
-    let end = std.num.min(count, anchor + ROWS_REALIZED)
-    ui.ListAt { first, end, anchor, top: 0.0 - rows.within, sticky: .None, count }
+    let first = std.u64.saturating_sub(anchor, ROWS_ABOVE)
+    let end = std.num.min(count, std.u64.saturating_add(anchor, ROWS_REALIZED))
+    let top: f32 = if rows.top >= count { 0.0 } else { 0.0 - rows.within }
+    ui.ListAt { first, end, anchor, top, sticky: .None, count }
 }
 
 priv fn scroll(mut rows: Rows, dy: f32, count: u64, height: f32) {
+    if !std.f32.is_finite(dy) || !std.f32.is_finite(height) { return }
     let row = ravine.theme.LAYOUT_ROW_HEIGHT.to_f64()
-    let most = std.num.max(count.to_f64() * row - height.to_f64(), 0.0)
+    let most = std.num.max(count.to_f64() * row - std.num.max(height, 0.0).to_f64(), 0.0)
     let y = std.num.clamp(rows.top.to_f64() * row + rows.within.to_f64() + dy.to_f64(), 0.0, most)
     rows.top = (y / row).to_u64()
     rows.within = (y - rows.top.to_f64() * row).to_f32()
 }
 
-/// Shows `next` over the window, with nothing typed in it yet. Leaving the quit question any other way
-/// than by quitting keeps the app open.
-priv fn float(mut s: State, next: Option<Overlay>) -> Option<Effect> {
-    let stays = s.overlay == .Some(.QuitConfirm) && next != .Some(.QuitConfirm)
+/// Shows `next` over the window, with nothing typed in it yet and nothing hanging over it. Leaving the
+/// quit question any other way than by an answer to it keeps the app open.
+priv fn float(mut s: State, next: Option<Overlay>) -> Vec<Effect> {
+    let leaves_quit = s.overlay == .Some(.QuitConfirm) && next != .Some(.QuitConfirm)
     if s.overlay != next { s.search = "" }
     s.overlay = next
-    if stays { .Some(.StayOpen) } else { .None }
+    s.popover = .None
+    if leaves_quit { stay(mut s) } else { [] }
 }
 
 /// Puts every list back at its top, with no line picked.
@@ -220,14 +352,26 @@ priv fn rewind(mut s: State) {
     for rows in mut s.rows { rows = Rows { inspector: rows.inspector } }
 }
 
-priv fn toggle(mut s: State, overlay: Overlay) -> Option<Effect> {
+priv fn toggle(mut s: State, overlay: Overlay) -> Vec<Effect> {
+    if overlay == .QuitConfirm { return [] }
     float(mut s, if s.overlay == .Some(overlay) { .None } else { .Some(overlay) })
 }
 
-/// Closes one thing, the one on top: what floats, a question, a form, Secrets, the inspector, the
-/// dock, then the receipt.
-priv fn unwind(mut s: State) -> Option<Effect> {
+/// A menu command that floats `overlay`. It brings back a window closed to the menu bar, and closes
+/// `overlay` only in a window that showed it.
+priv fn command(mut s: State, overlay: Overlay) -> Vec<Effect> {
+    let was_visible = std.mem.replace(mut s.window_visible, true)
+    if was_visible { toggle(mut s, overlay) } else { float(mut s, .Some(overlay)) }
+}
+
+/// Closes one thing, the one on top: what hangs, what floats, a question, a form, Secrets, the
+/// inspector, the dock, then the receipt.
+priv fn unwind(mut s: State) -> Vec<Effect> {
     let lens = slot(s.lens)
+    if s.popover is .Some(_) {
+        s.popover = .None
+        return []
+    }
     if s.overlay is .Some(_) { return float(mut s, .None) }
     if s.confirm is .Some(_) {
         s.confirm = .None
@@ -239,27 +383,35 @@ priv fn unwind(mut s: State) -> Option<Effect> {
         s.rows[lens].inspector = false
     } else if s.dock is .Some(_) {
         s.dock = .None
-    } else if s.place != .Overview {
+    } else if s.place != .Overview && s.span != .Live {
+        // The record as it grows starts at its top: where the receipt was scrolled is no place in it.
         s.span = .Live
+        rewind(mut s)
     }
-    .None
+    []
 }
 
 /// Goes to `place`, which is found as it was left but for its lists, and closes what floats.
-priv fn open(mut s: State, place: Place) -> Option<Effect> {
+priv fn open(mut s: State, place: Place) -> Vec<Effect> {
     if s.place != place {
         s.kept.insert(s.place, Kept { lens: s.lens, span: s.span, rows: s.rows, dock: s.dock })
-        let back = s.kept.remove(place) ?? Kept { lens: .Record, span: .Live, rows: FRESH_ROWS, dock: .None }
-        s.place = place
-        s.lens = back.lens
-        s.span = back.span
-        s.rows = back.rows
-        s.dock = back.dock
-        s.confirm = .None
-        s.dock_form = .None
-        rewind(mut s)
+        arrive(mut s, place)
     }
     float(mut s, .None)
+}
+
+/// Is at `place` from now on, as it was kept.
+priv fn arrive(mut s: State, place: Place) {
+    let back = s.kept.remove(place) ?? Kept { lens: .Record, span: .Live, rows: FRESH_ROWS, dock: .None }
+    s.place = place
+    s.lens = back.lens
+    s.span = back.span
+    s.rows = back.rows
+    s.dock = back.dock
+    s.confirm = .None
+    s.dock_form = .None
+    s.popover = .None
+    rewind(mut s)
 }
 
 priv fn toggle_inspector(mut s: State) {
@@ -282,91 +434,281 @@ priv fn toggle_secrets(mut s: State) {
     }
 }
 
-/// Each ask keeps its moment while it keeps its place, and starts again at `at_ns` when it moves.
-priv fn stand(mut s: State, asks: Vec<u64>, at_ns: u64) {
-    let was = std.mem.take(mut s.asks)
-    s.asks = [
-        if i < was.len() && was[i].ask == asks[i] { was[i] } else { Standing { ask: asks[i], since_ns: at_ns } }
-        for i in 0..asks.len()
-    ]
-}
-
-/// Whether the row of `ask` takes a click at `at_ns`: it waits, and has stood where it is for `STANDING_NS`.
-pub fn State.takes_click(s: State, ask: u64, at_ns: u64) -> bool {
-    for standing in s.asks {
-        if standing.ask == ask { return at_ns >= standing.since_ns && at_ns - standing.since_ns >= STANDING_NS }
-    }
-    false
-}
-
-/// A quit under `policy`: at once when nothing is active, else as the policy says.
-priv fn quit(mut s: State, policy: QuitPolicy) -> Option<Effect> {
-    if s.active == 0 { return .Some(.Quit(.StopIdle)) }
-    match policy {
-        .Ask => float(mut s, .Some(.QuitConfirm))
-        .KeepRunning => .Some(.Quit(.Detach))
-        .StopComputers => .Some(.Quit(.StopAll))
-    }
-}
-
-priv fn choose(mut s: State, choice: QuitChoice) -> Option<Effect> {
-    if s.overlay != .Some(.QuitConfirm) { return .None }
-    match choice {
-        .Cancel => float(mut s, .None)
-        .KeepRunning { remember } => {
-            if remember { s.quit_policy = .KeepRunning }
-            s.overlay = .None
-            .Some(.Quit(.Detach))
+/// Since when the row of `row` has stood where it is now drawn, if it has.
+priv fn stood(was: Vec<Standing>, row: AskRow) -> Option<u64> {
+    for standing in was {
+        if standing.key == row.key {
+            return if standing.y == row.y && standing.since_ns != UNSETTLED { .Some(standing.since_ns) } else { .None }
         }
-        .StopComputers { remember } => {
-            if remember { s.quit_policy = .StopComputers }
-            s.overlay = .None
-            .Some(.Quit(.StopAll))
-        }
-    }
-}
-
-/// What the Mac told. `Computer` is left to the caller, which knows the place it listed under that
-/// number, and so are the events of the secret field and of previews.
-priv fn told(mut s: State, event: ravine.presenter.MacEvent) -> Option<Effect> {
-    match event {
-        .Appearance { dark, less_motion, .. } => {
-            s.dark = dark
-            s.reduced_motion = less_motion
-        }
-        .Reopen => s.window_visible = true
-        .StatusItem => s.deck_open = !s.deck_open
-        .SecretKey(key) | .PaneKey(key) => if key == .Escape { return unwind(mut s) }
-        .Quit { .. } => return quit(mut s, s.quit_policy)
-        .QuitOther => return quit(mut s, if s.quit_policy == .StopComputers { .KeepRunning } else { .StopComputers })
-        .NewComputer => return toggle(mut s, .NewComputer)
-        .Servers => return toggle(mut s, .Servers)
-        .JumpTo => return toggle(mut s, .JumpTo)
-        .Overview => return open(mut s, .Overview)
-        .Settings => s.settings_open = true
-        .Inspector => toggle_inspector(mut s)
-        .Secrets => toggle_secrets(mut s)
-        .Computer(_) | .Reconnect | .SecretFocus(_) | .SecretLines | .PreviewClosed(_) => {}
     }
     .None
 }
 
-/// Takes `msg` into the state, and returns what is left to do outside it.
-pub fn reduce(mut s: State, move msg: Msg) -> Option<Effect> {
+/// Each ask keeps its moment while its row is drawn where it was, and starts again at `at_ns` when it
+/// moved or may have. An ask listed twice stands once, where it is listed first.
+priv fn stand(mut s: State, rows: Vec<AskRow>, at_ns: u64) {
+    let was = std.mem.take(mut s.asks)
+    for row in rows {
+        if !(s.asks.any { standing => standing.key == row.key }) {
+            s.asks.push(Standing { key: row.key, y: row.y, since_ns: stood(was, row) ?? at_ns })
+        }
+    }
+}
+
+/// The rows may have moved under the pointer: none takes a click before it is drawn again.
+priv fn unsettle(mut s: State) {
+    for standing in mut s.asks { standing.since_ns = UNSETTLED }
+}
+
+/// Whether the row of `ask` takes a click at `at_ns`: it waits, and has stood where it is for `STANDING_NS`.
+pub fn State.takes_click(s: State, ask: AskKey, at_ns: u64) -> bool {
+    for standing in s.asks {
+        if standing.key == ask { return at_ns >= standing.since_ns && at_ns - standing.since_ns >= STANDING_NS }
+    }
+    false
+}
+
+priv fn of_host(place: Place, host: u32) -> bool {
+    place is .Workspace { host: its, .. } && its == host
+}
+
+priv fn has(computers: Vec<ComputerSeen>, place: Place) -> bool {
+    match place {
+        .Overview => true
+        .Workspace { host, computer } => computers.any { seen => seen.host == host && seen.id == computer }
+    }
+}
+
+/// Nothing kept of `host` holds any more: its engine has another history, in which every number is of
+/// another thing, or the window follows it no more.
+priv fn forget(mut s: State, host: u32) {
+    s.kept.retain { place, _ => !of_host(place, host) }
+    s.asks.retain { standing => standing.key.host != host }
+    s.stopping.retain { place => !of_host(place, host) }
+    let asks_of_it = s.confirm is .Some(confirm) && confirm.action.host == host
+    if asks_of_it { s.confirm = .None }
+    if of_host(s.place, host) { arrive(mut s, .Overview) }
+}
+
+/// Takes what the fleet says now: the history of each host, its computers, and what a quit waits for.
+priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
+    let followed: Vec<u32> = [host.host for host in hosts]
+    for host in s.histories.keys() {
+        if !followed.contains(host) {
+            forget(mut s, host)
+            let _ = s.histories.remove(host)
+        }
+    }
+    let was = std.mem.take(mut s.computers)
+    let active: u32 = 0
+    s.locals = []
+    s.unreached = []
+    for host in hosts {
+        if !host.is_live { s.unreached.push(host.host) }
+        let from = s.computers.len()
+        match host.history {
+            .Some(history) => {
+                let is_other = s.histories.get_view(host.host) is .Some(before) && before != history
+                if is_other { forget(mut s, host.host) }
+                s.histories.insert(host.host, history.clone())
+                for computer in host.computers { s.computers.push(computer.clone()) }
+            }
+            // Its engine shows no state for now: what was known of it stands until one does.
+            .None => for computer in was { if computer.host == host.host { s.computers.push(computer.clone()) } }
+        }
+        if host.is_local {
+            s.locals.push(host.host)
+            active += host.operations
+            for i in from..s.computers.len() { if s.computers[i].state != .Stopped { active += 1 } }
+        }
+    }
+    s.active = active
+    s.is_connected = !s.locals.is_empty() && s.locals.all { host => !s.unreached.contains(host) }
+    for place in s.kept.keys() { if !has(s.computers, place) { let _ = s.kept.remove(place) } }
+    if !has(s.computers, s.place) { arrive(mut s, .Overview) }
+    if s.quit_phase != .Stopping { return [] }
+    // An engine that is lost while its computers stop will not say that they did.
+    if s.active > 0 && !s.is_connected { return refuse(mut s, .Disconnected) }
+    advance(mut s)
+}
+
+/// Leaves: closes the presenter as `mode` says, and lets the Mac go on with what it waits for.
+priv fn leave(mut s: State, mode: ravine.presenter.QuitMode) -> Vec<Effect> {
+    s.overlay = .None
+    s.popover = .None
+    s.quit_phase = .Running
+    s.stopping = []
+    let effects: Vec<Effect> = [.Quit(mode)]
+    if std.mem.replace(mut s.mac_quit_pending, false) { effects.push(.AnswerQuit(true)) }
+    effects
+}
+
+/// Calls the quit off: the app stays open, and a logout that waited on it does not go on.
+priv fn stay(mut s: State) -> Vec<Effect> {
+    s.quit_phase = .Running
+    s.stopping = []
+    s.mac_quit_pending = false
+    [.AnswerQuit(false)]
+}
+
+/// The computers are not stopped, and the app stays open: the quit question says why, and asks again.
+priv fn refuse(mut s: State, why: QuitFailure) -> Vec<Effect> {
+    let effects = stay(mut s)
+    s.quit_failure = .Some(why)
+    ask(mut s)
+    effects
+}
+
+/// Opens the quit question, in a window that shows: the Mac may wait on it, and a window closed to the
+/// menu bar would leave it waiting on a question nobody sees.
+priv fn ask(mut s: State) {
+    if s.overlay != .Some(.QuitConfirm) { s.search = "" }
+    s.overlay = .Some(.QuitConfirm)
+    s.popover = .None
+    s.window_visible = true
+    s.quit_phase = .Asking
+}
+
+/// Tells each computer of this Mac that can be stopped, and was not told yet, to stop, and leaves once
+/// none is active.
+priv fn advance(mut s: State) -> Vec<Effect> {
+    if s.active == 0 { return leave(mut s, .StopIdle) }
+    let effects: Vec<Effect> = []
+    for computer in s.computers {
+        let place = Place.Workspace { host: computer.host, computer: computer.id }
+        let stops = computer.state is .Running | .Paused | .NotObserved
+        if stops && s.locals.contains(computer.host) && !s.stopping.contains(place) {
+            let of = ravine.presenter.OfComputer { computer: computer.id }
+            if s.action(computer.host, .Call(.Computers(.Stop(of)))) is .Some(action) {
+                s.stopping.push(place)
+                effects.push(.Act(action))
+            }
+        }
+    }
+    effects
+}
+
+/// Stops the computers of this Mac, then leaves. They are told to stop while the presenter is open, so
+/// that one that does not stop is heard of, and the app is still there to say so.
+priv fn stop(mut s: State) -> Vec<Effect> {
+    if !s.is_connected { return refuse(mut s, .Disconnected) }
+    if (s.computers.any { computer => computer.state == .SettingUp && s.locals.contains(computer.host) }) {
+        return refuse(mut s, .SettingUp)
+    }
+    ask(mut s)
+    s.quit_phase = .Stopping
+    s.quit_failure = .None
+    s.stopping = []
+    advance(mut s)
+}
+
+/// A quit under `policy`: at once when nothing is active, else as the policy says. A second one while
+/// the computers stop does not wait for them.
+priv fn quit(mut s: State, policy: QuitPolicy) -> Vec<Effect> {
+    if s.quit_phase == .Stopping { return leave(mut s, .Detach) }
+    if s.quit_phase == .Running { s.quit_failure = .None }
+    if s.active == 0 { return leave(mut s, .StopIdle) }
+    match policy {
+        .Ask => {
+            ask(mut s)
+            []
+        }
+        .KeepRunning => leave(mut s, .Detach)
+        .StopComputers => stop(mut s)
+    }
+}
+
+priv fn choose(mut s: State, choice: QuitChoice) -> Vec<Effect> {
+    if s.quit_phase != .Asking { return [] }
+    match choice {
+        .Cancel => float(mut s, .None)
+        .KeepRunning { remember } => {
+            if remember { s.quit_policy = .KeepRunning }
+            leave(mut s, .Detach)
+        }
+        .StopComputers { remember } => {
+            if remember { s.quit_policy = .StopComputers }
+            stop(mut s)
+        }
+    }
+}
+
+/// What the Mac told. The events of the secret field and of previews are left to the caller.
+priv fn told(mut s: State, event: ravine.presenter.MacEvent) -> Vec<Effect> {
+    match event {
+        .Appearance { dark, more_contrast, less_motion, look } => {
+            s.dark = dark
+            s.more_contrast = more_contrast
+            s.reduced_motion = less_motion
+            s.look = look
+        }
+        .Reopen => s.window_visible = true
+        .StatusItem => {
+            s.deck_open = !s.deck_open
+            if s.deck_open { unsettle(mut s) }
+        }
+        .SecretKey(key) | .PaneKey(key) => if key == .Escape { return unwind(mut s) }
+        .Quit { .. } => {
+            s.mac_quit_pending = true
+            return quit(mut s, s.quit_policy)
+        }
+        .QuitOther => return quit(mut s, if s.quit_policy == .StopComputers { .KeepRunning } else { .StopComputers })
+        .NewComputer => return command(mut s, .NewComputer)
+        .Servers => return command(mut s, .Servers)
+        .JumpTo => return command(mut s, .JumpTo)
+        .Overview => {
+            s.window_visible = true
+            return open(mut s, .Overview)
+        }
+        .Computer(listed) => if listed < s.computers.len() {
+            s.window_visible = true
+            return open(mut s, .Workspace { host: s.computers[listed].host, computer: s.computers[listed].id })
+        }
+        .Settings => s.settings_open = true
+        // In a window that was closed, the command shows what it names, and never hides it.
+        .Inspector => {
+            let was_visible = std.mem.replace(mut s.window_visible, true)
+            if s.place != .Overview && (was_visible || !s.shows_inspector()) { toggle_inspector(mut s) }
+        }
+        .Secrets => {
+            let was_visible = std.mem.replace(mut s.window_visible, true)
+            if was_visible || !(s.dock is .Some(.Secrets { .. })) { toggle_secrets(mut s) }
+        }
+        .Reconnect => return [
+            .Act(ravine.presenter.Action { host, do: .Reconnect }) for host in s.unreached
+        ]
+        .SecretFocus(_) | .SecretLines | .PreviewClosed(_) => {}
+    }
+    []
+}
+
+/// Takes `msg` into the state, and returns what is left to do outside it, in order.
+pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     let shown = slot(s.lens)
     let in_computer = s.place != .Overview
     match move msg {
         .Open(place) => return open(mut s, place)
         .Lens(lens) => if in_computer { s.lens = lens }
-        .Span(span) => if in_computer && s.span != span {
-            s.span = span
+        .Span(span) => {
+            let is_none = span is .Receipt { from, to } && (to == 0 || from == to)
+            if in_computer && !is_none && s.span != span {
+                s.span = span
+                rewind(mut s)
+            }
+        }
+        .Filter(filter) => if s.filter != filter {
+            s.filter = filter
             rewind(mut s)
         }
         .Select(seq) => if in_computer { s.rows[shown].selected = seq }
-        .Scrolled { dy, count } => if in_computer { scroll(mut s.rows[shown], dy, count, s.list_height) }
-        .Arrived { lens, lines } => {
+        .Scrolled { dy, count, height } => if in_computer { scroll(mut s.rows[shown], dy, count, height) }
+        // Lines come at the top of the lists that follow the record as it goes on, and of no other.
+        .Arrived { place, lens, lines } => {
+            let follows = in_computer && place == s.place && s.span == .Live && lens is .Record | .Traffic
             let rows = s.rows[slot(lens)]
-            if rows.top > 0 || rows.within > 0.0 { s.rows[slot(lens)].top = rows.top + lines }
+            if follows && (rows.top > 0 || rows.within > 0.0) {
+                s.rows[slot(lens)].top = std.u64.saturating_add(rows.top, lines)
+            }
         }
         .ToggleInspector => if in_computer { toggle_inspector(mut s) }
         .ToggleBoundary => if in_computer {
@@ -376,73 +718,93 @@ pub fn reduce(mut s: State, move msg: Msg) -> Option<Effect> {
         .ToggleSecrets => toggle_secrets(mut s)
         .Form(form) => if s.dock is .Some(_) { s.dock_form = form }
         .Toggle(overlay) => return toggle(mut s, overlay)
-        .Confirm(confirm) => s.confirm = confirm
-        .Confirmed => if std.mem.take(mut s.confirm) is .Some(confirm) { return .Some(.Act(confirm.action)) }
-        .Search(text) => s.search = text
-        .Key(key) => if in_computer && s.overlay is .None && lens_of_key(key) is .Some(lens) { s.lens = lens }
-        .Escape => return unwind(mut s)
-        .Copy(text) => return .Some(.Copy(text))
-        .CopySelection => if in_computer && s.rows[shown].selected is .Some(seq) { return .Some(.CopyLine(seq)) }
-        .Act(action) => return .Some(.Act(action))
-        .Fleet { active, asks, at_ns } => {
-            s.active = active
-            stand(mut s, asks, at_ns)
+        .Popover(popover) => s.popover = popover
+        .Confirm(confirm) => {
+            s.popover = .None
+            s.confirm = confirm
         }
+        .Confirmed => if std.mem.take(mut s.confirm) is .Some(confirm) && holds(s, confirm.action) {
+            return [.Act(confirm.action)]
+        }
+        .Search(text) => s.search = text
+        .Key(code) => {
+            let is_free = s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None
+            if in_computer && is_free && lens_of_key(code) is .Some(lens) { s.lens = lens }
+        }
+        .Escape => return unwind(mut s)
+        .Copy(text) => return [.Copy(text)]
+        .CopySelection => if in_computer && s.rows[shown].selected is .Some(seq) { return [.CopyLine(seq)] }
+        .Act(action) => if holds(s, action) { return [.Act(action)] }
+        .Fleet(hosts) => return follow(mut s, move hosts)
+        .Asks { rows, at_ns } => stand(mut s, rows, at_ns)
         .Answer { ask, action, clicked_ns } => {
             // The keyboard answers the row it is on, wherever that row moved: only a click waits.
             let taken = match clicked_ns {
                 .Some(at_ns) => s.takes_click(ask, at_ns)
-                .None => s.asks.any { standing => standing.ask == ask }
+                .None => s.asks.any { standing => standing.key == ask }
             }
-            if taken { return .Some(.Act(action)) }
+            if taken && holds(s, action) { return [.Act(action)] }
         }
         .Resized(window) => {
             s.breakpoint = breakpoint_of(window.w)
-            s.list_height = std.num.max(window.h - CHROME_HEIGHT, 0.0)
+            unsettle(mut s)
         }
-        .WindowClosed => s.window_visible = false
-        .Deck(open) => s.deck_open = open
+        .WindowClosed => {
+            s.window_visible = false
+            // The quit question goes with the window: nothing is left waiting on it.
+            if s.overlay == .Some(.QuitConfirm) { return float(mut s, .None) }
+        }
+        .Deck(open) => {
+            s.deck_open = open
+            if open { unsettle(mut s) }
+        }
         .Settings(open) => s.settings_open = open
         .Mac(event) => return told(mut s, event)
         .Quit => return quit(mut s, s.quit_policy)
         .QuitChoice(choice) => return choose(mut s, choice)
         .QuitPolicy(policy) => s.quit_policy = policy
+        .StopFailed(code) => if s.quit_phase == .Stopping { return refuse(mut s, .Refused(code)) }
     }
-    .None
+    []
 }
 
-/// What the presenter is told to keep fresh, field for field as `ravine_presenter_show` reads it:
-/// `computer` is none in Overview, the checkpoints are both 0 for the whole record, and `first` and
-/// `count` are the rows of the lens that are drawn, latest first.
-@derive(std.Json)
-priv struct Shown {
-    host: u32, computer: Option<u64>, lens: Lens, from_checkpoint: u64, to_checkpoint: u64
-    first: u64, count: u64, selected: Option<u64>, inspector: bool
-    dock: Option<str>, overlay: Option<Overlay>, search: str, window: bool, deck: bool, settings: bool
+/// What the presenter is told to keep fresh: the computer and the lens shown, the receipt read, the
+/// line looked at, and what the docks read beside. Overview has the record of every computer that runs
+/// read on, and so does the deck.
+pub fn State.view(s: State) -> ravine.presenter.View {
+    let docks: Vec<ravine.presenter.Ask> = []
+    if s.dock is .Some(_) { docks.push(.Secrets) }
+    if s.overlay == .Some(.Extensions) { docks.push(.Extensions) }
+    let .Workspace { host, computer } = s.place else {
+        return ravine.presenter.View { docks, poll_fleet: s.window_visible || s.deck_open }
+    }
+    let of = ravine.presenter.OfComputer { computer }
+    docks.push(.Checkpoints(of))
+    if s.dock == .Some(.Boundary) { docks.push(.Hosts(of)) }
+    ravine.presenter.View {
+        host, computer: .Some(computer), lens: s.lens
+        scope: match s.span {
+            .Live => .None
+            .Receipt { from, to } => .Some(ravine.presenter.Scope { from, to })
+        }
+        record: s.filter.clone(), selected: s.rows[slot(s.lens)].selected, docks, poll_fleet: s.deck_open
+    }
 }
 
 /// The view `ravine_presenter_show` takes: all that says what the window needs from the engine now.
-pub fn build_show_json(s: State) -> str {
-    let rows = s.rows[slot(s.lens)]
-    let at = list_at(rows, std.u64.MAX)
-    let place: (u32, Option<u64>) = match s.place {
-        .Overview => (0, .None)
-        .Workspace { host, computer } => (host, .Some(computer))
-    }
-    let span: (u64, u64) = match s.span {
+pub fn build_show_json(s: State) -> str { std.json.encode(s.view()) }
+
+/// The read of the lines to draw of the record's list, which has `count`, newest first; none in Overview.
+pub fn State.rows_query(s: State, count: u64) -> Option<ravine.presenter.Query> {
+    let .Workspace { host, computer } = s.place else { return .None }
+    let at = list_at(s.rows[slot(s.lens)], count)
+    let (from, to): (u64, u64) = match s.span {
         .Live => (0, 0)
         .Receipt { from, to } => (from, to)
     }
-    std.json.encode(Shown {
-        host: place.0, computer: place.1, lens: s.lens, from_checkpoint: span.0, to_checkpoint: span.1
-        first: at.first, count: at.end - at.first
-        selected: rows.selected, inspector: s.shows_inspector()
-        dock: match s.dock {
-            .Some(.Boundary) => .Some("boundary")
-            .Some(.Secrets { .. }) => .Some("secrets")
-            .None => .None
-        }
-        overlay: s.overlay, search: s.search.clone()
-        window: s.window_visible, deck: s.deck_open, settings: s.settings_open
-    })
+    .Some(.RecordRows(ravine.presenter.RowsQuery {
+        host, computer, from, to
+        first: std.num.min(at.first, std.u32.MAX_U64).to_u32(), count: (at.end - at.first).to_u32()
+        filter: s.filter.clone()
+    }))
 }

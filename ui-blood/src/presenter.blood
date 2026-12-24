@@ -3,19 +3,29 @@
 /// layer answers from memory, so a screen is tested with no C linked.
 namespace ravine.presenter
 
-/// `RavineVersions`: a count for each thing the window shows, which moves on when that thing changed.
-/// `dirty` has a bit for each count from `fleet` on, in their order, set when it moved since the last poll.
-@repr(C, nopad)
+/// `RavineVersions`: a count for each thing the window shows, which moves on when that thing changed, and
+/// `total`, which moves on with any of them. `dirty_mask` has a `TOPIC_*` bit for each that moved since the
+/// last poll.
+@derive(abi.C) @repr(C, nopad)
 pub struct Versions {
-    pub total: u64 = 0, pub dirty: u64 = 0
-    pub fleet: u64 = 0, pub projection: u64 = 0, pub record: u64 = 0, pub inspector: u64 = 0, pub history: u64 = 0
-    pub diff: u64 = 0, pub network: u64 = 0, pub traffic: u64 = 0, pub actions: u64 = 0, pub aux: u64 = 0
-    pub jobs: u64 = 0, pub reserved: [u64; 3] = [0; 3]
+    pub total: u64 = 0, pub dirty_mask: u64 = 0
+    pub fleet: u64 = 0, pub projection: u64 = 0, pub actions: u64 = 0, pub record: u64 = 0
+    pub history: u64 = 0, pub aux: u64 = 0, pub jobs: u64 = 0, pub reserved: [u64; 7] = [0; 7]
 }
+
+/// The bits of `Versions.dirty_mask` (`RavineTopic`).
+pub const TOPIC_FLEET: u64 = 1
+pub const TOPIC_PROJECTION: u64 = 2
+pub const TOPIC_ACTIONS: u64 = 4
+pub const TOPIC_RECORD: u64 = 8
+pub const TOPIC_HISTORY: u64 = 16
+pub const TOPIC_AUX: u64 = 32
+pub const TOPIC_JOBS: u64 = 64
+pub const TOPIC_ALL: u64 = 127
 
 /// `RavineGrainReq`: the bench asked for, from `t0_ns` to `t1_ns`, and of a receipt when `to_checkpoint`
 /// is not 0. `keeps_later` puts what came after `t1_ns` in the last column too.
-@derive(Copy) @repr(C, nopad)
+@derive(abi.C, Copy) @repr(C, nopad)
 pub struct GrainRequest {
     pub computer: u64, pub t0_ns: i64, pub t1_ns: i64, pub from_checkpoint: u64 = 0, pub to_checkpoint: u64 = 0
     pub host: u32, pub keeps_later: bool = false, pub reserved: [u8; 3] = [0; 3]
@@ -23,35 +33,35 @@ pub struct GrainRequest {
 
 /// `RavineGrainCol`: one column's lines by stratum (models, tools, files, hosts, reports) and its marks:
 /// 1 a refusal, 2 a control, 4 a line that does not read, 8 a gap.
-@derive(Copy) @repr(C, nopad)
+@derive(abi.C, Copy) @repr(C, nopad)
 pub struct GrainColumn { pub counts: [u64; 5] = [0; 5], pub flags: u8 = 0, pub reserved: [u8; 7] = [0; 7] }
 
 /// `RavineStratumCounts`: the lines an aperture stands for, by `LineKind`. `overflow` are those no particle
 /// stands for, and `next_change_ns` is when the counts change with no new line, `std.i64.MAX` for never.
-@derive(Copy) @repr(C, nopad)
+@derive(abi.C, Copy) @repr(C, nopad)
 pub struct StratumCounts {
     pub of_kind: [u32; 8] = [0; 8], pub total: u64 = 0, pub overflow: u64 = 0, pub next_change_ns: i64 = 0
     pub is_idle: bool = false, pub has_gap: bool = false, pub reserved: [u8; 6] = [0; 6]
 }
 
 /// `RavineApertureParticle`: one recent line, placed from -1 to 1, with its words in the first
-/// `summary_len` bytes of `summary`.
-@repr(C, nopad)
+/// `summary_len` bytes of `summary`: what it is, ` · `, then its name.
+@derive(abi.C) @repr(C, nopad)
 pub struct ApertureParticle {
     pub seq: u64 = 0, pub computer: u64 = 0, pub u: f64 = 0.0, pub v: f64 = 0.0
     pub kind: u32 = 0, pub summary_len: u32 = 0, pub summary: [u8; 184] = [0; 184]
 }
 
 /// `RavineReceiptSlot`: one particle of a receipt, by `LineKind`.
-@derive(Copy) @repr(C, nopad)
+@derive(abi.C, Copy) @repr(C, nopad)
 pub struct ReceiptSlot { pub u: f32 = 0.0, pub v: f32 = 0.0, pub kind: u32 = 0, pub reserved: u32 = 0 }
 
 /// `RavineFeedMeta`: what is held of a computer's record. `last_seq` and `bad_seq`, the line the last
-/// check found wrong, are 0 for none. `pulses` moves on when models, tools or files came:
-/// `pulse_stratum` 0, 1 or 2.
-@derive(Copy) @repr(C, nopad)
+/// check found wrong, are 0 for none, and `first_ns`, the first moment of every line read, is
+/// `std.i64.MIN` for none. `pulses` moves on when models, tools or files came: `pulse_stratum` 0, 1 or 2.
+@derive(abi.C, Copy) @repr(C, nopad)
 pub struct FeedMeta {
-    pub log_version: u64 = 0, pub grain_version: u64 = 0, pub last_seq: u64 = 0, pub first_ns: i64 = 0
+    pub log_version: u64 = 0, pub grain_version: u64 = 0, pub last_seq: u64 = 0, pub first_ns: i64 = std.i64.MIN
     pub bad_seq: u64 = 0, pub lines: u32 = 0, pub reports: u32 = 0
     pub pulses: u32 = 0, pub pulse_stratum: u32 = 0, pub denials: u32 = 0
     pub is_bad: bool = false, pub is_unchecked: bool = false, pub may_lack_lines: bool = false, pub reserved: u8 = 0
@@ -61,30 +71,51 @@ pub struct FeedMeta {
 @derive(Copy, Eq, Show)
 pub struct Error { pub code: i32 }
 
+/// The engine is not there to take it.
+pub const ENGINE_UNREACHABLE: i32 = 1
+/// No record was read of the computer.
+pub const UNKNOWN_COMPUTER: i32 = 15
+/// Another action is under way on the same thing.
+pub const OPERATION_UNDER_WAY: i32 = 17
+/// The lines held do not say where to cut the receipt, or hold no such line.
+pub const UNKNOWN_RECEIPT: i32 = 30
+pub const HANDLE_CLOSED: i32 = 1002
+/// What was sent is not what the presenter reads: a field it does not know, or one it needs and lacks.
+pub const INVALID_ARGUMENT: i32 = 1003
+/// A presenter is open already.
+pub const ALREADY_INITIALIZED: i32 = 1006
+/// What the presenter answered is not what this window reads.
+pub const PROTOCOL_VIOLATION: i32 = 1008
+/// The engine has another history than the one the action was asked in: nothing was carried out.
+pub const HISTORY_CHANGED: i32 = 1011
 /// The answer is longer than the memory given for it.
 pub const BUFFER_TOO_SMALL: i32 = 1012
-priv const HANDLE_CLOSED: i32 = 1002
-priv const INVALID_ARGUMENT: i32 = 1003
-priv const PROTOCOL_VIOLATION: i32 = 1008
-priv const UNKNOWN_RECEIPT: i32 = 30
+/// No answer is longer, and none is read that says it is.
 priv const MAX_ANSWER: u64 = 67_108_864
+/// The room a read first has, and the most a buffer keeps once a shorter answer was read from it.
+priv const FIRST_ROOM: u64 = 4096
+priv const KEPT_ROOM: u64 = 1_048_576
 
-/// What closing does to the engines.
+/// What closing does to the engine of this Mac (`RavineQuitMode`): it goes on, it stops when no computer
+/// runs, or every computer stops and then it does.
 @derive(Copy, Eq, Show)
 pub enum QuitMode { Detach, StopIdle, StopAll }
 
-/// The engine's presenter, an op for each `ravine_presenter_*` function. No op waits.
+/// The engine's presenter, an op for each `ravine_presenter_*` function. No op waits but `close`.
 pub service PresenterApi {
-    /// Opens the presenter on `config`, `{"hosts":[{},...]}`. Every other op is of the one opened.
+    /// Opens the presenter on `config`, `{"hosts":[HOST,...]}`. Every other op is of the one opened, and a
+    /// second is refused while it is open.
     fn open(config: str) fails { Error }
-    /// Readable once a version moved: watch it, then `poll_versions`.
+    /// Readable once a version moved: watch it, then `poll_versions`. -1 for no presenter.
     fn wake_fd() -> i32
-    fn poll_versions() -> Versions
-    /// Says what the window shows, so the presenter keeps that fresh.
+    fn poll_versions() -> Versions fails { Error }
+    /// Says what the window shows, a `View` as JSON, so the presenter keeps that fresh.
     fn show(view: str) fails { Error }
-    /// Starts an action and returns its number. `secret` is wiped before this returns, whatever it answers.
+    /// Starts `action`, an `Action` as JSON, and returns its number. `secret` is wiped before this returns,
+    /// whatever it answers.
     fn act(action: str, mut secret: [u8]) -> u64 fails { Error }
-    /// Reads the answer to `query` into `out`, which grows to fit and is the caller's to use again.
+    /// Reads the answer to `query`, a `Query` as JSON, into `out`, which grows to fit and is the caller's
+    /// to use again.
     fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error }
     /// Fills `particles` with the lines the aperture shows at `now_ns`, and returns how many it wrote.
@@ -96,7 +127,8 @@ pub service PresenterApi {
         host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
     ) -> (StratumCounts, u64) fails { Error }
     fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error }
-    /// Closes the presenter. Stop watching `wake_fd` one turn before.
+    /// Closes the presenter, which is closed whatever this answers: it fails with why the engine or a
+    /// computer did not stop. Stop watching `wake_fd` one turn before.
     fn close(mode: QuitMode, timeout_ms: u32) fails { Error }
 }
 
@@ -107,7 +139,7 @@ pub service PresenterApi {
 pub service PresenterSys {
     fn open(config: [u8], mut out: u64) -> i32
     fn wake_fd(p: u64) -> i32
-    fn close(p: u64, quit_mode: u32, timeout_ms: u32) -> i32
+    fn close(p: u64, quit_mode: i32, timeout_ms: u32) -> i32
     fn poll_versions(p: u64, mut out: Versions) -> i32
     fn show(p: u64, view: [u8]) -> i32
     fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32
@@ -128,19 +160,26 @@ priv fn checked(code: i32) fails { Error } {
     if code != 0 { fail Error { code } }
 }
 
-/// Calls `read` with all the room `out` has, and with more for as long as it answers
-/// `BUFFER_TOO_SMALL`. `out` ends as the answer, or empty; the code of the last call is returned.
+/// Calls `read` with room for an answer as long as the one `out` last held, and with more for as long as
+/// it answers `BUFFER_TOO_SMALL` with a length that is longer and no longer than any answer. `out` ends
+/// as the answer, or empty; the code of the last call is returned.
 priv fn read_growing(mut out: std.bytes.Bytes, read: (mut [u8], mut u64) -> i32) -> i32 {
-    out.resize(std.num.max(out.cap(), 4096), 0)
+    // Memory that one long answer took is neither filled again for each short one nor kept.
+    if out.cap() > KEPT_ROOM && out.len() <= KEPT_ROOM { out = std.bytes.Bytes.new() }
+    out.resize(std.num.clamp(out.len(), FIRST_ROOM, MAX_ANSWER), 0)
     loop {
         let len: u64 = 0
         let room: [u8] = out.slice_mut(0, out.len())
         let code = read(mut room, mut len)
-        if code != BUFFER_TOO_SMALL || out.len() >= MAX_ANSWER {
-            out.truncate(if code == 0 { len } else { 0 })
+        if code != BUFFER_TOO_SMALL {
+            out.truncate(if code == 0 { std.num.min(len, out.len()) } else { 0 })
             return code
         }
-        out.resize(std.num.max(len, out.len() * 2), 0)
+        if len > MAX_ANSWER || len <= out.len() {
+            out.clear()
+            return BUFFER_TOO_SMALL
+        }
+        out.resize(std.num.min(std.num.max(len, out.len() * 2), MAX_ANSWER), 0)
     }
 }
 
@@ -148,14 +187,16 @@ pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
     let handle: Atomic<u64> = Atomic.new(0)
 
     fn open(config: str) fails { Error } {
+        // A second one would leave the first open, with no handle left to close it by.
+        if handle.load(.Relaxed) != 0 { fail Error { code: ALREADY_INITIALIZED } }
         let p: u64 = 0
         checked(PresenterSys.open(config, mut p))?
         handle.store(p, .Relaxed)
     }
     fn wake_fd() -> i32 { PresenterSys.wake_fd(handle.load(.Relaxed)) }
-    fn poll_versions() -> Versions {
+    fn poll_versions() -> Versions fails { Error } {
         let out = Versions {}
-        let _ = PresenterSys.poll_versions(handle.load(.Relaxed), mut out)
+        checked(PresenterSys.poll_versions(handle.load(.Relaxed), mut out))?
         out
     }
     fn show(view: str) fails { Error } { checked(PresenterSys.show(handle.load(.Relaxed), view))? }
@@ -196,7 +237,7 @@ pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
         out
     }
     fn close(mode: QuitMode, timeout_ms: u32) fails { Error } {
-        let quit_mode: u32 = match mode { .Detach => 0, .StopIdle => 1, .StopAll => 2 }
+        let quit_mode: i32 = match mode { .Detach => 0, .StopIdle => 1, .StopAll => 2 }
         checked(PresenterSys.close(handle.swap(0, .Relaxed), quit_mode, timeout_ms))?
     }
 }
@@ -231,7 +272,7 @@ pub enum MacEvent {
     Settings
     Inspector
     Overview
-    /// The number its item was listed under in `Menus.computers`.
+    /// The `MenuComputer.id` its item was listed with.
     Computer(u64)
     JumpTo
     Secrets
@@ -273,47 +314,56 @@ priv fn mac_event(kind: u32, arg: u64) -> Option<MacEvent> {
     }
 }
 
-/// What the Go menu lists, by number and by name in the same order, and what the menus let be done now.
+/// A computer of the Go menu: the number its item answers with in `MacEvent.Computer`, and its name.
+pub struct MenuComputer { pub id: u64, pub name: str }
+
+/// What the Go menu lists, in its order, and what the menus let be done now.
 pub struct Menus {
-    pub computers: Vec<u64>, pub names: Vec<str>
+    pub computers: Vec<MenuComputer>
     pub can_inspect: bool = false, pub can_reconnect: bool = false, pub quit_stops: bool = false
 }
 
 /// A window that previews a computer's ports. `ports` are its open forwards, each guest port << 16 |
 /// port of this Mac.
 pub struct Preview {
-    pub id: u64, pub computer: u64, pub store: str, pub proxy_port: u16, pub key: str
+    pub id: u64, pub computer: u64, pub store: str, pub proxy_port: u16
     pub ports: Vec<u32>, pub name: str, pub url: str
 }
 
+/// How the text pane lays its text out: wrapped, or each line kept whole and scrolled sideways.
+@derive(Copy, Eq, Show)
+pub enum TextPaneWrap { Wrap, Mono }
+
 /// The parts of Ravine's window that only macOS can draw or answer: all of `mac/ravine_mac.h`, and the
 /// clipboard. `host` is Blood's window handle, and a frame is in the window's points from its top left.
+/// An op that answers a `bool` answers false when it did nothing.
 pub service MacShellApi {
     fn register_fonts(dir: str) -> u32
     /// Call it after the first frame: the first run on a Mac compiles the materials.
-    fn register_materials(host: u64)
-    fn configure_main_window(host: u64)
+    fn register_materials(host: u64) -> bool
+    fn configure_main_window(host: u64) -> bool
     /// Adds Ravine's menus and starts the events: `wake_fd` gets a byte when one comes while none waits.
-    fn install_menus(wake_fd: i32)
+    fn install_menus(wake_fd: i32) -> bool
     fn set_menus(menus: Menus)
     fn set_appearance(look: Look)
     fn set_status_item(waiting: u32, connected: bool)
-    fn configure_deck(host: u64)
+    fn configure_deck(host: u64) -> bool
     fn poll_event() -> Option<MacEvent>
-    /// Answers every quit the Mac waits on: false calls off a logout.
-    fn answer_quit(quit: bool)
+    /// Answers every quit the Mac waits on, and returns how many: false calls off a logout.
+    fn answer_quit(quit: bool) -> u32
     fn secret_show(host: u64, frame: ui.Rect, dark: bool)
     fn secret_focus(host: u64)
     /// Gives the keyboard back to Blood from the secret field or the text pane: call it before a modal opens.
     fn secret_resign(host: u64)
     fn secret_hide(host: u64)
     /// Moves what was typed into `out` and empties the field. Returns its length: 0 when nothing was
-    /// typed, or when it does not fit.
+    /// typed, or when it does not fit, and `out` then holds nothing of it.
     fn secret_take(host: u64, mut out: [u8]) -> u64
-    /// Shows `text` in the read-only pane: `mono` keeps its lines, other text wraps.
-    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool)
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool)
     fn text_pane_hide(host: u64)
-    fn preview_open(preview: Preview) -> bool
+    /// Opens or brings forward the window of `preview`. `key` is what its proxy asks for, 64 hex digits or
+    /// none, and is wiped before this returns, whatever it answers.
+    fn preview_open(preview: Preview, mut key: [u8]) -> bool
     /// The open forwards changed: the page can load these and no others.
     fn preview_allow(preview: u64, ports: [u32])
     fn preview_close(preview: u64)
@@ -353,20 +403,43 @@ pub service MacSys {
     fn preview_sweep(stores: [u8])
 }
 
+/// Lists `menus` for the shim, which reads the names one a line: a name of two lines would put every
+/// item after it under the number of another.
+priv fn list_menus(menus: Menus) needs { MacSys } {
+    let inspect: u32 = if menus.can_inspect { 1 } else { 0 }
+    let reconnect: u32 = if menus.can_reconnect { 2 } else { 0 }
+    let stops: u32 = if menus.quit_stops { 4 } else { 0 }
+    let ids: Vec<u64> = [computer.id for computer in menus.computers]
+    let names: Vec<str> = [std.text.replace(computer.name, "\n", " ") for computer in menus.computers]
+    MacSys.set_menus(ids, std.text.join(names, "\n"), inspect | reconnect | stops)
+}
+
+/// Takes what was typed in the secret field into `out`, and returns its length: 0, with nothing of it
+/// left in `out`, when the shim took none or says it is longer than `out`.
+priv fn take_secret(host: u64, mut out: [u8]) -> u64 needs { MacSys } {
+    let len: u64 = 0
+    if MacSys.secret_take(host, mut out, mut len) != 0 && len <= out.len() { return len }
+    std.mem.volatile_zero(mut out)
+    0
+}
+
+/// Opens the window of `preview` with `key`, and wipes `key` whatever the shim answers.
+priv fn open_preview(preview: Preview, mut key: [u8]) -> bool needs { MacSys } {
+    let p = preview
+    let opened = MacSys.preview_open(p.id, p.computer, p.store, p.proxy_port, key, p.ports, p.name, p.url) != 0
+    std.mem.volatile_zero(mut key)
+    opened
+}
+
 pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn register_fonts(dir: str) -> u32 { MacSys.register_fonts(dir) }
-    fn register_materials(host: u64) { let _ = MacSys.register_materials(host) }
-    fn configure_main_window(host: u64) { let _ = MacSys.configure_main_window(host) }
-    fn install_menus(wake_fd: i32) { let _ = MacSys.install_menus(wake_fd) }
-    fn set_menus(menus: Menus) {
-        let inspect: u32 = if menus.can_inspect { 1 } else { 0 }
-        let reconnect: u32 = if menus.can_reconnect { 2 } else { 0 }
-        let stops: u32 = if menus.quit_stops { 4 } else { 0 }
-        MacSys.set_menus(menus.computers, std.text.join(menus.names, "\n"), inspect | reconnect | stops)
-    }
+    fn register_materials(host: u64) -> bool { MacSys.register_materials(host) != 0 }
+    fn configure_main_window(host: u64) -> bool { MacSys.configure_main_window(host) != 0 }
+    fn install_menus(wake_fd: i32) -> bool { MacSys.install_menus(wake_fd) != 0 }
+    fn set_menus(menus: Menus) { list_menus(menus) }
     fn set_appearance(look: Look) { MacSys.set_appearance(match look { .System => 0, .Dark => 1, .Light => 2 }) }
     fn set_status_item(waiting: u32, connected: bool) { MacSys.set_status_item(waiting, connected) }
-    fn configure_deck(host: u64) { let _ = MacSys.configure_deck(host) }
+    fn configure_deck(host: u64) -> bool { MacSys.configure_deck(host) != 0 }
     fn poll_event() -> Option<MacEvent> {
         loop {
             let arg: u64 = 0
@@ -375,25 +448,19 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
             if mac_event(kind, arg) is .Some(event) { return .Some(event) }
         }
     }
-    fn answer_quit(quit: bool) { let _ = MacSys.answer_quit(quit) }
+    fn answer_quit(quit: bool) -> u32 { MacSys.answer_quit(quit) }
     fn secret_show(host: u64, frame: ui.Rect, dark: bool) {
         MacSys.secret_show(host, frame.x, frame.y, frame.w, frame.h, dark)
     }
     fn secret_focus(host: u64) { MacSys.secret_focus(host) }
     fn secret_resign(host: u64) { MacSys.secret_resign(host) }
     fn secret_hide(host: u64) { MacSys.secret_hide(host) }
-    fn secret_take(host: u64, mut out: [u8]) -> u64 {
-        let len: u64 = 0
-        if MacSys.secret_take(host, mut out, mut len) == 0 { 0 } else { len }
-    }
-    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool) {
-        MacSys.text_pane_show(host, frame.x, frame.y, frame.w, frame.h, text, mono, dark)
+    fn secret_take(host: u64, mut out: [u8]) -> u64 { take_secret(host, mut out) }
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
+        MacSys.text_pane_show(host, frame.x, frame.y, frame.w, frame.h, text, wrap == .Mono, dark)
     }
     fn text_pane_hide(host: u64) { MacSys.text_pane_hide(host) }
-    fn preview_open(preview: Preview) -> bool {
-        let p = preview
-        MacSys.preview_open(p.id, p.computer, p.store, p.proxy_port, p.key, p.ports, p.name, p.url) != 0
-    }
+    fn preview_open(preview: Preview, mut key: [u8]) -> bool { open_preview(preview, mut key) }
     fn preview_allow(preview: u64, ports: [u32]) { MacSys.preview_allow(preview, ports) }
     fn preview_close(preview: u64) { MacSys.preview_close(preview) }
     fn preview_close_all() { MacSys.preview_close_all() }
@@ -401,175 +468,970 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn copy_to_clipboard(host: u64, text: str) { let _ = ui.WindowHost.clipboard_write(host, text) }
 }
 
-/// What a line is shown as (`RavineLineKind`, in its order).
-@derive(std.Json, Copy, Eq, Show)
-@std.Json(rename_all: "snake_case")
+/// What a line is shown as (`RavineLineKind`, in its order): the `kind` of a particle and of a slot.
+@derive(Copy, Eq, Show)
 pub enum LineKind { Model, Tool, File, Host, Denied, Report, Gap, Unreadable }
 
-/// A request of a computer's program that waits for the owner's answer.
-@derive(std.Json)
-pub struct WaitingAsk { pub id: u64, pub computer: u64, pub host: str, pub line: u64, pub what: str }
+// What `show`, `act` and `read_into` take, written as the presenter reads it and in no other way: a case
+// of a union is `{"kind":K,"data":D}`, and one that holds nothing has no `data`. The presenter refuses a
+// field it does not know, so each type names all it takes and nothing else, and a field has a default
+// here only where the presenter gives it one.
 
-/// A message shown for a moment.
-@derive(std.Json)
-pub struct ToastItem { pub id: u64, pub text: str, pub is_error: bool = false }
+/// The four ways to read a computer's record.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum Lens { Record, Diff, Network, Traffic }
 
-/// A computer as Overview and the switcher show it. `state` is the engine's word: `running`, `paused`,
-/// `stopped` or a state between them. A fork names the computer it came from and the checkpoint it
-/// started at. `is_damaged` when its record was found damaged.
-@derive(std.Json)
-pub struct ComputerItem {
-    pub id: u64, pub host: u32, pub name: str, pub state: str, pub network_mode: str
-    pub forked_from: Option<u64>, pub forked_at: Option<u64>, pub waiting: u32 = 0, pub is_damaged: bool = false
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum RecordIs { All, Fact, Report }
+
+/// Which lines of a record are listed: those of the kinds whose bit is set (`RecordKind`, the first the
+/// lowest bit), facts, reports or both, those that hold `search`, and those of a span of time.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Filter {
+    pub kinds: Option<u64> = .None
+    @std.Json(rename: "is")
+    pub shown: RecordIs = .All
+    pub search: str = ""
+    pub since_ns: Option<i64> = .None
+    pub until_ns: Option<i64> = .None
 }
 
-/// Every computer of every host, and what waits on the owner. `active` counts the computers that are
-/// not stopped and the operations under way: what a quit asks about.
-@derive(std.Json)
-pub struct FleetSnapshot {
-    pub is_connected: bool, pub active: u32
-    pub computers: Vec<ComputerItem>, pub asks: Vec<WaitingAsk>, pub toasts: Vec<ToastItem>
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct OfHost { pub host: u32 = 0 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct OfComputer { pub computer: u64 }
+
+/// What came to a computer from a checkpoint to another.
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Between { pub computer: u64, pub from: u64, pub to: u64 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ReceiptsAsk { pub computer: u64, pub since_ns: Option<i64> = .None, pub until_ns: Option<i64> = .None }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ExtensionAsk { pub id: str, pub computer: Option<u64> = .None }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PanelAsk { pub computer: u64, pub extension: str, pub panel: str }
+
+/// One read of an engine that the presenter keeps fresh beside the lens shown (`presenter_ask.Ask`):
+/// a `View` lists those its docks show, and `Query.Aux` reads what one last answered.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum Ask {
+    /// A computer's checkpoints, for its rail. Overview's History is `Query.HistoryRows`.
+    Checkpoints { data: OfComputer }
+    /// The hosts a computer may reach, reached and was refused.
+    Hosts { data: OfComputer }
+    SshInfo { data: OfComputer }
+    RecordHead { data: OfComputer }
+    Receipts { data: ReceiptsAsk }
+    Receipt { data: Between }
+    Diff { data: Between }
+    Secrets
+    Extensions
+    Extension { data: ExtensionAsk }
+    /// The panels of the Traffic lens.
+    Panels
+    Panel { data: PanelAsk }
 }
 
-/// A checkpoint on the rail, of the computer or of one it was forked from. `seq` is the last line it holds.
-@derive(std.Json)
-pub struct CheckpointItem { pub id: u64, pub computer: u64, pub label: str, pub seq: u64, pub at_ns: i64 }
+/// A receipt: from a checkpoint, 0 for the one before, to another.
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Scope { pub from: u64 = 0, pub to: u64 }
 
-/// One row of a lens. `bytes` is the size change of a Diff row, and the size of a Network or Traffic row.
-/// `is_damaged` at or after the line the record was found damaged at.
-@derive(std.Json)
-pub struct LensRow {
-    pub seq: u64, pub kind: LineKind, pub at_ns: i64, pub text: str
-    pub detail: str = "", pub bytes: i64 = 0, pub is_damaged: bool = false
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PanelRef { pub extension: str, pub panel: str }
+
+/// What the window shows, as `ravine_presenter_show` takes it: all that it names is read, and kept up to
+/// date while it is shown. `scope` is none for the record as it goes on, `selected` is the line looked
+/// at, and `poll_fleet` has the record of every computer that runs read on, on every host.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct View {
+    pub host: u32 = 0
+    pub computer: Option<u64> = .None
+    pub lens: Lens = .Record
+    pub scope: Option<Scope> = .None
+    pub record: Filter = Filter {}
+    pub selected: Option<u64> = .None
+    pub docks: Vec<Ask> = []
+    pub visible_panels: Vec<PanelRef> = []
+    pub poll_fleet: bool = false
 }
 
-/// The line a record was found damaged at, pinned over its lens.
-@derive(std.Json)
-pub struct IntegrityPin { pub computer: u64, pub bad_seq: u64, pub text: str }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum NetworkMode { Open, Limited, Closed }
 
-/// Rows `first..first + rows.len()` of a lens, latest first, of `total`. `has_gap` when the span holds a
-/// gap: its totals are then at least what is shown.
-@derive(std.Json)
-pub struct LensPage {
-    pub total: u64, pub first: u64 = 0, pub has_gap: bool = false
-    pub pin: Option<IntegrityPin>, pub rows: Vec<LensRow>
+/// What to copy from this Mac into a computer, once: `source` is an absolute path, and `dest` is
+/// relative to the home of the computer's user.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ImportSpec {
+    pub source: str, pub dest: str, pub include_ignored: bool, pub include_env: bool, pub https_remotes: bool
 }
 
-/// One value the inspector shows, copied by a click.
-@derive(std.Json)
-pub struct Fact { pub name: str, pub value: str }
+/// `copy_in` is imported once the computer is set up and started.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Setup { pub name: str, pub network_mode: NetworkMode, pub copy_in: Option<ImportSpec> = .None }
 
-/// What the inspector shows of a line. `raw` is the line as recorded, for the text pane.
-@derive(std.Json)
-pub struct InspectorData { pub seq: u64, pub title: str, pub facts: Vec<Fact>, pub raw: str }
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ImportFiles { pub computer: u64, pub spec: ImportSpec }
 
-/// A computer's boundary. A port is guest port << 16 | port of this Mac, and `secrets` are the names of
-/// those attached.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum ComputersCall {
+    Setup { data: Setup }
+    Start { data: OfComputer }
+    Stop { data: OfComputer }
+    Pause { data: OfComputer }
+    Resume { data: OfComputer }
+    Drop { data: OfComputer }
+    Import { data: ImportFiles }
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct SetMode { pub computer: u64, pub mode: NetworkMode }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct HostChange { pub computer: u64, pub host: str }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct RuleRef { pub computer: u64, pub id: str }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct AskUnlisted { pub computer: u64, pub on: bool }
+
+/// How one line of an ask is answered.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum AskAction { AllowOnce, AllowAndAdd, Deny, AlwaysDeny }
+
+/// An answer to the line `line` of the request whose `fingerprint`, 64 hex digits, the ask gave, at the
+/// `revision` of the ask the person saw: one given to an older revision is refused.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct AskAnswer {
+    pub computer: u64, pub fingerprint: str, pub line: u32, pub action: AskAction, pub revision: u64
+}
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct AskDismiss { pub computer: u64, pub fingerprint: str, pub line: u32 }
+
+/// `127.0.0.1:port` of this Mac granted to a computer, under the label `name`.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ServiceGrant { pub computer: u64, pub port: u16, pub name: str }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ServiceRef { pub computer: u64, pub port: u16 }
+
+/// The changes of a computer's boundary. Adding a rule is not here: only an extension adds one.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum NetworkCall {
+    SetMode { data: SetMode }
+    AllowHost { data: HostChange }
+    RevokeHost { data: HostChange }
+    ReadHost { data: HostChange }
+    UnreadHost { data: HostChange }
+    RemoveRule { data: RuleRef }
+    AskUnlisted { data: AskUnlisted }
+    AnswerAsk { data: AskAnswer }
+    DismissAsk { data: AskDismiss }
+    GrantService { data: ServiceGrant }
+    RevokeService { data: ServiceRef }
+}
+
+/// A secret to add. Its value goes beside the action, in memory that is wiped, and never in it.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct SecretAdd { pub name: str, pub allowed_hosts: Vec<str> }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Attachment { pub secret: u64, pub computer: u64, pub env_var: str }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Detachment { pub secret: u64, pub computer: u64 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct SecretRef { pub secret: u64 }
+
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum SecretsCall {
+    Add { data: SecretAdd }
+    Attach { data: Attachment }
+    Detach { data: Detachment }
+    Delete { data: SecretRef }
+}
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct CheckpointCreate { pub computer: u64, pub label: Option<str> = .None }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Restore { pub computer: u64, pub checkpoint: u64 }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Fork { pub computer: u64, pub checkpoint: u64, pub name: str }
+
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum CheckpointsCall {
+    Create { data: CheckpointCreate }
+    Restore { data: Restore }
+    Fork { data: Fork }
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct LinkRef { pub link: u64 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum LinksCall {
+    Approve { data: LinkRef }
+    Deny { data: LinkRef }
+}
+
+/// What a port of this Mac reaches: a sign-in's callback, taken once, one port of the computer, or the
+/// computer's preview proxy, whose `guest_port` is 0.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PortKind { OneshotCallback, Forward, Preview }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PortOpen { pub computer: u64, pub guest_port: u16, pub kind: PortKind }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PortRef { pub port: u64 }
+
+/// The ports of a computer, `first` to `last`, that open on this Mac as soon as a program listens.
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PortRange { pub computer: u64, pub first: u16, pub last: u16 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum PortsCall {
+    Open { data: PortOpen }
+    Close { data: PortRef }
+    Grant { data: PortRange }
+    Revoke { data: PortRange }
+}
+
+/// `shown_digest`: the 64 hex digits of the extension the person was shown.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ExtensionInstall { pub computer: u64, pub id: str, pub shown_digest: str }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ExtensionOn { pub computer: u64, pub id: str }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ExtensionRef { pub id: str }
+
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum ExtensionsCall {
+    Install { data: ExtensionInstall }
+    Disable { data: ExtensionOn }
+    Enable { data: ExtensionInstall }
+    Remove { data: ExtensionRef }
+}
+
+/// A call that changes an engine's state (`api.MutationCall`), by its group.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum Call {
+    Computers { data: ComputersCall }
+    Network { data: NetworkCall }
+    Secrets { data: SecretsCall }
+    Checkpoints { data: CheckpointsCall }
+    Links { data: LinksCall }
+    Ports { data: PortsCall }
+    Extensions { data: ExtensionsCall }
+}
+
+/// A secret attached to a computer, after each of its hosts the computer may not reach is allowed, and
+/// each it does not read is read, when asked.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct AttachSecret {
+    pub secret: u64, pub computer: u64, pub env_var: str, pub allows_hosts: bool = false, pub reads_hosts: bool = false
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct PreviewPort { pub computer: u64, pub guest_port: u16 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum ReceiptTarget {
+    ById { data: u64 }
+    Between { data: Between }
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ExportFormat { Markdown, Jsonl, Bundle }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct ReceiptExport {
+    pub target: ReceiptTarget, pub format: ExportFormat, pub include_record: bool, pub include_diffs: bool
+    pub dest_path: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Manifest { pub manifest: str }
+
+/// Unless `force`, an engine with a computer that is not stopped, or an operation under way, is not
+/// stopped. `app_managed_only` leaves alone an engine this app did not start.
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct EngineStop { pub force: bool = false, pub app_managed_only: bool = true }
+
+/// Something asked of this Mac or of its servers: `op` names it, and `args` is its arguments, a JSON object.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct LocalJob {
+    pub op: str
+    @std.Json(raw: true)
+    pub args: str
+}
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct SshConfig { pub target: str, pub remote_data: Option<str> = .None, pub remote_ravine: Option<str> = .None }
+
+/// A host to follow: the engine of this Mac by its `data_dir`, or a server by its `name` and how ssh
+/// reaches it.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct HostConfig {
+    pub name: Option<str> = .None, pub data_dir: Option<str> = .None, pub ssh: Option<SshConfig> = .None
+}
+
+/// What `PresenterApi.open` takes: the hosts, numbered from 0.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Config { pub hosts: Vec<HostConfig> }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Lines { pub lines: u32 }
+
+/// What a person asks for. From `PreviewKey` to `Local` they are jobs, whose result is read once with
+/// `Query.JobResult`; `FollowHost` answers the number of the host.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum Do {
+    Call { data: Call }
+    /// Each once the one before it ended done.
+    Sequence { data: Vec<Call> }
+    Attach { data: AttachSecret }
+    /// A forward of the port, then the computer's preview proxy, each unless there is one.
+    Preview { data: PreviewPort }
+    PreviewKey { data: PortRef }
+    ExportReceipt { data: ReceiptExport }
+    ImportExtension { data: Manifest }
+    StopEngine { data: EngineStop }
+    Local { data: LocalJob }
+    FollowHost { data: HostConfig }
+    UnfollowHost
+    /// Reads `lines` more of the record shown, from the disk.
+    ReadOlder { data: Lines }
+    ReadAgain
+    Reconnect
+    DismissImport { data: OfComputer }
+}
+
+/// Whether it changes an engine's state. Such an action names things by numbers that are of one history,
+/// so it is asked in the history the person saw and in no other.
+pub fn Do.changes_state(d: Do) -> bool { d is .Call(_) | .Sequence(_) | .Attach(_) | .Preview(_) }
+
+/// What `ravine_presenter_act` takes: `do`, asked of host `host` in `history`, the 32 hex digits the
+/// fleet gave for the state the person saw. The presenter carries out in any history an action that
+/// names none, so one that changes a state always names its own.
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct Action {
+    pub host: u32 = 0
+    @std.Json(omit_empty: true)
+    pub history: Option<str> = .None
+    pub do: Do
+}
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct RowsQuery {
+    pub host: u32 = 0, pub computer: u64, pub from: u64 = 0, pub to: u64 = 0, pub first: u32 = 0, pub count: u32
+    pub filter: Filter = Filter {}
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct LineQuery { pub host: u32 = 0, pub computer: u64, pub seq: u64, pub sub: u64 = 0 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum HistoryCategory { Checkpoint, Fork, Restore, Boundary, Lifecycle }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct HistoryQuery {
+    pub host: u32 = 0, pub first: u32 = 0, pub count: u32
+    pub computers: Vec<u64> = [], pub categories: Vec<HistoryCategory> = [], pub search: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct DiffQuery { pub host: u32 = 0, pub computer: u64, pub from: u64, pub to: u64 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct NetworkQuery { pub host: u32 = 0, pub computer: u64 }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct AuxQuery { pub host: u32 = 0, pub ask: Ask }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct JobQuery { pub id: u64 }
+
+/// A question to `read_into`, and the type its answer reads as.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
+pub enum Query {
+    /// `Fleet`: each host, its connection, its computers and what is wrong with their records.
+    Fleet
+    /// `Projection`: the state of a host's engine.
+    Projection { data: OfHost }
+    /// `Actions`: what is under way and how the last ones ended.
+    Actions { data: OfHost }
+    /// `RecordRows`: `count` lines of a record after the `first` ones, newest first, or of a receipt of
+    /// it when `to` names one.
+    RecordRows { data: RowsQuery }
+    /// `InspectedLine`.
+    RecordInspector { data: LineQuery }
+    /// `HistoryRows`: Overview's History, each entry with the call that takes it back, if one does.
+    HistoryRows { data: HistoryQuery }
+    /// `Kept<Diff>`.
+    Diff { data: DiffQuery }
+    /// `Kept<HostLists>`.
+    Network { data: NetworkQuery }
+    /// A `Kept` of the panels of the Traffic lens.
+    Traffic { data: OfHost }
+    /// A `Kept` of what the ask reads: `Checkpoints`, `HostLists`, `Secrets`, `Diff`.
+    Aux { data: AuxQuery }
+    /// `JobResult`: a job, which is forgotten once it ended and was read.
+    JobResult { data: JobQuery }
+}
+
+// What the presenter answers. Each type names what this window reads of an answer, by the names the
+// presenter writes: what it writes beside is passed over.
+
+/// How the connection to a host's engine stands.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum HostPhase { Disconnected, Connecting, Live, Resyncing }
+
+/// Why a connection took the place of one that worked.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum HostReason { None, Reconnected, OutcomeUnknown, HistoryChanged, SessionEvicted }
+
+/// `NotObserved`: the engine does not know whether the computer runs.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ComputerState {
+    SettingUp, Stopped, Starting, Running, Stopping, Pausing, Paused, Resuming, Dropping, Restoring, NotObserved
+}
+
+/// Why a computer is paused that nobody asked to pause.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PauseCause { DiskFull, DiskFailed }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum RecorderState { Running, Behind, Stopped }
+
+/// What the last check of a record found, when it did not find it whole: the line it found wrong, or
+/// that it could not run, with the name of what it failed with.
+@derive(std.Json, Eq, Show)
+pub struct RecordCheck {
+    pub is_unchecked: bool, pub bad_seq: Option<u64> = .None, pub checked_lines: Option<u64> = .None
+    pub failure: Option<str> = .None
+}
+
+/// A computer as the fleet tells it. `waiting_links` are its sign-ins that wait for an answer, `refused`
+/// the connections its aperture shows refused, and `damaged_above` the computer it was forked from whose
+/// record was found damaged.
 @derive(std.Json)
-pub struct BoundaryConfig {
-    pub network_mode: str, pub allowed_hosts: Vec<str>, pub seen_hosts: Vec<str>, pub refused_hosts: Vec<str>
-    pub forward_ports: Vec<u32>, pub callback_ports: Vec<u32>, pub secrets: Vec<str>
+pub struct FleetComputer {
+    pub id: u64, pub name: str, pub state: ComputerState, pub network_mode: NetworkMode
+    pub pause_cause: Option<PauseCause> = .None, pub waiting_links: u64 = 0
+    pub refused: Option<u32> = .None, pub has_gap: Option<bool> = .None, pub record_code: Option<i32> = .None
+    pub check: Option<RecordCheck> = .None, pub damaged_above: Option<u64> = .None
+}
+
+/// A host as the fleet tells it. `name` is a server's, and none for the engine of this Mac. `history`,
+/// `secrets` and `computers` are of the state its engine last showed: there is none before the first.
+/// `check` is of the engine's own record.
+@derive(std.Json)
+pub struct FleetHost {
+    pub index: u32, pub name: Option<str> = .None, pub is_followed: bool
+    pub phase: HostPhase, pub reason: HostReason, pub code: i32
+    pub engine_version: Option<u16> = .None, pub recorder_state: Option<RecorderState> = .None
+    pub recorder_lag: Option<u64> = .None, pub check: Option<RecordCheck> = .None
+    pub history: Option<str> = .None, pub secrets: Option<u64> = .None, pub computers: Vec<FleetComputer> = []
+}
+
+/// What `Query.Fleet` answers. `image` is what the engine says of the Linux image it gets ready while a
+/// computer is set up, as JSON, and empty otherwise.
+@derive(std.Json)
+pub struct Fleet {
+    pub v: u16, pub hosts: Vec<FleetHost>
+    @std.Json(raw: true)
+    pub image: str = ""
+}
+
+/// A computer's row of the state. A fork names the computer it came from and the checkpoint it started
+/// at. `hosts` are those it may reach, `read_hosts` those whose traffic the boundary reads, and
+/// `ask_revision` the number of its open ask as last seen.
+@derive(std.Json)
+pub struct ComputerRow {
+    pub id: u64, pub name: str, pub state: ComputerState, pub network_mode: NetworkMode
+    pub last_checkpoint: Option<u64> = .None, pub parent_computer: Option<u64> = .None
+    pub parent_checkpoint: Option<u64> = .None, pub op: Option<u64> = .None
+    pub hosts: Vec<str>, pub read_hosts: Vec<str>, pub ask_unlisted: bool = false, pub ask_revision: u64 = 0
+    pub pause_cause: Option<PauseCause> = .None
 }
 
 /// A secret, never its value.
 @derive(std.Json)
-pub struct SecretItem { pub name: str, pub allowed_hosts: Vec<str>, pub attached_to: Vec<u64> }
+pub struct SecretRow { pub id: u64, pub name: str, pub hosts: Vec<str> }
 
-/// What the docks show: the boundary of the computer asked about, and every secret.
 @derive(std.Json)
-pub struct AuxSnapshot { pub boundary: Option<BoundaryConfig>, pub secrets: Vec<SecretItem> }
+pub struct AttachmentRow { pub secret: u64, pub computer: u64, pub env_var: str }
 
-/// A change the engine was sent and has not carried out yet: its knob or row is drawn dashed.
+/// A sign-in a program of a computer asked for, which waits for a yes.
 @derive(std.Json)
-pub struct ActionGhost { pub id: u64, pub computer: Option<u64>, pub what: str, pub value: str }
+pub struct LinkRow {
+    pub id: u64, pub computer: u64, pub url: str, pub callback_port: Option<u16> = .None, pub requested_awake_ns: u64
+}
 
-/// What `read_into` answers about.
-@derive(std.Json, Copy, Eq, Show)
-@std.Json(rename_all: "snake_case")
-pub enum Topic { Fleet, RecordRows, RecordInspector, HistoryRows, Diff, Network, Traffic, Actions, Aux }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PortState { Opening, Open, Closing }
 
-/// A question to `read_into`: rows `first..first + count` of a lens, latest first, line `seq` for the
-/// inspector, or the whole of a topic that has neither.
 @derive(std.Json, Copy)
-pub struct Query {
-    pub topic: Topic, pub host: u32 = 0, pub computer: u64 = 0
-    pub first: u64 = 0, pub count: u64 = 0, pub seq: u64 = 0
+pub struct PortRow {
+    pub id: u64, pub computer: u64, pub guest_port: u16, pub host_port: u16, pub kind: PortKind, pub state: PortState
 }
 
-/// Asks `query` and reads the answer as a `T`. `scratch` holds the text, and is the caller's to use again.
-pub fn read<T: std.Json>(query: Query, mut scratch: std.bytes.Bytes) -> T needs { PresenterApi } fails { Error } {
-    PresenterApi.read_into(std.json.encode(query), mut scratch)?
-    std.json.decode_bytes<T>(scratch) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+/// An operation under way, with the engine's name for what it does.
+@derive(std.Json)
+pub struct OperationRow { pub id: u64, pub computer: Option<u64> = .None, pub kind: str }
+
+/// Where a line of an ask is: a request waits, it ended unanswered, or its answer is on its way.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum AskLineStatus { Held, NotAnswered, Answered }
+
+/// One line of a computer's open ask: a request or a connection held for an answer. An empty `method`
+/// is a connection held whole, and a `service` that is not 0 the port of this Mac a held call goes to.
+@derive(std.Json)
+pub struct AskLineRow {
+    pub computer: u64, pub fingerprint: str, pub line: u32, pub host: str, pub port: u16
+    pub method: str, pub path: str, pub status: AskLineStatus, pub answer: Option<AskAction> = .None
+    pub copies: u16, pub revision: u64, pub rule: str = "", pub tool: str = "", pub service: u16 = 0
 }
 
-/// What the fake presenter answers about `topic`, the record apart.
-priv fn fixture(topic: Topic) -> str {
-    match topic {
-        .Fleet => r#"{"is_connected":true,"active":2,"computers":[
-{"id":7,"host":0,"name":"api-refactor","state":"running","network_mode":"limited","waiting":1},
-{"id":8,"host":0,"name":"api-refactor-try","state":"paused","network_mode":"limited","forked_from":7,"forked_at":2,
-"is_damaged":true},
-{"id":3,"host":1,"name":"docs-site","state":"stopped","network_mode":"open"}],
-"asks":[{"id":21,"computer":7,"host":"registry.npmjs.org","line":6,"what":"GET /left-pad"}],
-"toasts":[{"id":1,"text":"Checkpoint #3 saved"}]}"#
-        .Diff => r#"{"total":3,"has_gap":true,"rows":[
-{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/routes.zig","detail":"modified","bytes":-312},
-{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/auth.zig","detail":"added","bytes":1820},
-{"seq":4,"kind":"gap","at_ns":4000000000,"text":"The disk was not read here"}]}"#
-        .Network => r#"{"total":2,"has_gap":true,"rows":[
-{"seq":3,"kind":"host","at_ns":3000000000,"text":"api.github.com","detail":"3 requests","bytes":6144},
-{"seq":6,"kind":"denied","at_ns":6000000000,"text":"registry.npmjs.org","detail":"1 refused"}]}"#
-        .Traffic => r#"{"total":2,"rows":[
-{"seq":6,"kind":"denied","at_ns":6000000000,"text":"GET registry.npmjs.org/left-pad","detail":"refused"},
-{"seq":3,"kind":"host","at_ns":3000000000,"text":"GET api.github.com/repos","detail":"200","bytes":2048}]}"#
-        .HistoryRows => r#"[{"id":1,"computer":7,"label":"start","seq":1,"at_ns":1000000000},
-{"id":2,"computer":7,"label":"before auth","seq":3,"at_ns":3000000000},
-{"id":3,"computer":7,"label":"tests green","seq":7,"at_ns":7000000000},
-{"id":4,"computer":8,"label":"other way","seq":5,"at_ns":9000000000}]"#
-        .RecordInspector => r#"{"seq":3,"title":"GET api.github.com/repos","facts":[
-{"name":"Host","value":"api.github.com"},{"name":"Status","value":"200"},{"name":"Size","value":"2048"}],
-"raw":"{\"seq\":3,\"host\":\"api.github.com\"}"}"#
-        .Aux => r#"{"boundary":{"network_mode":"limited","allowed_hosts":["api.github.com"],
-"seen_hosts":["api.github.com","registry.npmjs.org"],"refused_hosts":["registry.npmjs.org"],
-"forward_ports":[196611000],"callback_ports":[],"secrets":["GITHUB_TOKEN"]},
-"secrets":[{"name":"GITHUB_TOKEN","allowed_hosts":["api.github.com"],"attached_to":[7]},
-{"name":"NPM_TOKEN","allowed_hosts":["registry.npmjs.org"],"attached_to":[]}]}"#
-        .Actions => r#"[{"id":1,"computer":7,"what":"network_mode","value":"open"}]"#
-        .RecordRows => r#"{"total":8,"rows":[
-{"seq":8,"kind":"model","at_ns":8000000000,"text":"I'll run the tests again."},
-{"seq":7,"kind":"report","at_ns":7000000000,"text":"All 42 tests pass.","detail":"said by the agent, not checked"},
-{"seq":6,"kind":"denied","at_ns":6000000000,"text":"GET registry.npmjs.org/left-pad","detail":"not on the list"},
-{"seq":5,"kind":"unreadable","at_ns":5000000000,"text":"A line that does not read"},
-{"seq":4,"kind":"gap","at_ns":4000000000,"text":"12 lines were not recorded"},
-{"seq":3,"kind":"host","at_ns":3000000000,"text":"GET api.github.com/repos","bytes":2048},
-{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/routes.zig","bytes":-312},
-{"seq":1,"kind":"tool","at_ns":1000000000,"text":"bash: zig build test"}]}"#
+/// What `Query.Projection` answers: the state of one engine. Every number in it is of `history`.
+@derive(std.Json)
+pub struct Projection {
+    pub v: u16, pub history: str, pub seq: u64
+    pub computers: Vec<ComputerRow>, pub secrets: Vec<SecretRow>, pub attachments: Vec<AttachmentRow>
+    pub links: Vec<LinkRow>, pub ports: Vec<PortRow>, pub operations: Vec<OperationRow>
+    pub ask_lines: Vec<AskLineRow>
+}
+
+/// What a call acts on.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum KeyWhat {
+    Computer, NewComputer, NetworkMode, Host, NewSecret, Attachment, Secret, Link, NewPort, Port, PortGrant
+    AskUnlisted, AskLine, ExtensionOn, Extension, Service, Rule
+}
+
+/// The thing an action changes, of which one action at most is under way: `id` is a secret, a link, a
+/// port or the line of an ask, and `name` a name of the call's own text.
+@derive(std.Json, Eq, Show)
+pub struct ActionKey { pub what: KeyWhat, pub computer: u64 = 0, pub id: u64 = 0, pub name: str = "" }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ActionPhase { Sending, Accepted, UnknownOutcome }
+
+/// `Unknown`: it may or may not have been carried out, and what is shown is the engine's.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ActionEnd { Done, Refused, Failed, Unknown }
+
+/// An action under way, whose knob or row is drawn dashed, or one that ended. `call` is the `Call` it
+/// sent, as JSON. `code` is why it was refused or failed, and `is_past` when what it changed has changed
+/// again since.
+@derive(std.Json)
+pub struct ActionRow {
+    pub id: u64, pub key: ActionKey
+    @std.Json(raw: true)
+    pub call: str
+    pub phase: ActionPhase, pub op: Option<u64> = .None, pub guest_port: Option<u16> = .None
+    pub host: Option<str> = .None, pub end: Option<ActionEnd> = .None, pub code: i32 = 0, pub is_past: bool = false
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum SequenceState { Running, Done, Stopped }
+
+/// A sequence: the step `at` of `steps` is under way, or the one it stopped at, as the action `action`.
+@derive(std.Json, Copy)
+pub struct SequenceRow {
+    pub id: u64, pub steps: u64, pub at: u64, pub action: u64, pub state: SequenceState, pub code: i32
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ImportState { Copying, Ended, Unseen }
+
+@derive(std.Json)
+pub struct ImportRow {
+    pub computer: u64, pub op: u64, pub state: ImportState
+    pub ignored_folder_copied: Option<bool> = .None, pub why: Option<str> = .None
+}
+
+/// An operation that failed, as an event told it.
+@derive(std.Json)
+pub struct FailedRow {
+    pub op: u64, pub kind: Option<str> = .None, pub computer: Option<u64> = .None, pub code: i32
+    pub is_waited_for: bool
+}
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum JobWhat { PreviewKey, ExportReceipt, ImportExtension, StopEngine, Local }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum JobState { Queued, UnderWay, Ended }
+
+/// A job: `host` is none for one of this Mac, and `progress` names what it is at, `sent` of `total`.
+@derive(std.Json)
+pub struct JobRow {
+    pub id: u64
+    @std.Json(omit_empty: true)
+    pub host: Option<u32> = .None
+    pub what: JobWhat, pub state: JobState, pub code: i32
+    @std.Json(omit_empty: true)
+    pub progress: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub sent: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub total: Option<u64> = .None
+}
+
+/// What `Query.Actions` answers of a host.
+@derive(std.Json)
+pub struct Actions {
+    pub v: u16, pub under_way: Vec<ActionRow>, pub ended: Vec<ActionRow>, pub sequences: Vec<SequenceRow>
+    pub imports: Vec<ImportRow>, pub failed: Vec<FailedRow>, pub jobs: Vec<JobRow>
+}
+
+/// What `Query.JobResult` answers: the job, and once it ended what it gave, as JSON, or empty. The key
+/// of a preview is read with `read_preview_key`, which leaves no copy of it.
+@derive(std.Json)
+pub struct JobResult {
+    pub v: u16
+    @std.Json(flatten: true)
+    pub job: JobRow
+    @std.Json(raw: true)
+    pub result: str = ""
+}
+
+/// What a stored line is shown as: something Ravine saw, something a program said, or the record's own
+/// word that something is missing.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum Shown { Fact, Report, Gap }
+
+/// The kind a line is asked for by: bit `n` of `Filter.kinds` lists the `n`th.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum RecordKind { ModelCall, ToolCall, FileChange, HostReached, Control, Gap, Report }
+
+/// How a connection ended that reached no host: Ravine refused it, or nobody answered.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum Outcome { Reached, Refused, Failed }
+
+/// What the presenter read of a line. `moment` marks a checkpoint's moment, a word of Ravine's to itself.
+@derive(std.Json, Copy, Eq, Show)
+pub struct RecordRow {
+    pub seq: u64, pub time_ns: i64, pub shown: Shown, pub query: RecordKind
+    @std.Json(omit_empty: true)
+    pub outcome: Option<Outcome> = .None
+    @std.Json(omit_empty: true)
+    pub moment: Option<bool> = .None
+}
+
+/// One line of a record: `raw` as it is stored. A line that does not read has no `row`, and the `seq` of
+/// the line before it with a `sub` that is not 0. `computer` is whose record it is of, in a receipt that
+/// crosses a fork.
+@derive(std.Json)
+pub struct RecordLine {
+    @std.Json(omit_empty: true)
+    pub computer: Option<u64> = .None
+    pub seq: u64, pub sub: u64 = 0
+    @std.Json(omit_empty: true)
+    pub row: Option<RecordRow> = .None
+    pub raw: str
+}
+
+/// What the line is drawn as; none for one the lenses do not list as a kind of their own.
+pub fn RecordLine.kind(line: RecordLine) -> Option<LineKind> {
+    let .Some(row) = line.row else { return .Some(.Unreadable) }
+    match row.shown {
+        .Report => .Some(.Report)
+        .Gap => .Some(.Gap)
+        .Fact => match row.query {
+            .ModelCall => .Some(.Model)
+            .ToolCall => .Some(.Tool)
+            .FileChange => .Some(.File)
+            .HostReached => match row.outcome ?? .Reached {
+                .Reached => .Some(.Host)
+                .Refused => .Some(.Denied)
+                .Failed => .None
+            }
+            .Control | .Gap | .Report => .None
+        }
     }
 }
 
+/// How far the read of a record from the disk is.
+@derive(std.Json, Copy, Eq, Show)
+pub struct DiskReading {
+    pub is_reading: bool = false, pub has_older: bool = false, pub reached_start: bool = false
+    pub searched_all: bool = false, pub is_full: bool = false, pub is_unavailable: bool = false
+}
+
+/// What `Query.RecordRows` answers. `has_more` when lines come after those asked for, `code` why the
+/// last read of the record gave none, `held` how many lines are held, and `total_lines` how many the
+/// disk has.
+@derive(std.Json)
+pub struct RecordRows {
+    pub v: u16, pub rows: Vec<RecordLine>, pub has_more: bool, pub is_read: bool, pub code: i32, pub held: u64
+    pub may_lack_lines: bool, pub total_lines: u64, pub total_reports: u64, pub disk: DiskReading
+}
+
+/// What `Query.RecordInspector` answers: one line, and the matcher's opinion of it, as JSON, or empty.
+@derive(std.Json)
+pub struct InspectedLine {
+    pub v: u16, pub seq: u64, pub sub: u64 = 0
+    @std.Json(omit_empty: true)
+    pub row: Option<RecordRow> = .None
+    pub raw: str
+    @std.Json(raw: true, omit_empty: true)
+    pub opinion: str = ""
+}
+
+/// One entry of History. `history` is the one it happened in, and `revert` the call that undoes it or
+/// goes back past it, in the history of the state shown.
+@derive(std.Json)
+pub struct HistoryRow {
+    pub seq: u64, pub history: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub time_ns: Option<i64> = .None
+    pub computer: Option<u64> = .None, pub category: HistoryCategory, pub title: str, pub revert: Option<Call> = .None
+}
+
+/// What `Query.HistoryRows` answers. `is_partial` when it may miss events.
+@derive(std.Json)
+pub struct HistoryRows { pub v: u16, pub rows: Vec<HistoryRow>, pub has_more: bool, pub is_partial: bool }
+
+/// What an engine last answered to a read the window shows: `value` once it did, and `code` why the
+/// last read gave none. `is_shown` when a view asks for it.
+@derive(std.Json, Copy)
+pub struct Kept<T> { pub v: u16, pub is_shown: bool, pub code: i32 = 0, pub value: Option<T> = .None }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum CheckpointTrigger { Asked, Scheduled, BeforeRestore, BeforeDrop }
+
+/// A checkpoint on the rail.
+@derive(std.Json)
+pub struct CheckpointRow {
+    pub id: u64, pub created_at_ns: i64, pub trigger: CheckpointTrigger
+    pub label: Option<str> = .None, pub parent: Option<u64> = .None
+}
+
+/// What `Ask.Checkpoints` reads.
+@derive(std.Json)
+pub struct Checkpoints { pub rows: Vec<CheckpointRow> }
+
+/// What `Ask.Hosts` and `Query.Network` read: the hosts a computer may reach, those the boundary reads,
+/// and those the record names last as reached and as refused, with how many more of each it holds.
+@derive(std.Json)
+pub struct HostLists {
+    pub allowed: Vec<str>, pub read: Vec<str>, pub seen: Vec<str>, pub denied: Vec<str>
+    pub seen_left_out: u32 = 0, pub denied_left_out: u32 = 0
+}
+
+/// A secret, never its value. `value_missing` when the engine no longer has it.
+@derive(std.Json)
+pub struct SecretSummary {
+    pub id: u64, pub name: str, pub allowed_hosts: Vec<str>, pub attached_computers: Vec<u64>
+    pub value_missing: bool = false
+}
+
+/// What `Ask.Secrets` reads.
+@derive(std.Json)
+pub struct Secrets { pub rows: Vec<SecretSummary> }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum DiffKind { Added, Removed, Changed }
+
+@derive(std.Json)
+pub struct DiffRow {
+    pub path: str, pub kind: DiffKind, pub size_before: Option<u64> = .None, pub size_after: Option<u64> = .None
+}
+
+/// Something the record says of a receipt, in its own words.
+@derive(std.Json)
+pub struct Fact { pub kind: str, pub text: str }
+
+/// What `Ask.Diff` and `Query.Diff` read: the files that changed, and before them what the record is
+/// missing of the span: the rows are then at least what changed.
+@derive(std.Json)
+pub struct Diff { pub gaps: Vec<Fact> = [], pub omitted_gaps: u64 = 0, pub rows: Vec<DiffRow> }
+
+/// Says what the window shows.
+pub fn show(view: View) needs { PresenterApi } fails { Error } {
+    PresenterApi.show(std.json.encode(view))?
+}
+
+/// Starts `action` and returns its number. `secret` is wiped before this returns, whatever it answers.
+pub fn act(action: Action, mut secret: [u8]) -> u64 needs { PresenterApi } fails { Error } {
+    PresenterApi.act(std.json.encode(action), mut secret)?
+}
+
+/// Asks `query` and reads the answer as a `T`. `scratch` holds the text, and is the caller's to use
+/// again; the answer of a job, which may hold a key, is wiped from it first.
+pub fn read<T: std.Json>(query: Query, mut scratch: std.bytes.Bytes) -> T needs { PresenterApi } fails { Error } {
+    PresenterApi.read_into(std.json.encode(query), mut scratch)?
+    let answer = try std.json.decode_bytes<T>(scratch)
+    if query is .JobResult(_) { scratch.truncate_zeroize(0) }
+    match move answer {
+        .Ok(value) => value
+        .Err(_) => fail Error { code: PROTOCOL_VIOLATION }
+    }
+}
+
+/// What the job that asked for a preview's key answered.
+@derive(Copy, Eq, Show)
+pub enum PreviewKey {
+    /// It has not ended: ask again once `jobs` moved.
+    Waiting
+    /// The proxy asks for the key now in the first bytes of the memory given: this many.
+    Key(u64)
+    /// Its helper is of before keys, and the proxy asks for none.
+    Open
+    /// The engine started again since the preview opened: closed and opened again, it has a key.
+    Forgotten
+}
+
+/// Reads what job `job`, a `Do.PreviewKey`, answered, with the key in `key` and in no other memory:
+/// `scratch` is wiped before this returns, and so is `key` unless it answers `Key`. It fails with the
+/// code the job ended with, and with `BUFFER_TOO_SMALL` when `key` has no room for the key.
+pub fn read_preview_key(
+    job: u64, mut key: [u8], mut scratch: std.bytes.Bytes,
+) -> PreviewKey needs { PresenterApi } fails { Error } {
+    std.mem.volatile_zero(mut key)
+    PresenterApi.read_into(std.json.encode(Query.JobResult(JobQuery { id: job })), mut scratch)?
+    let answer = try key_of(scratch, mut key)
+    scratch.truncate_zeroize(0)
+    match move answer {
+        .Ok(found) => found
+        .Err(error) => {
+            std.mem.volatile_zero(mut key)
+            fail error
+        }
+    }
+}
+
+priv fn key_of(text: [u8], mut key: [u8]) -> PreviewKey fails { Error } {
+    try {
+        let job = std.json.Cursor.new(text)
+        if job.field("state")?.as_str()? != "ended" { return .Waiting }
+        let code = job.field("code")?.as_i64()?
+        if code != 0 { fail Error { code: code.to_i32() } }
+        let result = job.field("result")?
+        let kind = result.field("kind")?.as_str()?
+        if kind == "none" { return .Open }
+        if kind == "forgotten" { return .Forgotten }
+        if kind != "key" { fail Error { code: PROTOCOL_VIOLATION } }
+        let held = result.field("data")?.as_str_raw()?
+        if held.len() > key.len() { fail Error { code: BUFFER_TOO_SMALL } }
+        for i in 0..held.len() { key[i] = held[i] }
+        .Key(held.len())
+    } catch {
+        std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION }
+        _ => ?
+    }
+}
+
+// The fake presenter: a small fleet in memory, answered in the presenter's own words.
+
+/// The version of every answer.
+priv const FORM: u16 = 10
 /// The fake's computer whose record is damaged, and the line it is damaged at.
 priv const DAMAGED: u64 = 8
 priv const BAD_SEQ: u64 = 5
-/// The bits of `Versions.dirty` the fake sets alone.
-priv const RECORD_MOVED: u64 = 4
-priv const ACTIONS_MOVED: u64 = 256
+priv const SERVER_HISTORY: str = "000000000000000000000000000000b1"
+priv const NOT_SHOWN: str = r#"{"v":10,"is_shown":false}"#
+/// The key the fake's preview proxy asks for.
+priv const FAKE_KEY: str = "5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a"
 
-/// The rows of the record that `q` asks for: the eight it starts with under the `arrived` that came
-/// since, all of them from the bad line on marked when the computer is the damaged one.
-priv fn record_page(q: Query, arrived: u64) -> LensPage fails { std.json.Bad } {
-    let page = std.json.decode<LensPage>(fixture(.RecordRows))?
-    let rows: Vec<LensRow> = [
-        LensRow { seq: 8 + arrived - i, kind: .Tool, at_ns: 9_000_000_000, text: "bash: step ${arrived - i}" }
-        for i in 0..arrived
-    ]
-    rows.append_move(std.mem.take(mut page.rows))
-    if q.computer == DAMAGED {
-        page.pin = .Some(IntegrityPin { computer: DAMAGED, bad_seq: BAD_SEQ, text: "Damaged from line $BAD_SEQ" })
-        for row in mut rows { row.is_damaged = row.seq >= BAD_SEQ }
-    }
-    let end = if q.count == 0 { rows.len() } else { std.num.min(rows.len(), q.first + q.count) }
-    LensPage { total: rows.len(), first: q.first, rows: rows.slice(std.num.min(q.first, end), end), ..page }
-}
+priv const HOST_MAC: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"none","code":0,"engine_version":10,
+"recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":2,"computers":[
+{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","waiting_links":1,"refused":1,"has_gap":true,
+"record_code":0},
+{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","waiting_links":0,"refused":1,
+"has_gap":true,"record_code":0,"check":{"is_unchecked":false,"bad_seq":5,"checked_lines":8},"damaged_above":7}]}"#
+priv const HOST_MAC_REBUILT: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"history_changed","code":0,
+"engine_version":10,"recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":0,"computers":[
+{"id":7,"name":"fresh-start","state":"stopped","network_mode":"open","waiting_links":0}]}"#
+priv const HOST_SERVER: str = r#"{"index":1,"name":"build-box","is_followed":true,"phase":"live","reason":"none",
+"code":0,"engine_version":10,"recorder_state":"running","recorder_lag":0,
+"history":"000000000000000000000000000000b1","secrets":0,
+"computers":[{"id":3,"name":"docs-site","state":"stopped","network_mode":"open","waiting_links":0}]}"#
+
+priv const PROJECTION_MAC: str = r#"{"v":10,"history":"MAC_HISTORY","seq":41,"computers":[
+{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","last_checkpoint":3,"parent_computer":null,
+"parent_checkpoint":null,"op":null,"hosts":["api.github.com"],"read_hosts":[],"helper_gen":1,"policy_epoch":2,
+"acked_epoch":2,"ask_unlisted":true,"ask_revision":4,"services":[],"pause_cause":null},
+{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","last_checkpoint":4,"parent_computer":7,
+"parent_checkpoint":2,"op":null,"hosts":["api.github.com"],"read_hosts":[],"helper_gen":1,"policy_epoch":1,
+"acked_epoch":1,"ask_unlisted":false,"ask_revision":0,"services":[],"pause_cause":null}],
+"secrets":[{"id":1,"name":"GITHUB_TOKEN","hosts":["api.github.com"]},
+{"id":2,"name":"NPM_TOKEN","hosts":["registry.npmjs.org"]}],
+"attachments":[{"secret":1,"computer":7,"env_var":"GITHUB_TOKEN"}],
+"links":[{"id":5,"computer":7,"url":"https://github.com/login/device","callback_port":null,
+"requested_awake_ns":900000000}],
+"ports":[{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,
+"granted_by":"you"}],
+"operations":[],"rules":[],
+"ask_lines":[{"computer":7,"fingerprint":"9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f","line":6,
+"host":"registry.npmjs.org","port":443,"method":"GET","path":"/left-pad","body_sha256":null,"rule_version":2,
+"status":"held","answer":null,"copies":1,"revision":4,"rule":"","tool":"","service":0}],
+"extensions":[],"listeners":[],"port_grants":[]}"#
+/// The state of an engine with one stopped computer and nothing else.
+priv const PROJECTION_BARE: str = r#"{"v":10,"history":"THE_HISTORY","seq":3,"computers":[
+{"id":THE_ID,"name":"THE_NAME","state":"stopped","network_mode":"open","last_checkpoint":null,"parent_computer":null,
+"parent_checkpoint":null,"op":null,"hosts":[],"read_hosts":[],"helper_gen":0,"policy_epoch":0,"acked_epoch":0,
+"ask_unlisted":false,"ask_revision":0,"services":[],"pause_cause":null}],
+"secrets":[],"attachments":[],"links":[],"ports":[],"operations":[],"rules":[],"ask_lines":[],"extensions":[],
+"listeners":[],"port_grants":[]}"#
+
+priv const ACTIONS_MAC: str = r#"{"v":10,"under_way":[
+{"id":1,"key":{"what":"network_mode","computer":7,"id":0,"name":""},
+"call":{"kind":"network","data":{"kind":"set_mode","data":{"computer":7,"mode":"open"}}},"phase":"sending"}],
+"ended":[{"id":2,"key":{"what":"computer","computer":8,"id":0,"name":""},
+"call":{"kind":"computers","data":{"kind":"pause","data":{"computer":8}}},"phase":"accepted","op":null,
+"accepted":{"kind":"unchanged"},"end":"done","code":0,"is_past":false}],
+"sequences":[],"imports":[],"failed":[],"jobs":THE_JOBS}"#
+priv const ACTIONS_NONE: str =
+    r#"{"v":10,"under_way":[],"ended":[],"sequences":[],"imports":[],"failed":[],"jobs":THE_JOBS}"#
+
+priv const HISTORY_MAC: str = r#"[
+{"seq":40,"history":"MAC_HISTORY","time_ns":9000000000,"computer":8,"category":"fork",
+"title":"Forked from api-refactor at checkpoint 2","revert":null},
+{"seq":31,"history":"MAC_HISTORY","time_ns":7000000000,"computer":7,"category":"checkpoint","title":"Checkpoint 3",
+"revert":{"kind":"checkpoints","data":{"kind":"restore","data":{"computer":7,"checkpoint":3}}}},
+{"seq":22,"history":"MAC_HISTORY","time_ns":5000000000,"computer":7,"category":"boundary",
+"title":"Allowed api.github.com",
+"revert":{"kind":"network","data":{"kind":"revoke_host","data":{"computer":7,"host":"api.github.com"}}}},
+{"seq":12,"history":"MAC_HISTORY","time_ns":3000000000,"computer":7,"category":"checkpoint","title":"Checkpoint 2",
+"revert":{"kind":"checkpoints","data":{"kind":"restore","data":{"computer":7,"checkpoint":2}}}},
+{"seq":4,"history":"MAC_HISTORY","computer":7,"category":"lifecycle","title":"Started","revert":null}]"#
+
+priv const CHECKPOINTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":1,"created_at_ns":1000000000,"trigger":"asked","label":"start","parent":null},
+{"id":2,"created_at_ns":3000000000,"trigger":"asked","label":"before auth","parent":1},
+{"id":3,"created_at_ns":7000000000,"trigger":"scheduled","label":null,"parent":2}]}}"#
+priv const CHECKPOINTS_8: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":4,"created_at_ns":9000000000,"trigger":"asked","label":"other way","parent":2}]}}"#
+priv const HOSTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"allowed":["api.github.com"],"read":[],
+"seen":["api.github.com","registry.npmjs.org"],"denied":["registry.npmjs.org"],"services":[],"seen_left_out":0,
+"denied_left_out":0}}"#
+priv const SECRETS: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":1,"name":"GITHUB_TOKEN","allowed_hosts":["api.github.com"],"attached_computers":[7],"value_missing":false},
+{"id":2,"name":"NPM_TOKEN","allowed_hosts":["registry.npmjs.org"],"attached_computers":[],"value_missing":false}]}}"#
+priv const DIFF_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,
+"gaps":[{"kind":"gap","text":"The disk was not read here"}],"omitted_gaps":0,"rows":[
+{"path":"src/api/routes.zig","kind":"changed","size_before":2100,"size_after":1788},
+{"path":"src/api/auth.zig","kind":"added","size_before":null,"size_after":1820}]}}"#
+
+/// The history of the fake's Mac, which is another each time its engine is rebuilt.
+priv fn mac_history(rebuilds: u64) -> str { "000000000000000000000000000000a${1 + rebuilds % 9}" }
+
+@derive(Copy)
+priv struct FakeJob { id: u64, what: JobWhat }
 
 priv struct FakePresenter {
     priv is_open: bool = false
@@ -578,83 +1440,358 @@ priv struct FakePresenter {
     priv acts: Vec<str> = []
     /// Lines that came after the eight a record starts with.
     priv arrived: u64 = 0
+    /// How many times the engine of the Mac was rebuilt.
+    priv rebuilds: u64 = 0
+    /// The jobs asked for and not read yet.
+    priv jobs: Vec<FakeJob> = []
+    priv last_id: u64 = 0
 }
 
+/// Says that the topics of `bits` moved on.
 priv fn FakePresenter.moved(mut s: FakePresenter, bits: u64) {
     s.versions.total += 1
-    s.versions.dirty |= bits
+    s.versions.dirty_mask |= bits
+    s.versions.fleet += bits & TOPIC_FLEET
+    s.versions.projection += (bits & TOPIC_PROJECTION) >> 1
+    s.versions.actions += (bits & TOPIC_ACTIONS) >> 2
+    s.versions.record += (bits & TOPIC_RECORD) >> 3
+    s.versions.history += (bits & TOPIC_HISTORY) >> 4
+    s.versions.aux += (bits & TOPIC_AUX) >> 5
+    s.versions.jobs += (bits & TOPIC_JOBS) >> 6
+}
+
+/// Reads `text` as the presenter does, which refuses what holds a field it does not know.
+priv fn taken<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Error { code: INVALID_ARGUMENT } }
 }
 
 priv fn opened(state: Shared<Mutex<FakePresenter>>) fails { Error } {
     if !(state.with_mutex { s => s.is_open }) { fail Error { code: HANDLE_CLOSED } }
 }
 
+/// Fails unless the fake has `computer` on `host`: 7 and 8 on the Mac until it is rebuilt, 7 alone
+/// after, and 3 on the server.
+priv fn known(host: u32, computer: u64, rebuilds: u64) fails { Error } {
+    let has = match host {
+        0 => computer == 7 || (computer == DAMAGED && rebuilds == 0)
+        1 => computer == 3
+        _ => false
+    }
+    if !has { fail Error { code: if host > 1 { INVALID_ARGUMENT } else { UNKNOWN_COMPUTER } } }
+}
+
+/// A line of the fake's record.
+priv struct FakeLine { seq: u64, sub: u64 = 0, kind: LineKind, text: str }
+
+/// A stored line, as much of one as the fake writes.
+@derive(std.Json)
+priv struct StoredLine {
+    v: u16 = 1, seq: u64
+    @std.Json(rename: "is")
+    shown: Shown
+    kind: RecordKind, text: str
+}
+
+/// The record of every fake computer, newest first: the `arrived` lines that came since, over one line
+/// of each kind.
+priv fn fake_lines(arrived: u64) -> Vec<FakeLine> {
+    let lines: Vec<FakeLine> = [
+        FakeLine { seq: 8 + arrived - i, kind: .Tool, text: "bash: step ${arrived - i}" } for i in 0..arrived
+    ]
+    lines.push(FakeLine { seq: 8, kind: .Model, text: "I'll run the tests again." })
+    lines.push(FakeLine { seq: 7, kind: .Report, text: "All 42 tests pass." })
+    lines.push(FakeLine { seq: 6, kind: .Denied, text: "GET registry.npmjs.org/left-pad" })
+    lines.push(FakeLine { seq: 5, kind: .Gap, text: "12 lines were not recorded" })
+    lines.push(FakeLine { seq: 4, sub: 1, kind: .Unreadable, text: "{\"v\":1,\"seq\":" })
+    lines.push(FakeLine { seq: 4, kind: .Host, text: "GET api.github.com/repos" })
+    lines.push(FakeLine { seq: 3, kind: .File, text: "src/api/routes.zig" })
+    lines.push(FakeLine { seq: 2, kind: .Tool, text: "bash: zig build test" })
+    lines
+}
+
+priv fn record_line(line: FakeLine, computer: Option<u64>) -> RecordLine {
+    let (shown, query): (Shown, RecordKind) = match line.kind {
+        .Model => (.Fact, .ModelCall)
+        .Tool => (.Fact, .ToolCall)
+        .File => (.Fact, .FileChange)
+        .Host | .Denied => (.Fact, .HostReached)
+        .Report => (.Report, .Report)
+        .Gap | .Unreadable => (.Gap, .Gap)
+    }
+    if line.kind == .Unreadable { return RecordLine { computer, seq: line.seq, sub: line.sub, raw: line.text.clone() } }
+    let row = RecordRow {
+        seq: line.seq, time_ns: line.seq.to_i64() * 1_000_000_000, shown, query
+        outcome: if line.kind == .Denied { .Some(.Refused) } else { .None }
+    }
+    let raw = std.json.encode(StoredLine { seq: line.seq, shown, kind: query, text: line.text.clone() })
+    RecordLine { computer, seq: line.seq, sub: line.sub, row: .Some(row), raw }
+}
+
+/// Whether a window that lists what `filter` says lists `line`.
+priv fn lists(filter: Filter, line: RecordLine) -> bool {
+    if line.row is .Some(row) {
+        let bit: u64 = match row.query {
+            .ModelCall => 1, .ToolCall => 2, .FileChange => 4, .HostReached => 8
+            .Control => 16, .Gap => 32, .Report => 64
+        }
+        if filter.kinds is .Some(kinds) && kinds & bit == 0 { return false }
+        let is_report = row.query == .Report
+        if (filter.shown == .Fact && is_report) || (filter.shown == .Report && !is_report) { return false }
+        let (since, until) = (filter.since_ns ?? std.i64.MIN, filter.until_ns ?? std.i64.MAX)
+        if row.time_ns < since || row.time_ns > until { return false }
+    } else if filter.kinds is .Some(_) || filter.shown != .All {
+        return false
+    }
+    filter.search.is_empty() || line.raw.contains(filter.search)
+}
+
+/// The last line each checkpoint of the fake holds: 0 for one it does not have.
+priv fn cut_at(checkpoint: u64) -> u64 {
+    match checkpoint { 1 => 2, 2 => 4, 3 => 7, _ => 0 }
+}
+
+priv fn fake_rows(q: RowsQuery, arrived: u64) -> str fails { Error } {
+    let (below, above): (u64, u64) = if q.to == 0 { (0, std.u64.MAX) } else {
+        let from = if q.from == 0 { q.to - 1 } else { q.from }
+        if cut_at(q.to) == 0 || (from > 0 && cut_at(from) == 0) || from >= q.to { fail Error { code: UNKNOWN_RECEIPT } }
+        (cut_at(from), cut_at(q.to))
+    }
+    let of: Option<u64> = if q.to == 0 { .None } else { .Some(q.computer) }
+    let all = fake_lines(arrived)
+    let listed: Vec<RecordLine> = [record_line(line, of) for line in all if line.seq > below && line.seq <= above]
+    listed.retain { line => lists(q.filter, line) }
+    let first = std.num.min(q.first.to_u64(), listed.len())
+    let end = std.num.min(first + q.count.to_u64(), listed.len())
+    std.json.encode(RecordRows {
+        v: FORM, has_more: listed.len() > end, rows: listed.slice(first, end), is_read: true, code: 0, held: all.len()
+        may_lack_lines: false, total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+    })
+}
+
+priv fn fake_line(q: LineQuery, arrived: u64) -> str fails { Error } {
+    for line in fake_lines(arrived) {
+        if line.seq == q.seq && line.sub == q.sub {
+            let found = record_line(line, .None)
+            let (seq, sub, row) = (found.seq, found.sub, found.row)
+            return std.json.encode(InspectedLine { v: FORM, seq, sub, row, raw: found.raw.clone() })
+        }
+    }
+    fail Error { code: UNKNOWN_RECEIPT }
+}
+
+priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad } {
+    let of_mac = q.host == 0 && rebuilds == 0
+    let text = if of_mac { std.text.replace(HISTORY_MAC, "MAC_HISTORY", mac_history(0)) } else { "[]" }
+    let listed = std.json.decode<Vec<HistoryRow>>(text)?
+    listed.retain { row =>
+        (q.computers.is_empty() || q.computers.contains(row.computer ?? 0))
+            && (q.categories.is_empty() || q.categories.contains(row.category))
+            && (q.search.is_empty() || row.title.contains(q.search))
+    }
+    let first = std.num.min(q.first.to_u64(), listed.len())
+    let end = std.num.min(first + q.count.to_u64(), listed.len())
+    let has_more = listed.len() > end
+    std.json.encode(HistoryRows { v: FORM, has_more, rows: listed.slice(first, end), is_partial: false })
+}
+
+priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64) -> str {
+    if host != 0 || rebuilds > 0 { return NOT_SHOWN }
+    match ask {
+        .Checkpoints(of) => match of.computer {
+            7 => CHECKPOINTS_7
+            DAMAGED => CHECKPOINTS_8
+            _ => NOT_SHOWN
+        }
+        .Hosts(of) => if of.computer == 7 { HOSTS_7 } else { NOT_SHOWN }
+        .Diff(of) => if of.computer == 7 && cut_at(of.to) > 0 { DIFF_7 } else { NOT_SHOWN }
+        .Secrets => SECRETS
+        .SshInfo(_) | .RecordHead(_) | .Receipts(_) | .Receipt(_) => NOT_SHOWN
+        .Extensions | .Extension(_) | .Panels | .Panel(_) => NOT_SHOWN
+    }
+}
+
+priv fn fake_jobs(jobs: Vec<FakeJob>) -> str {
+    std.json.encode([JobRow { id: job.id, host: .Some(0), what: job.what, state: .Ended, code: 0 } for job in jobs])
+}
+
+/// What the fake answers to `q`, a job's result apart.
+priv fn fake_answer(q: Query, arrived: u64, rebuilds: u64, jobs: Vec<FakeJob>) -> str fails { Error } {
+    let history = mac_history(rebuilds)
+    match q {
+        .Fleet => {
+            let mac = std.text.replace(if rebuilds == 0 { HOST_MAC } else { HOST_MAC_REBUILT }, "MAC_HISTORY", history)
+            "{\"v\":10,\"hosts\":[$mac,$HOST_SERVER]}"
+        }
+        .Projection(of) => match of.host {
+            0 => if rebuilds == 0 { std.text.replace(PROJECTION_MAC, "MAC_HISTORY", history) } else {
+                bare_projection(history, 7, "fresh-start")
+            }
+            1 => bare_projection(SERVER_HISTORY, 3, "docs-site")
+            _ => fail Error { code: INVALID_ARGUMENT }
+        }
+        .Actions(of) => {
+            if of.host > 1 { fail Error { code: INVALID_ARGUMENT } }
+            let of_mac = of.host == 0
+            let text = if of_mac && rebuilds == 0 { ACTIONS_MAC } else { ACTIONS_NONE }
+            std.text.replace(text, "THE_JOBS", if of_mac { fake_jobs(jobs) } else { "[]" })
+        }
+        .RecordRows(rows) => {
+            known(rows.host, rows.computer, rebuilds)?
+            fake_rows(rows, arrived)?
+        }
+        .RecordInspector(line) => {
+            known(line.host, line.computer, rebuilds)?
+            fake_line(line, arrived)?
+        }
+        .HistoryRows(rows) => {
+            if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
+            fake_history(rows, rebuilds) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+        }
+        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds)
+        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds)
+        .Traffic(_) => NOT_SHOWN
+        .Aux(of) => fake_kept(of.host, of.ask, rebuilds)
+        .JobResult(_) => fail Error { code: INVALID_ARGUMENT }
+    }
+}
+
+priv fn bare_projection(history: str, id: u64, name: str) -> str {
+    let named = std.text.replace(std.text.replace(PROJECTION_BARE, "THE_HISTORY", history), "THE_NAME", name)
+    std.text.replace(named, "THE_ID", "$id")
+}
+
+/// What the aperture calls a line of `kind`, before its name.
+priv fn title(kind: u64) -> str {
+    match kind { 0 => "Model", 1 => "Tool", _ => "File" }
+}
+
 /// Steers `PresenterApi.Fake`, and tells what it was asked.
 pub service PresenterApi.FakeControl {
     /// `lines` more lines come at the top of every record.
     fn arrive(lines: u64)
+    /// The engine of the Mac is rebuilt: it has another history, in which computer 7 is another one and
+    /// nothing else of the one before is left.
+    fn rebuild()
     /// The last view shown.
     fn shown() -> str
     /// Every action sent, in order, with ` +secret` after one that came with a secret.
     fn acts() -> Vec<str>
 }
 
-/// A presenter in memory, the same at each `provide`: running computer 7 with an ask that waits and a
-/// change in flight, its paused fork 8 whose record is damaged from line 5, and stopped computer 3 on a
-/// second host. Every record holds the same eight lines, one of each kind. It answers once opened.
+/// A presenter in memory, the same at each `provide`, which answers once opened and refuses what the
+/// engine's presenter refuses: a view, an action or a query with a field it does not know, a secret
+/// beside an action that adds none, and an action that changes a state asked in another history.
+///
+/// Host 0 is the Mac: running computer 7, with a request and a sign-in that wait and a change of its
+/// network mode under way, and its paused fork 8, whose record is damaged from line 5. Host 1 is a
+/// server with stopped computer 3. Every record holds the same eight lines, one of each kind.
 pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     let state: Shared<Mutex<FakePresenter>> = Shared.new_mutex(FakePresenter {})
 
     fn arrive(lines: u64) {
         state.with_mutex { s =>
             s.arrived += lines
-            s.versions.record += 1
-            s.moved(RECORD_MOVED)
+            s.moved(TOPIC_RECORD)
+        }
+    }
+    fn rebuild() {
+        state.with_mutex { s =>
+            s.rebuilds += 1
+            s.arrived = 0
+            s.jobs = []
+            s.moved(TOPIC_ALL)
         }
     }
     fn shown() -> str { state.with_mutex { s => s.shown.clone() } }
     fn acts() -> Vec<str> { state.with_mutex { s => s.acts.clone() } }
 
     fn open(config: str) fails { Error } {
+        if (state.with_mutex { s => s.is_open }) { fail Error { code: ALREADY_INITIALIZED } }
+        let _ = taken<Config>(config)?
         state.with_mutex { s =>
             s.is_open = true
-            s.moved(2047)
+            s.moved(TOPIC_ALL)
         }
     }
     fn wake_fd() -> i32 { -1 }
-    fn poll_versions() -> Versions {
+    fn poll_versions() -> Versions fails { Error } {
+        opened(state)?
         state.with_mutex { s =>
             let out = s.versions.clone()
-            s.versions.dirty = 0
+            s.versions.dirty_mask = 0
             out
         }
     }
     fn show(view: str) fails { Error } {
         opened(state)?
-        state.with_mutex { s => s.shown = view.clone() }
+        let _ = taken<View>(view)?
+        state.with_mutex { s =>
+            s.shown = view.clone()
+            s.moved(TOPIC_RECORD)
+        }
     }
     fn act(action: str, mut secret: [u8]) -> u64 fails { Error } {
-        let sent = if secret.len() > 0 { "$action +secret" } else { action.clone() }
-        for byte in mut secret { byte = 0 }
+        let has_secret = secret.len() > 0
+        std.mem.volatile_zero(mut secret)
         opened(state)?
+        let asked = taken<Action>(action)?
+        let adds_secret = asked.do is .Call(.Secrets(.Add(_)))
+        let of_no_host = asked.do is .Local(_) | .FollowHost(_)
+        if (has_secret && !adds_secret) || (asked.host > 1 && !of_no_host) { fail Error { code: INVALID_ARGUMENT } }
+        let history = if asked.host == 0 { mac_history(state.with_mutex { s => s.rebuilds }) } else { SERVER_HISTORY }
+        if asked.do.changes_state() && asked.history is .Some(seen) && seen != history {
+            fail Error { code: HISTORY_CHANGED }
+        }
+        let job: Option<JobWhat> = match asked.do {
+            .PreviewKey(_) => .Some(.PreviewKey)
+            .ExportReceipt(_) => .Some(.ExportReceipt)
+            .ImportExtension(_) => .Some(.ImportExtension)
+            .StopEngine(_) => .Some(.StopEngine)
+            .Local(_) => .Some(.Local)
+            _ => .None
+        }
+        let sent = if has_secret { "$action +secret" } else { action.clone() }
         state.with_mutex { s =>
-            s.acts.push(sent.clone())
-            s.versions.actions += 1
-            s.moved(ACTIONS_MOVED)
-            s.acts.len()
+            s.last_id += 1
+            s.acts.push(move sent)
+            if job is .Some(what) {
+                s.jobs.push(FakeJob { id: s.last_id, what })
+                s.moved(TOPIC_JOBS)
+            } else {
+                s.moved(TOPIC_ACTIONS)
+            }
+            s.last_id
         }
     }
     fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error } {
-        opened(state)?
-        let arrived = state.with_mutex { s => s.arrived }
         out.clear()
-        try {
-            let q = std.json.decode<Query>(query)?
-            let record = q.topic == .RecordRows
-            out.push_str(if record { std.json.encode(record_page(q, arrived)?) } else { fixture(q.topic) })
-        } catch { std.json.Bad { .. } => fail Error { code: INVALID_ARGUMENT } }
+        opened(state)?
+        let q = taken<Query>(query)?
+        if q is .JobResult(of) {
+            // A job is read once: it is forgotten with the answer that holds it.
+            let found: Option<JobWhat> = state.with_mutex { s =>
+                let at = s.jobs.find_index { job => job.id == of.id }
+                let what: Option<JobWhat> = if at is .Some(i) { .Some(s.jobs[i].what) } else { .None }
+                s.jobs.retain { job => job.id != of.id }
+                if what is .Some(_) { s.moved(TOPIC_JOBS) }
+                what
+            }
+            let .Some(what) = found else { fail Error { code: INVALID_ARGUMENT } }
+            // The job's own fields come after the version, as the presenter writes them.
+            let row = std.json.encode(JobRow { id: of.id, host: .Some(0), what, state: .Ended, code: 0 })
+            let key = ",\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$FAKE_KEY\"}"
+            let result = if what == .PreviewKey { key } else { "" }
+            out.push_str("{\"v\":10,${row[1..row.len() - 1]}$result}")
+            return
+        }
+        let (arrived, rebuilds, jobs) = state.with_mutex { s =>
+            (s.arrived, s.rebuilds, [FakeJob { id: job.id, what: job.what } for job in s.jobs])
+        }
+        out.push_str(fake_answer(q, arrived, rebuilds, jobs)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
+        opened(state)?
+        known(request.host, request.computer, state.with_mutex { s => s.rebuilds })?
         for i in 0..columns.len() {
             columns[i] = GrainColumn { flags: if i % 16 == 9 { 8 } else { 0 } }
             columns[i].counts[i % 5] = i % 7
@@ -663,9 +1800,12 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn stratum_counts(
         host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
     ) -> (StratumCounts, u64) fails { Error } {
-        let words = "bash: zig build test"
+        opened(state)?
+        known(host, computer, state.with_mutex { s => s.rebuilds })?
+        let names: [str; 3] = ["I'll run the tests again.", "bash: zig build test", "src/api/routes.zig"]
         let shown = std.num.min(particles.len(), 3)
         for i in 0..shown {
+            let words = "${title(i)} · ${names[i]}"
             particles[i] = ApertureParticle { seq: i + 1, computer, u: i.to_f64() * 0.4 - 0.4, v: 0.2 }
             particles[i].kind = i.to_u32()
             particles[i].summary_len = words.len().to_u32()
@@ -676,20 +1816,28 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn receipt_aperture(
         host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
     ) -> (StratumCounts, u64) fails { Error } {
-        if to_checkpoint <= from_checkpoint { fail Error { code: UNKNOWN_RECEIPT } }
+        opened(state)?
+        known(host, computer, state.with_mutex { s => s.rebuilds })?
+        if to_checkpoint <= from_checkpoint || cut_at(to_checkpoint) == 0 { fail Error { code: UNKNOWN_RECEIPT } }
         let placed = std.num.min(slots.len(), 2)
         for i in 0..placed { slots[i] = ReceiptSlot { u: i.to_f32() * 0.5, v: -0.25, kind: i.to_u32() + 1 } }
         (StratumCounts { of_kind: [0, 1, 1, 0, 0, 0, 0, 0], total: 2, is_idle: true }, placed)
     }
     fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
-        let lines = 8 + state.with_mutex { s => s.arrived }
+        opened(state)?
+        let (arrived, rebuilds) = state.with_mutex { s => (s.arrived, s.rebuilds) }
+        known(host, computer, rebuilds)?
+        let lines = 8 + arrived
         let bad = computer == DAMAGED
         FeedMeta {
-            log_version: lines, grain_version: lines, last_seq: lines, first_ns: 1_000_000_000
+            log_version: lines, grain_version: lines, last_seq: lines, first_ns: 2_000_000_000
             bad_seq: if bad { BAD_SEQ } else { 0 }, lines: lines.to_u32(), reports: 1, denials: 1, is_bad: bad
         }
     }
-    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } { state.with_mutex { s => s.is_open = false } }
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } {
+        opened(state)?
+        state.with_mutex { s => s.is_open = false }
+    }
 }
 
 priv struct FakeMac {
@@ -699,6 +1847,8 @@ priv struct FakeMac {
     /// What the secret field holds.
     priv typed: Vec<u8> = []
     priv clipboard: str = ""
+    /// How many quits the Mac waits on.
+    priv quits: u32 = 0
 }
 
 priv fn note(state: Shared<Mutex<FakeMac>>, call: str) {
@@ -707,7 +1857,7 @@ priv fn note(state: Shared<Mutex<FakeMac>>, call: str) {
 
 /// Steers `MacShellApi.Fake`, and tells what it was asked.
 pub service MacShellApi.FakeControl {
-    /// The Mac has `event` to tell.
+    /// The Mac has `event` to tell. It waits for an answer to a `Quit`.
     fn tell(event: MacEvent)
     /// The person types `text` in the secret field.
     fn type_secret(text: str)
@@ -720,7 +1870,12 @@ pub service MacShellApi.FakeControl {
 pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     let state: Shared<Mutex<FakeMac>> = Shared.new_mutex(FakeMac {})
 
-    fn tell(event: MacEvent) { state.with_mutex { s => s.events.push(event) } }
+    fn tell(event: MacEvent) {
+        state.with_mutex { s =>
+            if event is .Quit { .. } { s.quits += 1 }
+            s.events.push(event)
+        }
+    }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
@@ -729,13 +1884,28 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         note(state, "register_fonts $dir")
         6
     }
-    fn register_materials(host: u64) { note(state, "register_materials") }
-    fn configure_main_window(host: u64) { note(state, "configure_main_window") }
-    fn install_menus(wake_fd: i32) { note(state, "install_menus") }
-    fn set_menus(menus: Menus) { note(state, "set_menus ${std.text.join(menus.names, ",")}") }
+    fn register_materials(host: u64) -> bool {
+        note(state, "register_materials")
+        true
+    }
+    fn configure_main_window(host: u64) -> bool {
+        note(state, "configure_main_window")
+        true
+    }
+    fn install_menus(wake_fd: i32) -> bool {
+        note(state, "install_menus")
+        true
+    }
+    fn set_menus(menus: Menus) {
+        let listed: Vec<str> = ["${computer.id}:${computer.name}" for computer in menus.computers]
+        note(state, "set_menus ${std.text.join(listed, ",")}")
+    }
     fn set_appearance(look: Look) { note(state, "set_appearance $look") }
     fn set_status_item(waiting: u32, connected: bool) { note(state, "set_status_item $waiting $connected") }
-    fn configure_deck(host: u64) { note(state, "configure_deck") }
+    fn configure_deck(host: u64) -> bool {
+        note(state, "configure_deck")
+        true
+    }
     fn poll_event() -> Option<MacEvent> {
         state.with_mutex { s =>
             if s.events.is_empty() { return .None }
@@ -744,7 +1914,10 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
             .Some(event)
         }
     }
-    fn answer_quit(quit: bool) { note(state, "answer_quit $quit") }
+    fn answer_quit(quit: bool) -> u32 {
+        note(state, "answer_quit $quit")
+        state.with_mutex { s => std.mem.take(mut s.quits) }
+    }
     fn secret_show(host: u64, frame: ui.Rect, dark: bool) {
         note(state, "secret_show ${frame.x} ${frame.y} ${frame.w} ${frame.h}")
     }
@@ -752,19 +1925,22 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn secret_resign(host: u64) { note(state, "secret_resign") }
     fn secret_hide(host: u64) { note(state, "secret_hide") }
     fn secret_take(host: u64, mut out: [u8]) -> u64 {
+        std.mem.volatile_zero(mut out)
         state.with_mutex { s =>
             let typed = std.mem.take(mut s.typed)
-            if typed.len() > out.len() { return 0 }
-            for i in 0..typed.len() { out[i] = typed[i] }
-            typed.len()
+            let len = if typed.len() > out.len() { 0 } else { typed.len() }
+            for i in 0..len { out[i] = typed[i] }
+            typed.truncate_zeroize(0)
+            len
         }
     }
-    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool) {
-        note(state, "text_pane_show $text")
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
+        note(state, "text_pane_show ${if wrap == .Mono { "mono" } else { "wrap" }} $text")
     }
     fn text_pane_hide(host: u64) { note(state, "text_pane_hide") }
-    fn preview_open(preview: Preview) -> bool {
-        note(state, "preview_open ${preview.id} ${preview.url}")
+    fn preview_open(preview: Preview, mut key: [u8]) -> bool {
+        note(state, "preview_open ${preview.id} ${preview.url} key=${key.len()}")
+        std.mem.volatile_zero(mut key)
         true
     }
     fn preview_allow(preview: u64, ports: [u32]) { note(state, "preview_allow $preview") }
