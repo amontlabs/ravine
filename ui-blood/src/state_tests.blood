@@ -1,0 +1,653 @@
+/// Checks the window's two services and its state with no C linked: the memory C fills, the live
+/// presenter over C functions that answer as told, both fakes, and every rule of `reduce`.
+namespace ravine.presenter
+
+test "the memory C fills is as large as ravine_client.h makes it" {
+    assert std.mem.size_of<Versions>() == 128
+    assert std.mem.size_of<GrainRequest>() == 48
+    assert std.mem.size_of<GrainColumn>() == 48
+    assert std.mem.size_of<StratumCounts>() == 64
+    assert std.mem.size_of<ApertureParticle>() == 224
+    assert std.mem.size_of<ReceiptSlot>() == 16
+    assert std.mem.size_of<FeedMeta>() == 64
+}
+
+test "a read is asked again with more room for as long as its answer does not fit" {
+    let out = std.bytes.Bytes.new()
+    let calls: u64 = 0
+    let code = read_growing(mut out) { room, len =>
+        calls += 1
+        len = 20_000
+        if room.len() < 20_000 { BUFFER_TOO_SMALL } else { 0 }
+    }
+    assert code == 0 && calls == 2 && out.len() == 20_000
+    let refused = read_growing(mut out) { _, _ => 15 }
+    assert refused == 15 && out.is_empty() && out.cap() >= 20_000
+}
+
+/// A presenter in C's shapes: its answer to a read is 5000 bytes long, it refuses every view, and it
+/// counts the closes it was asked.
+priv layer LongAnswer: PresenterSys {
+    let closes: Atomic<u32> = Atomic.new(0)
+
+    fn open(config: [u8], mut out: u64) -> i32 {
+        out = 7
+        0
+    }
+    fn wake_fd(p: u64) -> i32 { p.to_i32() }
+    fn close(p: u64, quit_mode: u32, timeout_ms: u32) -> i32 {
+        if p == 7 && quit_mode == 2 && closes.fetch_add(1, .Relaxed) == 0 { 0 } else { 1002 }
+    }
+    fn poll_versions(p: u64, mut out: Versions) -> i32 {
+        out.total = p
+        0
+    }
+    fn show(p: u64, view: [u8]) -> i32 { 1003 }
+    fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32 {
+        for byte in mut secret { byte = 0 }
+        out_id = 9
+        0
+    }
+    fn read(p: u64, query: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+        out_len = 5000
+        if out.len() < 5000 { return BUFFER_TOO_SMALL }
+        for i in 0..5000 { out[i] = 'x' }
+        0
+    }
+    fn grain_project(p: u64, request: GrainRequest, mut columns: [GrainColumn], mut out_len: u64) -> i32 { 0 }
+    fn stratum_counts(p: u64, host: u32, computer: u64, now_ns: i64, mut out: StratumCounts, mut particles: [ApertureParticle], mut out_len: u64) -> i32 {
+        out_len = 12
+        0
+    }
+    fn receipt_aperture(p: u64, host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut out: StratumCounts, mut slots: [ReceiptSlot], mut out_len: u64) -> i32 { 30 }
+    fn feed_meta(p: u64, host: u32, computer: u64, mut out: FeedMeta) -> i32 {
+        out.lines = 3
+        0
+    }
+}
+
+test "the live presenter grows the caller's buffer until the answer fits, and keeps it" {
+    provide { LongAnswer, PresenterApi.Live } {
+        PresenterApi.open("{\"hosts\":[{}]}")?
+        let out = std.bytes.Bytes.new()
+        PresenterApi.read_into("{}", mut out)?
+        assert out.len() == 5000
+        assert out.view_of()[4999] == 'x'
+        let room = out.cap()
+        PresenterApi.read_into("{}", mut out)?
+        assert out.len() == 5000
+        assert out.cap() == room
+    }
+}
+
+test "the live presenter keeps the handle it opened, and gives it up when it closes" {
+    provide { LongAnswer, PresenterApi.Live } {
+        PresenterApi.open("{\"hosts\":[{}]}")?
+        assert PresenterApi.wake_fd() == 7
+        assert PresenterApi.poll_versions().total == 7
+        assert PresenterApi.feed_meta(0, 1)?.lines == 3
+        PresenterApi.close(.StopAll, 2000)?
+        assert PresenterApi.wake_fd() == 0
+        assert (try PresenterApi.close(.StopAll, 2000)).err() == .Some(Error { code: 1002 })
+    }
+}
+
+test "the live presenter fails with the code C answered" {
+    provide { LongAnswer, PresenterApi.Live } {
+        PresenterApi.open("{\"hosts\":[{}]}")?
+        assert (try PresenterApi.show("{}")).err() == .Some(Error { code: 1003 })
+        let slots: [ReceiptSlot; 2] = [ReceiptSlot {}; 2]
+        assert (try PresenterApi.receipt_aperture(0, 7, 1, 2, mut slots)).is_err()
+    }
+}
+
+test "the live presenter hands the secret to C, which wipes it, and counts no particle it has no room for" {
+    provide { LongAnswer, PresenterApi.Live } {
+        PresenterApi.open("{\"hosts\":[{}]}")?
+        let secret: [u8; 3] = b"abc"
+        assert PresenterApi.act("{}", mut secret)? == 9
+        assert secret == [0, 0, 0]
+        let particles: Vec<ApertureParticle> = [ApertureParticle {} for _ in 0..4]
+        let (_, shown) = PresenterApi.stratum_counts(0, 7, 0, mut particles)?
+        assert shown == 4
+    }
+}
+
+test "an event of the Mac is read from its kind and its number" {
+    assert mac_event(1, 0x205) == .Some(.Appearance { dark: true, more_contrast: false, less_motion: true, look: .Light })
+    assert mac_event(1, 2) == .Some(.Appearance { dark: false, more_contrast: true, less_motion: false, look: .System })
+    assert mac_event(3, 1) == .Some(.Quit { leaving: true })
+    assert mac_event(5, 27) == .Some(.SecretKey(.Escape))
+    assert mac_event(8, 25) == .Some(.PaneKey(.BackTab))
+    assert mac_event(9, 42) == .Some(.PreviewClosed(42))
+    assert mac_event(37, 7) == .Some(.Computer(7))
+    assert mac_event(41, 0) == .Some(.QuitOther)
+}
+
+test "an event this window does not know is none" {
+    assert mac_event(5, 65) == .None
+    assert mac_event(10, 0) == .None
+    assert mac_event(42, 0) == .None
+}
+
+test "the fake presenter answers nothing before it is opened or after it is closed" {
+    provide { PresenterApi.Fake } {
+        let scratch = std.bytes.Bytes.new()
+        assert (try PresenterApi.show("{}")).err() == .Some(Error { code: 1002 })
+        assert (try read<FleetSnapshot>(Query { topic: .Fleet }, mut scratch)).is_err()
+        assert (try PresenterApi.read_into("not json", mut scratch)).err() == .Some(Error { code: 1002 })
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        assert read<FleetSnapshot>(Query { topic: .Fleet }, mut scratch)?.is_connected
+        assert (try PresenterApi.read_into("not json", mut scratch)).err() == .Some(Error { code: 1003 })
+        PresenterApi.close(.Detach, 0)?
+        assert (try read<FleetSnapshot>(Query { topic: .Fleet }, mut scratch)).is_err()
+    }
+}
+
+test "the fake's fleet has two hosts, a fork, an ask that waits and a toast" {
+    provide { PresenterApi.Fake } {
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        let fleet = read<FleetSnapshot>(Query { topic: .Fleet }, mut scratch)?
+        assert fleet.active == 2
+        assert [c.id for c in fleet.computers] == [7, 8, 3]
+        assert fleet.computers[2].host == 1 && fleet.computers[2].state == "stopped"
+        assert fleet.computers[1].forked_from == .Some(7) && fleet.computers[1].forked_at == .Some(2)
+        assert fleet.computers[1].is_damaged && !fleet.computers[0].is_damaged
+        assert fleet.computers[0].waiting == 1
+        assert fleet.asks[0].id == 21 && fleet.asks[0].host == "registry.npmjs.org"
+        assert fleet.toasts[0].text == "Checkpoint #3 saved"
+    }
+}
+
+test "the fake's record has a line of each kind, latest first, and gives the rows asked for" {
+    provide { PresenterApi.Fake } {
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        let all = read<LensPage>(Query { topic: .RecordRows, computer: 7 }, mut scratch)?
+        assert [row.kind for row in all.rows] == [LineKind.Model, .Report, .Denied, .Unreadable, .Gap, .Host, .File, .Tool]
+        assert all.total == 8 && all.pin is .None
+        let some = read<LensPage>(Query { topic: .RecordRows, computer: 7, first: 2, count: 3 }, mut scratch)?
+        assert [row.seq for row in some.rows] == [6, 5, 4]
+        assert some.first == 2 && some.total == 8
+    }
+}
+
+test "the fake's damaged fork pins the bad line and marks every line from it on" {
+    provide { PresenterApi.Fake } {
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        let page = read<LensPage>(Query { topic: .RecordRows, computer: 8 }, mut scratch)?
+        let .Some(pin) = page.pin else { fail Error { code: 0 } }
+        assert pin.bad_seq == 5 && pin.computer == 8
+        assert [row.is_damaged for row in page.rows] == [true, true, true, true, false, false, false, false]
+        assert PresenterApi.feed_meta(0, 8)?.is_bad && PresenterApi.feed_meta(0, 8)?.bad_seq == 5
+        assert !PresenterApi.feed_meta(0, 7)?.is_bad
+    }
+}
+
+test "lines that arrive in the fake come on top, and move the record's version" {
+    provide { PresenterApi.Fake } {
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        assert PresenterApi.poll_versions().dirty == 2047
+        assert PresenterApi.poll_versions().dirty == 0
+        PresenterApi.FakeControl.arrive(3)
+        let moved = PresenterApi.poll_versions()
+        assert moved.record == 1 && moved.dirty == 4 && moved.total == 2
+        let page = read<LensPage>(Query { topic: .RecordRows, computer: 7, count: 4 }, mut scratch)?
+        assert page.total == 11
+        assert [row.seq for row in page.rows] == [11, 10, 9, 8]
+        assert PresenterApi.feed_meta(0, 7)?.last_seq == 11
+    }
+}
+
+test "the fake answers every other topic with rows the models read" {
+    provide { PresenterApi.Fake } {
+        PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        let diff = read<LensPage>(Query { topic: .Diff, computer: 7 }, mut scratch)?
+        assert diff.has_gap && diff.rows[0].bytes == -312 && diff.rows[2].kind == .Gap
+        assert read<LensPage>(Query { topic: .Network, computer: 7 }, mut scratch)?.has_gap
+        assert read<LensPage>(Query { topic: .Traffic, computer: 7 }, mut scratch)?.rows[1].detail == "200"
+        let history = read<Vec<CheckpointItem>>(Query { topic: .HistoryRows, computer: 8 }, mut scratch)?
+        assert [c.computer for c in history] == [7, 7, 7, 8]
+        let line = read<InspectorData>(Query { topic: .RecordInspector, computer: 7, seq: 3 }, mut scratch)?
+        assert line.facts[0].value == "api.github.com" && line.raw.starts_with("{")
+        let aux = read<AuxSnapshot>(Query { topic: .Aux, computer: 7 }, mut scratch)?
+        let .Some(boundary) = aux.boundary else { fail Error { code: 0 } }
+        assert boundary.refused_hosts == ["registry.npmjs.org"] && boundary.forward_ports[0] >> 16 == 3000
+        assert aux.secrets[1].name == "NPM_TOKEN" && aux.secrets[0].attached_to == [7]
+        let ghosts = read<Vec<ActionGhost>>(Query { topic: .Actions }, mut scratch)?
+        assert ghosts[0].computer == .Some(7) && ghosts[0].value == "open"
+    }
+}
+
+test "the fake's bench, aperture and receipt fill the memory they are given" {
+    provide { PresenterApi.Fake } {
+        let columns: [GrainColumn; 32] = [GrainColumn {}; 32]
+        PresenterApi.grain_project(GrainRequest { computer: 7, t0_ns: 0, t1_ns: 8_000_000_000, host: 0 }, mut columns)?
+        assert columns[9].flags == 8 && columns[8].flags == 0 && columns[6].counts[1] == 6
+        let particles: Vec<ApertureParticle> = [ApertureParticle {} for _ in 0..12]
+        let (counts, shown) = PresenterApi.stratum_counts(0, 7, 0, mut particles)?
+        assert shown == 3 && counts.total == 8 && counts.overflow == 5 && counts.has_gap
+        assert particles[2].summary_len == 20 && particles[2].summary[0] == 'b' && particles[2].kind == 2
+        let slots: [ReceiptSlot; 12] = [ReceiptSlot {}; 12]
+        let (cut, placed) = PresenterApi.receipt_aperture(0, 7, 1, 3, mut slots)?
+        assert placed == 2 && cut.is_idle && slots[1].kind == 2
+        assert (try PresenterApi.receipt_aperture(0, 7, 3, 3, mut slots)).err() == .Some(Error { code: 30 })
+    }
+}
+
+test "the fake Mac keeps what it was asked, tells its events oldest first, and gives up the secret once" {
+    provide { MacShellApi.Fake } {
+        MacShellApi.FakeControl.tell(.Reopen)
+        MacShellApi.FakeControl.tell(.Computer(7))
+        assert MacShellApi.poll_event() == .Some(.Reopen)
+        assert MacShellApi.poll_event() == .Some(.Computer(7))
+        assert MacShellApi.poll_event() == .None
+        MacShellApi.set_status_item(2, true)
+        MacShellApi.secret_show(1, ui.Rect { x: 904.0, y: 56.0, w: 336.0, h: 28.0 }, true)
+        MacShellApi.set_menus(Menus { computers: [7, 8], names: ["api-refactor", "api-refactor-try"], quit_stops: true })
+        assert MacShellApi.FakeControl.calls() == ["set_status_item 2 true", "secret_show 904.0 56.0 336.0 28.0", "set_menus api-refactor,api-refactor-try"]
+        MacShellApi.FakeControl.type_secret("hunter2")
+        let small: [u8; 4] = [0; 4]
+        assert MacShellApi.secret_take(1, mut small) == 0
+        let secret: [u8; 64] = [0; 64]
+        assert MacShellApi.secret_take(1, mut secret) == 0
+        MacShellApi.FakeControl.type_secret("hunter2")
+        assert MacShellApi.secret_take(1, mut secret) == 7 && secret[6] == '2'
+    }
+}
+
+namespace ravine.state
+
+priv const COMPUTER: Place = .Workspace { host: 0, computer: 7 }
+
+/// A window on computer 7, as wide as `width`, that `msgs` were then sent to.
+priv fn window(width: f32, move msgs: Vec<Msg>) -> State {
+    let s = State {}
+    let _ = reduce(mut s, .Resized(ui.WindowInfo { w: width, h: 834.0 }))
+    let _ = reduce(mut s, .Open(COMPUTER))
+    for msg in move msgs { let _ = reduce(mut s, move msg) }
+    s
+}
+
+test "a window starts in Overview, on the live record, with nothing open" {
+    let s = State {}
+    assert s.place == .Overview && s.lens == .Record && s.span == .Live
+    assert s.dock is .None && s.overlay is .None && s.confirm is .None && s.dock_form is .None
+    assert s.dark && s.window_visible && !s.deck_open && !s.settings_open && !s.reduced_motion
+    assert !s.shows_inspector()
+}
+
+test "Escape closes one thing at a time: overlay, question, form, Secrets, inspector, dock, receipt" {
+    let s = window(1440.0, [
+        .Span(.Receipt { from: 1, to: 3 }), .ToggleBoundary, .ToggleInspector, .ToggleSecrets, .Form(.Some(.AddSecret))
+        .Confirm(.Some(Confirm { title: "Stop api-refactor?", action: "{}" })), .Toggle(.JumpTo)
+    ])
+    assert s.shows_inspector()
+    assert reduce(mut s, .Escape) is .None
+    assert s.overlay is .None && s.confirm is .Some(_)
+    let _ = reduce(mut s, .Escape)
+    assert s.confirm is .None && s.dock_form == .Some(.AddSecret)
+    let _ = reduce(mut s, .Escape)
+    assert s.dock_form is .None && s.dock == .Some(.Secrets { over_boundary: true })
+    let _ = reduce(mut s, .Escape)
+    assert s.dock == .Some(.Boundary) && s.shows_inspector()
+    let _ = reduce(mut s, .Escape)
+    assert !s.shows_inspector() && s.dock == .Some(.Boundary)
+    let _ = reduce(mut s, .Escape)
+    assert s.dock is .None && s.span == .Receipt { from: 1, to: 3 }
+    let _ = reduce(mut s, .Escape)
+    assert s.span == .Live && s.place == COMPUTER
+    let _ = reduce(mut s, .Escape)
+    assert s.place == COMPUTER
+}
+
+test "Escape closes Secrets that were opened on their own in one step" {
+    let s = window(1440.0, [.ToggleSecrets])
+    assert s.dock == .Some(.Secrets { over_boundary: false })
+    let _ = reduce(mut s, .Escape)
+    assert s.dock is .None
+}
+
+test "in a window too narrow for both, a dock hides the inspector, and Escape closes the dock first" {
+    let s = window(1200.0, [.Lens(.Diff), .ToggleBoundary])
+    assert s.breakpoint == .Medium && s.rows[1].inspector && !s.shows_inspector()
+    let _ = reduce(mut s, .Escape)
+    assert s.dock is .None && s.shows_inspector()
+    let _ = reduce(mut s, .ToggleBoundary)
+    let _ = reduce(mut s, .ToggleInspector)
+    assert s.dock is .None && s.shows_inspector()
+}
+
+test "Escape in the secret field or the text pane is Escape in the window" {
+    let s = window(1440.0, [.ToggleSecrets, .Form(.Some(.AddSecret))])
+    let _ = reduce(mut s, .Mac(.SecretKey(.Escape)))
+    assert s.dock_form is .None && s.dock is .Some(_)
+    let _ = reduce(mut s, .Mac(.PaneKey(.Tab)))
+    assert s.dock is .Some(_)
+    let _ = reduce(mut s, .Mac(.PaneKey(.Escape)))
+    assert s.dock is .None
+}
+
+test "the digits pick a lens, and so do the same keys of an AZERTY keyboard" {
+    let s = window(1440.0, [])
+    let keys: [(u32, Lens); 8] = [('2', .Diff), ('3', .Network), ('4', .Traffic), ('1', .Record), (0xE9, .Diff), ('"', .Network), ('\'', .Traffic), ('&', .Record)]
+    for (key, lens) in keys {
+        let _ = reduce(mut s, .Key(key))
+        assert s.lens == lens
+    }
+    let _ = reduce(mut s, .Key('5'))
+    let _ = reduce(mut s, .Key('a'))
+    assert s.lens == .Record
+}
+
+test "a lens key does nothing in Overview or under an overlay" {
+    let overview = State {}
+    let _ = reduce(mut overview, .Key('2'))
+    assert overview.lens == .Record
+    let s = window(1440.0, [.Toggle(.JumpTo)])
+    let _ = reduce(mut s, .Key(0xE9))
+    assert s.lens == .Record
+}
+
+test "a record opens with its inspector shut, and the other lenses with theirs open" {
+    let s = window(1440.0, [])
+    assert !s.shows_inspector()
+    for lens in [Lens.Diff, .Network, .Traffic] {
+        let _ = reduce(mut s, .Lens(lens))
+        assert s.shows_inspector()
+    }
+}
+
+test "lines that arrive leave a list at its top there, and keep a scrolled list on the rows it shows" {
+    let s = window(1440.0, [.Arrived { lens: .Record, lines: 5 }])
+    assert s.rows[0].top == 0
+    let _ = reduce(mut s, .Scrolled { dy: 290.0, count: 200 })
+    assert s.rows[0].top == 10 && s.rows[0].within == 10.0
+    let _ = reduce(mut s, .Arrived { lens: .Record, lines: 5 })
+    assert s.rows[0].top == 15 && s.rows[0].within == 10.0
+    let _ = reduce(mut s, .Arrived { lens: .Traffic, lines: 9 })
+    assert s.rows[0].top == 15 && s.rows[3].top == 0
+}
+
+test "a list scrolled within its first row is held too" {
+    let s = window(1440.0, [.Scrolled { dy: 12.0, count: 200 }, .Arrived { lens: .Record, lines: 2 }])
+    assert s.rows[0].top == 2 && s.rows[0].within == 12.0
+}
+
+test "a list scrolls no further than its last row, and not above its first" {
+    let s = window(1440.0, [.Scrolled { dy: 1_000_000.0, count: 100 }])
+    assert s.list_height == 700.0
+    assert s.rows[0].top == 75 && s.rows[0].within == 0.0
+    let _ = reduce(mut s, .Scrolled { dy: -5_000_000.0, count: 100 })
+    assert s.rows[0].top == 0 && s.rows[0].within == 0.0
+    let _ = reduce(mut s, .Scrolled { dy: 300.0, count: 3 })
+    assert s.rows[0].top == 0
+}
+
+test "the rows drawn start a little above the top one and reach past the tallest display" {
+    let top = list_at(Rows { inspector: false }, 1000)
+    assert top.first == 0 && top.end == 58 && top.anchor == 0 && top.top == 0.0 && top.count == 1000
+    let mid = list_at(Rows { top: 100, within: 10.0, inspector: false }, 1000)
+    assert mid.first == 96 && mid.end == 158 && mid.anchor == 100 && mid.top == -10.0
+    let short = list_at(Rows { top: 100, inspector: false }, 3)
+    assert short.first == 0 && short.end == 3 && short.anchor == 2
+    let none = list_at(Rows { inspector: false }, 0)
+    assert none.first == 0 && none.end == 0
+}
+
+test "a new span starts each list at its top with no line picked, and keeps its inspector" {
+    let s = window(1440.0, [
+        .Scrolled { dy: 290.0, count: 200 }, .Select(.Some(41)), .ToggleInspector, .Span(.Receipt { from: 1, to: 3 })
+    ])
+    assert s.rows[0] == Rows { inspector: true }
+}
+
+test "a place is found as it was left, but for where its lists were" {
+    let s = window(1440.0, [
+        .Lens(.Network), .Span(.Receipt { from: 1, to: 3 }), .ToggleBoundary, .Scrolled { dy: 290.0, count: 200 }
+        .Open(.Workspace { host: 0, computer: 8 })
+    ])
+    assert s.lens == .Record && s.span == .Live && s.dock is .None && s.rows[0] == Rows { inspector: false }
+    let _ = reduce(mut s, .ToggleSecrets)
+    let _ = reduce(mut s, .Open(COMPUTER))
+    assert s.lens == .Network && s.span == .Receipt { from: 1, to: 3 } && s.dock == .Some(.Boundary)
+    assert s.rows[2] == Rows { inspector: true }
+    let _ = reduce(mut s, .Open(.Workspace { host: 0, computer: 8 }))
+    assert s.dock == .Some(.Secrets { over_boundary: false })
+}
+
+test "Overview has no boundary to open, and keeps its own Secrets" {
+    let s = window(1440.0, [.ToggleBoundary, .Open(.Overview), .ToggleBoundary])
+    assert s.dock is .None
+    let _ = reduce(mut s, .ToggleSecrets)
+    let _ = reduce(mut s, .Open(COMPUTER))
+    assert s.dock == .Some(.Boundary)
+}
+
+test "Jump to opens with nothing typed" {
+    let s = window(1440.0, [.Toggle(.JumpTo), .Search("api"), .Escape, .Toggle(.JumpTo)])
+    assert s.search == "" && s.overlay == .Some(.JumpTo)
+}
+
+test "an ask takes a click once its row has stood for 700 ms" {
+    let s = window(1440.0, [.Fleet { active: 1, asks: [21, 22], at_ns: 1_000_000_000 }])
+    assert reduce(mut s, .Answer { ask: 21, action: "allow", clicked_ns: .Some(1_699_999_999) }) is .None
+    assert reduce(mut s, .Answer { ask: 21, action: "allow", clicked_ns: .Some(1_700_000_000) }) == .Some(.Act("allow"))
+}
+
+test "an ask whose row moved waits again, and one that kept its place does not" {
+    let s = window(1440.0, [
+        .Fleet { active: 1, asks: [21, 22], at_ns: 1_000_000_000 }
+        .Fleet { active: 1, asks: [22, 23], at_ns: 5_000_000_000 }
+    ])
+    assert s.asks == [Standing { ask: 22, since_ns: 5_000_000_000 }, Standing { ask: 23, since_ns: 5_000_000_000 }]
+    assert reduce(mut s, .Answer { ask: 22, action: "deny", clicked_ns: .Some(5_500_000_000) }) is .None
+    let _ = reduce(mut s, .Fleet { active: 1, asks: [22, 23, 24], at_ns: 9_000_000_000 })
+    assert s.asks[0].since_ns == 5_000_000_000 && s.asks[2].since_ns == 9_000_000_000
+    assert reduce(mut s, .Answer { ask: 22, action: "deny", clicked_ns: .Some(9_000_000_001) }) == .Some(.Act("deny"))
+    assert reduce(mut s, .Answer { ask: 24, action: "deny", clicked_ns: .Some(9_000_000_001) }) is .None
+}
+
+test "a row says whether it takes a click, for the window to dim it until it does" {
+    let s = window(1440.0, [.Fleet { active: 1, asks: [21], at_ns: 1_000_000_000 }])
+    assert !s.takes_click(21, 1_000_000_000) && !s.takes_click(21, 1_699_999_999)
+    assert s.takes_click(21, 1_700_000_000) && s.takes_click(21, 60_000_000_000)
+    assert !s.takes_click(22, 60_000_000_000)
+}
+
+test "the keyboard answers the ask it is on at once, and nothing answers an ask that is gone" {
+    let s = window(1440.0, [.Fleet { active: 1, asks: [21], at_ns: 1_000_000_000 }])
+    assert reduce(mut s, .Answer { ask: 21, action: "allow", clicked_ns: .None }) == .Some(.Act("allow"))
+    assert reduce(mut s, .Answer { ask: 99, action: "allow", clicked_ns: .None }) is .None
+    assert reduce(mut s, .Answer { ask: 21, action: "allow", clicked_ns: .Some(999_999_999) }) is .None
+}
+
+test "a quit with nothing active leaves at once, stopping an idle engine" {
+    let s = window(1440.0, [.QuitPolicy(.StopComputers)])
+    assert reduce(mut s, .Quit) == .Some(.Quit(.StopIdle))
+    assert s.overlay is .None
+}
+
+test "a quit with computers active asks, and asks once" {
+    let s = window(1440.0, [.Fleet { active: 2, asks: [], at_ns: 0 }])
+    assert reduce(mut s, .Quit) is .None
+    assert s.overlay == .Some(.QuitConfirm)
+    assert reduce(mut s, .Mac(.Quit { leaving: true })) is .None
+    assert s.overlay == .Some(.QuitConfirm)
+}
+
+test "an answer to the quit question leaves that way, and is kept only when asked to" {
+    let s = window(1440.0, [.Fleet { active: 2, asks: [], at_ns: 0 }, .Quit])
+    assert reduce(mut s, .QuitChoice(.KeepRunning { remember: false })) == .Some(.Quit(.Detach))
+    assert s.quit_policy == .Ask && s.overlay is .None
+    let _ = reduce(mut s, .Quit)
+    assert reduce(mut s, .QuitChoice(.StopComputers { remember: true })) == .Some(.Quit(.StopAll))
+    assert s.quit_policy == .StopComputers
+    assert reduce(mut s, .Quit) == .Some(.Quit(.StopAll))
+}
+
+test "leaving the quit question without an answer keeps the app open and the policy as it was" {
+    let s = window(1440.0, [.Fleet { active: 2, asks: [], at_ns: 0 }, .Quit])
+    assert reduce(mut s, .QuitChoice(.Cancel)) == .Some(.StayOpen)
+    assert s.overlay is .None && s.quit_policy == .Ask
+    let _ = reduce(mut s, .Quit)
+    assert reduce(mut s, .Escape) == .Some(.StayOpen)
+    let _ = reduce(mut s, .Quit)
+    assert reduce(mut s, .Toggle(.JumpTo)) == .Some(.StayOpen)
+    assert s.overlay == .Some(.JumpTo)
+    assert reduce(mut s, .QuitChoice(.StopComputers { remember: true })) is .None
+    assert s.quit_policy == .Ask
+}
+
+test "a saved policy quits without asking, and ⌥⌘Q quits the other way" {
+    let s = window(1440.0, [.Fleet { active: 2, asks: [], at_ns: 0 }, .QuitPolicy(.KeepRunning)])
+    assert reduce(mut s, .Quit) == .Some(.Quit(.Detach))
+    assert reduce(mut s, .Mac(.QuitOther)) == .Some(.Quit(.StopAll))
+    let _ = reduce(mut s, .QuitPolicy(.StopComputers))
+    assert reduce(mut s, .Mac(.Quit { leaving: false })) == .Some(.Quit(.StopAll))
+    assert reduce(mut s, .Mac(.QuitOther)) == .Some(.Quit(.Detach))
+    let _ = reduce(mut s, .QuitPolicy(.Ask))
+    assert reduce(mut s, .Mac(.QuitOther)) == .Some(.Quit(.StopAll))
+}
+
+test "a click on a value copies it, and ⌘C copies the line picked" {
+    let s = window(1440.0, [])
+    assert reduce(mut s, .Copy("ssh api-refactor")) == .Some(.Copy("ssh api-refactor"))
+    assert reduce(mut s, .CopySelection) is .None
+    let _ = reduce(mut s, .Select(.Some(41)))
+    assert reduce(mut s, .CopySelection) == .Some(.CopyLine(41))
+    let _ = reduce(mut s, .Lens(.Diff))
+    assert reduce(mut s, .CopySelection) is .None
+}
+
+test "a yes to a question starts its action once, and no starts nothing" {
+    let s = window(1440.0, [.Confirm(.Some(Confirm { title: "Stop api-refactor?", action: "stop 7" }))])
+    assert reduce(mut s, .Confirmed) == .Some(.Act("stop 7"))
+    assert reduce(mut s, .Confirmed) is .None
+    let _ = reduce(mut s, .Confirm(.Some(Confirm { title: "Drop api-refactor?", action: "drop 7" })))
+    let _ = reduce(mut s, .Confirm(.None))
+    assert reduce(mut s, .Confirmed) is .None
+    assert reduce(mut s, .Act("pause 7")) == .Some(.Act("pause 7"))
+}
+
+test "the Mac's menus, its Dock icon and its appearance reach the state" {
+    let s = window(1440.0, [.WindowClosed])
+    assert !s.window_visible
+    let _ = reduce(mut s, .Mac(.Reopen))
+    let _ = reduce(mut s, .Mac(.Appearance { dark: false, more_contrast: false, less_motion: true, look: .Light }))
+    let _ = reduce(mut s, .Mac(.StatusItem))
+    let _ = reduce(mut s, .Mac(.Settings))
+    assert s.window_visible && !s.dark && s.reduced_motion && s.deck_open && s.settings_open
+    let _ = reduce(mut s, .Mac(.Secrets))
+    let _ = reduce(mut s, .Mac(.Inspector))
+    let _ = reduce(mut s, .Mac(.JumpTo))
+    assert s.dock == .Some(.Secrets { over_boundary: false }) && s.rows[0].inspector && s.overlay == .Some(.JumpTo)
+    let _ = reduce(mut s, .Mac(.Servers))
+    assert s.overlay == .Some(.Servers)
+    let _ = reduce(mut s, .Mac(.Overview))
+    assert s.place == .Overview && s.overlay is .None
+    let _ = reduce(mut s, .Mac(.Computer(7)))
+    assert s.place == .Overview
+}
+
+test "the width of the window picks its breakpoint, and its height the height of a list" {
+    let s = State {}
+    let widths: [(f32, Breakpoint); 5] = [(1023.0, .ExtraNarrow), (1024.0, .Narrow), (1120.0, .Medium), (1359.0, .Medium), (1360.0, .Wide)]
+    for (width, breakpoint) in widths {
+        let _ = reduce(mut s, .Resized(ui.WindowInfo { w: width, h: 100.0 }))
+        assert s.breakpoint == breakpoint
+    }
+    assert s.list_height == 0.0
+}
+
+test "Overview shows the presenter no computer" {
+    assert build_show_json(State {}) == "{\"host\":0,\"computer\":null,\"lens\":\"record\",\"from_checkpoint\":0,\"to_checkpoint\":0,\"first\":0,\"count\":58,\"selected\":null,\"inspector\":false,\"dock\":null,\"overlay\":null,\"search\":\"\",\"window\":true,\"deck\":false,\"settings\":false}"
+}
+
+test "a workspace shows the presenter its computer, lens, receipt, rows, line, dock and overlay" {
+    let s = window(1440.0, [
+        .Lens(.Traffic), .Span(.Receipt { from: 1, to: 3 }), .Scrolled { dy: 2800.0, count: 500 }, .Select(.Some(41))
+        .ToggleBoundary, .Toggle(.JumpTo), .Search("api"), .Deck(true), .WindowClosed
+    ])
+    assert build_show_json(s) == "{\"host\":0,\"computer\":7,\"lens\":\"traffic\",\"from_checkpoint\":1,\"to_checkpoint\":3,\"first\":96,\"count\":62,\"selected\":41,\"inspector\":true,\"dock\":\"boundary\",\"overlay\":\"jump_to\",\"search\":\"api\",\"window\":false,\"deck\":true,\"settings\":false}"
+    let _ = reduce(mut s, .ToggleSecrets)
+    assert build_show_json(s).contains("\"dock\":\"secrets\"")
+}
+
+/// Does what `effect` asks with the two services, as the app does after each message.
+priv fn carry_out(s: State, move effect: Option<Effect>, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } fails { ravine.presenter.Error } {
+    ravine.presenter.PresenterApi.show(build_show_json(s))?
+    match move effect {
+        .Some(.Copy(text)) => ravine.presenter.MacShellApi.copy_to_clipboard(1, text)
+        .Some(.CopyLine(seq)) => if s.place is .Workspace { host, computer } {
+            let line = ravine.presenter.read<ravine.presenter.InspectorData>(ravine.presenter.Query { topic: .RecordInspector, host, computer, seq }, mut scratch)?
+            ravine.presenter.MacShellApi.copy_to_clipboard(1, line.raw)
+        }
+        .Some(.Act(action)) => {
+            let none: [u8; 0] = []
+            let _ = ravine.presenter.PresenterApi.act(action, mut none)?
+        }
+        .Some(.Quit(mode)) => ravine.presenter.PresenterApi.close(mode, 2000)?
+        .Some(.StayOpen) => ravine.presenter.MacShellApi.answer_quit(false)
+        .None => {}
+    }
+}
+
+test "a person opens a computer, picks a line, copies it, answers an ask and quits, with both fakes" {
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake } {
+        ravine.presenter.PresenterApi.open("{\"hosts\":[{},{}]}")?
+        let scratch = std.bytes.Bytes.new()
+        let s = State {}
+        let fleet = ravine.presenter.read<ravine.presenter.FleetSnapshot>(ravine.presenter.Query { topic: .Fleet }, mut scratch)?
+        let _ = reduce(mut s, .Fleet { active: fleet.active, asks: [ask.id for ask in fleet.asks], at_ns: 1_000_000_000 })
+        let msgs: Vec<Msg> = [.Resized(ui.WindowInfo { w: 1440.0, h: 834.0 }), .Open(COMPUTER), .Select(.Some(3)), .CopySelection]
+        for msg in move msgs {
+            let effect = reduce(mut s, move msg)
+            carry_out(s, move effect, mut scratch)?
+        }
+        assert ravine.presenter.PresenterApi.FakeControl.shown() == build_show_json(s)
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"computer\":7,\"lens\":\"record\"")
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == "{\"seq\":3,\"host\":\"api.github.com\"}"
+
+        let early = reduce(mut s, .Answer { ask: 21, action: "{\"kind\":\"answer_ask\"}", clicked_ns: .Some(1_100_000_000) })
+        carry_out(s, move early, mut scratch)?
+        assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
+        let late = reduce(mut s, .Answer { ask: 21, action: "{\"kind\":\"answer_ask\"}", clicked_ns: .Some(1_800_000_000) })
+        carry_out(s, move late, mut scratch)?
+        assert ravine.presenter.PresenterApi.FakeControl.acts() == ["{\"kind\":\"answer_ask\"}"]
+        assert ravine.presenter.PresenterApi.poll_versions().actions == 1
+
+        ravine.presenter.MacShellApi.FakeControl.tell(.Quit { leaving: true })
+        while ravine.presenter.MacShellApi.poll_event() is .Some(event) {
+            let effect = reduce(mut s, .Mac(event))
+            carry_out(s, move effect, mut scratch)?
+        }
+        assert s.overlay == .Some(.QuitConfirm)
+        let cancelled = reduce(mut s, .Escape)
+        carry_out(s, move cancelled, mut scratch)?
+        assert ravine.presenter.MacShellApi.FakeControl.calls() == ["answer_quit false"]
+        let _ = reduce(mut s, .Quit)
+        let quit = reduce(mut s, .QuitChoice(.KeepRunning { remember: false }))
+        assert quit == .Some(.Quit(.Detach))
+        ravine.presenter.PresenterApi.close(.Detach, 2000)?
+        assert (try ravine.presenter.PresenterApi.show(build_show_json(s))).is_err()
+    }
+}
+
+test "a secret goes from the field to the engine and is nowhere after" {
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake } {
+        ravine.presenter.PresenterApi.open("{\"hosts\":[{}]}")?
+        ravine.presenter.MacShellApi.FakeControl.type_secret("hunter2")
+        let secret: [u8; 4096] = [0; 4096]
+        let len = ravine.presenter.MacShellApi.secret_take(1, mut secret)
+        assert len == 7
+        assert ravine.presenter.PresenterApi.act("{\"kind\":\"secrets\"}", mut secret[0..len])? == 1
+        assert secret[0] == 0 && secret[6] == 0
+        assert ravine.presenter.MacShellApi.secret_take(1, mut secret) == 0
+        assert ravine.presenter.PresenterApi.FakeControl.acts() == ["{\"kind\":\"secrets\"} +secret"]
+    }
+}

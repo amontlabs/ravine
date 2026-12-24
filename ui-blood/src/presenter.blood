@@ -1,0 +1,775 @@
+/// What Ravine's window talks to, as two services: the engine's presenter, which holds every value
+/// the window shows, and the Mac, which draws what Blood cannot. A `Live` layer calls C; a `Fake`
+/// layer answers from memory, so a screen is tested with no C linked.
+namespace ravine.presenter
+
+/// `RavineVersions`: a count for each thing the window shows, which moves on when that thing changed.
+/// `dirty` has a bit for each count from `fleet` on, in their order, set when it moved since the last poll.
+@repr(C, nopad)
+pub struct Versions {
+    pub total: u64 = 0, pub dirty: u64 = 0
+    pub fleet: u64 = 0, pub projection: u64 = 0, pub record: u64 = 0, pub inspector: u64 = 0, pub history: u64 = 0
+    pub diff: u64 = 0, pub network: u64 = 0, pub traffic: u64 = 0, pub actions: u64 = 0, pub aux: u64 = 0
+    pub jobs: u64 = 0, pub reserved: [u64; 3] = [0; 3]
+}
+
+/// `RavineGrainReq`: the bench asked for, from `t0_ns` to `t1_ns`, and of a receipt when `to_checkpoint`
+/// is not 0. `keeps_later` puts what came after `t1_ns` in the last column too.
+@derive(Copy) @repr(C, nopad)
+pub struct GrainRequest {
+    pub computer: u64, pub t0_ns: i64, pub t1_ns: i64, pub from_checkpoint: u64 = 0, pub to_checkpoint: u64 = 0
+    pub host: u32, pub keeps_later: bool = false, pub reserved: [u8; 3] = [0; 3]
+}
+
+/// `RavineGrainCol`: one column's lines by stratum (models, tools, files, hosts, reports) and its marks:
+/// 1 a refusal, 2 a control, 4 a line that does not read, 8 a gap.
+@derive(Copy) @repr(C, nopad)
+pub struct GrainColumn { pub counts: [u64; 5] = [0; 5], pub flags: u8 = 0, pub reserved: [u8; 7] = [0; 7] }
+
+/// `RavineStratumCounts`: the lines an aperture stands for, by `LineKind`. `overflow` are those no particle
+/// stands for, and `next_change_ns` is when the counts change with no new line, `std.i64.MAX` for never.
+@derive(Copy) @repr(C, nopad)
+pub struct StratumCounts {
+    pub of_kind: [u32; 8] = [0; 8], pub total: u64 = 0, pub overflow: u64 = 0, pub next_change_ns: i64 = 0
+    pub is_idle: bool = false, pub has_gap: bool = false, pub reserved: [u8; 6] = [0; 6]
+}
+
+/// `RavineApertureParticle`: one recent line, placed from -1 to 1, with its words in the first
+/// `summary_len` bytes of `summary`.
+@repr(C, nopad)
+pub struct ApertureParticle {
+    pub seq: u64 = 0, pub computer: u64 = 0, pub u: f64 = 0.0, pub v: f64 = 0.0
+    pub kind: u32 = 0, pub summary_len: u32 = 0, pub summary: [u8; 184] = [0; 184]
+}
+
+/// `RavineReceiptSlot`: one particle of a receipt, by `LineKind`.
+@derive(Copy) @repr(C, nopad)
+pub struct ReceiptSlot { pub u: f32 = 0.0, pub v: f32 = 0.0, pub kind: u32 = 0, pub reserved: u32 = 0 }
+
+/// `RavineFeedMeta`: what is held of a computer's record. `last_seq` and `bad_seq`, the line the last
+/// check found wrong, are 0 for none. `pulses` moves on when models, tools or files came:
+/// `pulse_stratum` 0, 1 or 2.
+@derive(Copy) @repr(C, nopad)
+pub struct FeedMeta {
+    pub log_version: u64 = 0, pub grain_version: u64 = 0, pub last_seq: u64 = 0, pub first_ns: i64 = 0
+    pub bad_seq: u64 = 0, pub lines: u32 = 0, pub reports: u32 = 0
+    pub pulses: u32 = 0, pub pulse_stratum: u32 = 0, pub denials: u32 = 0
+    pub is_bad: bool = false, pub is_unchecked: bool = false, pub may_lack_lines: bool = false, pub reserved: u8 = 0
+}
+
+/// Why a call was not carried out: a code of `ravine_client.h`.
+@derive(Copy, Eq, Show)
+pub struct Error { pub code: i32 }
+
+/// The answer is longer than the memory given for it.
+pub const BUFFER_TOO_SMALL: i32 = 1012
+priv const HANDLE_CLOSED: i32 = 1002
+priv const INVALID_ARGUMENT: i32 = 1003
+priv const PROTOCOL_VIOLATION: i32 = 1008
+priv const UNKNOWN_RECEIPT: i32 = 30
+priv const MAX_ANSWER: u64 = 67_108_864
+
+/// What closing does to the engines.
+@derive(Copy, Eq, Show)
+pub enum QuitMode { Detach, StopIdle, StopAll }
+
+/// The engine's presenter, an op for each `ravine_presenter_*` function. No op waits.
+pub service PresenterApi {
+    /// Opens the presenter on `config`, `{"hosts":[{},...]}`. Every other op is of the one opened.
+    fn open(config: str) fails { Error }
+    /// Readable once a version moved: watch it, then `poll_versions`.
+    fn wake_fd() -> i32
+    fn poll_versions() -> Versions
+    /// Says what the window shows, so the presenter keeps that fresh.
+    fn show(view: str) fails { Error }
+    /// Starts an action and returns its number. `secret` is wiped before this returns, whatever it answers.
+    fn act(action: str, mut secret: [u8]) -> u64 fails { Error }
+    /// Reads the answer to `query` into `out`, which grows to fit and is the caller's to use again.
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error }
+    fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error }
+    /// Fills `particles` with the lines the aperture shows at `now_ns`, and returns how many it wrote.
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
+    ) -> (StratumCounts, u64) fails { Error }
+    /// The same of a receipt, from a checkpoint, 0 for the one before, to another.
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
+    ) -> (StratumCounts, u64) fails { Error }
+    fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error }
+    /// Closes the presenter. Stop watching `wake_fd` one turn before.
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error }
+}
+
+/// The presenter's C functions as `ravine_client.h` declares them: op `x` is `ravine_presenter_x`, a
+/// `[T]` is a pointer and a length, a `mut` is a pointer, and each answers 0 or a code. It is a plain
+/// service, which a test can answer for: `package.blood` grants no `ffi`, and a package that names a C
+/// symbol without that grant has every test refused.
+pub service PresenterSys {
+    fn open(config: [u8], mut out: u64) -> i32
+    fn wake_fd(p: u64) -> i32
+    fn close(p: u64, quit_mode: u32, timeout_ms: u32) -> i32
+    fn poll_versions(p: u64, mut out: Versions) -> i32
+    fn show(p: u64, view: [u8]) -> i32
+    fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32
+    fn read(p: u64, query: [u8], mut out: [u8], mut out_len: u64) -> i32
+    fn grain_project(p: u64, request: GrainRequest, mut columns: [GrainColumn], mut out_len: u64) -> i32
+    fn stratum_counts(
+        p: u64, host: u32, computer: u64, now_ns: i64,
+        mut out: StratumCounts, mut particles: [ApertureParticle], mut out_len: u64,
+    ) -> i32
+    fn receipt_aperture(
+        p: u64, host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64,
+        mut out: StratumCounts, mut slots: [ReceiptSlot], mut out_len: u64,
+    ) -> i32
+    fn feed_meta(p: u64, host: u32, computer: u64, mut out: FeedMeta) -> i32
+}
+
+priv fn checked(code: i32) fails { Error } {
+    if code != 0 { fail Error { code } }
+}
+
+/// Calls `read` with all the room `out` has, and with more for as long as it answers
+/// `BUFFER_TOO_SMALL`. `out` ends as the answer, or empty; the code of the last call is returned.
+priv fn read_growing(mut out: std.bytes.Bytes, read: (mut [u8], mut u64) -> i32) -> i32 {
+    out.resize(std.num.max(out.cap(), 4096), 0)
+    loop {
+        let len: u64 = 0
+        let room: [u8] = out.slice_mut(0, out.len())
+        let code = read(mut room, mut len)
+        if code != BUFFER_TOO_SMALL || out.len() >= MAX_ANSWER {
+            out.truncate(if code == 0 { len } else { 0 })
+            return code
+        }
+        out.resize(std.num.max(len, out.len() * 2), 0)
+    }
+}
+
+pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
+    let handle: Atomic<u64> = Atomic.new(0)
+
+    fn open(config: str) fails { Error } {
+        let p: u64 = 0
+        checked(PresenterSys.open(config, mut p))?
+        handle.store(p, .Relaxed)
+    }
+    fn wake_fd() -> i32 { PresenterSys.wake_fd(handle.load(.Relaxed)) }
+    fn poll_versions() -> Versions {
+        let out = Versions {}
+        let _ = PresenterSys.poll_versions(handle.load(.Relaxed), mut out)
+        out
+    }
+    fn show(view: str) fails { Error } { checked(PresenterSys.show(handle.load(.Relaxed), view))? }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { Error } {
+        let id: u64 = 0
+        checked(PresenterSys.act(handle.load(.Relaxed), action, mut secret, mut id))?
+        id
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error } {
+        let p = handle.load(.Relaxed)
+        checked(read_growing(mut out) { room, len => PresenterSys.read(p, query, mut room, mut len) })?
+    }
+    fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
+        let filled: u64 = 0
+        checked(PresenterSys.grain_project(handle.load(.Relaxed), request, mut columns, mut filled))?
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
+    ) -> (StratumCounts, u64) fails { Error } {
+        let p = handle.load(.Relaxed)
+        let counts = StratumCounts {}
+        let n: u64 = 0
+        checked(PresenterSys.stratum_counts(p, host, computer, now_ns, mut counts, mut particles, mut n))?
+        (counts, std.num.min(n, particles.len()))
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
+    ) -> (StratumCounts, u64) fails { Error } {
+        let (p, from, to) = (handle.load(.Relaxed), from_checkpoint, to_checkpoint)
+        let counts = StratumCounts {}
+        let n: u64 = 0
+        checked(PresenterSys.receipt_aperture(p, host, computer, from, to, mut counts, mut slots, mut n))?
+        (counts, std.num.min(n, slots.len()))
+    }
+    fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
+        let out = FeedMeta {}
+        checked(PresenterSys.feed_meta(handle.load(.Relaxed), host, computer, mut out))?
+        out
+    }
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } {
+        let quit_mode: u32 = match mode { .Detach => 0, .StopIdle => 1, .StopAll => 2 }
+        checked(PresenterSys.close(handle.swap(0, .Relaxed), quit_mode, timeout_ms))?
+    }
+}
+
+/// A key the secret field or the text pane hands back to the window.
+@derive(Copy, Eq, Show)
+pub enum NativeKey { Return, Escape, Tab, BackTab }
+
+/// The appearance chosen in the menu.
+@derive(Copy, Eq, Show)
+pub enum Look { System, Dark, Light }
+
+/// What the Mac tells the window. From `NewComputer` on they are menu commands.
+@derive(Copy, Eq, Show)
+pub enum MacEvent {
+    /// How the app must look now.
+    Appearance { dark: bool, more_contrast: bool, less_motion: bool, look: Look }
+    /// The Dock icon was clicked.
+    Reopen
+    /// The Mac asks the app to quit, `leaving` when it logs out, restarts or shuts down: it waits for
+    /// `answer_quit`.
+    Quit { leaving: bool }
+    StatusItem
+    SecretKey(NativeKey)
+    SecretFocus(bool)
+    /// Text of several lines was pasted in the secret field, and left out.
+    SecretLines
+    PaneKey(NativeKey)
+    PreviewClosed(u64)
+    NewComputer
+    Servers
+    Settings
+    Inspector
+    Overview
+    /// The number its item was listed under in `Menus.computers`.
+    Computer(u64)
+    JumpTo
+    Secrets
+    Reconnect
+    /// ⌥⌘Q: quit the way the saved setting does not.
+    QuitOther
+}
+
+priv fn native_key(arg: u64) -> Option<NativeKey> {
+    match arg { 13 => .Some(.Return), 27 => .Some(.Escape), 9 => .Some(.Tab), 25 => .Some(.BackTab), _ => .None }
+}
+
+/// The event `ravine_mac_poll_event` answers as `kind` and `arg` (`mac/ravine_mac.h`).
+priv fn mac_event(kind: u32, arg: u64) -> Option<MacEvent> {
+    match kind {
+        1 => .Some(.Appearance {
+            dark: arg & 1 != 0, more_contrast: arg & 2 != 0, less_motion: arg & 4 != 0
+            look: match (arg >> 8) & 3 { 1 => .Dark, 2 => .Light, _ => .System }
+        })
+        2 => .Some(.Reopen)
+        3 => .Some(.Quit { leaving: arg == 1 })
+        4 => .Some(.StatusItem)
+        5 => .Some(.SecretKey(native_key(arg)?))
+        6 => .Some(.SecretFocus(arg == 1))
+        7 => .Some(.SecretLines)
+        8 => .Some(.PaneKey(native_key(arg)?))
+        9 => .Some(.PreviewClosed(arg))
+        32 => .Some(.NewComputer)
+        33 => .Some(.Servers)
+        34 => .Some(.Settings)
+        35 => .Some(.Inspector)
+        36 => .Some(.Overview)
+        37 => .Some(.Computer(arg))
+        38 => .Some(.JumpTo)
+        39 => .Some(.Secrets)
+        40 => .Some(.Reconnect)
+        41 => .Some(.QuitOther)
+        _ => .None
+    }
+}
+
+/// What the Go menu lists, by number and by name in the same order, and what the menus let be done now.
+pub struct Menus {
+    pub computers: Vec<u64>, pub names: Vec<str>
+    pub can_inspect: bool = false, pub can_reconnect: bool = false, pub quit_stops: bool = false
+}
+
+/// A window that previews a computer's ports. `ports` are its open forwards, each guest port << 16 |
+/// port of this Mac.
+pub struct Preview {
+    pub id: u64, pub computer: u64, pub store: str, pub proxy_port: u16, pub key: str
+    pub ports: Vec<u32>, pub name: str, pub url: str
+}
+
+/// The parts of Ravine's window that only macOS can draw or answer: all of `mac/ravine_mac.h`, and the
+/// clipboard. `host` is Blood's window handle, and a frame is in the window's points from its top left.
+pub service MacShellApi {
+    fn register_fonts(dir: str) -> u32
+    /// Call it after the first frame: the first run on a Mac compiles the materials.
+    fn register_materials(host: u64)
+    fn configure_main_window(host: u64)
+    /// Adds Ravine's menus and starts the events: `wake_fd` gets a byte when one comes while none waits.
+    fn install_menus(wake_fd: i32)
+    fn set_menus(menus: Menus)
+    fn set_appearance(look: Look)
+    fn set_status_item(waiting: u32, connected: bool)
+    fn configure_deck(host: u64)
+    fn poll_event() -> Option<MacEvent>
+    /// Answers every quit the Mac waits on: false calls off a logout.
+    fn answer_quit(quit: bool)
+    fn secret_show(host: u64, frame: ui.Rect, dark: bool)
+    fn secret_focus(host: u64)
+    /// Gives the keyboard back to Blood from the secret field or the text pane: call it before a modal opens.
+    fn secret_resign(host: u64)
+    fn secret_hide(host: u64)
+    /// Moves what was typed into `out` and empties the field. Returns its length: 0 when nothing was
+    /// typed, or when it does not fit.
+    fn secret_take(host: u64, mut out: [u8]) -> u64
+    /// Shows `text` in the read-only pane: `mono` keeps its lines, other text wraps.
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool)
+    fn text_pane_hide(host: u64)
+    fn preview_open(preview: Preview) -> bool
+    /// The open forwards changed: the page can load these and no others.
+    fn preview_allow(preview: u64, ports: [u32])
+    fn preview_close(preview: u64)
+    fn preview_close_all()
+    /// Removes the web data of every computer but `stores`. Call it only once every server has said
+    /// which computers it has.
+    fn preview_sweep(stores: [str])
+    fn copy_to_clipboard(host: u64, text: str)
+}
+
+/// The shim's C functions as `mac/ravine_mac.h` declares them: op `x` is `ravine_mac_x`. A plain
+/// service for the reason `PresenterSys` is one.
+pub service MacSys {
+    fn poll_event(mut arg: u64) -> u32
+    fn register_fonts(dir: [u8]) -> u32
+    fn register_materials(host: u64) -> u32
+    fn configure_main_window(host: u64) -> u32
+    fn install_menus(wake_fd: i32) -> u32
+    fn set_menus(ids: [u64], names: [u8], state: u32)
+    fn set_appearance(look: u32)
+    fn answer_quit(quit: bool) -> u32
+    fn set_status_item(waiting_count: u32, connected: bool)
+    fn configure_deck(host: u64) -> u32
+    fn secret_show(host: u64, x: f32, y: f32, w: f32, h: f32, dark: bool)
+    fn secret_focus(host: u64)
+    fn secret_resign(host: u64)
+    fn secret_hide(host: u64)
+    fn secret_take(host: u64, mut out: [u8], mut out_len: u64) -> u32
+    fn text_pane_show(host: u64, x: f32, y: f32, w: f32, h: f32, text: [u8], mono: bool, dark: bool)
+    fn text_pane_hide(host: u64)
+    fn preview_open(
+        preview: u64, computer: u64, store: [u8], proxy_port: u16, key: [u8], ports: [u32], name: [u8], url: [u8],
+    ) -> u32
+    fn preview_allow(preview: u64, ports: [u32])
+    fn preview_close(preview: u64)
+    fn preview_close_all()
+    fn preview_sweep(stores: [u8])
+}
+
+pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
+    fn register_fonts(dir: str) -> u32 { MacSys.register_fonts(dir) }
+    fn register_materials(host: u64) { let _ = MacSys.register_materials(host) }
+    fn configure_main_window(host: u64) { let _ = MacSys.configure_main_window(host) }
+    fn install_menus(wake_fd: i32) { let _ = MacSys.install_menus(wake_fd) }
+    fn set_menus(menus: Menus) {
+        let inspect: u32 = if menus.can_inspect { 1 } else { 0 }
+        let reconnect: u32 = if menus.can_reconnect { 2 } else { 0 }
+        let stops: u32 = if menus.quit_stops { 4 } else { 0 }
+        MacSys.set_menus(menus.computers, std.text.join(menus.names, "\n"), inspect | reconnect | stops)
+    }
+    fn set_appearance(look: Look) { MacSys.set_appearance(match look { .System => 0, .Dark => 1, .Light => 2 }) }
+    fn set_status_item(waiting: u32, connected: bool) { MacSys.set_status_item(waiting, connected) }
+    fn configure_deck(host: u64) { let _ = MacSys.configure_deck(host) }
+    fn poll_event() -> Option<MacEvent> {
+        loop {
+            let arg: u64 = 0
+            let kind = MacSys.poll_event(mut arg)
+            if kind == 0 { return .None }
+            if mac_event(kind, arg) is .Some(event) { return .Some(event) }
+        }
+    }
+    fn answer_quit(quit: bool) { let _ = MacSys.answer_quit(quit) }
+    fn secret_show(host: u64, frame: ui.Rect, dark: bool) {
+        MacSys.secret_show(host, frame.x, frame.y, frame.w, frame.h, dark)
+    }
+    fn secret_focus(host: u64) { MacSys.secret_focus(host) }
+    fn secret_resign(host: u64) { MacSys.secret_resign(host) }
+    fn secret_hide(host: u64) { MacSys.secret_hide(host) }
+    fn secret_take(host: u64, mut out: [u8]) -> u64 {
+        let len: u64 = 0
+        if MacSys.secret_take(host, mut out, mut len) == 0 { 0 } else { len }
+    }
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool) {
+        MacSys.text_pane_show(host, frame.x, frame.y, frame.w, frame.h, text, mono, dark)
+    }
+    fn text_pane_hide(host: u64) { MacSys.text_pane_hide(host) }
+    fn preview_open(preview: Preview) -> bool {
+        let p = preview
+        MacSys.preview_open(p.id, p.computer, p.store, p.proxy_port, p.key, p.ports, p.name, p.url) != 0
+    }
+    fn preview_allow(preview: u64, ports: [u32]) { MacSys.preview_allow(preview, ports) }
+    fn preview_close(preview: u64) { MacSys.preview_close(preview) }
+    fn preview_close_all() { MacSys.preview_close_all() }
+    fn preview_sweep(stores: [str]) { MacSys.preview_sweep(std.text.join(std.slice.to_vec(stores), "\n")) }
+    fn copy_to_clipboard(host: u64, text: str) { let _ = ui.WindowHost.clipboard_write(host, text) }
+}
+
+/// What a line is shown as (`RavineLineKind`, in its order).
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum LineKind { Model, Tool, File, Host, Denied, Report, Gap, Unreadable }
+
+/// A request of a computer's program that waits for the owner's answer.
+@derive(std.Json)
+pub struct WaitingAsk { pub id: u64, pub computer: u64, pub host: str, pub line: u64, pub what: str }
+
+/// A message shown for a moment.
+@derive(std.Json)
+pub struct ToastItem { pub id: u64, pub text: str, pub is_error: bool = false }
+
+/// A computer as Overview and the switcher show it. `state` is the engine's word: `running`, `paused`,
+/// `stopped` or a state between them. A fork names the computer it came from and the checkpoint it
+/// started at. `is_damaged` when its record was found damaged.
+@derive(std.Json)
+pub struct ComputerItem {
+    pub id: u64, pub host: u32, pub name: str, pub state: str, pub network_mode: str
+    pub forked_from: Option<u64>, pub forked_at: Option<u64>, pub waiting: u32 = 0, pub is_damaged: bool = false
+}
+
+/// Every computer of every host, and what waits on the owner. `active` counts the computers that are
+/// not stopped and the operations under way: what a quit asks about.
+@derive(std.Json)
+pub struct FleetSnapshot {
+    pub is_connected: bool, pub active: u32
+    pub computers: Vec<ComputerItem>, pub asks: Vec<WaitingAsk>, pub toasts: Vec<ToastItem>
+}
+
+/// A checkpoint on the rail, of the computer or of one it was forked from. `seq` is the last line it holds.
+@derive(std.Json)
+pub struct CheckpointItem { pub id: u64, pub computer: u64, pub label: str, pub seq: u64, pub at_ns: i64 }
+
+/// One row of a lens. `bytes` is the size change of a Diff row, and the size of a Network or Traffic row.
+/// `is_damaged` at or after the line the record was found damaged at.
+@derive(std.Json)
+pub struct LensRow {
+    pub seq: u64, pub kind: LineKind, pub at_ns: i64, pub text: str
+    pub detail: str = "", pub bytes: i64 = 0, pub is_damaged: bool = false
+}
+
+/// The line a record was found damaged at, pinned over its lens.
+@derive(std.Json)
+pub struct IntegrityPin { pub computer: u64, pub bad_seq: u64, pub text: str }
+
+/// Rows `first..first + rows.len()` of a lens, latest first, of `total`. `has_gap` when the span holds a
+/// gap: its totals are then at least what is shown.
+@derive(std.Json)
+pub struct LensPage {
+    pub total: u64, pub first: u64 = 0, pub has_gap: bool = false
+    pub pin: Option<IntegrityPin>, pub rows: Vec<LensRow>
+}
+
+/// One value the inspector shows, copied by a click.
+@derive(std.Json)
+pub struct Fact { pub name: str, pub value: str }
+
+/// What the inspector shows of a line. `raw` is the line as recorded, for the text pane.
+@derive(std.Json)
+pub struct InspectorData { pub seq: u64, pub title: str, pub facts: Vec<Fact>, pub raw: str }
+
+/// A computer's boundary. A port is guest port << 16 | port of this Mac, and `secrets` are the names of
+/// those attached.
+@derive(std.Json)
+pub struct BoundaryConfig {
+    pub network_mode: str, pub allowed_hosts: Vec<str>, pub seen_hosts: Vec<str>, pub refused_hosts: Vec<str>
+    pub forward_ports: Vec<u32>, pub callback_ports: Vec<u32>, pub secrets: Vec<str>
+}
+
+/// A secret, never its value.
+@derive(std.Json)
+pub struct SecretItem { pub name: str, pub allowed_hosts: Vec<str>, pub attached_to: Vec<u64> }
+
+/// What the docks show: the boundary of the computer asked about, and every secret.
+@derive(std.Json)
+pub struct AuxSnapshot { pub boundary: Option<BoundaryConfig>, pub secrets: Vec<SecretItem> }
+
+/// A change the engine was sent and has not carried out yet: its knob or row is drawn dashed.
+@derive(std.Json)
+pub struct ActionGhost { pub id: u64, pub computer: Option<u64>, pub what: str, pub value: str }
+
+/// What `read_into` answers about.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Topic { Fleet, RecordRows, RecordInspector, HistoryRows, Diff, Network, Traffic, Actions, Aux }
+
+/// A question to `read_into`: rows `first..first + count` of a lens, latest first, line `seq` for the
+/// inspector, or the whole of a topic that has neither.
+@derive(std.Json, Copy)
+pub struct Query {
+    pub topic: Topic, pub host: u32 = 0, pub computer: u64 = 0
+    pub first: u64 = 0, pub count: u64 = 0, pub seq: u64 = 0
+}
+
+/// Asks `query` and reads the answer as a `T`. `scratch` holds the text, and is the caller's to use again.
+pub fn read<T: std.Json>(query: Query, mut scratch: std.bytes.Bytes) -> T needs { PresenterApi } fails { Error } {
+    PresenterApi.read_into(std.json.encode(query), mut scratch)?
+    std.json.decode_bytes<T>(scratch) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+}
+
+/// What the fake presenter answers about `topic`, the record apart.
+priv fn fixture(topic: Topic) -> str {
+    match topic {
+        .Fleet => r#"{"is_connected":true,"active":2,"computers":[
+{"id":7,"host":0,"name":"api-refactor","state":"running","network_mode":"limited","waiting":1},
+{"id":8,"host":0,"name":"api-refactor-try","state":"paused","network_mode":"limited","forked_from":7,"forked_at":2,
+"is_damaged":true},
+{"id":3,"host":1,"name":"docs-site","state":"stopped","network_mode":"open"}],
+"asks":[{"id":21,"computer":7,"host":"registry.npmjs.org","line":6,"what":"GET /left-pad"}],
+"toasts":[{"id":1,"text":"Checkpoint #3 saved"}]}"#
+        .Diff => r#"{"total":3,"has_gap":true,"rows":[
+{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/routes.zig","detail":"modified","bytes":-312},
+{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/auth.zig","detail":"added","bytes":1820},
+{"seq":4,"kind":"gap","at_ns":4000000000,"text":"The disk was not read here"}]}"#
+        .Network => r#"{"total":2,"has_gap":true,"rows":[
+{"seq":3,"kind":"host","at_ns":3000000000,"text":"api.github.com","detail":"3 requests","bytes":6144},
+{"seq":6,"kind":"denied","at_ns":6000000000,"text":"registry.npmjs.org","detail":"1 refused"}]}"#
+        .Traffic => r#"{"total":2,"rows":[
+{"seq":6,"kind":"denied","at_ns":6000000000,"text":"GET registry.npmjs.org/left-pad","detail":"refused"},
+{"seq":3,"kind":"host","at_ns":3000000000,"text":"GET api.github.com/repos","detail":"200","bytes":2048}]}"#
+        .HistoryRows => r#"[{"id":1,"computer":7,"label":"start","seq":1,"at_ns":1000000000},
+{"id":2,"computer":7,"label":"before auth","seq":3,"at_ns":3000000000},
+{"id":3,"computer":7,"label":"tests green","seq":7,"at_ns":7000000000},
+{"id":4,"computer":8,"label":"other way","seq":5,"at_ns":9000000000}]"#
+        .RecordInspector => r#"{"seq":3,"title":"GET api.github.com/repos","facts":[
+{"name":"Host","value":"api.github.com"},{"name":"Status","value":"200"},{"name":"Size","value":"2048"}],
+"raw":"{\"seq\":3,\"host\":\"api.github.com\"}"}"#
+        .Aux => r#"{"boundary":{"network_mode":"limited","allowed_hosts":["api.github.com"],
+"seen_hosts":["api.github.com","registry.npmjs.org"],"refused_hosts":["registry.npmjs.org"],
+"forward_ports":[196611000],"callback_ports":[],"secrets":["GITHUB_TOKEN"]},
+"secrets":[{"name":"GITHUB_TOKEN","allowed_hosts":["api.github.com"],"attached_to":[7]},
+{"name":"NPM_TOKEN","allowed_hosts":["registry.npmjs.org"],"attached_to":[]}]}"#
+        .Actions => r#"[{"id":1,"computer":7,"what":"network_mode","value":"open"}]"#
+        .RecordRows => r#"{"total":8,"rows":[
+{"seq":8,"kind":"model","at_ns":8000000000,"text":"I'll run the tests again."},
+{"seq":7,"kind":"report","at_ns":7000000000,"text":"All 42 tests pass.","detail":"said by the agent, not checked"},
+{"seq":6,"kind":"denied","at_ns":6000000000,"text":"GET registry.npmjs.org/left-pad","detail":"not on the list"},
+{"seq":5,"kind":"unreadable","at_ns":5000000000,"text":"A line that does not read"},
+{"seq":4,"kind":"gap","at_ns":4000000000,"text":"12 lines were not recorded"},
+{"seq":3,"kind":"host","at_ns":3000000000,"text":"GET api.github.com/repos","bytes":2048},
+{"seq":2,"kind":"file","at_ns":2000000000,"text":"src/api/routes.zig","bytes":-312},
+{"seq":1,"kind":"tool","at_ns":1000000000,"text":"bash: zig build test"}]}"#
+    }
+}
+
+/// The fake's computer whose record is damaged, and the line it is damaged at.
+priv const DAMAGED: u64 = 8
+priv const BAD_SEQ: u64 = 5
+/// The bits of `Versions.dirty` the fake sets alone.
+priv const RECORD_MOVED: u64 = 4
+priv const ACTIONS_MOVED: u64 = 256
+
+/// The rows of the record that `q` asks for: the eight it starts with under the `arrived` that came
+/// since, all of them from the bad line on marked when the computer is the damaged one.
+priv fn record_page(q: Query, arrived: u64) -> LensPage fails { std.json.Bad } {
+    let page = std.json.decode<LensPage>(fixture(.RecordRows))?
+    let rows: Vec<LensRow> = [
+        LensRow { seq: 8 + arrived - i, kind: .Tool, at_ns: 9_000_000_000, text: "bash: step ${arrived - i}" }
+        for i in 0..arrived
+    ]
+    rows.append_move(std.mem.take(mut page.rows))
+    if q.computer == DAMAGED {
+        page.pin = .Some(IntegrityPin { computer: DAMAGED, bad_seq: BAD_SEQ, text: "Damaged from line $BAD_SEQ" })
+        for row in mut rows { row.is_damaged = row.seq >= BAD_SEQ }
+    }
+    let end = if q.count == 0 { rows.len() } else { std.num.min(rows.len(), q.first + q.count) }
+    LensPage { total: rows.len(), first: q.first, rows: rows.slice(std.num.min(q.first, end), end), ..page }
+}
+
+priv struct FakePresenter {
+    priv is_open: bool = false
+    priv versions: Versions = Versions {}
+    priv shown: str = ""
+    priv acts: Vec<str> = []
+    /// Lines that came after the eight a record starts with.
+    priv arrived: u64 = 0
+}
+
+priv fn FakePresenter.moved(mut s: FakePresenter, bits: u64) {
+    s.versions.total += 1
+    s.versions.dirty |= bits
+}
+
+priv fn opened(state: Shared<Mutex<FakePresenter>>) fails { Error } {
+    if !(state.with_mutex { s => s.is_open }) { fail Error { code: HANDLE_CLOSED } }
+}
+
+/// Steers `PresenterApi.Fake`, and tells what it was asked.
+pub service PresenterApi.FakeControl {
+    /// `lines` more lines come at the top of every record.
+    fn arrive(lines: u64)
+    /// The last view shown.
+    fn shown() -> str
+    /// Every action sent, in order, with ` +secret` after one that came with a secret.
+    fn acts() -> Vec<str>
+}
+
+/// A presenter in memory, the same at each `provide`: running computer 7 with an ask that waits and a
+/// change in flight, its paused fork 8 whose record is damaged from line 5, and stopped computer 3 on a
+/// second host. Every record holds the same eight lines, one of each kind. It answers once opened.
+pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
+    let state: Shared<Mutex<FakePresenter>> = Shared.new_mutex(FakePresenter {})
+
+    fn arrive(lines: u64) {
+        state.with_mutex { s =>
+            s.arrived += lines
+            s.versions.record += 1
+            s.moved(RECORD_MOVED)
+        }
+    }
+    fn shown() -> str { state.with_mutex { s => s.shown.clone() } }
+    fn acts() -> Vec<str> { state.with_mutex { s => s.acts.clone() } }
+
+    fn open(config: str) fails { Error } {
+        state.with_mutex { s =>
+            s.is_open = true
+            s.moved(2047)
+        }
+    }
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> Versions {
+        state.with_mutex { s =>
+            let out = s.versions.clone()
+            s.versions.dirty = 0
+            out
+        }
+    }
+    fn show(view: str) fails { Error } {
+        opened(state)?
+        state.with_mutex { s => s.shown = view.clone() }
+    }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { Error } {
+        let sent = if secret.len() > 0 { "$action +secret" } else { action.clone() }
+        for byte in mut secret { byte = 0 }
+        opened(state)?
+        state.with_mutex { s =>
+            s.acts.push(sent.clone())
+            s.versions.actions += 1
+            s.moved(ACTIONS_MOVED)
+            s.acts.len()
+        }
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error } {
+        opened(state)?
+        let arrived = state.with_mutex { s => s.arrived }
+        out.clear()
+        try {
+            let q = std.json.decode<Query>(query)?
+            let record = q.topic == .RecordRows
+            out.push_str(if record { std.json.encode(record_page(q, arrived)?) } else { fixture(q.topic) })
+        } catch { std.json.Bad { .. } => fail Error { code: INVALID_ARGUMENT } }
+    }
+    fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
+        for i in 0..columns.len() {
+            columns[i] = GrainColumn { flags: if i % 16 == 9 { 8 } else { 0 } }
+            columns[i].counts[i % 5] = i % 7
+        }
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
+    ) -> (StratumCounts, u64) fails { Error } {
+        let words = "bash: zig build test"
+        let shown = std.num.min(particles.len(), 3)
+        for i in 0..shown {
+            particles[i] = ApertureParticle { seq: i + 1, computer, u: i.to_f64() * 0.4 - 0.4, v: 0.2 }
+            particles[i].kind = i.to_u32()
+            particles[i].summary_len = words.len().to_u32()
+            for at in 0..words.len() { particles[i].summary[at] = words.byte(at) }
+        }
+        (StratumCounts { of_kind: [1; 8], total: 8, overflow: 5, next_change_ns: std.i64.MAX, has_gap: true }, shown)
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
+    ) -> (StratumCounts, u64) fails { Error } {
+        if to_checkpoint <= from_checkpoint { fail Error { code: UNKNOWN_RECEIPT } }
+        let placed = std.num.min(slots.len(), 2)
+        for i in 0..placed { slots[i] = ReceiptSlot { u: i.to_f32() * 0.5, v: -0.25, kind: i.to_u32() + 1 } }
+        (StratumCounts { of_kind: [0, 1, 1, 0, 0, 0, 0, 0], total: 2, is_idle: true }, placed)
+    }
+    fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
+        let lines = 8 + state.with_mutex { s => s.arrived }
+        let bad = computer == DAMAGED
+        FeedMeta {
+            log_version: lines, grain_version: lines, last_seq: lines, first_ns: 1_000_000_000
+            bad_seq: if bad { BAD_SEQ } else { 0 }, lines: lines.to_u32(), reports: 1, denials: 1, is_bad: bad
+        }
+    }
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } { state.with_mutex { s => s.is_open = false } }
+}
+
+priv struct FakeMac {
+    priv calls: Vec<str> = []
+    /// What the Mac has to tell, oldest first.
+    priv events: Vec<MacEvent> = []
+    /// What the secret field holds.
+    priv typed: Vec<u8> = []
+    priv clipboard: str = ""
+}
+
+priv fn note(state: Shared<Mutex<FakeMac>>, call: str) {
+    state.with_mutex { s => s.calls.push(call.clone()) }
+}
+
+/// Steers `MacShellApi.Fake`, and tells what it was asked.
+pub service MacShellApi.FakeControl {
+    /// The Mac has `event` to tell.
+    fn tell(event: MacEvent)
+    /// The person types `text` in the secret field.
+    fn type_secret(text: str)
+    /// Every call that drew or changed something, in order: its name, then what it was given.
+    fn calls() -> Vec<str>
+    fn clipboard() -> str
+}
+
+/// A Mac in memory: it keeps what it was asked to draw, a clipboard, and a secret field to type in.
+pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
+    let state: Shared<Mutex<FakeMac>> = Shared.new_mutex(FakeMac {})
+
+    fn tell(event: MacEvent) { state.with_mutex { s => s.events.push(event) } }
+    fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
+    fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
+    fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
+
+    fn register_fonts(dir: str) -> u32 {
+        note(state, "register_fonts $dir")
+        6
+    }
+    fn register_materials(host: u64) { note(state, "register_materials") }
+    fn configure_main_window(host: u64) { note(state, "configure_main_window") }
+    fn install_menus(wake_fd: i32) { note(state, "install_menus") }
+    fn set_menus(menus: Menus) { note(state, "set_menus ${std.text.join(menus.names, ",")}") }
+    fn set_appearance(look: Look) { note(state, "set_appearance $look") }
+    fn set_status_item(waiting: u32, connected: bool) { note(state, "set_status_item $waiting $connected") }
+    fn configure_deck(host: u64) { note(state, "configure_deck") }
+    fn poll_event() -> Option<MacEvent> {
+        state.with_mutex { s =>
+            if s.events.is_empty() { return .None }
+            let event = s.events[0]
+            s.events.drop_front(1)
+            .Some(event)
+        }
+    }
+    fn answer_quit(quit: bool) { note(state, "answer_quit $quit") }
+    fn secret_show(host: u64, frame: ui.Rect, dark: bool) {
+        note(state, "secret_show ${frame.x} ${frame.y} ${frame.w} ${frame.h}")
+    }
+    fn secret_focus(host: u64) { note(state, "secret_focus") }
+    fn secret_resign(host: u64) { note(state, "secret_resign") }
+    fn secret_hide(host: u64) { note(state, "secret_hide") }
+    fn secret_take(host: u64, mut out: [u8]) -> u64 {
+        state.with_mutex { s =>
+            let typed = std.mem.take(mut s.typed)
+            if typed.len() > out.len() { return 0 }
+            for i in 0..typed.len() { out[i] = typed[i] }
+            typed.len()
+        }
+    }
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, mono: bool, dark: bool) {
+        note(state, "text_pane_show $text")
+    }
+    fn text_pane_hide(host: u64) { note(state, "text_pane_hide") }
+    fn preview_open(preview: Preview) -> bool {
+        note(state, "preview_open ${preview.id} ${preview.url}")
+        true
+    }
+    fn preview_allow(preview: u64, ports: [u32]) { note(state, "preview_allow $preview") }
+    fn preview_close(preview: u64) { note(state, "preview_close $preview") }
+    fn preview_close_all() { note(state, "preview_close_all") }
+    fn preview_sweep(stores: [str]) { note(state, "preview_sweep") }
+    fn copy_to_clipboard(host: u64, text: str) { state.with_mutex { s => s.clipboard = text.clone() } }
+}
