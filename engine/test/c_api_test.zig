@@ -4846,11 +4846,11 @@ test "ravine_recipes_list gives each recipe as registered and names those of an 
     defer tmp.remove();
     const data = str(tmp.path());
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-    try support.registerRecipe(tmp.path(), "bare", support.bare_recipe_lock);
+    try support.registerRecipe(tmp.path(), "dev", support.recipe_lock);
     try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
     try expectOk(ravine.ravine_recipes_list(data, &out));
     try testing.expectEqualStrings(
-        "{\"v\":10,\"recipes\":[{\"name\":\"bare\",\"system\":\"ubuntu-26.04\",\"packages\":[],\"allowed_hosts\":[],\"required_secrets\":[]}],\"earlier_ravine\":[\"old\"],\"error\":null}",
+        "{\"v\":10,\"recipes\":[{\"name\":\"dev\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[\"old\"],\"error\":null}",
         bufText(&out),
     );
     try expectOk(ravine.ravine_buf_free(&out));
@@ -4865,7 +4865,7 @@ test "ravine_recipes_list gives each recipe as registered and names those of an 
 
     const invalid = @backingInt(ravine.Code.invalid_argument);
     try expectCode(invalid, ravine.ravine_recipes_list(data, null));
-    for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
+    for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str, str("/tmp\x00/recipes") }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
@@ -4902,7 +4902,7 @@ test "what a window checks is taken, or refused by the name of why, without a st
     try expectRefused("computer_full", ravine.ravine_attach_check(share, 0, 0));
 
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-    try expectRefused("not_absolute", ravine.ravine_export_path(str("r.md"), &out));
+    for ([_][]const u8{ "r.md", "/r.md\x00.txt" }) |bad| try expectRefused("not_absolute", ravine.ravine_export_path(str(bad), &out));
     try testing.expectEqual(@as(?[*]u8, null), out.ptr);
     try expectOk(ravine.ravine_preview_check(str(preview_request), &out));
     try testing.expectEqualStrings("{\"v\":10,\"data_store_id\":\"08566743-0445-81ef-bc95-87b75daf5680\",\"main_frame\":true,\"subframe\":true}", bufText(&out));

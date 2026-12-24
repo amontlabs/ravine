@@ -774,8 +774,8 @@ RavineStatus ravine_recipes_list(RavineStr data_dir, RavineBuf *out_json);
  * as "computer_full", "attachments_full" or "operations_full".
  *
  * ravine_export_path: puts in out_path the path to give ravine_receipts_export for a file at path: its
- * folder with every link resolved, and its name as given. Reads the disk. Refused as "not_absolute",
- * "goes_up" (it has a . or a ..), "no_folder" or "is_link" (the file is one).
+ * folder with every link resolved, and its name as given. Reads the disk. Refused as "not_absolute" (or it
+ * holds a 0 byte), "goes_up" (it has a . or a ..), "no_folder" or "is_link" (the file is one).
  *
  * ravine_preview_check: what the web preview of a computer's ports is held to. req_json is
  * {"history":"...","computer":N,"url":"...","addresses":[{"guest_port":N,"host_port":N},...]}: the computer

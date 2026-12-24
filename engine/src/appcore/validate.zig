@@ -5,6 +5,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
+const line_places = @import("line_places.zig");
 
 const api = engine.api;
 const input = engine.core.input;
@@ -108,7 +109,8 @@ fn portIn(text: []const u8, lowest: u16) ?u16 {
 }
 
 fn isPortRange(text: []const u8) bool {
-    const first, const last = std.mem.cut(u8, text, "–") orelse std.mem.cut(u8, text, "-") orelse .{ text, text };
+    const ports = std.mem.trim(u8, text, " \t\r\n");
+    const first, const last = std.mem.cut(u8, ports, "–") orelse std.mem.cut(u8, ports, "-") orelse .{ ports, ports };
     const from = portIn(first, api.grant_port_min) orelse return false;
     const to = portIn(last, api.grant_port_min) orelse return false;
     return from <= to;
@@ -138,19 +140,19 @@ fn withoutRoot(host: []const u8) []const u8 {
     return std.mem.cutSuffix(u8, host, ".") orelse host;
 }
 
-/// Whether `url` names plainly the host it leads to: in ASCII letters, digits, dots and dashes, none of
-/// its labels in punycode. A browser reads a host whose last label starts with a digit as an address, in
-/// decimal, octal or hex and in one to four parts: of those, only the one form that reads one way is plain.
+/// Whether `url` is visible ASCII that names plainly the host it leads to: in letters, digits, dots and
+/// dashes, none of its labels empty or in punycode. A browser reads a host whose last label starts with a
+/// digit as an address, in decimal, octal or hex and in one to four parts: of those, only the one form that
+/// reads one way is plain.
 fn isPlainLink(url: []const u8) bool {
-    if (std.mem.indexOfAny(u8, url, "\\@") != null) return false;
+    for (url) |c| if (c <= 0x20 or c >= 0x7f or c == '\\' or c == '@') return false;
     const host = (Web.of(url) orelse return false).host;
     var labels = std.mem.splitScalar(u8, withoutRoot(host), '.');
     var last: []const u8 = "";
     while (labels.next()) |label| : (last = label) {
-        if (std.ascii.startsWithIgnoreCase(label, "xn--")) return false;
+        if (label.len == 0 or std.ascii.startsWithIgnoreCase(label, "xn--")) return false;
         for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
     }
-    if (last.len == 0) return false;
     return !std.ascii.isDigit(last[0]) or isDottedQuad(host);
 }
 
@@ -180,6 +182,8 @@ pub const ExportPath = union(enum) { path: [:0]const u8, refused: Refusal };
 /// The path an export asked for at `path` is written at, in `buf`: its folder with every link
 /// resolved, since the engine writes through none (`/tmp` is one on a Mac), and its name as given.
 pub fn exportPath(buf: *sys.PathBuf, path: []const u8) ExportPath {
+    // The system reads a path up to its first 0.
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return .{ .refused = .not_absolute };
     const given = std.mem.trimEnd(u8, path, "/");
     if (!std.mem.startsWith(u8, given, "/")) return .{ .refused = .not_absolute };
     var names = std.mem.splitScalar(u8, given, '/');
@@ -242,18 +246,12 @@ pub const Preview = struct {
         const computer = try json.reqInt(u64, asked, "computer");
         const url = try json.reqStr(asked, "url");
         const named = Address.of(url, computer);
-        const open = switch (asked.get("addresses") orelse return error.Damaged) {
-            .array => |rows| rows.items,
-            else => return error.Damaged,
-        };
         var main_frame = false;
-        for (open) |row| {
-            const fields = switch (row) {
-                .object => |o| o,
-                else => return error.Damaged,
-            };
-            const address: Address = .{ .guest_port = try json.reqInt(u16, fields, "guest_port"), .host_port = try json.reqInt(u16, fields, "host_port") };
-            if (named) |n| main_frame = main_frame or std.meta.eql(n, address);
+        for (try line_places.arrayOf(asked, "addresses")) |row| {
+            const open = try line_places.objectOf(row);
+            const guest_port = try json.reqInt(u16, open, "guest_port");
+            const host_port = try json.reqInt(u16, open, "host_port");
+            if (named) |n| main_frame = main_frame or (n.guest_port == guest_port and n.host_port == host_port);
         }
         return .{
             .data_store_id = try dataStoreId(arena, try json.reqStr(asked, "history"), computer),
@@ -311,7 +309,7 @@ test "a port and a range of them are typed in digits, from 1024" {
     try expectTexts(.service_port, &.{ "11434", " 1024 ", "65535" }, &.{
         .{ "", .invalid }, .{ "1023", .invalid }, .{ "65536", .invalid }, .{ "+2000", .invalid }, .{ "2_000", .invalid }, .{ "0x2c", .invalid },
     });
-    try expectTexts(.port_range, &.{ "3000", " 5170–5180 ", "5170 - 5180", "1024-65535" }, &.{
+    try expectTexts(.port_range, &.{ "3000", " 5170–5180 ", "5170 - 5180", "1024-65535", "\r\n3000\n", "\t5170-5180\r\n" }, &.{
         .{ "", .invalid },      .{ "1023", .invalid },  .{ "1023-2000", .invalid },      .{ "5180-5170", .invalid },
         .{ "3000-", .invalid }, .{ "-3000", .invalid }, .{ "3000-4000-5000", .invalid },
         .{ "3000–4000-5000", .invalid },
@@ -346,6 +344,13 @@ test "a link is plain when the host it names is the one a browser opens" {
         .{ "http://1.2.3.04/", .invalid },                       .{ "http://256.1.1.1/", .invalid },
         .{ "http://127.0.0.1./", .invalid },                     .{ "http://-0.1.2.3/", .invalid },
         .{ "http://example.0x10/", .invalid },                   .{ "http://./", .invalid },
+        // A name with nothing between two of its dots.
+        .{ "https://.example.com/", .invalid },                  .{ "https://example..com/", .invalid },
+        .{ "https://example.com../", .invalid },                 .{ "https://.../", .invalid },
+        // What no address holds: a browser drops some of it, and what is after may read as a line of its own.
+        .{ "https://good.example/a b", .invalid },               .{ "https://good.example/\r\nHost: evil.example", .invalid },
+        .{ "https://good.example/\x00", .invalid },              .{ "https://good.example/\x7f", .invalid },
+        .{ " https://good.example/", .invalid },                 .{ "https://good.example/\u{202e}", .invalid },
     });
 }
 
@@ -383,7 +388,8 @@ test "an export is written in the folder its own leads to, under the name given"
         const given = try std.fmt.bufPrint(&given_buf, "{s}/{s}", .{ dir.path(), case[0] });
         try testing.expectEqual(case[1], exportPath(&buf, given).refused);
     }
-    for ([_][]const u8{ "", "/", "r.md" }) |given| try testing.expectEqual(.not_absolute, exportPath(&buf, given).refused);
+    // What comes after a 0 is not read by the system: the file would have another name than the one given.
+    for ([_][]const u8{ "", "/", "r.md", "/r.md\x00.txt", "/\x00" }) |given| try testing.expectEqual(.not_absolute, exportPath(&buf, given).refused);
 }
 
 /// What the preview of computer 7 answers of `url`, with two forwards open.

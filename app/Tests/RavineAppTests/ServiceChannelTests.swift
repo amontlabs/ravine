@@ -99,7 +99,9 @@ import Testing
     }
 
     @Test func eachMistakeIsNamedInWords() {
-        #expect(draft(method: "get").problem?.contains("capital letters") == true)
+        for method in ["get", String(repeating: "A", count: 17)] {
+            #expect(draft(method: method).problem == "A method is 1 to 16 capital letters, such as GET or POST.")
+        }
         #expect(draft(path: "api/tags").problem?.contains("starts with /") == true)
         #expect(draft(key: "model").problem?.contains("1 to 8 values") == true)
         #expect(draft(key: "model", values: Array(repeating: "x", count: 9)).problem?.contains("1 to 8 values") == true)

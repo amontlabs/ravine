@@ -558,27 +558,32 @@ test "the list of hosts read and changed through the C interface, every allocati
     try failEach(hostsOverC, .{});
 }
 
-/// The recipes registered, listed through the C interface.
-fn recipesOverC(gpa: std.mem.Allocator, data: []const u8) !void {
+/// The recipes registered in `data`, listed through the C interface with an answer that holds `held`.
+fn recipesOverC(gpa: std.mem.Allocator, data: []const u8, held: []const u8) !void {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try statusOf(ravine.ravine_recipes_list(.{ .ptr = data.ptr, .len = data.len }, &out));
     errdefer _ = ravine.ravine_buf_free(&out);
-    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"name\":\"bare\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], held) != null);
     try statusOf(ravine.ravine_buf_free(&out));
 }
 
 test "the recipes listed through the C interface, every allocation failed" {
     var tmp = try support.TmpDir.make("oom-recipes");
     defer tmp.remove();
-    try support.registerRecipe(tmp.path(), "bare", support.bare_recipe_lock);
+    try support.registerRecipe(tmp.path(), "dev", support.recipe_lock);
     try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
-    try failEach(recipesOverC, .{@as([]const u8, tmp.path())});
+    try failEach(recipesOverC, .{ @as([]const u8, tmp.path()), "\"allowed_hosts\":[\"github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]" });
+    // A file where the recipes are to be is no folder of them.
+    var unread = try support.TmpDir.make("oom-recipes-unread");
+    defer unread.remove();
+    try sys.writeFileAtomic(unread.path(), "recipes", "");
+    try failEach(recipesOverC, .{ @as([]const u8, unread.path()), "\"error\":\"read_failed\"" });
 }
 
-/// What a window checks through the C interface that takes memory to answer: the place of an export, and
-/// what a preview loads.
+/// What a window checks through the C interface that takes memory to answer: the place of an export, what a
+/// preview loads, and the word of each check that refuses.
 fn checksOverC(gpa: std.mem.Allocator) !void {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
@@ -588,6 +593,17 @@ fn checksOverC(gpa: std.mem.Allocator) !void {
     const request = "{\"history\":\"h\",\"computer\":7,\"url\":\"\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";
     try statusOf(ravine.ravine_preview_check(.{ .ptr = request, .len = request.len }, &out));
     try statusOf(ravine.ravine_buf_free(&out));
+    const invalid_input = @backingInt(api.ErrorCode.invalid_input);
+    try refusedOf(invalid_input, ravine.ravine_text_check(@backingInt(ravine.appcore.validate.TextKind.link), .{ .ptr = "x", .len = 1 }));
+    try refusedOf(invalid_input, ravine.ravine_attach_check(core.limits.secrets_per_computer, 0, 0));
+    try refusedOf(invalid_input, ravine.ravine_export_path(.{ .ptr = "r.md", .len = 4 }, &out));
+    try refusedOf(@backingInt(ravine.Code.invalid_argument), ravine.ravine_preview_check(.{ .ptr = "{}", .len = 2 }, &out));
+}
+
+/// `statusOf` of a call that must refuse with `code`.
+fn refusedOf(code: i32, st: ravine.RavineStatus) !void {
+    try statusOf(st);
+    try testing.expectEqual(code, st.code);
 }
 
 test "what a window checks through the C interface, every allocation failed" {

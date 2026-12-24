@@ -221,8 +221,9 @@ public enum PortGrantInput {
     }
 
     public static func parse(_ text: String, grants: [PortRange] = []) -> Result<ClosedRange<UInt16>, Refusal> {
+        guard TextKind.portRange.takes(text) else { return .failure(.notPorts) }
         let ports = text.split { !$0.isNumber }.compactMap { UInt16($0) }
-        guard TextKind.portRange.takes(text), let first = ports.first, let last = ports.last else { return .failure(.notPorts) }
+        guard let first = ports.first, let last = ports.last else { return .failure(.notPorts) }
         if grants.contains(where: { $0.overlaps(first: first, last: last) }) { return .failure(.overlaps) }
         return .success(first...last)
     }

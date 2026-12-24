@@ -2821,7 +2821,7 @@ pub export fn ravine_recipes_list(data_dir: RavineStr, out_json: ?*RavineBuf) Ra
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
     const data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
-    if (data.len == 0) return looseArg(gpa, "data_dir is empty");
+    if (data.len == 0 or std.mem.indexOfScalar(u8, data, 0) != null) return looseArg(gpa, "data_dir");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const list = appcore.recipes.list(arena.allocator(), data) catch |err| return switch (err) {

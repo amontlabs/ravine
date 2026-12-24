@@ -41,16 +41,17 @@ public struct TextKind: Sendable {
 /// Why there is no room to attach one more secret to a computer that holds `held`, in the word
 /// `ravine_attach_check` gives; nil when there is.
 public func attachRefusal(held: Int, attachments: Int, operations: Int) -> String? {
-    refusedWord(ravine_attach_check(UInt32(held), UInt32(attachments), UInt32(operations)))
+    refusedWord(ravine_attach_check(
+        UInt32(clamping: held), UInt32(clamping: attachments), UInt32(clamping: operations)))
 }
 
-/// The path to export to for a file at `path`, as `ravine_export_path` gives it. Touches the disk: call it
-/// off the main actor.
+/// The path to export to for a file at `path`, as `ravine_export_path` gives it: the message of an
+/// `invalidInput` is its word for why there is none. Touches the disk: call it off the main actor.
 public func exportPath(for path: String) throws(RavineError) -> String {
     var out = emptyBuf
-    let refusal = refusedWord(withRavineStr(path) { ravine_export_path($0, &out) })
+    let status = withRavineStr(path) { ravine_export_path($0, &out) }
     let resolved = consumeBuffer(&out)
-    if let refusal { throw .failed(.invalidInput, message: refusal) }
+    try checkStatus(status)
     return String(decoding: resolved, as: UTF8.self)
 }
 

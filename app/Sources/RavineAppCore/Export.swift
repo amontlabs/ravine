@@ -34,10 +34,11 @@ enum ExportPath {
     static func resolve(_ path: String) -> Result<String, ExportFailure> {
         do { return .success(try exportPath(for: path)) } catch {
             return switch error {
-            case .failed(_, "goes_up"): .failure(.pathGoesUp)
-            case .failed(_, "no_folder"): .failure(.folderMissing)
-            case .failed(_, "is_link"): .failure(.fileIsLink)
-            default: .failure(.pathNotAbsolute)
+            case .failed(.invalidInput, "goes_up"): .failure(.pathGoesUp)
+            case .failed(.invalidInput, "no_folder"): .failure(.folderMissing)
+            case .failed(.invalidInput, "is_link"): .failure(.fileIsLink)
+            case .failed(.invalidInput, _): .failure(.pathNotAbsolute)
+            default: .failure(.engine(error))
             }
         }
     }

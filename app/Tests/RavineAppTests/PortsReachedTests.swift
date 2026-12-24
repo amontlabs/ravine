@@ -163,6 +163,7 @@ import WebKit
         #expect(PortGrantInput.parse("3000") == .success(3000...3000))
         #expect(PortGrantInput.parse(" 5170–5180 ") == .success(5170...5180))
         #expect(PortGrantInput.parse("5170 - 5180") == .success(5170...5180))
+        #expect(PortGrantInput.parse("\r\n5170-5180\n") == .success(5170...5180))
         #expect(PortGrantInput.parse("1024-65535") == .success(1024...65535))
         for text in ["", "80", "1023", "1023-2000", "65536", "5180-5170", "3000-", "-3000", "3000-4000-5000", "abc", "3e3", "३०००"] {
             #expect(PortGrantInput.parse(text) == .failure(.notPorts), "\(text)")

@@ -116,7 +116,7 @@ public struct ServiceRuleDraft: Hashable, Sendable {
         if fieldKey.isEmpty, !fieldValues.isEmpty { return "Name the field the values are for." }
         let namesNoPath = action == .allow ? Rule.namesNoPath(path) : path.isEmpty
         if method.isEmpty && namesNoPath && fieldKey.isEmpty { return "Name a method, a path or a field. A rule that names none lets every call through: choose All calls for that." }
-        if !method.isEmpty, !TextKind.ruleMethod.takes(method) { return "A method is written in capital letters, such as GET or POST." }
+        if !method.isEmpty, !TextKind.ruleMethod.takes(method) { return "A method is 1 to 16 capital letters, such as GET or POST." }
         switch TextKind.rulePath.refusal(of: path) {
         case nil: break
         case "not_absolute": return "A path starts with /."
