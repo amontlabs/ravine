@@ -259,6 +259,7 @@ const Key = struct {
     fn isBlock(key: *const Key) bool {
         const n = key.lines.len;
         if (!key.text.head or !key.text.tail or n == 0) return false;
+        if (key.isConcatOrTemplate()) return false;
         if (key.isBare()) return true;
         const width = key.lines[0].chars;
         if (std.mem.indexOfScalar(usize, &usual_widths, width) == null or key.lines[n - 1].chars > width) return false;
@@ -272,15 +273,13 @@ const Key = struct {
         }
         if (alike) return true;
         if (!key.near(0) or !key.near(n)) return false;
-        if (n == 1 and (key.leavesQuotes(0) or key.leavesQuotes(1))) return false;
         for (key.lines) |line| if (line.chars == width and !isMixed(key.window, line)) return false;
         return true;
     }
 
     /// Whether only marks stand between a header, the lines and an end line, all close to one another, and a
     /// line is as long as the shortest key, or the second as the first: what a program joined into one line, or
-    /// broke at a width of its own. A name in source code is shorter, two of one length start alike, and an
-    /// unquoted identifier in string concatenation or template interpolation crosses a quote or brace boundary.
+    /// broke at a width of its own. A name in source code is shorter, and two of one length start alike.
     fn isBare(key: *const Key) bool {
         const long = for (key.lines) |line| {
             if (line.chars >= sure_min) break true;
@@ -289,32 +288,34 @@ const Key = struct {
             if (key.lines.len == 1 or key.lines[1].chars != key.lines[0].chars) return false;
             if (std.mem.eql(u8, key.window[key.lines[0].from..][0..8], key.window[key.lines[1].from..][0..8])) return false;
         }
-        if (key.lines.len == 1 and std.mem.endsWith(u8, key.gap(0), "{") and std.mem.startsWith(u8, key.gap(1), "}")) return false;
-        for (0..key.lines.len + 1) |i| {
-            const g = key.gap(i);
-            if (!key.near(i) or hasWord(g) or hasForeign(g) or key.leavesQuotes(i)) return false;
-        }
+        for (0..key.lines.len + 1) |i| if (!key.near(i) or hasWord(key.gap(i)) or hasForeign(key.gap(i))) return false;
         return true;
     }
 
-    /// Whether gap `i` holds an odd number of quote characters (`"`, `'`, or a JS template `` ` `` that
-    /// is not a PowerShell escape such as `` `n ``): one side is inside a string literal and the other
-    /// is outside it, as when source code concatenates a bare identifier between quoted PEM markers.
-    fn leavesQuotes(key: *const Key, i: usize) bool {
-        const from = if (i == 0) key.text.from else key.lines[i - 1].to;
-        const to = if (i == key.lines.len) key.text.to else key.lines[i].from;
-        var quotes: usize = 0;
-        for (from..to) |p| switch (key.window[p]) {
-            '"', '\'' => quotes += 1,
-            '`' => {
-                const ps_escape = p + 1 < key.window.len and
-                    (key.window[p + 1] == 'n' or key.window[p + 1] == 'r' or key.window[p + 1] == 't') and
-                    (p == from or key.window[p - 1] != ' ');
-                if (!ps_escape) quotes += 1;
-            },
-            else => {},
-        };
-        return (quotes & 1) == 1;
+    /// Whether the runs between header and end line are unquoted source identifiers concatenated
+    /// (`"-----BEGIN...-----\n" + ident + "\n-----END...-----"`) or interpolated
+    /// (`` `-----BEGIN...-----\n${ident}\n-----END...-----` ``) rather than literal key text.
+    fn isConcatOrTemplate(key: *const Key) bool {
+        const n = key.lines.len;
+        if (n == 0) return false;
+        for (key.lines) |line| {
+            if (std.mem.indexOfNone(u8, key.window[line.from..line.to], std.ascii.letters ++ "0123456789") != null) return false;
+        }
+        const first = key.gap(0);
+        const last = key.gap(n);
+        if (n == 1 and std.mem.endsWith(u8, first, "{") and std.mem.startsWith(u8, last, "}")) return true;
+        const before = std.mem.trimEnd(u8, first, " \t");
+        if (!std.mem.endsWith(u8, before, "+")) return false;
+        const pre_plus = std.mem.trimEnd(u8, before[0 .. before.len - 1], " \t");
+        if (pre_plus.len == 0 or (pre_plus[pre_plus.len - 1] != '"' and pre_plus[pre_plus.len - 1] != '\'' and pre_plus[pre_plus.len - 1] != '`')) return false;
+        const after = std.mem.trimStart(u8, last, " \t");
+        if (!std.mem.startsWith(u8, after, "+")) return false;
+        const post_plus = std.mem.trimStart(u8, after[1..], " \t\\");
+        if (post_plus.len == 0 or (post_plus[0] != '"' and post_plus[0] != '\'' and post_plus[0] != '`')) return false;
+        for (1..n) |i| {
+            if (!std.mem.eql(u8, std.mem.trim(u8, key.gap(i), " \t"), "+")) return false;
+        }
+        return true;
     }
 
     /// Whether the text's first run is the end of a line, by what follows it: the mark that follows

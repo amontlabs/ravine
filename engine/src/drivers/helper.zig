@@ -3843,8 +3843,9 @@ pub const HelperDriver = struct {
                 return .lost;
             }
             sys.close(conn.fd);
-            if (passed(deadline)) return .lost;
-            sys.sleepMs(self.config.poll_ms);
+            const left_ms = deadlineLeftMs(deadline);
+            if (left_ms == 0) return .lost;
+            sys.sleepMs(@min(self.config.poll_ms, left_ms));
         }
     }
 

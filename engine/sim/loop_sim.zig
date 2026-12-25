@@ -3309,7 +3309,7 @@ const ScopeSnap = struct {
             .skips_flush = s.skips_flush,
             .blocks = try gpa.dupe(recorder.Block, s.blocks.items),
             .blocks_unreserved = s.blocks_unreserved,
-            .standing = s.standing,
+            .standing = if (s.standing) |st| st.* else null,
         };
         @memcpy(out.dir[0 .. s.dir_len + 1], s.dir[0 .. s.dir_len + 1]);
         return out;
@@ -3325,6 +3325,11 @@ const ScopeSnap = struct {
         // `Scope.appendLine` asserts `blocks.capacity > blocks.items.len`.
         try blocks.ensureTotalCapacity(gpa, @max(1024, self.blocks.len + 1));
         blocks.appendSliceAssumeCapacity(self.blocks);
+        const standing: ?*recorder.counts.Standing = if (self.standing) |st| blk: {
+            const p = try gpa.create(recorder.counts.Standing);
+            p.* = st;
+            break :blk p;
+        } else null;
         var out: recorder.Scope = .{
             .gpa = gpa,
             .ops = ops,
@@ -3353,7 +3358,7 @@ const ScopeSnap = struct {
             .blocks = blocks,
             .scratch = scratch,
             .blocks_unreserved = self.blocks_unreserved,
-            .standing = self.standing,
+            .standing = standing,
         };
         @memcpy(out.dir[0 .. self.dir_len + 1], self.dir[0 .. self.dir_len + 1]);
         return out;
@@ -3991,7 +3996,7 @@ fn hashScopeCanonical(machine: *const SimSys, canon_map: []const u32, h: *sim_sy
     hashVal(h, s.cut_due);
     hashVal(h, s.mark);
     hashVal(h, s.settled);
-    hashVal(h, s.standing);
+    hashVal(h, if (s.standing) |st| @as(?recorder.counts.Standing, st.*) else null);
     hashVal(h, s.blocks_unreserved);
     hashVal(h, s.blocks.items.len);
     for (s.blocks.items) |*blk| hashVal(h, blk.*);

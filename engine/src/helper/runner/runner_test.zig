@@ -4998,13 +4998,13 @@ test "a new file a killed helper left beside the roots goes with the next list w
         opts.shipped_roots = TestRoot.shipped;
         try run.startWith(&w, opts);
         defer run.end();
-        // Either way the run has the roots it read.
+        // Either way the run has the roots it read; stop first so the roots worker finishes its cache write.
         try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        try run.stop();
         try testing.expectEqual(being_written, if (sys.stat(left_path)) |_| true else |_| false);
         var pb: sys.PathBuf = undefined;
         const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
         try testing.expectEqual(!being_written, if (sys.stat(list)) |_| true else |_| false);
-        try run.stop();
     }
 }
 

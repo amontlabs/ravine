@@ -870,6 +870,7 @@ test "base64 near a text that only names a key's lines stays" {
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80 + \"\\n", end, "\";\n" },
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format + \"\\n", end, "\";\n" },
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8FormatForProdEnv1 + \"\\n", end, "\";\n" },
+        &.{ "const pem = `", begin, "\n${serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80}\n", end, "`;\n" },
         &.{ "const pem = `", begin, "\n${serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format}\n", end, "`;\n" },
         &.{ "{b:\"", begin, "\",a:\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\",e:\"", end, "\"}" },
         &.{ "a = \"", begin, "\"\nb = \"", blob[0..88], "\"\nc = \"", end, "\"\n" },
@@ -946,4 +947,31 @@ test "a private key whose signs JSON writes as escapes goes whole" {
         defer gpa.free(out);
         try testing.expectEqualStrings(t.want.written(), out);
     };
+}
+
+test "real keys with quoted headers, shell scripts, dotenv, comments with apostrophes, and PowerShell spaces still go" {
+    var bytes: [64][64]u8 = undefined;
+    const body64 = makeBody(1, 64, &bytes)[0];
+    var bytes2: [64][64]u8 = undefined;
+    const body2 = makeBody(3, 64, &bytes2);
+    const body71 = try std.mem.concat(gpa, u8, &.{ body2[0], body2[1][0..7] });
+    defer gpa.free(body71);
+    const body71_b = try std.mem.concat(gpa, u8, &.{ body2[1][7..], body2[2][0..14] });
+    defer gpa.free(body71_b);
+
+    const cases = [_]struct { text: []const u8, secrets: []const []const u8 }{
+        .{ .text = try std.fmt.allocPrint(gpa, "+ echo '-----BEGIN PRIVATE KEY-----'\n+ echo {s}\n+ echo '-----END PRIVATE KEY-----'\n", .{body64}), .secrets = &.{body64} },
+        .{ .text = try std.fmt.allocPrint(gpa, "echo \"-----BEGIN PRIVATE KEY-----\" > k\necho {s} >> k\necho \"-----END PRIVATE KEY-----\" >> k\n", .{body64}), .secrets = &.{body64} },
+        .{ .text = try std.fmt.allocPrint(gpa, "K_HEAD=\"-----BEGIN PRIVATE KEY-----\"\nK_BODY={s}\nK_TAIL=\"-----END PRIVATE KEY-----\"\n", .{body64}), .secrets = &.{body64} },
+        .{ .text = try std.fmt.allocPrint(gpa, "-----BEGIN PRIVATE KEY----- # of Dave's test server\n{s}\n-----END PRIVATE KEY-----\n", .{body64}), .secrets = &.{body64} },
+        .{ .text = try std.fmt.allocPrint(gpa, "'-----BEGIN PRIVATE KEY-----' {s} {s} '-----END PRIVATE KEY-----'\n", .{ body71, body71_b }), .secrets = &.{ body71, body71_b } },
+        .{ .text = try std.fmt.allocPrint(gpa, "$key = \"-----BEGIN PRIVATE KEY----- `n{s} `n-----END PRIVATE KEY-----\"\n", .{body64}), .secrets = &.{body64} },
+    };
+    defer for (cases) |c| gpa.free(c.text);
+    for (cases, 0..) |c, i| {
+        const out = try scrubbed(c.text);
+        defer gpa.free(out);
+        errdefer std.debug.print("must-erase case {d}\n", .{i});
+        try expectGone(c.secrets, out);
+    }
 }
