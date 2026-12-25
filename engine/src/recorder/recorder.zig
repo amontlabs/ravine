@@ -2380,8 +2380,8 @@ pub const Page = struct {
     lines: u64,
     /// The last line handed out, when more lines match after it.
     next_seq: ?u64,
-    /// True when every line appended to the page passed `segment.parseLineHead`'s canonical flat
-    /// JSON validator (no escapes, unique keys, depth <= 2, valid envelope & checkpoint).
+    /// True when every line appended to the page passed `segment.parseLineHead`'s canonical
+    /// JSON validator (`segment.LineHead.clean_json`).
     all_clean_json: bool = true,
 };
 
