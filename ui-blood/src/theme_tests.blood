@@ -42,7 +42,6 @@ test "each appearance has a palette, without a heap allocation" {
     let (dark, light, dark_high, light_high) = palettes_zero_alloc()
     assert dark.e1 == ravine.theme.DARK.e1 && light.e1 == ravine.theme.LIGHT.e1 && dark.e1 != light.e1
     assert dark_high.e1 == dark.e1 && light_high.e1 == light.e1
-    assert ravine.theme.palette(true).e1 == dark.e1 && ravine.theme.palette(false).e1 == light.e1
 }
 
 test "every palette color is opaque and holds Blood's own linear value of an sRGB byte" {
@@ -89,4 +88,14 @@ test "geometry and copy keep their types and text" {
     assert ravine.geometry.GRAIN_BENCH_STRATA_COUNT == ravine.copy.STRATA.len()
     assert ravine.copy.KINDS_GAP_STRATUM == -1
     assert ravine.copy.STATE_WORDS_STARTING == "Starting…"
+}
+
+test "a look is drawn in the palette of its appearance, the one way to a palette" {
+    for a in [ravine.theme.Appearance.Dark, .Light, .DarkHighContrast, .LightHighContrast] {
+        let look = ravine.parts.Look.of(a)
+        assert look.appearance == a && look.palette.e1 == a.palette().e1 && look.palette.line == a.palette().line && look.palette.ink2 == a.palette().ink2
+        assert !look.materials && !look.reduce_motion
+    }
+    assert ravine.parts.Look.of(.DarkHighContrast).palette.line != ravine.parts.Look.of(.Dark).palette.line
+    assert ravine.parts.Look.of(.Dark).palette.e1 == ravine.theme.DARK.e1 && ravine.parts.Look.of(.Light).palette.e1 == ravine.theme.LIGHT.e1
 }

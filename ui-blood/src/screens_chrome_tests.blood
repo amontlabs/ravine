@@ -9,11 +9,12 @@ priv enum Msg { Chrome(ravine.chrome.Event), Dock(ravine.dock.Event), Panels(rav
 priv enum Shown { Window, Deck, Settings }
 
 priv struct Page {
-    s: ravine.state.State = ravine.state.opened()
+    s: ravine.state.State = ravine.state.State.new()
     shown: Shown = .Window
+    size: ui.Size = ui.Size { w: WIDTH, h: HEIGHT }
     fleet: ravine.presenter.Fleet
-    projection: ravine.presenter.Projection
-    actions: ravine.presenter.Actions
+    /// What each engine last answered: the first is the Mac's.
+    engines: Vec<ravine.presenter.Engine>
     ssh_command: str = "ssh api-refactor"
     ssh_enabled: bool = true
     toasts: Vec<str> = []
@@ -23,8 +24,11 @@ priv struct Page {
     services: Vec<ravine.dock.Service> = []
     presets: Vec<ravine.dock.Preset> = []
     extensions: Vec<ravine.dock.Extension> = []
-    root_reads_on: str = ""
-    drafts: ravine.dock.Drafts = ravine.dock.Drafts {}
+    /// What the dock says of a server that keeps the secrets.
+    stored: str = ""
+    drafts: ravine.dock.Drafts = ravine.dock.Drafts.new()
+    /// Whether the Mac's own field holds a secret's value: the dock never does.
+    typed_secret: bool = true
     /// What the panels read beside, and what is typed in them.
     jump: Vec<ravine.panels.JumpItem> = []
     recipes: Vec<ravine.panels.Recipe> = []
@@ -36,7 +40,7 @@ priv struct Page {
     uninstalling: Option<u32> = .None
     catalog: Vec<ravine.panels.Entry> = []
     detail: Option<ravine.panels.Detail> = .None
-    panel: ravine.panels.Drafts = ravine.panels.Drafts {}
+    panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
     /// What a panel left to the caller, in order.
     locals: Vec<ravine.panels.Local> = []
     /// What `reduce` left to do, in order, and the appearances picked.
@@ -49,30 +53,44 @@ priv const MAC: str = "000000000000000000000000000000a1"
 priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .Light, .DarkHighContrast, .LightHighContrast]
 priv const WIDTH: f32 = 1280.0
 priv const HEIGHT: f32 = 1000.0
+/// The least the main window is, and what the deck and Settings are.
+priv const MAIN_MIN: ui.Size = ui.Size { w: 960.0, h: 620.0 }
+priv const DECK: ui.Size = ui.Size { w: ravine.chrome.DECK_WIDTH, h: 460.0 }
+priv const SETTINGS: ui.Size = ravine.chrome.SETTINGS_SIZE
+
+priv fn no_history() -> ravine.presenter.HistoryRows { ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false } }
 
 /// A page with nothing on it: no host, no computer.
 priv fn bare() -> Page {
     Page {
-        fleet: ravine.presenter.Fleet { v: 10, hosts: [] }
-        projection: ravine.presenter.Projection {
-            v: 10, history: "", seq: 0, computers: [], secrets: [], attachments: [], links: [], ports: [], operations: []
-            ask_lines: []
-        }
-        actions: ravine.presenter.Actions { v: 10, under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        fleet: ravine.presenter.Fleet { hosts: [] }
+        engines: [ravine.presenter.Engine {
+            host: 0, history: no_history()
+            projection: ravine.presenter.Projection {
+                history: "", seq: 0, computers: [], secrets: [], attachments: [], links: [], ports: [], operations: []
+                ask_lines: []
+            }
+            actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        }]
         ssh_command: ""
     }
+}
+
+priv fn read_engine(host: u32, mut scratch: std.bytes.Bytes) -> ravine.presenter.Engine needs { ravine.presenter.PresenterApi } fails { ravine.presenter.Error } {
+    let of = ravine.presenter.OfHost { host }
+    let projection = ravine.presenter.read<ravine.presenter.Projection>(.Projection(of), mut scratch)?
+    let actions = ravine.presenter.read<ravine.presenter.Actions>(.Actions(of), mut scratch)?
+    ravine.presenter.Engine { host, projection, actions, history: no_history() }
 }
 
 priv fn read_fake() -> Page needs { ravine.presenter.PresenterApi } fails { ravine.presenter.Error } {
     ravine.presenter.PresenterApi.open(CONFIG)?
     let scratch = std.bytes.Bytes.new()
-    let of = ravine.presenter.OfHost { host: 0 }
     let fleet = ravine.presenter.read<ravine.presenter.Fleet>(.Fleet, mut scratch)?
-    let projection = ravine.presenter.read<ravine.presenter.Projection>(.Projection(of), mut scratch)?
-    let actions = ravine.presenter.read<ravine.presenter.Actions>(.Actions(of), mut scratch)?
+    let engines: Vec<ravine.presenter.Engine> = [read_engine(0, mut scratch)?, read_engine(1, mut scratch)?]
     let lists = ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.HostLists>>(.Network(ravine.presenter.NetworkQuery { computer: 7 }), mut scratch)?
     let secrets = ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.Secrets>>(.Aux(ravine.presenter.AuxQuery { ask: .Secrets }), mut scratch)?
-    let page = Page { fleet, projection, actions, lists: lists.value }
+    let page = Page { fleet, engines, lists: lists.value }
     if secrets.value is .Some(held) { page.secrets = held.rows.clone() }
     let _ = ravine.state.reduce(mut page.s, .Fleet(ravine.state.seen(page.fleet)))
     page
@@ -92,6 +110,18 @@ priv fn in_computer() -> Page {
     page
 }
 
+/// The deck, as wide and tall as its window.
+priv fn deck() -> Page { Page { shown: .Deck, size: DECK, ..fake() } }
+
+priv fn settings() -> Page { Page { shown: .Settings, size: SETTINGS, ..fake() } }
+
+/// `page` in a window of `size`, which the state is told of.
+priv fn sized(move page: Page, size: ui.Size) -> Page {
+    page.size = size
+    let _ = ravine.state.reduce(mut page.s, .Resized(ui.WindowInfo { w: size.w, h: size.h, scale: 2.0, focused: true }))
+    page
+}
+
 priv fn dressed(move page: Page, appearance: ravine.theme.Appearance) -> Page {
     page.s.dark = appearance.is_dark()
     page.s.more_contrast = appearance is .DarkHighContrast | .LightHighContrast
@@ -100,30 +130,29 @@ priv fn dressed(move page: Page, appearance: ravine.theme.Appearance) -> Page {
 
 priv fn Page.chrome(page: Page) -> ravine.chrome.ChromeData {
     ravine.chrome.ChromeData {
-        fleet: page.fleet, host: 0, projection: page.projection, actions: page.actions
-        ssh_command: page.ssh_command, ssh_enabled: page.ssh_enabled, toasts: page.toasts
+        fleet: page.fleet, engines: page.engines, ssh_command: page.ssh_command, ssh_enabled: page.ssh_enabled, toasts: page.toasts
     }
 }
 
 /// The computer shown, as the engine's state has it.
 priv fn Page.row(page: Page) -> Option<view ravine.presenter.ComputerRow> {
     let .Workspace { computer, .. } = page.s.place else { return .None }
-    for c in page.projection.computers { if c.id == computer { return .Some(c) } }
+    for c in page.engines[0].projection.computers { if c.id == computer { return .Some(c) } }
     .None
 }
 
 priv fn Page.dock(page: Page) -> ravine.dock.DockData {
     ravine.dock.DockData {
         host: 0, computer: page.row(), hosts: if page.lists is .Some(lists) { .Some(lists) } else { .None }
-        ports: page.projection.ports, services: page.services, presets: page.presets, secrets: page.secrets
-        attachments: page.projection.attachments, extensions: page.extensions, actions: page.actions
-        root_reads_on: page.root_reads_on, drafts: page.drafts
+        ports: page.engines[0].projection.ports, services: page.services, presets: page.presets, secrets: page.secrets
+        attachments: page.engines[0].projection.attachments, extensions: page.extensions, actions: page.engines[0].actions
+        stored: page.stored, drafts: page.drafts
     }
 }
 
 priv fn Page.panels(page: Page) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
-        fleet: page.fleet, host: 0, actions: page.actions, jump: page.jump, recipes: page.recipes, image: page.image
+        fleet: page.fleet, host: 0, actions: page.engines[0].actions, jump: page.jump, recipes: page.recipes, image: page.image
         computer: match page.s.place {
             .Workspace { computer, .. } => .Some(computer)
             .Overview => .None
@@ -133,59 +162,76 @@ priv fn Page.panels(page: Page) -> ravine.panels.PanelsData {
     }
 }
 
+/// The main window as the app lays it out, with nothing of a screen's own in its spine and its stage.
 priv fn draw(page: Page, mut v: ui.View<Msg>) {
     let look = ravine.parts.Look.of(page.s.appearance())
     let data = page.chrome()
     match page.shown {
         .Deck => ravine.chrome.draw_deck_window(mut v, page.s, data, look) { move e => .Chrome(e) }
         .Settings => ravine.chrome.draw_settings_window(mut v, page.s, look) { move e => .Chrome(e) }
-        .Window => v.stack("window", ui.Box.fill()) { mut v =>
-            v.col("page", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
-                ravine.chrome.draw_top_bar(mut v, page.s, data, look) { move e => .Chrome(e) }
-                ravine.chrome.draw_strips(mut v, page.s, data, look) { move e => .Chrome(e) }
-                if page.s.place != .Overview { v.spacer("spine", .Fill, .Fixed(ravine.theme.LAYOUT_SPINE_HEIGHT)) }
-                v.row("body", ui.Box { h: .Fill }) { mut v =>
-                    ravine.chrome.draw_host_sidebar(mut v, page.s, data, look) { move e => .Chrome(e) }
-                    v.spacer("content", .Fill, .Fill)
-                    match page.s.dock {
-                        .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, page.s, page.dock(), look) { move e => .Dock(e) }
-                        .Some(.Secrets { .. }) => {
-                            let _ = ravine.dock.draw_secrets_dock(mut v, page.s, page.dock(), look) { move e => .Dock(e) }
-                        }
-                        .None => {}
-                    }
+        .Window => ravine.chrome.draw_window(
+            mut v, page.s, data, ravine.chrome.frame(page.s, data, page.size), look, { move e => .Chrome(e) },
+            { mut v => v.spacer("bench", .Fill, .Fill) },
+            { mut v => v.spacer("content", .Fill, .Fill) },
+            { mut v => match page.s.dock {
+                .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, page.s, page.dock(), look) { move e => .Dock(e) }
+                .Some(.Secrets { .. }) => {
+                    let _ = ravine.dock.draw_secrets_dock(mut v, page.s, page.dock(), look) { move e => .Dock(e) }
                 }
-            }
-            ravine.chrome.draw_toasts(mut v, data, look)
-            ravine.panels.draw_overlay(mut v, page.s, page.panels(), look) { move e => .Panels(e) }
-            ravine.chrome.draw_quit_overlay(mut v, page.s, look) { move e => .Chrome(e) }
-        }
+                .None => {}
+            } },
+            { mut v => ravine.panels.draw_overlay(mut v, page.s, page.panels(), look) { move e => .Panels(e) } },
+        )
     }
 }
 
+/// Sends `msgs` to the state, keeps what it leaves to do, and settles what is typed, as the app does after each.
 priv fn take(mut page: Page, move msgs: Vec<ravine.state.Msg>) {
     for msg in move msgs {
-        for effect in move ravine.state.reduce(mut page.s, msg) { page.effects.push(effect) }
+        for effect in move ravine.state.reduce(mut page.s, msg) {
+            if effect is .SetLook(look) { page.looks.push(look) }
+            page.effects.push(effect)
+        }
+        page.settle()
     }
+}
+
+priv fn Page.settle(mut page: Page) {
+    let shown: Option<ravine.dock.Boundary> = if page.row() is .Some(row) { .Some(ravine.dock.Boundary.of(row)) } else { .None }
+    let uninstalling = page.uninstalling
+    page.drafts.settle(page.s, shown)
+    page.panel.settle(page.s, page.fleet, uninstalling)
 }
 
 priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
         .Chrome(e) => {
-            if e is .Look(look) { page.looks.push(look) }
             let msgs = e.msgs(page.s, page.chrome())
             take(mut page, move msgs)
         }
         .Dock(e) => {
             let msgs = e.msgs(page.s, page.dock())
-            take(mut page, move msgs)
-            page.drafts.apply(move e)
+            let sent = !msgs.is_empty()
+            // A secret's value is the Mac's field's: with none there, nothing is asked and the form stays as it is.
+            if e is .Ask { ask: .AddSecret, .. } {
+                if sent && page.typed_secret {
+                    take(mut page, move msgs)
+                    page.drafts.secret_added()
+                    take(mut page, [ravine.state.Msg.Form(.None)])
+                }
+            } else {
+                take(mut page, move msgs)
+            }
+            page.drafts.apply(move e, sent)
+            page.settle()
         }
         .Panels(e) => {
             if e is .Local(local) { page.locals.push(local) }
             let msgs = e.msgs(page.s, page.panels())
+            let sent = !msgs.is_empty()
             take(mut page, move msgs)
-            page.panel.apply(move e)
+            page.panel.apply(move e, sent)
+            page.settle()
         }
     }
     cmds
@@ -195,7 +241,7 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
 priv struct Bench { w: ui.Scene<Msg>, rows: Vec<ravine.state.AskRow> = [] }
 
 priv fn open(page: Page) -> Bench {
-    let b = Bench { w: ui.Scene.open<Msg>(1024, WIDTH, HEIGHT) }
+    let b = Bench { w: ui.Scene.open<Msg>(1024, page.size.w, page.size.h) }
     b.w.prefer(.Instant)
     b.show(page)
     b
@@ -224,9 +270,10 @@ priv fn Bench.play(mut b: Bench, mut page: Page, move steps: Vec<ui.Input>) {
     b.read_asks(page)
 }
 
-/// Tells the state where the asks stand, at `at_ns`.
+/// Tells the state where the asks of the surface shown stand, at `at_ns`.
 priv fn Bench.stand(b: Bench, mut page: Page, at_ns: u64) {
-    let _ = ravine.state.reduce(mut page.s, .Asks { rows: b.rows.clone(), at_ns })
+    let surface: ravine.state.AskSurface = if page.shown == .Deck { .Deck } else { .Strip }
+    let _ = ravine.state.reduce(mut page.s, .Asks { surface, rows: b.rows.clone(), at_ns })
 }
 
 @budget(max_heap_allocs: 0)
@@ -238,10 +285,12 @@ priv fn warm_frames(mut b: Bench, page: Page, mut shell: ui.FakeShell) {
     }
 }
 
-/// What the strict layout lint says of the window: a rule and its detail on each line.
+/// What the strict layout lint says of the window: a rule, the words it is about, its detail and where, on each line.
 priv fn findings(b: Bench) -> str {
     let out = ""
-    for f in ui.lint_layout(b.w, ui.LayoutLintConfig.strict()) { out.push("${f.rule.slug()}: ${f.detail}\n") }
+    for f in ui.lint_layout(b.w, ui.LayoutLintConfig.strict()) {
+        out.push("${f.rule.slug()}: ${spoken(b, b.w.slab.v.decl.id[f.node.to_u64()])} ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n")
+    }
     out
 }
 
@@ -285,8 +334,8 @@ priv fn chrome_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     busy.fleet.hosts[1].phase = .Disconnected
     busy.fleet.hosts[0].recorder_state = .Some(.Stopped)
     busy.fleet.hosts[0].computers[1].pause_cause = .Some(.DiskFull)
-    busy.toasts = ["Copied".clone(), "Checkpoint 4 taken".clone()]
-    take(mut busy, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.chrome.Pin.of(busy.s, 0), to: .Stop }.msgs(busy.s, busy.chrome()))
+    busy.toasts = ["Copied", "Checkpoint 4 taken"]
+    take(mut busy, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(busy.s, 0), to: .Stop, origin: .Window }.msgs(busy.s, busy.chrome()))
     let asking = fake()
     asking.s.active = 2
     let _ = ravine.state.reduce(mut asking.s, .Quit)
@@ -301,7 +350,7 @@ priv fn chrome_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let _ = ravine.state.reduce(mut stopping.s, .Quit)
     let _ = ravine.state.reduce(mut stopping.s, .QuitChoice(.StopComputers { remember: false }))
     let pages: Vec<Page> = [
-        fake(), in_computer(), busy, asking, failed, stopping, Page { shown: .Deck, ..fake() }, Page { shown: .Settings, ..fake() }, bare()
+        fake(), in_computer(), busy, asking, failed, stopping, deck(), settings(), bare()
     ]
     let out: Vec<Page> = []
     for page in move pages { out.push(dressed(move page, appearance)) }
@@ -336,7 +385,7 @@ test "the titlebar is forty points tall, starts past the window's buttons, and s
     assert rect(b, bar("overview")).x == 78.0
     for name in ["overview", "switcher", "ssh", "jump", "secrets"] { assert is_drawn(b, bar(name)) }
     for name in ["new", "waiting", "connection"] { assert !is_drawn(b, bar(name)) }
-    assert spoken(b, bar("switcher").child("name")) == "api-refactor"
+    assert spoken(b, bar("switcher").child("shown").child("name")) == "api-refactor"
 
     b.play(mut page, click(rect(b, bar("ssh"))))
     assert page.effects == [ravine.state.Effect.Copy("ssh api-refactor")]
@@ -360,7 +409,7 @@ test "the titlebar counts the other computers that wait, and opens Servers while
     let _ = ravine.state.reduce(mut page.s, .Open(.Workspace { host: 0, computer: 8 }))
     page.ssh_enabled = false
     let b = open(page)
-    assert spoken(b, bar("waiting").child("count").child("text")) == "1 waiting"
+    assert spoken(b, bar("waiting").child("shown").child("count").child("text")) == "1 waiting"
     b.play(mut page, click(rect(b, bar("ssh"))))
     assert page.s.overlay == .Some(.Servers) && page.effects.is_empty()
     b.play(mut page, [.Key { key: .Escape }])
@@ -368,9 +417,12 @@ test "the titlebar counts the other computers that wait, and opens Servers while
     assert page.s.place == .Overview
 }
 
-priv fn link_row() -> ui.Id { strips().child("link").index(5) }
+/// The line of a row of the strip, and the keys at its right.
+priv fn link_row() -> ui.Id { strips().child("link").index(5).child("line") }
 
-priv fn ask_row() -> ui.Id { strips().child("ask").index((7 << 32) | 6) }
+priv fn ask_row() -> ui.Id { strips().child("ask").index((7 << 32) | 6).child("line") }
+
+priv fn key_of(row: ui.Id, name: str) -> ui.Id { row.child("keys").child(name) }
 
 test "the strip lists a sign-in above a held request, Deny before the yes, and tells where each row stands" {
     let b = open(in_computer())
@@ -379,9 +431,9 @@ test "the strip lists a sign-in above a held request, Deny before the yes, and t
     assert b.rows[1].key == ravine.state.AskKey { host: 0, kind: .Line, id: 7, line: 6 }
     assert b.rows[0].y == 40.0 && b.rows[0].y == rect(b, link_row()).y
     assert b.rows[1].y == 76.0 && b.rows[1].y == rect(b, ask_row()).y
-    for row in [link_row(), ask_row()] { assert rect(b, row.child("deny")).x < rect(b, row.child("allow")).x }
-    assert spoken(b, ask_row().child("deny")) == "Deny" && spoken(b, ask_row().child("allow")) == "Allow once"
-    assert spoken(b, link_row().child("allow")) == "Open in browser"
+    for row in [link_row(), ask_row()] { assert rect(b, key_of(row, "deny")).w > 0.0 && rect(b, key_of(row, "deny")).x < rect(b, key_of(row, "allow")).x }
+    assert spoken(b, key_of(ask_row(), "deny")) == "Deny" && spoken(b, key_of(ask_row(), "allow")) == "Allow once"
+    assert spoken(b, key_of(link_row(), "allow")) == "Open in browser"
     assert spoken(b, ask_row().child("what")) == "registry.npmjs.org" && spoken(b, ask_row().child("detail")) == "/left-pad"
     let page = in_computer()
     assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
@@ -400,10 +452,10 @@ test "a click answers only a row that has stood for 700 ms, and the keyboard ans
     let b = open(page)
     b.stand(mut page, 1_000_000_000)
     b.play(mut page, [.Tick { now_ns: 1_699_000_000 }])
-    b.play(mut page, click(rect(b, ask_row().child("allow"))))
+    b.play(mut page, click(rect(b, key_of(ask_row(), "allow"))))
     assert page.effects.is_empty()
     b.play(mut page, [.Tick { now_ns: 1_700_000_000 }])
-    b.play(mut page, click(rect(b, ask_row().child("allow"))))
+    b.play(mut page, click(rect(b, key_of(ask_row(), "allow"))))
     assert page.effects.len() == 1
     let .Act(action) = page.effects[0] else { assert false; return }
     assert action.history == .Some(MAC)
@@ -415,9 +467,9 @@ test "a click answers only a row that has stood for 700 ms, and the keyboard ans
     let _ = ravine.state.reduce(mut page.s, .Resized(ui.WindowInfo { w: WIDTH, h: HEIGHT, scale: 2.0, focused: true }))
     b.stand(mut page, 1_800_000_000)
     b.play(mut page, [.Tick { now_ns: 1_900_000_000 }])
-    b.play(mut page, click(rect(b, link_row().child("deny"))))
+    b.play(mut page, click(rect(b, key_of(link_row(), "deny"))))
     assert page.effects.len() == 1
-    b.play(mut page, [.Focus { id: link_row().child("deny") }, .Key { key: .Enter }])
+    b.play(mut page, [.Focus { id: key_of(link_row(), "deny") }, .Key { key: .Enter }])
     assert page.effects.len() == 2
     let .Act(denied) = page.effects[1] else { assert false; return }
     assert denied.do == .Call(.Links(.Deny(ravine.presenter.LinkRef { link: 5 })))
@@ -425,18 +477,18 @@ test "a click answers only a row that has stood for 700 ms, and the keyboard ans
 
 test "an answer on its way takes the place of the keys, and the strip shows three asks and counts the rest" {
     let page = in_computer()
-    page.actions.under_way[0].key = ravine.presenter.ActionKey { what: .Link, computer: 7, id: 5 }
+    page.engines[0].actions.under_way[0].key = ravine.presenter.ActionKey { what: .Link, computer: 7, id: 5 }
     for line in 7..10u32 {
         let more = ravine.presenter.AskLineRow {
-            computer: 7, fingerprint: "ab".clone(), line, host: "example.com".clone(), port: 443, method: "".clone()
-            path: "".clone(), status: .Held, copies: 1, revision: 4
+            computer: 7, fingerprint: "ab", line, host: "example.com", port: 443, method: ""
+            path: "", status: .Held, copies: 1, revision: 4
         }
-        page.projection.ask_lines.push(more)
+        page.engines[0].projection.ask_lines.push(more)
     }
     let b = open(page)
-    assert spoken(b, link_row().child("busy")) == "Answering" && !is_drawn(b, link_row().child("deny"))
+    assert spoken(b, key_of(link_row(), "busy")) == "Answering" && !is_drawn(b, key_of(link_row(), "deny"))
     assert b.rows.len() == 3 && spoken(b, strips().child("more").child("count")) == "2 more waiting"
-    assert spoken(b, strips().child("ask").index((7 << 32) | 7).child("detail")) == "connection"
+    assert spoken(b, strips().child("ask").index((7 << 32) | 7).child("line").child("detail")) == "connection"
     assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
 }
 
@@ -472,23 +524,23 @@ test "an engine whose recorder stopped or whose record is damaged says so in car
 
 test "an event drawn in one history asks nothing once its host is in another" {
     let page = fake()
-    let stop = ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.chrome.Pin.of(page.s, 0), to: .Pause }
-    let stale = ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.chrome.Pin.of(page.s, 0), to: .Pause }
+    let stop = ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(page.s, 0), to: .Pause, origin: .Window }
+    let stale = ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(page.s, 0), to: .Pause, origin: .Window }
     assert stop.msgs(page.s, page.chrome()).len() == 1
-    page.fleet.hosts[0].history = .Some("000000000000000000000000000000a2".clone())
+    page.fleet.hosts[0].history = .Some("000000000000000000000000000000a2")
     let _ = ravine.state.reduce(mut page.s, .Fleet(ravine.state.seen(page.fleet)))
     assert stale.msgs(page.s, page.chrome()).is_empty()
     // A host whose history is not known has no pin that asks.
-    let unknown = ravine.chrome.Event.Power { host: 9, computer: 1, pin: ravine.chrome.Pin.of(page.s, 9), to: .Start }
+    let unknown = ravine.chrome.Event.Power { host: 9, computer: 1, pin: ravine.state.Pin.of(page.s, 9), to: .Start, origin: .Window }
     assert unknown.msgs(page.s, page.chrome()).is_empty()
 }
 
 test "a stop asks first in the strip, ⌘Return says yes, and a drop is carmine" {
     let page = in_computer()
-    take(mut page, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.chrome.Pin.of(page.s, 0), to: .Stop }.msgs(page.s, page.chrome()))
+    take(mut page, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(page.s, 0), to: .Stop, origin: .Window }.msgs(page.s, page.chrome()))
     let b = open(page)
     let confirm = strips().child("confirm")
-    assert spoken(b, confirm.child("title")) == "Stop api-refactor?" && spoken(b, confirm.child("why")) == ravine.copy.CONSEQUENCES_STOP
+    assert spoken(b, confirm.child("title")) == "Stop api-refactor?" && spoken(b, confirm.child("says").child("why")) == ravine.copy.CONSEQUENCES_STOP
     assert rect(b, confirm).h == 40.0 && b.rows[0].y == 80.0 && !fills(b, ravine.theme.DARK.danger_bg)
     b.play(mut page, [.Key { key: .Enter, mods: ui.Mods { cmd: true } }])
     let of = ravine.presenter.OfComputer { computer: 7 }
@@ -496,9 +548,9 @@ test "a stop asks first in the strip, ⌘Return says yes, and a drop is carmine"
     assert page.effects == [ravine.state.Effect.Act(stop)] && !is_drawn(b, confirm)
 
     let drop = ravine.presenter.Action { host: 0, history: .Some(MAC.clone()), do: .Call(.Computers(.Drop(of))) }
-    let _ = ravine.state.reduce(mut page.s, .Confirm(.Some(ravine.state.Confirm { title: "Drop api-refactor?".clone(), action: drop })))
+    let _ = ravine.state.reduce(mut page.s, .Confirm(.Some(ravine.state.Confirm { title: "Drop api-refactor?", action: drop })))
     b.show(page)
-    assert fills(b, ravine.theme.DARK.danger_bg) && spoken(b, confirm.child("why")) == ravine.copy.CONSEQUENCES_DROP
+    assert fills(b, ravine.theme.DARK.danger_bg) && spoken(b, confirm.child("says").child("why")) == ravine.copy.CONSEQUENCES_DROP
     b.play(mut page, click(rect(b, confirm.child("cancel"))))
     assert page.s.confirm is .None && page.effects.len() == 1
 }
@@ -517,7 +569,7 @@ test "the hosts stand beside Overview only when there are several, and open a co
 
 test "toasts stand at the bottom right and take no click" {
     let page = in_computer()
-    page.toasts = ["Copied".clone()]
+    page.toasts = ["Copied"]
     let b = open(page)
     let toast = rect(b, ui.key("window").child("toasts").index(0))
     assert toast.right() == WIDTH - 16.0 && toast.bottom() == HEIGHT - 16.0
@@ -529,23 +581,26 @@ test "toasts stand at the bottom right and take no click" {
 priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("computers").child("computer").index((host << 32) | computer) }
 
 test "the deck answers asks under the same guard, Deny first, from rows of its own" {
-    let page = Page { shown: .Deck, ..fake() }
+    let page = deck()
     let b = open(page)
-    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 76.0
+    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 100.0
     let ask = ui.key("deck").child("ask").index((7 << 32) | 6)
-    assert b.rows[1].y == rect(b, ask).y && rect(b, ask.child("deny")).x < rect(b, ask.child("allow")).x
+    let keys = ask.child("line").child("keys")
+    assert b.rows[1].y == rect(b, ask).y && rect(b, keys.child("deny")).w > 0.0 && rect(b, keys.child("deny")).x < rect(b, keys.child("allow")).x
     let _ = ravine.state.reduce(mut page.s, .Deck(true))
     b.stand(mut page, 5_000_000_000)
     b.play(mut page, [.Tick { now_ns: 5_300_000_000 }])
-    b.play(mut page, click(rect(b, ask.child("deny"))))
+    b.play(mut page, click(rect(b, keys.child("deny"))))
     assert page.effects.is_empty()
     b.play(mut page, [.Tick { now_ns: 5_700_000_000 }])
-    b.play(mut page, click(rect(b, ask.child("deny"))))
+    b.play(mut page, click(rect(b, keys.child("deny"))))
     assert page.effects.len() == 1
+    // The rows of the deck stand by themselves: those of the strip were never drawn, and take no click.
+    assert !page.s.takes_click(.Strip, ravine.state.AskKey { host: 0, kind: .Line, id: 7, line: 6 }, 60_000_000_000)
 }
 
 test "the deck starts, pauses and resumes a computer, asks before a stop in its row, and opens Ravine" {
-    let page = Page { shown: .Deck, ..fake() }
+    let page = deck()
     let b = open(page)
     assert spoken(b, deck_row(0, 7).child("first").child("action")) == "Pause"
     assert spoken(b, deck_row(0, 8).child("first").child("action")) == "Resume"
@@ -553,7 +608,7 @@ test "the deck starts, pauses and resumes a computer, asks before a stop in its 
     b.play(mut page, click(rect(b, deck_row(1, 3).child("first"))))
     let start = ravine.presenter.OfComputer { computer: 3 }
     let on_server = ravine.presenter.Action {
-        host: 1, history: .Some("000000000000000000000000000000b1".clone()), do: .Call(.Computers(.Start(start)))
+        host: 1, history: .Some("000000000000000000000000000000b1"), do: .Call(.Computers(.Start(start)))
     }
     assert page.effects == [ravine.state.Effect.Act(on_server)] && !is_drawn(b, deck_row(1, 3).child("stop"))
 
@@ -570,12 +625,12 @@ test "the deck starts, pauses and resumes a computer, asks before a stop in its 
 }
 
 test "Settings picks the appearance and what quitting does" {
-    let page = Page { shown: .Settings, ..fake() }
+    let page = settings()
     let b = open(page)
     let settings = ui.key("settings")
     for label in ["Dark", "Light", "System"] { assert is_drawn(b, settings.child("looks").child(label)) }
     b.play(mut page, click(rect(b, settings.child("looks").child("Light"))))
-    assert page.looks == [ravine.presenter.Look.Light]
+    assert page.looks == [ravine.presenter.Look.Light] && page.effects == [ravine.state.Effect.SetLook(.Light)]
     for label in ["Ask every time", "Keep running", "Stop computers"] { assert is_drawn(b, settings.child(label).child("pick")) }
     b.play(mut page, click(rect(b, settings.child("Stop computers").child("pick"))))
     assert page.s.quit_policy == .StopComputers
@@ -613,10 +668,12 @@ test "while the computers stop, the question waits: Escape cancels and a second 
     let b = open(page)
     b.play(mut page, click(rect(b, quit_card().child("keys").child("stop"))))
     assert page.s.quit_phase == .Stopping && spoken(b, quit_card().child("title")) == "Stopping computers…"
-    assert !is_drawn(b, quit_card().child("keys").child("keep"))
+    assert spoken(b, quit_card().child("keys").child("keep").child("action")) == "Quit and Keep Running" && !is_drawn(b, quit_card().child("remember"))
     let _ = ravine.state.reduce(mut page.s, .StopFailed(17))
     b.show(page)
-    assert spoken(b, quit_card().child("failure").child("code")) == "code 17"
+    // Why it failed is said in words, and the engine's code is not.
+    assert spoken(b, quit_card().child("failure").child("why")) == "A computer did not stop."
+    assert spoken(b, quit_card().child("failure").child("more")).starts_with("It is in the middle of something else") && !is_drawn(b, quit_card().child("failure").child("code"))
     b.play(mut page, click(rect(b, quit_card().child("keys").child("stop"))))
     b.play(mut page, [.Key { key: .Escape }])
     assert page.s.quit_phase == .Running && page.s.overlay is .None
@@ -636,7 +693,7 @@ priv const DIGEST: str = "9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c
 priv fn boundary() -> Page {
     let page = in_computer()
     let _ = ravine.state.reduce(mut page.s, .ToggleBoundary)
-    page.actions.under_way.clear()
+    page.engines[0].actions.under_way.clear()
     page.services = [ravine.dock.Service { port: 11434, name: "ollama", rules: 2 }]
     page.presets = [ravine.dock.Preset { port: 5432, name: "postgres" }]
     page.extensions = [ravine.dock.Extension { id: "claude-code", name: "Claude Code", digest: DIGEST, is_enabled: true }]
@@ -665,7 +722,7 @@ priv fn asked(move do: ravine.presenter.Do) -> ravine.state.Effect {
 
 priv fn network(move call: ravine.presenter.NetworkCall) -> ravine.state.Effect { asked(.Call(.Network(move call))) }
 
-priv fn dock(name: str) -> ui.Id { ui.key("window").child("page").child("body").child(name) }
+priv fn dock(name: str) -> ui.Id { ui.key("window").child("page").child("body").child("dock").child(name) }
 
 priv fn part(name: str) -> ui.Id { dock("boundary").child(name) }
 
@@ -675,27 +732,27 @@ priv fn typing(at: ui.Id, text: str) -> Vec<ui.Input> { [.Focus { id: at.child("
 /// The pages that between them show every part of the docks.
 priv fn dock_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let busy = boundary()
-    busy.actions.under_way = [
+    busy.engines[0].actions.under_way = [
         under_way(.NetworkMode, 0, ""), under_way(.AskUnlisted, 0, ""), under_way(.Host, 0, "api.github.com"),
         under_way(.Host, 0, "example.com"), under_way(.Attachment, 1, ""), under_way(.ExtensionOn, 0, "claude-code")
     ]
-    busy.actions.under_way[0].call = "{\"mode\":\"open\"}"
-    busy.projection.ports.push(ravine.presenter.PortRow { id: 3, computer: 7, guest_port: 8080, host_port: 8080, kind: .Forward, state: .Opening })
+    busy.engines[0].actions.under_way[0].call = "{\"kind\":\"network\",\"data\":{\"kind\":\"set_mode\",\"data\":{\"computer\":7,\"mode\":\"open\"}}}"
+    busy.engines[0].projection.ports.push(ravine.presenter.PortRow { id: 3, computer: 7, guest_port: 8080, host_port: 8080, kind: .Forward, state: .Opening })
     let allowing = with_form(boundary(), .AllowHost)
     allowing.drafts.host = "example.com"
     let attaching = with_form(boundary(), .AttachSecret)
     attaching.drafts.attach = .Some(2)
     let closed = boundary()
-    closed.projection.computers[0].network_mode = .Closed
-    closed.projection.computers[0].hosts.clear()
-    closed.projection.ports.clear()
+    closed.engines[0].projection.computers[0].network_mode = .Closed
+    closed.engines[0].projection.computers[0].hosts.clear()
+    closed.engines[0].projection.ports.clear()
     closed.services.clear()
     closed.presets.clear()
     closed.extensions.clear()
     let deleting = secrets_dock()
-    deleting.root_reads_on = "build-box"
+    deleting.stored = ravine.dock.stored_words("build-box")
     deleting.secrets[0].value_missing = true
-    take(mut deleting, ravine.dock.Event.Ask { pin: ravine.chrome.Pin.of(deleting.s, 0), ask: .DeleteSecret(2) }.msgs(deleting.s, deleting.dock()))
+    take(mut deleting, ravine.dock.Event.Ask { pin: ravine.state.Pin.of(deleting.s, 0), ask: .DeleteSecret(2) }.msgs(deleting.s, deleting.dock()))
     let pages: Vec<Page> = [
         boundary(), busy, allowing, with_form(boundary(), .ForwardPort), attaching, closed, secrets_dock(),
         with_form(secrets_dock(), .AddSecret), deleting
@@ -739,8 +796,8 @@ test "the boundary dock is 360 points wide at the right, under the spine, and sh
 
 test "the mode asked for stands dashed beside the one the engine holds, and no mode is pressed meanwhile" {
     let page = boundary()
-    page.actions.under_way = [under_way(.NetworkMode, 0, "")]
-    page.actions.under_way[0].call = "{\"kind\":\"set_mode\",\"data\":{\"computer\":7,\"mode\":\"open\"}}"
+    page.engines[0].actions.under_way = [under_way(.NetworkMode, 0, "")]
+    page.engines[0].actions.under_way[0].call = "{\"kind\":\"network\",\"data\":{\"kind\":\"set_mode\",\"data\":{\"computer\":7,\"mode\":\"open\"}}}"
     let b = open(page)
     let mode = part("hosts").child("mode")
     assert is_drawn(b, mode.child("Open").child("sent")) && !is_drawn(b, mode.child("Closed").child("sent"))
@@ -748,7 +805,7 @@ test "the mode asked for stands dashed beside the one the engine holds, and no m
     for label in ["Closed", "Limited", "Open"] { b.play(mut page, click(rect(b, mode.child(label)))) }
     assert page.effects.is_empty()
 
-    page.actions.under_way.clear()
+    page.engines[0].actions.under_way.clear()
     b.show(page)
     b.play(mut page, click(rect(b, mode.child("Closed"))))
     assert page.effects == [network(.SetMode(ravine.presenter.SetMode { computer: 7, mode: .Closed }))]
@@ -756,7 +813,7 @@ test "the mode asked for stands dashed beside the one the engine holds, and no m
 
 test "a switch of the boundary waits dashed for the engine, then asks for the other way" {
     let page = boundary()
-    page.actions.under_way = [under_way(.AskUnlisted, 0, ""), under_way(.Host, 0, "api.github.com")]
+    page.engines[0].actions.under_way = [under_way(.AskUnlisted, 0, ""), under_way(.Host, 0, "api.github.com")]
     let b = open(page)
     let asks = part("hosts").child("asks")
     let read = part("hosts").child("host").index(0).child("read")
@@ -766,7 +823,7 @@ test "a switch of the boundary waits dashed for the engine, then asks for the ot
     b.play(mut page, click(rect(b, part("hosts").child("host").index(0).child("revoke"))))
     assert page.effects.is_empty()
 
-    page.actions.under_way.clear()
+    page.engines[0].actions.under_way.clear()
     b.show(page)
     assert !is_drawn(b, asks.child("sent")) && !is_drawn(b, read.child("sent"))
     b.play(mut page, click(rect(b, asks)))
@@ -829,11 +886,22 @@ test "a service of this Mac is revoked, and one an extension asks for is granted
     let service = part("services").child("service").index(11434)
     assert spoken(b, service.child("name")) == "ollama" && spoken(b, service.child("rules")) == "2 rules"
     b.play(mut page, click(rect(b, service.child("revoke"))))
+    assert page.effects == [network(.RevokeService(ravine.presenter.ServiceRef { computer: 7, port: 11434 }))]
+    // One press grants nothing: it asks, with what the grant lets the computer do.
+    let granting = part("services").child("granting")
+    assert !is_drawn(b, granting)
     b.play(mut page, click(rect(b, part("services").child("preset").index(5432).child("grant"))))
-    assert page.effects == [
-        network(.RevokeService(ravine.presenter.ServiceRef { computer: 7, port: 11434 })),
-        network(.GrantService(ravine.presenter.ServiceGrant { computer: 7, port: 5432, name: "postgres" })),
-    ]
+    assert page.effects.len() == 1 && page.drafts.granting == .Some(5432) && is_drawn(b, granting)
+    assert spoken(b, granting.child("asks").child("computer")) == "api-refactor" && spoken(b, granting.child("asks").child("port")) == "5432"
+    assert spoken(b, granting.child("warning")) == ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING
+    b.play(mut page, click(rect(b, granting.child("keys").child("cancel"))))
+    assert page.effects.len() == 1 && page.drafts.granting is .None && !is_drawn(b, granting)
+    // A yes that no question was asked for grants nothing either.
+    assert ravine.dock.Event.Ask { pin: ravine.state.Pin.of(page.s, 0), ask: .Grant(5432) }.msgs(page.s, page.dock()).is_empty()
+    b.play(mut page, click(rect(b, part("services").child("preset").index(5432).child("grant"))))
+    b.play(mut page, click(rect(b, granting.child("keys").child("yes"))))
+    assert page.effects.len() == 2 && page.effects[1] == network(.GrantService(ravine.presenter.ServiceGrant { computer: 7, port: 5432, name: "postgres" }))
+    assert page.drafts.granting is .None
     page.services.push(ravine.dock.Service { port: 5432, name: "postgres", rules: 0, all_calls: true })
     b.show(page)
     assert !is_drawn(b, part("services").child("preset")) && spoken(b, part("services").child("service").index(5432).child("rules")) == "All calls"
@@ -889,13 +957,32 @@ test "the room for the Mac's secret field is held at the top of the dock, over t
     assert ravine.dock.secret_slot(page.s) is .None && !is_drawn(b, dock("secrets").child("form"))
     b.play(mut page, click(rect(b, dock("secrets").child("head").child("add"))))
     let .Some(slot) = ravine.dock.secret_slot(page.s) else { assert false; return }
-    assert slot.w == 336.0 && slot.h == 28.0
-    let (at, room) = (rect(b, dock("secrets")), rect(b, dock("secrets").child("form").child("value").child("slot")))
+    // The Mac's field stands inside the well Blood draws for it, as far in as the words of the other fields.
+    assert slot.w == 320.0 && slot.h == 28.0
+    let well = dock("secrets").child("form").child("value").child("well")
+    let (at, room) = (rect(b, dock("secrets")), rect(b, well.child("slot")))
     assert room == ui.Rect.new(at.x + slot.x, at.y + slot.y, slot.w, slot.h)
+    assert rect(b, well).x == room.x - 8.0 && rect(b, well).w == room.w + 16.0 && rect(b, well).h == room.h
+    let recess = [p.mark for p in b.w.slab.v.decl.paints if b.w.slab.v.decl.id[p.node.to_u64()] == well]
+    assert recess.len() == 1 && recess[0].fill == ravine.theme.DARK.e0 && recess[0].at.w == 336.0
     assert room.bottom() < rect(b, dock("secrets").child("list")).y
     // The list scrolls under the form, and the room stays where it is.
     b.play(mut page, [.Wheel { x: at.x + 100.0, y: at.bottom() - 40.0, dy: 400.0 }])
-    assert rect(b, dock("secrets").child("form").child("value").child("slot")) == room
+    assert rect(b, well.child("slot")) == room
+    // The Mac's field lies over all that Blood draws: it makes way for whatever floats or hangs over the window.
+    for covering in [ravine.state.Overlay.JumpTo, .Servers, .Extensions] {
+        let _ = ravine.state.reduce(mut page.s, .Toggle(covering))
+        assert ravine.dock.secret_slot(page.s) is .None && page.s.dock_form == .Some(.AddSecret)
+        let _ = ravine.state.reduce(mut page.s, .Toggle(covering))
+        assert ravine.dock.secret_slot(page.s) is .Some(_)
+    }
+    let _ = ravine.state.reduce(mut page.s, .Popover(.Some(.Menu(1))))
+    assert ravine.dock.secret_slot(page.s) is .None
+    let _ = ravine.state.reduce(mut page.s, .Popover(.None))
+    page.s.active = 1
+    let _ = ravine.state.reduce(mut page.s, .Quit)
+    assert page.s.overlay == .Some(.QuitConfirm) && ravine.dock.secret_slot(page.s) is .None
+    let _ = ravine.state.reduce(mut page.s, .QuitChoice(.Cancel))
     b.play(mut page, click(rect(b, dock("secrets").child("head").child("cancel"))))
     assert ravine.dock.secret_slot(page.s) is .None
     // In the boundary dock no secret is added, whatever form is open.
@@ -918,10 +1005,10 @@ test "a secret is added by its name and hosts alone: its value is never in what 
 
 test "deleting a secret is asked in its row and carried out only in the history it was asked in" {
     let page = secrets_dock()
-    page.root_reads_on = "build-box"
+    page.stored = ravine.dock.stored_words("build-box")
     let b = open(page)
     let secret = dock("secrets").child("list").child("secret").index(2)
-    assert spoken(b, secret.child("name")) == "NPM_TOKEN" && spoken(b, dock("secrets").child("root").child("host")) == "build-box"
+    assert spoken(b, secret.child("name")) == "NPM_TOKEN" && spoken(b, dock("secrets").child("root").child("words")) == "Stored on build-box. Root there can read them."
     b.play(mut page, click(rect(b, secret.child("delete"))))
     assert page.effects.is_empty() && page.s.confirm is .Some(confirm) && confirm.title == "Delete NPM_TOKEN?"
     assert is_drawn(b, secret.child("cancel")) && !is_drawn(b, dock("secrets").child("list").child("secret").index(1).child("cancel"))
@@ -966,7 +1053,7 @@ priv fn card(panel: str) -> ui.Id { ui.key("window").child(panel).child("middle"
 /// The pages that between them show every panel in every state.
 priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let setting_up = floating(in_computer(), .Switcher)
-    setting_up.actions.under_way = [under_way(.NewComputer, 0, "")]
+    setting_up.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
     let fetching = floating(fake(), .NewComputer)
     fetching.image = .Some(ravine.panels.Progress { sent: 3, total: 8 })
     fetching.panel.name = "docs"
@@ -990,6 +1077,7 @@ priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let uninstalling = floating(fake(), .Servers)
     uninstalling.panel.servers = .Removing(1)
     uninstalling.uninstalling = .Some(1)
+    take(mut uninstalling, [ravine.state.Msg.Uninstalling(true)])
     pages.push(uninstalling)
     pages.push(floating(in_computer(), .Extensions))
     for id in ["claude-code", "my-tools"] {
@@ -999,15 +1087,17 @@ priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
         pages.push(page)
     }
     for dest in ["", "work/site"] {
-        let page = floating(in_computer(), .JumpTo)
-        let _ = ravine.state.reduce(mut page.s, .Escape)
-        page.panel.importing = true
+        let page = floating(in_computer(), .Import)
         if !dest.is_empty() { page.panel.source = "/Users/me/site" }
         page.panel.dest = dest.clone()
         pages.push(page)
     }
     let out: Vec<Page> = []
-    for page in move pages { out.push(dressed(move page, appearance)) }
+    for page in move pages {
+        // What a page of Servers says of its server is put in words when the page is turned to.
+        page.settle()
+        out.push(dressed(move page, appearance))
+    }
     out
 }
 
@@ -1045,7 +1135,7 @@ test "Jump to stands in the middle, the arrows move down its rows, and Return op
 
     let _ = ravine.state.reduce(mut page.s, .Toggle(.JumpTo))
     b.show(page)
-    b.play(mut page, click(rect(b, card("jump").child("items").index(2))))
+    b.play(mut page, click(rect(b, card("jump").child("items").child("item").index(2))))
     assert page.s.overlay == .Some(.Servers)
     // A row that is gone opens nothing.
     assert ravine.panels.Event.Go(9).msgs(page.s, page.panels()).is_empty()
@@ -1053,10 +1143,10 @@ test "Jump to stands in the middle, the arrows move down its rows, and Return op
 
 test "the switcher lists every computer, opens the one pressed, and shows one being set up dashed" {
     let page = floating(in_computer(), .Switcher)
-    page.actions.under_way = [under_way(.NewComputer, 0, "")]
+    page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
     let b = open(page)
     let list = card("switcher").child("list")
-    assert spoken(b, list.child("computer").index(8).child("state")) == "Paused" && is_drawn(b, list.child("setting-up"))
+    assert spoken(b, list.child("computer").index(8).child("words").child("state")) == "Paused" && is_drawn(b, list.child("setting-up"))
     b.play(mut page, click(rect(b, list.child("computer").index((1 << 32) | 3))))
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None
     let calm = floating(fake(), .Switcher)
@@ -1130,14 +1220,18 @@ test "a server is removed from this Mac or uninstalled, and Servers cannot be le
     b.play(mut page, click(rect(b, servers.child("keys").child("uninstall"))))
     assert page.locals == [ravine.panels.Local.Grow(1), .Update(1), .Uninstall(1)]
 
-    // While it is uninstalled, neither a click beside the card nor Escape closes the panel.
+    // While it is uninstalled, neither a click beside the card nor Escape closes the panel, and no command does.
     page.uninstalling = .Some(1)
+    take(mut page, [ravine.state.Msg.Uninstalling(true)])
     b.show(page)
-    assert !is_drawn(b, servers.child("keys")) && is_drawn(b, servers.child("busy"))
+    assert !is_drawn(b, servers.child("keys")) && spoken(b, servers.child("busy")) == "Uninstalling Ravine on build-box…"
     b.play(mut page, [.Move { x: 20.0, y: 20.0 }, .Down { x: 20.0, y: 20.0 }, .Up { x: 20.0, y: 20.0 }, .Key { key: .Escape }])
     assert page.s.overlay == .Some(.Servers)
+    take(mut page, [ravine.state.Msg.Mac(.JumpTo), .Mac(.NewComputer), .Mac(.Servers), .Mac(.Overview), .Mac(.Computer(0)), .Mac(.SecretKey(.Escape)), .Toggle(.Servers)])
+    assert page.s.overlay == .Some(.Servers) && page.s.place == .Overview
 
     page.uninstalling = .None
+    take(mut page, [ravine.state.Msg.Uninstalling(false)])
     b.show(page)
     b.play(mut page, click(rect(b, servers.child("keys").child("remove"))))
     assert page.effects == [ravine.state.Effect.Act(ravine.presenter.Action { host: 1, do: .UnfollowHost })]
@@ -1150,10 +1244,10 @@ test "an extension is installed once what it changes was read, and removed, in t
     let page = floating(in_computer(), .Extensions)
     let b = open(page)
     let extensions = card("extensions")
-    assert spoken(b, extensions.child("list").index(0).child("state")) == "Installed"
+    assert spoken(b, extensions.child("list").child("extension").index(0).child("words").child("state")) == "Installed"
     b.play(mut page, click(rect(b, extensions.child("head").child("import"))))
     assert page.locals == [ravine.panels.Local.ImportExtension]
-    b.play(mut page, click(rect(b, extensions.child("list").index(1))))
+    b.play(mut page, click(rect(b, extensions.child("list").child("extension").index(1))))
     assert page.panel.inspected == .Some(ui.key("my-tools")) && spoken(b, extensions.child("title")) == "My tools"
     assert spoken(b, extensions.child("loading")) == ravine.copy.EXTENSIONS_LOADING
     b.play(mut page, click(rect(b, extensions.child("keys").child("change"))))
@@ -1167,7 +1261,7 @@ test "an extension is installed once what it changes was read, and removed, in t
     assert page.effects == [asked(.Call(.Extensions(.Install(install))))]
 
     // The engine is rebuilt under the panel: the key drawn before asks nothing.
-    let stale = ravine.panels.Event.Ask { pin: ravine.chrome.Pin.of(page.s, 0), ask: .Remove(ui.key("my-tools")) }
+    let stale = ravine.panels.Event.Ask { pin: ravine.state.Pin.of(page.s, 0), ask: .Remove(ui.key("my-tools")) }
     b.play(mut page, click(rect(b, extensions.child("keys").child("remove"))))
     assert page.effects.len() == 2 && page.effects[1] == asked(.Call(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: "my-tools" }))))
     assert page.panel.inspected is .None
@@ -1178,7 +1272,7 @@ test "an extension is installed once what it changes was read, and removed, in t
 
 test "Import copies what was chosen to a place in the home that holds, and Escape closes it alone" {
     let page = in_computer()
-    page.panel.importing = true
+    take(mut page, [ravine.state.Msg.Toggle(.Import)])
     let b = open(page)
     let import = card("import")
     assert spoken(b, import.child("problem")) == ravine.copy.IMPORTS_DEST_EMPTY
@@ -1199,16 +1293,568 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     b.play(mut page, click(rect(b, import.child("keys").child("import"))))
     let spec = ravine.presenter.ImportSpec { source: "/Users/me/site", dest: "work/site", include_ignored: false, include_env: true, https_remotes: false }
     assert page.effects == [asked(.Call(.Computers(.Import(ravine.presenter.ImportFiles { computer: 7, spec }))))]
-    assert !page.panel.importing && !is_drawn(b, import)
+    assert page.s.overlay is .None && !is_drawn(b, import) && page.panel.source == "" && page.panel.dest == ""
+    // What goes with the files is asked each time: a tick does not outlive the panel it was given in.
+    assert !page.panel.include_env && !page.panel.include_ignored
 
-    page.panel.importing = true
-    let _ = ravine.state.reduce(mut page.s, .ToggleBoundary)
+    take(mut page, [ravine.state.Msg.ToggleBoundary, .Toggle(.Import)])
     b.show(page)
+    b.play(mut page, click(rect(b, import.child("ignored"))))
+    b.play(mut page, click(rect(b, import.child("env"))))
+    assert page.panel.include_ignored && page.panel.include_env
     b.play(mut page, [.Key { key: .Escape }])
-    assert !page.panel.importing && page.s.dock == .Some(.Boundary)
+    assert page.s.overlay is .None && page.s.dock == .Some(.Boundary)
+    assert !page.panel.include_ignored && !page.panel.include_env
+    // A menu command that floats another panel closes Import as surely.
+    take(mut page, [ravine.state.Msg.Toggle(.Import)])
+    b.show(page)
+    b.play(mut page, click(rect(b, import.child("env"))))
+    take(mut page, [ravine.state.Msg.Mac(.JumpTo)])
+    assert page.s.overlay == .Some(.JumpTo) && !page.panel.include_env
 }
 
-namespace ravine.state
+// What the window holds at the sizes it really has
 
-/// The state of a window that just opened. `State` has fields of its own, so only its namespace makes one.
-pub fn opened() -> State { State {} }
+test "the main window at its least, the deck and Settings pass the strict layout lint and can be read, in every appearance" {
+    for appearance in APPEARANCES {
+        let pages: Vec<Page> = []
+        for page in move chrome_pages(appearance) { if page.shown == .Window { pages.push(sized(move page, MAIN_MIN)) } else { pages.push(move page) } }
+        for page in move dock_pages(appearance) { pages.push(sized(move page, MAIN_MIN)) }
+        for page in move panel_pages(appearance) { pages.push(sized(move page, MAIN_MIN)) }
+        // What waits is long, and there is more of it than the strip lists at first.
+        let long = sized(crowded(), MAIN_MIN)
+        pages.push(dressed(move long, appearance))
+        let read = sized(crowded(), MAIN_MIN)
+        take(mut read, [ravine.state.Msg.ReadAsk(.Some(ravine.state.AskKey { host: 0, kind: .Line, id: 7, line: 9 })), .AllAsks(true)])
+        pages.push(dressed(move read, appearance))
+        let small = Page { shown: .Deck, size: DECK, ..crowded() }
+        pages.push(dressed(move small, appearance))
+        for page in pages {
+            let b = open(page)
+            assert b.w.rect_of(ui.key(match page.shown { .Window => "window", .Deck => "deck", .Settings => "settings" })) is .Some(root) && root.w == page.size.w && root.h == page.size.h
+            assert findings(b) == ""
+            assert unreadable(b, appearance) == ""
+        }
+    }
+}
+
+test "a warm frame of the main window at its least, of the deck and of Settings allocates nothing on the heap" {
+    let pages: Vec<Page> = [sized(crowded(), MAIN_MIN), Page { shown: .Deck, size: DECK, ..crowded() }, settings(), sized(in_computer(), MAIN_MIN)]
+    for page in pages {
+        let b = open(page)
+        let shell = ui.FakeShell {}
+        for _ in 0..3u64 { b.show(page) }
+        warm_frames(mut b, page, mut shell)
+        assert shell.presented == 8
+    }
+}
+
+/// Computer 7 with a request too long to read in a row, one that ended unanswered, one answered, a call to a
+/// service of this Mac, and a sign-in on the server.
+priv fn crowded() -> Page {
+    let page = in_computer()
+    let lines = page.engines[0].projection.ask_lines
+    let long = ravine.presenter.AskLineRow { line: 9, path: "/v1/repos/".repeat(12), ..lines[0].clone() }
+    let unanswered = ravine.presenter.AskLineRow { line: 10, status: .NotAnswered, host: "example.com", path: "/a", ..lines[0].clone() }
+    let answered = ravine.presenter.AskLineRow { line: 11, status: .Answered, host: "example.org", path: "/b", ..lines[0].clone() }
+    let service = ravine.presenter.AskLineRow { line: 12, service: 11434, host: "127.0.0.1", path: "/api/generate", tool: "ollama", ..lines[0].clone() }
+    for line in [long, unanswered, answered, service] { page.engines[0].projection.ask_lines.push(line.clone()) }
+    page.engines[1].projection.links.push(ravine.presenter.LinkRow { id: 9, computer: 3, url: "https://login.example.com/device", requested_awake_ns: 1 })
+    page
+}
+
+priv fn line_row(line: u64) -> ui.Id { strips().child("ask").index((7 << 32) | line).child("line") }
+
+priv fn ask_of(line: u32) -> ravine.state.AskKey { ravine.state.AskKey { host: 0, kind: .Line, id: 7, line } }
+
+// What waits for an answer
+
+test "a held line offers every answer, Deny first, and no rule to a line that is answered once" {
+    let page = in_computer()
+    let b = open(page)
+    let keys = ask_row().child("keys")
+    let order = [rect(b, keys.child(name)).x for name in ["deny", "never", "add", "allow"]]
+    assert order[0] > 0.0 && order[0] < order[1] && order[1] < order[2] && order[2] < order[3]
+    assert spoken(b, keys.child("never")) == "Always deny" && spoken(b, keys.child("add")) == "Allow & add"
+    assert !is_drawn(b, keys.child("aside")) && !is_drawn(b, keys.child("read"))
+    b.stand(mut page, 0)
+    b.play(mut page, [.Tick { now_ns: 2_000_000_000 }])
+    for name in ["never", "add"] { b.play(mut page, click(rect(b, keys.child(name)))) }
+    assert page.effects.len() == 2
+    let .Act(never) = page.effects[0] else { assert false; return }
+    let .Act(add) = page.effects[1] else { assert false; return }
+    assert never.do is .Call(.Network(.AnswerAsk(answer))) && answer.action == .AlwaysDeny && answer.revision == 4
+    assert add.do is .Call(.Network(.AnswerAsk(answer))) && answer.action == .AllowAndAdd && add.history == .Some(MAC)
+
+    let crowd = crowded()
+    take(mut crowd, [ravine.state.Msg.AllAsks(true)])
+    let c = open(crowd)
+    // A call to a service is answered once, and so is a line a rule could not name.
+    let service = line_row(12).child("keys")
+    assert is_drawn(c, service.child("deny")) && !is_drawn(c, service.child("never")) && !is_drawn(c, service.child("add"))
+    let said = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(12), answer: .AlwaysDeny, revision: 4, pin: ravine.state.Pin.of(crowd.s, 0), clicked_ns: .None }
+    assert said.msgs(crowd.s, crowd.chrome()).is_empty()
+}
+
+test "a request too long to read in its row is not allowed there: Read all opens it, and all of it is then read" {
+    let page = crowded()
+    take(mut page, [ravine.state.Msg.AllAsks(true)])
+    let b = open(page)
+    let keys = line_row(9).child("keys")
+    assert is_drawn(b, keys.child("deny")) && is_drawn(b, keys.child("never")) && is_drawn(b, keys.child("read"))
+    assert !is_drawn(b, keys.child("allow")) && !is_drawn(b, keys.child("add"))
+    // What is drawn is cut, and says so.
+    assert spoken(b, line_row(9).child("detail").child("more")) == "…"
+    let whole = strips().child("ask").index((7 << 32) | 9).child("whole")
+    assert !is_drawn(b, whole)
+    // A yes that the row never offered asks nothing, however it is sent.
+    let pin = ravine.state.Pin.of(page.s, 0)
+    let unread = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(9), answer: .AllowOnce, revision: 4, pin, clicked_ns: .None }
+    assert unread.msgs(page.s, page.chrome()).is_empty()
+    assert ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(9), answer: .Deny, revision: 4, pin, clicked_ns: .None }.msgs(page.s, page.chrome()).len() == 1
+
+    let before = rect(b, line_row(10)).y
+    b.play(mut page, click(rect(b, keys.child("read"))))
+    assert page.s.ask_read == .Some(ask_of(9)) && is_drawn(b, whole)
+    assert spoken(b, whole.child("path")) == "/v1/repos/".repeat(12)
+    assert is_drawn(b, keys.child("allow")) && is_drawn(b, keys.child("add"))
+    // The row grew, the rows under it moved, and the strip tells the state where each stands now.
+    assert rect(b, line_row(10)).y > before
+    for row in b.rows { if row.key == ask_of(10) { assert row.y == rect(b, line_row(10)).y } }
+    assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
+    assert unread.msgs(page.s, page.chrome()).len() == 1
+    b.play(mut page, click(rect(b, keys.child("read"))))
+    assert page.s.ask_read is .None && !is_drawn(b, whole)
+}
+
+test "the strip lists three asks until asked for more, and never more than its most" {
+    let page = crowded()
+    let b = open(page)
+    // A sign-in on this Mac, then four lines of computer 7: the server's computer is not the one shown.
+    assert b.rows.len() == 3 && spoken(b, strips().child("more").child("count")) == "3 more waiting"
+    b.play(mut page, click(rect(b, strips().child("more").child("all"))))
+    assert page.s.asks_all && b.rows.len() == 6 && spoken(b, strips().child("more").child("count")) == "All that waits is listed"
+    assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
+    b.play(mut page, click(rect(b, strips().child("more").child("all"))))
+    assert !page.s.asks_all && b.rows.len() == 3
+    for _ in 0..12u64 { page.engines[0].projection.ask_lines.push(page.engines[0].projection.ask_lines[0].clone()) }
+    take(mut page, [ravine.state.Msg.AllAsks(true)])
+    b.show(page)
+    assert b.rows.len() == 8 && spoken(b, strips().child("more").child("count")) == "10 more waiting"
+}
+
+test "a line that ended unanswered is answered or set aside, and one answered says so: neither is stuck answering" {
+    let page = crowded()
+    take(mut page, [ravine.state.Msg.AllAsks(true)])
+    let b = open(page)
+    let (unanswered, answered) = (line_row(10).child("keys"), line_row(11).child("keys"))
+    assert !is_drawn(b, unanswered.child("busy")) && is_drawn(b, unanswered.child("aside")) && is_drawn(b, unanswered.child("deny")) && is_drawn(b, unanswered.child("allow"))
+    assert !is_drawn(b, answered.child("busy")) && spoken(b, answered.child("status")) == ravine.copy.ASKS_ANSWERED
+    assert is_drawn(b, answered.child("aside")) && !is_drawn(b, answered.child("deny")) && !is_drawn(b, answered.child("allow"))
+    b.stand(mut page, 0)
+    b.play(mut page, [.Tick { now_ns: 2_000_000_000 }])
+    b.play(mut page, click(rect(b, answered.child("aside"))))
+    assert page.effects.len() == 1 && page.effects[0] is .Act(action) && action.do is .Call(.Network(.DismissAsk(aside))) && aside.line == 11
+    // Only an answer that is on its way takes the place of the keys.
+    page.engines[0].actions.under_way = [under_way(.AskLine, 10, "")]
+    b.show(page)
+    assert spoken(b, unanswered.child("busy")) == "Answering" && !is_drawn(b, unanswered.child("deny"))
+}
+
+test "a sign-in is opened by the engine of this Mac alone, and a server's is denied here and opened nowhere" {
+    let page = fake()
+    page.engines[1].projection.links.push(ravine.presenter.LinkRow { id: 9, computer: 3, url: "https://login.example.com/device", requested_awake_ns: 1 })
+    let b = open(page)
+    let remote = strips().child("link").index((1 << 56) | 9).child("line").child("keys")
+    assert is_drawn(b, remote.child("deny")) && !is_drawn(b, remote.child("allow"))
+    assert is_drawn(b, key_of(link_row(), "allow"))
+    let server = ravine.state.AskKey { host: 1, kind: .Link, id: 9, line: 0 }
+    let pin = ravine.state.Pin.of(page.s, 1)
+    let open_it = ravine.chrome.Event.Answer { surface: .Strip, ask: server, answer: .AllowOnce, revision: 0, pin, clicked_ns: .None }
+    assert open_it.msgs(page.s, page.chrome()).is_empty()
+    let deny = ravine.chrome.Event.Answer { surface: .Strip, ask: server, answer: .Deny, revision: 0, pin, clicked_ns: .None }.msgs(page.s, page.chrome())
+    assert deny.len() == 1 && deny[0] is .Answer { action, .. } && action.host == 1 && action.do == .Call(.Links(.Deny(ravine.presenter.LinkRef { link: 9 })))
+    // The deck lists the asks of every host, and offers no browser for the server's either.
+    let small = Page { shown: .Deck, size: DECK, ..page }
+    let d = open(small)
+    assert d.rows.len() == 3 && d.rows[1].key == server
+    assert !is_drawn(d, ui.key("deck").child("link").index((1 << 56) | 9).child("line").child("keys").child("allow"))
+}
+
+test "an answer drawn in one history, or to a sign-in that is gone, asks nothing" {
+    let page = in_computer()
+    let pin = ravine.state.Pin.of(page.s, 0)
+    let link = ravine.state.AskKey { host: 0, kind: .Link, id: 5, line: 0 }
+    let approve = ravine.chrome.Event.Answer { surface: .Strip, ask: link, answer: .AllowOnce, revision: 0, pin, clicked_ns: .None }
+    let allow = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(6), answer: .AllowOnce, revision: 4, pin, clicked_ns: .None }
+    assert approve.msgs(page.s, page.chrome()).len() == 1 && allow.msgs(page.s, page.chrome()).len() == 1
+    // An answer to an older revision of the ask is one to an ask that was not read.
+    assert ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(6), answer: .AllowOnce, revision: 3, pin, clicked_ns: .None }.msgs(page.s, page.chrome()).is_empty()
+    // Link 5 of another sign-in: the number is the same, and the link is not there.
+    let gone = Page { ..in_computer() }
+    gone.engines[0].projection.links.clear()
+    assert approve.msgs(gone.s, gone.chrome()).is_empty()
+    // The engine is rebuilt: link 5 and line 6 may be other things in its new history.
+    page.fleet.hosts[0].history = .Some("000000000000000000000000000000a2")
+    let _ = ravine.state.reduce(mut page.s, .Fleet(ravine.state.seen(page.fleet)))
+    assert approve.msgs(page.s, page.chrome()).is_empty() && allow.msgs(page.s, page.chrome()).is_empty()
+    // A host the window reads no state of is answered nothing.
+    let nowhere = ravine.chrome.Event.Answer { surface: .Strip, ask: ravine.state.AskKey { host: 4, kind: .Link, id: 5, line: 0 }, answer: .Deny, revision: 0, pin, clicked_ns: .None }
+    assert nowhere.msgs(page.s, page.chrome()).is_empty()
+}
+
+test "a click is weighed when its button went down: one held on a row that just came answers nothing" {
+    let page = in_computer()
+    let b = open(page)
+    let allow = rect(b, key_of(ask_row(), "allow"))
+    let (x, y) = (allow.x + allow.w / 2.0, allow.y + allow.h / 2.0)
+    b.stand(mut page, 1_000_000_000)
+    b.play(mut page, [.Tick { now_ns: 1_100_000_000 }, .Move { x, y }, .Down { x, y }, .Tick { now_ns: 2_500_000_000 }, .Up { x, y }])
+    assert page.effects.is_empty()
+    b.play(mut page, [.Down { x, y }, .Up { x, y }])
+    assert page.effects.len() == 1
+}
+
+// Health, questions and quitting
+
+test "a record that could not be checked is said in amber, and only one found damaged in carmine" {
+    let page = fake()
+    page.fleet.hosts[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: true, failure: .Some("io") })
+    let b = open(page)
+    assert spoken(b, strips().child("unchecked").index(0).child("why")) == "Could not check the engine record."
+    assert fills(b, ravine.theme.DARK.amber_wash) && !fills(b, ravine.theme.DARK.carmine_wash) && !is_drawn(b, strips().child("broken"))
+    assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
+    page.fleet.hosts[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: true, bad_seq: .Some(3), failure: .Some("io") })
+    let damaged = open(page)
+    assert is_drawn(damaged, strips().child("broken").index(0)) && !is_drawn(damaged, strips().child("unchecked")) && fills(damaged, ravine.theme.DARK.carmine_wash)
+}
+
+test "a stop asked in the deck is answered in the deck: the window's strip neither asks it nor moves for it" {
+    let page = in_computer()
+    let before = ravine.chrome.strips_height(page.s, page.chrome())
+    take(mut page, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(page.s, 0), to: .Stop, origin: .Deck }.msgs(page.s, page.chrome()))
+    assert page.s.confirm is .Some(confirm) && confirm.origin == .Deck
+    let b = open(page)
+    assert !is_drawn(b, strips().child("confirm")) && ravine.chrome.strips_height(page.s, page.chrome()) == before && b.rows[0].y == 40.0
+    // ⌘Return is the strip's key: with no strip, it says yes to nothing.
+    b.play(mut page, [.Key { key: .Enter, mods: ui.Mods { cmd: true } }])
+    assert page.effects.is_empty() && page.s.confirm is .Some(_)
+    let small = Page { shown: .Deck, size: DECK, ..page }
+    let d = open(small)
+    assert is_drawn(d, deck_row(0, 7).child("cancel")) && fills(d, ravine.theme.DARK.danger_bg)
+    // A stop asked in the window is not the deck's to answer.
+    let other = in_computer()
+    take(mut other, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(other.s, 0), to: .Stop, origin: .Window }.msgs(other.s, other.chrome()))
+    let asked_in_window = Page { shown: .Deck, size: DECK, ..other }
+    assert !is_drawn(open(asked_in_window), deck_row(0, 7).child("cancel"))
+}
+
+test "a restore says that a checkpoint is taken first, and a key of the strips waits while its computer is busy" {
+    let page = in_computer()
+    let restore = ravine.presenter.Action { host: 0, history: .Some(MAC.clone()), do: .Call(.Checkpoints(.Restore(ravine.presenter.Restore { computer: 7, checkpoint: 3 }))) }
+    take(mut page, [ravine.state.confirm_msg(page.s, restore, .Window)])
+    let b = open(page)
+    let confirm = strips().child("confirm")
+    assert spoken(b, confirm.child("title")) == "Restore api-refactor to #3?" && spoken(b, confirm.child("says").child("first")) == "Takes a before-restore checkpoint first."
+    let paused = fake()
+    paused.fleet.hosts[0].computers[1].pause_cause = .Some(.DiskFull)
+    paused.engines[0].actions.under_way = [ravine.presenter.ActionRow { id: 9, key: ravine.presenter.ActionKey { what: .Computer, computer: 8 }, call: "{}", phase: .Sending }]
+    let p = open(paused)
+    let resume = strips().child("disk").index(8).child("resume")
+    assert is_drawn(p, resume.child("sent"))
+    p.play(mut paused, click(rect(p, resume)))
+    assert paused.effects.is_empty()
+}
+
+test "the quit question has a tick that makes the answer the policy, and the wait a way to leave at once" {
+    let page = fake()
+    page.s.active = 2
+    page.s.is_connected = true
+    let _ = ravine.state.reduce(mut page.s, .Quit)
+    let b = open(page)
+    let remember = quit_card().child("remember")
+    assert spoken(b, remember.child("action")) == "Remember my choice" && !page.s.quit_remember
+    let .Some(box) = b.w.a11y.node(remember.child("action")) else { assert false; return }
+    assert box.role is .Switch && (box.flags & ui.CHECKED) == 0
+    assert !is_drawn(b, quit_card().child("settings"))
+    b.play(mut page, click(rect(b, remember)))
+    assert page.s.quit_remember
+    b.play(mut page, click(rect(b, quit_card().child("keys").child("keep"))))
+    assert page.effects == [ravine.state.Effect.Quit(.Detach)] && page.s.quit_policy == .KeepRunning
+
+    // Not ticked, the answer is for this once.
+    let once = fake()
+    once.s.active = 2
+    once.s.is_connected = true
+    let _ = ravine.state.reduce(mut once.s, .Quit)
+    let o = open(once)
+    o.play(mut once, click(rect(o, quit_card().child("keys").child("stop"))))
+    assert once.s.quit_phase == .Stopping && once.s.quit_policy == .Ask
+    o.play(mut once, click(rect(o, quit_card().child("keys").child("keep"))))
+    assert once.effects.len() > 0 && once.effects[once.effects.len() - 1] == ravine.state.Effect.Quit(.Detach)
+}
+
+// The window's own parts
+
+test "the hosts stand beside Overview and nowhere else, and the window gives each part the room it says" {
+    let page = fake()
+    let b = open(page)
+    let body = ui.key("window").child("page").child("body")
+    let frame = ravine.chrome.frame(page.s, page.chrome(), page.size)
+    assert rect(b, body.child("hosts")).w == 216.0 && rect(b, body.child("stage")) == frame.stage && frame.dock.w == 0.0
+    take(mut page, [ravine.state.Msg.ToggleSecrets])
+    b.show(page)
+    let docked = ravine.chrome.frame(page.s, page.chrome(), page.size)
+    assert rect(b, body.child("stage")) == docked.stage && rect(b, body.child("dock")) == docked.dock && docked.dock.w == 360.0
+    assert docked.stage.right() == docked.dock.x && docked.dock.right() == WIDTH
+    // In a computer the spine runs across the window, the screen is under it, and no host stands beside it.
+    take(mut page, [ravine.state.Msg.Open(.Workspace { host: 0, computer: 7 })])
+    take(mut page, [ravine.state.Msg.ToggleBoundary])
+    b.show(page)
+    let inside = ravine.chrome.frame(page.s, page.chrome(), page.size)
+    let spine = rect(b, ui.key("window").child("page").child("spine"))
+    assert !is_drawn(b, body.child("hosts")) && spine.w == WIDTH && spine.h == 58.0 && spine.y == inside.top
+    assert rect(b, body.child("stage")) == inside.stage && inside.stage.x == 0.0 && inside.stage.y == spine.bottom()
+    assert rect(b, body.child("dock")) == inside.dock && inside.dock.y == spine.bottom() && inside.stage.w == WIDTH - 360.0
+}
+
+test "the window is laid out again as it is when it is resized: it holds no surface, and every part fills its room" {
+    let page = with_form(secrets_dock(), .AddSecret)
+    let b = open(page)
+    assert b.w.surfaces().len() == 0 && !b.w.reads_viewport()
+    let body = ui.key("window").child("page").child("body")
+    let shell = ui.FakeShell {}
+    // The frame drawn for 1280 points is laid out in a narrower and a wider window: nothing is drawn again.
+    for width in [1000.0f32, 1600.0] {
+        b.w.input_with(mut page, .Resize { width, height: 700.0 }, draw, on)
+        assert b.w.step_with(page, mut shell, ui.OutlineText {}, draw) is .Relayout
+        assert rect(b, ui.key("window")).w == width && rect(b, ui.key("window")).h == 700.0
+        assert rect(b, body.child("dock")).w == 360.0 && rect(b, body.child("dock")).right() == width
+        assert rect(b, body.child("stage")).w == width - 360.0 - 216.0 && rect(b, body.child("stage")).bottom() == 700.0
+        assert rect(b, ui.key("window").child("page").child("top")).w == width
+    }
+}
+
+test "VoiceOver hears which of a few is picked, whether a menu is open, and what a key that shows a shortcut is for" {
+    let page = sized(in_computer(), MAIN_MIN)
+    let b = open(page)
+    let jump = bar("jump").child("action")
+    assert spoken(b, jump) == "Jump to" && spoken(b, bar("jump").child("shown")) == "⌘K"
+    let .Some(switcher) = b.w.a11y.node(bar("switcher").child("action")) else { assert false; return }
+    assert (switcher.flags & ui.EXPANDED) == 0 && spoken(b, bar("switcher").child("action")) == "api-refactor"
+    take(mut page, [ravine.state.Msg.Toggle(.Switcher)])
+    b.show(page)
+    let .Some(open_switcher) = b.w.a11y.node(card("switcher")) else { assert false; return }
+    assert open_switcher.role is .Dialog
+    let look = Page { shown: .Settings, size: SETTINGS, ..fake() }
+    let s = open(look)
+    // The one picked is the solid key, which is its own button.
+    let .Some(system) = s.w.a11y.node(ui.key("settings").child("looks").child("System")) else { assert false; return }
+    let .Some(dark) = s.w.a11y.node(ui.key("settings").child("looks").child("Dark").child("action")) else { assert false; return }
+    assert (system.flags & ui.SELECTED) != 0 && (dark.flags & ui.SELECTED) == 0 && (dark.flags & ui.SELECTABLE) != 0
+    let docked = boundary()
+    let d = open(docked)
+    let .Some(limited) = d.w.a11y.node(part("hosts").child("mode").child("Limited")) else { assert false; return }
+    let .Some(closed) = d.w.a11y.node(part("hosts").child("mode").child("Closed").child("action")) else { assert false; return }
+    assert (limited.flags & ui.SELECTED) != 0 && (closed.flags & ui.SELECTED) == 0
+}
+
+// Docks: what is ticked, typed and asked
+
+test "what was ticked for one secret says nothing of another, of another mode, or once the form is shut" {
+    let page = with_form(boundary(), .AttachSecret)
+    let b = open(page)
+    let form = part("attached")
+    b.play(mut page, click(rect(b, form.child("pick").child("NPM_TOKEN"))))
+    // The hosts a tick is about are named, and a switch is drawn only for what attaching can do.
+    assert spoken(b, form.child("allows-hosts").index(0).child("host")) == "registry.npmjs.org" && is_drawn(b, form.child("reads"))
+    b.play(mut page, click(rect(b, form.child("allows"))))
+    b.play(mut page, click(rect(b, form.child("reads"))))
+    assert page.drafts.allows_hosts && page.drafts.reads_hosts
+    // Picked again, or another: nothing is ticked.
+    b.play(mut page, click(rect(b, form.child("pick").child("NPM_TOKEN"))))
+    assert page.drafts.attach == .Some(2) && !page.drafts.allows_hosts && !page.drafts.reads_hosts
+
+    b.play(mut page, click(rect(b, form.child("allows"))))
+    b.play(mut page, click(rect(b, form.child("reads"))))
+    // The network goes to another mode while the form is open: the ticks were for limited.
+    page.engines[0].projection.computers[0].network_mode = .Open
+    let stale = ravine.dock.Event.Ask { pin: ravine.state.Pin.of(page.s, 0), ask: .Attach }.msgs(page.s, page.dock())
+    assert stale.len() == 2 && stale[0] is .Act(action) && action.do == .Attach(ravine.presenter.AttachSecret { secret: 2, computer: 7, env_var: "NPM_TOKEN" })
+    page.settle()
+    assert !page.drafts.allows_hosts && !page.drafts.reads_hosts
+    b.show(page)
+    assert !is_drawn(b, form.child("allows")) && is_drawn(b, form.child("reads"))
+
+    // The form is shut, by its key, by the dock or by another computer: it opens with nothing picked.
+    b.play(mut page, click(rect(b, form.child("reads"))))
+    assert page.drafts.reads_hosts
+    take(mut page, [ravine.state.Msg.Form(.None)])
+    assert page.drafts.attach is .None && !page.drafts.reads_hosts && page.drafts.env_var == ""
+    take(mut page, [ravine.state.Msg.Form(.Some(.AttachSecret))])
+    b.show(page)
+    b.play(mut page, click(rect(b, form.child("pick").child("NPM_TOKEN"))))
+    b.play(mut page, click(rect(b, form.child("reads"))))
+    take(mut page, [ravine.state.Msg.ToggleBoundary, .ToggleBoundary, .Form(.Some(.AttachSecret))])
+    assert page.drafts.attach is .None && !page.drafts.reads_hosts
+    page.drafts.apply(.Pick(2), false)
+    page.drafts.apply(.Tick(.ReadsHosts), false)
+    take(mut page, [ravine.state.Msg.Open(.Workspace { host: 0, computer: 8 })])
+    assert page.drafts.attach is .None && !page.drafts.reads_hosts
+}
+
+test "a closed network offers nothing to tick, and a secret whose hosts are allowed and read needs none" {
+    let page = with_form(boundary(), .AttachSecret)
+    page.engines[0].projection.computers[0].network_mode = .Closed
+    page.settle()
+    page.drafts.apply(.Pick(2), false)
+    let b = open(page)
+    let form = part("attached")
+    assert spoken(b, form.child("closed")) == ravine.copy.HOSTS_ATTACH_CLOSED && !is_drawn(b, form.child("allows")) && !is_drawn(b, form.child("reads"))
+    page.engines[0].projection.computers[0].network_mode = .Limited
+    page.engines[0].projection.computers[0].hosts.push("registry.npmjs.org")
+    page.engines[0].projection.computers[0].read_hosts.push("registry.npmjs.org")
+    page.settle()
+    b.show(page)
+    assert !is_drawn(b, form.child("closed")) && !is_drawn(b, form.child("allows")) && !is_drawn(b, form.child("reads"))
+    // The name the computer reads it as is what was typed, without the room around it.
+    b.play(mut page, typing(form.child("env"), "  NPM  "))
+    b.play(mut page, click(rect(b, form.child("attach").child("key"))))
+    assert page.effects == [asked(.Attach(ravine.presenter.AttachSecret { secret: 2, computer: 7, env_var: "NPM" }))]
+}
+
+test "a secret whose value the Mac's field does not hold is not added, and what was typed of it stays" {
+    let page = with_form(secrets_dock(), .AddSecret)
+    page.typed_secret = false
+    let b = open(page)
+    let form = dock("secrets").child("form")
+    b.play(mut page, typing(form.child("name"), "OPENAI_KEY"))
+    b.play(mut page, typing(form.child("hosts"), "api.openai.com"))
+    b.play(mut page, click(rect(b, form.child("keys").child("add"))))
+    assert page.effects.is_empty() && page.s.dock_form == .Some(.AddSecret)
+    assert page.drafts.secret_name == "OPENAI_KEY" && page.drafts.secret_hosts == "api.openai.com" && is_drawn(b, form)
+    // The value is typed: the same press adds it, and only then is the form emptied and shut.
+    page.typed_secret = true
+    b.play(mut page, click(rect(b, form.child("keys").child("add"))))
+    assert page.effects.len() == 1 && page.s.dock_form is .None && page.drafts.secret_name == ""
+    // An add drawn in a history that is no more sends nothing, and keeps what was typed too.
+    let stale = with_form(secrets_dock(), .AddSecret)
+    stale.drafts.secret_name = "KEY"
+    let add = ravine.dock.Event.Ask { pin: ravine.state.Pin.of(stale.s, 9), ask: .AddSecret }
+    let msgs = add.msgs(stale.s, stale.dock())
+    assert msgs.is_empty()
+    stale.drafts.apply(move add, false)
+    assert stale.drafts.secret_name == "KEY"
+}
+
+test "a form whose request was not sent keeps what was typed in it" {
+    let page = with_form(boundary(), .AllowHost)
+    page.drafts.host = "example.com"
+    let late = ravine.dock.Event.Ask { pin: ravine.state.Pin.of(page.s, 9), ask: .AllowTyped }
+    assert late.msgs(page.s, page.dock()).is_empty()
+    page.drafts.apply(move late, false)
+    assert page.drafts.host == "example.com" && page.s.dock_form == .Some(.AllowHost)
+}
+
+test "the question that deletes a secret is of its host: the same number on another asks nothing here" {
+    let page = secrets_dock()
+    let on_server = ravine.presenter.Action { host: 1, history: .Some("000000000000000000000000000000b1"), do: .Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret: 2 }))) }
+    take(mut page, [ravine.state.Msg.Confirm(.Some(ravine.state.Confirm { title: "Delete NPM_TOKEN?", action: on_server }))])
+    let b = open(page)
+    let secret = dock("secrets").child("list").child("secret").index(2)
+    assert !is_drawn(b, secret.child("cancel")) && spoken(b, secret.child("delete").child("action")) == "Delete"
+}
+
+test "a host being revoked says so and changes no reading, and what is under way is asked for once" {
+    let page = boundary()
+    let revoke = under_way(.Host, 0, "api.github.com")
+    revoke.call = "{\"kind\":\"network\",\"data\":{\"kind\":\"revoke_host\",\"data\":{\"computer\":7,\"host\":\"api.github.com\"}}}"
+    page.engines[0].actions.under_way = [revoke, under_way(.NewPort, 0, ""), under_way(.Port, 2, ""), under_way(.Service, 11434, ""), under_way(.NewSecret, 0, "")]
+    let b = open(page)
+    let host = part("hosts").child("host").index(0)
+    // It is not the switch that is dashed: the row says what was asked.
+    assert is_drawn(b, host.child("revoking")) && !is_drawn(b, host.child("read"))
+    assert is_drawn(b, part("ports").child("moving").index(2)) && is_drawn(b, part("ports").child("opening"))
+    assert is_drawn(b, part("services").child("service").index(11434).child("revoke").child("sent"))
+    let pin = ravine.state.Pin.of(page.s, 0)
+    for ask in [ravine.dock.Ask.Revoke(ui.key("api.github.com")), .Read { host: ui.key("api.github.com"), on: true }, .ClosePort(2), .RevokeService(11434), .OpenTyped] {
+        assert ravine.dock.Event.Ask { pin, ask }.msgs(page.s, page.dock()).is_empty()
+    }
+    let adding = with_form(secrets_dock(), .AddSecret)
+    adding.drafts.secret_name = "KEY"
+    adding.engines[0].actions.under_way = [under_way(.NewSecret, 0, "")]
+    let a = open(adding)
+    assert is_drawn(a, dock("secrets").child("form").child("keys").child("add").child("sent"))
+    assert ravine.dock.Event.Ask { pin: ravine.state.Pin.of(adding.s, 0), ask: .AddSecret }.msgs(adding.s, adding.dock()).is_empty()
+}
+
+test "an extension that is on is under outside control: its knob is Clay, and no other switch of the dock is" {
+    let page = boundary()
+    let b = open(page)
+    let clay = ravine.theme.DARK.clay
+    let marks = [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay]
+    assert marks.len() == 1
+    page.extensions[0].is_enabled = false
+    page.engines[0].projection.computers[0].read_hosts.push("api.github.com")
+    b.show(page)
+    assert [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay].is_empty()
+}
+
+test "two services asked for on one port have a row each" {
+    let page = boundary()
+    page.presets = [ravine.dock.Preset { port: 5432, name: "postgres" }, ravine.dock.Preset { port: 5432, name: "pgbouncer" }]
+    let b = open(page)
+    let presets = part("services").child("preset")
+    assert spoken(b, presets.index(5432).child("name")) == "postgres" && spoken(b, presets.index((1 << 16) | 5432).child("name")) == "pgbouncer"
+    assert findings(b) == ""
+}
+
+// Panels
+
+test "the page of a server that is gone is the list, and a check under way is not walked away from" {
+    let page = floating(fake(), .Servers)
+    page.panel.servers = .Detail(7)
+    let b = open(page)
+    let servers = card("servers")
+    assert spoken(b, servers.child("title")) == ravine.copy.ONBOARDING_HOSTS_TITLE && is_drawn(b, servers.child("keys").child("add"))
+    page.settle()
+    assert page.panel.servers == .List
+    page.panel.servers = .Adding
+    page.panel.target = "me@build-box"
+    page.adding = .Checking
+    b.show(page)
+    b.play(mut page, click(rect(b, servers.child("keys").child("back"))))
+    assert page.panel.servers == .Adding
+    page.adding = .Checked
+    b.show(page)
+    b.play(mut page, click(rect(b, servers.child("keys").child("back"))))
+    assert page.panel.servers == .List
+}
+
+test "a panel is a dialog by its name, and a row of its lists is a button that says whether it is the one picked" {
+    let page = floating(in_computer(), .Switcher)
+    let b = open(page)
+    let .Some(dialog) = b.w.a11y.node(card("switcher")) else { assert false; return }
+    assert dialog.role is .Dialog
+    let row = card("switcher").child("list").child("computer").index(7).child("pick")
+    let .Some(shown) = b.w.a11y.node(row) else { assert false; return }
+    let .Some(other) = b.w.a11y.node(card("switcher").child("list").child("computer").index(8).child("pick")) else { assert false; return }
+    assert spoken(b, row) == "api-refactor" && (shown.flags & ui.SELECTED) != 0 && (other.flags & ui.SELECTED) == 0
+    let new = floating(fake(), .NewComputer)
+    let n = open(new)
+    let .Some(mac) = n.w.a11y.node(card("new").child("servers").index(0).child("pick")) else { assert false; return }
+    assert (mac.flags & ui.SELECTED) != 0
+}
+
+test "an extension that is being changed is changed once, and one being removed is removed once" {
+    let page = floating(in_computer(), .Extensions)
+    page.panel.inspected = .Some(ui.key("my-tools"))
+    page.detail = .Some(ravine.panels.Detail { allows: [], reads: [], rules: 1 })
+    page.engines[0].actions.under_way = [under_way(.Extension, 0, "my-tools")]
+    let b = open(page)
+    let keys = card("extensions").child("keys")
+    assert is_drawn(b, keys.child("change").child("sent"))
+    b.play(mut page, click(rect(b, keys.child("change"))))
+    b.play(mut page, click(rect(b, keys.child("remove"))))
+    assert page.effects.is_empty() && page.panel.inspected == .Some(ui.key("my-tools"))
+}

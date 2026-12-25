@@ -147,9 +147,10 @@ pub fn epistemic_rail<Msg>(mut v: ui.View<Msg>, rail: Rail, damaged: bool, phase
 
 // Controls
 
-/// A setting as the engine holds it, beside what was last asked for.
+/// A setting as the engine holds it, beside what was last asked for. `is_outside` when turning it on puts
+/// something outside Ravine in control, such as an extension: its knob is Clay while it is on.
 @derive(Copy, Eq)
-pub struct Setting { pub done: bool = false, pub sent: bool = false }
+pub struct Setting { pub done: bool = false, pub sent: bool = false, pub is_outside: bool = false }
 
 pub fn Setting.in_flight(s: Setting) -> bool { s.sent != s.done }
 
@@ -183,14 +184,6 @@ priv fn action_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, move msg: 
     if !value.is_empty() { v.describe(0u8, value) }
 }
 
-/// Lengthens the label of the button just declared, whose text ends the frame's bytes, without a string of
-/// its own in each frame.
-priv fn extend_label<Msg>(mut v: ui.View<Msg>, more: str) {
-    let node = v.decl.len() - 1
-    v.decl.bytes.push_str(more)
-    v.decl.text_len[node] += more.len().to_u32()
-}
-
 /// A row for a change that was sent and is not done yet, in the words of `ravine.copy.PROGRESS_*`.
 pub fn ghost_row<Msg>(mut v: ui.View<Msg>, key: str, progress: str, width: f32, look: Look) {
     let height = ravine.theme.LAYOUT_ROW_HEIGHT
@@ -208,7 +201,8 @@ priv const TOGGLE_KNOB: f32 = 16.0
 
 /// A row that turns a setting on or off. The solid knob is where the engine says it is; a dashed one shows
 /// where it was asked to go, and the switch cannot be pressed until the engine agrees. The Mac's VoiceOver reads
-/// only a switch's label and whether it is on, so `progress` joins the label meanwhile.
+/// only a switch's label and whether it is on, so meanwhile it is a dimmed button whose value is `progress`:
+/// what is under way is read after its name, and no frame joins the two into a text of its own.
 pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, move msg: Msg, look: Look) {
     let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
     let radius = TOGGLE_KNOB / 2.0
@@ -216,17 +210,14 @@ pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: 
         plate_recess(mut v, track, radius + 2.0, look)
         let knob = toggle_knob(track, setting.done)
         if setting.done {
-            disc(mut v, knob.x + radius, knob.y + radius, radius, look.palette.inv)
+            disc(mut v, knob.x + radius, knob.y + radius, radius, if setting.is_outside { look.palette.clay } else { look.palette.inv })
         } else {
             plate_raised(mut v, knob, radius, look)
         }
         let font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         if setting.in_flight() {
-            action_area(mut v, label, "", move msg)
-            extend_label(mut v, ", ")
-            extend_label(mut v, progress)
-            v.describe_switch(setting.done)
-            v.describe(ui.DISABLED, "")
+            action_area(mut v, label, progress, move msg)
+            v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, "")
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
                 v.text("text", label, v.style(ui.Style { color: .Some(look.palette.ink2), font }))
@@ -285,6 +276,38 @@ priv fn film(from: ui.Color, to: ui.Color) -> ui.Color {
 /// A button as wide as its label. A main or a dangerous action is a solid fill under its label, and any
 /// other button a raised key.
 pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, 0u8, move msg, look)
+}
+
+/// One of a few things to pick from, as a button: the one picked is the solid one, and VoiceOver reads which is.
+pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, move msg: Msg, look: Look) {
+    let flags = if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    button(mut v, key, label, if is_picked { .Primary } else { .Raised }, state, flags, move msg, look)
+}
+
+/// The font of a label that only VoiceOver reads, on a control whose words are drawn over it. It takes no
+/// room, in the middle of the control: a rounded key keeps as much surface at each side of it.
+pub fn unseen_font() -> ui.Font { ui.Font.aligned(0.0, ui.FACE_REGULAR, .Center) }
+
+/// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`.
+pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    let width = control_width(mut v, shown, font)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), radius, look)
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(film(look.palette.e3, look.palette.e4))
+            pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), pad: ui.Insets.zero()
+            radius, font: unseen_font()
+        }), move msg)
+        v.text_box("shown", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+        v.decorative()
+    }
+}
+
+/// `flags` say more of the button to VoiceOver, such as that it is the one picked.
+priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, label, font)
@@ -302,6 +325,7 @@ pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Butt
             color: .Some(ink)
             radius, font
         }), move msg)
+        if flags != 0 { v.describe(flags, "") }
         return
     }
     let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
@@ -318,14 +342,19 @@ pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Butt
             radius, font
         }), move msg)
         match state {
-            .Ready => {}
-            .Disabled => v.describe(ui.DISABLED, "")
+            .Ready => if flags != 0 { v.describe(flags, "") }
+            .Disabled => v.describe(ui.DISABLED | flags, "")
             .InFlight => {
-                v.describe(ui.DISABLED, "In progress")
+                v.describe(ui.DISABLED | flags, "In progress")
                 ghost_knob(mut v, "sent", at, radius, look)
             }
         }
     }
+}
+
+/// How wide `optical_pill` is for `text`.
+pub fn pill_width<Msg>(mut v: ui.View<Msg>, text: str, look: Look) -> f32 {
+    control_width(mut v, text, ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center))
 }
 
 /// A recessed capsule in mono that copies or opens what it names, such as `ssh atlas`.
@@ -591,26 +620,22 @@ pub fn aperture_stratum_32<Msg>(mut v: ui.View<Msg>, key: str, size: f32, a: Ape
     }
 }
 
-/// The kinds of `RavineLineKind` that the chamber shows, in the engine's order.
-@derive(Copy, Eq, Show)
-pub enum ParticleKind { Model, Tool, File, Host, Refused, Report, Gap, Unreadable }
-
 /// One line of the record in the chamber. The engine places it: `u` runs right and `v` down from the
 /// center, from -1 to 1.
 @derive(Copy, Eq)
-pub struct Particle { pub seq: u64, pub kind: ParticleKind, pub u: f32, pub v: f32 }
+pub struct Particle { pub seq: u64, pub kind: ravine.presenter.LineKind, pub u: f32, pub v: f32 }
 
 /// How far from a particle the pointer still finds it.
 priv const PARTICLE_REACH: f32 = 6.0
 
 /// The word VoiceOver reads for a line.
-priv fn ParticleKind.word(kind: ParticleKind) -> str {
+priv fn kind_word(kind: ravine.presenter.LineKind) -> str {
     match kind {
         .Model => ravine.copy.KINDS_MODEL_CALL_LABEL
         .Tool => ravine.copy.KINDS_TOOL_CALL_LABEL
         .File => ravine.copy.KINDS_FILE_CHANGE_LABEL
         .Host => ravine.copy.KINDS_HOST_REACHED_LABEL
-        .Refused => "Refused host"
+        .Denied => "Refused host"
         .Report => ravine.copy.KINDS_REPORT_LABEL
         .Gap => ravine.copy.KINDS_GAP_LABEL
         .Unreadable => "Unreadable line"
@@ -629,7 +654,7 @@ pub fn aperture_chamber_96<Msg>(mut v: ui.View<Msg>, key: str, label: str, a: Ap
         ring.paint_chamber(mut v, a, look)
         for refused in [false, true] {
             for i in 0..shown.len() {
-                if (shown[i].kind is .Refused) != refused { continue }
+                if (shown[i].kind is .Denied) != refused { continue }
                 let age = (i + 1).to_f32() / shown.len().to_f32()
                 let strength = if refused { 0.95 } else { 0.45 + 0.55 * age }
                 let dim: f32 = if read is .None || read == .Some(i) { 1.0 } else { 0.18 }
@@ -646,7 +671,7 @@ pub fn aperture_chamber_96<Msg>(mut v: ui.View<Msg>, key: str, label: str, a: Ap
         } else {
             let newest = shown[shown.len() - 1].seq
             let (word, enter) = match read {
-                .Some(i) => (shown[i].kind.word(), Pointing.Open { at: shown[i].seq })
+                .Some(i) => (kind_word(shown[i].kind), Pointing.Open { at: shown[i].seq })
                 .None => ("", Pointing.Hover { at: newest })
             }
             action_area(mut v, label, word, send(enter))
@@ -738,14 +763,14 @@ priv fn Particle.paint<Msg>(particle: Particle, mut v: ui.View<Msg>, ring: Ring,
     let (x, y) = particle.center(ring)
     let floor = look.palette.e0
     let color = match particle.kind {
-        .Refused => look.palette.bad
+        .Denied => look.palette.bad
         .Gap => look.palette.amber
         .Model | .Tool | .File | .Host | .Report | .Unreadable => look.palette.ink
     }
     let ink = ui.Color.over_srgb(floor, color, if is_read { 1.0 } else { strength })
     match particle.kind {
         .Model | .Tool | .File | .Host => disc(mut v, x, y, 2.6, ink)
-        .Refused => disc(mut v, x, y, 3.2, ink)
+        .Denied => disc(mut v, x, y, 3.2, ink)
         .Report => hoop(mut v, x, y, 3.0, 1.3, ink, floor)
         .Gap => fill(mut v, x - 4.0, y - 1.2, 8.0, 2.4, ink)
         .Unreadable => paint(mut v, ui.PaintRect {
@@ -1154,7 +1179,8 @@ priv fn Lane.landing(lane: Lane, fork: Fork, width: f32) -> f32 {
 }
 
 /// One quad for each column of the ridge. The shader draws its eight contours between the heights of the
-/// column's two edges, which travel as the corner radius and the width of the border.
+/// column's two edges, which travel as the corner radius and the width of the border. It blends its ink over
+/// the color the lane stands on, which travels as the color of the border, in sRGB as the flat ridge does.
 priv fn Lane.paint_ridge<Msg>(lane: Lane, mut v: ui.View<Msg>, y: f32, width: f32, surface: ui.Color, look: Look) {
     let offset = ravine.geometry.OVERVIEW_TIMELINE_RAIL_OFFSET
     let tallest = offset - ravine.geometry.OVERVIEW_TIMELINE_RIDGE_TOP_INSET
@@ -1170,7 +1196,7 @@ priv fn Lane.paint_ridge<Msg>(lane: Lane, mut v: ui.View<Msg>, y: f32, width: f3
         if look.materials {
             paint(mut v, ui.PaintRect {
                 at: ui.Rect.new(x, base - tallest, step, tallest)
-                fill: ink, radius: h0, border_w: h1, border_color: ink, material: MATERIAL_RIDGE
+                fill: ink, radius: h0, border_w: h1, border_color: surface, material: MATERIAL_RIDGE
             })
         } else {
             fill(mut v, x, base - middle, step, middle, body)
@@ -1218,4 +1244,364 @@ priv fn draw_fork(mut c: ui.canvas.Ctx, start: ui.canvas.Pt, end: ui.canvas.Pt, 
     let middle = ui.canvas.Pt.mid(start, end)
     c.quad_bezier(start, ui.canvas.Pt.new(middle.x, start.y), middle, stroke)
     c.quad_bezier(middle, ui.canvas.Pt.new(middle.x, end.y), end, stroke)
+}
+
+// Controls that more than one screen draws
+
+/// Whether a control that stays pressed is: `On` for one that is picked, `Open` for one whose menu or panel is open.
+@derive(Copy, Eq, Show)
+pub enum Held { Off, On, Open }
+
+/// A one-point line in the open group, before its first child.
+pub fn hairline<Msg>(mut v: ui.View<Msg>, at: ui.Rect, look: Look) { fill(mut v, at.x, at.y, at.w, at.h, look.palette.line) }
+
+/// A line one point thick across its column, as a child of its own.
+pub fn rule<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(color) }) })
+}
+
+/// The style of words in one ink, size and face.
+pub fn ink<Msg>(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+/// The time of day of `ns` on a clock `offset` seconds east of UTC.
+pub fn clock(ns: i64, offset: i64) -> str {
+    std.time.format_time(std.time.at_offset(std.time.Timestamp { ns }, offset).time)
+}
+
+/// `n` with a comma between its thousands.
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (head, tail) = (grouped(n / 1000), n % 1000)
+    if tail < 10 { "$head,00$tail" } else if tail < 100 { "$head,0$tail" } else { "$head,$tail" }
+}
+
+priv fn label_font(look: Look) -> ui.Font { ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center) }
+
+/// How wide a button of these parts is for `label`.
+pub fn button_width<Msg>(mut v: ui.View<Msg>, label: str, look: Look) -> f32 { control_width(mut v, label, label_font(look)) }
+
+/// `text` on one line `width` wide. One that is longer is cut after a whole letter, as a person reads
+/// letters, and an ellipsis after it says so. A width below nothing is nothing.
+pub fn cut_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    let room = ui.nonneg_f32(width)
+    let font = v.lookup_style(style).font
+    let height = std.f32.ceil(font.effective_pt() * 1.35)
+    let end = fitting(mut v, text, font, room)
+    if end == text.len() {
+        v.text_box(key, text, .Fixed(room), .Fixed(height), style)
+        return
+    }
+    // A place too narrow for the ellipsis alone holds nothing: what would overrun it is not drawn.
+    if v.measure_text(ELLIPSIS, font) > room {
+        v.spacer(key, .Fixed(room), .Fixed(height))
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
+        let shown: view str = text[0..end]
+        v.text("cut", shown, style)
+        v.text("more", ELLIPSIS, style)
+    }
+}
+
+priv const ELLIPSIS: str = "…"
+
+/// Whether `text` is drawn whole on one line `width` wide, in the font of `style`.
+pub fn fits<Msg>(mut v: ui.View<Msg>, text: str, width: f32, style: ui.StyleId) -> bool {
+    let font = v.lookup_style(style).font
+    v.measure_text(text, font) <= ui.nonneg_f32(width)
+}
+
+/// How many bytes of `text` fit in `width` with an ellipsis after them: all of them when the whole fits. The
+/// widest start is found by halving, since text only grows wider with each letter, and each cut falls where
+/// one letter ends, never inside an accent or an emoji.
+priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    if v.measure_text(text, font) <= width { return text.len() }
+    let room = width - v.measure_text(ELLIPSIS, font)
+    // `low` bytes fit, and `high` do not.
+    let (low, high) = (0u64, text.len())
+    loop {
+        if high <= low { return low }
+        let half = ui.snap_utf8_cluster(text, 0, text.len(), low + (high - low) / 2)
+        // With no letter ending in the lower half, the one before `high` is tried.
+        let middle = if half > low { half } else { ui.snap_utf8_cluster(text, 0, text.len(), high - 1) }
+        if middle <= low { return low }
+        let shown: view str = text[0..middle]
+        if v.measure_text(shown, font) <= room { low = middle } else { high = middle }
+    }
+}
+
+/// One of a few views to show, as keys in one recess. The one numbered `on` stands out of it, and the one
+/// numbered `alert` carries a carmine dot.
+pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..names.len() {
+        let width = segment_width(mut v, names[i], alert == .Some(i), look)
+        if i == on { start = track; picked = width }
+        track += width
+    }
+    let style = ui.Style {
+        bg: .Some(ui.Color.clear()), radius, font: label_font(look)
+        color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
+    }
+    // The words of the alert stand left of its dot.
+    let pad = ui.Insets { right: SEGMENT_DOT }
+    let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
+    let (off, held) = (v.style(style), v.style(on_ink))
+    let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
+    v.stack(key, ui.Box { w: .Fixed(track), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, track, CONTROL_HEIGHT), radius, look)
+        plate_raised(mut v, ui.Rect.new(start + 2.0, 2.0, picked - 4.0, CONTROL_HEIGHT - 4.0), radius - 2.0, look)
+        v.row("names", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..names.len() {
+                let is_alert = alert == .Some(i)
+                let width = segment_width(mut v, names[i], is_alert, look)
+                v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+                    if is_alert { disc(mut v, width - 13.0, CONTROL_HEIGHT / 2.0, 3.0, look.palette.bad) }
+                    let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
+                    v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
+                    v.describe(if i == on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if is_alert { "damaged" } else { "" })
+                }
+            }
+        }
+    }
+}
+
+priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, is_alert: bool, look: Look) -> f32 {
+    button_width(mut v, name, look) + (if is_alert { SEGMENT_DOT } else { 0.0 })
+}
+
+/// How much wider a segment is for its dot.
+priv const SEGMENT_DOT: f32 = 14.0
+
+/// A button that is words alone until the pointer is on it, or a raised key while it is held.
+pub fn flat_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, move msg: Msg, look: Look) {
+    let width = button_width(mut v, label, look)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if held != .Off { plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(flat_style(held, look)), move msg)
+        match held {
+            .Off => {}
+            .On => v.describe(ui.SELECTABLE | ui.SELECTED, "")
+            .Open => v.describe(ui.EXPANDED, "")
+        }
+    }
+}
+
+/// The style of the words of `flat_button`, for a key drawn by hand.
+pub fn flat_style(held: Held, look: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(if held != .Off { film(look.palette.e3, look.palette.e4) } else { look.palette.e3 })
+        color: .Some(if held != .Off { look.palette.ink } else { look.palette.ink2 }), hover_color: .Some(look.palette.ink)
+        radius: ravine.theme.RADIUS_CONTROL, font: label_font(look)
+    }
+}
+
+/// The whole of the open stack as a row to pick, which lights under the pointer and stays lit while held.
+/// VoiceOver reads `label`, then `value`.
+pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, move msg: Msg, look: Look) {
+    v.button_box("pick", label, .Fill, .Fill, v.style(ui.Style {
+        bg: .Some(if held != .Off { look.palette.e2 } else { ui.Color.clear() }), hover_bg: .Some(look.palette.e2)
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+    }), move msg)
+    let flags = match held { .Off => ui.SELECTABLE, .On => ui.SELECTABLE | ui.SELECTED, .Open => ui.SELECTABLE | ui.EXPANDED }
+    v.describe(flags, value)
+}
+
+/// A line of text to type in, cut into its surface. `label` stands in it until something is typed, Return sends
+/// `enter` and Escape `escape`, each while the field has the keyboard.
+pub fn text_input<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        color: .Some(if value.is_empty() { look.palette.ink3 } else { look.palette.ink }), caret_ink: .Some(look.palette.ink)
+    })
+    v.stack(key, ui.Box { w: .Fixed(ui.nonneg_f32(width)), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, ui.nonneg_f32(width), CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
+        v.field("field", label, value, ui.FieldSpec { h: .Fill, style }) { move text => send(text) }
+        if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
+        if move escape is .Some(msg) { v.on_key(.Escape, ui.Mods {}, move msg) }
+    }
+}
+
+priv const CAPTION_HEIGHT: f32 = 14.0
+/// How tall the field of `field` is, under its caption.
+pub const FIELD_HEIGHT: f32 = 28.0
+
+/// A caption over a recessed field as wide as its column, which holds `value` and sends each change of it.
+@inline
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, send: |move str| -> Msg) {
+    let p = look.palette
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+        let recess = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+            border: .Some(p.line_on_e0), color: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        })
+        v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+    }
+}
+
+priv const CHECK_BOX: f32 = 16.0
+
+/// A box to tick beside its label, as wide as both. VoiceOver reads it as a switch.
+pub fn optical_check<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_on: bool, move msg: Msg, look: Look) {
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let width = CHECK_BOX + 8.0 + std.f32.ceil(v.measure_text(label, font)) + 2.0
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        let top = (CONTROL_HEIGHT - CHECK_BOX) / 2.0
+        plate_recess(mut v, ui.Rect.new(0.0, top, CHECK_BOX, CHECK_BOX), 4.0, look)
+        if is_on {
+            paint(mut v, ui.PaintRect { at: ui.Rect.new(3.0, top + 3.0, CHECK_BOX - 6.0, CHECK_BOX - 6.0), fill: look.palette.inv, radius: 2.0 })
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            pad: ui.Insets { left: CHECK_BOX + 8.0 }, bg: .Some(ui.Color.clear())
+            color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink), font
+        }), move msg)
+        v.describe_switch(is_on)
+    }
+}
+
+/// What hangs over the window at `at`, as tall as what `body` draws. A press beside it and Escape send
+/// `close`. It is mounted in a stack that fills the window, over everything else: `at` is in that stack's
+/// points. VoiceOver reads it as a dialog named `label`.
+@inline
+pub fn popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, at: ui.Rect, move close: Msg, look: Look, body: |mut ui.View<Msg>| -> ()) {
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) })
+    defer v.end(move over)
+    v.rect("beside", ui.Box.fill())
+    v.on_click(close.clone())
+    v.decorative()
+    let left = ui.nonneg_f32(at.x)
+    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top: ui.nonneg_f32(at.y) } })
+    defer v.end(move place)
+    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(ui.Style {
+        overlay: true, bg: .Some(look.palette.e2), radius: ravine.theme.RADIUS_POPOVER, pad: ui.Insets.all(6.0)
+        border_w: 1.0, border: .Some(look.palette.line2_on_e2)
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+    }) })
+    defer v.end(move card)
+    v.describe_dialog()
+    v.describe(ui.EXPANDED, label)
+    v.key(.Escape, ui.Mods {}, move close)
+    body(mut v)
+}
+
+/// How far the window steps back behind a card that floats over all of it.
+priv const SCRIM_DARK: f32 = 0.56
+priv const SCRIM_LIGHT: f32 = 0.3
+
+/// A card `width` wide in the middle of the window, over a scrim that takes every click meant for what is
+/// behind. A click on the scrim and Escape send `close`. VoiceOver reads it as a dialog named `title`.
+@inline
+pub fn floating<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, width: f32, look: Look, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let is_dark = look.appearance.is_dark()
+    let scrim = ui.Color.from_rgb(0x000000, if is_dark { SCRIM_DARK } else { SCRIM_LIGHT })
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(scrim) }) })
+    defer v.end(move over)
+    v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    v.on_click(close.clone())
+    v.decorative()
+    let middle: ui.Group = v.open_col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center })
+    defer v.end(move middle)
+    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(width), gap: 12.0, style: v.style(ui.Style {
+        overlay: true, pad: ui.Insets.all(16.0), radius: ravine.theme.RADIUS_POPOVER, bg: .Some(look.palette.e2)
+        border_w: 1.0, border: .Some(look.palette.line2_on_e2), shadow_blur: 24.0, shadow_dy: 8.0
+        shadow_alpha: if is_dark { POP_DARK } else { POP_LIGHT }
+    }) })
+    defer v.end(move card)
+    v.describe_dialog()
+    v.describe(0u8, title)
+    v.key(.Escape, ui.Mods {}, move close)
+    body(mut v)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowState {
+    Ready
+    /// It is on.
+    Picked
+    /// It cannot be undone.
+    Danger
+    Disabled
+}
+
+/// One line of a menu.
+pub fn menu_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: RowState, move msg: Msg, look: Look) {
+    let ink = match state { .Ready | .Picked => look.palette.ink, .Danger => look.palette.bad, .Disabled => look.palette.ink3 }
+    let style = v.style(ui.Style {
+        bg: .Some(if state == .Picked { look.palette.e3 } else { ui.Color.clear() })
+        hover_bg: .Some(if state == .Disabled { ui.Color.clear() } else { look.palette.e4 })
+        color: .Some(ink), radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 0.0)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    })
+    v.button_box(key, label, .Fill, .Fixed(CONTROL_HEIGHT), style, move msg)
+    match state {
+        .Ready | .Danger => {}
+        .Picked => v.describe(ui.SELECTABLE | ui.SELECTED, "")
+        .Disabled => v.describe(ui.DISABLED, "")
+    }
+}
+
+/// What the lines under it are about.
+pub fn menu_title<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    v.row(key, ui.Box { pad: ui.Insets.xy(8.0, 5.0) }) { mut v => small_caps_label(mut v, "text", text, look) }
+}
+
+/// The line between two groups of a menu.
+pub fn menu_rule<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
+    let line = v.style(ui.Style { bg: .Some(look.palette.line_on_e2) })
+    v.row(key, ui.Box { h: .Fixed(9.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+// A computer in words and marks
+
+/// How `computer` of `host` is drawn as an aperture, from the lines it recorded lately. A screen that reads
+/// no counts gives none: the aperture then says nothing of what the computer did.
+pub fn aperture_of(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, counts: ravine.presenter.StratumCounts) -> Aperture {
+    Aperture {
+        boundary: match computer.network_mode { .Open => .Open, .Limited => .Limited, .Closed => .Closed }
+        // Nobody sees the computers of a host that is not reached: what shows is the last state read.
+        lifecycle: if host.phase != .Live { .Unobserved } else {
+            match computer.state {
+                .Running => .Running
+                .Paused => .Paused
+                .Stopped => .Stopped
+                .NotObserved => .Unobserved
+                .SettingUp | .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring => .Changing
+            }
+        }
+        is_idle: counts.is_idle, has_gap: counts.has_gap || computer.has_gap == .Some(true)
+        is_waiting: computer.waiting_links > 0
+        counts: [counts.of_kind[0], counts.of_kind[1], counts.of_kind[2]]
+    }
+}
+
+/// A computer's state in the words of `ravine.copy`.
+pub fn state_word(computer: ravine.presenter.FleetComputer) -> str {
+    match computer.state {
+        .SettingUp => ravine.copy.STATE_WORDS_SETTING_UP
+        .Stopped => ravine.copy.STATE_WORDS_STOPPED
+        .Starting => ravine.copy.STATE_WORDS_STARTING
+        .Running => ravine.copy.STATE_WORDS_RUNNING
+        .Stopping => ravine.copy.STATE_WORDS_STOPPING
+        .Pausing => ravine.copy.PROGRESS_PAUSE
+        .Paused => match computer.pause_cause {
+            .Some(.DiskFull) => ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
+            .Some(.DiskFailed) => ravine.copy.STATE_WORDS_PAUSED_DISK_FAILED
+            .None => ravine.copy.STATE_WORDS_PAUSED
+        }
+        .Resuming => ravine.copy.PROGRESS_RESUME
+        .Dropping => ravine.copy.STATE_WORDS_DROPPING
+        .Restoring => ravine.copy.STATE_WORDS_RESTORING
+        .NotObserved => ravine.copy.STATE_WORDS_NOT_OBSERVED
+    }
+}
+
+/// A host's name as words: a server's own, and for the engine of this Mac the words for it.
+pub fn host_text<Msg>(mut v: ui.View<Msg>, key: str, host: ravine.presenter.FleetHost, style: ui.StyleId) {
+    if host.name is .Some(name) { v.text(key, name, style) } else { v.text(key, ravine.copy.ONBOARDING_THIS_MAC, style) }
 }

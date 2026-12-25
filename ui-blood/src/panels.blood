@@ -39,6 +39,10 @@ pub struct Detail { pub allows: Vec<str>, pub reads: Vec<str>, pub rules: u32 }
 @derive(Copy, Eq, Show)
 pub enum Servers { List, Adding, Detail(u32), Removing(u32) }
 
+/// What the words of a page of Servers were made for: they are made again only when it changes.
+@derive(Copy, Eq)
+priv struct Said { page: Servers, uninstalling: Option<u32> }
+
 /// What is typed and picked in the panels.
 pub struct Drafts {
     /// The row of Jump to that Return opens.
@@ -54,14 +58,20 @@ pub struct Drafts {
     pub folder: str = ""
     /// The extension looked at, by the `ui.key` of its id.
     pub inspected: Option<ui.Id> = .None
-    /// Import is open. Then what to copy from this Mac, where it lands in the computer's home, and what goes with it.
-    pub importing: bool = false
+    /// What Import copies from this Mac, where it lands in the computer's home, and what goes with it: nothing
+    /// that Git ignores and no env file until ticked, each time Import opens.
     pub source: str = ""
     pub dest: str = ""
     pub include_ignored: bool = false
     pub include_env: bool = false
     pub https_remotes: bool = false
+    /// What the page of Servers shown says of its server, in the words of `ravine.copy`.
+    priv says: str = ""
+    priv said: Said = Said { page: .List, uninstalling: .None }
 }
+
+/// Nothing typed and nothing picked.
+pub fn Drafts.new() -> Drafts { Drafts {} }
 
 /// What the panels read, none of it their own. `jump` holds what matches the search, best first.
 pub struct PanelsData {
@@ -123,12 +133,11 @@ pub enum Event {
     Recipe(u64)
     Show(Servers)
     Inspect(Option<ui.Id>)
-    Importing(bool)
     /// Stop following a server: Ravine and its computers stay on it.
     Unfollow(u32)
     Local(Local)
     /// `ask`, in the history `pin` was drawn in.
-    Ask { pin: ravine.chrome.Pin, ask: Ask }
+    Ask { pin: ravine.state.Pin, ask: Ask }
 }
 
 /// What `e` asks of the window's state, read from the `data` it was drawn from: nothing for a change of a
@@ -148,9 +157,14 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
             let host = if ask == .Setup { d.server } else { data.host }
             let .Some(call) = ask.call(data) else { return [] }
             let .Some(action) = pin.action(s, host, .Call(move call)) else { return [] }
-            if ask == .Setup { [.Act(action), .Toggle(.NewComputer)] } else { [.Act(action)] }
+            match ask {
+                .Setup => [.Act(action), .Toggle(.NewComputer)]
+                // The panel closes only when it is the one open: a message never opens it again.
+                .ImportFiles => if s.overlay == .Some(.Import) { [.Act(action), .Toggle(.Import)] } else { [.Act(action)] }
+                .Install(_) | .Enable(_) | .Disable(_) | .Remove(_) => [.Act(action)]
+            }
         }
-        .Text { .. } | .Tick(_) | .Cursor(_) | .Server(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Importing(_) | .Local(_) => []
+        .Text { .. } | .Tick(_) | .Cursor(_) | .Server(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
     }
 }
 
@@ -168,14 +182,21 @@ priv fn Ask.call(ask: Ask, data: PanelsData) -> Option<ravine.presenter.Call> {
             let setup = ravine.presenter.Setup { name: d.name.trim(), network_mode: data.recipes[d.recipe].mode }
             .Some(.Computers(.Setup(move setup)))
         }
-        .Remove(id) => .Some(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: entry(data, id)?.id.clone() })))
+        .Remove(id) => {
+            let found = entry(data, id)?
+            if data.actions.under_way.any({ a => a.key.what == .Extension && a.key.name == found.id }) { return .None }
+            .Some(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: found.id.clone() })))
+        }
         .Install(id) | .Enable(id) => {
             let (found, computer) = (entry(data, id)?, data.computer?)
+            if is_changing(data, found.id) { return .None }
             let install = ravine.presenter.ExtensionInstall { computer, id: found.id.clone(), shown_digest: found.digest.clone() }
             .Some(.Extensions(if ask is .Install(_) { .Install(move install) } else { .Enable(move install) }))
         }
         .Disable(id) => {
-            let off = ravine.presenter.ExtensionOn { computer: data.computer?, id: entry(data, id)?.id.clone() }
+            let found = entry(data, id)?
+            if is_changing(data, found.id) { return .None }
+            let off = ravine.presenter.ExtensionOn { computer: data.computer?, id: found.id.clone() }
             .Some(.Extensions(.Disable(move off)))
         }
         .ImportFiles => {
@@ -189,9 +210,15 @@ priv fn Ask.call(ask: Ask, data: PanelsData) -> Option<ravine.presenter.Call> {
     }
 }
 
-/// Takes a change of what is typed or picked, and empties a form whose request was sent. Call it after
-/// `Event.msgs`, which reads the drafts as they were drawn.
-pub fn Drafts.apply(mut d: Drafts, move e: Event) {
+/// Whether an action on the extension `id` is under way on the computer shown, or on the extension itself.
+priv fn is_changing(data: PanelsData, id: str) -> bool {
+    data.actions.under_way.any { a => (a.key.what == .ExtensionOn || a.key.what == .Extension) && a.key.name == id }
+}
+
+/// Takes a change of what is typed or picked, and empties a form whose request was `sent`: one that asked
+/// nothing keeps what was typed in it. Call it after `Event.msgs`, which reads the drafts as they were drawn,
+/// with whether that gave any message, then `settle`.
+pub fn Drafts.apply(mut d: Drafts, move e: Event, sent: bool) {
     match move e {
         .Text { field, text } => match field {
             .Name => d.name = text
@@ -211,12 +238,44 @@ pub fn Drafts.apply(mut d: Drafts, move e: Event) {
         .Show(page) => d.servers = page
         .Unfollow(_) => d.servers = .List
         .Inspect(id) => d.inspected = id
-        .Importing(open) => d.importing = open
-        .Ask { ask: .Setup, .. } => d.name = ""
-        .Ask { ask: .ImportFiles, .. } => d = Drafts { importing: false, source: "", dest: "", ..move d }
-        .Ask { ask: .Remove(_), .. } => d.inspected = .None
+        .Ask { ask: .Setup, .. } => if sent { d.name = "" }
+        .Ask { ask: .ImportFiles, .. } => if sent { d = Drafts { source: "", dest: "", ..move d } }
+        .Ask { ask: .Remove(_), .. } => if sent { d.inspected = .None }
         .Ask { .. } | .State(_) | .Local(_) => {}
     }
+}
+
+/// Keeps the drafts true to the window: call it once the state took what an event asked, and whenever the
+/// fleet was read again, with the server Ravine is being uninstalled from. Import opens with nothing ticked
+/// that sends more than the person chose, the page of a server that is gone is the list, and what a page says
+/// of its server is put in words once, not in each frame.
+pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.presenter.Fleet, uninstalling: Option<u32>) {
+    if s.overlay != .Some(.Import) {
+        d.include_ignored = false
+        d.include_env = false
+    }
+    let shown: Option<u32> = match d.servers {
+        .Detail(index) | .Removing(index) => .Some(index)
+        .List | .Adding => .None
+    }
+    if shown is .Some(index) && server_name(fleet, index) is .None && uninstalling != .Some(index) { d.servers = .List }
+    let said = Said { page: d.servers, uninstalling }
+    if said == d.said { return }
+    d.said = said
+    d.says = match d.servers {
+        .Removing(index) | .Detail(index) => {
+            let host = server_name(fleet, index) ?? ""
+            let copy = if uninstalling == .Some(index) { ravine.copy.ONBOARDING_UNINSTALLING } else { ravine.copy.ONBOARDING_REMOVE_HOST_WHY }
+            std.text.replace(copy, "{host}", host)
+        }
+        .List | .Adding => ""
+    }
+}
+
+/// The name of the server numbered `index`, when the window follows one.
+priv fn server_name(fleet: ravine.presenter.Fleet, index: u32) -> Option<view str> {
+    for host in fleet.hosts { if host.index == index { if host.name is .Some(name) { return .Some(name) } } }
+    .None
 }
 
 /// Why files cannot land at `dest` in a computer's home, in the words of `ravine.copy`. Empty when they can.
@@ -233,78 +292,58 @@ pub fn dest_problem(dest: str) -> str {
 
 // The card
 
-/// The shadow under a card, and how far the window behind it steps back.
-priv const POP_DARK: f32 = 0.5
-priv const POP_LIGHT: f32 = 0.2
-priv const SCRIM_DARK: f32 = 0.56
-priv const SCRIM_LIGHT: f32 = 0.3
-
-/// A card `width` wide in the middle of the window, over a scrim that takes every click meant for what is
-/// behind. A click on the scrim and Escape send `close`.
-@inline
-pub fn floating<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, width: f32, look: ravine.parts.Look, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
-    let is_dark = look.appearance.is_dark()
-    let scrim = ui.Color.from_rgb(0x000000, if is_dark { SCRIM_DARK } else { SCRIM_LIGHT })
-    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(scrim) }) })
-    defer v.end(move over)
-    v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
-    v.on_click(close.clone())
-    v.decorative()
-    let middle: ui.Group = v.open_col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center })
-    defer v.end(move middle)
-    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(width), gap: 12.0, style: v.style(ui.Style {
-        overlay: true, pad: ui.Insets.all(16.0), radius: ravine.theme.RADIUS_POPOVER, bg: .Some(look.palette.e2)
-        border_w: 1.0, border: .Some(look.palette.line2_on_e2), shadow_blur: 24.0, shadow_dy: 8.0
-        shadow_alpha: if is_dark { POP_DARK } else { POP_LIGHT }
-    }) })
-    defer v.end(move card)
-    v.describe_dialog()
-    v.key(.Escape, ui.Mods {}, move close)
-    body(mut v)
-}
-
 priv const WIDTH: f32 = 480.0
 /// What a card has across inside its margins.
 priv const INNER: f32 = WIDTH - 32.0
 priv const ROW: f32 = 32.0
 priv const LIST: f32 = 320.0
 
-/// The panel the window's state says is open, and Import while `Drafts.importing` over a window with none.
-/// Escape and a click beside the card close it, except Servers while Ravine is uninstalled from one.
+/// The panel the window's state says is open. Escape and a click beside the card close it, except Servers
+/// while Ravine is uninstalled from a server: the state holds it open whatever asks to close it.
 pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     match s.overlay {
-        .Some(.JumpTo) => floating(mut v, "jump", WIDTH, look, send(.State(.Escape))) { mut v => draw_jump(mut v, s, data, look, send) }
-        .Some(.Switcher) => floating(mut v, "switcher", WIDTH, look, send(.State(.Escape))) { mut v => draw_switcher(mut v, s, data, look, send) }
-        .Some(.NewComputer) => floating(mut v, "new", WIDTH, look, send(.State(.Escape))) { mut v => draw_new(mut v, s, data, look, send) }
-        .Some(.Servers) => {
-            // A message that changes nothing takes the click and the key while the panel is held.
-            let close: ravine.state.Msg = if data.uninstalling is .Some(_) { .Popover(.None) } else { .Escape }
-            floating(mut v, "servers", WIDTH, look, send(.State(move close))) { mut v => draw_servers(mut v, data, look, send) }
-        }
-        .Some(.Extensions) => floating(mut v, "extensions", WIDTH, look, send(.State(.Escape))) { mut v => draw_extensions(mut v, s, data, look, send) }
-        .Some(.QuitConfirm) => {}
-        .None => if data.drafts.importing {
-            floating(mut v, "import", WIDTH, look, send(.Importing(false))) { mut v => draw_import(mut v, s, data, look, send) }
-        }
+        .Some(.JumpTo) => ravine.parts.floating(mut v, "jump", "Jump to", WIDTH, look, send(.State(.Escape))) { mut v => draw_jump(mut v, s, data, look, send) }
+        .Some(.Switcher) => ravine.parts.floating(mut v, "switcher", "Computers", WIDTH, look, send(.State(.Escape))) { mut v => draw_switcher(mut v, s, data, look, send) }
+        .Some(.NewComputer) => ravine.parts.floating(mut v, "new", "New computer", WIDTH, look, send(.State(.Escape))) { mut v => draw_new(mut v, s, data, look, send) }
+        .Some(.Servers) => ravine.parts.floating(mut v, "servers", ravine.copy.ONBOARDING_HOSTS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_servers(mut v, data, look, send) }
+        .Some(.Extensions) => ravine.parts.floating(mut v, "extensions", ravine.copy.EXTENSIONS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_extensions(mut v, s, data, look, send) }
+        .Some(.Import) => ravine.parts.floating(mut v, "import", ravine.copy.IMPORTS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_import(mut v, s, data, look, send) }
+        .Some(.QuitConfirm) | .None => {}
     }
 }
 
 priv fn title<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) {
-    v.text("title", text, ravine.chrome.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_TITLE, look.label_face))
+    v.text("title", text, ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_TITLE, look.label_face))
 }
 
-/// A row of a list that is pressed whole. The one `is_picked` stands on a lighter surface.
-priv fn item<Msg>(mut v: ui.View<Msg>, is_picked: bool, look: ravine.parts.Look) -> ui.Box {
+/// The styles of the rows of a list that are pressed whole, made once for all of them: the one picked stands
+/// on a lighter surface. The words of a row are drawn over it, and VoiceOver reads its name.
+@derive(Copy)
+priv struct Items { plain: ui.StyleId, picked: ui.StyleId }
+
+priv fn items_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Items {
     let p = look.palette
-    ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center, style: v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(if is_picked { p.e4 } else { p.e2 })
-        hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
-    }) }
+    let plain = ui.Style {
+        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
+        font: ravine.parts.unseen_font()
+    }
+    Items { plain: v.style(plain), picked: v.style(ui.Style { bg: .Some(p.e4), ..plain }) }
+}
+
+/// A row of a list: `label` names it, and a press anywhere on it sends `msg`. `words` draws what it shows.
+@inline
+priv fn item<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, label: str, is_picked: bool, items: Items, move msg: Msg, words: |mut ui.View<Msg>| -> ()) {
+    v.stack_at(name, ix, ui.Box { h: .Fixed(ROW) }) { mut v =>
+        v.button_box("pick", label, .Fill, .Fill, if is_picked { items.picked } else { items.plain }, move msg)
+        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            words(mut v)
+        }
+    }
 }
 
 priv fn keys() -> ui.Box { ui.Box { gap: 8.0, justify: .End } }
-
-priv fn tone(is_picked: bool) -> ravine.parts.ButtonTone { if is_picked { .Primary } else { .Raised } }
 
 priv fn key_state(is_ready: bool) -> ravine.parts.ButtonState { if is_ready { .Ready } else { .Disabled } }
 
@@ -314,17 +353,17 @@ priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsD
     let p = look.palette
     let last = data.jump.len().saturating_sub(1)
     let cursor = std.num.min(data.drafts.cursor, last)
-    ravine.dock.field(mut v, "search", "Jump to", s.search, look) { move text => send(.State(.Search(text))) }
+    ravine.parts.field(mut v, "search", "Jump to", s.search, look) { move text => send(.State(.Search(text))) }
     v.key(.Down, ui.Mods {}, send(.Cursor(std.num.min(cursor + 1, last))))
     v.key(.Up, ui.Mods {}, send(.Cursor(cursor.saturating_sub(1))))
     v.key(.Enter, ui.Mods {}, send(.Go(cursor)))
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     if data.jump.is_empty() { v.text("none", "Nothing matches", quiet) }
     v.scroll("items", ui.Box { max_h: LIST }) { mut v =>
-        let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let items = items_of(mut v, look)
         for i in 0..data.jump.len() {
-            v.row_ix(i, item(mut v, i == cursor, look)) { mut v =>
-                v.on_click(send(.Go(i)))
+            item(mut v, "item", i, data.jump[i].title, i == cursor, items, send(.Go(i))) { mut v =>
                 v.text("title", data.jump[i].title, name)
                 v.text_box("detail", data.jump[i].detail, .Fill, .Hug, quiet)
             }
@@ -337,17 +376,17 @@ priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pan
     let p = look.palette
     title(mut v, "Computers", look)
     v.scroll("list", ui.Box { max_h: LIST }) { mut v =>
-        let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
-        let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        let items = items_of(mut v, look)
         for host in data.fleet.hosts {
             if !host.is_followed { continue }
             for c in host.computers {
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-                v.row_at("computer", (host.index.to_u64() << 32) | c.id, item(mut v, s.place == place, look)) { mut v =>
-                    v.on_click(send(.State(.Open(place))))
-                    ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.chrome.aperture_of(c), look)
+                item(mut v, "computer", (host.index.to_u64() << 32) | c.id, c.name, s.place == place, items, send(.State(.Open(place)))) { mut v =>
+                    ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
                     v.text("name", c.name, name)
-                    v.text_box("state", ravine.chrome.state_word(c), .Fill, .Hug, quiet)
+                    v.text_box("state", ravine.parts.state_word(c), .Fill, .Hug, quiet)
                 }
             }
         }
@@ -359,23 +398,23 @@ priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pan
 
 priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     title(mut v, "New computer", look)
-    ravine.dock.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look) { move text => send(.Text { field: .Name, text }) }
+    ravine.parts.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look) { move text => send(.Text { field: .Name, text }) }
     ravine.parts.small_caps_label(mut v, "on", "Server", look)
     v.row("servers", ui.Box { gap: 6.0 }) { mut v =>
         for host in data.fleet.hosts {
             if !host.is_followed { continue }
-            let label = if host.name is .Some(name) { name } else { ravine.copy.ONBOARDING_THIS_MAC }
+            let label: view str = if host.name is .Some(name) { name } else { ravine.copy.ONBOARDING_THIS_MAC }
             v.row_ix(host.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
-                ravine.parts.optical_button(mut v, "pick", label, tone(data.drafts.server == host.index), .Ready, send(.Server(host.index)), look)
+                ravine.parts.optical_choice(mut v, "pick", label, data.drafts.server == host.index, .Ready, send(.Server(host.index)), look)
             }
         }
     }
     ravine.parts.small_caps_label(mut v, "as", "Recipe", look)
     for i in 0..data.recipes.len() {
         v.row_at("recipe", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            ravine.parts.optical_button(mut v, "pick", data.recipes[i].name, tone(data.drafts.recipe == i), .Ready, send(.Recipe(i)), look)
+            ravine.parts.optical_choice(mut v, "pick", data.recipes[i].name, data.drafts.recipe == i, .Ready, send(.Recipe(i)), look)
             v.text_box("says", data.recipes[i].says, .Fill, .Hug, quiet)
         }
     }
@@ -390,30 +429,35 @@ priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsDa
     }
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
-        let create = Event.Ask { pin: ravine.chrome.Pin.of(s, data.drafts.server), ask: .Setup }
-        ravine.parts.optical_button(mut v, "create", "Create", .Primary, key_state(!data.drafts.name.is_empty()), send(move create), look)
+        let create = Event.Ask { pin: ravine.state.Pin.of(s, data.drafts.server), ask: .Setup }
+        ravine.parts.optical_button(mut v, "create", "Create", .Primary, key_state(!data.drafts.name.trim().is_empty()), send(move create), look)
     }
 }
 
 /// A link of this Mac and the key that makes or removes it. A file in the way is said, and left alone.
 priv fn link_row<Msg>(mut v: ui.View<Msg>, key: str, name: str, link: Link, look: ravine.parts.Look, move msg: Msg) {
     v.row(key, ui.Box { h: .Fixed(ROW), gap: 8.0, align: .Center }) { mut v =>
-        v.text("name", name, ravine.chrome.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.text_face))
+        v.text("name", name, ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.text_face))
         let (says, does) = match link {
             .Off => (ravine.copy.ONBOARDING_SSH_ABSENT, "Turn on")
             .On => (ravine.copy.ONBOARDING_SSH_ENABLED, ravine.copy.ONBOARDING_SSH_TURN_OFF)
             .Blocked => ("A file of yours is in the way", "")
         }
-        v.text_box("says", says, .Fill, .Hug, ravine.chrome.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
+        v.text_box("says", says, .Fill, .Hug, ravine.parts.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
         if !does.is_empty() { ravine.parts.optical_button(mut v, "key", does, .Raised, .Ready, move msg, look) }
     }
 }
 
 priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
-    match data.drafts.servers {
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+    // The page of a server the window no longer follows is the list: a card is never left with nothing on it.
+    let page: Servers = match data.drafts.servers {
+        .Detail(index) | .Removing(index) => if server_name(data.fleet, index) is .Some(_) { data.drafts.servers } else { .List }
+        .List | .Adding => data.drafts.servers
+    }
+    match page {
         .List => {
             title(mut v, ravine.copy.ONBOARDING_HOSTS_TITLE, look)
             ravine.parts.small_caps_label(mut v, "mac", ravine.copy.ONBOARDING_THIS_MAC, look)
@@ -421,11 +465,11 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
             link_row(mut v, "cli", ravine.copy.ONBOARDING_CLI_TITLE, data.cli, look, send(.Local(.Cli(data.cli == .Off))))
             ravine.parts.small_caps_label(mut v, "over", "Over SSH", look)
             let listed: u64 = 0
+            let items = items_of(mut v, look)
             for host in data.fleet.hosts {
                 let .Some(server) = host.name else { continue }
                 listed += 1
-                v.row_at("server", host.index.to_u64(), item(mut v, false, look)) { mut v =>
-                    v.on_click(send(.Show(.Detail(host.index))))
+                item(mut v, "server", host.index.to_u64(), server, false, items, send(.Show(.Detail(host.index)))) { mut v =>
                     v.text_box("name", server, .Fill, .Hug, name)
                     if host.phase != .Live { ravine.parts.optical_badge(mut v, "phase", "offline", .Quiet, look) }
                 }
@@ -444,18 +488,20 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
                 .Installing => ravine.copy.ONBOARDING_STEP_INSTALL
             }
             ravine.parts.small_caps_label(mut v, "step", step, look)
-            ravine.dock.field(mut v, "target", ravine.copy.ONBOARDING_TARGET_FIELD, data.drafts.target, look) { move text => send(.Text { field: .Target, text }) }
-            ravine.dock.field(mut v, "label", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.label, look) { move text => send(.Text { field: .Label, text }) }
-            ravine.dock.field(mut v, "folder", ravine.copy.ONBOARDING_DATA_FOLDER_FIELD, data.drafts.folder, look) { move text => send(.Text { field: .Folder, text }) }
+            ravine.parts.field(mut v, "target", ravine.copy.ONBOARDING_TARGET_FIELD, data.drafts.target, look) { move text => send(.Text { field: .Target, text }) }
+            ravine.parts.field(mut v, "label", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.label, look) { move text => send(.Text { field: .Label, text }) }
+            ravine.parts.field(mut v, "folder", ravine.copy.ONBOARDING_DATA_FOLDER_FIELD, data.drafts.folder, look) { move text => send(.Text { field: .Folder, text }) }
             if data.add_says.is_empty() {
                 v.text_box("says", ravine.copy.ONBOARDING_CHECK_CHANGES_NOTHING, .Fill, .Hug, quiet)
             } else {
                 v.text_box("says", data.add_says, .Fill, .Hug, quiet)
             }
             v.row("keys", keys()) { mut v =>
-                ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.Show(.List)), look)
+                // A check or an install that is under way is not walked away from: its end has a page to say it on.
+                let is_working = data.adding is .Checking | .Installing
+                ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, key_state(!is_working), send(.Show(.List)), look)
                 match data.adding {
-                    .Idle | .Failed => ravine.parts.optical_button(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, key_state(!data.drafts.target.is_empty()), send(.Local(.CheckServer)), look)
+                    .Idle | .Failed => ravine.parts.optical_button(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, key_state(!data.drafts.target.trim().is_empty()), send(.Local(.CheckServer)), look)
                     .Checking => ravine.parts.optical_button(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Raised, .InFlight, send(.Local(.CheckServer)), look)
                     .Checked => ravine.parts.optical_button(mut v, "next", ravine.copy.ONBOARDING_INSTALL_AND_ADD, .Primary, .Ready, send(.Local(.AddServer)), look)
                     .Installing => ravine.parts.optical_button(mut v, "next", ravine.copy.ONBOARDING_INSTALL_AND_ADD, .Raised, .InFlight, send(.Local(.AddServer)), look)
@@ -473,9 +519,9 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
                     if host.engine_version is .Some(version) { v.text("version", "engine $version", quiet) }
                 }
                 if data.uninstalling == .Some(index) {
-                    v.text_box("busy", "Uninstalling Ravine there. This panel stays until it ends.", .Fill, .Hug, quiet)
+                    v.text_box("busy", data.drafts.says, .Fill, .Hug, quiet)
                 } else if data.drafts.servers is .Removing(_) {
-                    v.text_box("why", "Removing leaves Ravine and its computers on the server. Uninstalling also removes its programs and service, and keeps the data.", .Fill, .Hug, quiet)
+                    v.text_box("why", data.drafts.says, .Fill, .Hug, quiet)
                     v.row("keys", keys()) { mut v =>
                         ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.Show(.Detail(index))), look)
                         ravine.parts.optical_button(mut v, "remove", ravine.copy.ONBOARDING_REMOVE_FROM_MAC, .Raised, .Ready, send(.Unfollow(index)), look)
@@ -498,10 +544,11 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
 /// that was read and there is a computer to change.
 priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, found: Entry, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
-    let mono = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
-    let (pin, id) = (ravine.chrome.Pin.of(s, data.host), ui.key(found.id))
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+    let mono = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let (pin, id) = (ravine.state.Pin.of(s, data.host), ui.key(found.id))
+    let is_busy = is_changing(data, found.id)
     title(mut v, found.name, look)
     v.row("origin", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         let from = if found.is_imported { ravine.copy.EXTENSIONS_IMPORTED_ORIGIN } else { ravine.copy.EXTENSIONS_SHIPPED }
@@ -521,7 +568,7 @@ priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pa
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "back", ravine.copy.EXTENSIONS_OPEN_ALL, .Raised, .Ready, send(.Inspect(.None)), look)
         if found.is_imported {
-            ravine.parts.optical_button(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, .Danger, .Ready, send(.Ask { pin, ask: .Remove(id) }), look)
+            ravine.parts.optical_button(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, if is_busy { .Raised } else { .Danger }, key_state(!is_busy), send(.Ask { pin, ask: .Remove(id) }), look)
         }
         let (does, ask): (str, Ask) = match found.on {
             .None => (ravine.copy.EXTENSIONS_INSTALL, .Install(id))
@@ -529,14 +576,15 @@ priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pa
             .Some(false) => (ravine.copy.EXTENSIONS_ENABLE, .Enable(id))
         }
         let is_ready = data.computer is .Some(_) && data.detail is .Some(_)
-        ravine.parts.optical_button(mut v, "change", does, .Primary, key_state(is_ready), send(.Ask { pin, ask }), look)
+        let state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(is_ready) }
+        ravine.parts.optical_button(mut v, "change", does, if is_busy { .Raised } else { .Primary }, state, send(.Ask { pin, ask }), look)
     }
 }
 
 priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let name = ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
     if data.drafts.inspected is .Some(id) {
         if entry(data, id) is .Some(found) {
             draw_extension(mut v, s, data, found, look, send)
@@ -550,10 +598,10 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: P
     }
     if data.catalog.is_empty() { v.text("none", ravine.copy.EXTENSIONS_EMPTY, quiet) }
     v.scroll("list", ui.Box { max_h: LIST }) { mut v =>
+        let items = items_of(mut v, look)
         for i in 0..data.catalog.len() {
             let e = data.catalog[i]
-            v.row_ix(i, item(mut v, false, look)) { mut v =>
-                v.on_click(send(.Inspect(.Some(ui.key(e.id)))))
+            item(mut v, "extension", i, e.name, false, items, send(.Inspect(.Some(ui.key(e.id))))) { mut v =>
                 v.text("name", e.name, name)
                 let state = match e.on {
                     .None => ravine.copy.EXTENSIONS_NOT_INSTALLED
@@ -569,7 +617,7 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: P
 
 priv fn draw_import<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let quiet = ravine.chrome.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let d = data.drafts
     let (source_is_set, ignored, env, https) = (!d.source.is_empty(), d.include_ignored, d.include_env, d.https_remotes)
     let problem = dest_problem(d.dest)
@@ -577,19 +625,19 @@ priv fn draw_import<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Panel
     v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text("caption", ravine.copy.IMPORTS_FROM, quiet)
         let source = if source_is_set { data.drafts.source } else { ravine.copy.IMPORTS_CHOOSE_WHY }
-        v.text_box("source", source, .Fill, .Hug, ravine.chrome.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+        v.text_box("source", source, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
         let choose = if source_is_set { ravine.copy.IMPORTS_CHANGE } else { ravine.copy.IMPORTS_CHOOSE }
         ravine.parts.optical_button(mut v, "choose", choose, .Raised, .Ready, send(.Local(.ChooseSource)), look)
     }
-    ravine.dock.field(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, look) { move text => send(.Text { field: .Dest, text }) }
+    ravine.parts.field(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, look) { move text => send(.Text { field: .Dest, text }) }
     v.text_box("problem", problem, .Fill, .Hug, quiet)
     ravine.parts.optical_toggle(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, "", INNER, ravine.parts.Setting { done: ignored, sent: ignored }, send(.Tick(.IncludeIgnored)), look)
     ravine.parts.optical_toggle(mut v, "env", ravine.copy.IMPORTS_ENV, "", INNER, ravine.parts.Setting { done: env, sent: env }, send(.Tick(.IncludeEnv)), look)
     ravine.parts.optical_toggle(mut v, "https", ravine.copy.IMPORTS_HTTPS, "", INNER, ravine.parts.Setting { done: https, sent: https }, send(.Tick(.HttpsRemotes)), look)
     v.row("keys", keys()) { mut v =>
-        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.Importing(false)), look)
+        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
         let is_ready = source_is_set && problem.is_empty() && data.computer is .Some(_)
-        let submit = Event.Ask { pin: ravine.chrome.Pin.of(s, data.host), ask: .ImportFiles }
+        let submit = Event.Ask { pin: ravine.state.Pin.of(s, data.host), ask: .ImportFiles }
         ravine.parts.optical_button(mut v, "import", ravine.copy.IMPORTS_SUBMIT, .Primary, key_state(is_ready), send(move submit), look)
     }
 }

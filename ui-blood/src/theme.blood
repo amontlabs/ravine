@@ -169,9 +169,6 @@ pub fn Appearance.palette(a: Appearance) -> Palette {
     }
 }
 
-/// The palette of the dark appearance, or of the light one.
-pub fn palette(dark: bool) -> Palette { if dark { DARK } else { LIGHT } }
-
 /// `base` with stronger lines, drawn in `line`, and secondary text and amber further from its surfaces.
 priv fn high_contrast(move base: Palette, line: u32, ink2: u32, amber: u32) -> Palette {
     let tint = ui.Color.from_rgb(line, 1.0)

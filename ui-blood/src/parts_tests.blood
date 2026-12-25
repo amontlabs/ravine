@@ -48,7 +48,7 @@ priv const PARTICLES: [ravine.parts.Particle; 8] = [
     ravine.parts.Particle { seq: 12, kind: .Tool, u: -0.4, v: 0.0 },
     ravine.parts.Particle { seq: 13, kind: .File, u: 0.2, v: 0.54 },
     ravine.parts.Particle { seq: 14, kind: .Host, u: 0.62, v: 0.1 },
-    ravine.parts.Particle { seq: 15, kind: .Refused, u: 0.34, v: -0.2 },
+    ravine.parts.Particle { seq: 15, kind: .Denied, u: 0.34, v: -0.2 },
     ravine.parts.Particle { seq: 16, kind: .Report, u: -0.1, v: -0.22 },
     ravine.parts.Particle { seq: 17, kind: .Gap, u: -0.3, v: 0.3 },
     ravine.parts.Particle { seq: 18, kind: .Unreadable, u: 0.05, v: 0.3 },
@@ -406,13 +406,15 @@ test "VoiceOver reads a switch as the engine holds it, and what is under way" {
     let page = Page { reads: ravine.parts.Setting { done: true, sent: false }, ..Page.new(.Dark, false) }
     let w = open(page)
     let .Some(node) = w.a11y.node(id("reads", "action")) else { assert false; return }
-    assert node.role is .Switch
+    // What is under way is the value of a dimmed button: a switch's own value is only on or off.
+    assert !(node.role is .Switch)
     assert (node.flags & ui.CHECKED) != 0
     assert (node.flags & ui.DISABLED) != 0
-    assert spoken(w, id("reads", "action")).0 == "Read traffic, Turning reading on"
-    assert node.label_len.to_u64() == "Read traffic, Turning reading on".len()
+    assert spoken(w, id("reads", "action")) == ("Read traffic", "Turning reading on")
     page.reads.sent = true
     show(mut w, page)
+    let .Some(rest) = w.a11y.node(id("reads", "action")) else { assert false; return }
+    assert rest.role is .Switch && (rest.flags & ui.CHECKED) != 0 && (rest.flags & ui.DISABLED) == 0
     assert spoken(w, id("reads", "action")).0 == "Read traffic"
 }
 
@@ -652,6 +654,15 @@ test "each column of a ridge is one quad that carries the heights of its two edg
     assert quads[0].radius == 0.0 && quads[0].border_w == 14.0
     assert quads[1].radius == 14.0 && quads[1].border_w == 28.0
     assert quads[0].at.right() == quads[1].at.x
+    // The shader blends the ink over the color the lane stands on, in sRGB as the flat ridge is blended: that
+    // color travels as the border's, and is never the ink itself.
+    let p = page.look.palette
+    for quad in quads { assert quad.border_color == p.e1 && quad.fill == ui.Color.over_srgb(p.e1, p.ink2, 0.94) && quad.fill != quad.border_color }
+    // A lane under the pointer stands on another color, and its ridge is blended over that one.
+    page.place = .Some(ravine.parts.Place { lane: 0, at: 0.5 })
+    let lit = [m for m in marks(open(page), ui.key("page").child("overview")) if m.material == 3]
+    assert lit.len() == 2 && lit[0].border_color == p.e2 && lit[0].fill == ui.Color.over_srgb(p.e2, p.ink2, 0.94)
+    page.place = .None
 
     page.look.materials = false
     let flat = [m for m in marks(open(page), ui.key("page").child("overview")) if m.material != 0]
@@ -976,4 +987,220 @@ test "every word can be read in every appearance" {
             assert ratio >= 4.5 || "$appearance $i $ratio" == ""
         }
     }
+}
+
+// The controls that more than one screen draws
+
+@derive(Copy, Eq)
+priv enum KitMsg { Close, Tick, Pick(u64), Typed, Enter, Escape }
+
+priv struct Kit {
+    appearance: ravine.theme.Appearance = .Dark
+    menu: bool = false
+    panel: bool = false
+    ticked: bool = false
+    picked: u64 = 1
+    text: str = ""
+    heard: Vec<KitMsg> = []
+}
+
+priv const CHOICES: [str; 3] = ["Dark", "Light", "System"]
+
+priv fn draw_kit(kit: Kit, mut v: ui.View<KitMsg>) {
+    let look = ravine.parts.Look.of(kit.appearance)
+    v.stack("room", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+            ravine.parts.optical_check(mut v, "check", "Remember my choice", kit.ticked, .Tick, look)
+            v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..CHOICES.len() { ravine.parts.optical_choice(mut v, CHOICES[i], CHOICES[i], kit.picked == i, .Ready, .Pick(i), look) }
+            }
+            ravine.parts.optical_key(mut v, "jump", "⌘K", "Jump to", .Pick(9), look)
+            ravine.parts.text_input(mut v, "name", "Name", kit.text, 200.0, .Some(.Enter), .Some(.Escape), look) { move _text => KitMsg.Typed }
+            ravine.parts.field(mut v, "host", "Allow host", kit.text, look) { move _text => KitMsg.Typed }
+            ravine.parts.optical_toggle(mut v, "outside", "Claude Code", "", 300.0, ravine.parts.Setting { done: true, sent: true, is_outside: true }, .Tick, look)
+            ravine.parts.optical_toggle(mut v, "own", "Read traffic", "", 300.0, ravine.parts.Setting { done: true, sent: true }, .Tick, look)
+            ravine.parts.flat_button(mut v, "filters", "Filters", if kit.menu { .Open } else { .Off }, .Pick(8), look)
+        }
+        if kit.menu {
+            ravine.parts.popover(mut v, "menu", "Filter History", ui.Rect.new(40.0, 60.0, 200.0, 0.0), .Close, look) { mut v =>
+                ravine.parts.menu_row(mut v, "clear", "Clear filters", .Ready, .Pick(7), look)
+                ravine.parts.menu_row(mut v, "fork", "Fork", .Picked, .Pick(6), look)
+            }
+        }
+        if kit.panel {
+            ravine.parts.floating(mut v, "panel", "Servers", 300.0, look, .Close) { mut v =>
+                v.text("title", "Servers", ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_TITLE, look.label_face))
+            }
+        }
+    }
+}
+
+priv fn on_kit(mut kit: Kit, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    match msg {
+        .Close => {
+            kit.menu = false
+            kit.panel = false
+        }
+        .Tick => kit.ticked = !kit.ticked
+        .Pick(i) => if i < 3 { kit.picked = i }
+        .Typed | .Enter | .Escape => {}
+    }
+    kit.heard.push(msg)
+    cmds
+}
+
+priv fn open_kit(kit: Kit) -> ui.Scene<KitMsg> {
+    let w = ui.Scene.open<KitMsg>(256, 640.0, 480.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(kit, mut ui.FakeShell {}, ui.OutlineText {}, draw_kit)
+    w
+}
+
+priv fn play_kit(mut w: ui.Scene<KitMsg>, mut kit: Kit, move steps: Vec<ui.Input>) {
+    let _ = ui.Tape { steps: move steps }.run_with(mut w, mut kit, mut ui.FakeShell {}, ui.OutlineText {}, draw_kit, on_kit)
+}
+
+priv fn kit_id(name: str) -> ui.Id { ui.key("room").child("page").child(name) }
+
+priv fn kit_rect(w: ui.Scene<KitMsg>, node: ui.Id) -> ui.Rect { w.rect_of(node) ?? ui.Rect.zero() }
+
+/// The words a screen reader has for a node of the kit: its label, then its value.
+priv fn kit_spoken(w: ui.Scene<KitMsg>, node: ui.Id) -> (str, str) {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return ("", "") }
+    let d = w.slab.v.decl
+    let at = d.text_at[ix.to_u64()].to_u64()
+    let label = std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix.to_u64()].to_u64()])
+    let value = ""
+    for m in d.marks {
+        if m.node == ix && m.value_len > 0 { value = std.text.from_utf8_lossy(d.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()]) }
+    }
+    (move label, move value)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_kit(mut w: ui.Scene<KitMsg>, kit: Kit, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(kit, mut shell, ui.OutlineText {}, draw_kit)
+    }
+}
+
+test "the shared controls pass the strict layout lint and can be read in every appearance, and a warm frame of them allocates nothing" {
+    for appearance in APPEARANCES {
+        for (menu, panel) in [(false, false), (true, false), (false, true)] {
+            let kit = Kit { appearance, menu, panel, ticked: menu, text: if panel { "api.github.com" } else { "" } }
+            let w = open_kit(kit)
+            let found = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+            ui.lint_contrast(w, ui.ContrastConfig { theme: if appearance.is_dark() { .Dark } else { .Light } }, mut found)
+            let out = ""
+            for f in found { out.push("${f.rule.slug()}: ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n") }
+            assert out == ""
+            let shell = ui.FakeShell {}
+            for _ in 0..3u64 {
+                w.invalidate()
+                let _ = w.step_with(kit, mut shell, ui.OutlineText {}, draw_kit)
+            }
+            warm_kit(mut w, kit, mut shell)
+            assert shell.presented == 11
+        }
+    }
+}
+
+test "what hangs over the window is a dialog by its name, and Escape or a press beside it closes it" {
+    let kit = Kit { menu: true }
+    let w = open_kit(kit)
+    let card = ui.key("room").child("menu").child("place").child("card")
+    let .Some(dialog) = w.a11y.node(card) else { assert false; return }
+    assert dialog.role is .Dialog && (dialog.flags & ui.EXPANDED) != 0 && kit_spoken(w, card).1 == "Filter History"
+    assert kit_rect(w, card).x == 40.0 && kit_rect(w, card).y == 60.0 && kit_rect(w, card).w == 200.0
+    play_kit(mut w, mut kit, [.Key { key: .Escape }])
+    assert !kit.menu && kit.heard == [KitMsg.Close] && w.rect_of(card) is .None
+    kit.menu = true
+    w.invalidate()
+    let _ = w.step_with(kit, mut ui.FakeShell {}, ui.OutlineText {}, draw_kit)
+    play_kit(mut w, mut kit, [.Move { x: 500.0, y: 400.0 }, .Down { x: 500.0, y: 400.0 }, .Up { x: 500.0, y: 400.0 }])
+    assert !kit.menu && kit.heard == [KitMsg.Close, .Close]
+    // A row of it says whether it is the one that is on.
+    kit.menu = true
+    let again = open_kit(kit)
+    let .Some(on) = again.a11y.node(card.child("fork")) else { assert false; return }
+    assert (on.flags & ui.SELECTED) != 0
+    // A place past the window's edge is its edge: nothing is padded by less than nothing.
+    assert ui.nonneg_f32(-40.0) == 0.0
+}
+
+test "a card that floats is a dialog named by its title, and Escape closes it" {
+    let kit = Kit { panel: true }
+    let w = open_kit(kit)
+    let card = ui.key("room").child("panel").child("middle").child("card")
+    let .Some(dialog) = w.a11y.node(card) else { assert false; return }
+    assert dialog.role is .Dialog && kit_spoken(w, card).1 == "Servers" && kit_rect(w, card).w == 300.0
+    assert kit_rect(w, card).x == (640.0 - 300.0) / 2.0
+    play_kit(mut w, mut kit, [.Key { key: .Escape }])
+    assert !kit.panel && kit.heard == [KitMsg.Close]
+}
+
+test "a box to tick is read as a switch, the one picked of a few says so, and a key that shows a shortcut is named for what it does" {
+    let kit = Kit {}
+    let w = open_kit(kit)
+    let check = kit_id("check").child("action")
+    let .Some(off) = w.a11y.node(check) else { assert false; return }
+    assert off.role is .Switch && (off.flags & ui.CHECKED) == 0 && kit_spoken(w, check).0 == "Remember my choice"
+    let at = kit_rect(w, kit_id("check"))
+    play_kit(mut w, mut kit, [.Move { x: at.x + 8.0, y: at.y + 13.0 }, .Down { x: at.x + 8.0, y: at.y + 13.0 }, .Up { x: at.x + 8.0, y: at.y + 13.0 }])
+    assert kit.ticked
+    let .Some(on) = w.a11y.node(check) else { assert false; return }
+    assert (on.flags & ui.CHECKED) != 0
+    // The one picked is the solid key, and VoiceOver hears which is.
+    let .Some(light) = w.a11y.node(kit_id("choices").child("Light")) else { assert false; return }
+    let .Some(dark) = w.a11y.node(kit_id("choices").child("Dark").child("action")) else { assert false; return }
+    assert (light.flags & ui.SELECTED) != 0 && (dark.flags & ui.SELECTED) == 0 && (dark.flags & ui.SELECTABLE) != 0
+    let dark_key = kit_rect(w, kit_id("choices").child("Dark"))
+    play_kit(mut w, mut kit, [.Move { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }, .Down { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }, .Up { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }])
+    assert kit.picked == 0
+    // The key shows its shortcut, and is named for what it does.
+    assert kit_spoken(w, kit_id("jump").child("action")).0 == "Jump to" && kit_spoken(w, kit_id("jump").child("shown")).0 == "⌘K"
+    assert w.a11y.node(kit_id("jump").child("shown")) is .None
+    let jump = kit_rect(w, kit_id("jump"))
+    play_kit(mut w, mut kit, [.Move { x: jump.x + 5.0, y: jump.y + 5.0 }, .Down { x: jump.x + 5.0, y: jump.y + 5.0 }, .Up { x: jump.x + 5.0, y: jump.y + 5.0 }])
+    assert kit.heard[kit.heard.len() - 1] == .Pick(9)
+    // A key that holds a menu open says so.
+    let .Some(shut) = w.a11y.node(kit_id("filters").child("action")) else { assert false; return }
+    assert (shut.flags & ui.EXPANDED) == 0
+}
+
+test "a field gives Return and Escape to what it is for, while it has the keyboard" {
+    let kit = Kit {}
+    let w = open_kit(kit)
+    let field = kit_id("name").child("field")
+    play_kit(mut w, mut kit, [.Focus { id: field }, .Key { key: .Enter }, .Key { key: .Escape }])
+    assert kit.heard == [KitMsg.Enter, .Escape]
+    // A field no narrower than nothing, whatever room it is given.
+    assert kit_rect(w, kit_id("name")).w == 200.0 && kit_rect(w, kit_id("host").child("field")).h == ravine.parts.FIELD_HEIGHT
+}
+
+test "the knob of a switch that puts something outside Ravine in control is Clay, and no other is" {
+    let w = open_kit(Kit {})
+    let clay = ravine.theme.DARK.clay
+    let d = w.slab.v.decl
+    let outside = [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("outside") && p.mark.fill == clay]
+    let own = [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("own") && p.mark.fill == clay]
+    assert outside.len() == 1 && outside[0].at.w == 16.0 && own.is_empty()
+    assert [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("own") && p.mark.fill == ravine.theme.DARK.inv].len() == 1
+}
+
+test "a computer is one aperture and one word wherever it is drawn, and a host that is not reached shows none of its computers as seen" {
+    let host = ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0 }
+    let lost = ravine.presenter.FleetHost { index: 1, name: .Some("build-box"), is_followed: true, phase: .Disconnected, reason: .None, code: 1 }
+    let computer = ravine.presenter.FleetComputer { id: 1, name: "atlas", state: .Pausing, network_mode: .Limited, waiting_links: 1, has_gap: .Some(true) }
+    let counts = ravine.presenter.StratumCounts { of_kind: [9, 4, 1, 0, 0, 0, 0, 0], is_idle: true }
+    let seen = ravine.parts.aperture_of(host, computer, counts)
+    assert seen.boundary == .Limited && seen.lifecycle == .Changing && seen.is_waiting && seen.has_gap && seen.is_idle && seen.counts == [9, 4, 1]
+    assert ravine.parts.aperture_of(lost, computer, counts).lifecycle == .Unobserved
+    // Each state has one word, and a change under way is said as the change it is.
+    assert ravine.parts.state_word(computer) == ravine.copy.PROGRESS_PAUSE
+    assert ravine.parts.state_word(ravine.presenter.FleetComputer { state: .Resuming, ..computer.clone() }) == ravine.copy.PROGRESS_RESUME
+    assert ravine.parts.state_word(ravine.presenter.FleetComputer { state: .Paused, pause_cause: .Some(.DiskFull), ..computer.clone() }) == ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
+    assert ravine.parts.grouped(1_234_567) == "1,234,567" && ravine.parts.grouped(1_000) == "1,000" && ravine.parts.grouped(999) == "999"
+    assert ravine.parts.clock(1_798_106_400_000_000_000 + 3_723_000_000_000, 0) == "11:02:03"
 }

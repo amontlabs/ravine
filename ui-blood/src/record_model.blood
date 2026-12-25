@@ -1,0 +1,346 @@
+/// A computer's record made ready to draw, once, when the presenter's answer is read: the words of each line, the
+/// rows of the lenses, the particles of the chamber and the past on the spine. Nothing here draws, and a frame
+/// that draws it reads no JSON and copies no text.
+namespace ravine.workspace
+
+// What is made ready when it is read
+
+/// The value of `name` in a stored line, as text. Empty when there is none.
+priv fn field(json: std.json.Value, name: str) -> str {
+    let .Object { keys, values } = json else { return "" }
+    for i in 0..keys.len() { if keys[i] == name { return scalar(values[i]) } }
+    ""
+}
+
+priv fn scalar(value: std.json.Value) -> str {
+    match value {
+        .Str(text) => text.clone()
+        .Null => ""
+        .Bool(_) | .Number(_) | .List(_) | .Object { .. } => std.json.encode(value)
+    }
+}
+
+/// The number that the first of `names` in a stored line holds.
+priv fn number(json: std.json.Value, names: [str]) -> Option<u64> { (try std.num.parse_u64(first_of(json, names))).ok() }
+
+priv fn parsed(raw: str) -> std.json.Value { (try std.json.decode<std.json.Value>(raw)).ok() ?? std.json.Value.Null }
+
+/// `n` bytes to three figures.
+pub fn size_words(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let (value, unit) = (n.to_f64() / 1000.0, 0u64)
+    while value >= 999.5 && unit < 3 { value /= 1000.0; unit += 1 }
+    let tenths = std.f64.round(value * 10.0).to_u64()
+    let name = ["KB", "MB", "GB", "TB"][unit]
+    if tenths < 100 { "${tenths / 10}.${tenths % 10} $name" } else { "${(tenths + 5) / 10} $name" }
+}
+
+priv fn time_words(ms: u64) -> str { if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" } }
+
+/// A line of the record in words.
+@derive(Eq, Show)
+pub struct Words {
+    pub kind: str
+    pub summary: str
+    /// How long it took, or the bytes it moved.
+    pub metric: str = ""
+    /// The model call it is part of, the same text for each of its lines. Empty for none.
+    pub call: str = ""
+    /// What VoiceOver reads after the summary: what Ravine vouches for, then the kind, the number, the time and
+    /// the metric. The other two say it of a line from which the record no longer holds, and of the line where
+    /// its check failed.
+    pub spoken: str = ""
+    pub spoken_damaged: str = ""
+    pub spoken_failed: str = ""
+}
+
+/// What is said of a line whose kind is not a fact's, in the words of its badge. Empty for a fact.
+priv fn tag_words(line: ravine.presenter.RecordLine) -> str {
+    let .Some(row) = line.row else { return ravine.copy.EPISTEMIC_BADGES_UNREADABLE }
+    match row.shown { .Fact => "", .Report => ravine.copy.EPISTEMIC_BADGES_REPORT, .Gap => ravine.copy.EPISTEMIC_BADGES_GAP }
+}
+
+/// `line` in words, with its time on a clock `utc_offset_s` seconds east of UTC.
+pub fn Words.of(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> Words {
+    let json = parsed(line.raw)
+    let request = field(json, "request")
+    let call = if request.is_empty() { "" } else { "${field(json, "conversation")} · $request" }
+    let metric = if number(json, ["ms", "duration_ms"]) is .Some(ms) { time_words(ms) } else {
+        // A figure the line does not hold is not shown as none.
+        let out = if number(json, ["bytes_out"]) is .Some(n) { "↑ ${size_words(n)}" } else { "" }
+        let back = if number(json, ["bytes_in"]) is .Some(n) { "↓ ${size_words(n)}" } else { "" }
+        "$out  $back".trim()
+    }
+    let (kind, summary) = match line.kind() {
+        // What the presenter made of its start to be shown: never the stored bytes, which may be no text.
+        .Some(.Unreadable) => (ravine.copy.KINDS_UNREADABLE_LABEL, if line.text is .Some(text) { text.clone() } else { "" })
+        .Some(.Report) => (ravine.copy.KINDS_REPORT_LABEL, first_of(json, ["text", "tool", "message"]))
+        .Some(.Gap) => (ravine.copy.KINDS_GAP_LABEL, if missing_in(json) is .Some(n) { "$n lines missing" } else { "Lines missing from the record" })
+        .Some(.Model) => (ravine.copy.KINDS_MODEL_CALL_LABEL, if field(json, "status").is_empty() { first_of(json, ["model"]) } else { "reply ${field(json, "status")}" })
+        .Some(.Tool) => (ravine.copy.KINDS_TOOL_CALL_LABEL, "${first_of(json, ["tool"])} ${field(json, "command")}${field(json, "path")}".trim())
+        .Some(.File) => (ravine.copy.KINDS_FILE_CHANGE_LABEL, "${field(json, "op")} ${field(json, "path")}".trim())
+        .Some(.Host) => (ravine.copy.KINDS_HOST_REACHED_LABEL, field(json, "host"))
+        .Some(.Denied) => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${field(json, "host")} refused")
+        // A connection that nobody answered reached no host, and Ravine refused none.
+        .None if line.row is .Some(row) && row.query == .HostReached => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${field(json, "host")} not reached")
+        .None => (ravine.copy.KINDS_CONTROL_LABEL, "${field(json, "kind").replace("_", " ")} ${first_of(json, ["host", "action", "reason", "name"])}".trim())
+    }
+    let tag = tag_words(line)
+    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+    let said = "${if tag.is_empty() { "" } else { "$tag, " }}$kind, line ${ravine.parts.grouped(line.seq)}${if time.is_empty() { "" } else { ", $time" }}${if metric.is_empty() { "" } else { ", $metric" }}"
+    // A row shows no more of it than this, and the inspector shows the whole line.
+    Words {
+        kind, summary: summary[0..summary.floor_char_boundary(std.num.min(summary.len(), SUMMARY_MAX))].clone(), metric, call
+        spoken_damaged: "$said, record damaged", spoken_failed: "$said, ${ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED}", spoken: said
+    }
+}
+
+priv const SUMMARY_MAX: u64 = 400
+
+priv fn first_of(json: std.json.Value, names: [str]) -> str {
+    for name in names {
+        let text = field(json, name)
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// How many lines a gap says are lost, when it says so.
+priv fn missing_in(json: std.json.Value) -> Option<u64> { number(json, ["missing", "lost"]) }
+
+/// The lines read for the record's list, newest first: the list has `count`, and the first here is number `first`
+/// of them.
+pub struct Window {
+    pub first: u64
+    pub count: u64
+    pub answer: ravine.presenter.RecordRows
+    /// One for each line of `answer`.
+    pub words: Vec<Words>
+    /// Lines the gaps read say are lost. A gap that does not say makes it at least this.
+    pub missing: u64 = 0
+    pub has_gap: bool = false
+}
+
+pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRows, utc_offset_s: i64) -> Window {
+    let missing: u64 = 0
+    let has_gap = answer.may_lack_lines
+    for line in answer.rows {
+        if line.kind() != .Some(.Gap) { continue }
+        has_gap = true
+        missing += missing_in(parsed(line.raw)) ?? 0
+    }
+    let words = [Words.of(line, utc_offset_s) for line in answer.rows]
+    Window { first, count, words, missing, has_gap, answer }
+}
+
+/// Where the line numbered `seq` is in the list. The lines follow each other, so one that is not read is as far
+/// from the first as their numbers are.
+pub fn Window.row_of(window: Window, seq: u64) -> u64 {
+    for i in 0..window.answer.rows.len() { if window.answer.rows[i].seq == seq { return window.first + i } }
+    if window.answer.rows.is_empty() { return 0 }
+    window.first + window.answer.rows[0].seq.saturating_sub(seq)
+}
+
+/// The line the inspector shows: the fields it holds, and its text as it is stored.
+pub struct Inspected { pub line: ravine.presenter.RecordLine, pub words: Words, pub fields: Vec<(str, str)> }
+
+pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i64) -> Inspected {
+    let line = ravine.presenter.RecordLine {
+        seq: answer.seq, sub: answer.sub, row: answer.row, unreadable: answer.unreadable.clone(), text: answer.text.clone()
+        text_more: answer.text_more, spoken: answer.spoken.clone(), spoken_more: answer.spoken_more, raw: answer.raw.clone()
+    }
+    let fields: Vec<(str, str)> = []
+    // A line that does not read has no fields: its stored bytes are not taken for any.
+    if line.row is .Some(_) && parsed(answer.raw) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !(keys[i] == "v" || keys[i] == "seq" || keys[i] == "is" || keys[i] == "kind" || keys[i] == "computer") { fields.push((keys[i].clone(), scalar(values[i]))) }
+        }
+    }
+    Inspected { words: Words.of(line, utc_offset_s), line, fields }
+}
+
+/// The text of the line inspected that the Mac's own text view shows and that Copy JSON copies: as it is
+/// stored for a line that reads, and for one that does not the start the presenter made fit to show.
+pub fn Inspected.shown(inspected: Inspected) -> view str {
+    if inspected.line.row is .Some(_) { return inspected.line.raw }
+    if inspected.line.text is .Some(text) { return text }
+    ""
+}
+
+/// A host the record says a computer reached or was refused, and what passed. `last_seq` is the latest line
+/// that names it.
+@derive(Eq, Show)
+pub struct HostTotal { pub host: str, pub reached: u64 = 0, pub refused: u64 = 0, pub sent: u64 = 0, pub received: u64 = 0, pub last_seq: u64 = 0 }
+
+/// The hosts of `lines`, in the order they were last named.
+pub fn host_totals(lines: [ravine.presenter.RecordLine]) -> Vec<HostTotal> {
+    let totals: Vec<HostTotal> = []
+    for line in lines {
+        let kind = line.kind()
+        if !(kind is .Some(.Host) | .Some(.Denied)) { continue }
+        let json = parsed(line.raw)
+        let host = field(json, "host")
+        let at = totals.find_index { total => total.host == host } ?? totals.len()
+        if at == totals.len() { totals.push(HostTotal { host, last_seq: line.seq }) }
+        if kind == .Some(.Denied) { totals[at].refused += 1 } else { totals[at].reached += 1 }
+        totals[at].sent += number(json, ["bytes_out"]) ?? 0
+        totals[at].received += number(json, ["bytes_in"]) ?? 0
+    }
+    totals
+}
+
+/// A call to a model: what was asked, what came back and how many tools it used.
+@derive(Eq, Show)
+pub struct Exchange {
+    pub call: str
+    /// Its newest line, and when that was.
+    pub seq: u64
+    pub time_ns: i64
+    pub model: str = ""
+    pub status: str = ""
+    pub tools: u64 = 0
+    pub metric: str = ""
+}
+
+/// The model calls of `lines`, the latest first.
+pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Exchange> {
+    let calls: Vec<Exchange> = []
+    for i in 0..lines.len() {
+        let kind = lines[i].kind()
+        let .Some(row) = lines[i].row else { continue }
+        if !(kind is .Some(.Model) | .Some(.Tool)) || words[i].call.is_empty() { continue }
+        let at = calls.find_index { call => call.call == words[i].call } ?? calls.len()
+        if at == calls.len() { calls.push(Exchange { call: words[i].call.clone(), seq: row.seq, time_ns: row.time_ns }) }
+        if kind == .Some(.Tool) {
+            calls[at].tools += 1
+            continue
+        }
+        let json = parsed(lines[i].raw)
+        if calls[at].model.is_empty() { calls[at].model = field(json, "model") }
+        if calls[at].status.is_empty() { calls[at].status = field(json, "status") }
+        if calls[at].metric.is_empty() { calls[at].metric = words[i].metric.clone() }
+    }
+    calls
+}
+
+/// The particles of the aperture's chamber, and the words of each.
+pub struct Chamber { pub counts: ravine.presenter.StratumCounts, pub marks: Vec<ravine.parts.Particle> = [], pub words: Vec<str> = [] }
+
+priv fn particle(seq: u64, kind: u32, u: f32, v: f32) -> ravine.parts.Particle {
+    ravine.parts.Particle { seq, u, v, kind: ravine.presenter.LineKind.of(kind) }
+}
+
+pub fn Chamber.live(counts: ravine.presenter.StratumCounts, lines: [ravine.presenter.ApertureParticle]) -> Chamber {
+    Chamber {
+        counts
+        marks: [particle(line.seq, line.kind, line.u.to_f32(), line.v.to_f32()) for line in lines]
+        words: [std.text.from_utf8_lossy(line.summary[0..std.num.min(line.summary_len.to_u64(), line.summary.len())]) for line in lines]
+    }
+}
+
+/// The chamber of a receipt, whose particles stand for no one line.
+pub fn Chamber.receipt(counts: ravine.presenter.StratumCounts, slots: [ravine.presenter.ReceiptSlot]) -> Chamber {
+    Chamber { counts, marks: [particle(i, slots[i].kind, slots[i].u, slots[i].v) for i in 0..slots.len()] }
+}
+
+/// The first line of a record that no longer holds, and its moment.
+@derive(Copy, Eq, Show)
+pub struct Damage { pub seq: u64, pub at_ns: i64 }
+
+/// The part of the past that one computer adds: up to now for the one shown, up to the fork for one it came from.
+pub struct Stretch {
+    pub computer: u64
+    pub name: str
+    pub from_ns: i64
+    pub to_ns: i64
+    pub checkpoints: Vec<ravine.presenter.CheckpointRow> = []
+    pub damage: Option<Damage> = .None
+}
+
+/// The past of a computer as the spine draws it: its own stretch last, after those of the computers it was forked
+/// from, the oldest first.
+pub struct Bench {
+    pub stretches: Vec<Stretch>
+    pub checkpoints: Vec<ravine.parts.Checkpoint> = []
+    /// Where the past stops holding, from 0 to 1, and the stretch and line it does.
+    pub damage: Option<f32> = .None
+    priv broken: Option<(u64, u64)> = .None
+    /// What the pinned notice says of it.
+    pub notice: str = ""
+}
+
+/// `damaged_above` is the computer above whose record the engine found damaged. One that was dropped has no stretch,
+/// and then nothing here holds. One that has a stretch and no line named in it is damaged nobody knows where: its
+/// stretch holds from nowhere on. Whatever the stretches say, a past the engine found damaged above is never
+/// drawn whole. What a computer did after the fork is not in this past.
+pub fn Bench.of(move stretches: Vec<Stretch>, damaged_above: Option<u64>) -> Bench requires !stretches.is_empty() {
+    let own = stretches.len() - 1
+    let (start, end) = (stretches[0].from_ns.to_f64(), stretches[own].to_ns.to_f64())
+    let span = std.num.max<f64>(end - start, 1.0)
+    let checkpoints: Vec<ravine.parts.Checkpoint> = []
+    let first: Option<(f32, u64, u64)> = .None
+    for i in 0..stretches.len() {
+        for row in stretches[i].checkpoints {
+            if i < own && row.created_at_ns > stretches[i].to_ns { continue }
+            let at = ui.clamp01(((row.created_at_ns.to_f64() - start) / span).to_f32())
+            checkpoints.push(ravine.parts.Checkpoint { number: row.id, at, is_inherited: i < own })
+        }
+        if stretches[i].damage is .Some(damage) && first is .None && (i == own || damage.at_ns <= stretches[i].to_ns) {
+            first = .Some((ui.clamp01(((damage.at_ns.to_f64() - start) / span).to_f32()), i, damage.seq))
+        }
+    }
+    if damaged_above is .Some(above) {
+        let .Some(of) = stretches.find_index({ stretch => stretch.computer == above }) else {
+            return Bench { stretches, checkpoints, damage: .Some(0.0), broken: .Some((0, 0)), notice: "Record damaged before the first line here" }
+        }
+        // No line of it is named, or one is named only further on: it holds from the start of its stretch on.
+        let is_earlier = match first {
+            .Some((_, stretch, _)) => stretch > of
+            .None => true
+        }
+        if is_earlier {
+            let at = ui.clamp01(((stretches[of].from_ns.to_f64() - start) / span).to_f32())
+            return Bench { notice: "Record of ${stretches[of].name} damaged", stretches, checkpoints, damage: .Some(at), broken: .Some((of, 0)) }
+        }
+    }
+    let .Some((at, stretch, seq)) = first else { return Bench { stretches, checkpoints } }
+    let whose = if stretch == own { "" } else { " of ${stretches[stretch].name}" }
+    Bench { notice: "Record damaged at line ${ravine.parts.grouped(seq)}$whose", stretches, checkpoints, damage: .Some(at), broken: .Some((stretch, seq)) }
+}
+
+/// Whether the line `seq` of `computer`, none for the one shown, comes at or after the first that does not hold.
+/// A line of a computer this past does not know is not vouched for: nothing says it comes before the break.
+pub fn Bench.is_damaged(bench: Bench, computer: Option<u64>, seq: u64) -> bool {
+    let .Some((stretch, bad)) = bench.broken else { return false }
+    let own = bench.stretches.len() - 1
+    let at = if computer is .Some(id) {
+        let .Some(found) = bench.stretches.find_index({ s => s.computer == id }) else { return true }
+        found
+    } else { own }
+    at > stretch || (at == stretch && seq >= bad)
+}
+
+/// The line of the computer shown where its own record stops holding, when the check named one.
+pub fn Bench.own_break(bench: Bench) -> Option<u64> {
+    let .Some((stretch, seq)) = bench.broken else { return .None }
+    if stretch + 1 == bench.stretches.len() && seq > 0 { .Some(seq) } else { .None }
+}
+
+/// Whether `seq` of `computer` is the very line where the record stops holding.
+pub fn Bench.is_break(bench: Bench, computer: Option<u64>, seq: u64) -> bool {
+    let .Some((stretch, bad)) = bench.broken else { return false }
+    bad == seq && bad > 0 && (computer ?? bench.stretches[bench.stretches.len() - 1].computer) == bench.stretches[stretch].computer
+}
+
+/// The checkpoint before `number` on the way to it.
+pub fn Bench.before(bench: Bench, number: u64) -> Option<u64> {
+    let before: Option<u64> = .None
+    for checkpoint in bench.checkpoints {
+        if checkpoint.number == number { return before }
+        before = .Some(checkpoint.number)
+    }
+    .None
+}
+
+/// A panel an extension adds over Traffic, as one title and one figure.
+pub struct Panel { pub title: str, pub value: str }

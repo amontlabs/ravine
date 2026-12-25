@@ -18,11 +18,12 @@ pub enum Dock { Boundary, Secrets { over_boundary: bool } }
 
 /// A form open in the dock.
 @derive(Copy, Eq, Show)
-pub enum DockForm { AllowHost, ForwardPort, AttachSecret, AddSecret, RemoveSecret }
+pub enum DockForm { AllowHost, ForwardPort, AttachSecret, AddSecret }
 
-/// What floats over the window, one at a time. `QuitConfirm` is opened by a quit and by nothing else.
+/// What floats over the window, one at a time. `Import` opens over a computer and nowhere else, and
+/// `QuitConfirm` is opened by a quit and by nothing else.
 @derive(Copy, Eq, Show)
-pub enum Overlay { JumpTo, Switcher, NewComputer, Servers, Extensions, QuitConfirm }
+pub enum Overlay { JumpTo, Switcher, NewComputer, Servers, Extensions, Import, QuitConfirm }
 
 /// What hangs from one part of the window, over all the rest: one at a time.
 @derive(Copy, Eq, Show)
@@ -52,9 +53,13 @@ pub struct Rows {
 /// What a place is found with when the person comes back to it.
 pub struct Kept { pub lens: ravine.presenter.Lens, pub span: Span, pub rows: [Rows; 4], pub dock: Option<Dock> }
 
-/// An action that waits for a yes: the words to show, and the action to start.
+/// Where a question was asked, which is where it is answered: the window's strip, or the deck's own row.
+@derive(Copy, Eq, Show)
+pub enum Origin { Window, Deck }
+
+/// An action that waits for a yes: the words to show, the action to start, and where it was asked.
 @derive(Eq, Show)
-pub struct Confirm { pub title: str, pub action: ravine.presenter.Action }
+pub struct Confirm { pub title: str, pub action: ravine.presenter.Action, pub origin: Origin = .Window }
 
 /// What waits for the owner's answer: a line of a computer's ask, or a sign-in.
 @derive(Copy, Eq, Show)
@@ -65,14 +70,40 @@ pub enum AskKind { Line, Link }
 @derive(Copy, Eq, Show)
 pub struct AskKey { pub host: u32, pub kind: AskKind, pub id: u64, pub line: u32 }
 
+/// A place that draws rows of asks. The same ask stands in each on a row of its own, which moves and
+/// takes clicks by itself.
+@derive(Copy, Eq, Show)
+pub enum AskSurface { Strip, Deck, CardMenu }
+
 /// Where an ask's row was drawn: `y` is its top, in points.
 @derive(Copy, Eq, Show)
 pub struct AskRow { pub key: AskKey, pub y: f32 }
 
-/// An ask's row, and since when it has stood where it is: `UNSETTLED` for one that may have moved and
-/// was not drawn since.
+/// An ask's row on one surface, and since when it has stood where it is: `UNSETTLED` for one that may
+/// have moved and was not drawn since.
 @derive(Copy, Eq, Show)
-pub struct Standing { pub key: AskKey, pub y: f32, pub since_ns: u64 }
+pub struct Standing { pub surface: AskSurface, pub key: AskKey, pub y: f32, pub since_ns: u64 }
+
+/// The button of the pointer went down on an answer of a row, at `at_ns`.
+@derive(Copy, Eq, Show)
+priv struct Press { surface: AskSurface, key: AskKey, at_ns: u64 }
+
+/// A history as a frame showed it: its 32 hex digits, held without owning text. What changes an engine's
+/// state carries the one it was drawn in, and asks nothing once its host is in another.
+@derive(Copy, Eq, Show)
+pub struct Pin { priv digits: [u8; 32] = [0; 32] }
+
+/// What a letter does in a computer that the state cannot do alone: the workspace takes it.
+@derive(Copy, Eq, Show)
+pub enum Shortcut {
+    /// Hold the lenses to the last receipt, or let go of the one shown.
+    Receipt
+    Checkpoint
+    /// Give the keyboard to the filter of the lens bar.
+    Filter
+    /// Back to the newest line.
+    Newest
+}
 
 /// What quitting does while computers are active. Stopping them loses their work, so it asks unless told.
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
@@ -141,6 +172,9 @@ pub struct State {
     pub kept: Map<Place, Kept> = Map.new()
     pub dock_form: Option<DockForm> = .None
     pub overlay: Option<Overlay> = .None
+    /// Ravine is being uninstalled from a server: Servers stays open until that ends, whatever asks to
+    /// close it or to float something else.
+    pub uninstalling: bool = false
     pub popover: Option<Popover> = .None
     pub confirm: Option<Confirm> = .None
     /// What is typed in Jump to.
@@ -155,6 +189,8 @@ pub struct State {
     pub deck_open: bool = false
     pub settings_open: bool = false
     pub quit_policy: QuitPolicy = .Ask
+    /// Whether the answer to the quit question becomes the policy. Off each time the question opens.
+    pub quit_remember: bool = false
     pub quit_phase: QuitPhase = .Running
     /// Why the last quit that was to stop the computers did not.
     pub quit_failure: Option<QuitFailure> = .None
@@ -170,8 +206,13 @@ pub struct State {
     pub computers: Vec<ComputerSeen> = []
     /// Computers of this Mac that are not stopped and operations under way on it, as the fleet last said.
     pub active: u32 = 0
-    /// The asks that wait, each where its row was last drawn.
+    /// The asks that wait, each where its row was last drawn on each surface.
     pub asks: Vec<Standing> = []
+    /// The ask whose row is opened to read all of what it asks for.
+    pub ask_read: Option<AskKey> = .None
+    /// The strip lists more than its first asks.
+    pub asks_all: bool = false
+    priv pressed: Option<Press> = .None
     /// The hosts that are engines of this Mac, and those that are not reached.
     priv locals: Vec<u32> = []
     priv unreached: Vec<u32> = []
@@ -202,6 +243,8 @@ pub enum Msg {
     Search(str)
     /// A key pressed with no modifier, outside any field, by its hardware code.
     Key(u32)
+    /// A character typed with no modifier, outside any field: the letters of `ravine.copy.SHORTCUTS_*`.
+    Typed(u32)
     Escape
     /// A single value was clicked.
     Copy(str)
@@ -211,10 +254,21 @@ pub enum Msg {
     Act(ravine.presenter.Action)
     /// The fleet was read again: every host the window follows.
     Fleet(Vec<HostSeen>)
-    /// The rows of the asks that wait were drawn, at `at_ns`.
-    Asks { rows: Vec<AskRow>, at_ns: u64 }
-    /// An answer to an ask. A click gives its moment, the keyboard none.
-    Answer { ask: AskKey, action: ravine.presenter.Action, clicked_ns: Option<u64> }
+    /// The rows of the asks that wait were drawn on `surface`, at `at_ns`.
+    Asks { surface: AskSurface, rows: Vec<AskRow>, at_ns: u64 }
+    /// The button went down on an answer of the row of `ask`, at `at_ns`.
+    Pressed { surface: AskSurface, ask: AskKey, at_ns: u64 }
+    /// An answer to an ask, from its row on `surface`. A click gives the moment its button came up, and is
+    /// weighed at the moment it went down; the keyboard gives none.
+    Answer { surface: AskSurface, ask: AskKey, action: ravine.presenter.Action, clicked_ns: Option<u64> }
+    /// Opens the row of an ask to read all of what it asks for, or shuts the one open.
+    ReadAsk(Option<AskKey>)
+    /// Lists every ask in the strip, or its first ones.
+    AllAsks(bool)
+    /// Ravine is being uninstalled from a server, or no longer is.
+    Uninstalling(bool)
+    /// The appearance picked in Settings.
+    SetLook(ravine.presenter.Look)
     Resized(ui.WindowInfo)
     WindowClosed
     Deck(bool)
@@ -223,6 +277,8 @@ pub enum Msg {
     /// ⌘Q.
     Quit
     QuitChoice(QuitChoice)
+    /// The quit question's Remember my choice was ticked, or cleared.
+    QuitRemember(bool)
     QuitPolicy(QuitPolicy)
     /// A stop that a quit asked for was refused or failed, with the engine's code.
     StopFailed(i32)
@@ -240,6 +296,73 @@ pub enum Effect {
     Quit(ravine.presenter.QuitMode)
     /// Answer the quits the Mac waits on: true lets it go on, false calls off a logout.
     AnswerQuit(bool)
+    /// Tell the Mac the appearance picked: it tells the window how it looks from then on.
+    SetLook(ravine.presenter.Look)
+    /// Hand the shortcut to the workspace shown.
+    Shortcut(Shortcut)
+}
+
+/// The window as it opens.
+pub fn State.new() -> State { State {} }
+
+/// The history `host` is in. While that is not known, a pin that no action is asked in.
+pub fn Pin.of(s: State, host: u32) -> Pin {
+    let pin = Pin {}
+    if s.histories.get_view(host) is .Some(history) {
+        if history.len() == 32 { for i in 0..32u64 { pin.digits[i] = history.byte(i) } }
+    }
+    pin
+}
+
+/// `do` asked of `host` in the history `pin` was taken in. None once the host is in another, or while it
+/// was in none: the numbers `do` names may be of other things there.
+pub fn Pin.action(pin: Pin, s: State, host: u32, move do: ravine.presenter.Do) -> Option<ravine.presenter.Action> {
+    if pin.digits[0] == 0 || pin != Pin.of(s, host) { return .None }
+    s.action(host, move do)
+}
+
+/// An action as a frame offers it: `do`, asked of `host` in the history the frame showed. A frame makes
+/// one for each of its buttons, and none copies the history.
+@derive(Eq, Show)
+pub struct Offer { pub host: u32, pub pin: Pin, pub do: ravine.presenter.Do }
+
+pub fn Offer.of(s: State, host: u32, move do: ravine.presenter.Do) -> Offer { Offer { host, pin: Pin.of(s, host), do } }
+
+/// What the engine is asked. None when its host went to another history since the frame.
+pub fn Offer.action(move offer: Offer, s: State) -> Option<ravine.presenter.Action> {
+    offer.pin.action(s, offer.host, move offer.do)
+}
+
+pub fn Offer.act(move offer: Offer, s: State) -> Option<Msg> { .Some(.Act(offer.action(s)?)) }
+
+/// Has the window ask before a stop, a drop or a restore, and starts anything else at once.
+pub fn Offer.confirm(move offer: Offer, s: State) -> Option<Msg> { .Some(confirm_msg(s, offer.action(s)?, .Window)) }
+
+/// The name the window last read for a computer, or nothing.
+pub fn State.computer_name(s: State, host: u32, computer: u64) -> view str {
+    for seen in s.computers { if seen.host == host && seen.id == computer { return seen.name } }
+    ""
+}
+
+/// The words a stop, a drop or a restore asks with, by the name of its computer. None for an action that
+/// asks nothing first.
+pub fn confirm_title(s: State, action: ravine.presenter.Action) -> Option<str> {
+    let (verb, computer, end) = match action.do {
+        .Call(.Computers(.Stop(of))) => ("Stop", of.computer, "?")
+        .Call(.Computers(.Drop(of))) => ("Drop", of.computer, "?")
+        .Call(.Checkpoints(.Restore(to))) => ("Restore", to.computer, " to #${to.checkpoint}?")
+        _ => return .None
+    }
+    let name = s.computer_name(action.host, computer)
+    .Some(if name.is_empty() { "$verb computer #$computer$end" } else { "$verb $name$end" })
+}
+
+/// The message that starts `action`: the question it asks first, at `origin`, when it has one.
+pub fn confirm_msg(s: State, move action: ravine.presenter.Action, origin: Origin) -> Msg {
+    match confirm_title(s, action) {
+        .Some(title) => .Confirm(.Some(Confirm { title, action, origin }))
+        .None => .Act(action)
+    }
 }
 
 priv fn slot(lens: ravine.presenter.Lens) -> u64 {
@@ -254,6 +377,17 @@ priv fn lens_of_key(code: u32) -> Option<ravine.presenter.Lens> {
         KEY_LENS_4 => .Some(.Traffic)
         _ => .None
     }
+}
+
+/// Whether `ch`, in either case, is the letter of `shortcut`, one of `ravine.copy.SHORTCUTS_*`.
+priv fn is_letter(ch: u32, shortcut: str) -> bool {
+    let upper = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    shortcut.len() == 1 && shortcut.byte(0).to_u32() == upper
+}
+
+/// Whether a key pressed in a computer is a shortcut: nothing floats, hangs, asks or is typed in over it.
+priv fn takes_keys(s: State) -> bool {
+    s.place != .Overview && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None
 }
 
 priv fn breakpoint_of(width: f32) -> Breakpoint {
@@ -338,11 +472,13 @@ priv fn scroll(mut rows: Rows, dy: f32, count: u64, height: f32) {
 }
 
 /// Shows `next` over the window, with nothing typed in it yet and nothing hanging over it. Leaving the
-/// quit question any other way than by an answer to it keeps the app open.
+/// quit question any other way than by an answer to it keeps the app open. While Ravine is uninstalled
+/// from a server, Servers is what floats, whatever was asked for.
 priv fn float(mut s: State, next: Option<Overlay>) -> Vec<Effect> {
-    let leaves_quit = s.overlay == .Some(.QuitConfirm) && next != .Some(.QuitConfirm)
-    if s.overlay != next { s.search = "" }
-    s.overlay = next
+    let shown: Option<Overlay> = if s.uninstalling && next != .Some(.QuitConfirm) { .Some(.Servers) } else { next }
+    let leaves_quit = s.overlay == .Some(.QuitConfirm) && shown != .Some(.QuitConfirm)
+    if s.overlay != shown { s.search = "" }
+    s.overlay = shown
     s.popover = .None
     if leaves_quit { stay(mut s) } else { [] }
 }
@@ -354,7 +490,10 @@ priv fn rewind(mut s: State) {
 
 priv fn toggle(mut s: State, overlay: Overlay) -> Vec<Effect> {
     if overlay == .QuitConfirm { return [] }
-    float(mut s, if s.overlay == .Some(overlay) { .None } else { .Some(overlay) })
+    let is_open = s.overlay == .Some(overlay)
+    // Files are imported into the computer shown.
+    if overlay == .Import && !is_open && s.place == .Overview { return [] }
+    float(mut s, if is_open { .None } else { .Some(overlay) })
 }
 
 /// A menu command that floats `overlay`. It brings back a window closed to the menu bar, and closes
@@ -391,8 +530,10 @@ priv fn unwind(mut s: State) -> Vec<Effect> {
     []
 }
 
-/// Goes to `place`, which is found as it was left but for its lists, and closes what floats.
+/// Goes to `place`, which is found as it was left but for its lists, and closes what floats. Nowhere
+/// while Servers is held open: what is under it stays as it is.
 priv fn open(mut s: State, place: Place) -> Vec<Effect> {
+    if s.uninstalling { return float(mut s, .None) }
     if s.place != place {
         s.kept.insert(s.place, Kept { lens: s.lens, span: s.span, rows: s.rows, dock: s.dock })
         arrive(mut s, place)
@@ -434,23 +575,25 @@ priv fn toggle_secrets(mut s: State) {
     }
 }
 
-/// Since when the row of `row` has stood where it is now drawn, if it has.
-priv fn stood(was: Vec<Standing>, row: AskRow) -> Option<u64> {
+/// Since when the row of `row` on `surface` has stood where it is now drawn, if it has.
+priv fn stood(was: Vec<Standing>, surface: AskSurface, row: AskRow) -> Option<u64> {
     for standing in was {
-        if standing.key == row.key {
+        if standing.surface == surface && standing.key == row.key {
             return if standing.y == row.y && standing.since_ns != UNSETTLED { .Some(standing.since_ns) } else { .None }
         }
     }
     .None
 }
 
-/// Each ask keeps its moment while its row is drawn where it was, and starts again at `at_ns` when it
-/// moved or may have. An ask listed twice stands once, where it is listed first.
-priv fn stand(mut s: State, rows: Vec<AskRow>, at_ns: u64) {
+/// Each ask of `surface` keeps its moment while its row is drawn where it was, and starts again at `at_ns`
+/// when it moved or may have. An ask listed twice stands once, where it is listed first. The rows of the
+/// other surfaces stand as they did.
+priv fn stand(mut s: State, surface: AskSurface, rows: Vec<AskRow>, at_ns: u64) {
     let was = std.mem.take(mut s.asks)
+    for standing in was { if standing.surface != surface { s.asks.push(standing) } }
     for row in rows {
-        if !(s.asks.any { standing => standing.key == row.key }) {
-            s.asks.push(Standing { key: row.key, y: row.y, since_ns: stood(was, row) ?? at_ns })
+        if !(s.asks.any { standing => standing.surface == surface && standing.key == row.key }) {
+            s.asks.push(Standing { surface, key: row.key, y: row.y, since_ns: stood(was, surface, row) ?? at_ns })
         }
     }
 }
@@ -460,12 +603,21 @@ priv fn unsettle(mut s: State) {
     for standing in mut s.asks { standing.since_ns = UNSETTLED }
 }
 
-/// Whether the row of `ask` takes a click at `at_ns`: it waits, and has stood where it is for `STANDING_NS`.
-pub fn State.takes_click(s: State, ask: AskKey, at_ns: u64) -> bool {
+/// Whether the row of `ask` on `surface` takes a click at `at_ns`: it waits, and has stood where it is
+/// for `STANDING_NS`.
+pub fn State.takes_click(s: State, surface: AskSurface, ask: AskKey, at_ns: u64) -> bool {
     for standing in s.asks {
-        if standing.key == ask { return at_ns >= standing.since_ns && at_ns - standing.since_ns >= STANDING_NS }
+        if standing.surface == surface && standing.key == ask {
+            return at_ns >= standing.since_ns && at_ns - standing.since_ns >= STANDING_NS
+        }
     }
     false
+}
+
+/// The moment a click on an answer of `ask` is weighed at: when its button went down on that row, which
+/// is when the person aimed, and when it came up for a click whose press was not told.
+priv fn aimed(s: State, surface: AskSurface, ask: AskKey, up_ns: u64) -> u64 {
+    if s.pressed is .Some(press) && press.surface == surface && press.key == ask { press.at_ns } else { up_ns }
 }
 
 priv fn of_host(place: Place, host: u32) -> bool {
@@ -484,6 +636,7 @@ priv fn has(computers: Vec<ComputerSeen>, place: Place) -> bool {
 priv fn forget(mut s: State, host: u32) {
     s.kept.retain { place, _ => !of_host(place, host) }
     s.asks.retain { standing => standing.key.host != host }
+    if s.ask_read is .Some(read) && read.host == host { s.ask_read = .None }
     s.stopping.retain { place => !of_host(place, host) }
     let asks_of_it = s.confirm is .Some(confirm) && confirm.action.host == host
     if asks_of_it { s.confirm = .None }
@@ -562,7 +715,10 @@ priv fn refuse(mut s: State, why: QuitFailure) -> Vec<Effect> {
 /// Opens the quit question, in a window that shows: the Mac may wait on it, and a window closed to the
 /// menu bar would leave it waiting on a question nobody sees.
 priv fn ask(mut s: State) {
-    if s.overlay != .Some(.QuitConfirm) { s.search = "" }
+    if s.overlay != .Some(.QuitConfirm) {
+        s.search = ""
+        s.quit_remember = false
+    }
     s.overlay = .Some(.QuitConfirm)
     s.popover = .None
     s.window_visible = true
@@ -727,24 +883,50 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
             return [.Act(confirm.action)]
         }
         .Search(text) => s.search = text
-        .Key(code) => {
-            let is_free = s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None
-            if in_computer && is_free && lens_of_key(code) is .Some(lens) { s.lens = lens }
+        .Key(code) => if takes_keys(s) && lens_of_key(code) is .Some(lens) { s.lens = lens }
+        .Typed(ch) => if takes_keys(s) {
+            if is_letter(ch, ravine.copy.SHORTCUTS_BOUNDARY) {
+                s.dock = if s.dock == .Some(.Boundary) { .None } else { .Some(.Boundary) }
+            } else if is_letter(ch, ravine.copy.SHORTCUTS_TOGGLE_RECEIPT) {
+                return [.Shortcut(.Receipt)]
+            } else if is_letter(ch, ravine.copy.SHORTCUTS_TAKE_CHECKPOINT) {
+                return [.Shortcut(.Checkpoint)]
+            } else if is_letter(ch, ravine.copy.SHORTCUTS_FILTER) {
+                return [.Shortcut(.Filter)]
+            } else if is_letter(ch, ravine.copy.SHORTCUTS_JUMP_LATEST) {
+                return [.Shortcut(.Newest)]
+            }
         }
         .Escape => return unwind(mut s)
         .Copy(text) => return [.Copy(text)]
         .CopySelection => if in_computer && s.rows[shown].selected is .Some(seq) { return [.CopyLine(seq)] }
         .Act(action) => if holds(s, action) { return [.Act(action)] }
         .Fleet(hosts) => return follow(mut s, move hosts)
-        .Asks { rows, at_ns } => stand(mut s, rows, at_ns)
-        .Answer { ask, action, clicked_ns } => {
+        .Asks { surface, rows, at_ns } => stand(mut s, surface, rows, at_ns)
+        .Pressed { surface, ask, at_ns } => s.pressed = .Some(Press { surface, key: ask, at_ns })
+        .Answer { surface, ask, action, clicked_ns } => {
             // The keyboard answers the row it is on, wherever that row moved: only a click waits.
             let taken = match clicked_ns {
-                .Some(at_ns) => s.takes_click(ask, at_ns)
-                .None => s.asks.any { standing => standing.key == ask }
+                .Some(up_ns) => s.takes_click(surface, ask, aimed(s, surface, ask, up_ns))
+                .None => s.asks.any { standing => standing.surface == surface && standing.key == ask }
             }
+            s.pressed = .None
             if taken && holds(s, action) { return [.Act(action)] }
         }
+        // A row that opens or shuts, and rows that come or go, move those under them.
+        .ReadAsk(ask) => if s.ask_read != ask {
+            s.ask_read = ask
+            unsettle(mut s)
+        }
+        .AllAsks(all) => if s.asks_all != all {
+            s.asks_all = all
+            unsettle(mut s)
+        }
+        .Uninstalling(is_on) => {
+            s.uninstalling = is_on
+            if is_on { return float(mut s, .Some(.Servers)) }
+        }
+        .SetLook(look) => return [.SetLook(look)]
         .Resized(window) => {
             s.breakpoint = breakpoint_of(window.w)
             unsettle(mut s)
@@ -762,6 +944,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .Mac(event) => return told(mut s, event)
         .Quit => return quit(mut s, s.quit_policy)
         .QuitChoice(choice) => return choose(mut s, choice)
+        .QuitRemember(is_on) => s.quit_remember = is_on
         .QuitPolicy(policy) => s.quit_policy = policy
         .StopFailed(code) => if s.quit_phase == .Stopping { return refuse(mut s, .Refused(code)) }
     }
@@ -790,9 +973,6 @@ pub fn State.view(s: State) -> ravine.presenter.View {
         record: s.filter.clone(), selected: s.rows[slot(s.lens)].selected, docks, poll_fleet: s.deck_open
     }
 }
-
-/// The view `ravine_presenter_show` takes: all that says what the window needs from the engine now.
-pub fn build_show_json(s: State) -> str { std.json.encode(s.view()) }
 
 /// The read of the lines to draw of the record's list, which has `count`, newest first; none in Overview.
 pub fn State.rows_query(s: State, count: u64) -> Option<ravine.presenter.Query> {
