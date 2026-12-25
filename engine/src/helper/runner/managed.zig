@@ -126,11 +126,11 @@ pub const Options = struct {
     lifeline: ?Fd = null,
     vcpus: u8 = 4,
     ram_mib: u32 = 4096,
-    /// The roots the boundary checks hosts against: a file of PEM text.
+    /// The roots the boundary checks hosts against: a file of PEM text, always named.
     roots: []const u8 = default_roots_fallback,
     /// On a Mac, reads the roots macOS ships, which then stand in place of `roots`; null: `roots`.
     shipped_roots: ?mac_roots.ReadFn = null,
-    /// How long the start waits for them, from the moment it needs them.
+    /// How long they are waited for once the boundary runs.
     shipped_roots_wait_ms: u32 = 2000,
     /// Whether a resume that failed with no word on how far it got is one no vCPU was asked for. On
     /// macOS libkrun says so when some were; on Linux it says the same of both.
@@ -323,16 +323,12 @@ pub const Runner = struct {
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
     reached: ports_mod.Ports = undefined,
     reached_ready: bool = false,
-    /// The shipped roots, being read from the start on.
+    /// The shipped roots, being read from the start on; `rootsLoop`'s once that runs.
     roots_load: ?*mac_roots.Load = null,
-    /// The list the boundary reads as it starts, when it is in no file.
-    roots_held: ?[]u8 = null,
-    roots_memory: mac_roots.InMemory = undefined,
     /// The phase says `booted` after a resume that failed with no word on whether any vCPU runs. Under
     /// `mutex`.
     unsure: bool = false,
-    roots_buf: sys.PathBuf = undefined,
-    threads: [5]?std.Thread = @splat(null),
+    threads: [6]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
     pub fn create(gpa: std.mem.Allocator, lib: *krun.Lib, opts: Options) error{ OutOfMemory, NameTooLong }!*Runner {
@@ -347,7 +343,7 @@ pub const Runner = struct {
             .attached = .{ .computer = opts.computer },
             .owed_links = .{ .numbers = &r.owed_numbers },
             .owed_asks = .init(&r.owed_numbers),
-            .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
+            .net = .{ .gpa = gpa, .computer_text = undefined, .roots = if (opts.shipped_roots == null) opts.roots else "", .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
         r.net.computer_text = r.hex;
@@ -416,17 +412,18 @@ pub const Runner = struct {
 
     /// Opens the storage, the network and the machine, and publishes the control socket.
     pub fn start(r: *Runner) !void {
+        // The boundary waits for the roots it is started without, and here nobody would give it any.
+        if (r.opts.shipped_roots == null and r.opts.roots.len == 0) return error.NoRoots;
         r.wake = try sys.Wake.init();
-        // Asked for first and taken last: they are read while the storage starts.
+        // Asked for first and waited for by no step of the start: `rootsLoop` takes them.
         if (r.opts.shipped_roots) |read| r.roots_load = mac_roots.Load.begin(r.gpa, read) catch null;
         try r.startRecord();
         try r.startStorage();
         try r.makeSocketsFolder();
-        r.useShippedRoots();
         r.net_started = true;
         r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
         try r.net.start(r.dir(), r.sockets(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
-        r.dropHeldRoots();
+        if (r.opts.shipped_roots != null) r.threads[5] = try std.Thread.spawn(.{}, rootsLoop, .{r});
         try r.buildMachine();
         try r.startControl();
         r.awaitNames();
@@ -442,62 +439,69 @@ pub const Runner = struct {
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
     }
 
-    /// Points the boundary at the roots macOS ships, kept in `roots_name` in the data directory: the
-    /// boundary reads its roots from a file, once. When they cannot be had, that file still holds
-    /// what the last good read of this Mac gave, with what somebody marked as never trusted left
-    /// out. With no such list, the file of `opts.roots` stands, which knows nothing of those marks
-    /// and may lack a root the Mac trusts. The log says which.
-    ///
-    /// The boundary does not start on a list it cannot load, so each is loaded once here before it is
-    /// pointed at, and one that does not load is passed over for the next.
-    fn useShippedRoots(r: *Runner) void {
-        if (r.opts.shipped_roots == null) return;
-        const path = sys.pathZ(&r.roots_buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return;
-        const why: []const u8 = if (r.roots_load) |l| why: {
-            r.roots_load = null;
-            const pem = l.take(r.opts.shipped_roots_wait_ms) catch |err| break :why @errorName(err);
-            r.useList(path, pem) catch |err| break :why @errorName(err);
-            return;
-        } else "OutOfMemory";
-        const there = if (sys.stat(path)) |_| true else |_| false;
-        const last = there and loads(path);
-        if (last) r.net.roots = path;
-        const passed: []const u8 = if (there and !last) "; the list read last does not load and is passed over" else "";
-        if (last)
-            r.sayLine("the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
-        else
-            r.sayLine("the roots macOS ships could not be read ({s}){s}: hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, passed, r.opts.roots });
+    /// Gives the boundary the roots macOS ships. macOS's services take about a tenth of a second to
+    /// list them, which the start does not wait for: a connection that comes before them does.
+    fn rootsLoop(r: *Runner) void {
+        const ctx = r.shippedRoots() catch |why| if (r.stopping.load(.acquire)) null else r.otherRoots(@errorName(why));
+        r.net.trustBy(ctx);
     }
 
-    /// Keeps `pem`, a list just read, for later starts and points the boundary at it: at the file, or,
-    /// when that cannot be written, at the list as it is in memory. Takes `pem` over.
-    fn useList(r: *Runner, path: [:0]const u8, pem: []u8) !void {
-        var in_memory = false;
-        defer if (!in_memory) r.gpa.free(pem);
-        {
-            var once: mac_roots.InMemory = undefined;
-            try once.open(pem);
-            defer once.close();
-            if (!loads(once.path())) return error.NotAList;
-        }
-        if (r.keepRoots(path, pem)) {
-            r.net.roots = path;
-            return;
-        } else |err| {
-            try r.roots_memory.open(pem);
-            in_memory = true;
-            r.roots_held = pem;
-            r.net.roots = r.roots_memory.path();
+    /// The roots macOS ships now, kept in `roots_name` in the data directory for a later start that
+    /// cannot read them.
+    fn shippedRoots(r: *Runner) !*boundary.tls.Ctx {
+        const l = r.roots_load orelse return error.OutOfMemory;
+        r.roots_load = null;
+        const pem = try l.take(r.opts.shipped_roots_wait_ms, if (r.wake) |w| w.read_fd else -1);
+        defer r.gpa.free(pem);
+        var list: mac_roots.InMemory = undefined;
+        try list.open(pem);
+        defer list.close();
+        const ctx = trusting(list.path()) orelse return error.NotAList;
+        var buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return ctx;
+        r.keepRoots(path, pem) catch |err|
             r.sayLine("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
-        }
+        return ctx;
     }
 
-    /// Lets go of a list the boundary read from memory.
-    fn dropHeldRoots(r: *Runner) void {
-        const pem = r.roots_held orelse return;
-        r.roots_memory.close();
-        r.gpa.free(pem);
-        r.roots_held = null;
+    /// What stands for the roots macOS ships when they cannot be had, `why` says for what reason:
+    /// the file of `roots_name`, which holds what the last good read of this Mac gave, with what
+    /// somebody marked as never trusted left out. With no such list, the file of `opts.roots`, which
+    /// knows nothing of those marks and may lack a root the Mac trusts. The log says which. Null when
+    /// neither loads.
+    fn otherRoots(r: *Runner, why: []const u8) ?*boundary.tls.Ctx {
+        var buf: sys.PathBuf = undefined;
+        var there = false;
+        if (sys.pathZ(&buf, "{s}/{s}", .{ r.opts.data, roots_name })) |last| {
+            there = if (sys.stat(last)) |_| true else |_| false;
+            if (there) if (trusting(last)) |ctx| {
+                r.sayLine("the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, last });
+                return ctx;
+            };
+        } else |err| switch (err) {
+            // No list was kept at a path that long.
+            error.NameTooLong => {},
+        }
+        const passed: []const u8 = if (there) "; the list read last does not load and is passed over" else "";
+        const file = r.opts.roots;
+        if (sys.pathZ(&buf, "{s}", .{file})) |path| {
+            if (trusting(path)) |ctx| {
+                r.sayLine("the roots macOS ships could not be read ({s}){s}: hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, passed, file });
+                return ctx;
+            }
+        } else |err| switch (err) {
+            // It does not load either.
+            error.NameTooLong => {},
+        }
+        r.sayLine("the roots macOS ships could not be read ({s}){s}, and {s} does not load: no host whose traffic is read is reached in this run", .{ why, passed, file });
+        return null;
+    }
+
+    /// What the boundary checks hosts against with the list of roots at `path`; null for one its TLS
+    /// does not take.
+    fn trusting(path: [:0]const u8) ?*boundary.tls.Ctx {
+        var why: [200]u8 = undefined;
+        return boundary.host_trust.clientCtx(path, &why);
     }
 
     /// One line of the helper's log.
@@ -525,14 +529,6 @@ pub const Runner = struct {
         try sys.lockExclusive(dir_fd);
         try sys.real.removeNewFiles(r.gpa, folder);
         try sys.writeFileAtomic(folder, roots_name[roots_folder.len + 1 ..], pem);
-    }
-
-    /// Whether the boundary's TLS would take the list of roots at `path`.
-    fn loads(path: [:0]const u8) bool {
-        var why: [200]u8 = undefined;
-        const ctx = boundary.tls.stls_ctx_new(0, path.ptr, 0, &why, why.len) orelse return false;
-        boundary.tls.stls_ctx_free(ctx);
-        return true;
     }
 
     /// The link to the engine's recorder, which waits for the engine when it is not there, and
@@ -977,13 +973,6 @@ pub const Runner = struct {
     /// lock is let go last.
     pub fn deinit(r: *Runner) void {
         r.stopping.store(true, .release);
-        // A start that failed before it took them: whatever they are is freed, now or as they come.
-        if (r.roots_load) |l| {
-            const pem: []u8 = l.take(0) catch &.{};
-            r.gpa.free(pem);
-        }
-        r.roots_load = null;
-        r.dropHeldRoots();
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
         if (r.hook_ready) r.hook.wakeNames();
@@ -1011,6 +1000,12 @@ pub const Runner = struct {
             if (t.*) |th| th.join();
             t.* = null;
         }
+        // A start that failed before anyone took the roots: whatever they are is freed, now or as they come.
+        if (r.roots_load) |l| {
+            const pem: []u8 = l.take(0, -1) catch &.{};
+            r.gpa.free(pem);
+        }
+        r.roots_load = null;
         // The machine has stopped and the rings' loop with it: what is left in the rings and the
         // bridge reaches the matcher, the matcher finishes, and what that decides is written,
         // while the rings' memory, the link and the opinions are all still there.

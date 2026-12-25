@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const net = @import("net.zig");
 const tls = @import("tls.zig");
 const c = std.c;
 
@@ -24,6 +25,54 @@ pub fn clientCtx(roots: [:0]const u8, err: *[200]u8) ?*tls.Ctx {
     if (is_darwin and std.mem.eql(u8, roots, mac_file)) tls.stls_ctx_set_root_finder(ctx, appleRoot);
     return ctx;
 }
+
+/// The context for the side that faces the hosts, which a boundary may start without: on a Mac the
+/// roots come from macOS's own services, which take a while to give them. A connection that needs it
+/// before then waits, and none goes on without it.
+pub const HostSide = struct {
+    /// Null until it is given, and from then on when there is none to have.
+    ctx: std.atomic.Value(?*tls.Ctx) = .init(null),
+    /// A pipe nothing is written to: its writing end is closed once `ctx` is what it stays, which
+    /// ends every wait on the other. -1 when nothing is awaited.
+    read_fd: net.Fd = -1,
+    write_fd: net.Fd = -1,
+
+    /// One that takes `ctx` over and never waits.
+    pub fn ready(ctx: *tls.Ctx) HostSide {
+        return .{ .ctx = .init(ctx) };
+    }
+
+    /// One whose context `give` brings.
+    pub fn awaited() error{NoPipe}!HostSide {
+        var ends: [2]net.Fd = undefined;
+        if (!net.pipeCloexec(&ends)) return error.NoPipe;
+        return .{ .read_fd = ends[0], .write_fd = ends[1] };
+    }
+
+    /// Brings the context of one that is awaited, once, and takes it over. Null when no roots can be
+    /// had: each connection that needs it is refused.
+    pub fn give(h: *HostSide, ctx: ?*tls.Ctx) void {
+        h.ctx.store(ctx, .release);
+        net.close(h.write_fd);
+        h.write_fd = -1;
+    }
+
+    /// The context, waited for at most `timeout_ms`, or until `cancel` or `also` ends the wait as they
+    /// end those of `net`.
+    pub fn get(h: *const HostSide, timeout_ms: i32, cancel: net.Fd, also: net.Fd) (net.Error || error{NotSetUp})!*tls.Ctx {
+        if (h.ctx.load(.acquire)) |ctx| return ctx;
+        if (h.read_fd < 0) return error.NotSetUp;
+        try net.waitUntilEither(h.read_fd, true, net.deadlineIn(timeout_ms), cancel, also);
+        return h.ctx.load(.acquire) orelse error.NotSetUp;
+    }
+
+    /// Frees it, once no connection asks for it and nobody gives it.
+    pub fn deinit(h: *HostSide) void {
+        if (h.ctx.load(.acquire)) |ctx| tls.stls_ctx_free(ctx);
+        for ([_]net.Fd{ h.read_fd, h.write_fd }) |fd| if (fd >= 0) net.close(fd);
+        h.* = .{};
+    }
+};
 
 const Ref = ?*const anyopaque;
 
