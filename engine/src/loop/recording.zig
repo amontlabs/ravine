@@ -987,6 +987,11 @@ const Note = struct {
 
 const test_history: u128 = 0x5eed;
 
+test {
+    // The file that takes the lines of a computer's sources, which holds tests of its own.
+    _ = @import("record_server.zig");
+}
+
 test "a history's directory found after a stop is made durable before a line is written in it" {
     var sim: SimSys = .init(testing.allocator, .{});
     defer sim.deinit();
