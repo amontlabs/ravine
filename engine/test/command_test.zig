@@ -6807,6 +6807,12 @@ test "ravine server setup installs on a server that runs this release with anoth
     const listed = try runProgram(&.{ "host", "list", "--data", data }, null);
     defer listed.deinit();
     try testing.expect(std.mem.indexOf(u8, listed.out, "devbox") == null);
+    // Asked for no data directory, the server has none to say that its service uses another than.
+    const kept = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
+    defer kept.deinit();
+    // It lets this machine's key in later, as no `ravine` is behind this ssh.
+    try kept.expectCode(2);
+    try testing.expect(std.mem.startsWith(u8, kept.out, "Server me@gpu-box already runs Ravine " ++ command.manifest.version ++ "; registered as devbox.\n"));
 }
 
 test "ravine server setup keeps the data directory of the server's service, and says what another one leaves" {
