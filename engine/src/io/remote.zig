@@ -91,7 +91,7 @@ pub const Child = struct {
 };
 
 /// A session that runs with its standard error captured on a separate pipe.
-pub const ChildWithStderr = struct {
+const ChildWithStderr = struct {
     fd: Fd,
     stderr_fd: Fd,
     pid: Pid,
@@ -214,7 +214,7 @@ pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []cons
 
 /// Like `spawn`, but redirects the child's standard error to a separate pipe so the caller can
 /// inspect diagnostic output without mixing it into standard output.
-pub fn spawnWithStderr(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!ChildWithStderr {
+fn spawnWithStderr(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!ChildWithStderr {
     var argv: Argv = .{};
     try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
     return runWithStderr(ssh_path, argv.ptr());
