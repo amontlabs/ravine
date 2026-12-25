@@ -60,9 +60,17 @@ pub const HostSide = struct {
     /// The context, waited for at most `timeout_ms`, or until `cancel` or `also` ends the wait as they
     /// end those of `net`.
     pub fn get(h: *const HostSide, timeout_ms: i32, cancel: net.Fd, also: net.Fd) (net.Error || error{NotSetUp})!*tls.Ctx {
+        return h.getUntil(net.deadlineIn(timeout_ms), cancel, also);
+    }
+
+    /// As `get`, bounded by an absolute monotonic `deadline` in milliseconds.
+    pub fn getUntil(h: *const HostSide, deadline: i64, cancel: net.Fd, also: net.Fd) (net.Error || error{NotSetUp})!*tls.Ctx {
         if (h.ctx.load(.acquire)) |ctx| return ctx;
         if (h.read_fd < 0) return error.NotSetUp;
-        try net.waitUntilEither(h.read_fd, true, net.deadlineIn(timeout_ms), cancel, also);
+        net.waitUntilEither(h.read_fd, true, deadline, cancel, also) catch |err| switch (err) {
+            error.TimedOut => if (h.ctx.load(.acquire)) |ctx| return ctx else return error.TimedOut,
+            else => |e| return e,
+        };
         return h.ctx.load(.acquire) orelse error.NotSetUp;
     }
 

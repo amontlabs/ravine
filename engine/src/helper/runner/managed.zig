@@ -441,27 +441,34 @@ pub const Runner = struct {
 
     /// Gives the boundary the roots macOS ships. macOS's services take about a tenth of a second to
     /// list them, which the start does not wait for: a connection that comes before them does.
+    /// Publishes the loaded TLS context before writing the optional on-disk cache so slow storage
+    /// never delays connections that can already verify hosts.
     fn rootsLoop(r: *Runner) void {
-        const ctx = r.shippedRoots() catch |why| if (r.stopping.load(.acquire)) null else r.otherRoots(@errorName(why));
-        r.net.trustBy(ctx);
+        if (r.shippedRoots()) |got| {
+            defer r.gpa.free(got.pem);
+            r.net.trustBy(got.ctx);
+            var buf: sys.PathBuf = undefined;
+            const path = sys.pathZ(&buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return;
+            r.keepRoots(path, got.pem) catch |err|
+                r.sayLine("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
+        } else |why| {
+            const ctx = if (r.stopping.load(.acquire)) null else r.otherRoots(@errorName(why));
+            r.net.trustBy(ctx);
+        }
     }
 
-    /// The roots macOS ships now, kept in `roots_name` in the data directory for a later start that
-    /// cannot read them.
-    fn shippedRoots(r: *Runner) !*boundary.tls.Ctx {
+    /// The roots macOS ships now, returned with their PEM bytes so the caller can publish the TLS
+    /// context before keeping `roots_name` in the data directory.
+    fn shippedRoots(r: *Runner) !struct { ctx: *boundary.tls.Ctx, pem: []u8 } {
         const l = r.roots_load orelse return error.OutOfMemory;
         r.roots_load = null;
         const pem = try l.take(r.opts.shipped_roots_wait_ms, if (r.wake) |w| w.read_fd else -1);
-        defer r.gpa.free(pem);
+        errdefer r.gpa.free(pem);
         var list: mac_roots.InMemory = undefined;
         try list.open(pem);
         defer list.close();
         const ctx = trusting(list.path()) orelse return error.NotAList;
-        var buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return ctx;
-        r.keepRoots(path, pem) catch |err|
-            r.sayLine("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
-        return ctx;
+        return .{ .ctx = ctx, .pem = pem };
     }
 
     /// What stands for the roots macOS ships when they cannot be had, `why` says for what reason:

@@ -5223,12 +5223,15 @@ test "a widening the engine takes back at its own number leaves what was applied
     try run.stop();
 }
 
-/// Hands out memory that holds one byte everywhere, and says how much of it was written.
+/// Hands out memory that holds one byte everywhere, and counts how much of it was ever written once
+/// each allocation is freed (after worker threads have stopped, avoiding concurrent reads).
 const Marked = struct {
     const mark = 0x5c;
     const page = 4096;
     mutex: sys.Mutex = .{},
-    rooms: std.ArrayList([]u8) = .empty,
+    live: usize = 0,
+    peak: usize = 0,
+    written: usize = 0,
 
     fn allocator(m: *Marked) std.mem.Allocator {
         return .{ .ptr = m, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -5240,40 +5243,25 @@ const Marked = struct {
         @memset(room[0..len], mark);
         m.mutex.lock();
         defer m.mutex.unlock();
-        m.rooms.append(gpa, room[0..len]) catch {
-            gpa.rawFree(room[0..len], alignment, ra);
-            return null;
-        };
+        m.live += len;
+        m.peak = @max(m.peak, m.live);
         return room;
     }
 
     fn free(ctx: *anyopaque, room: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const m: *Marked = @ptrCast(@alignCast(ctx));
+        var pages = std.mem.window(u8, room, page, page);
+        var touched: usize = 0;
+        while (pages.next()) |p| {
+            if (!std.mem.allEqual(u8, p, mark)) touched += p.len;
+        }
         {
             m.mutex.lock();
             defer m.mutex.unlock();
-            for (m.rooms.items, 0..) |r, i| if (r.ptr == room.ptr) {
-                _ = m.rooms.swapRemove(i);
-                break;
-            };
+            m.live -= room.len;
+            m.written += touched;
         }
         gpa.rawFree(room, alignment, ra);
-    }
-
-    /// The bytes held now, and those of them in pages that were written.
-    fn held(m: *Marked) struct { room: usize, written: usize } {
-        m.mutex.lock();
-        defer m.mutex.unlock();
-        var room: usize = 0;
-        var written: usize = 0;
-        for (m.rooms.items) |r| {
-            room += r.len;
-            var pages = std.mem.window(u8, r, page, page);
-            while (pages.next()) |p| {
-                if (!std.mem.allEqual(u8, p, mark)) written += p.len;
-            }
-        }
-        return .{ .room = room, .written = written };
     }
 };
 
@@ -5283,17 +5271,18 @@ test "a computer that did nothing yet takes little of the memory its tables have
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var marked: Marked = .{};
-    defer marked.rooms.deinit(gpa);
     var lib = krun.Lib.fromTable(fake_tables[0]);
     defer lib.close() catch |err| std.debug.print("libkrun's stand-in stays open: {t}\n", .{err});
     var opts = options(&w, 1);
     opts.record = .{};
-    const r = try managed.Runner.create(marked.allocator(), &lib, opts);
-    defer r.deinit();
-    try testing.expectEqual(managed.Claimed.boot, try r.claim());
-    try r.start();
-    const held = marked.held();
+    {
+        const r = try managed.Runner.create(marked.allocator(), &lib, opts);
+        defer r.deinit();
+        try testing.expectEqual(managed.Claimed.boot, try r.claim());
+        try r.start();
+    }
     // The matcher's tables, 72 MiB, and the lines kept for the engine, 11 MiB, are nearly all of it.
-    try testing.expect(held.room > 90 << 20);
-    try testing.expect(held.written < 16 << 20);
+    try testing.expectEqual(@as(usize, 0), marked.live);
+    try testing.expect(marked.peak > 90 << 20);
+    try testing.expect(marked.written < 16 << 20);
 }

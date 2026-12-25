@@ -1731,8 +1731,8 @@ const Connection = struct {
             self.endUpstream(false);
             return "policy-narrowed";
         }
-        const conn = self.startHostTls() catch {
-            const why = self.whyNoHostTls();
+        const conn = self.startHostTls() catch |err| {
+            const why = self.whyNoHostTls(err);
             self.noteHostHandshake();
             self.endUpstream(false);
             return why;
@@ -1743,11 +1743,15 @@ const Connection = struct {
     }
 
     /// Why `startHostTls` failed. A handshake that began failed, which `noteHostHandshake` records in
-    /// full; before one, the policy cut the connection, or there was nothing to check the host
-    /// against.
-    fn whyNoHostTls(self: *const Connection) []const u8 {
+    /// full; before one, the policy cut the connection, the host closed it while roots were awaited,
+    /// or there was nothing to check the host against.
+    fn whyNoHostTls(self: *const Connection, err: (net.Error || error{NotSetUp})) []const u8 {
         if (self.upstream.conn != null) return "host-handshake-failed";
-        return if (self.entry.isCut()) "policy-narrowed" else "tls-setup-failed";
+        if (self.entry.isCut()) return "policy-narrowed";
+        return switch (err) {
+            error.Closed => "host-out-of-reach",
+            else => "tls-setup-failed",
+        };
     }
 
     /// Records why the host's TLS handshake failed.
@@ -1811,15 +1815,16 @@ const Connection = struct {
     /// Shakes hands with the host as the one the hello names, its certificate checked for that
     /// name. HTTP/1.1 is the one protocol offered: the one the boundary reads.
     fn startHostTls(self: *Connection) (net.Error || error{NotSetUp})!*tls.Conn {
+        const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
         // A policy that cuts the connection meanwhile shuts its host's socket, which ends the wait.
-        const ctx = try self.shared.host_side.get(self.shared.timeouts.handshake_ms, self.cancel, self.upstream.fd);
+        const ctx = try self.shared.host_side.getUntil(deadline, self.cancel, self.upstream.fd);
         var host_z: [255:0]u8 = undefined;
         @memcpy(host_z[0..self.host.len], self.host);
         host_z[self.host.len] = 0;
         const alpn_wire = "\x08http/1.1";
         const conn = tls.stls_client_new(ctx, self.upstream.fd, &host_z, alpn_wire.ptr, alpn_wire.len) orelse return error.NotSetUp;
         self.upstream.conn = conn;
-        try self.upstream.handshake(self.shared.timeouts.handshake_ms);
+        try self.upstream.handshake(try net.leftMs(deadline));
         return conn;
     }
 
