@@ -12,7 +12,9 @@
 //! letters are read without their case, as Go's `encoding/json` matches them (`K`, the Kelvin
 //! sign, read as `k`, and `ſ`, the long s, as `s`): `{"model":"a","Model":"b"}` holds `model`
 //! twice, and a service written in Go may take either. A string with a UTF-16 half alone may be
-//! read several ways, and is not one value.
+//! read several ways, and is not one value. A top-level key that holds a NUL makes every key
+//! unclear: a reader whose strings end at a NUL, as C's do, finds another key in it, `model` in
+//! `"model\u0000"`.
 
 const std = @import("std");
 const rules = @import("rules.zig");
@@ -129,13 +131,14 @@ const Seen = struct {
     len: usize = 0,
 };
 
-const Error = error{NotJson};
+const Error = error{ NotJson, NulInKey };
 
 const Reader = struct {
     text: []const u8,
     at: usize = 0,
 
-    /// Reads the whole document. Returns whether it is one JSON object and nothing more.
+    /// Reads the whole document. Returns whether it is one JSON object and nothing more, with no NUL
+    /// in a top-level key.
     fn document(r: *Reader, keys: []const []const u8, seen: []Seen, bufs: *Bufs) bool {
         r.object(keys, seen, bufs) catch return false;
         r.space();
@@ -171,6 +174,7 @@ const Reader = struct {
             r.space();
             var key_buf: [key_max]u8 = undefined;
             const key = try r.string(&key_buf);
+            if (key.nul) return error.NulInKey;
             r.space();
             try r.take(':');
             r.space();
@@ -278,6 +282,8 @@ const Reader = struct {
         whole: bool,
         /// It holds a UTF-16 half alone, which services read in different ways.
         halves: bool,
+        /// It holds a NUL, where some services end it. Only an escape writes one.
+        nul: bool,
     };
 
     /// How many bytes at the start of `text` are plain JSON string ASCII (`0x20..0x7f` excluding
@@ -303,7 +309,7 @@ const Reader = struct {
     /// A string, its escapes resolved into `buf`, as much of it as fits.
     fn string(r: *Reader, buf: []u8) Error!Str {
         try r.take('"');
-        var out: Str = .{ .len = 0, .whole = true, .halves = false };
+        var out: Str = .{ .len = 0, .whole = true, .halves = false, .nul = false };
         while (true) {
             const plain = plainAsciiRun(r.text[r.at..]);
             if (plain > 0) {
@@ -337,6 +343,7 @@ const Reader = struct {
                         continue;
                     }
                     const unit = try r.hex4();
+                    if (unit == 0) out.nul = true;
                     var cp: u21 = unit;
                     if (unit >= 0xd800 and unit <= 0xdbff) {
                         // A high half: its low half must follow at once.
@@ -512,6 +519,25 @@ test "a field is unclear when absent, written twice in any case, not a string, t
     try expectOne("a", readOne("{\"\u{212A}ind\":\"a\"}", "kind"));
     // Exactly 64 visible bytes fit.
     try expectOne(&@as([64]u8, @splat('a')), readOne("{\"model\":\"" ++ &@as([64]u8, @splat('a')) ++ "\"}", "model"));
+}
+
+test "a top-level key that holds a NUL makes every key unclear" {
+    const bodies = [_][]const u8{
+        // A reader whose strings end at a NUL finds `action` twice in each, and may take either.
+        "{\"action\\u0000\":\"delete\",\"action\":\"status\"}",
+        "{\"action\":\"status\",\"action\\u0000\":\"delete\"}",
+        // In a key longer than any compared, and in one that also holds a UTF-16 half alone.
+        "{\"action\\u0000" ++ &@as([300]u8, @splat('x')) ++ "\":\"delete\",\"action\":\"status\"}",
+        "{\"action\":\"status\",\"action\\u0000\\ud800\":\"delete\"}",
+        // In a key that starts as no ruled key does.
+        "{\"x\\u0000\":1,\"action\":\"status\"}",
+    };
+    for (bodies) |body| {
+        errdefer std.debug.print("{s}\n", .{body});
+        try expectUnclear(readOne(body, "action"));
+    }
+    // One in another field's value, or in a key deeper down, names no top-level key.
+    try expectOne("status", readOne("{\"x\":\"action\\u0000\",\"y\":{\"action\\u0000\":1},\"action\":\"status\"}", "action"));
 }
 
 test "a key is unclear when a reader that goes by the body's content type finds it another way" {
