@@ -18,6 +18,7 @@
 const std = @import("std");
 
 const api = @import("engine").api;
+const io = @import("io");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const magic = "RAVNREC\x00".*;
@@ -93,7 +94,7 @@ pub fn segmentNumber(name: []const u8) ?u32 {
 
 pub fn encodeFrameHeader(line: []const u8, out: *[frame_header_size]u8) void {
     std.mem.writeInt(u32, out[0..4], @intCast(line.len), .little);
-    std.mem.writeInt(u32, out[4..8], api.crc32c(line), .little);
+    std.mem.writeInt(u32, out[4..8], io.crc32c.of(line), .little);
 }
 
 pub fn lineHash(line: []const u8) [32]u8 {
@@ -576,7 +577,7 @@ pub const Frames = struct {
         if (len > line_size_max) return .{ .damaged = at };
         if (self.bytes.len - at - frame_header_size < len) return .{ .torn = at };
         const line = self.bytes[at + frame_header_size ..][0..len];
-        if (api.crc32c(line) != crc) return .{ .damaged = at };
+        if (io.crc32c.of(line) != crc) return .{ .damaged = at };
         self.pos = at + frame_header_size + len;
         return .{ .line = .{ .offset = at, .bytes = line } };
     }
