@@ -684,7 +684,8 @@ fn build(world: *const World, registry: *const Registry, name: []const u8, host:
     if (host) |h| return buildOnHost(world, world.out, registry.data_dir, h, name, &loaded, paths);
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
-    const planned = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch) orelse {
+    // The disk it builds is for computers of this machine.
+    const planned = readPreflightFor(machineBounds(), report, loaded.source, &loaded.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
@@ -1780,6 +1781,10 @@ test "a recipe that asks for more than this machine has makes no computer here, 
         .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_preflight_refused, f.recipe),
     }
     try std.testing.expect(std.mem.indexOf(u8, l.out.written(), "this host does not have that much memory") != null);
+    // Nor is its disk built here, where no computer could be made from it.
+    l.out.clearRetainingCapacity();
+    try std.testing.expectEqual(RecipeFailure.recipe_preflight_refused, (try build(&world, &registry, "large", null, .{})).?.recipe);
+    try std.testing.expect(std.mem.indexOf(u8, l.out.written(), "this host does not have that much memory") != null);
 
     // One it can hold goes on to its disk, whose base system is not here.
     _ = try registry.register(gpa, "small", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
@@ -1787,6 +1792,7 @@ test "a recipe that asks for more than this machine has makes no computer here, 
         .ready => return error.TestUnexpectedResult,
         .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_base_missing, f.recipe),
     }
+    try std.testing.expectEqual(RecipeFailure.recipe_base_missing, (try build(&world, &registry, "small", null, .{})).?.recipe);
 }
 
 test "a machine that says a little less than the memory it was sold with may give it all, and no more" {
