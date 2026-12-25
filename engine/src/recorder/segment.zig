@@ -131,10 +131,13 @@ pub const LineHead = struct {
     kind: []const u8,
     /// Whether `source` is strictly an engine event source (`io.json.isEngineSource`).
     source_is_engine: bool = false,
-    /// True when the line is a flat canonical JSON object with unique keys, no escapes, depth <= 2,
-    /// `seq <= maxInt(i64)`, valid `is`, and (for engine `computer_checkpoint`) positive `checkpoint`.
+    /// True when the fast path read the line to its end: a canonical JSON object with no field twice
+    /// at any depth, no escape in a name, no value deeper than `simple_depth_max`, `seq <=
+    /// maxInt(i64)`, valid `is`, and (for engine `computer_checkpoint`) positive `checkpoint`.
+    read_whole: bool = false,
+    /// `read_whole`, with no escape and no byte past ASCII in the line: its bytes are its text.
     clean_json: bool = false,
-    /// The line's `count`, read only when `clean_json` is set: null then says the line has none
+    /// The line's `count`, read only when `read_whole` is set: null then says the line has none
     /// that names both a count and a number.
     counted: ?Counted = null,
 };
@@ -223,7 +226,9 @@ fn Once(comptime T: type) type {
     };
 }
 
-fn scanSimpleJsonStr(s: []const u8) ?[]const u8 {
+/// How many bytes at the start of `s` are ASCII a string holds as they are: no quote, no backslash,
+/// no control character.
+fn plainRun(s: []const u8) usize {
     var i: usize = 0;
     const Vec = @Vector(16, u8);
     const v_lo: Vec = @splat(0x20);
@@ -236,12 +241,56 @@ fn scanSimpleJsonStr(s: []const u8) ?[]const u8 {
         if (@reduce(.Or, bad)) break;
         i += 16;
     }
-    while (i < s.len) : (i += 1) {
-        const c = s[i];
-        if (c == '"') return s[0..i];
-        if (c < 0x20 or c >= 0x80 or c == '\\') return null;
+    while (i < s.len and s[i] >= 0x20 and s[i] < 0x80 and s[i] != '"' and s[i] != '\\') i += 1;
+    return i;
+}
+
+/// The text of a string that holds only plain ASCII, `s` starting after its first quote.
+fn scanSimpleJsonStr(s: []const u8) ?[]const u8 {
+    const n = plainRun(s);
+    return if (n < s.len and s[n] == '"') s[0..n] else null;
+}
+
+/// Reads past a string whose first quote is before `pos`. `clean` is cleared for one that holds an
+/// escape or a byte past ASCII. False for what the full reader refuses, and for an escape of half a
+/// character (`\ud83d`), whose other half only the full reader looks for.
+fn skipString(line: []const u8, pos: *usize, clean: *bool) bool {
+    const start = pos.*;
+    var i = start;
+    var past_ascii = false;
+    while (true) {
+        i += plainRun(line[i..]);
+        const left = line[i..];
+        if (left.len == 0) return false;
+        switch (left[0]) {
+            '"' => {
+                if (past_ascii and !std.unicode.utf8ValidateSlice(line[start..i])) return false;
+                pos.* = i + 1;
+                return true;
+            },
+            '\\' => {
+                clean.* = false;
+                if (left.len < 2) return false;
+                switch (left[1]) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 2,
+                    'u' => {
+                        if (left.len < 6) return false;
+                        for (left[2..6]) |digit| if (!std.ascii.isHex(digit)) return false;
+                        const surrogate = (left[2] == 'd' or left[2] == 'D') and left[3] >= '8';
+                        if (surrogate) return false;
+                        i += 6;
+                    },
+                    else => return false,
+                }
+            },
+            0x80...0xff => {
+                clean.* = false;
+                past_ascii = true;
+                i += 1;
+            },
+            else => return false,
+        }
     }
-    return null;
 }
 
 fn scanSimpleUint(s: []const u8) ?struct { val: u64, len: usize } {
@@ -281,9 +330,67 @@ pub fn isEnvelopeKey(k: []const u8) bool {
     };
 }
 
-/// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no escapes, whitespace,
-/// or nested values but `source` and the `count` a counted line has right after its kind).
-/// Returns null on any deviation so `parseLineHead` falls back to the full streaming
+/// How deep the values of a line's own fields may be for the fast path, and how many fields one
+/// object may have: a write of a file says where it wrote as `"ranges":[{"start":1,"len":2}]`.
+const simple_depth_max = 4;
+const simple_fields_max = 16;
+
+/// Reads past the value at `pos`: a string (`skipString`), a whole number, true, false, null, or an
+/// array or an object of them, with no space, each of an object's fields once and none with an escape
+/// in its name. False for anything else, valid JSON or not.
+fn skipSimpleValue(line: []const u8, pos: *usize, depth: usize, clean: *bool) bool {
+    if (pos.* >= line.len) return false;
+    switch (line[pos.*]) {
+        '"' => {
+            pos.* += 1;
+            return skipString(line, pos, clean);
+        },
+        '0'...'9' => {
+            pos.* += (scanSimpleUint(line[pos.*..]) orelse return false).len;
+            return true;
+        },
+        '-' => {
+            pos.* += 1;
+            if (pos.* >= line.len or line[pos.*] < '1' or line[pos.*] > '9') return false;
+            pos.* += (scanSimpleUint(line[pos.*..]) orelse return false).len;
+            return true;
+        },
+        't' => return consumeLiteral(line, pos, "true"),
+        'f' => return consumeLiteral(line, pos, "false"),
+        'n' => return consumeLiteral(line, pos, "null"),
+        '[' => {
+            if (depth == 0) return false;
+            pos.* += 1;
+            if (consumeLiteral(line, pos, "]")) return true;
+            while (true) {
+                if (!skipSimpleValue(line, pos, depth - 1, clean)) return false;
+                if (consumeLiteral(line, pos, "]")) return true;
+                if (!consumeLiteral(line, pos, ",")) return false;
+            }
+        },
+        '{' => {
+            if (depth == 0) return false;
+            pos.* += 1;
+            if (consumeLiteral(line, pos, "}")) return true;
+            var names: [simple_fields_max][]const u8 = undefined;
+            for (&names, 0..) |*name, n| {
+                if (!consumeLiteral(line, pos, "\"")) return false;
+                name.* = scanSimpleJsonStr(line[pos.*..]) orelse return false;
+                pos.* += name.len + 1;
+                for (names[0..n]) |before| if (std.mem.eql(u8, before, name.*)) return false;
+                if (!consumeLiteral(line, pos, ":") or !skipSimpleValue(line, pos, depth - 1, clean)) return false;
+                if (consumeLiteral(line, pos, "}")) return true;
+                if (!consumeLiteral(line, pos, ",")) return false;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no whitespace, no escape but in
+/// the value of a field of its own, and no such field named `count` that holds an object but the one a
+/// counted line has right after its kind). Returns null on any deviation so `parseLineHead` falls back to the full streaming
 /// `std.json.Scanner`.
 fn parseLineHeadFast(line: []const u8) ?LineHead {
     var pos: usize = 0;
@@ -352,6 +459,7 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
     var extra_keys: [16][]const u8 = undefined;
     var extra_count: usize = 0;
     var checkpoint_ok = false;
+    var clean = true;
 
     var counted: ?Counted = null;
     if (consumeLiteral(line, &pos, ",\"count\":{\"id\":")) {
@@ -384,27 +492,14 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
 
         if (pos >= line.len) return null;
         switch (line[pos]) {
-            '"' => {
-                pos += 1;
-                const sv = scanSimpleJsonStr(line[pos..]) orelse return null;
-                pos += sv.len + 1;
+            '1'...'9' => if (std.mem.eql(u8, k, "checkpoint")) {
+                checkpoint_ok = true;
             },
-            '0'...'9' => {
-                const nv = scanSimpleUint(line[pos..]) orelse return null;
-                pos += nv.len;
-                if (nv.val > 0 and std.mem.eql(u8, k, "checkpoint")) checkpoint_ok = true;
-            },
-            '-' => {
-                pos += 1;
-                if (pos >= line.len or line[pos] < '1' or line[pos] > '9') return null;
-                const nv = scanSimpleUint(line[pos..]) orelse return null;
-                pos += nv.len;
-            },
-            't' => if (!consumeLiteral(line, &pos, "true")) return null,
-            'f' => if (!consumeLiteral(line, &pos, "false")) return null,
-            'n' => if (!consumeLiteral(line, &pos, "null")) return null,
-            else => return null,
+            // A count whose number is not read here is the full reader's.
+            '{' => if (std.mem.eql(u8, k, "count")) return null,
+            else => {},
         }
+        if (!skipSimpleValue(line, &pos, simple_depth_max, &clean)) return null;
     }
 
     if (pos + 1 != line.len or line[pos] != '}') return null;
@@ -420,7 +515,8 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
         .is = is_val,
         .kind = kind_val,
         .source_is_engine = source_is_engine,
-        .clean_json = true,
+        .read_whole = true,
+        .clean_json = clean,
         .counted = counted,
     };
 }
@@ -602,7 +698,7 @@ test "a header round-trips and refuses a newer format" {
 test "a line read the fast way says what the full reader says of it, and one it cannot vouch for goes to the full reader" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const Case = struct { source: []const u8 = "\"outside\":\"boundary\"", rest: []const u8, fast: bool, counted: ?Counted = null };
+    const Case = struct { source: []const u8 = "\"outside\":\"boundary\"", kind: []const u8 = "tool_call", rest: []const u8, fast: bool, clean: bool = true, counted: ?Counted = null };
     const cases = [_]Case{
         .{ .rest = "", .fast = true },
         .{ .rest = ",\"count\":{\"id\":3,\"n\":0}", .fast = true, .counted = .{ .id = 3, .n = 0 } },
@@ -616,20 +712,89 @@ test "a line read the fast way says what the full reader says of it, and one it 
         .{ .rest = ",\"count\":{\"id\":3,\"n\":18446744073709551615}", .fast = false },
         .{ .rest = ",\"count\":{\"id\":3,\"n\":1},\"count\":2", .fast = false },
         .{ .rest = ",\"tool\":\"sh\",\"count\":{\"id\":3,\"n\":1}", .fast = false },
-        .{ .rest = ",\"tool\":\"a\\nb\"", .fast = false },
+        // An escape or a byte past ASCII in a value: read, and not clean.
+        .{ .rest = ",\"tool\":\"a\\nb\"", .fast = true, .clean = false },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":41},\"command\":\"sh -c \\\"a\\\" \\\\ \\/ \\b\\f\\n\\r\\t\\u001b\\uABcd\",\"path\":\"/caf\u{e9}/\u{1f600}\"", .fast = true, .clean = false, .counted = .{ .id = 3, .n = 41 } },
+        .{ .rest = ",\"x\":[{\"a\":\"b\\u0041\"}]", .fast = true, .clean = false },
+        .{ .rest = ",\"x\":\"\\ud83d\\ude00\"", .fast = false },
+        .{ .rest = ",\"to\\u006fl\":1", .fast = false },
+        .{ .rest = ",\"x\":{\"\u{e9}\":1}", .fast = false },
+        // As the disk tap says a write of a file (`managed_record.writeFileChange`).
+        .{ .rest = ",\"count\":{\"id\":2,\"n\":9},\"op\":\"write\",\"path\":\"/a\",\"ino\":7,\"metadata\":false,\"ranges\":[{\"start\":10,\"len\":2},{\"start\":40,\"len\":1}]", .fast = true, .counted = .{ .id = 2, .n = 9 } },
+        .{ .rest = ",\"x\":[],\"y\":{},\"z\":[[[[1]]]],\"w\":{\"seq\":{\"v\":[null,true,-3]}}", .fast = true },
+        .{ .rest = ",\"z\":[[[[[1]]]]]", .fast = false },
+        .{ .rest = ",\"x\":{\"a\":1,\"b\":2,\"a\":3}", .fast = false },
+        .{ .rest = ",\"x\":[1, 2]", .fast = false },
+        .{ .rest = ",\"x\":[1.5]", .fast = false },
+        .{ .rest = ",\"x\":{\"count\":{\"id\":3,\"n\":1}}", .fast = true },
+        .{ .rest = ",\"count\":[{\"id\":3,\"n\":1}]", .fast = true },
+        .{ .rest = ",\"count\":{}", .fast = false },
+        .{ .rest = ",\"x\":[{\"a\":1,\"a\":2}]", .fast = false },
+        .{ .rest = ",\"x\":[[]],\"y\":{\"\":1}", .fast = true },
+        .{ .rest = ",\"x\":{\"1\":1,\"2\":1,\"3\":1,\"4\":1,\"5\":1,\"6\":1,\"7\":1,\"8\":1,\"9\":1,\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1}", .fast = true },
+        .{ .rest = ",\"x\":{\"1\":1,\"2\":1,\"3\":1,\"4\":1,\"5\":1,\"6\":1,\"7\":1,\"8\":1,\"9\":1,\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1}", .fast = false },
+        .{ .source = "\"engine_event\":9", .kind = "computer_checkpoint", .rest = ",\"checkpoint\":4,\"cutoffs\":[{\"last\":2}]", .fast = true },
+        .{ .source = "\"engine_event\":9", .kind = "computer_checkpoint", .rest = ",\"checkpoint\":[4],\"x\":{\"checkpoint\":4}", .fast = false },
     };
     for (cases) |c| {
-        const line = try std.fmt.allocPrint(arena.allocator(), "{{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"7\",\"source\":{{{s}}},\"is\":\"fact\",\"kind\":\"tool_call\"{s}}}", .{ c.source, c.rest });
+        const line = try std.fmt.allocPrint(arena.allocator(), "{{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"7\",\"source\":{{{s}}},\"is\":\"fact\",\"kind\":\"{s}\"{s}}}", .{ c.source, c.kind, c.rest });
         var full = try parseLineHeadFull(arena.allocator(), line);
         const fast = parseLineHeadFast(line);
         try std.testing.expectEqual(c.fast, fast != null);
         const got = fast orelse continue;
-        try std.testing.expect(got.clean_json);
         try std.testing.expectEqualDeep(c.counted, got.counted);
-        full.clean_json = true;
+        full.read_whole = true;
+        full.clean_json = c.clean;
         full.counted = c.counted;
         try std.testing.expectEqualDeep(full, got);
     }
+}
+
+test "the fast reader leaves what is no canonical value to the full reader" {
+    for ([_][]const u8{ "[1,]", "[,1]", "{\"a\":1,}", "[1 2]", "[01]", "[-0]", "[1e5]", "[1.0]", "[1234567890123456789]", "[1}", "[", "{\"a\"}", "{\"a\":}", "{a:1}", "[\"", "[tru]", "\"\\", "\"\\\"", "\"\\x\"", "\"\\u00g0\"", "\"\\u+041\"", "\"\\u004\"", "\"\\u0041", "\"\\udc00\"", "\"\\uD83D\"", "\"\xc3\"", "\"\xc3\\n\xa9\"", "\"\xed\xa0\x80\"", "\"a\nb\"" }) |value| {
+        var pos: usize = 0;
+        var clean = true;
+        try std.testing.expect(!skipSimpleValue(value, &pos, simple_depth_max, &clean) or pos != value.len);
+    }
+}
+
+test "the fast reader takes no line std.json refuses, whatever is put in, taken out or doubled" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const start = "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"7\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"k\"";
+    const own = ",\"count\":{\"id\":3,\"n\":41},\"a\":[{\"s\":1,\"l\":-2},{\"s\":0}],\"b\":{\"c\":[\"x\",null],\"d\":{}},\"e\":true,\"f\":\"a \\\"b\\\" \\u001b c\\\\ \xc3\xa9\"}";
+    const parts = [_][]const u8{ "[", "]", "{", "}", ",", ":", "\"", "\"s\":", "\"count\":", "\"v\":", "0", "-", "1", ".", "e", " ", "\\", "null", "{}", "[]", "\x00", "\xc3", "\xa9", "\\\"", "\\u", "\\u00", "\\ud83d", "\\ude00", "\\/", "\xe2\x82\xac", "\x7f" };
+    var prng: std.Random.DefaultPrng = .init(5);
+    const r = prng.random();
+    var taken: usize = 0;
+    for (0..60_000) |_| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var line: std.ArrayList(u8) = .empty;
+        try line.appendSlice(a, start ++ own);
+        for (0..1 + r.uintLessThan(usize, 3)) |_| {
+            const at = start.len + r.uintLessThan(usize, line.items.len - start.len);
+            const n = r.uintAtMost(usize, @min(8, line.items.len - at));
+            switch (r.uintLessThan(u8, 3)) {
+                0 => try line.insertSlice(a, at, parts[r.uintLessThan(usize, parts.len)]),
+                1 => try line.replaceRange(a, at, n, ""),
+                else => try line.insertSlice(a, at, try a.dupe(u8, line.items[at..][0..n])),
+            }
+        }
+        const got = parseLineHeadFast(line.items) orelse continue;
+        taken += 1;
+        var full = try parseLineHeadFull(a, line.items);
+        full.read_whole = true;
+        full.clean_json = for (line.items) |b| {
+            if (b == '\\' or b >= 0x80) break false;
+        } else true;
+        full.counted = got.counted;
+        try std.testing.expectEqualDeep(full, got);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, line.items, .{});
+        const count = value.object.get("count");
+        try std.testing.expectEqual(count != null and count.? == .object, got.counted != null);
+    }
+    try std.testing.expect(taken > 3000);
 }
 
 test "a line with a field twice, of another type or missing is damaged, and one of a newer version is refused as such first" {

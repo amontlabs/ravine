@@ -108,8 +108,9 @@ fn mib(bytes: usize) f64 {
 
 const t0: i64 = 1_764_288_000_000_000_000;
 
-/// The fields of a line of the bench's record: a checkpoint's, or a tool call's as a helper sends
-/// it, with its count and a command long enough that a line is about 340 bytes.
+/// The fields of a line of the bench's record: a checkpoint's, or, by turns, a write of a file as the
+/// disk tap says it, most of what a build leaves, and a tool call's. Each has its count, and is long
+/// enough that a line is about 340 to 480 bytes.
 const Fields = struct {
     checkpoint: ?u64,
     n: u64,
@@ -131,16 +132,32 @@ const Fields = struct {
         }
         try jw.objectField("count");
         try jw.write(.{ .id = @as(u64, 1), .n = f.n });
+        if (isWrite(f.n)) {
+            var path_buf: [96]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/home/agent/project/node_modules/package-{d}/dist/esm/file-{d}.js", .{ f.n / 40, f.n }) catch "file";
+            inline for (.{ "op", "path", "ino", "gen", "commit", "size", "mode", "metadata", "checksum_unchecked", "ranges" }, .{ "write", path, 1000 + f.n, 1, f.n / 500, 4096, 0o100644, false, false, [_]struct { start: u64, len: u64 }{.{ .start = 100_000 + 8 * f.n, .len = 8 }} }) |name, value| {
+                try jw.objectField(name);
+                try jw.write(value);
+            }
+            return;
+        }
         try jw.objectField("tool");
         try jw.write("bench");
         try jw.objectField("command");
         var buf: [96]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "cargo test --package ravine-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
+        // Every other command holds quotes, which its line escapes.
+        const quote = if (f.n % 4 == 1) "\"" else "x";
+        const text = std.fmt.bufPrint(&buf, "cargo test --package {s}ravine-bench{s} --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxx", .{ quote, quote, f.n }) catch "cargo";
         try jw.write(text);
     }
 };
 
 const checkpoint_every = 200;
+
+/// Whether line `n` of the bench's record is a write of a file.
+fn isWrite(n: u64) bool {
+    return n % 2 == 0;
+}
 
 /// Writes `lines` lines into the scope at `dir`, a checkpoint every `checkpoint_every`, and
 /// returns how many checkpoints it took. A checkpoint's line is written as the engine writes it,
@@ -156,8 +173,8 @@ fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, history: u128, compute
         const is_cp = n % checkpoint_every == 0;
         if (is_cp) checkpoints += 1;
         const time = t0 + @as(i64, @intCast(n)) * std.time.ns_per_ms;
-        const source: recorder.Source = if (is_cp) .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } } else .{ .outside_fact = .boundary };
-        try scope.append(time, if (is_cp) "computer_checkpoint" else "tool_call", source, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
+        const source: recorder.Source = if (is_cp) .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } } else .{ .outside_fact = if (isWrite(n)) .disk_tap else .boundary };
+        try scope.append(time, if (is_cp) "computer_checkpoint" else if (isWrite(n)) "file_change" else "tool_call", source, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
         if (n % 4096 == 0) try scope.commit();
     }
     try scope.commit();
@@ -350,11 +367,13 @@ fn benchReads(lines: u64) !void {
     try b.readAndSay("record.verify", .{ .record = .{ .verify = .{ .computer = @fromBackingInt(1) } } });
 }
 
-/// What taking up the counts of a computer's sources costs, as when the first of them says
-/// hello after the engine started: every line of its record is read.
+/// What opening a computer's record costs, every line of it read and checked, and what taking up the
+/// counts of its sources costs then, as when the first of them says hello.
 fn benchCounts(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
+    const opened = nowNs();
     var scope = try recorder.Scope.open(gpa, dir, 1);
     defer scope.close();
+    say("a record opened", .{ .ns = nowNs() - opened, .peak = 0 }, "");
     const fields = try gpa.alloc(u8, recorder.counts.frame_size_max);
     defer gpa.free(fields);
     var log: recorder.counts.ScopeLog = .{ .scope = &scope, .guard = null };
@@ -372,7 +391,7 @@ fn benchStartup(scopes: u64) !void {
     const data = try tmp.sub(&data_buf, "data");
     var mock: drivers.MockDriver = .{};
     const history = try newHistory(gpa, data, mock.driver());
-    // Some ten segments of each scope: 2,000 lines of about 340 bytes, 64 KiB a segment.
+    // Some ten segments of each scope: 2,000 lines of about 400 bytes, 64 KiB a segment.
     const per_scope = 2000;
     var c: u64 = 1;
     while (c <= scopes) : (c += 1) {

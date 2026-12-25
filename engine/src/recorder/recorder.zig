@@ -199,6 +199,7 @@ const Chain = struct {
             .section = sectionOf(kind, is_report, !is_report and lh.source_is_engine),
             .is_report = is_report,
             .is_valid_class = is_report or std.mem.eql(u8, lh.is, "fact"),
+            .read_whole = lh.read_whole,
             .clean_json = lh.clean_json,
             .counted = lh.counted,
             .kind_name = lh.kind,
@@ -207,9 +208,9 @@ const Chain = struct {
     }
 
     /// As `line`, without classifying `StoredKind`/`Section` (unused by full-record verification).
-    /// Returns whether `arena` may have been written to (true only on the non-canonical fallback).
+    /// Returns whether `arena` may have been written to (true only when the full reader ran).
     fn verifyLine(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!bool {
-        return !(try c.next(arena, bytes)).head.clean_json;
+        return !(try c.next(arena, bytes)).head.read_whole;
     }
 };
 
@@ -653,6 +654,10 @@ pub const Scope = struct {
     /// Lines in this scope written as reports (`is_report`), maintained across appends, recovery,
     /// and rollback so callers can show exact report counts without reading the whole record.
     report_count: u64 = 0,
+    /// What the lines read as the scope was opened say of its sources' counts. They are never taken
+    /// back. Null for the engine's own scope, whose lines no source numbers, and when one of them
+    /// could not be read for it: a hello then reads the scope from its first line.
+    standing: ?counts.Standing = null,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -843,6 +848,7 @@ pub const Scope = struct {
 
     fn recover(self: *Scope, segments: []const u32, opts: OpenOptions) OpenError!void {
         const ops = self.ops;
+        if (self.computer != 0) self.standing = .{};
         const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.NameTooLong => return error.Damaged,
@@ -1061,8 +1067,16 @@ pub const Scope = struct {
                         },
                         error.VersionUnsupported, error.OutOfMemory => |e| return e,
                     };
-                    if (!line.clean_json) arena_dirty = true;
+                    if (!line.read_whole) arena_dirty = true;
                     self.noteLine(&line, prev);
+                    if (self.standing) |*s| {
+                        if (s.take(r.arena.allocator(), &line)) |used| {
+                            if (used) arena_dirty = true;
+                        } else |_| {
+                            self.standing = null;
+                            arena_dirty = true;
+                        }
+                    }
                     end = l.offset + segment.frame_header_size + l.bytes.len;
                     r.last_time_ns = line.time_ns;
                     r.last_line_segment = n;
@@ -2017,8 +2031,9 @@ pub const Line = struct {
     section: Section = .reports,
     is_report: bool = false,
     is_valid_class: bool = true,
+    /// These three as `segment.LineHead` has them.
+    read_whole: bool = false,
     clean_json: bool = false,
-    /// As `segment.LineHead.counted`.
     counted: ?segment.Counted = null,
     kind_name: []const u8 = "",
     /// True on the last line of this block handed to a `walk` visitor.
@@ -2375,8 +2390,8 @@ pub const Page = struct {
     lines: u64,
     /// The last line handed out, when more lines match after it.
     next_seq: ?u64,
-    /// True when every line appended to the page passed `segment.parseLineHead`'s canonical flat
-    /// JSON validator (no escapes, unique keys, depth <= 2, valid envelope & checkpoint).
+    /// True when every line appended to the page passed `segment.parseLineHead`'s canonical
+    /// JSON validator (`segment.LineHead.clean_json`).
     all_clean_json: bool = true,
 };
 
@@ -5489,10 +5504,10 @@ test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and
     );
     defer gpa.free(l1);
     const h1_hex = segment.hexOf(&segment.lineHash(l1));
-    // Non-canonical line with escaped string (exercises slow parser + arena_dirty path).
+    // An escape in the kind is the full reader's, which takes room for the kind in the arena.
     const l2 = try std.fmt.allocPrint(
         gpa,
-        "{{\"v\":2,\"seq\":2,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{{\"inside\":\"probe\"}},\"is\":\"report\",\"kind\":\"file\",\"path\":\"a\\nb\"}}",
+        "{{\"v\":2,\"seq\":2,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{{\"inside\":\"probe\"}},\"is\":\"report\",\"kind\":\"fi\\u006ce\",\"path\":\"a\\nb\"}}",
         .{h1_hex},
     );
     defer gpa.free(l2);
