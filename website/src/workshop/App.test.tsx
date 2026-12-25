@@ -4,7 +4,6 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { SiteChanged } from './chunks';
 import { readBuildData } from './data';
 import { PLAN_URL, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { clientBuildData } from './plan';
@@ -212,20 +211,6 @@ describe('Workshop App', () => {
     await user.click(within(row).getByRole('button', { name: 'Design notes' }));
     await waitFor(() => expect(within(row).getByText('Engine notes text.')).toBeInTheDocument());
     expect(loadNotes).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not ask again for notes the site no longer serves', async () => {
-    const user = userEvent.setup();
-    window.history.replaceState(null, '', '/workshop#area/core/engine-program-and-clients');
-    const loadNotes = vi.fn(async () => { throw new SiteChanged(); });
-    render(<App data={REAL_DATA} loadNotes={loadNotes} />);
-    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
-
-    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
-    await waitFor(() => expect(within(row).getByText(/Notes could not load/)).toBeInTheDocument());
-    await user.click(within(row).getByRole('button', { name: 'Hide design notes' }));
-    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
-    expect(loadNotes).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the area in view when "Skip to content" is used', async () => {

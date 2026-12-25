@@ -1,7 +1,5 @@
 /// <reference types="vite/client" />
 
-declare const __WORKSHOP_BUILD__: string;
-
 declare module 'virtual:workshop-data' {
   import type { BuildData } from './plan';
   const data: BuildData;

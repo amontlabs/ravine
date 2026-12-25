@@ -3,8 +3,7 @@ import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { createReadStream, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { extname, resolve, sep } from 'node:path';
+import { extname, resolve } from 'node:path';
 import { planDir, readCheckedPlan, toBuildData, toClientNotes } from './src/workshop/data.ts';
 import { clientBuildData } from './src/workshop/plan.ts';
 import { FILMS_URL, filmFileFor, filmFiles, writeFilms } from './scripts/films.mjs';
@@ -45,31 +44,6 @@ function workshopNotes(): Plugin {
     load(source) {
       if (source !== `\0${id}`) return null;
       return `export default ${JSON.stringify(toClientNotes(getCheckedPlan()))};`;
-    },
-  };
-}
-
-/**
- * The id of this build, written into the Workshop's page (`<meta name="workshop-build">`) and into its script
- * (`__WORKSHOP_BUILD__`), so a page left open can tell that the site now serves another build (src/workshop/chunks.ts).
- * A new id for every build: it is part of the script, so the script's name changes with it and a browser never holds
- * one build's script under another build's page. The dev server and the tests have none.
- */
-function workshopBuild(): Plugin {
-  const id = randomUUID();
-  let building = false;
-  return {
-    name: 'workshop-build',
-    config: (_config, env) => {
-      building = env.command === 'build';
-      return { define: { __WORKSHOP_BUILD__: JSON.stringify(building ? id : '') } };
-    },
-    transformIndexHtml: {
-      order: 'pre',
-      handler(html, context) {
-        if (!building || !context.filename.endsWith(`${sep}workshop${sep}index.html`)) return html;
-        return [{ tag: 'meta', attrs: { name: 'workshop-build', content: id }, injectTo: 'head-prepend' }];
-      },
     },
   };
 }
@@ -213,13 +187,12 @@ const jsdomTsTests = [
   'src/home.test.ts',
   'src/nav.test.ts',
   'src/trilogy/sculpture/optics.test.ts',
-  'src/workshop/chunks.test.ts',
 ];
 
 export default defineConfig({
   // website/, wherever Vite is started from: films/ is found beside it.
   root: fileURLToPath(new URL('.', import.meta.url)),
-  plugins: [react(), workshopBuild(), workshopData(), workshopNotes(), homeTemplate(), siteHtml(), planWatch(), films()],
+  plugins: [react(), workshopData(), workshopNotes(), homeTemplate(), siteHtml(), planWatch(), films()],
   // The page imports the plan's model from tools/plan/model, outside website/.
   server: { fs: { allow: [repository] } },
   build: {
