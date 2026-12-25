@@ -53,7 +53,7 @@ request {
   on number bool tools { declare unknown "" }
   on null tools if at(1) { declare unknown "" }
   on string begin number bool null tools.type { take tool.kind }
-  on string tools.function.name, tools.name { add tool.name piece }
+  on string tools.function.name, tools.custom.name, tools.name { add tool.name piece }
 
   on begin plugins if object and at(1) { reset tool.kind, tool.name }
   on begin plugins if at(1) or object { declare unknown "plugin" }

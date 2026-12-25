@@ -643,6 +643,15 @@ test "a text cut to fit is never given as whole" {
     try testing.expect(std.mem.find(u8, out.items, " cut=true\n") != null);
 }
 
+test "a custom tool that a Chat Completions request declares is told by its name" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try request(.openai_chat, "{\"model\":\"m\",\"tools\":[{\"type\":\"custom\",\"custom\":{\"name\":\"apply_patch\",\"format\":{\"type\":\"text\"}}}," ++
+        "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}", &out);
+    try testing.expect(std.mem.find(u8, out.items, "tool_declared index=0 runs=program kind=custom name=apply_patch\n" ++
+        "tool_declared index=1 runs=program kind=function name=f\n") != null);
+}
+
 test "Chat Completions custom tool calls are read as custom, and an unknown kind is not the program's" {
     const whole = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"custom\",\"custom\":{\"name\":\"apply\",\"input\":\"a patch\"}}," ++
         "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}," ++
