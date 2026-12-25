@@ -152,10 +152,17 @@ final class RowView: NSTableRowView {
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         setAccessibilityElement(true)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(viewDidChangeEffectiveAppearance),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    isolated deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }

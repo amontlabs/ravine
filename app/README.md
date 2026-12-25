@@ -168,12 +168,12 @@ to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds
 | `assertion` | A condition the code states did not hold |
 | `staleOverlayHit` | A panel's backdrop is still in the window once the panel has closed and settled, or a click landed on one after it settled while no panel is open |
 | `orphanedFirstResponder` | Keyboard focus is on a view that is hidden (itself or by a view it is part of), detached from the window, in an unrelated window, or in a child window that is hidden or no longer attached |
-| `topBarClickIntercepted` | A click inside one of the five top bar controls (Overview, New computer, Secrets, Jump to, Connection) went to the window's drag area, to the title bar outside the content, or to a backdrop that has settled |
+| `topBarClickIntercepted` | A click inside one of the seven top bar controls (Overview, Switcher, Waiting, SSH, New computer, Jump to, Secrets) went to the window's drag area, to the title bar outside the content, or to a backdrop that has settled |
 | `panelLifecycleMismatch` | A short time after a change, the panels or the computer switcher on screen differ from the ones `ShellState` shows |
 | `keyWindowLost` | Right after Escape closed a panel, the visible window is no longer the key window while the app is active |
 | `secretRedactionViolation` | A secret's value was about to reach the trace |
 
-The trace never holds a secret. While a `SecureSecretField` or an `NSSecureTextField` has the
+The trace never holds a secret. While a `SecretField` or an `NSSecureTextField` has the
 keyboard focus, `AppTracer` knows it through `setSecretFieldActive`. What is typed then is written
 as `<redacted>` in events, in failures and in state dumps. A value under a key that names a
 secret, such as `password` or `Secret-Value`, is always written as `<redacted>`, whatever its case

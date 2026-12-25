@@ -146,6 +146,14 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
         wantsLayer = true
         center.addObserver(
             self, selector: #selector(focusMayHaveMoved), name: KeyboardFocusTracker.didChangeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(viewDidChangeEffectiveAppearance),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    }
+
+    isolated deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: Focus ring
@@ -169,6 +177,7 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        layer?.borderColor = look.cgColor(.focusRing)
         showRing()
     }
 
