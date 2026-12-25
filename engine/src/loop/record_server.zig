@@ -55,10 +55,10 @@ const out_max = 64 * reply_size;
 /// The pairs of computer and source one peer sends frames for: a helper sends its computer's
 /// three.
 const opened_max = 8;
-/// What is read of the peers in one turn of the loop, before the flushes that answer it. A flush of
-/// a computer's record holds the loop some 15 ms, whatever it writes, and a peer's frames of one turn
-/// share one: an install's tens of thousands of lines come in as fast as their turns are long, and a
-/// helper that waits too long drops lines. No peer keeps the others waiting: a turn's frames, and
+/// What is read of the peers in one turn of the loop, before the flushes that answer it. Each turn's
+/// flush holds the loop while its writes reach the drive, and a peer's frames of one turn share one:
+/// an install's tens of thousands of lines come in as fast as their turns are long, and a helper that
+/// waits too long drops lines. No peer keeps the others waiting: a turn's frames, and
 /// `read_ns_per_turn` for those that take long, are shared between the peers that sent some. Past
 /// `frames_min`, no more is read of a peer once it took its share of either, or sent `bytes_per_turn`.
 const frames_per_turn = 1024;

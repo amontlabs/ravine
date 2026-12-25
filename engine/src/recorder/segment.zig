@@ -390,8 +390,8 @@ fn skipSimpleValue(line: []const u8, pos: *usize, depth: usize, clean: *bool) bo
 
 /// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no whitespace, no escape but in
 /// the value of a field of its own, and no such field named `count` that holds an object but the one a
-/// counted line has right after its kind). Returns null on any deviation so `parseLineHead` falls back to the full streaming
-/// `std.json.Scanner`.
+/// counted line has right after its kind). Returns null on any deviation so `parseLineHead` falls back
+/// to the full streaming `std.json.Scanner`.
 fn parseLineHeadFast(line: []const u8) ?LineHead {
     var pos: usize = 0;
     const v_val: u16 = if (consumeLiteral(line, &pos, "{\"v\":1,\"seq\":"))

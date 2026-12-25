@@ -484,11 +484,11 @@ pub fn build(b: *std.Build) void {
     const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
     const run_bench = b.addRunArtifact(bench_exe);
-    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup, vault, secrets, export or first-touch (default reads)") orelse "reads";
+    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup, vault, secrets, ingest, export or first-touch (default reads)") orelse "reads";
     const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, secrets, or blocks of a disk `zig build bench` measures with (default 20000)") orelse 20000;
     run_bench.addArgs(&.{ bench_mode, b.fmt("{d}", .{bench_n}) });
     run_bench.has_side_effects = true;
-    b.step("bench", "Measure what reads of a large record cost the engine, and what a checkpoint costs the writes after it: -Dbench=reads|startup|vault|secrets|export|first-touch -Dbench_n=<lines|scopes|secrets|blocks>").dependOn(&run_bench.step);
+    b.step("bench", "Measure what reads of a large record cost the engine, and what a checkpoint costs the writes after it: -Dbench=reads|startup|vault|secrets|ingest|export|first-touch -Dbench_n=<lines|scopes|secrets|blocks>").dependOn(&run_bench.step);
 
     // Compile-check the non-tested harness executables so they never bitrot. `zig build test`
     // depends on this under `prod` when `-Droots` is omitted; `tiny` runs only tests that depend

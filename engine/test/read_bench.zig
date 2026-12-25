@@ -554,10 +554,16 @@ fn benchIngest(lines: u64) !void {
         sys.sleepMs(1);
     };
     try io.socket.setNonBlocking(fd);
+    if (lines == 0) return error.InvalidArgument;
     const reads = try client.ReadClient.open(gpa, tmp.path(), .{ .io_timeout_ms = 600_000, .retries = 0 });
     defer reads.close();
     var prober: Prober = .{ .reads = reads };
     const thread = try std.Thread.spawn(.{}, Prober.run, .{&prober});
+    var joined = false;
+    defer if (!joined) {
+        prober.stop.store(true, .release);
+        thread.join();
+    };
     var n: u64 = 1;
     var acked: u64 = 0;
     var acks: u64 = 0;
@@ -584,6 +590,7 @@ fn benchIngest(lines: u64) !void {
                 acks += 1;
             }
         }
+        if (acked >= lines) break;
         if (sent == 0) {
             var fds = [_]io.socket.PollFd{.{ .fd = fd, .events = io.socket.poll_in | if (out.items.len > pos) io.socket.poll_out else 0, .revents = 0 }};
             _ = try io.socket.pollMany(&fds, 100);
@@ -592,6 +599,7 @@ fn benchIngest(lines: u64) !void {
     const took = nowNs() - start;
     prober.stop.store(true, .release);
     thread.join();
+    joined = true;
     std.debug.print("ingest of {d} lines, {d} bytes each: {d:.1} ms, {d:.0} lines/s, {d} answers, status waited up to {d:.1} ms ({d} asked)\n", .{ lines, bytes / lines, ms(took), @as(f64, @floatFromInt(lines)) * 1e9 / @as(f64, @floatFromInt(took)), acks, ms(prober.longest_ns), prober.asked });
 }
 

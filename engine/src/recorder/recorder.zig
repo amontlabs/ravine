@@ -731,8 +731,9 @@ pub const Scope = struct {
     report_count: u64 = 0,
     /// What the lines read as the scope was opened say of its sources' counts. They are never taken
     /// back. Null for the engine's own scope, whose lines no source numbers, and when one of them
-    /// could not be read for it: a hello then reads the scope from its first line.
-    standing: ?counts.Standing = null,
+    /// could not be read for it: a hello then reads the scope from its first line. Heap-allocated
+    /// so `Scope` stays small on app-sized thread stacks.
+    standing: ?*counts.Standing = null,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -801,8 +802,14 @@ pub const Scope = struct {
 
     pub fn close(self: *Scope) void {
         self.closeFd();
+        self.clearStanding();
         self.blocks.deinit(self.gpa);
         self.blocks = .empty;
+    }
+
+    fn clearStanding(self: *Scope) void {
+        if (self.standing) |s| self.gpa.destroy(s);
+        self.standing = null;
     }
 
     /// Closes the open segment; the next append opens it again.
@@ -923,7 +930,12 @@ pub const Scope = struct {
 
     fn recover(self: *Scope, segments: []const u32, opts: OpenOptions) OpenError!void {
         const ops = self.ops;
-        if (self.computer != 0) self.standing = .{};
+        self.clearStanding();
+        if (self.computer != 0) {
+            const s = try self.gpa.create(counts.Standing);
+            s.* = .{};
+            self.standing = s;
+        }
         const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.NameTooLong => return error.Damaged,
@@ -1144,11 +1156,11 @@ pub const Scope = struct {
                     };
                     if (!line.read_whole) arena_dirty = true;
                     self.noteLine(&line, prev);
-                    if (self.standing) |*s| {
+                    if (self.standing) |s| {
                         if (s.take(r.arena.allocator(), &line)) |used| {
                             if (used) arena_dirty = true;
                         } else |_| {
-                            self.standing = null;
+                            self.clearStanding();
                             arena_dirty = true;
                         }
                     }
@@ -2524,6 +2536,9 @@ pub const BrowsePage = struct {
 fn holdsText(line: []const u8, typed: []const u8) bool {
     if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
     return for (0..line.len) |from| {
+        if (typed[0] == ' ' and from >= 3 and
+            std.mem.eql(u8, line[from - 3 .. from], "\",\"") and
+            std.mem.startsWith(u8, line[from..], "\",\"")) continue;
         var rest = line[from..];
         for (typed, 0..) |t, i| {
             if (t == ' ') if (nextText(rest)) |next| {
@@ -5756,4 +5771,16 @@ test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and
         try testing.expectError(bc.err, c_line.line(arena_line.allocator(), 1, 0, bc.bytes));
         try testing.expectError(bc.err, c_verify.verifyLine(arena_verify.allocator(), bc.bytes));
     }
+}
+
+test "holdsText matches leading-space queries without scanning repeated empty items quadratically" {
+    const gpa = testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "{\"argv\":[\"\"");
+    for (0..4000) |_| try buf.appendSlice(gpa, ",\"\"");
+    try buf.appendSlice(gpa, ",\" x\",\"zq\"]}");
+    try testing.expect(holdsText(buf.items, " x"));
+    try testing.expect(holdsText(buf.items, " zq"));
+    try testing.expect(!holdsText(buf.items, " absent"));
 }

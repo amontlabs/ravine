@@ -879,7 +879,7 @@ pub const ScopeLog = struct {
     /// not take up as it was opened (`Standing`).
     pub fn recover(self: *ScopeLog, gpa: std.mem.Allocator, counts: anytype) recorder.QueryError!void {
         var from: u64 = 1;
-        if (self.scope.standing) |*s| {
+        if (self.scope.standing) |s| {
             counts.slots = s.slots;
             counts.next_count = s.next_count;
             from = s.upto + 1;
@@ -2051,7 +2051,7 @@ const ScopeRun = struct {
         {
             var scope = try recorder.Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
             defer scope.close();
-            try expectCountsOfEveryLine(&scope, scope.standing.?);
+            try expectCountsOfEveryLine(&scope, scope.standing.?.*);
         }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(testing.allocator);
