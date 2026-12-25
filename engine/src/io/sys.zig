@@ -290,6 +290,22 @@ pub fn flush(fd: Fd) WriteError!void {
     }
 }
 
+/// Hands what was written to the file to its drive, which may still lose any of it: the next `flush`
+/// that passes of any file of the same device makes it durable with its own. After one that fails it
+/// is to be written again. So says macOS of `F_FULLFSYNC`: "data that had been fsync'd on the same
+/// device before is guaranteed to be persisted when this call returns" (`fcntl(2)`). It says it of
+/// data: a folder's entries are flushed for themselves. No other system says it: there this is a flush.
+pub fn handOver(fd: Fd) WriteError!void {
+    if (!is_darwin) return flush(fd);
+    while (true) {
+        if (c.fsync(fd) != -1) return;
+        switch (errnoOf(@as(c_int, -1))) {
+            .INTR => continue,
+            else => return error.WriteFailed,
+        }
+    }
+}
+
 /// Makes the entries of a directory durable, after a file in it was made, renamed or removed.
 pub fn flushDir(path: [:0]const u8) WriteError!void {
     // The names it flushes were written through the same path, a link at its end followed.
@@ -1337,6 +1353,8 @@ pub const Sys = struct {
         /// Fills its last argument with who the peer of a Unix socket is (`peer_auth`). A machine
         /// that cannot tell leaves it unknown.
         peerIdentity: *const fn (ctx: *anyopaque, fd: Fd, out: *peer_auth.Identity) void = unknownPeer,
+        /// A machine that has none flushes instead.
+        handOver: ?*const fn (ctx: *anyopaque, fd: Fd) WriteError!void = null,
     };
 
     fn unknownPeer(_: *anyopaque, _: Fd, out: *peer_auth.Identity) void {
@@ -1381,6 +1399,10 @@ pub const Sys = struct {
 
     pub fn flushDir(s: *const Sys, path: [:0]const u8) WriteError!void {
         return s.vtable.flushDir(s.ctx, path);
+    }
+
+    pub fn handOver(s: *const Sys, fd: Fd) WriteError!void {
+        return if (s.vtable.handOver) |f| f(s.ctx, fd) else s.flush(fd);
     }
 
     pub fn truncate(s: *const Sys, fd: Fd, len: u64) WriteError!void {
@@ -1508,6 +1530,33 @@ pub const Sys = struct {
         try s.rename(new.path, dst);
     }
 
+    /// `replaceFile` in parts, for files flushed together: written beside the one it is to replace, it is
+    /// flushed by who staged it, then put in its place (`place`) or taken away (`unstage`).
+    pub const Staged = struct { fd: Fd, tmp_buf: PathBuf, tmp_len: usize, dst_buf: PathBuf, dst_len: usize };
+
+    pub fn stageFile(s: *const Sys, out: *Staged, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+        out.dst_len = (try pathZ(&out.dst_buf, "{s}/{s}", .{ dir, name })).len;
+        const new = try s.newFile(&out.tmp_buf, new_file_prefix, dir);
+        out.tmp_len = new.path.len;
+        out.fd = new.fd;
+        errdefer s.unstage(out);
+        try s.writeAll(new.fd, bytes);
+    }
+
+    pub fn place(s: *const Sys, new: *const Staged) WriteError!void {
+        errdefer s.unstage(new);
+        try s.rename(new.tmp_buf[0..new.tmp_len :0], new.dst_buf[0..new.dst_len :0]);
+        s.close(new.fd);
+    }
+
+    pub fn unstage(s: *const Sys, new: *const Staged) void {
+        s.close(new.fd);
+        s.unlink(new.tmp_buf[0..new.tmp_len :0]) catch |err| switch (err) {
+            // One left there is never read, as in `replaceFileThrough`.
+            error.WriteFailed => {},
+        };
+    }
+
     /// `writeFileAtomic`, its bytes made by `write(ctx, writer)` and written as they are made,
     /// through a buffer of 64 KiB: a file of any size is never held whole.
     pub fn writeFileAtomicWith(s: *const Sys, dir: [:0]const u8, name: []const u8, ctx: anytype, comptime write: anytype) !void {
@@ -1621,6 +1670,7 @@ const real_vtable: Sys.VTable = .{
     .awakeNs = Real.awakeNs,
     .randomBytes = Real.randomBytes,
     .peerIdentity = Real.peerIdentity,
+    .handOver = Real.handOver,
 };
 
 /// A writer to a descriptor of a machine, through a buffer: what `writeFileAtomicWith` writes
@@ -1686,6 +1736,9 @@ const Real = struct {
     }
     fn flushDir(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.flushDir(path);
+    }
+    fn handOver(_: *anyopaque, fd: Fd) WriteError!void {
+        return file.handOver(fd);
     }
     fn truncate(_: *anyopaque, fd: Fd, len: u64) WriteError!void {
         return file.truncate(fd, len);

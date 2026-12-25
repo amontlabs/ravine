@@ -572,6 +572,81 @@ fn mendedFrom(arena: std.mem.Allocator, line: *const Line) error{OutOfMemory}!?s
     return .{ .first = said.first_line, .hash = hash };
 }
 
+/// The most scopes flushed together: more are taken so many at a time.
+const together_max = 8;
+
+/// Commits those of `scopes`, all of one machine, that have lines to make durable (`Scope.commit`), with
+/// one flush of the drive for all their lines and new heads, then one for each folder.
+pub fn commitTogether(scopes: []const *Scope) AppendError!void {
+    var group: [together_max]*Scope = undefined;
+    var n: usize = 0;
+    for (scopes) |s| {
+        if (!s.dirty) continue;
+        group[n] = s;
+        n += 1;
+        if (n < group.len) continue;
+        try commitGroup(&group);
+        n = 0;
+    }
+    if (n > 0) try commitGroup(group[0..n]);
+}
+
+fn commitGroup(group: []const *Scope) error{WriteFailed}!void {
+    const ops = group[0].ops;
+    var staged: [together_max]sys.Sys.Staged = undefined;
+    const heads = staged[0..group.len];
+    for (group, heads, 0..) |s, *h, n| s.stageHead(h) catch |err| {
+        for (heads[0..n]) |*before| ops.unstage(before);
+        // Nothing was handed over: each scope's lines are flushed by themselves, and stay when that passes.
+        for (group) |x| x.flushLines();
+        return err;
+    };
+    flushTogether(group, heads) catch |err| {
+        // Nobody knows what the drive holds of what it was handed, and a flush that passes after one that
+        // failed would not say it: every line is to be written again.
+        for (group, heads) |s, *h| {
+            ops.unstage(h);
+            s.flushFailed();
+        }
+        return err;
+    };
+    for (group) |s| s.linesDurable();
+    for (group, heads, 1..) |s, *h, next| {
+        s.head_file_unsure = true;
+        ops.place(h) catch |err| {
+            for (heads[next..]) |*rest| ops.unstage(rest);
+            return err;
+        };
+    }
+    for (group) |s| {
+        try ops.flushDir(s.dirZ());
+        s.head_file = s.head().?;
+        s.head_file_unsure = false;
+        s.dirty = false;
+        s.doubted = false;
+    }
+}
+
+/// Hands over every scope's lines and all the heads but the last, whose flush makes them durable.
+fn flushTogether(group: []const *Scope, heads: []const sys.Sys.Staged) error{WriteFailed}!void {
+    const ops = group[0].ops;
+    const last = heads[heads.len - 1].fd;
+    for (group) |s| {
+        try s.openToWrite();
+        if (!s.skips_flush) try handOver(ops, s.fd, last);
+    }
+    for (heads[0 .. heads.len - 1]) |*h| try handOver(ops, h.fd, last);
+    try ops.flush(last);
+}
+
+/// Hands `fd` over for the flush of `last` to come, or flushes it when they are not surely on one device:
+/// that is asked of the files themselves, for a folder may be a link to another device's.
+fn handOver(ops: *const sys.Sys, fd: sys.Fd, last: sys.Fd) error{WriteFailed}!void {
+    const mine = ops.fstat(fd) catch return ops.flush(fd);
+    const other = ops.fstat(last) catch return ops.flush(fd);
+    return if (mine.dev == other.dev) ops.handOver(fd) else ops.flush(fd);
+}
+
 fn isNewFileName(name: []const u8) bool {
     const prefix = ".new-";
     if (!std.mem.startsWith(u8, name, prefix)) return false;
@@ -1490,41 +1565,48 @@ pub const Scope = struct {
         };
     }
 
-    /// Flushes the lines appended since the last commit, then writes the scope's `head`. When the
-    /// flush fails the scope goes back to its last durable line (`backs`): the lines written since
-    /// are to be written again. When the head alone fails they stay, and the next commit writes it.
+    /// Flushes the lines appended since the last commit, and the scope's `head`, which names the last.
+    /// When that flush fails the scope goes back to its last durable line (`backs`): the lines written
+    /// since are to be written again. They stay when the new head cannot be written or put in place, and
+    /// the next commit writes it.
     pub fn commit(self: *Scope) AppendError!void {
-        if (!self.dirty) return;
-        self.flushLines() catch |err| switch (err) {
-            error.WriteFailed => {
-                if (!self.forgets_failed_flush) self.goBack();
-                return error.WriteFailed;
-            },
+        return commitTogether(&.{self});
+    }
+
+    fn openToWrite(self: *Scope) error{WriteFailed}!void {
+        self.openSegment() catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
         };
+    }
+
+    /// Flushes the lines by themselves, when they were not handed over.
+    fn flushLines(self: *Scope) void {
+        self.openToWrite() catch return self.flushFailed();
+        if (!self.skips_flush) self.ops.flush(self.fd) catch return self.flushFailed();
+        self.linesDurable();
+    }
+
+    fn flushFailed(self: *Scope) void {
+        if (!self.forgets_failed_flush) self.goBack();
+    }
+
+    fn linesDurable(self: *Scope) void {
+        self.flushes += 1;
+        self.settled = true;
+        self.setMark();
+    }
+
+    /// Writes the new `head` beside the one there.
+    fn stageHead(self: *Scope, out: *sys.Sys.Staged) error{WriteFailed}!void {
         const h = self.head().?;
         var buf: [160]u8 = undefined;
         const hex = segment.hexOf(&h.hash);
         const text = std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":{d}}}\n", .{ h.seq, &hex, h.segment }) catch |err| switch (err) {
             error.NoSpaceLeft => return error.WriteFailed,
         };
-        self.head_file_unsure = true;
-        self.ops.writeFileAtomic(self.dirZ(), "head", text) catch |err| switch (err) {
+        self.ops.stageFile(out, self.dirZ(), "head", text) catch |err| switch (err) {
             error.WriteFailed, error.NameTooLong => return error.WriteFailed,
         };
-        self.head_file = h;
-        self.head_file_unsure = false;
-        self.dirty = false;
-        self.doubted = false;
-    }
-
-    fn flushLines(self: *Scope) error{WriteFailed}!void {
-        self.openSegment() catch |err| switch (err) {
-            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
-        };
-        if (!self.skips_flush) try self.ops.flush(self.fd);
-        self.flushes += 1;
-        self.settled = true;
-        self.setMark();
     }
 
     /// Whether the `head` file, which names `found`, is as this writer left it.
@@ -3365,6 +3447,139 @@ test "a flush that fails stops the writer, and a crash after it loses no committ
         try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
         try sim.expectNoLeaks();
     };
+}
+
+/// A machine that counts its flushes, not what is handed over, and says `far_fd` is of another device.
+const Flushes = struct {
+    var under: sys.Sys = undefined;
+    var vtable: sys.Sys.VTable = undefined;
+    var full: usize = 0;
+    var far_fd: sys.Fd = -1;
+
+    fn over(machine: sys.Sys) sys.Sys {
+        under = machine;
+        vtable = machine.vtable.*;
+        vtable.flush = flush;
+        vtable.flushDir = flushDir;
+        vtable.fstat = fstat;
+        return .{ .ctx = machine.ctx, .vtable = &vtable };
+    }
+    fn flush(_: *anyopaque, fd: sys.Fd) sys.WriteError!void {
+        full += 1;
+        return under.flush(fd);
+    }
+    fn flushDir(_: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+        full += 1;
+        return under.flushDir(path);
+    }
+    fn fstat(_: *anyopaque, fd: sys.Fd) sys.ReadError!sys.Info {
+        var info = try under.fstat(fd);
+        info.dev += @intFromBool(fd == far_fd);
+        return info;
+    }
+};
+
+test "scopes committed together share the flush of their lines and heads, but for one on another device" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = Flushes.over(sim.ops());
+    var scopes: [together_max + 1]Scope = undefined;
+    var all: [scopes.len]*Scope = undefined;
+    for (&scopes, &all, 0..) |*s, *at, i| {
+        var name: [16]u8 = undefined;
+        s.* = try Scope.openWithSys(testing.allocator, &ops, try std.fmt.bufPrint(&name, "/rec/c{d}", .{i}), i);
+        at.* = s;
+    }
+    defer for (&scopes) |*s| s.close();
+    // Two groups, a folder for each scope, and then the lines of the first by themselves.
+    for ([_]usize{ 2, 3 }) |flushes| {
+        for (&scopes) |*s| try s.append(1, "note", .{ .outside_fact = .boundary }, Empty{});
+        if (flushes == 3) Flushes.far_fd = scopes[0].fd;
+        Flushes.full = 0;
+        for (0..2) |_| try commitTogether(&all); // The second has no line to make durable.
+        try testing.expectEqual(flushes + scopes.len, Flushes.full);
+    }
+    for (&scopes) |*s| try testing.expectEqual(@as(u64, 2), (try s.verify()).lines);
+}
+
+const Empty = struct {
+    pub fn writeFields(_: Empty, _: *json.Stringify) json.Error!void {}
+};
+
+/// Two scopes that write lines and commit them together, each call of the machine struck in turn.
+const Together = struct {
+    const dirs = [_][:0]const u8{ "/rec/c1", "/rec/engine" };
+
+    sim: SimSys,
+    ops: sys.Sys = undefined,
+    scopes: [2]Scope = undefined,
+    /// The last line of each scope a commit that returned made durable.
+    kept: [2]u64 = @splat(0),
+
+    fn init(t: *Together, seed: u64) !void {
+        t.* = .{ .sim = .init(testing.allocator, .{ .seed = seed }) };
+        t.sim.mkdirDurable("/rec");
+        t.ops = t.sim.ops();
+        for (&t.scopes, dirs, 0..) |*s, dir, i| s.* = try Scope.openWithSys(testing.allocator, &t.ops, dir, i);
+    }
+
+    fn run(t: *Together) !void {
+        // Lines of both, of one, of both again, and of none but those a failure left.
+        for ([_][2]usize{ .{ 2, 1 }, .{ 0, 2 }, .{ 1, 1 }, .{ 0, 0 }, .{ 1, 0 } }) |lines| {
+            for (&t.scopes, lines) |*s, n| for (0..n) |_| {
+                s.append(1, "note", .{ .outside_fact = .boundary }, Empty{}) catch |err| try testing.expectEqual(error.WriteFailed, err);
+            };
+            if (commitTogether(&.{ &t.scopes[0], &t.scopes[1] })) {
+                for (&t.scopes, &t.kept) |*s, *k| k.* = s.next_seq - 1;
+            } else |err| try testing.expectEqual(error.WriteFailed, err);
+            // A line taken as durable stays, whatever failed since.
+            for (&t.scopes, t.kept) |*s, k| try testing.expect(s.mark.next_seq > k);
+        }
+    }
+
+    /// The machine stops: each head on the disk names at least the last line a commit that returned
+    /// kept, and each scope opens on a whole record that holds it.
+    fn check(t: *Together, how: io.sim_sys.Crash) !void {
+        defer t.sim.deinit();
+        for (&t.scopes) |*s| s.close();
+        try t.sim.expectNoLeaks();
+        if (!t.sim.crashed) t.sim.crashAs(how);
+        t.sim.restart();
+        t.sim.fault = null;
+        for (dirs, t.kept, 0..) |dir, k, i| {
+            const h = try readHeadFileWithSys(testing.allocator, &t.ops, dir);
+            try testing.expect((if (h) |x| x.seq else 0) >= k);
+            var s = try Scope.openWithSys(testing.allocator, &t.ops, dir, i);
+            defer s.close();
+            try testing.expect(s.next_seq > k);
+            if (s.next_seq > 1) try testing.expectEqual(Outcome.intact, (try s.verify()).outcome);
+        }
+    }
+};
+
+test "of scopes committed together none loses a line a commit kept, whichever call fails and however the machine stops" {
+    var clean: Together = undefined;
+    try clean.init(0);
+    const from = clean.sim.calls;
+    try clean.run();
+    const calls = clean.sim.calls;
+    try testing.expectEqual([2]u64{ 4, 4 }, clean.kept);
+    try clean.check(.lose_all);
+    var struck: usize = 0;
+    for (from + 1..calls + 1) |at| for (std.enums.values(io.sim_sys.Effect), 0..) |effect, e| {
+        var t: Together = undefined;
+        try t.init(at);
+        t.sim.fault = .{ .at = at, .effect = effect };
+        try t.run();
+        struck += @intFromBool(t.sim.struck);
+        const how: io.sim_sys.Crash = @fromBackingInt(@as(u2, @truncate(at + e)));
+        t.check(how) catch |err| {
+            std.debug.print("call {d} {t}, then {t}\n", .{ at, effect, how });
+            return err;
+        };
+    };
+    try testing.expect(struck > 500);
 }
 
 /// A machine with a part of one file its disk does not give: each read that reaches it fails, by

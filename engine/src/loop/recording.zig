@@ -637,7 +637,7 @@ pub const Recording = struct {
                 .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
             }
         }
-        for (touched.items) |s| try written(s.commit());
+        try written(recorder.commitTogether(touched.items));
         // A dropped computer's record is only read from now on: its file is closed.
         for (dropped.items) |c| {
             if (self.computers.get(c)) |s| s.closeFd();
