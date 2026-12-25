@@ -71,26 +71,16 @@ const types = matcher_mod.types;
 
 pub const Fd = sys.Fd;
 
-/// The helper's sources that number their lines.
-pub const Stream = enum { boundary, disk_tap, kernel_ring, program_account };
-pub const stream_count = 4;
+/// The helper's sources that number their lines, each by its place in the link.
+pub const Stream = enum(u2) { boundary = 0, disk_tap = 1, kernel_ring = 2, program_account = 3 };
+pub const stream_count = std.enums.values(Stream).len;
 
 fn indexOf(s: Stream) usize {
-    return switch (s) {
-        .boundary => 0,
-        .disk_tap => 1,
-        .kernel_ring => 2,
-        .program_account => 3,
-    };
+    return @backingInt(s);
 }
 
 fn streamAt(i: usize) Stream {
-    return switch (i) {
-        0 => .boundary,
-        1 => .disk_tap,
-        2 => .kernel_ring,
-        else => .program_account,
-    };
+    return @fromBackingInt(@intCast(i));
 }
 
 /// A source's origin on the link: an outside fact (0) or an inside report (1), and its place in
@@ -1636,7 +1626,8 @@ fn parseBoundaryConnection(o: std.json.ObjectMap) ?types.Connection {
         .string => |s| s,
         else => return null,
     };
-    const parsed = parseHostPort(addr) orelse return null;
+    const to = @import("boundary").net.Address.parse(addr) orelse return null;
+    const dst = if (to.ip6) |ip6| std.mem.readInt(u128, &ip6, .big) else ring_matcher.v4Of(to.ip);
     const proto: types.Proto = if (o.get("proto")) |pv| switch (pv) {
         .string => |s| if (std.ascii.eqlIgnoreCase(s, "udp")) .udp else .tcp,
         else => .tcp,
@@ -1651,78 +1642,10 @@ fn parseBoundaryConnection(o: std.json.ObjectMap) ?types.Connection {
     } else null;
     return .{
         .proto = proto,
-        .flow = .{ .dst = parsed.ip, .dport = parsed.port, .sport = sport },
+        .flow = .{ .dst = dst, .dport = to.port, .sport = sport },
         .isn = isn,
         .boundary_n = boundary_n,
     };
-}
-
-fn parseHostPort(addr: []const u8) ?struct { ip: u128, port: u16 } {
-    if (addr.len == 0) return null;
-    if (addr[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, addr, ']') orelse return null;
-        if (close + 2 > addr.len or addr[close + 1] != ':') return null;
-        const port = std.fmt.parseInt(u16, addr[close + 2 ..], 10) catch |err| switch (err) {
-            error.Overflow, error.InvalidCharacter => return null,
-        };
-        const ip = parseIpv6ToU128(addr[1..close]) orelse return null;
-        return .{ .ip = ip, .port = port };
-    }
-    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return null;
-    const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch |err| switch (err) {
-        error.Overflow, error.InvalidCharacter => return null,
-    };
-    const host = addr[0..colon];
-    var parts = std.mem.splitScalar(u8, host, '.');
-    var octets: [4]u8 = undefined;
-    var count: usize = 0;
-    while (parts.next()) |p| {
-        if (count == 4) return null;
-        octets[count] = std.fmt.parseInt(u8, p, 10) catch |err| switch (err) {
-            error.Overflow, error.InvalidCharacter => return null,
-        };
-        count += 1;
-    }
-    if (count != 4) return null;
-    const v4 = std.mem.readInt(u32, &octets, .big);
-    return .{ .ip = (@as(u128, 0xffff) << 32) | @as(u128, v4), .port = port };
-}
-
-fn parseIpv6ToU128(text: []const u8) ?u128 {
-    if (text.len < 2 or text.len > 39) return null;
-    var head: [8]u16 = undefined;
-    var tail: [8]u16 = undefined;
-    var head_len: usize = 0;
-    var tail_len: usize = 0;
-    if (std.mem.indexOf(u8, text, "::")) |at| {
-        if (std.mem.indexOf(u8, text[at + 1 ..], "::") != null) return null;
-        head_len = readV6Groups(text[0..at], &head) orelse return null;
-        tail_len = readV6Groups(text[at + 2 ..], &tail) orelse return null;
-        if (head_len + tail_len > 7) return null;
-    } else {
-        head_len = readV6Groups(text, &head) orelse return null;
-        if (head_len != 8) return null;
-    }
-    var groups: [8]u16 = @splat(0);
-    @memcpy(groups[0..head_len], head[0..head_len]);
-    @memcpy(groups[8 - tail_len ..], tail[0..tail_len]);
-    var out: u128 = 0;
-    for (groups) |g| out = (out << 16) | g;
-    return out;
-}
-
-fn readV6Groups(text: []const u8, out: *[8]u16) ?usize {
-    if (text.len == 0) return 0;
-    var count: usize = 0;
-    var parts = std.mem.splitScalar(u8, text, ':');
-    while (parts.next()) |part| {
-        if (count == 8 or part.len == 0 or part.len > 4) return null;
-        out[count] = std.fmt.parseInt(u16, part, 16) catch |err| switch (err) {
-            error.Overflow, error.InvalidCharacter => return null,
-        };
-        count += 1;
-    }
-    return count;
 }
 
 fn writeBoundaryFields(jw: *std.json.Stringify, o: *const std.json.ObjectMap, set_way: ?[]const u8, denied: bool) std.Io.Writer.Error!void {
@@ -3443,6 +3366,23 @@ test "a connection's line says its keys, and one it does not say is absent" {
         const none = boundaryLine(&scratch, &out, &kind_buf, try std.fmt.bufPrint(&line, "{s}{s}", .{ start, end })).?.connection.?;
         try testing.expectEqual(@as(?u32, null), none.isn);
         try testing.expectEqual(@as(?u16, null), none.flow.sport);
+    }
+    // The address the computer asked for goes before the one reached.
+    const asked = [_]struct { []const u8, ?types.Flow }{
+        .{ "192.0.2.7:80", .{ .dst = 0xffff_c000_0207, .dport = 80, .sport = null } },
+        .{ "[2001:db8:0:0:0:0:0:1]:8443", .{ .dst = 0x2001_0db8_0000_0000_0000_0000_0000_0001, .dport = 8443, .sport = null } },
+        .{ "192.0.2.7", null },
+        .{ "192.0.2:80", null },
+        .{ "192.0.2.256:80", null },
+        .{ "[2001:db8:0:0:0:0:0:1]", null },
+        .{ "example.org:80", null },
+        .{ "", null },
+    };
+    for (asked) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var line: [160]u8 = undefined;
+        const connection = boundaryLine(&scratch, &out, &kind_buf, try std.fmt.bufPrint(&line, "{s},\"asked\":\"{s}\"}}", .{ start, case[0] })).?.connection;
+        try testing.expectEqual(case[1], if (connection) |conn| conn.flow else null);
     }
 }
 

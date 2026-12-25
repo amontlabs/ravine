@@ -481,12 +481,7 @@ pub const CDoneHook = fn (user: ?*const anyopaque, kind: u32, offset: u64, len: 
 fn writeTrampoline(user: ?*const anyopaque, kind: u32, offset: u64, len: u64) callconv(.c) i32 {
     const raw = user orelse return hook_io_error;
     const hook: *const BlockHook = @ptrCast(@alignCast(raw));
-    const k: WriteKind = switch (kind) {
-        0 => .write,
-        1 => .write_zeroes,
-        2 => .discard,
-        else => return hook_io_error,
-    };
+    const k = std.enums.fromInt(WriteKind, kind) orelse return hook_io_error;
     return switch (hook.before(hook.ctx, k, offset, len)) {
         .proceed => hook_proceed,
         .capture => switch (k) {
@@ -519,12 +514,7 @@ fn doneTrampoline(user: ?*const anyopaque, kind: u32, offset: u64, len: u64, ok:
     const raw = user orelse return;
     const hook: *const BlockHook = @ptrCast(@alignCast(raw));
     const done = hook.done orelse return;
-    const k: WriteKind = switch (kind) {
-        0 => .write,
-        1 => .write_zeroes,
-        2 => .discard,
-        else => return,
-    };
+    const k = std.enums.fromInt(WriteKind, kind) orelse return;
     done(hook.ctx, k, offset, len, ok);
 }
 
