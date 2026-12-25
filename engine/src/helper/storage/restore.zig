@@ -16,8 +16,8 @@
 //! moment, since no checkpoint is newer than the restored disk.
 //!
 //! Anything that fails before the commit removes `restore.tmp` and the marker, and the saved
-//! disk stays live. After a crash, `recover` reads the marker: whole, the swap is finished, once;
-//! missing or torn, the restore never happened and its file is removed.
+//! disk stays live. After a crash, `recover` reads the marker: whole, it is flushed again and the
+//! swap is finished, once; missing or torn, the restore never happened and its file is removed.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
@@ -150,6 +150,11 @@ fn prepare(store: *delta.Store, target: u64, save: u64) Error!void {
     try journal_place.restoring(s, target);
     const m = try s.create(chain_mod.restore_marker, true);
     defer s.close(m);
+    try mark(s, m, save);
+}
+
+/// Names `save` in the marker `m`, and flushes it and the folder: a power cut keeps it from here on.
+fn mark(s: StorageIo, m: io_mod.Handle, save: u64) io_mod.Error!void {
     try s.pwrite(m, &encodeMarker(save), 0);
     try s.fullsync(m);
     try s.syncDir();
@@ -191,6 +196,11 @@ fn commit(s: StorageIo, save: u64) io_mod.Error!bool {
 /// one that did not commit. Returns the save of a restore it finished.
 pub fn recover(s: StorageIo) io_mod.Error!?u64 {
     if (try markedSave(s)) |id| {
+        // Reads see a marker whose flush never ran, or failed. Lost to a power cut while the swap has
+        // the disk away, it would leave no disk: it is written and flushed again before the swap.
+        const m = try s.open(chain_mod.restore_marker);
+        defer s.close(m);
+        try mark(s, m, id);
         if (try commit(s, id)) return id;
         return null;
     }
@@ -289,6 +299,59 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         // No restored disk is live beside a file that speaks for the log of another time.
         if (std.mem.eql(u8, live, one)) try testing.expectEqualStrings("nobody\n", sim.contents(chain_mod.journal_place).?);
     } else return error.TestUnexpectedResult;
+}
+
+test "a power cut while a start finishes the restore of an engine that died leaves the save or the target" {
+    const bs = index.block_size;
+    for (std.enums.values(io_mod.Crash)) |how| {
+        // What these keep is drawn, so each pair of calls is tried with several seeds.
+        const seeds: u64 = if (how == .keep_first or how == .out_of_order) 8 else 1;
+        // The call of the restore that the engine dies at, and the call of the start that power goes at.
+        var died: u64 = 1;
+        var alive = false;
+        while (!alive) : (died += 1) {
+            var tries: u64 = 0;
+            while (true) : (tries += 1) {
+                const cut = tries / seeds + 1;
+                errdefer std.debug.print("{t}: died at call {d}, power cut at call {d}, try {d}\n", .{ how, died, cut, tries });
+                var sim = io_mod.SimStorageIo.init(testing.allocator, died * 1000 + tries);
+                defer sim.deinit();
+                try delta.testDisk(&sim, 4);
+                var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+                try store.moment(1);
+                _ = try store.flushDisk();
+                const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+                defer testing.allocator.free(one);
+                _ = try store.submit(1, .write, 0, bs);
+                try store.flushBatch();
+                try store.land(1, &@as([bs]u8, @splat(0xA1)));
+                try store.moment(2);
+                _ = try store.flushDisk();
+                const two = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+                defer testing.allocator.free(two);
+                // The machine goes on when an engine dies: reads see what it wrote, flushed or not. Like
+                // it, `prepare` and `commit` clean nothing up when a call fails.
+                sim.fault = .{ .at = sim.calls + died, .effect = .fail_dropping };
+                if (prepare(&store, 1, 2)) |_| {
+                    _ = commit(sim.storage(), 2) catch |err| try testing.expectEqual(error.NoSpace, err);
+                } else |err| try testing.expectEqual(error.NoSpace, err);
+                store.deinit();
+                alive = !sim.struck;
+                sim.struck = false;
+                sim.fault = .{ .at = sim.calls + cut, .effect = .crash, .crash = how };
+                _ = recover(sim.storage()) catch |err| try testing.expectEqual(error.Crashed, err);
+                const struck = sim.struck;
+                sim.restart();
+                _ = try recover(sim.storage());
+                const live = sim.contents(chain_mod.disk_name) orelse return error.TestUnexpectedResult;
+                try testing.expect(std.mem.eql(u8, live, one) or std.mem.eql(u8, live, two));
+                const saved = try chain_mod.readImage(testing.allocator, sim.storage(), 2, 4, false);
+                defer testing.allocator.free(saved);
+                try testing.expectEqualSlices(u8, two, saved);
+                if (!struck) break;
+            }
+        }
+    }
 }
 
 test "a restore said to have failed changed nothing, whichever two of its calls fail" {
