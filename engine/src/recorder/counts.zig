@@ -881,7 +881,7 @@ fn saidOfCounts(arena: std.mem.Allocator, l: *const recorder.Line) recorder.Quer
     const more = for ([_][]const u8{ "mark", "gap", "silence" }) |kind| {
         if (std.mem.eql(u8, l.kind_name, kind)) break true;
     } else false;
-    if (!l.clean_json or more) return recoveredOf(arena, l.bytes);
+    if (!l.read_whole or more) return recoveredOf(arena, l.bytes);
     const c = l.counted orelse return null;
     return .{ .held = .{ .count = c.id, .last = c.n } };
 }
@@ -2177,12 +2177,12 @@ test "counts on a scope: hostile frames never write a number twice, and every li
             .at = undefined,
             .time_ns = 0,
             .kind = undefined,
-            .clean_json = head.clean_json,
+            .read_whole = head.read_whole,
             .counted = head.counted,
             .kind_name = head.kind,
             .bytes = l,
         }));
-        if (head.clean_json and head.counted != null) read_once += 1;
+        if (head.read_whole and head.counted != null) read_once += 1;
         switch (whole orelse continue) {
             .open => |o| try held.put(testing.allocator, o.count, 0),
             .held => |h| {

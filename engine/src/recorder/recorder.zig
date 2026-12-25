@@ -191,6 +191,7 @@ const Chain = struct {
             .section = sectionOf(kind, is_report, !is_report and lh.source_is_engine),
             .is_report = is_report,
             .is_valid_class = is_report or std.mem.eql(u8, lh.is, "fact"),
+            .read_whole = lh.read_whole,
             .clean_json = lh.clean_json,
             .counted = lh.counted,
             .kind_name = lh.kind,
@@ -211,7 +212,7 @@ const Chain = struct {
         c.prev = segment.lineHash(bytes);
         c.next_seq += 1;
         c.lines += 1;
-        return !lh.clean_json;
+        return !lh.read_whole;
     }
 };
 
@@ -1063,7 +1064,7 @@ pub const Scope = struct {
                         },
                         error.VersionUnsupported, error.OutOfMemory => |e| return e,
                     };
-                    if (!line.clean_json) arena_dirty = true;
+                    if (!line.read_whole) arena_dirty = true;
                     self.noteLine(&line, prev);
                     end = l.offset + segment.frame_header_size + l.bytes.len;
                     r.last_time_ns = line.time_ns;
@@ -2019,8 +2020,9 @@ pub const Line = struct {
     section: Section = .reports,
     is_report: bool = false,
     is_valid_class: bool = true,
+    /// These three as `segment.LineHead` has them.
+    read_whole: bool = false,
     clean_json: bool = false,
-    /// As `segment.LineHead.counted`.
     counted: ?segment.Counted = null,
     kind_name: []const u8 = "",
     /// True on the last line of this block handed to a `walk` visitor.
@@ -5413,10 +5415,10 @@ test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and
     );
     defer gpa.free(l1);
     const h1_hex = segment.hexOf(&segment.lineHash(l1));
-    // Non-canonical line with escaped string (exercises slow parser + arena_dirty path).
+    // An escape in the kind is the full reader's, which takes room for the kind in the arena.
     const l2 = try std.fmt.allocPrint(
         gpa,
-        "{{\"v\":2,\"seq\":2,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{{\"inside\":\"probe\"}},\"is\":\"report\",\"kind\":\"file\",\"path\":\"a\\nb\"}}",
+        "{{\"v\":2,\"seq\":2,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{{\"inside\":\"probe\"}},\"is\":\"report\",\"kind\":\"fi\\u006ce\",\"path\":\"a\\nb\"}}",
         .{h1_hex},
     );
     defer gpa.free(l2);

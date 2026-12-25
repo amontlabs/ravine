@@ -145,7 +145,9 @@ const Fields = struct {
         try jw.write("bench");
         try jw.objectField("command");
         var buf: [96]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "cargo test --package ravine-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
+        // Every other command holds quotes, which its line escapes.
+        const quote = if (f.n % 4 == 1) "\"" else "x";
+        const text = std.fmt.bufPrint(&buf, "cargo test --package {s}ravine-bench{s} --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxx", .{ quote, quote, f.n }) catch "cargo";
         try jw.write(text);
     }
 };
