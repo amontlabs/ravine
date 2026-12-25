@@ -861,39 +861,24 @@ fn holdBeforeSending(world: *const World, data: []const u8, name: []const u8, ss
 /// says of words it does not know is for no one, and is not printed.
 fn holdsLocks(world: *const World, ssh_target: []const u8, ravine: []const u8) Error!union(enum) { yes, no, failed: Failure } {
     const opts = calls.optionsFor(world, true);
-    const child = remote.spawnWithStderr(opts.ssh_path, ssh_target, &.{ ravine, "recipe", "holds-locks" }, opts.ssh_connect_timeout_s) catch return .{ .failed = .host_unreachable };
-    defer sys.close(child.stderr_fd);
-    var reaped = false;
-    defer if (!reaped) {
-        sys.close(child.fd);
-        remote.reap(child.pid);
+    const ran = (try remote.runBounded(world.gpa, opts.ssh_path, ssh_target, &.{ ravine, "recipe", "holds-locks" }, .{
+        .connect_timeout_s = opts.ssh_connect_timeout_s,
+        .total_timeout_ms = world.server_limits.ready(opts.ssh_connect_timeout_s),
+        .stdout_max = remote.greeting_max + holds_locks_line.len,
+        .stderr_max = 4096,
+    })) orelse return .{ .failed = .host_unreachable };
+    defer ran.deinit(world.gpa);
+    if (ran.timed_out) return .{ .failed = .server_stopped };
+    return switch (ran.ended) {
+        // With 255 it is ssh that failed, and `runBounded` has printed what it said.
+        .exited => |code| if (code == 255)
+            .{ .failed = .host_unreachable }
+        else if (code == 0 and std.mem.indexOf(u8, ran.stdout, holds_locks_line) != null)
+            .yes
+        else
+            .no,
+        .signalled, .gone => .{ .failed = .host_unreachable },
     };
-    _ = c.shutdown(child.fd, c.SHUT.WR);
-    const deadline = calls.within(world.server_limits.ready(opts.ssh_connect_timeout_s));
-    var said: Writer.Allocating = .init(world.gpa);
-    defer said.deinit();
-    _ = calls.passOn(&said.writer, child.fd, .text, deadline) catch |err| switch (err) {
-        error.ReadFailed => return .{ .failed = .host_unreachable },
-        error.TimedOut => return .{ .failed = .server_stopped },
-    };
-    const ended = remote.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
-    reaped = true;
-    sys.close(child.fd);
-    switch (ended) {
-        .exited => |code| {
-            if (code == 0 and std.mem.indexOf(u8, said.written(), holds_locks_line) != null) return .yes;
-            if (code != 255) return .no;
-        },
-        .signalled, .gone => {},
-    }
-    // What ssh says of a server it cannot reach.
-    var buf: [4096]u8 = undefined;
-    const n = sys.readSome(child.stderr_fd, &buf) catch |err| switch (err) {
-        error.ReadFailed => return .{ .failed = .host_unreachable },
-    };
-    try text.writeLines(world.err, buf[0..n], .text);
-    try world.err.flush();
-    return .{ .failed = .host_unreachable };
 }
 
 /// Sends the recipe and its lock to the registered host `name`, which checks them for its own
@@ -1638,6 +1623,43 @@ test "a build on a server that died behind the user's shared connection is left 
     const failed = try runRemoteSsh(&world, &out.writer, .text, "me@devbox", &.{ "ravine", "recipe", "import-and-build", "x" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
     try std.testing.expect(!deadline.expired());
     try std.testing.expect(failed.? == .server_stopped);
+}
+
+test "a server asked about its locks is heard whatever it says beside its answer, and holds no more than an answer's room" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-recipe-locks-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    defer sys.removeTreeQuiet(gpa, root, 2);
+    for ([_]struct { body: []const u8, ready_ms: u32, want: enum { yes, no, server_stopped, host_unreachable } }{
+        .{ .body = "echo '" ++ holds_locks_line ++ "'", .ready_ms = 60_000, .want = .yes },
+        // The longest greeting a server's shell may print before the answer.
+        .{ .body = "head -c 65536 /dev/zero | tr '\\0' 'g'\necho '" ++ holds_locks_line ++ "'", .ready_ms = 60_000, .want = .yes },
+        // More on its standard error than a pipe holds, before its answer.
+        .{ .body = "head -c 300000 /dev/zero | tr '\\0' 'x' >&2\necho '" ++ holds_locks_line ++ "'", .ready_ms = 60_000, .want = .yes },
+        .{ .body = "echo 'ravine: Wrong arguments.' >&2\nexit 2", .ready_ms = 60_000, .want = .no },
+        .{ .body = "exec yes", .ready_ms = 500, .want = .server_stopped },
+        .{ .body = "exit 255", .ready_ms = 60_000, .want = .host_unreachable },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake = try remote.writeFakeSsh(root, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), case.body, &ssh_buf);
+        var held: std.testing.FailingAllocator = .init(gpa, .{});
+        var out: Writer.Discarding = .init(&.{});
+        var err: Writer.Discarding = .init(&.{});
+        var world: World = .{ .gpa = held.allocator(), .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+        world.client.ssh_path = fake;
+        world.server_limits.ready_ms = case.ready_ms;
+        switch (try holdsLocks(&world, "me@devbox", "ravine")) {
+            .yes => try std.testing.expectEqual(case.want, .yes),
+            .no => try std.testing.expectEqual(case.want, .no),
+            .failed => |f| try std.testing.expectEqualStrings(@tagName(case.want), @tagName(f)),
+        }
+        try std.testing.expect(held.allocated_bytes < 512 * 1024);
+    }
 }
 
 /// Stands in for GitHub: what it was asked, and what it says.
