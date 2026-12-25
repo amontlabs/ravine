@@ -11,6 +11,12 @@
 //! copies into the new delta. A checkpoint counts as taken only once an `F_FULLFSYNC` of `disk.raw`
 //! follows its moment (`HFlush`).
 //!
+//! A write that waits for a flush anyway takes along, in the same batch, blocks the guest is likely to
+//! write next: as many after it as were copied right before it, but for data copied ahead that it has
+//! not written (`copyAhead`). Small writes one after another then wait for a flush once for each
+//! doubling of their run, up to a full batch, not once each. A block not copied holds its bytes of the
+//! moment, so a copy made early is the copy its first change would make.
+//!
 //! A copy or a flush that fails fails the writes of its batch, marks none of its blocks copied
 //! and pauses the computer: no checkpoint changes (`HNoSpaceAny`). A write-zeroes or a discard
 //! copies its blocks as a write does (`DiscardSafe`).
@@ -56,6 +62,9 @@ pub const Planted = struct {
 pub const batch_max = 1024;
 /// The most blocks read and written at once while a batch is copied.
 const run_max = 16;
+/// Blocks are copied ahead only while the volume has this much room left: they never take the last of
+/// what a change's own copies, or the disk, need.
+pub const ahead_free_min = 1 << 30;
 /// The most requests in flight at once.
 pub const inflight_max = 8;
 /// The space a delta sets aside for its copies when it is made.
@@ -125,6 +134,20 @@ const Open = struct {
     /// Past the last byte an entry was written at. Past `idx_off`, entries of a batch that failed
     /// may be left up to here (`eraseFailed`).
     idx_end: u64 = 0,
+    /// The blocks copied ahead that hold data and that the guest has not written since, and how many.
+    ahead: std.DynamicBitSetUnmanaged,
+    ahead_blocks: u64 = 0,
+    /// The blocks with data the guest wrote in this run that this delta copied, also ahead: fewer once
+    /// a batch failed, never more. They bound what is copied ahead, to twice the data a delta must hold.
+    written_blocks: u64 = 0,
+
+    /// The guest wrote block `b`, which may have been copied ahead.
+    fn wrote(self: *Open, b: u64) void {
+        if (!self.ahead.isSet(@intCast(b))) return;
+        self.ahead.unset(@intCast(b));
+        self.ahead_blocks -= 1;
+        self.written_blocks += 1;
+    }
 
     pub fn isUnflushed(self: *const Open, b: u64) bool {
         return std.mem.indexOfScalar(u64, self.unflushed_blocks[0..self.batch_blocks], b) != null;
@@ -279,6 +302,7 @@ pub const Store = struct {
         _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc, null);
         const data_len = try self.s.size(data);
         const idx_len = try self.s.size(idx);
+        const ahead = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         self.open = .{
             .id = id,
             .data = data,
@@ -286,6 +310,7 @@ pub const Store = struct {
             .data_off = std.mem.alignForward(u64, data_len, block_size),
             .idx_off = std.mem.alignForward(u64, idx_len, index.entry_size),
             .copied = copied,
+            .ahead = ahead,
         };
         if (self.open) |*o| {
             o.batch_data_off = o.data_off;
@@ -317,6 +342,7 @@ pub const Store = struct {
             self.s.close(o.data);
             self.s.close(o.idx);
             o.copied.deinit(self.gpa);
+            o.ahead.deinit(self.gpa);
         }
         self.open = null;
     }
@@ -380,9 +406,19 @@ pub const Store = struct {
             .needs = 0,
             .state = .released,
         };
-        if (self.open != null) {
+        if (self.open) |*o| {
+            const copies = self.copies;
+            const data_off = o.data_off;
             req.needs = try self.copyRange(req.first, req.last);
             req.state = if (req.needs > self.flushed) .waiting else .released;
+            switch (kind) {
+                .write => {
+                    o.written_blocks += (o.data_off - data_off) / block_size;
+                    for (req.first..req.last + 1) |b| o.wrote(b);
+                    if (self.copies != copies) try self.copyAhead(req.first, req.last);
+                },
+                .write_zeroes, .discard => {},
+            }
         }
         slot.* = req;
         self.unflushed.changes(req.first, req.last);
@@ -421,7 +457,7 @@ pub const Store = struct {
             const room = @min(run_max, self.batch_cap - o.batch_blocks);
             var e = b;
             while (e < last and e + 1 - b < room and !o.copied.isSet(@intCast(e + 1))) e += 1;
-            self.copyRun(b, e) catch |err| {
+            _ = self.copyRun(b, e, run_max) catch |err| {
                 self.failBatch();
                 return err;
             };
@@ -431,11 +467,51 @@ pub const Store = struct {
         return .{ .next = b, .needs = needs };
     }
 
-    /// Copies blocks `first..=last`, none yet copied, into the batch: data, then entries, then
-    /// marks. Coalesces contiguous disk reads and non-zero data writes into single calls.
-    fn copyRun(self: *Store, first: u64, last: u64) Error!void {
+    /// After a write of blocks `first..=last` that waits for the batch, copies ahead into the same batch
+    /// (see the top of this file). A lone write is flushed no more than it would be: when its own copies
+    /// stored no data, only blocks of zeros are taken along. A copy ahead that fails is left out, its
+    /// entries erased before the next copy or moment as those of a batch that failed.
+    fn copyAhead(self: *Store, first: u64, last: u64) error{Crashed}!void {
         const o = if (self.open) |*open| open else return;
-        const n: usize = @intCast(last - first + 1);
+        const room = self.batch_cap - o.batch_blocks;
+        var run: u64 = 0;
+        while (run < @min(room, first)) : (run += 1) {
+            const before: usize = @intCast(first - run - 1);
+            if (!o.copied.isSet(before) or o.ahead.isSet(before)) break;
+        }
+        if (run == 0) return;
+        const free = self.s.free() orelse return;
+        if (free < ahead_free_min) return;
+        var data_left = if (o.data_off > o.batch_data_off) o.written_blocks -| o.ahead_blocks else 0;
+        const end = @min(last + 1 + run, self.disk_blocks);
+        var b = last + 1;
+        while (b < end and !o.copied.isSet(@intCast(b))) {
+            var e = b;
+            while (e + 1 < end and e + 1 - b < run_max and !o.copied.isSet(@intCast(e + 1))) e += 1;
+            const got = self.copyRun(b, e, data_left) catch |err| switch (err) {
+                error.Crashed => return error.Crashed,
+                else => return,
+            };
+            var it = got.data.iterator(.{});
+            while (it.next()) |i| o.ahead.set(@intCast(b + i));
+            const stored = got.data.count();
+            o.ahead_blocks += stored;
+            data_left -= stored;
+            if (got.blocks < e + 1 - b) return;
+            b = e + 1;
+        }
+    }
+
+    const Copied = struct { blocks: usize, data: std.StaticBitSet(run_max) };
+
+    /// Copies blocks `first..=last`, none yet copied, into the batch: data, then entries, then
+    /// marks. Coalesces contiguous disk reads and non-zero data writes into single calls. Stops before
+    /// the block that would store data for more than `data_max` blocks. Returns how many it copied, and
+    /// which of them stored data.
+    fn copyRun(self: *Store, first: u64, last: u64, data_max: u64) Error!Copied {
+        var done: Copied = .{ .blocks = 0, .data = .empty };
+        const o = if (self.open) |*open| open else return done;
+        var n: usize = @intCast(last - first + 1);
         if (n > run_max or n > batch_max - o.batch_blocks) return error.OutOfRange;
         try self.eraseFailed();
         var raw: [run_max * block_size]u8 = undefined;
@@ -449,6 +525,11 @@ pub const Store = struct {
             var off: u64 = index.zero;
             var dcrc: u32 = index.zero_crc;
             if (!index.isZero(blk)) {
+                if (write_blocks == data_max) {
+                    n = i;
+                    break;
+                }
+                done.data.set(i);
                 off = o.data_off + write_blocks * block_size;
                 dcrc = crc.of(blk);
                 if (write_blocks != i) {
@@ -459,15 +540,18 @@ pub const Store = struct {
             const e: index.Entry = .{ .batch = @truncate(self.batch), .block = first + i, .off = off, .data_crc = dcrc };
             entries[i * index.entry_size ..][0..index.entry_size].* = e.encode();
         }
+        if (n == 0) return done;
         if (write_blocks > 0) try self.s.pwrite(o.data, raw[0 .. write_blocks * block_size], o.data_off);
         o.idx_end = @max(o.idx_end, o.idx_off + n * index.entry_size);
         try self.s.pwrite(o.idx, entries[0 .. n * index.entry_size], o.idx_off);
         o.data_off += write_blocks * block_size;
         o.idx_off += n * index.entry_size;
-        o.copied.setRangeValue(.{ .start = @intCast(first), .end = @intCast(last + 1) }, true);
+        o.copied.setRangeValue(.{ .start = @intCast(first), .end = @intCast(first + n) }, true);
         for (0..n) |i| o.unflushed_blocks[o.batch_blocks + i] = first + i;
         o.batch_blocks += @intCast(n);
         self.copies += n;
+        done.blocks = n;
+        return done;
     }
 
     /// One `F_FULLFSYNC` of the open delta's data, when the batch stored some, and one of its
@@ -515,7 +599,15 @@ pub const Store = struct {
     /// the computer pauses.
     fn failBatch(self: *Store) void {
         if (self.open) |*o| {
-            for (o.unflushed_blocks[0..o.batch_blocks]) |b| o.copied.unset(@intCast(b));
+            var data = (o.data_off - o.batch_data_off) / block_size;
+            for (o.unflushed_blocks[0..o.batch_blocks]) |b| {
+                o.copied.unset(@intCast(b));
+                if (!o.ahead.isSet(@intCast(b))) continue;
+                o.ahead.unset(@intCast(b));
+                o.ahead_blocks -= 1;
+                data -= 1;
+            }
+            o.written_blocks -|= data;
             o.batch_blocks = 0;
             // An entry of the failed batch that reaches the drive later names data the next
             // batch writes over: its CRC no longer matches, and a read skips it.
@@ -636,8 +728,9 @@ pub const Store = struct {
         try self.s.syncDir();
         var copied = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         errdefer copied.deinit(self.gpa);
+        const ahead = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         self.closeOpen();
-        self.open = .{ .id = id, .data = data, .idx = idx, .data_off = 0, .idx_off = 0, .copied = copied };
+        self.open = .{ .id = id, .data = data, .idx = idx, .data_off = 0, .idx_off = 0, .copied = copied, .ahead = ahead };
         self.newest = id;
         self.moments[self.moment_count] = id;
         self.moment_count += 1;
@@ -1178,6 +1271,179 @@ test "a write of any size up to a batch waits for one flush of each file" {
     }
 }
 
+/// A checkpoint of a disk, just taken, and the changes made after it.
+const Ahead = struct {
+    sim: io_mod.SimStorageIo,
+    store: Store = undefined,
+    image: []u8 = &.{},
+    next: u64 = 1,
+
+    fn init(a: *Ahead, blocks: u64) !void {
+        a.* = .{ .sim = .init(testing.allocator, 1) };
+        try testDisk(&a.sim, blocks);
+        a.store = try Store.init(testing.allocator, a.sim.storage(), .{}, .{});
+        try a.store.moment(1);
+        _ = try a.store.flushDisk();
+        a.image = try testing.allocator.dupe(u8, a.sim.contents(chain_mod.disk_name) orelse return error.TestUnexpectedResult);
+    }
+
+    fn deinit(a: *Ahead) void {
+        testing.allocator.free(a.image);
+        a.store.deinit();
+        a.sim.deinit();
+    }
+
+    /// Makes the change as the hook does. Returns the flushes it waited for.
+    fn change(a: *Ahead, kind: Kind, first: u64, comptime n: u64) !u64 {
+        const flushes = &a.sim.op_calls[@backingInt(io_mod.Op.fullsync)];
+        const before = flushes.*;
+        a.next += 1;
+        switch (try a.store.submit(a.next, kind, first * block_size, n * block_size)) {
+            .waiting => try a.store.flushBatch(),
+            .released, .failed => {},
+        }
+        const byte: u8 = switch (kind) {
+            .write => 0xEE,
+            .write_zeroes, .discard => 0,
+        };
+        try a.store.land(a.next, &@as([n * block_size]u8, @splat(byte)));
+        return flushes.* - before;
+    }
+
+    fn delta(a: *Ahead) !*const Open {
+        return if (a.store.open) |*o| o else error.TestUnexpectedResult;
+    }
+
+    fn stored(a: *Ahead) !u64 {
+        return (try a.delta()).data_off / block_size;
+    }
+    fn expectKept(a: *Ahead) !void {
+        try expectImage(&a.sim, 1, a.image);
+        const o = try a.delta();
+        try testing.expect(o.ahead.count() == o.ahead_blocks and o.ahead_blocks <= o.written_blocks);
+    }
+};
+
+test "small writes one after another wait for a flush once for each doubling of their run" {
+    var a: Ahead = undefined;
+    try a.init(3000);
+    defer a.deinit();
+    var waits: u64 = 0;
+    for (0..2047) |b| waits += @intFromBool(try a.change(.write, b, 1) > 0);
+    // Runs of 1, 2, 4, ... 1024 blocks: each write that waits takes as many along as lie before it.
+    try testing.expectEqual(@as(u64, 11), waits);
+    try testing.expectEqual(@as(u64, 2047), try a.stored());
+    waits = 0; // Two runs that take turns, of 1 and 4 blocks at a time, each double.
+    for (0..63) |i| {
+        waits += @intFromBool(try a.change(.write, 2100 + i, 1) > 0);
+        waits += @intFromBool(try a.change(.write, 2200 + 4 * i, 4) > 0);
+    }
+    try testing.expectEqual(@as(u64, 12), waits);
+    try testing.expectEqual(@as(u64, 0), (try a.delta()).ahead_blocks);
+    // Scattered writes take nothing along.
+    const before = try a.stored();
+    for (0..50) |i| try testing.expectEqual(@as(u64, 2), try a.change(.write, 2500 + 7 * i, 1));
+    try testing.expectEqual(before + 50, try a.stored());
+    try a.expectKept();
+}
+
+test "a delta holds at most twice the data of what the guest wrote, also after the helper starts again" {
+    var a: Ahead = undefined;
+    try a.init(3000);
+    defer a.deinit();
+    for (0..100) |i| _ = try a.change(.write, i, 1);
+    // Each write lies right after what was copied ahead for the one before it, and none in it.
+    for (0..3) |_| {
+        a.store.deinit();
+        a.store = try Store.init(testing.allocator, a.sim.storage(), .{}, .{ .kept = &.{1} });
+        const before = try a.stored();
+        _ = try a.change(.write, before, 1);
+        try testing.expect(try a.stored() <= before + 2);
+    }
+    try a.expectKept();
+    // A discard takes nothing along, and pays for nothing the write after it does.
+    const before = try a.stored();
+    for ([_]u64{ 1000, 1064 }) |b| _ = try a.change(.discard, b, 64);
+    _ = try a.change(.write, 1128, 1);
+    try testing.expect(try a.stored() <= before + 130);
+    try a.expectKept();
+}
+
+test "blocks of zeros copied ahead bring no flush of the data" {
+    var a: Ahead = undefined;
+    try a.init(64);
+    defer a.deinit();
+    @memset(a.image[0 .. 32 * block_size], 0);
+    a.store.deinit();
+    a.sim.deinit();
+    a.sim = .init(testing.allocator, 1);
+    try a.sim.writeDurable(chain_mod.disk_name, a.image);
+    a.store = try Store.init(testing.allocator, a.sim.storage(), .{}, .{});
+    try a.store.moment(1);
+    _ = try a.store.flushDisk();
+    _ = try a.change(.write, 48, 8);
+    try testing.expectEqual(@as(u64, 1), try a.change(.write, 8, 12));
+    // Twelve more would reach the blocks that hold bytes.
+    try testing.expectEqual(@as(u64, 1), try a.change(.write, 20, 4));
+    try testing.expectEqual(@as(u64, 0), try a.change(.write, 24, 8));
+    try testing.expectEqual(@as(u64, 8), try a.stored());
+    try a.expectKept();
+}
+
+test "nothing is copied ahead on a volume short of room, or one that does not say" {
+    var a: Ahead = undefined;
+    try a.init(64);
+    defer a.deinit();
+    _ = try a.change(.write, 0, 8);
+    // With room enough, the 24 blocks before the last write take as many along.
+    for ([_]?u64{ ahead_free_min - 1, null, ahead_free_min }, [_]u64{ 16, 24, 56 }, 1..) |left, stored, i| {
+        a.sim.free = left;
+        _ = try a.change(.write, 8 * i, 8);
+        try testing.expectEqual(stored, try a.stored());
+    }
+    try a.expectKept();
+}
+
+test "a copy ahead that fails is left out, and the write goes through" {
+    // The read, the write of the data and that of the entries, each failing or cut short.
+    for ([_]io_mod.Op{ .read, .write, .write }, [_]u64{ 2, 3, 4 }) |op, nth| for ([_]io_mod.Effect{ .no_space, .short_write }) |effect| {
+        var a: Ahead = undefined;
+        try a.init(64);
+        defer a.deinit();
+        _ = try a.change(.write, 0, 8);
+        a.sim.fault = .{ .at = a.sim.op_calls[@backingInt(op)] + nth, .op = op, .effect = effect };
+        try testing.expectEqual(@as(u64, 2), try a.change(.write, 8, 1));
+        try testing.expect(a.sim.struck and !a.store.paused);
+        try testing.expectEqual(@as(u64, 9), try a.stored());
+        try testing.expectEqual(@as(u64, 2), try a.change(.write, 9, 1));
+        _ = try a.store.flushDisk();
+        a.sim.crashAs(.lose_all);
+        a.sim.restart();
+        try expectImage(&a.sim, 1, a.image);
+    };
+}
+
+test "a batch that fails forgets what it copied ahead, which the next copies again" {
+    var a: Ahead = undefined;
+    try a.init(64);
+    defer a.deinit();
+    _ = try a.change(.write, 0, 8);
+    for ([_]u64{ 1, 2 }) |nth| {
+        try testing.expectEqual(State.waiting, try a.store.submit(100, .write, 8 * block_size, block_size));
+        try testing.expectEqual(@as(u64, 8), (try a.delta()).ahead_blocks);
+        strikeFlush(&a.sim, nth);
+        try testing.expectError(error.NoSpace, a.store.flushBatch());
+        a.store.forget(100);
+        a.store.unpause();
+        const o = try a.delta();
+        try testing.expectEqual([_]u64{ 0, 8, 8 }, [_]u64{ o.ahead_blocks, o.written_blocks, o.copied.count() });
+        try a.expectKept();
+    }
+    try testing.expectEqual(@as(u64, 2), try a.change(.write, 8, 1));
+    try testing.expectEqual(@as(u64, 0), try a.change(.write, 9, 8));
+    try a.expectKept();
+}
+
 /// The store under a random history: changes of 1 to 12 blocks, two in flight at most, over batches
 /// of 1 to 16 blocks, moments, flushes, pages written out on their own, failures, the helper
 /// started again and power cuts.
@@ -1194,6 +1460,10 @@ const Model = struct {
     taken: std.ArrayList(Ckpt) = .empty,
     kept: std.ArrayList(u64) = .empty,
     next: u64 = 1,
+    /// Where the last change ended.
+    end: u64 = 0,
+    /// Whether blocks were copied ahead.
+    ahead: bool = false,
 
     /// The helper starts again on what the folder holds.
     fn start(m: *Model) !void {
@@ -1205,9 +1475,14 @@ const Model = struct {
 
     fn submit(m: *Model) !void {
         if (m.store.inFlight() == 2) return;
-        const n = 1 + m.r.uintLessThan(u64, 12);
+        const n = 1 + if (m.r.boolean()) m.r.uintLessThan(u64, 12) else m.r.uintLessThan(u64, 3);
+        const kinds = [_]Kind{ .write, .write, .write, .write_zeroes, .discard };
         m.next += 1;
-        _ = try m.store.submit(m.next, m.r.enumValue(Kind), m.r.uintAtMost(u64, blocks - n) * block_size, n * block_size);
+        // One in two goes on where the last ended, as a file's writes do.
+        const first = if (m.r.boolean() and m.end + n <= blocks) m.end else m.r.uintAtMost(u64, blocks - n);
+        m.end = first + n;
+        _ = try m.store.submit(m.next, kinds[m.r.uintLessThan(usize, kinds.len)], first * block_size, n * block_size);
+        if (m.store.open) |*o| m.ahead = m.ahead or o.ahead_blocks > 0;
     }
 
     fn land(m: *Model) !void {
@@ -1261,8 +1536,8 @@ const Model = struct {
             },
             8 => m.store.unpause(),
             else => {
-                // The machine stops with the helper when a flush of the disk failed, or a failed
-                // batch's entries are still there: what reads see may then never reach the drive.
+                // The machine stops with the helper when a flush of the disk failed, or entries of a
+                // batch or a copy ahead that failed are there: what reads see may never reach the drive.
                 const left = if (m.store.open) |o| o.idx_end > o.idx_off else false;
                 if (m.store.disk_unsure or left or m.r.boolean()) m.sim.crashAs(m.r.enumValue(io_mod.Crash));
                 try m.start();
@@ -1279,9 +1554,15 @@ const Model = struct {
             defer m.a.free(got);
             try testing.expectEqualSlices(u8, c.image, got);
         }
+        if (m.store.open) |*o| {
+            try testing.expectEqual(o.ahead.count(), o.ahead_blocks);
+            var it = o.ahead.iterator(.{});
+            while (it.next()) |b| try testing.expect(o.copied.isSet(b));
+        }
     }
 
-    fn run(gpa: std.mem.Allocator, seed: u64) !void {
+    /// Whether blocks were copied ahead.
+    fn run(gpa: std.mem.Allocator, seed: u64) !bool {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1323,14 +1604,18 @@ const Model = struct {
         sim.crashAs(r.enumValue(io_mod.Crash));
         sim.restart();
         try m.check();
+        return m.ahead;
     }
 };
 
 test "every checkpoint reads as taken, through changes wider than a batch, failures, restarts and power cuts" {
-    for (0..300) |seed| Model.run(testing.allocator, seed) catch |err| {
+    // The histories in which blocks were copied ahead.
+    var ahead: u64 = 0;
+    for (0..300) |seed| ahead += @intFromBool(Model.run(testing.allocator, seed) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         return err;
-    };
+    });
+    try testing.expect(ahead > 30);
 }
 
 /// A change of 1000 to 1300 blocks, at any 512-byte offset, over blocks of zeros and of bytes, some
