@@ -167,6 +167,19 @@ fn sayOlder(world: *const World, registry: *const Registry, name: []const u8, so
     try world.err.flush();
 }
 
+/// Writes the end of the log of a computer that resolved or built, and ends its last line. The
+/// computer wrote it: no character of it reaches the terminal as a command to it. The carriage
+/// return at a line's end is left out: `ssh` writes one, and the console's is in the log as the
+/// two characters `\r`.
+fn writeLogTail(world: *const World, tail: []const u8) Error!void {
+    if (tail.len == 0) return;
+    var lines = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, tail, "\n") orelse tail, '\n');
+    while (lines.next()) |line| {
+        try text.writeLines(world.err, std.mem.cutSuffix(u8, line, "\\r") orelse std.mem.trimEnd(u8, line, "\r"), .text);
+        try world.err.writeByte('\n');
+    }
+}
+
 fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolve.Report) Error!Failure {
     const pkg = report.package();
     const detail = report.detail();
@@ -179,11 +192,7 @@ fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolv
         try text.writeLines(world.err, detail, .text);
         try world.err.writeByte('\n');
     }
-    const tail = report.logTail();
-    if (tail.len != 0) {
-        try text.writeLines(world.err, tail, .text);
-        if (!std.mem.endsWith(u8, tail, "\n")) try world.err.writeByte('\n');
-    }
+    try writeLogTail(world, report.logTail());
     try world.err.flush();
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -688,7 +697,7 @@ fn build(world: *const World, registry: *const Registry, name: []const u8, host:
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
-    return buildHere(world, registry.data_dir, planned, &loaded.resolved.value, loaded.content_hash, paths);
+    return buildHere(world, registry.data_dir, planned, &loaded.resolved.value, loaded.content_hash, paths, .why);
 }
 
 // This frame is private to the SSH command. Length bounds apply before allocation and again
@@ -988,7 +997,28 @@ fn importAndBuild(world: *const World, registry: *const Registry, name: []const 
     if (try holdToBranch(world, registry.data_dir, &verified.resolved.value, .elsewhere, transfer.paths, ask)) |failed| return failed;
     if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
     const registered = registry.import(world.gpa, name, transfer.source, transfer.lock, &diag) catch |err| return try registryFailure(err);
-    return buildHere(world, registry.data_dir, planned, &verified.resolved.value, registered.content_hash, transfer.paths);
+    return buildHere(world, registry.data_dir, planned, &verified.resolved.value, registered.content_hash, transfer.paths, .where);
+}
+
+/// What a build that fails says on standard error, before its one sentence.
+const Said = enum {
+    /// Why it failed, and then where its log is.
+    why,
+    /// Where its log is: for the app, which has room for a few lines, and for errors in JSON.
+    where,
+};
+
+/// Writes why a build failed: the end of its log, and the file its disk holds and should not,
+/// which is in no log.
+fn writeBuildReport(world: *const World, report: *const builder.Report) Error!void {
+    try writeLogTail(world, report.logTail());
+    switch (report.failure) {
+        .disk_identity => {},
+        .none, .script, .runner, .exited, .timed_out, .disk_unclean, .disk_unfinished => return,
+    }
+    try world.err.writeAll("The built disk holds ");
+    try io.printable.writeEscaped(world.err, report.refused);
+    try world.err.writeByte('\n');
 }
 
 fn buildFailure(err: builder.Error) error{OutOfMemory}!Failure {
@@ -1144,9 +1174,9 @@ const Kept = struct {
     }
 };
 
-fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths) Error!?Failure {
+fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths, said: Said) Error!?Failure {
     var kept: Kept = undefined;
-    if (try keep(world, data, planned, resolved, content_hash, paths, &kept)) |failed| return failed;
+    if (try keep(world, data, planned, resolved, content_hash, paths, said, &kept)) |failed| return failed;
     var disk_buf: sys.PathBuf = undefined;
     const disk = store.cachePath(&disk_buf, data, &kept.entry.key, store.disk_file) catch return .{ .recipe = .recipe_io_failed };
     try world.out.print("{s} recipe disk ", .{if (kept.entry.built) "Built" else "Found cached"});
@@ -1156,8 +1186,8 @@ fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Pl
 }
 
 /// Makes sure this machine keeps the disk of `planned` at `resolved`, building it in a computer
-/// of its own when it does not. A build that fails says where its log is on standard error.
-fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths, kept: *Kept) Error!?Failure {
+/// of its own when it does not. A build that fails says what `said` asks for.
+fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths, said: Said, kept: *Kept) Error!?Failure {
     var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1185,17 +1215,21 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     defer if (world.building_recipe) |building| building.store(false, .release);
     const entry = builder.ensureBuilt(world.gpa, &cfg, planned, resolved, &report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .recipe = .recipe_cancelled };
+        switch (said) {
+            .why => try writeBuildReport(world, &report),
+            .where => {},
+        }
         var log_buf: sys.PathBuf = undefined;
         if (store.cachePath(&log_buf, data, &key, builder.log_file)) |log| {
             if (store.nonEmptyFile(&sys.real, log)) {
                 try world.err.writeAll("Recipe build log ");
                 try io.printable.writeEscaped(world.err, log);
                 try world.err.writeByte('\n');
-                try world.err.flush();
             }
         } else |path_err| switch (path_err) {
             error.NameTooLong => {},
         }
+        try world.err.flush();
         return try buildFailure(err);
     };
     if (vm.base_id.len > kept.base_id_buf.len) return .{ .recipe = .recipe_io_failed };
@@ -1263,7 +1297,7 @@ pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool
         return .{ .failed = .{ .recipe = .recipe_preflight_refused } };
     };
     var kept: Kept = undefined;
-    if (try keep(world, data, planned, &loaded.resolved.value, loaded.content_hash, .{}, &kept)) |failed| {
+    if (try keep(world, data, planned, &loaded.resolved.value, loaded.content_hash, .{}, .where, &kept)) |failed| {
         world.gpa.destroy(report);
         loaded.deinit(world.gpa);
         return .{ .failed = failed };
@@ -1469,6 +1503,24 @@ test "what a resolve computer wrote reaches the terminal as text, never as a com
     report.log_tail_len = tail.len;
     try std.testing.expectEqual(RecipeFailure.recipe_resolve_failed, (try reported(&err.writer, &report)).recipe);
     try std.testing.expectEqualStrings("Resolve: asked 22, nixpkgs holds \\x1b[2J\nbuilding\n\\x1b]0;owned\\x07 caf\u{e9}\ttab\nlast\n", err.written());
+}
+
+test "what a build computer wrote reaches the terminal as text, and so does the file its disk was refused for" {
+    var err: Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    const world: World = .{ .gpa = std.testing.allocator, .out = &err.writer, .err = &err.writer, .env = io.default_data.Env.process };
+    var report: builder.Report = .{ .failure = .exited };
+    try writeBuildReport(&world, &report);
+    try std.testing.expectEqualStrings("", err.written());
+    const tail = "building\\r\nclosed by remote host\r\n\n\x1b]0;owned\x07 no room left\\r\n";
+    @memcpy(report.log_tail_buf[0..tail.len], tail);
+    report.log_tail_len = tail.len;
+    try writeBuildReport(&world, &report);
+    try std.testing.expectEqualStrings("building\nclosed by remote host\n\n\\x1b]0;owned\\x07 no room left\n", err.written());
+    err.clearRetainingCapacity();
+    report = .{ .failure = .disk_identity, .refused = nix.identity_files[0] };
+    try writeBuildReport(&world, &report);
+    try std.testing.expectEqualStrings("The built disk holds /var/lib/dbus/machine-id\n", err.written());
 }
 
 test "what a host prints of a recipe reaches the terminal as text, and its JSON stays the JSON it was" {
@@ -1916,6 +1968,36 @@ test "the command named for a recipe an earlier Ravine registered is one this Ra
     }
 }
 
+test "a recipe build that fails says why, and then where its log is, or only where" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const registry = l.registry();
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    var registered = try registry.load(gpa, "demo");
+    defer registered.deinit(gpa);
+    const lock = &registered.resolved.value;
+    try checked.note(&sys.real, l.dir, lock.nixpkgs);
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const plan = readPreflight(report, registered.source, lock, native_arch).?;
+    // The helper starts, and no login key is beside this base disk: the script cannot be sent.
+    const paths: parse.RecipePaths = .{ .base_disk = l.source, .helper = "/usr/bin/true", .kernel = "/nonexistent", .libkrun = "/nonexistent", .gvproxy = "/nonexistent" };
+    const why = "ravine-recipe: failed at stage deliver (the base system's login key is not beside its disk)\n";
+    for ([_]Said{ .why, .where }, [_][]const u8{ why ++ "Recipe build log ", "Recipe build log " }) |said, first| {
+        l.err.clearRetainingCapacity();
+        const failed = (try buildHere(&world, l.dir, plan, lock, registered.content_hash, paths, said)).?;
+        try std.testing.expectEqual(RecipeFailure.recipe_build_failed, failed.recipe);
+        errdefer std.debug.print("said: {s}\n", .{l.err.written()});
+        try std.testing.expect(std.mem.startsWith(u8, l.err.written(), first));
+        try std.testing.expect(std.mem.endsWith(u8, l.err.written(), "/build.log\n"));
+        try std.testing.expectEqualStrings("", l.out.written());
+    }
+}
+
 test "a data directory with no room for the socket of a build computer is refused by name, and only when one would start" {
     const gpa = std.testing.allocator;
     var l: LockFromElsewhere = undefined;
@@ -1958,6 +2040,6 @@ test "a data directory with no room for the socket of a build computer is refuse
             .ok => return error.TestUnexpectedResult,
             .failed => |f| try std.testing.expectEqual(too_long, f),
         }
-        try std.testing.expectEqual(too_long, (try buildHere(&world, data, plan, lock, registered.content_hash, paths)).?);
+        try std.testing.expectEqual(too_long, (try buildHere(&world, data, plan, lock, registered.content_hash, paths, .where)).?);
     }
 }
