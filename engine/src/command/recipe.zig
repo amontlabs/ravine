@@ -533,7 +533,7 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
     }
     if (try holdToBranch(world, registry.data_dir, &next.value, .{ .resolved_from = &loaded.resolved.value }, paths, askInComputer)) |failed| return failed;
 
-    try writeUpdateDiff(world.out, loaded.recipe, &loaded.resolved.value, &next.value);
+    try writeUpdateDiff(world.out, loaded.recipe, scope, &loaded.resolved.value, &next.value);
     try world.out.writeByte('\n');
 
     const locked_report = try world.gpa.create(preflight.Report);
@@ -552,7 +552,10 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
     return null;
 }
 
-fn writeUpdateDiff(w: *Writer, recipe: *const toml.Recipe, old: *const nix.Resolved, next: *const nix.Resolved) Writer.Error!void {
+/// The versions that change from `old` to `next` and, when the whole recipe is updated, the packages
+/// that stay on an earlier commit than others. A lock then has the newest commit first; after the
+/// update of one package, the one that the others stayed on.
+fn writeUpdateDiff(w: *Writer, recipe: *const toml.Recipe, scope: resolve.Scope, old: *const nix.Resolved, next: *const nix.Resolved) Writer.Error!void {
     try w.writeAll("Changes:\n");
     for (recipe.packages()) |*rp| {
         const op = old.findPackage(rp.name);
@@ -562,11 +565,12 @@ fn writeUpdateDiff(w: *Writer, recipe: *const toml.Recipe, old: *const nix.Resol
             try w.print("  {s}  {s} -> {s}\n", .{ rp.name, old_ver, np.version });
         } else {
             switch (np.kind) {
-                .nixpkgs => |nk| {
-                    if (nk.nixpkgs_index > 0 and nk.nixpkgs_index < next.nixpkgs.len) {
+                .nixpkgs => |nk| switch (scope) {
+                    .all => if (nk.nixpkgs_index > 0 and nk.nixpkgs_index < next.nixpkgs.len) {
                         const cmt = next.nixpkgs[nk.nixpkgs_index];
                         try w.print("  {s}  {s} (kept on earlier nixpkgs {s})\n", .{ rp.name, np.version, cmt.rev[0..12] });
-                    }
+                    },
+                    .one => {},
                 },
                 .direct => {},
             }
@@ -1807,6 +1811,42 @@ test "a resolve vouches for the commits it found, and what it kept of an earlier
     try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
     try std.testing.expect(try holdToBranch(&world, l.dir, &LockFromElsewhere.resolved, .elsewhere, .{}, FakeAsk.ask) == null);
     try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
+}
+
+/// What a resolve computer writes that found jq 1.7.1 and a `ripgrep` on the newest commit, `rev`.
+fn foundOn(comptime rev: []const u8, comptime ripgrep: []const u8) []const u8 {
+    const package =
+        \\{{"name":"{s}","status":"ok","version":"{s}","arm64":{{"prebuilt":true}},"x86_64":{{"prebuilt":true}}}}
+    ;
+    return comptime std.fmt.comptimePrint("{{\"nixpkgs_head\":{{\"rev\":\"{s}\",\"nar_hash\":\"{s}\"}},\"packages\":[" ++ package ++ "," ++ package ++ "]}}", .{ rev, LockFromElsewhere.nar, "jq", "1.7.1", "ripgrep", ripgrep });
+}
+
+test "only an update of the whole recipe names the packages it keeps on an earlier commit" {
+    const gpa = std.testing.allocator;
+    const rev_a = LockFromElsewhere.rev_a;
+    const rev_b = LockFromElsewhere.rev_b;
+    const recipe = try gpa.create(toml.Recipe);
+    defer gpa.destroy(recipe);
+    for ([_]struct { ripgrep: []const u8, scope: resolve.Scope, found: []const u8, says: []const u8 }{
+        // jq alone moves to the newest commit, which holds the version it had.
+        .{ .ripgrep = "latest", .scope = .{ .one = "jq" }, .found = foundOn(rev_b, "15.1.0"), .says = "" },
+        // jq moves again, and only the earlier commit holds the version the recipe asks of ripgrep.
+        .{ .ripgrep = "15.1.0", .scope = .all, .found = foundOn(rev_b, "15.2.0"), .says = "  ripgrep  15.1.0 (kept on earlier nixpkgs " ++ rev_a[0..12] ++ ")\n" },
+    }) |case| {
+        var text_buf: [128]u8 = undefined;
+        var diag: toml.Diagnostic = .{};
+        try toml.parseInto(recipe, try std.fmt.bufPrint(&text_buf, "system = \"ubuntu-26.04\"\n\n[packages]\njq = \"latest\"\nripgrep = \"{s}\"\n", .{case.ripgrep}), &diag);
+        var report: resolve.Report = .{};
+        var old = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, foundOn(rev_a, "15.1.0"), &report);
+        defer old.deinit();
+        var next = try resolve.parseAndMerge(gpa, recipe, &old.value, .update, case.scope, case.found, &report);
+        defer next.deinit();
+        try std.testing.expectEqualStrings(rev_b, &next.value.nixpkgs[next.value.findPackage("jq").?.kind.nixpkgs.nixpkgs_index].rev);
+        var said_buf: [256]u8 = undefined;
+        var said: Writer = .fixed(&said_buf);
+        try writeUpdateDiff(&said, recipe, case.scope, &old.value, &next.value);
+        try std.testing.expectEqualStrings(case.says, said.buffered()["Changes:\n".len..]);
+    }
 }
 
 test "a lock that builds with a Nix that trusts its checksum is refused before anything is asked, at each door" {
