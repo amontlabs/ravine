@@ -9,6 +9,7 @@ const std = @import("std");
 const io = @import("io");
 const named = @import("named.zig");
 const search = @import("search.zig");
+const segment = @import("segment.zig");
 
 const json = io.json;
 const Value = std.json.Value;
@@ -72,17 +73,11 @@ pub fn mayChange(raw: []const u8) bool {
     return std.mem.indexOfScalar(u8, raw, '\\') != null or named.hasNumberList(raw);
 }
 
-/// The fields every line carries, which the recorder writes itself.
-const envelope = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
-
 fn fields(jw: *json.Stringify, of: *const Fields, w: *Writing, depth: usize) Error!void {
     try jw.beginObject();
     var it = of.iterator();
     while (it.next()) |kv| {
-        const own = depth == 1 and for (envelope) |e| {
-            if (std.mem.eql(u8, kv.key_ptr.*, e)) break true;
-        } else false;
-        if (own) {
+        if (depth == 1 and segment.isEnvelopeKey(kv.key_ptr.*)) {
             try writeKey(jw, kv.key_ptr.*);
             try jw.write(kv.value_ptr.*);
         } else try field(jw, of, kv.key_ptr.*, kv.value_ptr.*, w, depth);

@@ -267,7 +267,8 @@ fn consumeLiteral(s: []const u8, pos: *usize, lit: []const u8) bool {
     return true;
 }
 
-fn isEnvelopeKey(k: []const u8) bool {
+/// Whether `k` names a field every line carries, which the recorder writes itself.
+pub fn isEnvelopeKey(k: []const u8) bool {
     return switch (k.len) {
         1 => k[0] == 'v',
         2 => k[0] == 'i' and k[1] == 's',

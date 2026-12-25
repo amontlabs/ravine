@@ -168,10 +168,10 @@ const Chain = struct {
         return h.first_seq == c.next_seq and std.mem.eql(u8, &h.prev, &c.prev);
     }
 
-    /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
-    /// year 2262, is damage like a wrong link: every reader refuses it the same way.
-    /// `n` and `offset` are where its frame is: its segment, and where it starts there.
-    fn line(c: *Chain, arena: std.mem.Allocator, n: u32, offset: u64, bytes: []const u8) ChainError!Line {
+    /// Reads `bytes` as the next line of the chain, and moves the chain past it. A line of another
+    /// number, link or scope is damage. So is one whose time is not one `json.rfc3339` writes, a real
+    /// instant between 1970 and the year 2262: every reader refuses it the same way.
+    fn next(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!struct { head: segment.LineHead, time_ns: i64 } {
         const lh = try segment.parseLineHead(arena, bytes);
         const prev_hex = segment.hexOf(&c.prev);
         if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, c.name())) {
@@ -181,12 +181,20 @@ const Chain = struct {
         c.prev = segment.lineHash(bytes);
         c.next_seq += 1;
         c.lines += 1;
+        return .{ .head = lh, .time_ns = time_ns };
+    }
+
+    /// `next`, and what the line says. `n` and `offset` are where its frame is: its segment, and
+    /// where it starts there.
+    fn line(c: *Chain, arena: std.mem.Allocator, n: u32, offset: u64, bytes: []const u8) ChainError!Line {
+        const read = try c.next(arena, bytes);
+        const lh = &read.head;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
         const is_report = std.mem.eql(u8, lh.is, "report");
         const kind = api.StoredKind.ofLine(lh.kind, bytes);
         return .{
             .at = .{ .seq = lh.seq, .segment = n, .offset = offset, .len = @intCast(bytes.len), .hash = c.prev },
-            .time_ns = time_ns,
+            .time_ns = read.time_ns,
             .kind = kind.queryKind(is_report),
             .section = sectionOf(kind, is_report, !is_report and lh.source_is_engine),
             .is_report = is_report,
@@ -198,20 +206,10 @@ const Chain = struct {
         };
     }
 
-    /// Checks one line's JSON head, sequence number, hash-chain link, scope name and RFC 3339
-    /// timestamp without classifying `StoredKind`/`Section` (unused by full-record verification).
+    /// As `line`, without classifying `StoredKind`/`Section` (unused by full-record verification).
     /// Returns whether `arena` may have been written to (true only on the non-canonical fallback).
     fn verifyLine(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!bool {
-        const lh = try segment.parseLineHead(arena, bytes);
-        const prev_hex = segment.hexOf(&c.prev);
-        if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, c.name())) {
-            return error.Damaged;
-        }
-        if (json.parseRfc3339(lh.time) == null) return error.Damaged;
-        c.prev = segment.lineHash(bytes);
-        c.next_seq += 1;
-        c.lines += 1;
-        return !lh.clean_json;
+        return !(try c.next(arena, bytes)).head.clean_json;
     }
 };
 
@@ -2362,9 +2360,6 @@ pub const Query = struct {
     after_seq: ?u64 = null,
     /// The most bytes of lines, with their newlines, to hand out.
     byte_budget: ?usize = null,
-    /// Whether the last line must be the one the scope's head names. Only recovery, which finds
-    /// lines past the head on purpose, reads without it.
-    check_head: bool = true,
 };
 
 /// The kinds of line a query can ask for, by bit: what a computer did, seen from outside, what
@@ -2459,11 +2454,11 @@ pub fn query(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, q: Query,
 
 /// `query`, on the machine `ops`.
 pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
-    const head_file = if (q.check_head) readHeadFileWithSys(gpa, ops, dir) catch |err| switch (err) {
+    const head_file = readHeadFileWithSys(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
         error.Damaged, error.NameTooLong => return error.Damaged,
-    } else null;
+    };
     var last: ?Head = null;
     // Lines past the page are still read, to check the chain and the head to its end.
     var page_full = if (q.limit) |lim| lim == 0 else false;

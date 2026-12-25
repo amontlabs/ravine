@@ -220,9 +220,6 @@ fn kindReads(kind: []const u8) bool {
     return true;
 }
 
-/// The fields every line carries, and the count's, which no source's line may name.
-const reserved_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind", "count" };
-
 // ---------------------------------------------------------------------------------------------
 // What the recorder writes, and answers
 // ---------------------------------------------------------------------------------------------
@@ -735,9 +732,8 @@ fn parseObject(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize,
         };
         count.* += 1;
         if (count.* > fields_values_max) return null;
-        if (depth == 0) {
-            for (reserved_fields) |r| if (std.mem.eql(u8, key, r)) return null;
-        }
+        // The recorder writes these itself: a source's line may not name them.
+        if (depth == 0 and (segment.isEnvelopeKey(key) or std.mem.eql(u8, key, "count"))) return null;
         const val = parseValue(gpa, scanner, depth + 1, count) orelse return null;
         const gop = map.getOrPut(gpa, key) catch return null;
         if (gop.found_existing) return null;
