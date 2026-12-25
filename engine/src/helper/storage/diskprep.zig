@@ -2,13 +2,11 @@
 //! Ravine, in pure Zig with no mount and no external tool (`computer-image`,
 //! `computers-linux-main-on-a-mac`).
 //!
-//! Direct port of `vm/image/diskprep.py`:
-//! - `qcow2ToRaw`: decodes qcow2 v3 (no backing file, no encryption, no snapshots, raw deflate
-//!   compression only) to a sparse raw disk image.
-//! - `extractRootfs`: locates the unique GPT partition labelled `cloudimg-rootfs`, verifies its
-//!   ext4 superblock, and copies it sparsely to start at byte 0.
-//! - `qcow2ExtractRootfs`: extracts `cloudimg-rootfs` straight from a qcow2 v3 file without
-//!   materializing the intermediate GPT raw disk.
+//! Port of `vm/image/diskprep.py`:
+//! - `qcow2ExtractRootfsWithProgress`: decodes qcow2 v3 (no backing file, no encryption, no
+//!   snapshots, raw deflate compression only), locates the unique GPT partition labelled
+//!   `cloudimg-rootfs`, verifies its ext4 superblock, and copies it sparsely to start at byte 0,
+//!   without the whole raw disk ever being written.
 //! - `patchFstabInPlace`: comments out every active `/etc/fstab` line except `/` at the exact
 //!   same byte length so systemd never drops into emergency mode on missing `/boot` or `/boot/efi`
 //!   partitions, leaving ext4 metadata checksums untouched.
@@ -46,8 +44,6 @@ pub const l1_entries_max: u32 = 1 << 20;
 pub const gpt_entries_max: u32 = 1024;
 pub const gpt_entry_size_max: u32 = 4096;
 pub const fstab_size_max: usize = 256 * 1024;
-
-const copy_chunk_len: usize = 256 * 1024;
 
 pub const Summary = struct {
     blocks: u64,
@@ -323,29 +319,6 @@ fn inflateExact(compressed: []const u8, out: []u8, window: *[flate.max_window_le
     }
 }
 
-/// Converts a qcow2 v3 image (`src_fd`) into a sparse raw disk (`dst_fd`). Returns the raw virtual
-/// size in bytes.
-pub fn qcow2ToRaw(gpa: std.mem.Allocator, src_fd: c.fd_t, dst_fd: c.fd_t) Error!u64 {
-    var qr = try Qcow2Reader.init(gpa, src_fd);
-    defer qr.deinit();
-
-    const cluster = try gpa.alloc(u8, qr.hdr.cluster_size);
-    defer gpa.free(cluster);
-
-    try setFileSize(dst_fd, qr.hdr.virtual_size);
-    const total_clusters = std.math.divCeil(u64, qr.hdr.virtual_size, qr.hdr.cluster_size) catch return error.Refused;
-    var cidx: u64 = 0;
-    while (cidx < total_clusters) : (cidx += 1) {
-        const vaddr = cidx * @as(u64, qr.hdr.cluster_size);
-        const has_data = try qr.readCluster(cidx, cluster);
-        if (!has_data) continue;
-        const write_len: usize = @intCast(@min(@as(u64, qr.hdr.cluster_size), qr.hdr.virtual_size - vaddr));
-        if (allZero(cluster[0..write_len])) continue;
-        try pwriteAll(dst_fd, cluster[0..write_len], vaddr);
-    }
-    return qr.hdr.virtual_size;
-}
-
 // ---------------------------------------------------------------------------------------------
 // GPT partition table lookup
 // ---------------------------------------------------------------------------------------------
@@ -399,51 +372,25 @@ fn parseGptHeader(hdr: *const [92]u8) Error!struct { entries_lba: u64, n: u32, e
     return .{ .entries_lba = entries_lba, .n = n, .esize = esize };
 }
 
-fn locateRootfsPartition(
-    gpa: std.mem.Allocator,
-    total_bytes: u64,
-    label: []const u8,
-    ctx: anytype,
-    comptime readAt: fn (@TypeOf(ctx), u64, []u8) Error!void,
-) Error!PartitionRange {
+/// Where the partition named `label` lies in the disk `qr` holds, `scratch` one cluster long.
+fn locateRootfsPartition(gpa: std.mem.Allocator, qr: *Qcow2Reader, label: []const u8, scratch: []u8) Error!PartitionRange {
+    const total_bytes = qr.hdr.virtual_size;
     if (total_bytes < 512 + 92) return error.Refused;
     var hdr: [92]u8 = undefined;
-    try readAt(ctx, 512, &hdr);
+    try qr.readVirtual(512, &hdr, scratch);
     const info = try parseGptHeader(&hdr);
     const table_off = std.math.mul(u64, info.entries_lba, 512) catch return error.Refused;
     const table_len = std.math.mul(usize, info.n, info.esize) catch return error.Refused;
     if ((std.math.add(u64, table_off, table_len) catch return error.Refused) > total_bytes) return error.Refused;
     const table = try gpa.alloc(u8, table_len);
     defer gpa.free(table);
-    try readAt(ctx, table_off, table);
+    try qr.readVirtual(table_off, table, scratch);
     const part = try findGptPartitionFromBytes(&hdr, table, info.n, info.esize, label);
     if ((std.math.add(u64, part.start_byte, part.length_bytes) catch return error.Refused) > total_bytes) return error.Refused;
     var sb: [1024]u8 = undefined;
-    try readAt(ctx, part.start_byte + 1024, &sb);
+    try qr.readVirtual(part.start_byte + 1024, &sb, scratch);
     if (le16(&sb, 56) != 0xEF53) return error.Refused;
     return part;
-}
-
-/// Extracts the single GPT partition named `label` from raw disk `disk_fd` into sparse `dst_fd`.
-pub fn extractRootfs(gpa: std.mem.Allocator, disk_fd: c.fd_t, dst_fd: c.fd_t, label: []const u8) Error!u64 {
-    const flen = try fileSize(disk_fd);
-    const part = try locateRootfsPartition(gpa, flen, label, disk_fd, struct {
-        fn r(fd: c.fd_t, off: u64, buf: []u8) Error!void {
-            return preadExact(fd, buf, off);
-        }
-    }.r);
-    try setFileSize(dst_fd, part.length_bytes);
-    const chunk = try gpa.alloc(u8, copy_chunk_len);
-    defer gpa.free(chunk);
-
-    var off: u64 = 0;
-    while (off < part.length_bytes) {
-        const take: usize = @intCast(@min(@as(u64, copy_chunk_len), part.length_bytes - off));
-        try preadExact(disk_fd, chunk[0..take], part.start_byte + off);
-        if (!allZero(chunk[0..take])) try pwriteAll(dst_fd, chunk[0..take], off);
-        off += take;
-    }
-    return part.length_bytes;
 }
 
 /// Optional progress callback for long-running disk extraction (`done_bytes` advances monotonically
@@ -458,12 +405,8 @@ pub const Progress = struct {
 };
 
 /// Extracts the GPT partition named `label` straight from qcow2 v3 `src_fd` into sparse `dst_fd`,
-/// skipping every cluster outside that partition.
-pub fn qcow2ExtractRootfs(gpa: std.mem.Allocator, src_fd: c.fd_t, dst_fd: c.fd_t, label: []const u8) Error!u64 {
-    return qcow2ExtractRootfsWithProgress(gpa, src_fd, dst_fd, label, .{});
-}
-
-/// Same as `qcow2ExtractRootfs`, reporting processed partition bytes via `progress`.
+/// skipping every cluster outside that partition and reporting processed partition bytes via
+/// `progress`.
 pub fn qcow2ExtractRootfsWithProgress(
     gpa: std.mem.Allocator,
     src_fd: c.fd_t,
@@ -477,12 +420,7 @@ pub fn qcow2ExtractRootfsWithProgress(
     const cluster = try gpa.alloc(u8, qr.hdr.cluster_size);
     defer gpa.free(cluster);
 
-    const QRead = struct { qr: *Qcow2Reader, cluster: []u8 };
-    const part = try locateRootfsPartition(gpa, qr.hdr.virtual_size, label, QRead{ .qr = &qr, .cluster = cluster }, struct {
-        fn r(q: QRead, off: u64, buf: []u8) Error!void {
-            return q.qr.readVirtual(off, buf, q.cluster);
-        }
-    }.r);
+    const part = try locateRootfsPartition(gpa, &qr, label, cluster);
     const part_end = part.start_byte + part.length_bytes;
 
     try setFileSize(dst_fd, part.length_bytes);
@@ -553,14 +491,11 @@ pub fn patchFstabInPlace(gpa: std.mem.Allocator, rootfs_fd: c.fd_t) Error!void {
     if (node.size == 0 or node.size > fstab_size_max) return error.Refused;
     const size: usize = @intCast(node.size);
 
-    // Refuse unwritten extents explicitly (ext4.extents masks bit 15, so re-walk leaf raw length
-    // or verify extents cover the file contiguously). Here we check the raw extent tree directly
-    // for unwritten extents (`raw_len > 32768`) before reading, matching diskprep.py.
-    try refuseUnwrittenExtents(&geo, &node, reader);
-
     var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
     var tree_buf: [ext4.extents_max]u64 = undefined;
     const walked = ext4.extents(&geo, &node, reader, &ext_buf, &tree_buf) catch return error.Refused;
+    // What the disk holds in blocks the file was given and never wrote is not the file's.
+    for (ext_buf[0..walked.extents]) |ex| if (!ex.written) return error.Refused;
     var pieces: [ext4.extents_max]FilePiece = undefined;
     var npieces: usize = 0;
     var want: u64 = 0;
@@ -592,33 +527,6 @@ pub fn patchFstabInPlace(gpa: std.mem.Allocator, rootfs_fd: c.fd_t) Error!void {
     for (pieces[0..npieces]) |p| {
         try pwriteAll(rootfs_fd, data[pos..][0..p.len], p.disk_offset);
         pos += p.len;
-    }
-}
-
-fn refuseUnwrittenExtents(geo: *const ext4.Geo, ino: *const ext4.Inode, reader: ext4.Reader) Error!void {
-    if (ino.flags & ext4.extents_flag == 0) return error.Refused;
-    try checkUnwrittenNode(geo, &ino.iblock, reader, ext4.depth_max + 1);
-}
-
-fn checkUnwrittenNode(geo: *const ext4.Geo, bytes: []const u8, reader: ext4.Reader, budget: u32) Error!void {
-    if (budget == 0 or bytes.len < 12) return error.Refused;
-    if (le16(bytes, 0) != 0xF30A) return error.Refused;
-    const entries = le16(bytes, 2);
-    const max = le16(bytes, 4);
-    const depth = le16(bytes, 6);
-    if (entries > max or 12 + 12 * @as(usize, max) > bytes.len or depth > ext4.depth_max) return error.Refused;
-    for (0..entries) |i| {
-        const e = bytes[12 + 12 * i ..][0..12];
-        if (depth == 0) {
-            const raw = le16(e, 4);
-            if (raw > 32768) return error.Refused;
-        } else {
-            const leaf = @as(u64, le32(e, 4)) | (@as(u64, le16(e, 8)) << 32);
-            if (!geo.within(leaf, 1)) return error.Refused;
-            var child: ext4.Block = undefined;
-            reader.get(leaf, &child) catch return error.Refused;
-            try checkUnwrittenNode(geo, &child, reader, budget - 1);
-        }
     }
 }
 
@@ -708,12 +616,8 @@ pub fn hasRegularFile(gpa: std.mem.Allocator, img_fd: c.fd_t, path: []const u8) 
 }
 
 /// End-to-end conversion of a verified Ubuntu qcow2 file at `qcow2_path` into a checked, flushed
-/// whole-disk ext4 file at `rootfs_part_path` (with `/etc/fstab` patched to mount only `/`).
-pub fn convertUbuntuQcow2(gpa: std.mem.Allocator, qcow2_path: [:0]const u8, rootfs_part_path: [:0]const u8) Error!Summary {
-    return convertUbuntuQcow2WithProgress(gpa, qcow2_path, rootfs_part_path, .{});
-}
-
-/// Same as `convertUbuntuQcow2`, reporting rootfs extraction progress via `progress`.
+/// whole-disk ext4 file at `rootfs_part_path` (with `/etc/fstab` patched to mount only `/`),
+/// reporting rootfs extraction progress via `progress`.
 pub fn convertUbuntuQcow2WithProgress(
     gpa: std.mem.Allocator,
     qcow2_path: [:0]const u8,
@@ -1013,40 +917,12 @@ test "qcow2 v3 with compressed and raw clusters converts to whole-disk ext4 and 
     }
     try pwriteAll(qf.fd, qcow2_bytes, 0);
 
-    // 1. Test two-step qcow2ToRaw + extractRootfs matches original GPT & ext4 bytes bit-for-bit.
-    var raw_buf: [128:0]u8 = undefined;
-    const rawf = try makeTmpFile(&raw_buf, "raw");
-    defer {
-        _ = c.close(rawf.fd);
-        _ = c.unlink(rawf.path.ptr);
-    }
-    const raw_sz = try qcow2ToRaw(gpa, qf.fd, rawf.fd);
-    try testing.expectEqual(@as(u64, gpt_disk.len), raw_sz);
-    const got_raw = try gpa.alloc(u8, gpt_disk.len);
-    defer gpa.free(got_raw);
-    try preadExact(rawf.fd, got_raw, 0);
-    try testing.expectEqualSlices(u8, gpt_disk, got_raw);
-
-    var ext_buf: [128:0]u8 = undefined;
-    const extf = try makeTmpFile(&ext_buf, "ext");
-    defer {
-        _ = c.close(extf.fd);
-        _ = c.unlink(extf.path.ptr);
-    }
-    const root_sz = try extractRootfs(gpa, rawf.fd, extf.fd, default_rootfs_label);
-    try testing.expectEqual(@as(u64, ext4_img.len), root_sz);
-    const got_ext = try gpa.alloc(u8, ext4_img.len);
-    defer gpa.free(got_ext);
-    try preadExact(extf.fd, got_ext, 0);
-    try testing.expectEqualSlices(u8, ext4_img, got_ext);
-
-    // 2. Test direct single-pass convertUbuntuQcow2 (qcow2ExtractRootfs + patchFstabInPlace + check).
     var out_buf: [128:0]u8 = undefined;
     const outf = try makeTmpFile(&out_buf, "rootfs");
     _ = c.close(outf.fd);
     defer _ = c.unlink(outf.path.ptr);
 
-    const summary = try convertUbuntuQcow2(gpa, qf.path, outf.path);
+    const summary = try convertUbuntuQcow2WithProgress(gpa, qf.path, outf.path, .{});
     try testing.expectEqual(@as(u64, 64), summary.blocks);
     try testing.expectEqual(@as(u32, 4096), summary.block_size);
     try testing.expectEqualStrings("cloudimg-rootfs", summary.label());
@@ -1056,6 +932,16 @@ test "qcow2 v3 with compressed and raw clusters converts to whole-disk ext4 and 
     try testing.expect(try hasRegularFile(gpa, check_fd, "/etc/fstab"));
     try testing.expect(try hasRegularFile(gpa, check_fd, "/etc/cloud/cloud-init.disabled"));
     try testing.expect(!(try hasRegularFile(gpa, check_fd, "/etc/does-not-exist")));
+
+    // Every byte is the partition's, but for those of /etc/fstab.
+    const want = try gpa.dupe(u8, ext4_img);
+    defer gpa.free(want);
+    try transformFstabBytes(want[26 * image.block_size ..][0..fstab_in.len]);
+    const got = try gpa.alloc(u8, ext4_img.len);
+    defer gpa.free(got);
+    try testing.expectEqual(want.len, try fileSize(check_fd));
+    try preadExact(check_fd, got, 0);
+    try testing.expectEqualSlices(u8, want, got);
 
     // Verify /etc/fstab kept only `/` active and commented out /boot and /boot/efi at exact length.
     var patched_fstab: [fstab_in.len]u8 = undefined;
@@ -1084,10 +970,11 @@ test "diskprep refuses malformed qcow2, GPT with missing/duplicate rootfs, MBR/G
         _ = c.close(outf.fd);
         _ = c.unlink(outf.path.ptr);
     }
-    try testing.expectError(error.Refused, qcow2ToRaw(gpa, badf.fd, outf.fd));
+    try testing.expectError(error.Refused, qcow2ExtractRootfsWithProgress(gpa, badf.fd, outf.fd, default_rootfs_label, .{}));
 
     // Whole-disk ext4 check refuses MBR 0x55AA and GPT EFI PART signatures.
-    const ext4_img = try buildTestExt4(gpa, "LABEL=root / ext4 defaults 0 1\n", false);
+    const one_mount = "LABEL=root / ext4 defaults 0 1\n";
+    const ext4_img = try buildTestExt4(gpa, one_mount, false);
     defer gpa.free(ext4_img);
 
     const with_mbr = try gpa.dupe(u8, ext4_img);
@@ -1116,6 +1003,16 @@ test "diskprep refuses malformed qcow2, GPT with missing/duplicate rootfs, MBR/G
     std.mem.writeInt(u32, dirty[1024 + 0x60 ..][0..4], incompat, .little);
     try pwriteAll(mbrf.fd, dirty, 0);
     try testing.expectError(error.Refused, checkWholeDiskExt4(gpa, mbrf.fd));
+
+    // An /etc/fstab whose blocks were given and never written is refused, and one that was written
+    // is not: what such blocks hold is not the file's.
+    for ([_]struct { len: u16, want: Error!void }{ .{ .len = 1, .want = {} }, .{ .len = 32768 + 1, .want = error.Refused } }) |case| {
+        const given = try gpa.dupe(u8, ext4_img);
+        defer gpa.free(given);
+        image.writeInode(given, 12, 0x81A4, one_mount.len, 1, 26, case.len, 1);
+        try pwriteAll(mbrf.fd, given, 0);
+        try testing.expectEqual(case.want, patchFstabInPlace(gpa, mbrf.fd));
+    }
 
     // transformFstabBytes refuses 0 or 2 root entries.
     var no_root = "/dev/vda2 /boot ext4 defaults 0 2\n".*;
