@@ -172,7 +172,7 @@ any of these, which a rule on a host does not take:
 |---|---|
 | `method` | a method, capital letters, such as `POST` |
 | `path` | a path prefix, starting with `/`, that reads the same to every host: no `.` or `..` segment, escaped or not, no `;`, no back slash and no escaped `/` or `\`, in visible ASCII |
-| `field` | `{"key", "equals" or "prefix" or "suffix": [...]}`: a top-level key of the request's JSON body, and one comparison with 1 to 8 values of 1 to 64 visible ASCII bytes that hold no `"` or `\`. An allow matches only when the body names the key once, as one string, and the string compares true with one of the values. A hold or a deny matches unless it does |
+| `field` | `{"key", "equals" or "prefix" or "suffix": [...]}`: a top-level key of the request's JSON body, and one comparison with 1 to 8 values of 1 to 64 visible ASCII bytes that hold no `"` or `\`. An allow matches only when the body names the key once, as one string, and the string compares true with one of the values. A hold or a deny matches unless the body names the key once, as one string of 1 to 64 visible ASCII bytes, and the string compares true with none of them, capitals and small letters alike |
 
 A rule that names only its `service` has no `method`, `path` or `field`, so it matches every call
 to the service.
