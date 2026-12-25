@@ -16,7 +16,7 @@
 //! computer too. Its method and path are decided first: a call no body could let through is
 //! refused before any of its body is read (`rules.decideServiceHead`). Its body is read whole,
 //! up to `fields.read_max` and to what the computer's calls may hold at once
-//! (`relay.Shared.service_bodies_max`), only when a rule that may match it names a field of the
+//! (`relay.Shared.service_bodies`), only when a rule that may match it names a field of the
 //! body or holds it; any other body goes on as it comes once the call is decided.
 //!
 //! What goes on is written down first: a call's fact (`service-call`) and its header edits are in
@@ -97,7 +97,7 @@ pub fn serve(shared: *relay.Shared, fd: net.Fd, cancel: net.Fd) void {
         net.close(fd);
         return;
     };
-    var ch: Channel = .{ .shared = shared, .id = id, .client = .{ .fd = fd, .cancel = cancel }, .cancel = cancel, .port = port };
+    var ch: Channel = .{ .shared = shared, .id = id, .client = .{ .fd = fd, .cancel = cancel }, .cancel = cancel, .port = port, .share = .{ .room = &shared.service_bodies } };
     ch.run();
     ch.leave();
 }
@@ -176,8 +176,8 @@ const Channel = struct {
     left: std.ArrayList(u8) = .empty,
     body: http1.Body = .init(.none),
     chunked: bool = false,
-    /// The bytes of body this connection counts against `relay.Shared.service_bodies_max`.
-    reserved: usize = 0,
+    /// The bytes of body this connection counts against `relay.Shared.service_bodies`.
+    share: relay.Share,
     /// What came of the body with its head, in `cbuf`, when `readBody` left it to `streamRest`.
     unfed: []const u8 = &.{},
 
@@ -720,7 +720,7 @@ const Channel = struct {
 
     /// Reads the call's body as it came into `wire`: what came with its head, then more while
     /// `wire` holds less than `limit` and the computer's calls hold less than
-    /// `service_bodies_max` of their bodies. Returns whether it was read whole; what is past it
+    /// `service_bodies.max` of their bodies. Returns whether it was read whole; what is past it
     /// is read as it is forwarded (`passCall`).
     fn readBody(self: *Channel, request: *const http1.Request, head_len: usize, limit: usize) BodyError!bool {
         self.wire.clearRetainingCapacity();
@@ -737,22 +737,22 @@ const Channel = struct {
             return true;
         }
         const of_body = self.bodyPart(initial.len);
-        if (of_body > limit or !self.reserve(of_body * copies)) {
+        if (of_body > limit or !self.share.add(of_body * copies)) {
             self.unfed = initial;
             return false;
         }
         try self.takeBody(initial, of_body * copies);
         while (!self.body.done()) {
             // Never past what may be kept: a read is counted before it is made.
-            const room = self.shared.service_bodies_max -| self.shared.service_bodies.load(.monotonic);
+            const room = self.shared.service_bodies.max -| self.shared.service_bodies.held.load(.monotonic);
             const most = self.bodyPart(@min(self.bbuf.len, limit -| self.wire.items.len, room / copies));
-            if (most == 0 or !self.reserve(most * copies)) return false;
+            if (most == 0 or !self.share.add(most * copies)) return false;
             const n = self.client.read(self.bbuf[0..most], self.shared.timeouts.idle_ms) catch |err| {
-                self.refund(most * copies);
+                self.share.give(most * copies);
                 return err;
             };
             if (n == 0) {
-                self.refund(most * copies);
+                self.share.give(most * copies);
                 return error.Closed;
             }
             try self.takeBody(self.bbuf[0..n], most * copies);
@@ -771,35 +771,14 @@ const Channel = struct {
     fn takeBody(self: *Channel, in: []const u8, counted: usize) BodyError!void {
         const before = self.wire.items.len + self.content.items.len;
         try self.feed(in);
-        self.refund(counted -| (self.wire.items.len + self.content.items.len - before));
-    }
-
-    /// Counts `n` more bytes of body this connection may hold against what the computer's
-    /// calls may hold at once. Returns false, counting nothing, past `service_bodies_max`.
-    /// No bytes always fit: another call's count may be past the bound until it is refused.
-    fn reserve(self: *Channel, n: usize) bool {
-        if (n == 0) return true;
-        const total = &self.shared.service_bodies;
-        const was = total.fetchAdd(n, .monotonic);
-        if (was + n > self.shared.service_bodies_max) {
-            _ = total.fetchSub(n, .monotonic);
-            return false;
-        }
-        self.reserved += n;
-        return true;
-    }
-
-    /// Takes back `n` of the bytes `reserve` counted.
-    fn refund(self: *Channel, n: usize) void {
-        _ = self.shared.service_bodies.fetchSub(n, .monotonic);
-        self.reserved -= n;
+        self.share.give(counted -| (self.wire.items.len + self.content.items.len - before));
     }
 
     /// Lets go of the call's body once the call ended: what it counted against the computer's
     /// bound, and the memory of a body larger than a read.
     fn dropBody(self: *Channel) void {
         self.unfed = &.{};
-        self.refund(self.reserved);
+        self.share.drop();
         const a = self.gpa();
         for ([_]*std.ArrayList(u8){ &self.wire, &self.content }) |list| {
             if (list.capacity > read_max) list.clearAndFree(a) else list.clearRetainingCapacity();
@@ -1600,7 +1579,7 @@ fn waitFor(counter: *std.atomic.Value(u32), n: u32) !void {
 /// so a program that has the reply may look first.
 fn waitNoBodies(shared: *relay.Shared) !void {
     const deadline = net.monotonicMs() + 2000;
-    while (shared.service_bodies.load(.acquire) != 0) {
+    while (shared.service_bodies.held.load(.acquire) != 0) {
         if (net.monotonicMs() >= deadline) return error.TimedOut;
         var ts: c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
         _ = c.nanosleep(&ts, null);
@@ -2794,7 +2773,7 @@ test "a call whose rules read no field of its body goes on to the service before
     try p.write("POST /api/anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n");
     // Decided and on its way with none of its body read: the service is dialed.
     try waitFor(&service.connects, 1);
-    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.held.load(.acquire));
     try p.write("{\"a\":\"bcd\"}");
     var buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try p.message(&buf)));
@@ -3042,7 +3021,7 @@ test "bodies read whole for their fields count against what a computer's calls m
     try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, request, &buf)));
     try testing.expect(std.mem.find(u8, try b.lines(), "\"rule\":\"cloud\",\"rule_version\":1,\"field\":\"model\",\"value\":\"x-cloud\"") != null);
     // Past it: not read whole, the model unclear, and denied all the same.
-    b.h.shared.service_bodies_max = 1024;
+    b.h.shared.service_bodies.max = 1024;
     try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, request, &buf)));
     try testing.expect(std.mem.find(u8, try b.lines(), "\"rule\":\"cloud\",\"rule_version\":1,\"field\":\"model\",\"value\":null") != null);
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
@@ -3218,8 +3197,8 @@ test "service readBody refunds unused reservation across many small reads and bo
     var b: Bench = .{ .h = undefined };
     try b.openFor(&service, "limited", local_rules);
     defer b.close();
-    // Tight service_bodies_max smaller than one 64 KiB read buffer: small reads must refund unused reservation.
-    b.h.shared.service_bodies_max = 128;
+    // Tight service_bodies.max smaller than one 64 KiB read buffer: small reads must refund unused reservation.
+    b.h.shared.service_bodies.max = 128;
     const body = "{\"model\":\"llama3:8b\"}";
     var head_buf: [256]u8 = undefined;
     const head = try std.fmt.bufPrint(&head_buf, "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n", .{ service.port, body.len });
@@ -3228,7 +3207,7 @@ test "service readBody refunds unused reservation across many small reads and bo
         defer net.close(p.fd);
         try p.write(head);
         // Drip body 4 bytes at a time across multiple reads: without refunding unused reserved bytes,
-        // read #2 would exhaust service_bodies_max=128.
+        // read #2 would exhaust service_bodies.max=128.
         var at: usize = 0;
         while (at < body.len) {
             const end = @min(at + 4, body.len);
@@ -3240,8 +3219,8 @@ test "service readBody refunds unused reservation across many small reads and bo
         var reply_buf: [4096]u8 = undefined;
         try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try p.message(&reply_buf)));
     }
-    // Initial slice larger than service_bodies_max is NOT read whole (field becomes unclear -> denied).
-    b.h.shared.service_bodies_max = 8;
+    // Initial slice larger than service_bodies.max is NOT read whole (field becomes unclear -> denied).
+    b.h.shared.service_bodies.max = 8;
     var req_buf: [512]u8 = undefined;
     const full = try std.fmt.bufPrint(&req_buf, "{s}{s}", .{ head, body });
     var reply_buf: [4096]u8 = undefined;
@@ -3260,7 +3239,7 @@ const BodyBench = struct {
         if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return error.NoSocket;
         try net.setNonBlocking(pair[0]);
         const bbuf = try testing.allocator.alloc(u8, read_max);
-        return .{ .ch = .{ .shared = shared, .id = 1, .client = .{ .fd = pair[0] }, .cancel = -1, .port = 1, .bbuf = bbuf }, .program = pair[1] };
+        return .{ .ch = .{ .shared = shared, .id = 1, .client = .{ .fd = pair[0] }, .cancel = -1, .port = 1, .bbuf = bbuf, .share = .{ .room = &shared.service_bodies } }, .program = pair[1] };
     }
 
     fn endProgram(b: *BodyBench) void {
@@ -3273,11 +3252,27 @@ const BodyBench = struct {
         b.ch.leave();
     }
 
-    /// Reads the body of a call that declares `len` bytes of it, none of which came with its head.
-    fn read(b: *BodyBench, comptime len: usize) !bool {
+    /// `open`, with `len` bytes of a call's body come with its head.
+    fn openWith(shared: *relay.Shared, len: usize) !BodyBench {
+        var b = try open(shared);
+        errdefer b.close();
+        b.ch.cbuf = try testing.allocator.alloc(u8, len);
+        @memset(b.ch.cbuf, 'a');
+        b.ch.clen = len;
+        return b;
+    }
+
+    /// A call that declares `len` bytes of body.
+    fn requestOf(comptime len: usize) !http1.Request {
         const head = std.fmt.comptimePrint("POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{len});
         var request: http1.Request = undefined;
         try request.parseAnyHost(head);
+        return request;
+    }
+
+    /// Reads the body of a call that declares `len` bytes of it, none of which came with its head.
+    fn read(b: *BodyBench, comptime len: usize) !bool {
+        const request = try requestOf(len);
         return b.ch.readBody(&request, 0, fields.read_max);
     }
 };
@@ -3285,7 +3280,7 @@ const BodyBench = struct {
 test "a call whose body stopped coming holds no room another call's body needs, from its last read on" {
     const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
     defer h.destroy();
-    h.shared.service_bodies_max = 128;
+    h.shared.service_bodies.max = 128;
     const body: [100]u8 = @splat('a');
     for ([_]bool{ true, false }) |leaves| {
         // The program leaves, or sends nothing for as long as a read waits. Its call has not ended.
@@ -3294,7 +3289,7 @@ test "a call whose body stopped coming holds no room another call's body needs, 
         if (leaves) ended.endProgram();
         h.shared.timeouts.idle_ms = if (leaves) 5000 else 1;
         try testing.expectError(if (leaves) error.Closed else error.TimedOut, ended.read(body.len));
-        try testing.expectEqual(@as(usize, 0), h.shared.service_bodies.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), h.shared.service_bodies.held.load(.acquire));
         // Meanwhile another call's body is read whole, as one held for your answer must be.
         var other = try BodyBench.open(h.shared);
         defer other.close();
@@ -3305,18 +3300,38 @@ test "a call whose body stopped coming holds no room another call's body needs, 
     }
 }
 
-test "a call whose body has not begun to come takes no room, so none is refused it" {
+test "a body that does not fit takes no room, even for a moment, from one that does" {
     const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
     defer h.destroy();
-    var b = try BodyBench.open(h.shared);
+    h.shared.service_bodies.max = 128;
+    const TooLarge = struct {
+        b: BodyBench,
+        request: http1.Request,
+        stop: std.atomic.Value(bool) = .init(false),
+        fitted: bool = false,
+        fn run(t: *@This()) void {
+            while (!t.stop.load(.acquire)) if (t.b.ch.readBody(&t.request, 0, fields.read_max) catch true) {
+                t.fitted = true;
+            };
+        }
+    };
+    var others: [2]TooLarge = undefined;
+    for (&others) |*o| o.* = .{ .request = try BodyBench.requestOf(129), .b = try .openWith(h.shared, 129) };
+    defer for (&others) |*o| o.b.close();
+    var b: BodyBench = try .openWith(h.shared, 128);
     defer b.close();
-    // Another call asks for more than is left: it counts past the bound until it is refused.
-    const over = h.shared.service_bodies_max + 1;
-    h.shared.service_bodies.store(over, .release);
-    defer h.shared.service_bodies.store(0, .release);
-    try testing.expect(b.ch.reserve(0));
-    try testing.expect(!b.ch.reserve(1));
-    try testing.expectEqual(over, h.shared.service_bodies.load(.acquire));
+    const request = try BodyBench.requestOf(128);
+    var threads: [others.len]std.Thread = undefined;
+    for (&threads, &others) |*t, *o| t.* = try std.Thread.spawn(.{}, TooLarge.run, .{o});
+    var refused: usize = 0;
+    for (0..200_000) |_| {
+        if (!(b.ch.readBody(&request, 0, fields.read_max) catch false)) refused += 1;
+        b.ch.dropBody();
+    }
+    for (&others) |*o| o.stop.store(true, .release);
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(usize, 0), refused);
+    for (&others) |*o| try testing.expect(!o.fitted);
 }
 
 test "what a program that left sent past its call stays in its socket, for the next call to be read from" {

@@ -52,7 +52,7 @@ pub const Timeouts = struct {
     /// Total time for the host to finish sending its reply head after the request is sent.
     response_header_ms: i32 = 300_000,
     /// How long the program may take to send the body of a request read whole before it is sent,
-    /// while the computer's connections keep more than half of what they may (`Shared.kept_max`).
+    /// while the computer's connections keep more than half of what they may (`Shared.kept`).
     slow_body_ms: i32 = 30_000,
     /// Idle limit between keep-alive requests, during streaming bodies, and on a tunnel one side of
     /// which ended.
@@ -85,20 +85,26 @@ const ws_hold_max = 4 * 1024 * 1024;
 /// at the same moment, or over a hundred of the size of a full context.
 const kept_max_default = 256 * 1024 * 1024;
 
-/// What one connection counts against `Shared.kept_max`.
-const Share = struct {
-    shared: ?*Shared,
+/// How many bytes a computer's connections hold at once, and the most they may.
+pub const Room = struct {
+    held: std.atomic.Value(usize) = .init(0),
+    max: usize,
+};
+
+/// What one connection counts against a `Room`; with none, any count fits.
+pub const Share = struct {
+    room: ?*Room,
     n: usize = 0,
 
     /// Counts `n` more bytes. False, counting nothing, when they do not fit.
-    fn add(s: *Share, n: usize) bool {
+    pub fn add(s: *Share, n: usize) bool {
         if (n == 0) return true;
-        const shared = s.shared orelse return true;
+        const room = s.room orelse return true;
         // Never counted before it is known to fit: another connection would find room taken that
         // nothing holds.
-        var kept = shared.kept.load(.monotonic);
-        while (n <= shared.kept_max -| kept) {
-            kept = shared.kept.cmpxchgWeak(kept, kept + n, .monotonic, .monotonic) orelse {
+        var held = room.held.load(.monotonic);
+        while (n <= room.max -| held) {
+            held = room.held.cmpxchgWeak(held, held + n, .monotonic, .monotonic) orelse {
                 s.n += n;
                 return true;
             };
@@ -109,14 +115,18 @@ const Share = struct {
     /// Counts `n` bytes in all, whatever was counted before.
     fn set(s: *Share, n: usize) bool {
         if (n > s.n) return s.add(n - s.n);
-        const shared = s.shared orelse return true;
-        _ = shared.kept.fetchSub(s.n - n, .release);
-        s.n = n;
+        s.give(s.n - n);
         return true;
     }
 
-    fn drop(s: *Share) void {
-        std.debug.assert(s.set(0));
+    /// Gives back `n` of the bytes counted.
+    pub fn give(s: *Share, n: usize) void {
+        s.n -= n;
+        if (s.room) |room| _ = room.held.fetchSub(n, .release);
+    }
+
+    pub fn drop(s: *Share) void {
+        s.give(s.n);
     }
 };
 
@@ -561,11 +571,9 @@ pub const Shared = struct {
     /// The bytes of bodies the calls on the channel to the services of your Mac hold at once,
     /// read whole for the rules that name their fields or hold them, and the most they may hold:
     /// past it a body is not read whole, and only a rule that names no field lets it go on.
-    service_bodies: std.atomic.Value(usize) = .init(0),
-    service_bodies_max: usize = 64 * 1024 * 1024,
+    service_bodies: Room = .{ .max = 64 * 1024 * 1024 },
     /// What the computer's connections keep now, and may at most.
-    kept: std.atomic.Value(usize) = .init(0),
-    kept_max: usize = kept_max_default,
+    kept: Room = .{ .max = kept_max_default },
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
     /// The placeholder addresses Ravine's resolver gave names not on the list.
@@ -2345,7 +2353,7 @@ const HostFrames = struct {
     out_ready: usize = 0,
     /// With a search, the redactor holds them, in a buffer that grows: what it takes past its first
     /// size, `buf_first`.
-    share: Share = .{ .shared = null },
+    share: Share = .{ .room = null },
     buf_first: usize = 0,
     comp_active: bool = false,
     /// How many bytes the compressed message under way took so far, or came as they are since the
@@ -2932,7 +2940,7 @@ const Exchange = struct {
         errdefer gpa.free(scratch);
         const dscratch = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(dscratch);
-        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets, .held_share = .{ .shared = conn.shared } };
+        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets, .held_share = .{ .room = &conn.shared.kept } };
         errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
         errdefer if (self.reader_redactor) |*red| red.deinit(gpa);
@@ -4065,7 +4073,7 @@ const Exchange = struct {
                 .want_read => true,
                 .want_write => false,
             };
-            if (net.monotonicMs() - began_ms > slow_ms and shared.kept.load(.monotonic) > shared.kept_max / 2) return null;
+            if (net.monotonicMs() - began_ms > slow_ms and shared.kept.held.load(.monotonic) > shared.kept.max / 2) return null;
             const slice = @min(deadline, net.monotonicMs() + @max(@divTrunc(slow_ms, 4), 1));
             net.waitUntil(client.fd, for_read, slice, self.conn.cancel) catch |err| switch (err) {
                 error.TimedOut => {},
@@ -4668,7 +4676,7 @@ const Exchange = struct {
         }
         // A compressed reply short enough to hold whole: searched before any of it goes on. When
         // there is no room to keep it, it goes on as one too long is.
-        var share: Share = .{ .shared = self.conn.shared };
+        var share: Share = .{ .room = &self.conn.shared.kept };
         defer share.drop();
         switch (kind) {
             .length => |length| if (length <= self.applied.cfg.hold_whole_max and share.add(@intCast(length))) {
@@ -4846,7 +4854,7 @@ const Exchange = struct {
     fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
-        var share: Share = .{ .shared = self.conn.shared };
+        var share: Share = .{ .room = &self.conn.shared.kept };
         defer share.drop();
         var red_body: RedactedBody = .of(self.readerRedactor(), reader);
         // The trailer, and the framing after it: no coding applies to it. Held, and searched
@@ -5108,7 +5116,7 @@ const Exchange = struct {
             .gpa = self.gpa,
             .split = .{ .allow_deflate = ws_ext.permessage_deflate },
             .server_no_context_takeover = ws_ext.server_no_context_takeover,
-            .share = .{ .shared = shared },
+            .share = .{ .room = &shared.kept },
         };
         defer frames.deinit();
         // What already came after the two heads goes first.
@@ -12551,7 +12559,7 @@ test "requests read whole before they are sent share one bound, past which one i
     defer h.destroy();
     const piece: [1024 * 1024]u8 = @splat(' ');
     const head = std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: {d}\r\n\r\n", .{piece.len + 2});
-    h.shared.kept_max = 2 * piece.len + 64 * 1024;
+    h.shared.kept.max = 2 * piece.len + 64 * 1024;
     var ts: [3]*TestConn = undefined;
     var opened: usize = 0;
     var closed: usize = 0;
@@ -12598,8 +12606,8 @@ test "requests read whole before they are sent share one bound, past which one i
 /// Waits until the computer's connections keep `want` bytes.
 fn expectKept(h: *Harness, want: usize) !void {
     const deadline = net.deadlineIn(5000);
-    while (h.shared.kept.load(.acquire) != want) {
-        _ = net.leftMs(deadline) catch return testing.expectEqual(want, h.shared.kept.load(.acquire));
+    while (h.shared.kept.held.load(.acquire) != want) {
+        _ = net.leftMs(deadline) catch return testing.expectEqual(want, h.shared.kept.held.load(.acquire));
         var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = c.nanosleep(&ts, null);
     }
@@ -12608,13 +12616,13 @@ fn expectKept(h: *Harness, want: usize) !void {
 test "what fits the shared bound is counted, whatever does not fit is tried at the same moment" {
     const h = try Harness.create(reads_without_secret, null);
     defer h.destroy();
-    h.shared.kept_max = 2;
+    h.shared.kept.max = 2;
     const TooLarge = struct {
         shared: *Shared,
         stop: std.atomic.Value(bool) = .init(false),
         fitted: bool = false,
         fn run(t: *@This()) void {
-            var share: Share = .{ .shared = t.shared };
+            var share: Share = .{ .room = &t.shared.kept };
             defer share.drop();
             while (!t.stop.load(.acquire)) if (share.add(3)) {
                 t.fitted = true;
@@ -12624,7 +12632,7 @@ test "what fits the shared bound is counted, whatever does not fit is tried at t
     var other: TooLarge = .{ .shared = h.shared };
     const thread = try std.Thread.spawn(.{}, TooLarge.run, .{&other});
     var refused: usize = 0;
-    var share: Share = .{ .shared = h.shared };
+    var share: Share = .{ .room = &h.shared.kept };
     for (0..200_000) |_| {
         if (!share.add(2)) refused += 1;
         share.drop();
@@ -12638,7 +12646,7 @@ test "what fits the shared bound is counted, whatever does not fit is tried at t
 test "a request that comes slowly gives its room back once others need it, and not before" {
     const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
     defer h.destroy();
-    h.shared.kept_max = 200 * 1024;
+    h.shared.kept.max = 200 * 1024;
     h.shared.timeouts.slow_body_ms = 100;
     const slow = try TestConn.open(h, "api.anthropic.com");
     defer slow.close();
@@ -12649,7 +12657,7 @@ test "a request that comes slowly gives its room back once others need it, and n
     try expectKept(h, part.len);
     var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
     _ = c.nanosleep(&ts, null);
-    try testing.expectEqual(part.len, h.shared.kept.load(.acquire));
+    try testing.expectEqual(part.len, h.shared.kept.held.load(.acquire));
     // Another takes the rest of what may be kept past half.
     const other = try TestConn.open(h, "api.anthropic.com");
     defer other.close();
