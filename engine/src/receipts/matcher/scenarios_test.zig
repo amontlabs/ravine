@@ -1591,6 +1591,63 @@ test "a file the disk source forgot and read again is in doubt no longer" {
     try w.expect(try w.commit(126, &.{loose}), .{ .unattributed = .no_report });
 }
 
+test "data that lands in a file whose blocks the disk source does not know is a gap, never a hidden act" {
+    for ([_]bool{ true, false }) |reported| {
+        var w = try W.init();
+        defer w.deinit();
+        if (reported) try w.rep(100, write(notes, 20));
+        if (reported) try w.expect(try w.commit(20, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), .{ .matched = run_a });
+        // It lands in the next commit, in a hole: all that is seen of it is that the inode counts more blocks.
+        w.m.forgetBlocks(notes.ino, 21);
+        const counted = try w.commit(21, &.{inodeChange(notes, .{}, 9000)});
+        try w.expect(counted, .{ .unattributed = if (reported) .gap else .no_report });
+    }
+}
+
+test "what lands late in a file whose blocks the disk source does not know is a gap, never a hidden act" {
+    const When = enum { some_landed_before, before_a_checkpoint, brought_by_a_sync };
+    for (std.enums.values(When)) |when| for ([_]bool{ false, true }) |let_go| {
+        errdefer std.debug.print("{t}, facts let go {any}\n", .{ when, let_go });
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        try w.rep(100, write(notes, 20));
+        // A hole of the file is filled: the inode counts more blocks, and nothing else of it changes.
+        const counted = inodeChange(notes, .{}, 81920);
+        const changed = inodeChange(notes, .{ .mtime = true }, 81920);
+        const at = switch (when) {
+            .some_landed_before => at: {
+                const part = try w.commitAt(20, 60 * second, &.{ changed, blocksFact(notes, 40960, 5000, 10) });
+                for (0..2) |k| try w.expect(part + k, .{ .matched = run_a });
+                if (let_go) try w.take(&tally);
+                w.m.forgetBlocks(notes.ino, 21);
+                break :at try w.commitAt(21, 65 * second, &.{counted});
+            },
+            .before_a_checkpoint => at: {
+                w.m.forgetBlocks(notes.ino, 20);
+                _ = try w.commitAt(20, 100 * second, &.{changed});
+                const moment = try checkpointNow(&w, 20, 22);
+                if (let_go) try w.take(&tally);
+                try restoreTo(&w, moment, 20);
+                w.m.forgetBlocks(notes.ino, 24);
+                break :at try w.commitAt(24, 20 * second, &.{counted});
+            },
+            .brought_by_a_sync => at: {
+                w.m.forgetBlocks(notes.ino, 20);
+                _ = try w.commitAt(20, 200 * second, &.{changed});
+                for (21..40) |t| {
+                    _ = try w.commitAt(@intCast(t), @as(u64, t) * 10 * second, &.{});
+                    if (let_go) try w.take(&tally);
+                }
+                try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 40, .head = w.n } });
+                w.m.forgetBlocks(notes.ino, 40);
+                break :at try w.commitAt(40, 400 * second, &.{counted});
+            },
+        };
+        try w.expect(at, .{ .unattributed = .gap });
+    };
+}
+
 test "with no commit times, a write's account ends past its commits: a first landing 65 commits later is no report" {
     var w = try W.init();
     defer w.deinit();

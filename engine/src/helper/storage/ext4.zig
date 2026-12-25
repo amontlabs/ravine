@@ -28,6 +28,8 @@ pub const Error = error{
     Descriptor,
     Inode,
     Extent,
+    /// More extents than the caller keeps, or more blocks that list them.
+    TooManyExtents,
     Dirent,
     /// A block past the filesystem, or one the reader could not get.
     Unreadable,
@@ -524,7 +526,7 @@ const Walk = struct {
                 const pblk = @as(u64, le32(e, 8)) | @as(u64, le16(e, 6)) << 32;
                 if (len == 0 or lblk < self.next_lblk) return error.Extent;
                 if (!self.geo.within(pblk, len)) return error.Extent;
-                if (self.n == self.out.len) return error.Extent;
+                if (self.n == self.out.len) return error.TooManyExtents;
                 self.out[self.n] = .{ .lblk = lblk, .pblk = pblk, .len = len, .written = raw <= 32768 };
                 self.n += 1;
                 self.next_lblk = @as(u64, lblk) + len;
@@ -533,7 +535,7 @@ const Walk = struct {
                 if (!self.geo.within(leaf, 1)) return error.Extent;
                 // A tree block reached twice is a loop or a forged tree.
                 for (self.tree[0..self.t]) |seen| if (seen == leaf) return error.Extent;
-                if (self.t == self.tree.len) return error.Extent;
+                if (self.t == self.tree.len) return error.TooManyExtents;
                 self.tree[self.t] = leaf;
                 self.t += 1;
                 var child: Block = undefined;

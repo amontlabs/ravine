@@ -394,31 +394,38 @@ pub fn expectSealed(img: []u8) !void {
 /// One run of blocks of a file.
 pub const Run = struct { start: u64, len: u16 };
 
-/// Writes inode `ino` with an extent tree one level deep: its one leaf at block `leaf` holds
-/// `runs`, one after another from logical block 0.
+/// Writes inode `ino` with an extent tree one level deep: its leaves, from block `leaf` on, hold `runs`,
+/// one after another from logical block 0. The inode has room for four leaves.
 pub fn writeInodeTree(img: []u8, ino: u32, mode: u16, size: u64, links: u16, leaf: u64, runs: []const Run, gen: u32) void {
     writeInode(img, ino, mode, size, links, 0, 0, gen);
     const off = (ino - 1) * inode_size;
     const h = img[itable_block * block_size + off ..][40..100];
-    put16(h, 2, 1);
+    const per = (block_size - 12) / 12;
+    const leaves = @max(1, (runs.len + per - 1) / per);
+    put16(h, 2, @intCast(leaves));
     put16(h, 6, 1);
-    put32(h, 12, 0);
-    put32(h, 16, @truncate(leaf));
-    put16(h, 20, @truncate(leaf >> 32));
-    const l = block(img, leaf);
-    @memset(l, 0);
-    put16(l, 0, 0xF30A);
-    put16(l, 2, @intCast(runs.len));
-    put16(l, 4, (block_size - 12) / 12);
-    put16(l, 6, 0);
     var lblk: u32 = 0;
-    for (runs, 0..) |r, i| {
-        const e = l[12 + 12 * i ..][0..12];
-        put32(e, 0, lblk);
-        put16(e, 4, r.len);
-        put16(e, 6, @truncate(r.start >> 32));
-        put32(e, 8, @truncate(r.start));
-        lblk += r.len;
+    for (0..leaves) |k| {
+        const at = leaf + k;
+        const x = h[12 + 12 * k ..][0..12];
+        put32(x, 0, lblk);
+        put32(x, 4, @truncate(at));
+        put16(x, 8, @truncate(at >> 32));
+        const some = runs[k * per ..][0..@min(per, runs.len - k * per)];
+        const l = block(img, at);
+        @memset(l, 0);
+        put16(l, 0, 0xF30A);
+        put16(l, 2, @intCast(some.len));
+        put16(l, 4, per);
+        put16(l, 6, 0);
+        for (some, 0..) |r, i| {
+            const e = l[12 + 12 * i ..][0..12];
+            put32(e, 0, lblk);
+            put16(e, 4, r.len);
+            put16(e, 6, @truncate(r.start >> 32));
+            put32(e, 8, @truncate(r.start));
+            lblk += r.len;
+        }
     }
 }
 
