@@ -1566,6 +1566,48 @@ test "a checkpoint taken at the start after a failed flush of the disk outlives 
     try expectImage(&sim, 1, one);
 }
 
+test "a start goes on past a note that the drive does not give back, and writes everything again" {
+    // Its opening fails, the read of its header, the read of all of it. A start opens the disk before it.
+    for ([_]struct { io_mod.Op, u64, u64 }{ .{ .open, 1, 2 }, .{ .read, 1, 1 }, .{ .read, 2, 2 } }) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        try testDisk(&sim, 4);
+        {
+            var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+            defer store.deinit();
+            _ = try store.submit(1, .write, 0, block_size);
+            try store.land(1, &@as([block_size]u8, @splat(0x77)));
+            strikeFlush(&sim, 1);
+            try testing.expectError(error.NoSpace, store.flushDisk());
+        }
+        const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+        defer testing.allocator.free(one);
+        const noted = try testing.allocator.dupe(u8, sim.contents(chain_mod.flush_failed).?);
+        defer testing.allocator.free(noted);
+        const op, const alone, const in_start = case;
+        {
+            sim.fault = .{ .at = sim.op_calls[@backingInt(op)] + alone, .op = op, .effect = .no_space };
+            var unflushed = try Unflushed.open(testing.allocator, sim.storage(), 4);
+            defer unflushed.deinit(testing.allocator, sim.storage());
+            try testing.expect(unflushed.all_disk and unflushed.all_deltas);
+            // It stays for the start after, should this one end before all is on the drive.
+            try testing.expectEqualSlices(u8, noted, sim.contents(chain_mod.flush_failed).?);
+        }
+        {
+            sim.fault = .{ .at = sim.op_calls[@backingInt(op)] + in_start, .op = op, .effect = .no_space };
+            var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+            defer store.deinit();
+            try store.moment(1);
+            _ = try store.flushDisk();
+        }
+        const left = sim.contents(chain_mod.flush_failed).?;
+        try testing.expect(left.len == noted.len and std.mem.allEqual(u8, left, 0));
+        sim.crashAs(.lose_all);
+        sim.restart();
+        try expectImage(&sim, 1, one);
+    }
+}
+
 test "a batch whose flush and then whose zeros failed is written again by a start before the next batch" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
