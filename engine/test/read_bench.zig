@@ -367,11 +367,13 @@ fn benchReads(lines: u64) !void {
     try b.readAndSay("record.verify", .{ .record = .{ .verify = .{ .computer = @fromBackingInt(1) } } });
 }
 
-/// What taking up the counts of a computer's sources costs, as when the first of them says
-/// hello after the engine started: every line of its record is read.
+/// What opening a computer's record costs, every line of it read and checked, and what taking up the
+/// counts of its sources costs then, as when the first of them says hello.
 fn benchCounts(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
+    const opened = nowNs();
     var scope = try recorder.Scope.open(gpa, dir, 1);
     defer scope.close();
+    say("a record opened", .{ .ns = nowNs() - opened, .peak = 0 }, "");
     const fields = try gpa.alloc(u8, recorder.counts.frame_size_max);
     defer gpa.free(fields);
     var log: recorder.counts.ScopeLog = .{ .scope = &scope, .guard = null };

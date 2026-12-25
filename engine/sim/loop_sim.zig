@@ -3280,6 +3280,7 @@ const ScopeSnap = struct {
     skips_flush: bool,
     blocks: []const recorder.Block,
     blocks_unreserved: u64,
+    standing: ?recorder.counts.Standing,
 
     fn capture(gpa: Allocator, s: *const recorder.Scope) error{OutOfMemory}!ScopeSnap {
         var out: ScopeSnap = .{
@@ -3307,6 +3308,7 @@ const ScopeSnap = struct {
             .skips_flush = s.skips_flush,
             .blocks = try gpa.dupe(recorder.Block, s.blocks.items),
             .blocks_unreserved = s.blocks_unreserved,
+            .standing = s.standing,
         };
         @memcpy(out.dir[0 .. s.dir_len + 1], s.dir[0 .. s.dir_len + 1]);
         return out;
@@ -3350,6 +3352,7 @@ const ScopeSnap = struct {
             .blocks = blocks,
             .scratch = scratch,
             .blocks_unreserved = self.blocks_unreserved,
+            .standing = self.standing,
         };
         @memcpy(out.dir[0 .. self.dir_len + 1], self.dir[0 .. self.dir_len + 1]);
         return out;
@@ -3983,6 +3986,7 @@ fn hashScopeCanonical(machine: *const SimSys, canon_map: []const u32, h: *sim_sy
     hashVal(h, s.cut_due);
     hashVal(h, s.mark);
     hashVal(h, s.settled);
+    hashVal(h, s.standing);
     hashVal(h, s.blocks_unreserved);
     hashVal(h, s.blocks.items.len);
     for (s.blocks.items) |*blk| hashVal(h, blk.*);

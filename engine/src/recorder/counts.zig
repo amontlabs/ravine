@@ -579,26 +579,7 @@ pub fn Counts(comptime Log: type) type {
         /// Takes up what the log held at a start: an entry at a time, in order. Every count
         /// opened and not ended is open again, at the last number it holds.
         pub fn recover(self: *Self, e: Recovered) void {
-            switch (e) {
-                .open => |o| {
-                    const next = std.math.add(u64, o.count, 1) catch |err| switch (err) {
-                        error.Overflow => return,
-                    };
-                    self.slots[o.origin.index()].open = .{ .count = o.count, .process = o.process, .version = o.version, .quiet_since_ns = 0 };
-                    self.next_count = @max(self.next_count, next);
-                },
-                .held => |h| if (self.slotOfCount(h.count)) |s| {
-                    s.open.?.held = @max(s.open.?.held, h.last);
-                    s.open.?.acked = s.open.?.held;
-                },
-                .ended => |x| if (self.slotOfCount(x.count)) |s| {
-                    s.last_end = .{ .count = x.count, .process = s.open.?.process, .last = x.last };
-                    s.open = null;
-                },
-                .closed => |c| if (self.slotOfCount(c)) |s| {
-                    s.open = null;
-                },
-            }
+            takeUp(&self.slots, &self.next_count, e);
         }
 
         /// Every count open is quiet since `now_ns` and no earlier: after `recover`, for the log
@@ -615,11 +596,6 @@ pub fn Counts(comptime Log: type) type {
             for (&self.slots) |*s| if (s.open) |*o| {
                 o.quiet_since_ns +|= ns;
             };
-        }
-
-        fn slotOfCount(self: *Self, count: u64) ?*Slot {
-            for (&self.slots) |*s| if (s.open) |o| if (o.count == count) return s;
-            return null;
         }
 
         /// The count open for `slot` when a frame names it; null when the frame is dropped, as
@@ -662,6 +638,53 @@ pub fn Counts(comptime Log: type) type {
         }
     };
 }
+
+/// Takes up in `slots` and `next_count` what the next entry of a log says (`Counts.recover`).
+fn takeUp(slots: *[origins_max]Slot, next_count: *u64, e: Recovered) void {
+    switch (e) {
+        .open => |o| {
+            const next = std.math.add(u64, o.count, 1) catch |err| switch (err) {
+                error.Overflow => return,
+            };
+            slots[o.origin.index()].open = .{ .count = o.count, .process = o.process, .version = o.version, .quiet_since_ns = 0 };
+            next_count.* = @max(next_count.*, next);
+        },
+        .held => |h| if (slotOfCount(slots, h.count)) |s| {
+            s.open.?.held = @max(s.open.?.held, h.last);
+            s.open.?.acked = s.open.?.held;
+        },
+        .ended => |x| if (slotOfCount(slots, x.count)) |s| {
+            s.last_end = .{ .count = x.count, .process = s.open.?.process, .last = x.last };
+            s.open = null;
+        },
+        .closed => |c| if (slotOfCount(slots, c)) |s| {
+            s.open = null;
+        },
+    }
+}
+
+fn slotOfCount(slots: *[origins_max]Slot, count: u64) ?*Slot {
+    for (slots) |*s| if (s.open) |o| if (o.count == count) return s;
+    return null;
+}
+
+/// The counts of a scope as its first lines say them, taken up while a start reads and checks every
+/// line of it: a source's first hello after it reads only the lines written since
+/// (`ScopeLog.recover`).
+pub const Standing = struct {
+    slots: [origins_max]Slot = @splat(.{}),
+    next_count: u64 = 1,
+    /// The last line taken up.
+    upto: u64 = 0,
+
+    /// Takes up what `l` says, the line after `upto`. Returns whether it used `arena`.
+    pub fn take(self: *Standing, arena: std.mem.Allocator, l: *const recorder.Line) recorder.QueryError!bool {
+        std.debug.assert(l.at.seq == self.upto + 1);
+        if (try saidOfCounts(arena, l)) |r| takeUp(&self.slots, &self.next_count, r);
+        self.upto = l.at.seq;
+        return readAgain(l);
+    }
+};
 
 fn hasError(comptime E: type, comptime name: []const u8) bool {
     for (@typeInfo(E).error_set.error_names.?) |e| if (std.mem.eql(u8, e, name)) return true;
@@ -856,8 +879,15 @@ pub const ScopeLog = struct {
         return namesPassIn(g, .{ .object = fields.* });
     }
 
-    /// Reads back what the scope's lines say about counts, for `Counts.recover`.
+    /// Reads back what the scope's lines say about counts, for `Counts.recover`: those the scope did
+    /// not take up as it was opened (`Standing`).
     pub fn recover(self: *ScopeLog, gpa: std.mem.Allocator, counts: anytype) recorder.QueryError!void {
+        var from: u64 = 1;
+        if (self.scope.standing) |*s| {
+            counts.slots = s.slots;
+            counts.next_count = s.next_count;
+            from = s.upto + 1;
+        }
         const Visit = struct {
             counts: @TypeOf(counts),
             arena: std.heap.ArenaAllocator,
@@ -870,7 +900,7 @@ pub const ScopeLog = struct {
         };
         var visit: Visit = .{ .counts = counts, .arena = .init(gpa) };
         defer visit.arena.deinit();
-        try self.scope.walk(gpa, 1, .{}, &visit, Visit.visit);
+        try self.scope.walk(gpa, from, .{}, &visit, Visit.visit);
         counts.keep();
     }
 };
@@ -878,12 +908,16 @@ pub const ScopeLog = struct {
 /// `recoveredOf`, without reading the line again when the chain already read all it says: a line
 /// of any other kind than these three says only that its own number was held.
 fn saidOfCounts(arena: std.mem.Allocator, l: *const recorder.Line) recorder.QueryError!?Recovered {
-    const more = for ([_][]const u8{ "mark", "gap", "silence" }) |kind| {
-        if (std.mem.eql(u8, l.kind_name, kind)) break true;
-    } else false;
-    if (!l.read_whole or more) return recoveredOf(arena, l.bytes);
+    if (readAgain(l)) return recoveredOf(arena, l.bytes);
     const c = l.counted orelse return null;
     return .{ .held = .{ .count = c.id, .last = c.n } };
+}
+
+/// Whether what `l` says of the counts takes reading it again.
+fn readAgain(l: *const recorder.Line) bool {
+    if (!l.read_whole) return true;
+    for ([_][]const u8{ "mark", "gap", "silence" }) |kind| if (std.mem.eql(u8, l.kind_name, kind)) return true;
+    return false;
 }
 
 /// What one stored line says about counts, or null when it says nothing.
@@ -2018,8 +2052,11 @@ const ScopeRun = struct {
     fn check(r: *const ScopeRun, ops: *const sys.Sys) !void {
         // A start: it makes the scope when a failure came before it was made, and cuts what a
         // stop left after its head.
-        var scope = try recorder.Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
-        scope.close();
+        {
+            var scope = try recorder.Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
+            defer scope.close();
+            try expectCountsOfEveryLine(&scope, scope.standing.?);
+        }
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(testing.allocator);
         _ = try recorder.queryWithSys(testing.allocator, ops, "/rec/c1", 1, .{}, &out);
@@ -2329,6 +2366,103 @@ test "counts on a scope: a digest of a name is written under the recorder's key 
     // The same key gives it again, another does not.
     try testing.expectEqualStrings(written[0], written[1]);
     try testing.expect(!std.mem.eql(u8, written[0], written[2]));
+}
+
+/// `got` holds the counts a reading of every line of `scope` gives.
+fn expectCountsOfEveryLine(scope: *recorder.Scope, got: anytype) !void {
+    const standing = scope.standing;
+    scope.standing = null;
+    defer scope.standing = standing;
+    var log: ScopeLog = .{ .scope = scope, .guard = null };
+    var fields: [0]u8 = undefined;
+    var whole = Counts(ScopeLog).init(&log, &fields, 5);
+    try log.recover(testing.allocator, &whole);
+    if (@hasField(@TypeOf(got), "kept")) try testing.expectEqualDeep(whole.kept, got.kept);
+    for (&whole.slots, got.slots) |*w, g| try testing.expectEqualDeep(w.*, g);
+    try testing.expectEqual(whole.next_count, got.next_count);
+}
+
+test "a scope opened again has taken up what its lines say of its counts, and a hello reads only the lines since" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var prng: std.Random.DefaultPrng = .init(0xc0);
+    const rand = prng.random();
+    var fields: [16384]u8 = undefined;
+    var replies_buf: [replies_max]Reply = undefined;
+    var ended: usize = 0;
+    var open: usize = 0;
+    for (0..60) |_| {
+        var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(scope.next_seq - 1, scope.standing.?.upto);
+        var log: ScopeLog = .{ .scope = &scope, .guard = null };
+        var c = Counts(ScopeLog).init(&log, &fields, 5);
+        const calls = sim.calls;
+        try log.recover(testing.allocator, &c);
+        try testing.expectEqual(calls, sim.calls);
+        for (0..2) |again| {
+            try expectCountsOfEveryLine(&scope, c);
+            for (&c.slots) |*s| {
+                if (s.open != null) open += 1;
+                if (s.last_end != null) ended += 1;
+            }
+            if (again == 1) break;
+            for (0..40) |i| {
+                const origin = Origin.ofIndex(rand.uintLessThan(usize, origins_max));
+                const at: struct { count: u64, held: u64 } = if (c.openOf(origin)) |o| .{ .count = o.count, .held = o.held } else .{ .count = 1, .held = 0 };
+                switch (rand.uintLessThan(u8, 10)) {
+                    0, 1 => try c.hello(origin, rand.uintAtMost(u64, 2), 1, if (rand.boolean()) at.count else null, i),
+                    2 => try c.end(origin, at.count, at.held + rand.uintAtMost(u64, 2), i),
+                    3 => try c.heartbeat(origin, at.count, at.held + rand.uintAtMost(u64, 2), i),
+                    4 => try c.died(origin),
+                    5 => try c.line(origin, at.count, at.held + 1, "tool_call", "{\"text\":\"a\\nb\"}", i),
+                    else => try c.line(origin, at.count, at.held + 1 + rand.uintAtMost(u64, 1), "tool_call", "{\"size\":4}", i),
+                }
+            }
+            var replies: Replies = .initBuffer(&replies_buf);
+            try c.flush(&replies);
+            // Another taker of the counts, after lines the scope did not read as it was opened.
+            c = Counts(ScopeLog).init(&log, &fields, 5);
+            try log.recover(testing.allocator, &c);
+        }
+    }
+    try testing.expect(open > 50);
+    try testing.expect(ended > 20);
+}
+
+test "a line that names a field twice does not keep its scope from opening, and a hello is refused for it" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    const Fields = struct {
+        names: []const []const u8,
+
+        pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+            for (f.names) |name| {
+                try jw.objectField(name);
+                try jw.write(1);
+            }
+        }
+    };
+    {
+        var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        for ([_][]const []const u8{ &.{"x"}, &.{ "x", "x" }, &.{"x"}, &.{"x"} }) |names| {
+            try scope.append(1, "tool_call", .{ .outside_fact = .boundary }, Fields{ .names = names });
+        }
+        try scope.commit();
+    }
+    var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try testing.expectEqual(@as(u64, 5), scope.next_seq);
+    try testing.expectEqual(null, scope.standing);
+    var log: ScopeLog = .{ .scope = &scope, .guard = null };
+    var fields: [0]u8 = undefined;
+    var c = Counts(ScopeLog).init(&log, &fields, 5);
+    try testing.expectError(error.Damaged, log.recover(testing.allocator, &c));
 }
 
 /// A scope of the simulated machine at `/rec/c1`, with its counts, the guard `guard` on every

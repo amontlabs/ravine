@@ -656,6 +656,10 @@ pub const Scope = struct {
     /// Lines in this scope written as reports (`is_report`), maintained across appends, recovery,
     /// and rollback so callers can show exact report counts without reading the whole record.
     report_count: u64 = 0,
+    /// What the lines read as the scope was opened say of its sources' counts. They are never taken
+    /// back. Null for the engine's own scope, whose lines no source numbers, and when one of them
+    /// could not be read for it: a hello then reads the scope from its first line.
+    standing: ?counts.Standing = null,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -846,6 +850,7 @@ pub const Scope = struct {
 
     fn recover(self: *Scope, segments: []const u32, opts: OpenOptions) OpenError!void {
         const ops = self.ops;
+        if (self.computer != 0) self.standing = .{};
         const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.NameTooLong => return error.Damaged,
@@ -1066,6 +1071,14 @@ pub const Scope = struct {
                     };
                     if (!line.read_whole) arena_dirty = true;
                     self.noteLine(&line, prev);
+                    if (self.standing) |*s| {
+                        if (s.take(r.arena.allocator(), &line)) |used| {
+                            if (used) arena_dirty = true;
+                        } else |_| {
+                            self.standing = null;
+                            arena_dirty = true;
+                        }
+                    }
                     end = l.offset + segment.frame_header_size + l.bytes.len;
                     r.last_time_ns = line.time_ns;
                     r.last_line_segment = n;
