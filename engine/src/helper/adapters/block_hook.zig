@@ -25,7 +25,7 @@
 //! block, for the new checkpoint. That happens once: a change that started over goes through, and
 //! a moment asked for during its second copy waits for it to be done, as for one in flight. So a
 //! change lands within two copies however many checkpoints are asked for, and one checkpoint at
-//! most keeps a copy of what did not change after it. From the last look at who waits until the
+//! most keeps those of what did not change after it. From the last look at who waits until the
 //! change is in flight, the lock is never let go.
 //!
 //! A copy or a flush that fails fails the change and pauses the store; `pausedByFault` tells

@@ -101,7 +101,13 @@ pub const StorageIo = struct {
         /// Byte offset `>= off` of the next non-hole data region, or `null` at/past EOF or in a
         /// trailing hole (`SEEK_DATA`). Falls back to `off` when unsupported.
         next_data: *const fn (*anyopaque, Handle, u64) Error!?u64,
+        /// The bytes the volume has left for this user (`fstatvfs`), or null when it does not say.
+        free: *const fn (*anyopaque) ?u64 = freeUnknown,
     };
+
+    fn freeUnknown(_: *anyopaque) ?u64 {
+        return null;
+    }
 
     pub fn create(s: StorageIo, name: []const u8, exclusive: bool) Error!Handle {
         return s.vtable.create(s.ptr, name, exclusive);
@@ -135,6 +141,9 @@ pub const StorageIo = struct {
     }
     pub fn rename(s: StorageIo, from: []const u8, to: []const u8) Error!void {
         return s.vtable.rename(s.ptr, from, to);
+    }
+    pub fn free(s: StorageIo) ?u64 {
+        return s.vtable.free(s.ptr);
     }
     pub fn unlink(s: StorageIo, name: []const u8) Error!void {
         return s.vtable.unlink(s.ptr, name);
@@ -424,6 +433,7 @@ pub const PosixStorageIo = struct {
         .exists = exists,
         .list = list,
         .next_data = nextData,
+        .free = free,
     };
 
     fn of(p: *anyopaque) *PosixStorageIo {
@@ -488,6 +498,28 @@ pub const PosixStorageIo = struct {
 
     fn fullsync(_: *anyopaque, h: Handle) Error!void {
         return flushFd(fdOf(h));
+    }
+
+    /// `struct statvfs` of a 64-bit macOS, whose counts are 32 bits, and of a 64-bit Linux.
+    const Statvfs = extern struct {
+        const Count = if (is_darwin) c_uint else c_ulong;
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: Count,
+        bfree: Count,
+        bavail: Count,
+        /// What is not read, and all a Linux library may write after it.
+        rest: [32]c_ulong,
+    };
+    extern "c" fn fstatvfs(fd: c.fd_t, out: *Statvfs) c_int;
+
+    fn free(p: *anyopaque) ?u64 {
+        if (!is_darwin and !is_linux) return null;
+        var st: Statvfs = undefined;
+        if (fstatvfs(of(p).dir_fd, &st) != 0) return null;
+        return std.math.mul(u64, st.bavail, st.frsize) catch |err| switch (err) {
+            error.Overflow => std.math.maxInt(u64),
+        };
     }
 
     fn nextData(p: *anyopaque, h: Handle, off: u64) Error!?u64 {
@@ -715,6 +747,8 @@ pub const SimStorageIo = struct {
     quiet: bool = false,
     /// Bytes the drive cannot read: a read that asks for any of them fails, each time.
     unreadable: ?struct { name: []const u8, off: u64, len: u64 } = null,
+    /// What the volume says it has left; null when it does not say.
+    free: ?u64 = std.math.maxInt(u64),
 
     /// The largest file the machine holds.
     pub const file_max = 64 << 20;
@@ -767,10 +801,15 @@ pub const SimStorageIo = struct {
         .exists = simExists,
         .list = simList,
         .next_data = simNextData,
+        .free = simFree,
     };
 
     fn ofPtr(p: *anyopaque) *SimStorageIo {
         return @ptrCast(@alignCast(p));
+    }
+
+    fn simFree(p: *anyopaque) ?u64 {
+        return ofPtr(p).free;
     }
 
     fn freeChange(self: *SimStorageIo, ch: Change) void {
@@ -1333,6 +1372,8 @@ test "the Mac's calls in a folder" {
         _ = c.rmdir(&z);
     }
     const s = posix.storage();
+    // A volume holds more than 1 MiB and less than 1 EiB: the fields are read from where they are.
+    try std.testing.expect((s.free() orelse 0) >> 20 != 0 and (s.free() orelse 0) >> 60 == 0);
     const h = try s.create("disk.raw", true);
     try std.testing.expectError(error.AlreadyExists, s.create("disk.raw", true));
     var block: [8192]u8 = @splat(0xAB);

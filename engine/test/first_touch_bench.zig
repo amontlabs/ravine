@@ -8,6 +8,10 @@
 //! after `row_ns`. It gives the speed, the usual and the longest wait of one write, and the share
 //! of the time in the flush of the delta's data, in the flush of its index, in the copy, and in
 //! the write to the disk itself. The disk is not flushed: its share is the page cache's.
+//!
+//! Then two patterns of small writes, each after a checkpoint: `scattered`, blocks in a random order,
+//! and `commits`, what an ext4 guest writes for each `fsync` of a file that grows: a block of the
+//! file, 12 KiB of its journal, then the journal's commit block.
 
 const std = @import("std");
 const io = @import("io");
@@ -64,6 +68,7 @@ const Timed = struct {
             .exists = exists,
             .list = list,
             .next_data = nextData,
+            .free = free,
         };
         return t;
     }
@@ -141,6 +146,9 @@ const Timed = struct {
     fn list(p: *anyopaque, out: *storage.io.Names) Error!void {
         return of(p).inner.list(out);
     }
+    fn free(p: *anyopaque) ?u64 {
+        return of(p).inner.free();
+    }
     fn nextData(p: *anyopaque, h: Handle, off: u64) Error!?u64 {
         return of(p).inner.nextData(h, off);
     }
@@ -194,6 +202,28 @@ const Run = struct {
     }
 };
 
+/// Small writes until `row_ns`: a block at a time in `order`, or with none the writes of commits.
+fn pattern(r: *Run, name: []const u8, blocks: u64, order: ?[]const u32) !void {
+    r.timed.flushes = 0;
+    const copied = r.store.copies;
+    const start = nowNs();
+    var written: u64 = 0;
+    var i: u64 = 0;
+    const steps = if (order) |o| o.len else blocks / 8;
+    while (i < steps and nowNs() - start < row_ns) : (i += 1) {
+        const log = blocks / 2 + i * 4;
+        const writes: []const [2]u64 = if (order) |o| &.{.{ o[@intCast(i)], 1 }} else &.{ .{ i, 1 }, .{ log, 3 }, .{ log + 3, 1 } };
+        for (writes) |w| {
+            r.next_req += 1;
+            if (try r.store.submit(r.next_req, .write, w[0] * block_size, w[1] * block_size) == .waiting) try r.store.flushBatch();
+            try r.store.land(r.next_req, r.bytes[0..@intCast(w[1] * block_size)]);
+            written += w[1];
+        }
+    }
+    const each = ms(nowNs() - start) / @as(f64, @floatFromInt(i));
+    std.debug.print("{s:<10} {d:>6} steps, {d:>7.3} ms each, {d:>6} flushes, {d} blocks written, {d} copied\n", .{ name, i, each, r.timed.flushes, written, r.store.copies - copied });
+}
+
 fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
@@ -241,4 +271,14 @@ pub fn run(asked: u64) !void {
         const zeros = try r.row("first touch, zeros", len, hole, blocks);
         _ = try r.row("second touch, zeros", len, hole, zeros);
     }
+    const order = try gpa.alloc(u32, @intCast(blocks));
+    defer gpa.free(order);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    prng.random().shuffle(u32, order);
+    try store.moment(sizes.len + 1);
+    _ = try store.flushDisk();
+    try pattern(&r, "scattered", blocks, order);
+    try store.moment(sizes.len + 2);
+    _ = try store.flushDisk();
+    try pattern(&r, "commits", blocks, null);
 }
