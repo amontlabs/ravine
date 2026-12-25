@@ -5844,7 +5844,7 @@ test "a lifeline refused to an ask sent before a cut does not count for the cut"
     b.sink.setLive(&.{cid(1)});
     b.driver.driver().setView(b.world.view());
     try waitSeen(b.sink, &b.seen, isReached);
-    sys.sleepMs(100);
+    try f.waitSent(.lifeline, 1);
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
     // What the helper gave next is of a gvproxy that may be of before the narrowing.
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));
@@ -5987,7 +5987,7 @@ test "a cut the monitor makes is waited for no longer than it takes, however rar
     b.sink.setLive(&.{cid(1)});
     b.driver.driver().setView(b.world.view());
     try waitSeen(b.sink, &b.seen, isReached);
-    sys.sleepMs(100);
+    try f.waitSent(.lifeline, 1);
     const begun = try sys.tryAwakeNs();
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));

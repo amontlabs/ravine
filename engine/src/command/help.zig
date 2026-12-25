@@ -152,7 +152,9 @@ fn writeRecipeHelp(w: *Writer) Error!void {
         \\once GitHub says that each nixpkgs commit in it is on nixpkgs-unstable. update
         \\moves latest packages (or one named package) forward without touching existing
         \\computers. plan defaults to this machine's architecture. build uses the architecture
-        \\and runtime paths of the host doing the build. The default prepared base disk is
+        \\and runtime paths of the host doing the build, refuses a recipe that asks for more
+        \\CPUs or memory than that host has, and on local failure prints why before the log
+        \\path. The default prepared base disk is
         \\<data>/base/disk.raw. stamp copies the cached disk to the destination and writes a
         \\fresh fork.token. computers setup --recipe checks the recipe for the host's
         \\architecture, builds its disk there when it is not kept, gives the computer a copy

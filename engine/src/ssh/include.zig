@@ -376,7 +376,7 @@ const LineWords = struct {
 
     /// The words after the keyword of the line `raw` when that is `keyword`, else null.
     fn after(keyword: []const u8, raw: []const u8, buf: *Buf) ?LineWords {
-        var line: LineWords = .{ .rest = std.mem.trim(u8, raw, " \t\r"), .buf = buf };
+        var line: LineWords = .{ .rest = std.mem.trim(u8, raw, " \t\r\x0c"), .buf = buf };
         if (!std.ascii.eqlIgnoreCase(line.word(" \t=") orelse return null, keyword)) return null;
         // One `=` may stand between the two.
         line.rest = std.mem.trimStart(u8, line.rest, " \t");
@@ -1833,4 +1833,9 @@ test "installRavine refuses with AliasCollision when user config collides with m
         defer testing.allocator.free(after);
         try testing.expect(std.mem.endsWith(u8, after, user_ok));
     }
+
+    // 4. Trailing form feed is stripped as OpenSSH does (`Host main\f` still collides).
+    try writeFile(local_path, managed_header ++ "\nHost main\n  User ravine\n", 0o600);
+    try writeFile(cfg, "Host main\x0c\n  HostName 10.0.0.40\n", 0o600);
+    try testing.expectError(error.AliasCollision, installRavine(testing.allocator, cfg, data));
 }

@@ -552,30 +552,44 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
     return null;
 }
 
-/// The versions that change from `old` to `next` and, when the whole recipe is updated, the packages
-/// that stay on an earlier commit than others. A lock then has the newest commit first; after the
-/// update of one package, the one that the others stayed on.
+/// The versions that change from `old` to `next`, packages whose nixpkgs commit moved without a
+/// version change, and (when the whole recipe is updated) packages that stayed on an earlier commit
+/// than others.
 fn writeUpdateDiff(w: *Writer, recipe: *const toml.Recipe, scope: resolve.Scope, old: *const nix.Resolved, next: *const nix.Resolved) Writer.Error!void {
     try w.writeAll("Changes:\n");
+    var any = false;
     for (recipe.packages()) |*rp| {
         const op = old.findPackage(rp.name);
         const np = next.findPackage(rp.name) orelse continue;
         const old_ver = if (op) |p| p.version else "(new)";
         if (!std.mem.eql(u8, old_ver, np.version)) {
             try w.print("  {s}  {s} -> {s}\n", .{ rp.name, old_ver, np.version });
+            any = true;
         } else {
             switch (np.kind) {
-                .nixpkgs => |nk| switch (scope) {
-                    .all => if (nk.nixpkgs_index > 0 and nk.nixpkgs_index < next.nixpkgs.len) {
-                        const cmt = next.nixpkgs[nk.nixpkgs_index];
-                        try w.print("  {s}  {s} (kept on earlier nixpkgs {s})\n", .{ rp.name, np.version, cmt.rev[0..12] });
-                    },
-                    .one => {},
+                .nixpkgs => |nk| {
+                    const old_rev: ?[]const u8 = if (op) |p| switch (p.kind) {
+                        .nixpkgs => |ok| if (ok.nixpkgs_index < old.nixpkgs.len) old.nixpkgs[ok.nixpkgs_index].rev[0..12] else null,
+                        .direct => null,
+                    } else null;
+                    const new_rev: ?[]const u8 = if (nk.nixpkgs_index < next.nixpkgs.len) next.nixpkgs[nk.nixpkgs_index].rev[0..12] else null;
+                    if (old_rev != null and new_rev != null and !std.mem.eql(u8, old_rev.?, new_rev.?)) {
+                        try w.print("  {s}  {s} (nixpkgs {s} -> {s})\n", .{ rp.name, np.version, old_rev.?, new_rev.? });
+                        any = true;
+                    } else switch (scope) {
+                        .all => if (nk.nixpkgs_index > 0 and nk.nixpkgs_index < next.nixpkgs.len) {
+                            const cmt = next.nixpkgs[nk.nixpkgs_index];
+                            try w.print("  {s}  {s} (kept on earlier nixpkgs {s})\n", .{ rp.name, np.version, cmt.rev[0..12] });
+                            any = true;
+                        },
+                        .one => {},
+                    }
                 },
                 .direct => {},
             }
         }
     }
+    if (!any) try w.writeAll("  No version changes (lock metadata updated).\n");
 }
 
 fn makeDataDir(data: []const u8) bool {
@@ -880,6 +894,8 @@ fn holdsLocks(world: *const World, ssh_target: []const u8, ravine: []const u8) E
             .{ .failed = .host_unreachable }
         else if (code == 0 and std.mem.indexOf(u8, ran.stdout, holds_locks_line) != null)
             .yes
+        else if (code == 0 and ran.cut)
+            .{ .failed = .{ .recipe = .recipe_transfer_failed } }
         else
             .no,
         .signalled, .gone => .{ .failed = .host_unreachable },
@@ -1829,9 +1845,9 @@ test "only an update of the whole recipe names the packages it keeps on an earli
     defer gpa.destroy(recipe);
     for ([_]struct { ripgrep: []const u8, scope: resolve.Scope, found: []const u8, says: []const u8 }{
         // jq alone moves to the newest commit, which holds the version it had.
-        .{ .ripgrep = "latest", .scope = .{ .one = "jq" }, .found = foundOn(rev_b, "15.1.0"), .says = "" },
+        .{ .ripgrep = "latest", .scope = .{ .one = "jq" }, .found = foundOn(rev_b, "15.1.0"), .says = "  jq  1.7.1 (nixpkgs " ++ rev_a[0..12] ++ " -> " ++ rev_b[0..12] ++ ")\n" },
         // jq moves again, and only the earlier commit holds the version the recipe asks of ripgrep.
-        .{ .ripgrep = "15.1.0", .scope = .all, .found = foundOn(rev_b, "15.2.0"), .says = "  ripgrep  15.1.0 (kept on earlier nixpkgs " ++ rev_a[0..12] ++ ")\n" },
+        .{ .ripgrep = "15.1.0", .scope = .all, .found = foundOn(rev_b, "15.2.0"), .says = "  jq  1.7.1 (nixpkgs " ++ rev_a[0..12] ++ " -> " ++ rev_b[0..12] ++ ")\n  ripgrep  15.1.0 (kept on earlier nixpkgs " ++ rev_a[0..12] ++ ")\n" },
     }) |case| {
         var text_buf: [128]u8 = undefined;
         var diag: toml.Diagnostic = .{};

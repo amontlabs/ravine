@@ -426,7 +426,7 @@ pub fn reachOf(effect: *const core.Effect) Reach {
 }
 
 /// The driver `ravine-engine` runs with until the helpers land: it completes the effects that
-/// change only the engine's metadata, and fails every other one as `driver_unavailable`.
+/// change only the engine's metadata, and fails every other one with `.failed`.
 pub const LocalDriver = struct {
     /// Results the sink had no room for.
     dropped: u64 = 0,

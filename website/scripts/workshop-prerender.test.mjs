@@ -117,3 +117,28 @@ test('a prerender that cannot place the markup fails, and leaves the page as it 
   await assert.rejects(run(process.execPath, [join(website, 'scripts', 'prerender.mjs'), broken], { cwd: website, env }), /must hold/);
   assert.equal(await readFile(page, 'utf8'), '<!doctype html><title>Workshop</title><main></main>');
 });
+
+test('identical Workshop builds keep asset names stable, and a notes-only change invalidates the referenced assets', async () => {
+  const entryAssets = (pageHtml) => [...pageHtml.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]).sort();
+
+  const distSame = join(dir, 'dist-same');
+  await run(process.execPath, [vite, 'build', '--logLevel', 'error', '--outDir', distSame], { cwd: website, env });
+  const htmlSame = await readFile(join(distSame, 'workshop', 'index.html'), 'utf8');
+  assert.deepEqual(entryAssets(htmlSame), entryAssets(html));
+
+  const mutatedPlan = join(dir, 'sample-mutated');
+  await cp(sample, mutatedPlan, { recursive: true });
+  const notePath = join(mutatedPlan, 'engine', 'features', 'start-computer.md');
+  const prevNote = await readFile(notePath, 'utf8');
+  await writeFile(notePath, `${prevNote}\nCache-busting test note.\n`);
+
+  const distMutated = join(dir, 'dist-mutated');
+  const envMutated = { ...process.env, WORKSHOP_PLAN: mutatedPlan };
+  await run(process.execPath, [vite, 'build', '--logLevel', 'error', '--outDir', distMutated], { cwd: website, env: envMutated });
+  const htmlMutated = await readFile(join(distMutated, 'workshop', 'index.html'), 'utf8');
+  assert.notDeepEqual(entryAssets(htmlMutated), entryAssets(html));
+  const assetsOrig = (await readdir(join(dist, 'assets'))).filter((n) => n.includes('workshop-notes')).sort();
+  const assetsMutated = (await readdir(join(distMutated, 'assets'))).filter((n) => n.includes('workshop-notes')).sort();
+  assert.ok(assetsOrig.length > 0 && assetsMutated.length > 0);
+  assert.notDeepEqual(assetsMutated, assetsOrig);
+});

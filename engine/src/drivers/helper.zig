@@ -2691,8 +2691,13 @@ pub const HelperDriver = struct {
         var looks: Looks = .{};
         while (true) {
             if (self.stopped()) return error.Stopping;
-            switch (try self.ask(client, id, .status)) {
-                .status => |s| if (s.generation == generation and phaseBooted(s.phase)) return .booted,
+            const rem_ms = deadlineLeftMs(deadline);
+            if (rem_ms == 0) return .timed_out;
+            const ask_ms: u32 = @min(self.config.cmd_timeout_ms, rem_ms);
+            switch (try self.askWithin(client, id, .status, ask_ms)) {
+                .status => |s| if (s.generation == generation and phaseBooted(s.phase)) {
+                    return if (passed(deadline)) .timed_out else .booted;
+                },
                 .ok, .err, .keyed, .absent, .lost => {},
             }
             // A child that ended is reaped: whether its helper is gone is the lock's to say.
@@ -2703,8 +2708,9 @@ pub const HelperDriver = struct {
                     error.WaitFailed => pid.* = null,
                 }
             }
-            if (passed(deadline)) return .timed_out;
-            looks.sleep(self.config.poll_ms);
+            const left_ms = deadlineLeftMs(deadline);
+            if (left_ms == 0) return .timed_out;
+            sys.sleepMs(@min(looks.next(self.config.poll_ms), left_ms));
         }
     }
 
@@ -5511,6 +5517,13 @@ fn deadlineIn(ms: u32) ?socket.Deadline {
 fn passed(deadline: ?socket.Deadline) bool {
     const d = deadline orelse return true;
     return d.expired();
+}
+
+/// Milliseconds left until `deadline`, or 0 when it passed or the clock failed.
+fn deadlineLeftMs(deadline: ?socket.Deadline) u32 {
+    const d = deadline orelse return 0;
+    const ms = d.remainingMs() catch return 0;
+    return if (ms <= 0) 0 else @intCast(ms);
 }
 
 /// Removes `path` and everything under it, `depth` levels down at most.

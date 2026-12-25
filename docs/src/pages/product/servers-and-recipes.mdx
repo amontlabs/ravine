@@ -35,7 +35,7 @@ Recipes let you describe a computer's packages, tools, allowed hosts and require
 
 - **Create from a recipe in the app or CLI:** Once a recipe is registered with `ravine recipe add`, the Mac app's **New computer** modal shows a **Starts from** picker to select it. From the CLI, run `ravine computers setup <name> <mode> --recipe <recipe>` (note: `--recipe` and Copy In / `--import` cannot be combined).
 - **Full recipe CLI (`ravine recipe --help`):** `add`, `update`, `list`, `show`, `plan`, `remove`, `build` and `stamp`.
-- **Isolated recipe builds:** Ravine checks the recipe, builds its disk once in an isolated build computer with zero secrets attached, caches the disk and gives each new computer a fresh copy with its own identity.
+- **Isolated recipe builds:** Ravine checks the recipe, refuses a local build that asks for more CPUs or memory than this machine has, builds its disk once in an isolated build computer with zero secrets attached, caches the disk and gives each new computer a fresh copy with its own identity. When a local `ravine recipe build` fails, it prints why (including any rejected identity file and the end of its build log) before the log path.
 - **Upfront preview:** `ravine recipe add` shows the resolved package plan (including any unfree packages, build hosts and first-seen checksums) and asks once before saving.
 
 ### Current limits

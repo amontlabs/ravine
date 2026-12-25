@@ -18,7 +18,6 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CACHE_SCHEMA_VERSION,
   ENGINE_SIMULATORS,
   MAX_CACHE_ENTRIES,
   SCOPES,
