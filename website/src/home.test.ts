@@ -1038,6 +1038,40 @@ describe('the controls over a fullscreen film', () => {
     });
   }
 
+  // What is clicked leaves the page at once, so the second click lands on the picture.
+  for (const button of ['[data-video-play]', '[data-video-replay]', '[data-video-next]', '.stage-chapter-item']) {
+    it(`plays on, out of full screen, after a double click on ${button}`, () => {
+      const p = open();
+      if (button !== '[data-video-play]') p.click(p.q('[data-video-play]'));
+      if (button === '.stage-chapter-item') p.click(p.q('[data-stage-chapter-btn]'));
+      else if (button !== '[data-video-play]') p.end();
+      const picture = p.q('[data-stage-viewport]');
+      const press = (el: HTMLElement, type: string, detail: number) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, detail }));
+      press(p.q(button), 'click', 1);
+      press(picture, 'click', 2);
+      press(picture, 'dblclick', 2);
+      expect(p.stage.classList.contains('is-playing')).toBe(true);
+      expect(p.stage.classList.contains('is-fullscreen')).toBe(false);
+      // One on the picture itself pauses, plays on and fills the screen.
+      press(picture, 'click', 1);
+      expect(p.stage.classList.contains('is-playing')).toBe(false);
+      press(picture, 'click', 2);
+      press(picture, 'dblclick', 2);
+      expect(p.stage.classList.contains('is-playing')).toBe(true);
+      expect(p.stage.classList.contains('is-fullscreen')).toBe(true);
+      p.controller.destroy();
+    });
+  }
+
+  it('fills the screen on a double click whose first click only brought the window back', () => {
+    const p = open();
+    p.click(p.q('[data-video-play]'));
+    window.dispatchEvent(new Event('blur'));
+    p.q('[data-stage-viewport]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }));
+    expect(p.stage.classList.contains('is-fullscreen')).toBe(true);
+    p.controller.destroy();
+  });
+
   it('keeps them for a keyboard moving through them, until the mouse is used', () => {
     const p = open();
     goFullAndPlay(p);
