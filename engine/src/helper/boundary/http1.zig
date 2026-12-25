@@ -652,7 +652,7 @@ fn wellFormedHost(value: []const u8) Refusal!void {
     }
     if (name.len == 0) return error.BadHost;
     for (name) |c| switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '_' => {},
         else => return error.BadHost,
     };
 }
@@ -678,7 +678,7 @@ fn checkHost(value: []const u8, host: []const u8, port: u16) Refusal!void {
     }
     for (name) |c| {
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
+            'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '_' => {},
             else => return error.BadHost,
         }
     }
@@ -1064,6 +1064,13 @@ test "every second spelling of a request is refused, each by name" {
     }
     // The host of the connection in another case, and with its port, is the same host.
     _ = try parseReq("GET / HTTP/1.1\r\nHOST: API.Anthropic.com:443\r\n\r\n");
+}
+
+test "a Host whose name holds `_` is read, on a read host of that name and to a service of the Mac" {
+    var r: Request = undefined;
+    try r.parse("GET / HTTP/1.1\r\nHost: My_App.example.com:443\r\n\r\n", "my_app.example.com", 443);
+    try testing.expectError(error.HostDiffers, r.parse("GET / HTTP/1.1\r\nHost: my_app.example.com\r\n\r\n", "myapp.example.com", 443));
+    try r.parseAnyHost("GET / HTTP/1.1\r\nHost: ollama_1:11434\r\n\r\n");
 }
 
 test "a reply's status and body framing" {
