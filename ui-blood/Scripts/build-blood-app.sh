@@ -45,6 +45,55 @@ copy_fast() {
   cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"
 }
 
+# Fail fast before compiling engine or Blood when RAVINE_REQUIRE_VM_RUNTIME=1 or
+# RAVINE_REQUIRE_LINUX_BUNDLE=1 is set and required assets are missing or stale (matching
+# app/Scripts/bundle-app.sh).
+vm_out="$app/.vm-out"
+opt_gvproxy="${RAVINE_BUNDLE_GVPROXY:-$vm_out/gvproxy}"
+opt_libkrun="${RAVINE_BUNDLE_LIBKRUN:-$vm_out/libkrun.dylib}"
+opt_kernel="${RAVINE_BUNDLE_KERNEL:-$vm_out/Image}"
+
+linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
+linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
+bundle_linux=0
+if [[ $stage_only -eq 0 ]]; then
+  if [[ "${RAVINE_REQUIRE_VM_RUNTIME:-0}" == "1" ]]; then
+    vm_missing=()
+    [[ -f "$opt_libkrun" ]] || vm_missing+=("$opt_libkrun")
+    [[ -x "$opt_gvproxy" ]] || vm_missing+=("$opt_gvproxy")
+    [[ -f "$opt_kernel" ]] || vm_missing+=("$opt_kernel")
+    [[ ${#vm_missing[@]} -eq 0 ]] ||
+      die "missing VM runtime asset(s): ${vm_missing[*]} (run vm/stage.sh or vm/stage.sh --from-source first)"
+    if [[ -z "${RAVINE_BUNDLE_GVPROXY:-}${RAVINE_BUNDLE_LIBKRUN:-}${RAVINE_BUNDLE_KERNEL:-}" ]]; then
+      "$app/../vm/stage.sh" --target darwin-arm64 --check --out "$vm_out" >/dev/null
+    fi
+  fi
+
+  require_linux="${RAVINE_REQUIRE_LINUX_BUNDLE:-0}"
+  if [[ -d "$linux_x86_64_out" ]]; then
+    linux_missing=()
+    for file in "${linux_payload[@]}"; do
+      [[ -s "$linux_x86_64_out/$file" ]] || linux_missing+=("$file")
+    done
+    [[ ${#linux_missing[@]} -eq 0 ]] ||
+      die "incomplete Linux x86_64 server bundle in $linux_x86_64_out (missing: ${linux_missing[*]}): run app/Scripts/stage-linux-server.sh"
+    "$app/Scripts/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
+    # A payload staged before a change to the engine or the runtime is the server's old program.
+    linux_source="$("$app/Scripts/stage-linux-server.sh" --source-hash)"
+    if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
+      if [[ "$require_linux" == "1" ]]; then
+        die "$linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)"
+      fi
+      echo "build-blood-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
+    fi
+    bundle_linux=1
+  elif [[ "$require_linux" == "1" ]]; then
+    die "missing Linux x86_64 server bundle directory: $linux_x86_64_out (run app/Scripts/stage-linux-server.sh first)"
+  else
+    echo "build-blood-app.sh: note: $linux_x86_64_out not staged (run app/Scripts/stage-linux-server.sh to bundle Linux server installs)" >&2
+  fi
+fi
+
 # What the engine's build leaves: the client library, its header and the three programs.
 engine_files=(lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine)
 for file in "${engine_files[@]}"; do
@@ -75,29 +124,6 @@ unicode="$(dirname "$license")/UNICODE-LICENSE.txt"
 for file in "$license" "$notices" "$unicode"; do
   [[ -f "$file" ]] || die "$file is missing: the app must carry Blood's license, which its archive has beside the compiler"
 done
-
-# What a Linux server is set up with, when app/Scripts/stage-linux-server.sh staged it: all of it or none, as
-# app/Scripts/bundle-app.sh takes it for a debug build.
-linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
-linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
-bundle_linux=0
-if [[ -d "$linux_x86_64_out" ]]; then
-  linux_missing=()
-  for file in "${linux_payload[@]}"; do
-    [[ -s "$linux_x86_64_out/$file" ]] || linux_missing+=("$file")
-  done
-  [[ ${#linux_missing[@]} -eq 0 ]] ||
-    die "incomplete Linux x86_64 server bundle in $linux_x86_64_out (missing: ${linux_missing[*]}): run app/Scripts/stage-linux-server.sh"
-  "$app/Scripts/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
-  # A payload staged before a change to the engine or the runtime is the server's old program.
-  linux_source="$("$app/Scripts/stage-linux-server.sh" --source-hash)"
-  if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
-    echo "build-blood-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
-  fi
-  bundle_linux=1
-else
-  echo "build-blood-app.sh: note: $linux_x86_64_out not staged (run app/Scripts/stage-linux-server.sh to bundle Linux server installs)" >&2
-fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -140,16 +166,15 @@ cp "$fonts"/*.woff2 "$fonts/OFL.txt" "$here/resources/Fonts"/*.woff2 "$bundle/Co
 } > "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 # What a computer runs on, when vm/stage.sh staged it: without it the app opens and sets up no computer.
-vm_out="$app/.vm-out"
-if [[ -f "$vm_out/libkrun.dylib" && -x "$vm_out/gvproxy" && -f "$vm_out/Image" ]]; then
+if [[ -f "$opt_libkrun" && -x "$opt_gvproxy" && -f "$opt_kernel" ]]; then
   mkdir -p "$bundle/Contents/Frameworks"
-  copy_fast "$vm_out/libkrun.dylib" "$bundle/Contents/Frameworks/libkrun.dylib"
+  copy_fast "$opt_libkrun" "$bundle/Contents/Frameworks/libkrun.dylib"
   chmod 0755 "$bundle/Contents/Frameworks/libkrun.dylib"
   install_name_tool -id @executable_path/../Frameworks/libkrun.dylib "$bundle/Contents/Frameworks/libkrun.dylib"
-  copy_fast "$vm_out/gvproxy" "$bundle/Contents/MacOS/gvproxy"
-  copy_fast "$vm_out/Image" "$bundle/Contents/Resources/Image"
+  copy_fast "$opt_gvproxy" "$bundle/Contents/MacOS/gvproxy"
+  copy_fast "$opt_kernel" "$bundle/Contents/Resources/Image"
 else
-  echo "build-blood-app.sh: note: no VM runtime in app/.vm-out (vm/stage.sh stages one): this app sets up no computer" >&2
+  echo "build-blood-app.sh: note: no VM runtime in $vm_out (vm/stage.sh stages one): this app sets up no computer" >&2
 fi
 
 # Data, not programs of this Mac: with no execute bit, codesign seals them as resources.

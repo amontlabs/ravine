@@ -20,6 +20,7 @@ enum {
     RAVINE_MAC_SECRET_LINES = 7,   // text of several lines was pasted in the secret field, and left out
     RAVINE_MAC_PANE_KEY = 8,       // Escape 27, Tab 9 or Shift-Tab 25 in the text pane
     RAVINE_MAC_PREVIEW_CLOSED = 9, // the `preview` whose window the person closed
+    RAVINE_MAC_RECIPE_DONE = 10,   // 1 when ravine_mac_run_recipe succeeded, 0 when it failed
     // Menu commands. ⌘Q is Blood's own item, and reaches Shell.on_quit.
     RAVINE_MAC_NEW_COMPUTER = 32,
     RAVINE_MAC_SERVERS,
@@ -64,8 +65,9 @@ uint32_t ravine_mac_configure_main_window(uint64_t host);
 // RAVINE_MAC_APPEARANCE. Call it once Blood has opened a window. `wake_fd` is the write end of a pipe; it
 // is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none). It
 // answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated. From then on SIGUSR1 ends
-// the app no more: it adds one line of JSON on the windows and the events to the file RAVINE_TRACE_FILE names,
-// or RAVINE_TRACE when it is a path, or to standard error.
+// the app no more: when RAVINE_TRACE enables tracing, it adds one line of JSON on the windows and the events
+// to the file RAVINE_TRACE_FILE names (or to standard error when RAVINE_TRACE_FILE is unset), at most once
+// per second.
 uint32_t ravine_mac_install_menus(int32_t wake_fd);
 
 // What the menus show: the computers of the Go menu in their order, by id and by name (one name a
@@ -145,6 +147,21 @@ void ravine_mac_keep_quit_choice(uint32_t choice);
 // Answers 1 when it started one. The engine goes on after the app.
 uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len);
 
+// Runs `ravine computers setup --recipe ...` off the main thread. Answers 1 when started, 0 when another
+// recipe is already running or a required argument is empty. RAVINE_CLI_BIN overrides `ravine_path` when
+// set and non-empty. Pushes RAVINE_MAC_RECIPE_DONE with arg 1 on exit 0 and 0 on failure.
+uint32_t ravine_mac_run_recipe(
+    const uint8_t *ravine_path, size_t ravine_path_len,
+    const uint8_t *data_dir, size_t data_dir_len,
+    const uint8_t *recipe, size_t recipe_len,
+    const uint8_t *server, size_t server_len,
+    const uint8_t *name, size_t name_len,
+    const uint8_t *mode, size_t mode_len);
+
+// Writes in `out` the error text of the last failed ravine_mac_run_recipe, and answers its length:
+// 0 when empty or `cap` is shorter.
+uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap);
+
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
 #include "../lib/ravine_client.h"
@@ -161,6 +178,7 @@ NSString *rv_text(const uint8_t *bytes, size_t len);
 // Writes `text` in the `cap` bytes at `out`, and answers its length: 0 when it does not fit.
 uint64_t rv_put(NSString *text, uint8_t *out, size_t cap);
 // `object` as JSON, for a call of the engine's client library that takes it while the answer is held.
+// Callers passing `rv_str(data)` to C must hold `data` in an NS_VALID_UNTIL_END_OF_SCOPE local.
 NSData *rv_json(id object);
 RavineStr rv_str(NSData *text);
 // The object such a call answered in `out`, which this frees with what `status` says. Nil when it failed.

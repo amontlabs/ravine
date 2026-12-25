@@ -21,7 +21,7 @@ static NSDictionary *preview_check(NSString *history, uint64_t computer, NSURL *
     for (NSNumber *open in ports) {
         [addresses addObject:@{ @"guest_port": @(open.unsignedIntValue >> 16), @"host_port": @(open.unsignedIntValue & 0xffff) }];
     }
-    NSData *asked = rv_json(@{ @"history": history, @"computer": @(computer), @"url": url.absoluteString ?: @"", @"addresses": addresses });
+    NSData *asked NS_VALID_UNTIL_END_OF_SCOPE = rv_json(@{ @"history": history, @"computer": @(computer), @"url": url.absoluteString ?: @"", @"addresses": addresses });
     RavineBuf out = { 0 };
     return rv_answer(ravine_preview_check(rv_str(asked), &out), &out);
 }

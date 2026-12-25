@@ -73,7 +73,7 @@ check() {
   read_pin
   for file in "$manifest" "$lock"; do
     [[ -f "$file" ]] || die "$file is missing"
-    if grep -nE "file://|/Users/|^$local_mark" "$file" >&2; then
+    if grep -nE "file://|/Users/|/home/|^$local_mark" "$file" >&2; then
       die "$file names a local checkout of Blood, which only this computer has. Run ui-blood/bump.sh --reset."
     fi
   done
@@ -83,8 +83,8 @@ check() {
   expect_only "$lock" url "$fork_url"
   expect_only "$lock" commit "$commit"
   # A source with a `tag` or a `branch` has no `rev`, so the values above would not show it.
-  sources="$(grep -vE '^[[:space:]]*//' "$manifest" | grep -cE '\.Git[[:space:]]*\{')" || true
-  revs="$(grep -vE '^[[:space:]]*//' "$manifest" | grep -oE '[^A-Za-z_]rev: "' | wc -l | tr -d ' ')"
+  sources="$({ grep -vE '^[[:space:]]*//' "$manifest" || true; } | { grep -cE '\.Git[[:space:]]*\{' || true; })"
+  revs="$({ grep -vE '^[[:space:]]*//' "$manifest" || true; } | { grep -oE '(^|[^A-Za-z_])rev: "' || true; } | wc -l | tr -d ' ')"
   [[ "$sources" == "$revs" ]] || die "$manifest: $sources Git sources and $revs \`rev\` values; each source needs one"
 }
 

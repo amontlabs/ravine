@@ -841,9 +841,9 @@ static void test_deck(void) {
     NSWindow *deck = (__bridge NSWindow *)blood_mac_nswindow(host);
     CHECK(ravine_mac_configure_deck(host) == 1 && ravine_mac_configure_deck(0) == 0);
     CHECK(deck.contentView.layer.cornerRadius == 10 && deck.contentView.layer.masksToBounds);
-    // Over every app's windows, on every Space and beside a full-screen one, and moved by Mission Control.
+    // Over every app's windows, on every Space and beside a full-screen one, and left out of ⌘`.
     CHECK(deck.level == NSPopUpMenuWindowLevel);
-    CHECK(deck.collectionBehavior == (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary));
+    CHECK(deck.collectionBehavior == (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle));
     blood_ui_close(host);
     NSStatusBarButton *button = status_item().button;
     CHECK([button.title isEqualToString:@"3"] && button.image.template && !button.appearsDisabled);
@@ -928,6 +928,19 @@ static bool has_closed(uint64_t host) {
     return closed;
 }
 
+@interface ReplicaStatusView : NSView
+@property (nonatomic, weak) NSStatusBarButton *button;
+@end
+
+@implementation ReplicaStatusView
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (self.button.target && self.button.action) {
+        ((void (*)(id, SEL, id))[self.button.target methodForSelector:self.button.action])(self.button.target, self.button.action, self.button);
+    }
+}
+@end
+
 // Two monitors watch for a click outside the deck for as long as it is on screen, and none does once it is not,
 // however it goes. Blood is not asked for events while the deck is shown, so that no click of a person is heard.
 static void test_deck_outside_click(void) {
@@ -1003,6 +1016,95 @@ static void test_deck_outside_click(void) {
         CHECK(g_monitors.count == 0);
     }
     CHECK(g_removed_twice == 0);
+
+    // ⌘H (NSApplicationWillHideNotification) closes the deck and tears down click monitors cleanly.
+    host = open_deck();
+    deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+    CHECK(ravine_mac_configure_deck(host) == 1);
+    [deck orderFrontRegardless];
+    CHECK(deck.visible && g_monitors.count == 2);
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationWillHideNotification object:NSApp];
+    CHECK(!deck.visible && g_monitors.count == 0 && has_closed(host));
+    blood_ui_close(host);
+
+    // Re-configuring an already-closed deck window must not re-attach KVO observers.
+    host = open_deck();
+    deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+    CHECK(ravine_mac_configure_deck(host) == 1);
+    [deck orderFrontRegardless];
+    [deck close];
+    CHECK(!deck.visible && g_monitors.count == 0);
+    CHECK(ravine_mac_configure_deck(host) == 0);
+    CHECK(g_monitors.count == 0);
+    blood_ui_close(host);
+
+    // Multi-display status-item click: clicking a secondary display's status bar window positions the deck
+    // beneath that window, and a subsequent click (local or global) on that replica does not close+reopen bounce.
+    @autoreleasepool {
+        NSScreen *targetScreen = item.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        CHECK(targetScreen != nil);
+        NSRect vis = targetScreen.visibleFrame;
+        NSRect replicaRect = NSMakeRect(NSMinX(vis) + 220, NSMaxY(vis) - 24, 32, 24);
+        NSWindow *replica = [[NSWindow alloc] initWithContentRect:replicaRect styleMask:NSWindowStyleMaskBorderless
+            backing:NSBackingStoreBuffered defer:NO];
+        replica.releasedWhenClosed = NO;
+        replica.alphaValue = 0;
+        ReplicaStatusView *view = [[ReplicaStatusView alloc] initWithFrame:NSMakeRect(0, 0, 32, 24)];
+        view.button = status_item().button;
+        replica.contentView = view;
+        [replica orderFrontRegardless];
+        drain();
+        [NSApp postEvent:click(NSEventTypeLeftMouseDown, replica, NSMakePoint(16, 12)) atStart:YES];
+        NSEvent *posted = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES];
+        CHECK(posted && NSApp.currentEvent.window == replica);
+        [NSApp sendEvent:posted];
+        CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
+
+        host = open_deck();
+        deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+        CHECK(ravine_mac_configure_deck(host) == 1);
+        if (fabs(NSMaxY(deck.frame) - (NSMinY(replica.frame) - 4)) > 1 || fabs(NSMidX(deck.frame) - NSMidX(replica.frame)) > 1) {
+            printf("  deck=%s replica=%s rscreen=%p item=%s iscreen=%p vis=%s\n",
+                NSStringFromRect(deck.frame).UTF8String, NSStringFromRect(replica.frame).UTF8String,
+                (__bridge void *)replica.screen, NSStringFromRect(item.frame).UTF8String,
+                (__bridge void *)item.screen, NSStringFromRect(vis).UTF8String);
+        }
+        CHECK(fabs(NSMaxY(deck.frame) - (NSMinY(replica.frame) - 4)) <= 1);
+        CHECK(fabs(NSMidX(deck.frame) - NSMidX(replica.frame)) <= 1);
+        [deck orderFrontRegardless];
+        CHECK(deck.visible && g_monitors.count == 2);
+        // Global click (event.window == nil) and local click on the secondary status item keep deck open so toggle runs cleanly.
+        click_elsewhere(middle_of(replica.frame));
+        CHECK(deck.visible && g_monitors.count == 2);
+        CHECK(own_click(NSEventTypeLeftMouseDown, replica, NSMakePoint(16, 12)) && deck.visible);
+        // Click outside both deck and replica still closes it.
+        click_elsewhere(beside(deck));
+        CHECK(!deck.visible && g_monitors.count == 0);
+        blood_ui_close(host);
+        [replica close];
+    }
+
+    // Empty-frame guard: a click event from a zero-rect window must not place the deck at y = -4.
+    @autoreleasepool {
+        NSWindow *emptyWin = [[NSWindow alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless
+            backing:NSBackingStoreBuffered defer:NO];
+        emptyWin.releasedWhenClosed = NO;
+        ReplicaStatusView *view = [[ReplicaStatusView alloc] initWithFrame:NSZeroRect];
+        view.button = status_item().button;
+        emptyWin.contentView = view;
+        drain();
+        [NSApp postEvent:click(NSEventTypeLeftMouseDown, emptyWin, NSZeroPoint) atStart:YES];
+        NSEvent *posted = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (posted) [NSApp sendEvent:posted];
+        drain();
+        host = open_deck();
+        deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+        CHECK(ravine_mac_configure_deck(host) == 1);
+        CHECK(NSMaxY(deck.frame) > 0);
+        blood_ui_close(host);
+        [emptyWin close];
+    }
+
     ravine_mac_set_status_item(0, false);
 }
 
@@ -1027,7 +1129,7 @@ static void test_preview_policy(void) {
     for (NSString *url in @[@"https://cdn.example/x.js", @"HTTP://a/", @"about:blank", @"data:text/html,x", @"blob:http://a/1"]) CHECK(allows_subframe([NSURL URLWithString:url]));
     for (NSString *url in @[@"file:///etc/hosts", @"mailto:a@b.c", @"vscode://open", @"httpx://a", @""]) CHECK(!allows_subframe([NSURL URLWithString:url]));
     // The one validate.zig keeps: the web data already on a Mac is under it.
-    NSData *history = [@"0000000000000000000000000000abcd" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *history NS_VALID_UNTIL_END_OF_SCOPE = [@"0000000000000000000000000000abcd" dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t store[36];
     CHECK(ravine_mac_preview_store(history.bytes, history.length, 7, store, sizeof store) == 36);
     CHECK([rv_text(store, sizeof store) isEqualToString:@"08566743-0445-81ef-bc95-87b75daf5680"]);
@@ -1212,7 +1314,84 @@ static void test_leaves_nothing(void) {
     setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
     LEAVES_NOTHING(ravine_mac_start_engine((const uint8_t *)"/tmp/ravine-shim-tests", 22));
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+    LEAVES_NOTHING(ravine_mac_run_recipe(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0));
+    LEAVES_NOTHING(ravine_mac_recipe_error(into, 256));
     drain();
+}
+
+static uint32_t start_recipe_c(const char *path, const char *data, const char *recipe, const char *server, const char *name, const char *mode) {
+    return ravine_mac_run_recipe(
+        (const uint8_t *)path, path ? strlen(path) : 0,
+        (const uint8_t *)data, data ? strlen(data) : 0,
+        (const uint8_t *)recipe, recipe ? strlen(recipe) : 0,
+        (const uint8_t *)server, server ? strlen(server) : 0,
+        (const uint8_t *)name, name ? strlen(name) : 0,
+        (const uint8_t *)mode, mode ? strlen(mode) : 0);
+}
+
+static void test_recipe(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *script = [folder stringByAppendingPathComponent:@"fake-ravine.sh"];
+    NSString *argsLog = [folder stringByAppendingPathComponent:@"args.txt"];
+    NSString *body = [NSString stringWithFormat:
+        @"#!/bin/sh\n"
+         "printf '%%s\\n' \"$@\" > '%@'\n"
+         "case \"$*\" in\n"
+         "  *slow-recipe*) sleep 0.25; exit 0 ;;\n"
+         "  *fail-recipe*) echo 'recipe failed: disk full' >&2; exit 1 ;;\n"
+         "  *) exit 0 ;;\n"
+         "esac\n", argsLog];
+    CHECK([body writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(chmod(script.UTF8String, 0700) == 0);
+
+    // Validation: empty required args return 0.
+    unsetenv("RAVINE_CLI_BIN");
+    CHECK(start_recipe_c("", "/tmp/d", "dev", "", "box1", "isolated") == 0);
+    CHECK(start_recipe_c(script.UTF8String, "", "dev", "", "box1", "isolated") == 0);
+
+    setenv("RAVINE_CLI_BIN", script.UTF8String, 1);
+
+    // Exit-0 via RAVINE_CLI_BIN override, including optional --host <server>.
+    drain();
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "srv1", "box1", "isolated") == 1);
+    __block uint64_t arg = 99;
+    CHECK(wait_for(^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; }) && arg == 1);
+    uint8_t errbuf[512];
+    CHECK(ravine_mac_recipe_error(errbuf, sizeof errbuf) == 0);
+    NSString *recorded = [NSString stringWithContentsOfFile:argsLog encoding:NSUTF8StringEncoding error:nil];
+    CHECK([recorded isEqualToString:@"computers\nsetup\n--recipe\ndev\n--data\n/tmp/d\n--host\nsrv1\n--\nbox1\nisolated\n"]);
+
+    // Exit-1 with stderr message, without --host.
+    drain();
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "fail-recipe", "", "box2", "allowlist") == 1);
+    arg = 99;
+    CHECK(wait_for(^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; }) && arg == 0);
+    CHECK(ravine_mac_recipe_error(errbuf, 5) == 0);
+    CHECK(ravine_mac_recipe_error(NULL, sizeof errbuf) == 0);
+    uint64_t err_len = ravine_mac_recipe_error(errbuf, sizeof errbuf);
+    CHECK(err_len > 0 && [rv_text(errbuf, err_len) isEqualToString:@"recipe failed: disk full"]);
+    recorded = [NSString stringWithContentsOfFile:argsLog encoding:NSUTF8StringEncoding error:nil];
+    CHECK([recorded isEqualToString:@"computers\nsetup\n--recipe\nfail-recipe\n--data\n/tmp/d\n--\nbox2\nallowlist\n"]);
+
+    // Concurrent-run rejection while a recipe is in flight, then next run succeeds after completion.
+    drain();
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "slow-recipe", "", "box3", "isolated") == 1);
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box4", "isolated") == 0);
+    arg = 99;
+    CHECK(wait_for(^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; }) && arg == 1);
+
+    // Launch failure (missing executable) pushes RAVINE_MAC_RECIPE_DONE with arg == 0 and error message.
+    setenv("RAVINE_CLI_BIN", "/nonexistent/ravine-cli-missing", 1);
+    drain();
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box5", "isolated") == 1);
+    arg = 99;
+    CHECK(wait_for(^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; }) && arg == 0);
+    err_len = ravine_mac_recipe_error(errbuf, sizeof errbuf);
+    CHECK(err_len > 0);
+
+    unsetenv("RAVINE_CLI_BIN");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
 static NSArray<NSString *> *lines_of(NSString *file) {
@@ -1239,7 +1418,28 @@ static void test_signal(void) {
     if (now.sa_handler != SIG_IGN) return; // The signal would end this program.
     NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *file = [folder stringByAppendingPathComponent:@"trace.jsonl"], *link = [folder stringByAppendingPathComponent:@"link"];
+    NSString *file = [folder stringByAppendingPathComponent:@"trace.jsonl"], *symLink = [folder stringByAppendingPathComponent:@"link"];
+    NSString *errors = [folder stringByAppendingPathComponent:@"errors"];
+
+    // When RAVINE_TRACE is off or unset, SIGUSR1 must never create or write RAVINE_TRACE_FILE (nor stderr).
+    for (NSString *mode in @[@"off", @"0", @"false", @"no", @"disabled", @""]) {
+        NSString *untouched = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"off-%@.jsonl", mode.length ? mode : @"unset"]];
+        if (mode.length > 0) setenv("RAVINE_TRACE", mode.UTF8String, 1);
+        else unsetenv("RAVINE_TRACE");
+        setenv("RAVINE_TRACE_FILE", untouched.UTF8String, 1);
+        int kept = dup(STDERR_FILENO), err_fd = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        dup2(err_fd, STDERR_FILENO);
+        close(err_fd);
+        CHECK(kill(getpid(), SIGUSR1) == 0);
+        wait_up_to(0.15, ^bool { return false; });
+        dup2(kept, STDERR_FILENO);
+        close(kept);
+        struct stat est;
+        CHECK(![NSFileManager.defaultManager fileExistsAtPath:untouched]);
+        CHECK(stat(errors.UTF8String, &est) == 0 && est.st_size == 0);
+    }
+
+    setenv("RAVINE_TRACE", "full", 1);
     setenv("RAVINE_TRACE_FILE", file.UTF8String, 1);
 
     ravine_mac_configure_main_window(g_host);
@@ -1258,7 +1458,7 @@ static void test_signal(void) {
     CHECK([said[@"dark"] isEqual:@YES] && [said[@"look"] isEqual:@"dark"]);
     CHECK([said[@"more_contrast"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast)]);
     CHECK([said[@"less_motion"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)]);
-    NSData *line = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *line NS_VALID_UNTIL_END_OF_SCOPE = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t clear[sizeof masked];
     for (size_t i = 0; i < sizeof masked; i++) clear[i] = (uint8_t)~masked[i];
     CHECK(line.length > 0 && !memmem(line.bytes, line.length, clear, sizeof clear));
@@ -1268,9 +1468,14 @@ static void test_signal(void) {
     struct stat made;
     CHECK(stat(file.UTF8String, &made) == 0 && (made.st_mode & 0777) == 0600);
 
-    // It says what is there now: a deck and a preview while they are open. RAVINE_TRACE can name the file.
-    unsetenv("RAVINE_TRACE_FILE");
-    setenv("RAVINE_TRACE", file.UTF8String, 1);
+    // Rapid back-to-back SIGUSR1 within the 1.0s cooldown is rate-limited.
+    NSUInteger count_before_flood = lines_of(file).count;
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    wait_up_to(0.2, ^bool { return lines_of(file).count > count_before_flood; });
+    CHECK(lines_of(file).count == count_before_flood);
+
+    // After the 1.0s cooldown passes, a deck and preview show up in the next dump.
+    wait_up_to(0.95, ^bool { return false; });
     uint64_t deck = open_deck();
     ravine_mac_configure_deck(deck);
     CHECK(open_preview(9, 1, "", "http://3000.c7.localhost:49152/") == 1);
@@ -1279,37 +1484,80 @@ static void test_signal(void) {
     CHECK([said[@"previews"] isEqual:@1] && [said[@"events"] isEqual:@0]);
     ravine_mac_preview_close(9);
     blood_ui_close(deck);
+    wait_up_to(1.05, ^bool { return false; });
     said = told(file);
     CHECK([said[@"deck"] isEqual:NSNull.null] && [said[@"previews"] isEqual:@0]);
 
-    // Any other RAVINE_TRACE is a word of the tracer's, a link is not followed and a pipe that nobody reads is not
-    // waited on: the line goes to standard error.
+    // Unsafe RAVINE_TRACE_FILE targets (hard link, 0644/0666 mode, FIFO with active reader, symlink, missing dir)
+    // are refused without writing to the target OR silently falling back to stderr.
     NSUInteger lines = lines_of(file).count;
-    NSString *unread = [folder stringByAppendingPathComponent:@"pipe"];
-    CHECK(symlink(file.UTF8String, link.UTF8String) == 0 && mkfifo(unread.UTF8String, 0600) == 0);
-    for (NSString *trace in @[@"debug", link, unread]) {
-        setenv("RAVINE_TRACE", trace.UTF8String, 1);
-        NSString *errors = [folder stringByAppendingPathComponent:@"errors"];
-        int kept = dup(STDERR_FILENO), other = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        dup2(other, STDERR_FILENO);
-        close(other);
-        CHECK([told(errors)[@"pid"] isEqual:@(getpid())]);
+    NSString *hardTarget = [folder stringByAppendingPathComponent:@"hard_target"];
+    NSString *hardLink = [folder stringByAppendingPathComponent:@"hard_link"];
+    int ht = open(hardTarget.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(ht >= 0 && close(ht) == 0 && link(hardTarget.UTF8String, hardLink.UTF8String) == 0);
+    NSString *mode644 = [folder stringByAppendingPathComponent:@"mode644"];
+    int m644 = open(mode644.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(m644 >= 0 && close(m644) == 0 && chmod(mode644.UTF8String, 0644) == 0);
+    NSString *mode666 = [folder stringByAppendingPathComponent:@"mode666"];
+    int m666 = open(mode666.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(m666 >= 0 && close(m666) == 0 && chmod(mode666.UTF8String, 0666) == 0);
+    NSString *activeFifo = [folder stringByAppendingPathComponent:@"active_pipe"];
+    CHECK(mkfifo(activeFifo.UTF8String, 0600) == 0);
+    int fifo_r = open(activeFifo.UTF8String, O_RDONLY | O_NONBLOCK);
+    CHECK(fifo_r >= 0);
+    CHECK(symlink(file.UTF8String, symLink.UTF8String) == 0);
+    NSString *missingDir = [folder stringByAppendingPathComponent:@"missing/trace.jsonl"];
+
+    for (NSString *bad in @[hardLink, mode644, mode666, activeFifo, symLink, missingDir]) {
+        wait_up_to(1.05, ^bool { return false; });
+        setenv("RAVINE_TRACE", "full", 1);
+        setenv("RAVINE_TRACE_FILE", bad.UTF8String, 1);
+        int kept = dup(STDERR_FILENO), err_fd = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        dup2(err_fd, STDERR_FILENO);
+        close(err_fd);
+        CHECK(kill(getpid(), SIGUSR1) == 0);
+        wait_up_to(0.15, ^bool { return false; });
         dup2(kept, STDERR_FILENO);
         close(kept);
+        struct stat est;
+        CHECK(stat(errors.UTF8String, &est) == 0 && est.st_size == 0);
     }
+    struct stat st_bad;
+    CHECK(stat(hardTarget.UTF8String, &st_bad) == 0 && st_bad.st_size == 0);
+    CHECK(stat(mode644.UTF8String, &st_bad) == 0 && st_bad.st_size == 0);
+    CHECK(stat(mode666.UTF8String, &st_bad) == 0 && st_bad.st_size == 0);
+    char fifo_buf[64];
+    CHECK(read(fifo_r, fifo_buf, sizeof fifo_buf) <= 0);
+    close(fifo_r);
     CHECK(lines_of(file).count == lines);
-    unsetenv("RAVINE_TRACE");
+
+    // When RAVINE_TRACE names valid categories (or debug) and RAVINE_TRACE_FILE is unset, it writes to stderr.
+    wait_up_to(1.05, ^bool { return false; });
+    unsetenv("RAVINE_TRACE_FILE");
+    setenv("RAVINE_TRACE", "input,focus", 1);
+    int kept = dup(STDERR_FILENO), other = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(other, STDERR_FILENO);
+    close(other);
+    CHECK([told(errors)[@"pid"] isEqual:@(getpid())]);
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+
     // With nobody at the other end of standard error, this program goes on: SIGPIPE would end it here.
-    int ends[2], kept = dup(STDERR_FILENO);
+    wait_up_to(1.05, ^bool { return false; });
+    setenv("RAVINE_TRACE", "debug", 1);
+    int ends[2];
+    kept = dup(STDERR_FILENO);
     CHECK(pipe(ends) == 0 && close(ends[0]) == 0);
     dup2(ends[1], STDERR_FILENO);
     close(ends[1]);
     void (*before)(int) = signal(SIGPIPE, SIG_DFL);
     kill(getpid(), SIGUSR1);
-    wait_up_to(0.3, ^bool { return false; });
+    wait_up_to(0.2, ^bool { return false; });
     signal(SIGPIPE, before);
     dup2(kept, STDERR_FILENO);
     close(kept);
+    unsetenv("RAVINE_TRACE");
+    unsetenv("RAVINE_TRACE_FILE");
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
@@ -1445,6 +1693,7 @@ int main(int argc, char **argv) {
         RUN(test_deck());
         RUN(test_deck_outside_click());
         RUN(test_mac_answers());
+        RUN(test_recipe());
         RUN(test_leaves_nothing());
         RUN(test_signal());
         RUN(test_preview_policy());

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <os/lock.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,9 +32,11 @@ static void wake_locked(void) {
 }
 
 // An appearance replaces the one that still waits, so a queue nobody reads fills only with what a
-// person did, and past EVENT_CAP of those the new ones are dropped. A quit and a closed preview are said
-// once and waited for, so they take the place of the oldest event that is neither.
-static bool must_arrive(uint32_t kind) { return kind == RAVINE_MAC_QUIT || kind == RAVINE_MAC_PREVIEW_CLOSED; }
+// person did, and past EVENT_CAP of those the new ones are dropped. A quit, a closed preview and a finished
+// recipe are said once and waited for, so they take the place of the oldest event that is none of them.
+static bool must_arrive(uint32_t kind) {
+    return kind == RAVINE_MAC_QUIT || kind == RAVINE_MAC_PREVIEW_CLOSED || kind == RAVINE_MAC_RECIPE_DONE;
+}
 
 static void evict_locked(void) {
     uint32_t gone = 0;
@@ -45,8 +48,7 @@ static void evict_locked(void) {
     g_count--;
 }
 
-bool rv_push(uint32_t kind, uint64_t arg) {
-    os_unfair_lock_lock(&g_lock);
+static bool push_locked(uint32_t kind, uint64_t arg) {
     bool queued = true;
     if (g_count == EVENT_CAP && must_arrive(kind)) evict_locked();
     uint32_t last = (g_first + g_count + EVENT_CAP - 1) % EVENT_CAP;
@@ -60,6 +62,12 @@ bool rv_push(uint32_t kind, uint64_t arg) {
     } else {
         queued = false;
     }
+    return queued;
+}
+
+bool rv_push(uint32_t kind, uint64_t arg) {
+    os_unfair_lock_lock(&g_lock);
+    bool queued = push_locked(kind, arg);
     os_unfair_lock_unlock(&g_lock);
     return queued;
 }
@@ -89,7 +97,7 @@ NSString *rv_text(const uint8_t *bytes, size_t len) {
 }
 
 uint64_t rv_put(NSString *text, uint8_t *out, size_t cap) {
-    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *bytes NS_VALID_UNTIL_END_OF_SCOPE = [text dataUsingEncoding:NSUTF8StringEncoding];
     if (!out || bytes.length > cap) return 0;
     if (bytes.length > 0) memcpy(out, bytes.bytes, bytes.length);
     return bytes.length;
@@ -289,7 +297,9 @@ static NSArray<NSString *> *g_look_names;
 static uint32_t g_look, g_menu_state;
 static NSMenu *g_go;
 static NSStatusItem *g_status;
-static __weak NSWindow *g_main, *g_deck;
+static __weak NSWindow *g_main, *g_deck, *g_status_click_window;
+static NSHashTable<NSWindow *> *g_closed_decks;
+static char kAppearanceKVO, kDeckVisibleKVO;
 static NSMutableArray<NSValue *> *g_quits;
 // Blood posts it for its window: AppKit tells only the window's delegate.
 static NSNotificationName const FULL_SCREEN_FAILED = @"BloodUiWindowDidFailToEnterFullScreenNotification";
@@ -311,13 +321,33 @@ static void watch_clicks(void);
 
 @implementation RavineShim
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    (void)path, (void)change, (void)context;
-    if (object == NSApp) push_appearance();
-    else watch_clicks();
+    if (context == &kAppearanceKVO) {
+        push_appearance();
+    } else if (context == &kDeckVisibleKVO) {
+        watch_clicks();
+    } else {
+        [super observeValueForKeyPath:path ofObject:object change:change context:context];
+    }
 }
 - (void)deckCloses:(NSNotification *)note {
+    NSWindow *closing = note.object;
+    if (closing) {
+        if (!g_closed_decks) {
+            g_closed_decks = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+        }
+        [g_closed_decks addObject:closing];
+    }
+    if (!closing || closing == g_deck) follow_deck(nil);
+}
+- (void)appWillHide:(NSNotification *)note {
     (void)note;
-    follow_deck(nil);
+    NSWindow *deck = g_deck;
+    if (deck) {
+        [deck close];
+        if (g_deck == deck) follow_deck(nil);
+    } else {
+        watch_clicks();
+    }
 }
 - (void)displayOptionsChanged:(NSNotification *)note {
     (void)note;
@@ -346,6 +376,13 @@ static void watch_clicks(void);
 }
 - (void)statusItem:(id)sender {
     (void)sender;
+    NSWindow *clicked_win = NSApp.currentEvent.window;
+    NSWindow *item = g_status.button.window;
+    if (clicked_win && clicked_win != g_main && clicked_win != g_deck && !NSIsEmptyRect(clicked_win.frame)) {
+        g_status_click_window = clicked_win;
+    } else {
+        g_status_click_window = item;
+    }
     rv_push(RAVINE_MAC_STATUS_ITEM, 0);
 }
 - (void)look:(NSMenuItem *)item { ravine_mac_set_appearance((uint32_t)item.tag); }
@@ -400,30 +437,84 @@ static id place_of(NSWindow *window) {
     return @{ @"visible": @(window.visible), @"frame": @[@(NSMinX(at)), @(NSMinY(at)), @(NSWidth(at)), @(NSHeight(at))] };
 }
 
-// One line of JSON, with nothing in it that a person typed or that a computer answered. The file is made for
-// this user alone. A link is not followed and a pipe that nobody reads is not waited on: standard error takes the
-// line then, and a closed one does not end the app.
+static const uint64_t SIGNAL_DUMP_INTERVAL_NS = 1000000000ULL;
+static uint64_t g_last_signal_dump_ns;
+
+// Matches app/Scripts/launch-traced.sh and AppTracer.TracerConfig.fromEnvironment: unset or
+// 0/off/false/no/disabled leaves tracing off; presets or valid comma-separated categories turn it on.
+static bool trace_enabled(NSString *raw) {
+    NSString *mode = [[raw ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+    if (mode.length == 0) return false;
+    if ([@[@"0", @"off", @"false", @"no", @"disabled"] containsObject:mode]) return false;
+    if ([@[@"1", @"on", @"true", @"yes", @"debug", @"full", @"all"] containsObject:mode]) return true;
+    NSSet<NSString *> *known = [NSSet setWithObjects:@"input", @"hittest", @"focus", @"panel", @"store", @"invariants", @"all", nil];
+    bool any = false;
+    for (NSString *part in [mode componentsSeparatedByString:@","]) {
+        NSString *token = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (token.length == 0) continue;
+        if (![known containsObject:token]) return false;
+        any = true;
+    }
+    return any;
+}
+
+// One line of JSON, with nothing in it that a person typed or that a computer answered. Only written when
+// RAVINE_TRACE enables tracing and at most once per second. When RAVINE_TRACE_FILE is set, it must be a
+// single-link regular file owned by this user with no group/other permissions; rejected paths are refused
+// without falling back to standard error.
 static void dump(void) {
+    NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
+    if (!trace_enabled(environment[@"RAVINE_TRACE"])) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (g_last_signal_dump_ns != 0 && now - g_last_signal_dump_ns < SIGNAL_DUMP_INTERVAL_NS) return;
+    g_last_signal_dump_ns = now;
+
+    NSString *file NS_VALID_UNTIL_END_OF_SCOPE =
+        [environment[@"RAVINE_TRACE_FILE"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    int fd = -1;
+    if (file.length > 0) {
+        fd = open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_nlink != 1) {
+            close(fd);
+            return;
+        }
+    } else {
+        fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) return;
+    }
+
     os_unfair_lock_lock(&g_lock);
     uint32_t events = g_count;
     os_unfair_lock_unlock(&g_lock);
     uint64_t looks = appearance();
-    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:@{
+    NSMutableData *line NS_VALID_UNTIL_END_OF_SCOPE = [[NSJSONSerialization dataWithJSONObject:@{
         @"event": @"ravine_mac.sigusr1", @"pid": @(getpid()), @"main": place_of(g_main), @"deck": place_of(g_deck),
         @"previews": @(rv_preview_count()), @"events": @(events), @"look": g_look_names[g_look],
         @"dark": @((looks & RAVINE_MAC_DARK) != 0), @"more_contrast": @((looks & RAVINE_MAC_MORE_CONTRAST) != 0),
         @"less_motion": @((looks & RAVINE_MAC_LESS_MOTION) != 0),
     } options:NSJSONWritingSortedKeys error:nil] mutableCopy];
+    if (!line) {
+        close(fd);
+        return;
+    }
     [line appendBytes:"\n" length:1];
 
-    NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
-    NSString *file = environment[@"RAVINE_TRACE_FILE"], *trace = environment[@"RAVINE_TRACE"];
-    if (file.length == 0) file = [trace containsString:@"/"] ? trace : nil;
-    int fd = file ? open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600) : -1;
-    if (fd < 0) fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) return;
     (void)fcntl(fd, F_SETNOSIGPIPE, 1);
-    while (write(fd, line.bytes, line.length) < 0 && errno == EINTR) {}
+    const uint8_t *p = line.bytes;
+    size_t left = line.length;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n > 0) {
+            p += (size_t)n;
+            left -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
     close(fd);
 }
 
@@ -540,7 +631,7 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
         g_installed = true;
 
         answer_signal();
-        [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+        [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:&kAppearanceKVO];
         [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
             name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
         NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
@@ -642,13 +733,34 @@ void ravine_mac_set_status_item(uint32_t waiting_count, bool connected) {
     }
 }
 
+static bool is_status_item_click(NSEvent *event, NSPoint at) {
+    NSWindow *primary = g_status.button.window;
+    NSWindow *clicked_win = g_status_click_window;
+    Class status_class = primary.class ?: clicked_win.class;
+    if (event.window) {
+        if (event.window == primary || event.window == clicked_win) return true;
+        if (status_class && [event.window isKindOfClass:status_class]) return true;
+    }
+    if (primary && !NSIsEmptyRect(primary.frame) && NSPointInRect(at, primary.frame)) return true;
+    if (clicked_win && !NSIsEmptyRect(clicked_win.frame) && NSPointInRect(at, clicked_win.frame)) return true;
+    if (status_class) {
+        for (NSWindow *win in NSApp.windows) {
+            if ([win isKindOfClass:status_class] && !NSIsEmptyRect(win.frame) && NSPointInRect(at, win.frame)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // A click on the deck is for it, and one on the menu bar item has Ravine put it away: the item has a window of the
 // same class on each display. Any other closes the deck as AppKit would, so Blood says so to Shell.on_close;
 // `performClose:` does nothing to a window with no close button.
 static void clicked(NSEvent *event) {
-    NSWindow *deck = g_deck, *item = g_status.button.window;
+    NSWindow *deck = g_deck;
+    if (!deck) return;
     NSPoint at = event.window ? [event.window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
-    if ([event.window isKindOfClass:item.class] || NSPointInRect(at, item.frame) || NSPointInRect(at, deck.frame)) return;
+    if (is_status_item_click(event, at) || NSPointInRect(at, deck.frame)) return;
     [deck close];
 }
 
@@ -674,13 +786,15 @@ static void follow_deck(NSWindow *window) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSWindow *before = g_deck;
     if (before) {
-        [before removeObserver:shim() forKeyPath:@"visible"];
+        [before removeObserver:shim() forKeyPath:@"visible" context:&kDeckVisibleKVO];
         [center removeObserver:shim() name:NSWindowWillCloseNotification object:before];
+        [center removeObserver:shim() name:NSApplicationWillHideNotification object:NSApp];
     }
     g_deck = window;
     if (window) {
-        [window addObserver:shim() forKeyPath:@"visible" options:0 context:NULL];
+        [window addObserver:shim() forKeyPath:@"visible" options:0 context:&kDeckVisibleKVO];
         [center addObserver:shim() selector:@selector(deckCloses:) name:NSWindowWillCloseNotification object:window];
+        [center addObserver:shim() selector:@selector(appWillHide:) name:NSApplicationWillHideNotification object:NSApp];
     }
     watch_clicks();
 }
@@ -689,15 +803,21 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
     @autoreleasepool {
         NSWindow *window = window_of(host);
         if (!window) return 0;
+        if (g_closed_decks && [g_closed_decks containsObject:window]) {
+            if (!window.visible) return 0;
+            [g_closed_decks removeObject:window];
+        }
         CALayer *layer = window.contentView.layer;
         layer.cornerRadius = 10;
         layer.cornerCurve = kCACornerCurveContinuous;
         layer.masksToBounds = YES;
         window.hasShadow = YES;
         window.level = NSPopUpMenuWindowLevel;
-        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-        NSWindow *item = g_status.button.window;
-        if (item.screen) {
+        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        NSWindow *item = g_status_click_window;
+        if (!item || NSIsEmptyRect(item.frame) || !item.screen) item = g_status.button.window;
+        if (item && !NSIsEmptyRect(item.frame) && item.screen) {
             NSRect screen = item.screen.visibleFrame;
             CGFloat x = MIN(NSMidX(item.frame) - NSWidth(window.frame) / 2, NSMaxX(screen) - NSWidth(window.frame) - 8);
             [window setFrameTopLeftPoint:NSMakePoint(MAX(x, NSMinX(screen) + 8), NSMinY(item.frame) - 4)];
@@ -775,17 +895,17 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
         environment[@"HOME"] = home();
         NSString *log = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine/engine.log"];
         NSString *programs = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
-        NSData *config = rv_json(@{
+        NSData *config NS_VALID_UNTIL_END_OF_SCOPE = rv_json(@{
             @"data_dir": data, @"executable_dir": programs ?: NSNull.null, @"environment": environment, @"keychain_in_memory": @NO, @"log_path": log,
         });
         RavineBuf out = { 0 };
         NSDictionary *plan = rv_answer(ravine_launcher_resolve(rv_str(config), &out), &out)[@"plan"];
         if (![plan isKindOfClass:NSDictionary.class]) return 0;
 
-        NSData *command = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
+        NSData *command NS_VALID_UNTIL_END_OF_SCOPE = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
         id plan_log = plan[@"log_path"];
-        NSData *errors = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
-        NSData *given = rv_json(environment);
+        NSData *errors NS_VALID_UNTIL_END_OF_SCOPE = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        NSData *given NS_VALID_UNTIL_END_OF_SCOPE = rv_json(environment);
         int32_t pid = 0;
         RavineStatus started = ravine_launcher_spawn(
             rv_str(command), errors ? rv_str(errors) : (RavineStr){ .ptr = NULL, .len = 0 }, rv_str(given), &pid);
@@ -806,5 +926,152 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
             });
         }
         return 1;
+    }
+}
+
+// MARK: Recipes
+
+enum { RECIPE_ERROR_CAP = 4096 };
+static bool g_recipe_running;
+static uint8_t g_recipe_error[RECIPE_ERROR_CAP];
+static size_t g_recipe_error_len;
+
+static size_t trim_utf8_tail(const uint8_t *buf, size_t len) {
+    if (len == 0) return 0;
+    size_t i = len - 1;
+    while (i > 0 && (buf[i] & 0xC0) == 0x80 && len - i < 4) i--;
+    uint8_t lead = buf[i];
+    size_t want = (lead & 0x80) == 0 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 0;
+    return (want == 0 || len - i < want) ? i : len;
+}
+
+static bool is_ascii_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+uint32_t ravine_mac_run_recipe(
+    const uint8_t *ravine_path, size_t ravine_path_len,
+    const uint8_t *data_dir, size_t data_dir_len,
+    const uint8_t *recipe, size_t recipe_len,
+    const uint8_t *server, size_t server_len,
+    const uint8_t *name, size_t name_len,
+    const uint8_t *mode, size_t mode_len) {
+    @autoreleasepool {
+        NSString *override = NSProcessInfo.processInfo.environment[@"RAVINE_CLI_BIN"];
+        NSString *exe = override.length > 0 ? override : rv_text(ravine_path, ravine_path_len);
+        NSString *data = rv_text(data_dir, data_dir_len);
+        NSString *recipe_s = rv_text(recipe, recipe_len);
+        NSString *server_s = rv_text(server, server_len);
+        NSString *name_s = rv_text(name, name_len);
+        NSString *mode_s = rv_text(mode, mode_len);
+        if (exe.length == 0 || data.length == 0 || recipe_s.length == 0 || name_s.length == 0 || mode_s.length == 0) {
+            return 0;
+        }
+
+        os_unfair_lock_lock(&g_lock);
+        if (g_recipe_running) {
+            os_unfair_lock_unlock(&g_lock);
+            return 0;
+        }
+        g_recipe_running = true;
+        g_recipe_error_len = 0;
+        os_unfair_lock_unlock(&g_lock);
+
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
+            @"computers", @"setup", @"--recipe", recipe_s, @"--data", data, nil];
+        if (server_s.length > 0) {
+            [args addObject:@"--host"];
+            [args addObject:server_s];
+        }
+        [args addObject:@"--"];
+        [args addObject:name_s];
+        [args addObject:mode_s];
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                NSTask *task = [NSTask new];
+                task.executableURL = [NSURL fileURLWithPath:exe];
+                task.arguments = args;
+                task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+                NSPipe *pipe = [NSPipe pipe];
+                task.standardOutput = pipe;
+                task.standardError = pipe;
+
+                uint8_t captured[RECIPE_ERROR_CAP];
+                size_t captured_len = 0;
+                const uint8_t *msg_ptr = NULL;
+                size_t msg_len = 0;
+                NSData *fallback NS_VALID_UNTIL_END_OF_SCOPE = nil;
+                NSError *launch_err = nil;
+                bool ok = false;
+
+                if ([task launchAndReturnError:&launch_err]) {
+                    [pipe.fileHandleForWriting closeAndReturnError:nil];
+                    int rfd = pipe.fileHandleForReading.fileDescriptor;
+                    uint8_t chunk[1024];
+                    for (;;) {
+                        ssize_t n = read(rfd, chunk, sizeof chunk);
+                        if (n > 0) {
+                            size_t avail = RECIPE_ERROR_CAP - captured_len;
+                            if (avail > 0) {
+                                size_t take = (size_t)n < avail ? (size_t)n : avail;
+                                memcpy(captured + captured_len, chunk, take);
+                                captured_len += take;
+                            }
+                        } else if (n < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                    [pipe.fileHandleForReading closeAndReturnError:nil];
+                    [task waitUntilExit];
+                    ok = task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
+                    if (!ok) {
+                        captured_len = trim_utf8_tail(captured, captured_len);
+                        size_t start = 0;
+                        while (start < captured_len && is_ascii_space(captured[start])) start++;
+                        while (captured_len > start && is_ascii_space(captured[captured_len - 1])) captured_len--;
+                        if (captured_len > start) {
+                            msg_ptr = captured + start;
+                            msg_len = captured_len - start;
+                        } else {
+                            NSString *text = [NSString stringWithFormat:@"ravine exited with %d", task.terminationStatus];
+                            fallback = [text dataUsingEncoding:NSUTF8StringEncoding];
+                            msg_ptr = fallback.bytes;
+                            msg_len = fallback.length < RECIPE_ERROR_CAP ? fallback.length : trim_utf8_tail(fallback.bytes, RECIPE_ERROR_CAP);
+                        }
+                    }
+                } else {
+                    [pipe.fileHandleForWriting closeAndReturnError:nil];
+                    [pipe.fileHandleForReading closeAndReturnError:nil];
+                    NSString *text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
+                    fallback = [text dataUsingEncoding:NSUTF8StringEncoding];
+                    msg_ptr = fallback.bytes;
+                    msg_len = fallback.length < RECIPE_ERROR_CAP ? fallback.length : trim_utf8_tail(fallback.bytes, RECIPE_ERROR_CAP);
+                }
+
+                os_unfair_lock_lock(&g_lock);
+                if (!ok && msg_ptr && msg_len > 0) {
+                    memcpy(g_recipe_error, msg_ptr, msg_len);
+                    g_recipe_error_len = msg_len;
+                } else {
+                    g_recipe_error_len = 0;
+                }
+                g_recipe_running = false;
+                push_locked(RAVINE_MAC_RECIPE_DONE, ok ? 1 : 0);
+                os_unfair_lock_unlock(&g_lock);
+            }
+        });
+        return 1;
+    }
+}
+
+uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_lock);
+        size_t len = g_recipe_error_len;
+        bool fits = out && len > 0 && len <= cap;
+        if (fits) memcpy(out, g_recipe_error, len);
+        os_unfair_lock_unlock(&g_lock);
+        return fits ? (uint64_t)len : 0;
     }
 }
