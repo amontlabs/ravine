@@ -463,7 +463,7 @@ const SegmentStream = struct {
         try self.refill(gpa, need);
         if (self.filled - self.pos < need) return .{ .torn = at };
         const line = self.buf.items[self.pos + segment.frame_header_size .. self.pos + need];
-        if (api.crc32c(line) != crc) return .{ .damaged = at };
+        if (io.crc32c.of(line) != crc) return .{ .damaged = at };
         self.pos += need;
         return .{ .line = .{ .offset = at, .bytes = line } };
     }
