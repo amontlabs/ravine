@@ -32,8 +32,6 @@ import {
   parseGranularScope,
   putCachedVerdict,
   resolveExec,
-  resolveTmpDir,
-  runSelfCheck,
   scanZigDirectives,
 } from './cache.mjs';
 import { classifyChangedFiles } from './ci-router.mjs';
@@ -68,8 +66,11 @@ function cleanEnv(overrides = {}) {
   return { ...env, ...overrides };
 }
 
+/** The folder the tests work in. */
+const TMP = process.env.ATELIER_TMP?.trim() || os.tmpdir();
+
 function makeTempRepo(fn) {
-  const base = mkdtempSync(join(resolveTmpDir(process.env), 'ravine-cache-test-'));
+  const base = mkdtempSync(join(TMP, 'ravine-cache-test-'));
   const repo = join(base, 'repo');
   const cacheDir = join(base, 'cache');
   mkdirSync(repo, { recursive: true });
@@ -487,16 +488,11 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
   });
 });
 
-test('toolchain version changes, partial overrides, boundaryLibs failures, unused scopes, and empty ATELIER_TMP', () => {
+test('toolchain version changes, partial overrides, boundaryLibs failures, and unused scopes', () => {
   // Unused unsafe scopes must not exist.
   for (const removed of ['plan', 'tests', 'typecheck', 'build', 'design']) {
     assert.equal(removed in SCOPES, false, `unused scope '${removed}' must be removed`);
   }
-
-  // Empty ATELIER_TMP="" is treated as unset.
-  assert.equal(resolveTmpDir({ ATELIER_TMP: '' }), os.tmpdir());
-  assert.equal(resolveTmpDir({ ATELIER_TMP: '   ' }), os.tmpdir());
-  runSelfCheck({ ...process.env, ATELIER_TMP: '' });
 
   // boundaryLibs probes mark unavailable when probes fail (never system-unknown or missing).
   const linuxNoTools = detectToolchain(
@@ -559,6 +555,12 @@ test('toolchain version changes, partial overrides, boundaryLibs failures, unuse
     assert.notEqual(
       computeScopeKey({ root: repo, scope: 'app', toolchain: { ...APP_TC, node: 'v26.14.0' } }).key,
       a0,
+    );
+
+    const ws0 = computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: NODE_TC }).key;
+    assert.notEqual(
+      computeScopeKey({ root: repo, scope: 'workshop-tests', toolchain: { ...NODE_TC, node: 'v26.14.0' } }).key,
+      ws0,
     );
 
     const w0 = computeScopeKey({ root: repo, scope: 'website-tests', toolchain: NODE_TC }).key;
@@ -628,16 +630,8 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
       assert.equal(getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
     }
 
-    const baseReceipt = {
-      version: CACHE_SCHEMA_VERSION,
-      scope: 'ci-checks-tests',
-      key: put.key,
-      status: 'passed',
-      testCount: 11,
-      verdict,
-      createdAt: new Date().toISOString(),
-    };
-
+    // The receipt that was a hit above, with one field of it wrong at a time.
+    const baseReceipt = put.receipt;
     const badReceipts = [
       { ...baseReceipt, version: 2 },
       { ...baseReceipt, version: undefined },
@@ -774,10 +768,7 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
   });
 });
 
-test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-end', () => {
-  runSelfCheck();
-  runSelfCheck({ ...process.env, RAVINE_NO_CACHE: '1' });
-
+test('cache.mjs CLI key, put, get, and RAVINE_NO_CACHE=1 work end-to-end', () => {
   makeTempRepo(({ repo, cacheDir }) => {
     const keyRes = spawnSync(process.execPath, [CACHE_CLI, 'key', 'workshop-tests', '--root', repo], {
       encoding: 'utf8',
@@ -1537,7 +1528,7 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   const plan = computeEnginePlan({
     root: REPO_ROOT,
     group: 'all',
-    cacheDir: join(resolveTmpDir(process.env), 'ravine-nonexistent-cache-test-dir'),
+    cacheDir: join(TMP, 'ravine-nonexistent-cache-test-dir'),
     env: cleanEnv(),
     toolchain: ENGINE_TC,
   });
@@ -1548,7 +1539,7 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   const testsPlan = computeEnginePlan({
     root: REPO_ROOT,
     group: 'tests',
-    cacheDir: join(resolveTmpDir(process.env), 'ravine-nonexistent-cache-test-dir'),
+    cacheDir: join(TMP, 'ravine-nonexistent-cache-test-dir'),
     env: cleanEnv(),
     toolchain: ENGINE_TC,
   });

@@ -8,13 +8,12 @@
 //   cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--materialize-dir <dir>] [--engine-plan-out <file>] [--engine-plan-group <group>] [--json]
 //   cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]
 //   cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]
-//   cache.mjs selfcheck
 
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import {
-  accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync,
+  accessSync, constants, lstatSync, mkdirSync, readdirSync,
+  readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync,
   utimesSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -218,11 +217,6 @@ function createCacheSession(absRoot, realRoot, env) {
     moduleClosureCache: new Map(),
     planAtMemo: null,
   };
-}
-
-/** @param {NodeJS.ProcessEnv} [env] @returns {string} */
-export function resolveTmpDir(env = process.env) {
-  return env.ATELIER_TMP && env.ATELIER_TMP.trim() !== '' ? env.ATELIER_TMP : os.tmpdir();
 }
 
 /**
@@ -2547,127 +2541,6 @@ function materializeBatchGet(outDir, scopesObj) {
   }
 }
 
-/** @param {NodeJS.ProcessEnv} [env] */
-export function runSelfCheck(env = process.env) {
-  const checkEnv = { ...env };
-  delete checkEnv.RAVINE_NO_CACHE;
-  delete checkEnv.WORKSHOP_PLAN;
-  delete checkEnv.RAVINE_CHECK_CACHE_DIR;
-  const base = mkdtempSync(join(resolveTmpDir(checkEnv), 'ravine-cache-selfcheck-'));
-  const repo = join(base, 'repo');
-  const cacheDir = join(base, 'cache');
-  const git = resolveExec('git', checkEnv.PATH ?? '', checkEnv);
-  if (!git) throw new Error('git executable not found');
-  try {
-    for (const rel of ['tools/ci', 'tools/workshop', 'engine/src/core', 'engine/sim', 'engine/test', 'engine/check', 'engine/include', 'extensions/anthropic', 'vm/image']) {
-      mkdirSync(join(repo, rel), { recursive: true });
-    }
-    writeFileSync(join(repo, '.gitignore'), 'ignored.txt\n');
-    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// workshop 1\n');
-    writeFileSync(join(repo, 'extensions/anthropic/manifest.json'), '{}\n');
-    writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\n');
-    writeFileSync(join(repo, 'engine/include/ravine_client.h'), '// header\n');
-    writeFileSync(join(repo, 'engine/build.zig.zon'), '.{ .version = "0.0.0" }\n');
-    writeFileSync(
-      join(repo, 'engine/build.zig'),
-      [
-        'const std = @import("std");',
-        'const modules = [_]Mod{',
-        '    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },',
-        '    .{ .name = "matcher", .root = "src/matcher.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false },',
-        '    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },',
-        '    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tested = false, .tiny = false },',
-        '};',
-        'const shipped_extensions = [_][]const u8{ "anthropic" };',
-        'const shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{};',
-        'const suite_imports = [_][]const u8{ "engine" };',
-        'pub fn build(b: *std.Build) void {',
-        '    _ = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src"), b.path("sim"), b.path("test"), b.path("check") }, .check = true });',
-        '}',
-      ].join('\n') + '\n',
-    );
-    writeFileSync(join(repo, 'engine/src/engine.zig'), 'pub const core = @import("core/state.zig");\n');
-    writeFileSync(join(repo, 'engine/src/core/state.zig'), 'pub const v: u8 = 1;\n');
-    writeFileSync(join(repo, 'engine/src/matcher.zig'), 'pub const m: u8 = 1;\n');
-    writeFileSync(join(repo, 'engine/sim/sim.zig'), 'const engine = @import("engine"); pub const x = engine.core.v;\n');
-    writeFileSync(join(repo, 'engine/sim/matcher_sim.zig'), 'const matcher = @import("matcher"); pub const y = matcher.m;\n');
-    for (const f of CI_INPUTS) writeFileSync(join(repo, f), '// ci\n');
-    execFileSync(git, ['-C', repo, 'init', '-q'], { stdio: 'ignore' });
-    execFileSync(git, ['-C', repo, 'add', '.'], { stdio: 'ignore' });
-
-    const tc1 = { platform: 'Darwin arm64', node: 'v26.13.1' };
-    const engTc = { platform: 'Darwin arm64', zigTarget: 'aarch64-macos.15.0', zig: '0.17.1', cc: 'clang 21', boundaryLibs: 'openssl=3.6' };
-    const k1 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
-
-    writeFileSync(join(repo, 'tools/workshop/bin.js'), '// workshop 2\n');
-    const k2 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
-    if (k1 === k2) throw new Error('1-byte source mutation did not change key');
-
-    writeFileSync(join(repo, 'tools/workshop/extra.js'), '// extra\n');
-    const k3 = computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key;
-    if (k2 === k3) throw new Error('untracked file did not change key');
-
-    writeFileSync(join(repo, 'ignored.txt'), 'noise\n');
-    if (k3 !== computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: tc1 }).key) {
-      throw new Error('gitignored file changed key');
-    }
-
-    if (k3 === computeScopeKey({ root: repo, scope: 'workshop-tests', env: checkEnv, toolchain: { platform: 'Darwin arm64', node: 'v26.14.0' } }).key) {
-      throw new Error('toolchain change did not change key');
-    }
-
-    const toctouRes = putCachedVerdict({
-      root: repo, scope: 'workshop-tests', verdict: 'tools/workshop: node: 4 tests, 4 passed, 0 skipped or todo', testCount: 4, expectedKey: k2, cacheDir, env: checkEnv, toolchain: tc1,
-    });
-    if (toctouRes.written || getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
-      throw new Error('TOCTOU mismatch wrote or hit a poisoned receipt');
-    }
-
-    const putRes = putCachedVerdict({
-      root: repo, scope: 'workshop-tests', verdict: 'tools/workshop: node: 4 tests, 4 passed, 0 skipped or todo',
-      testCount: 4, expectedKey: k3, cacheDir, env: checkEnv, toolchain: tc1,
-    });
-    if (!putRes.written || !putRes.entryPath) throw new Error('putCachedVerdict failed to write');
-    const hit = getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 });
-    if (!hit.hit) throw new Error(`expected cache hit, got: ${hit.reason}`);
-
-    if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: { ...checkEnv, RAVINE_NO_CACHE: '1' }, toolchain: tc1 }).hit) {
-      throw new Error('RAVINE_NO_CACHE=1 returned a cache hit');
-    }
-
-    writeFileSync(putRes.entryPath, '{truncated');
-    if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
-      throw new Error('corrupted JSON receipt returned hit');
-    }
-    for (const bad of [
-      { ...putRes.receipt, status: 'failed' },
-      { ...putRes.receipt, verdict: '' },
-      { ...putRes.receipt, testCount: 0 },
-      { ...putRes.receipt, verdict: 'node: 0 tests, 0 passed' },
-    ]) {
-      writeFileSync(putRes.entryPath, JSON.stringify(bad));
-      if (getCachedVerdict({ root: repo, scope: 'workshop-tests', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
-        throw new Error(`invalid receipt returned hit: ${JSON.stringify(bad)}`);
-      }
-    }
-
-    const simBefore = computeScopeKey({ root: repo, scope: 'engine-sim:sim', env: checkEnv, toolchain: engTc }).key;
-    const matcherBefore = computeScopeKey({ root: repo, scope: 'engine-sim:matcher-sim', env: checkEnv, toolchain: engTc }).key;
-    writeFileSync(join(repo, 'engine/src/core/state.zig'), 'pub const v: u8 = 2;\n');
-    if (computeScopeKey({ root: repo, scope: 'engine-sim:sim', env: checkEnv, toolchain: engTc }).key === simBefore) {
-      throw new Error('core mutation did not invalidate engine-sim:sim');
-    }
-    if (computeScopeKey({ root: repo, scope: 'engine-sim:matcher-sim', env: checkEnv, toolchain: engTc }).key !== matcherBefore) {
-      throw new Error('core mutation unexpectedly invalidated engine-sim:matcher-sim');
-    }
-    writeFileSync(join(repo, 'engine/src/core/state.zig'), 'const dyn = @import(target_var);\n');
-    const dynGet = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env: checkEnv, toolchain: engTc });
-    if (dynGet.cacheable || dynGet.hit) throw new Error('non-literal @import(var) did not fail closed');
-  } finally {
-    rmSync(base, { recursive: true, force: true });
-  }
-}
-
 /** @param {() => number | Promise<number>} fn @returns {Promise<number>} */
 async function handleCliErrors(fn) {
   try {
@@ -2724,21 +2597,9 @@ async function cli(argv) {
         '  cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--materialize-dir <dir>] [--engine-plan-out <file>] [--engine-plan-group <group>] [--json]',
         '  cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]',
         '  cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]',
-        '  cache.mjs selfcheck',
       ].join('\n') + '\n',
     );
     return cmd ? 0 : 2;
-  }
-
-  if (cmd === 'selfcheck') {
-    try {
-      runSelfCheck();
-      process.stdout.write('cache selfcheck: ok\n');
-      return 0;
-    } catch (err) {
-      process.stderr.write(`cache selfcheck failed: ${err instanceof Error ? err.message : String(err)}\n`);
-      return 1;
-    }
   }
 
   const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
