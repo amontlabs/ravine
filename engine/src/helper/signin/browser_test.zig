@@ -1,19 +1,11 @@
-//! The guest's `BROWSER` command: its frame, its refusals and its exit codes.
+//! The frames of a computer's `BROWSER` command: how one is read, and what is refused.
 
 const std = @import("std");
 const browser = @import("browser.zig");
 const url = @import("url.zig");
-const c = std.c;
 const testing = std.testing;
 
 const link = "https://auth.example.com/authorize?client_id=a&redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fcb&state=s";
-
-fn readAvailable(fd: c.fd_t, buf: []u8) usize {
-    // The write end is closed by the caller first: the read ends at the end of what was written.
-    const rc = c.read(fd, buf.ptr, buf.len);
-    if (rc <= 0) return 0;
-    return @intCast(rc);
-}
 
 test "a frame is SILK, the length, and the link" {
     var buf: [browser.frame_max]u8 = undefined;
@@ -75,67 +67,4 @@ test "a link over the limit is not framed, and a small buffer is a failure" {
     var small: [10]u8 = undefined;
     try testing.expectError(error.BufferTooSmall, browser.encode(&small, link));
     try testing.expectError(error.NotHttps, browser.encode(&buf, "http://example.com/"));
-}
-
-test "the command writes one frame for one good link" {
-    var fds: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
-    defer _ = c.close(fds[0]);
-    try testing.expectEqual(browser.Outcome.sent, browser.run(&.{link}, fds[1]));
-    _ = c.close(fds[1]);
-    var bytes: [browser.frame_max]u8 = undefined;
-    const n = readAvailable(fds[0], &bytes);
-    const decoded = try browser.decode(bytes[0..n]);
-    try testing.expectEqualStrings(link, decoded.link);
-    try testing.expectEqual(n, decoded.used);
-}
-
-test "the command writes nothing for a link it refuses, or the wrong arguments" {
-    var fds: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
-    defer _ = c.close(fds[0]);
-    try testing.expectEqual(browser.Outcome.usage, browser.run(&.{}, fds[1]));
-    try testing.expectEqual(browser.Outcome.usage, browser.run(&.{ link, link }, fds[1]));
-    try testing.expectEqual(browser.Outcome.refused, browser.run(&.{"http://example.com/"}, fds[1]));
-    try testing.expectEqual(browser.Outcome.refused, browser.run(&.{"https://10.0.0.1/x"}, fds[1]));
-    try testing.expectEqual(browser.Outcome.refused, browser.run(&.{"https://example.com/\x00"}, fds[1]));
-    try testing.expectEqual(browser.Outcome.refused, browser.run(&.{""}, fds[1]));
-    try testing.expectEqual(browser.Outcome.refused, browser.run(&.{"--help"}, fds[1]));
-    _ = c.close(fds[1]);
-    var bytes: [16]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), readAvailable(fds[0], &bytes));
-}
-
-test "a descriptor that cannot take the frame is a failure" {
-    try testing.expectEqual(browser.Outcome.send_failed, browser.run(&.{link}, -1));
-}
-
-test "every outcome has its own exit code, and only sending is 0" {
-    const outcomes = [_]browser.Outcome{ .sent, .usage, .refused, .send_failed };
-    for (outcomes, 0..) |a, i| {
-        for (outcomes[i + 1 ..]) |b| try testing.expect(browser.exitCode(a) != browser.exitCode(b));
-        try testing.expectEqual(i == 0, browser.exitCode(a) == 0);
-    }
-}
-
-/// The disposition a command has when a shell starts it.
-fn defaultSigpipe() c.Sigaction {
-    var old: c.Sigaction = undefined;
-    var default_action = std.mem.zeroes(c.Sigaction);
-    default_action.handler = .{ .handler = c.SIG.DFL };
-    _ = c.sigaction(c.SIG.PIPE, &default_action, &old);
-    return old;
-}
-
-test "a peer that has gone is an exit code, not a signal" {
-    const before = defaultSigpipe();
-    defer _ = c.sigaction(c.SIG.PIPE, &before, null);
-    var fds: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
-    _ = c.close(fds[0]);
-    defer _ = c.close(fds[1]);
-    // Writing to a pipe nobody reads raises SIGPIPE, which ends the process unless it is ignored.
-    try testing.expectEqual(browser.Outcome.send_failed, browser.run(&.{link}, fds[1]));
-    // And the same again: the command left no handler of ours behind that fails the next write.
-    try testing.expectEqual(browser.Outcome.send_failed, browser.run(&.{link}, fds[1]));
 }

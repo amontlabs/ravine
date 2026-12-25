@@ -53,7 +53,6 @@ pub const exit_no_stage = 76;
 /// The commit refused before its rename, with the stage's item still in the stage: nothing was
 /// placed.
 pub const exit_not_placed = 77;
-pub const exit_ssh = 255;
 
 /// The name the scripts run under, `$0`.
 pub const script_name = "ravine-import";

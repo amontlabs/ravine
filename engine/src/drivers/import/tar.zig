@@ -133,16 +133,6 @@ pub fn finish(w: *Writer) Writer.Error!void {
     try w.writeAll(&io.tar.pad_zeros);
 }
 
-/// How many bytes `writeHeader` writes for `e`.
-pub fn headerSize(e: Entry) u64 {
-    var counter: Writer.Discarding = .init(&.{});
-    writeHeader(&counter.writer, e) catch |err| switch (err) {
-        // A discarding writer takes everything.
-        error.WriteFailed => {},
-    };
-    return counter.fullCount();
-}
-
 /// The bytes of a pax record `"<len> <key>=<value>\n"`, its own length included.
 fn recordLen(key: []const u8, value: []const u8) usize {
     const body = 1 + key.len + 1 + value.len + 1;
@@ -277,7 +267,7 @@ test "archives round-trip through the system tar: long paths, non-ASCII names, l
     try testing.expectEqual(@as(u32, 0o700), empty_dir.mode & 0o777);
 }
 
-test "a header is as long as headerSize says, pax included" {
+test "a header ends at a whole block, pax included" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const entries = [_]Entry{
@@ -286,9 +276,7 @@ test "a header is as long as headerSize says, pax included" {
         .{ .path = "item/l", .kind = .symlink, .mode = 0o777, .mtime = -5, .link = "\xff\xfe" },
     };
     for (entries) |e| {
-        const before = out.written().len;
         try writeHeader(&out.writer, e);
-        try testing.expectEqual(@as(u64, out.written().len - before), headerSize(e));
         try testing.expectEqual(@as(usize, 0), out.written().len % block);
     }
 }

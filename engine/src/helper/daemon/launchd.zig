@@ -148,18 +148,6 @@ pub fn argvOf(cmd: Command, uid: u32, folder: u64, id: u64, plist_path: []const 
     }
 }
 
-/// What `launchctl print`'s exit status says of the job: found on 0, gone on 113 (launchd's
-/// "could not find service"), and unknown otherwise, which proves nothing.
-pub const Found = enum { found, gone, unknown };
-
-pub fn foundOf(exit_status: u8) Found {
-    return switch (exit_status) {
-        0 => .found,
-        113 => .gone,
-        else => .unknown,
-    };
-}
-
 const testing = std.testing;
 
 test "a helper's plist runs at load, is never kept alive, and keeps its process group" {
@@ -199,9 +187,6 @@ test "launchctl is asked by label, and a kill names the job, never a pid" {
     const boot = try argvOf(.bootstrap, 501, 0xf0, 7, "/p.plist", &buf2, &argv2);
     try testing.expectEqualStrings("gui/501", boot[2]);
     try testing.expectEqualStrings("/p.plist", boot[3]);
-    try testing.expect(foundOf(0) == .found);
-    try testing.expect(foundOf(113) == .gone);
-    try testing.expect(foundOf(1) == .unknown);
 }
 
 test "text that is not UTF-8 is refused before it reaches a plist" {

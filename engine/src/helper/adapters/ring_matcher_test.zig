@@ -430,7 +430,6 @@ test "a serial of 0 stays 0: a gap in the chain of creators, never another proce
     try testing.expectEqual(@as(types.Serial, 0xffff_ffff), reps[0].pser);
     try testing.expectEqual(@as(types.Serial, 0), reps[1].pser);
     try testing.expectEqual(@as(types.Serial, 0), reps[2].pser);
-    try testing.expectEqual(@as(u32, 0), ring_drain.serialOf(1 << 32));
 }
 
 test "drops and slots passed over are lost in their ring before the record, at their numbers" {
@@ -1439,9 +1438,8 @@ test "a file the disk source forgot for room leaves the other files' opinions, a
     try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, other.m.ofFact(0).?);
 }
 
-/// The attributes a `setattr` names (`ATTR_MODE`, `ATTR_SIZE`), as Linux numbers them.
+/// The attribute a `setattr` names (`ATTR_MODE`), as Linux numbers it.
 const attr_mode = 1;
-const attr_size = 8;
 
 fn modeAndSize(mode: u16, size: u64) u64 {
     return 0o100000 | @as(u64, mode) | (size << 16);

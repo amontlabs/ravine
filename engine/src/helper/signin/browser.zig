@@ -1,17 +1,16 @@
-//! The guest's `BROWSER` command (`sign-in-from-a-computer`).
+//! The frames that a computer's `BROWSER` command sends a link in (`sign-in-from-a-computer`).
 //!
-//! A program that signs in runs `$BROWSER <link>`, as `xdg-open` does. This command, named by
-//! `BROWSER` in the computer's environment, takes the link as its one argument, checks it, and
-//! writes it as one frame to the descriptor that leads to the helper on the Mac. The Mac reads the
-//! link again before anything is opened: what is checked here saves a round trip and gives the
-//! program an exit code, and nothing depends on it.
+//! A program that signs in runs `$BROWSER <link>`, as `xdg-open` does. That command is a script of the
+//! computer's image (`vm/image/guest-setup.sh`), which checks the link and writes it as one frame to the
+//! port that leads to the helper on the Mac. The Mac reads the link again before anything is opened:
+//! what the script checks saves a round trip and gives the program an exit code, and nothing depends on
+//! it.
 //!
 //! A frame is the four bytes `SILK`, the link's length in two bytes, most significant first, and
 //! the link. A link is at most `url.link_len_max` bytes and is `https` to a public host.
 
 const std = @import("std");
 const url = @import("url.zig");
-const c = std.c;
 
 pub const magic = "SILK";
 pub const header_len = magic.len + 2;
@@ -53,54 +52,6 @@ pub fn decode(src: []const u8) DecodeError!Decoded {
     const link = src[header_len..][0..len];
     _ = try url.checkOuter(link);
     return .{ .link = link, .used = header_len + len };
-}
-
-pub const Outcome = enum {
-    sent,
-    /// Not exactly one argument.
-    usage,
-    /// The link is not one the Mac would open.
-    refused,
-    /// The descriptor could not take the frame.
-    send_failed,
-};
-
-/// The exit code of the command for each outcome.
-pub fn exitCode(outcome: Outcome) u8 {
-    return switch (outcome) {
-        .sent => 0,
-        .usage => 2,
-        .refused => 3,
-        .send_failed => 4,
-    };
-}
-
-/// What the command does with the arguments it was given, after its own name.
-pub fn run(args: []const []const u8, out_fd: c.fd_t) Outcome {
-    if (args.len != 1) return .usage;
-    var buf: [frame_max]u8 = undefined;
-    const frame = encode(&buf, args[0]) catch |err| switch (err) {
-        error.BufferTooSmall => return .send_failed,
-        else => return .refused,
-    };
-    // A write to a descriptor whose other end has gone raises SIGPIPE, which ends the command
-    // with no exit code of ours. It is ignored while the frame is written, and put back after.
-    var ignore = std.mem.zeroes(c.Sigaction);
-    ignore.handler = .{ .handler = c.SIG.IGN };
-    var previous = std.mem.zeroes(c.Sigaction);
-    if (c.sigaction(c.SIG.PIPE, &ignore, &previous) != 0) return .send_failed;
-    defer _ = c.sigaction(c.SIG.PIPE, &previous, null);
-    var done: usize = 0;
-    while (done < frame.len) {
-        const rc = c.write(out_fd, frame[done..].ptr, frame.len - done);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return .send_failed,
-        };
-        if (rc == 0) return .send_failed;
-        done += @intCast(rc);
-    }
-    return .sent;
 }
 
 test {

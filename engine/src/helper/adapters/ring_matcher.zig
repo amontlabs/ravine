@@ -874,13 +874,6 @@ pub const Bridge = struct {
     }
 };
 
-fn isEmpty(stop: ring_drain.Stop) bool {
-    return switch (stop) {
-        .empty => true,
-        .pieces_pending, .budget => false,
-    };
-}
-
 /// setattr's size is cut at 2^48 - 1: that value says only "this or more".
 const size_limit: u64 = (1 << 48) - 1;
 /// The attributes a setattr says were set, as Linux numbers them (`ATTR_MODE` and those after it).

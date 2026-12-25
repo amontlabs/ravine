@@ -379,34 +379,6 @@ fn hostInDomains(host: []const u8, domains: []const []const u8) bool {
     return false;
 }
 
-/// The value of base64url character `c`, or null for any other byte.
-fn b64Value(c: u8) ?u8 {
-    return switch (c) {
-        'A'...'Z' => c - 'A',
-        'a'...'z' => c - 'a' + 26,
-        '0'...'9' => c - '0' + 52,
-        '-' => 62,
-        '_' => 63,
-        else => null,
-    };
-}
-
-/// Whether `seg` is base64url as a JWT writes it, with one way only to write its bytes: not
-/// empty, only `A-Z a-z 0-9 - _`, no padding, a length that ends no byte in the middle of a
-/// character, and the bits past the last byte zero.
-pub fn canonicalB64(seg: []const u8) bool {
-    if (seg.len == 0 or seg.len % 4 == 1) return false;
-    for (seg) |c| {
-        if (b64Value(c) == null) return false;
-    }
-    const last = b64Value(seg[seg.len - 1]) orelse return false;
-    return switch (seg.len % 4) {
-        2 => last & 0x0f == 0,
-        3 => last & 0x03 == 0,
-        else => true,
-    };
-}
-
 /// The one string a token holds at a place, up to `max_len` bytes: refused when it is written
 /// twice, is not a string, is longer, or lies in an array.
 fn StringClaim(comptime max_len: usize) type {
@@ -1102,19 +1074,13 @@ test "a token is read only on OpenAI's hosts, and only when written strictly" {
     var e: [1024]u8 = undefined;
     const empty_sig = makeTokenWith(&e, "{\"alg\":\"RS256\"}", claim, "");
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", empty_sig));
-    var forms: [6][1100]u8 = undefined;
-    const variants = [_][]const u8{ "=", "==", " ", "!", "A", ".sig" };
+    var forms: [7][1100]u8 = undefined;
+    const variants = [_][]const u8{ "=", "==", " ", "!", "A", "AB", ".sig" };
     for (variants, &forms) |v, *f| {
         @memcpy(f[0..good.len], good);
         @memcpy(f[good.len..][0..v.len], v);
         try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", f[0 .. good.len + v.len]));
     }
-    try testing.expect(canonicalB64("AA"));
-    try testing.expect(!canonicalB64("AB"));
-    try testing.expect(canonicalB64("AAA"));
-    try testing.expect(!canonicalB64("AAB"));
-    try testing.expect(!canonicalB64("AAAAA"));
-    try testing.expect(!canonicalB64("AA=="));
 }
 
 test "a line at the sink's longest, of characters and backslashes, reaches the record whole and valid" {
