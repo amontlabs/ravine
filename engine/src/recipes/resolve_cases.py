@@ -49,8 +49,8 @@ def attrs_of(cmd):
     expr = cmd[-1]
     return json.loads(expr[expr.rindex("[") : expr.rindex("]") + 1].replace('" "', '","'))
 
-def nix_with(bad=(), broken=False, meta_fails=False):
-    evals = []
+def nix_with(bad=(), broken=False, meta_fails=False, cache_silent=False, built=()):
+    evals, looked_at = [], []
     def nix(cmd):
         if "metadata" in cmd:
             if meta_fails:
@@ -67,9 +67,19 @@ def nix_with(bad=(), broken=False, meta_fails=False):
                 return Done(1, "", "error: attribute 'drvPath' missing")
             return Done(0, json.dumps({n: {"found": False, "refused": True} if n in GONE else {"found": False, "other": True} if n == "setPackages" else {"found": True, "version": "1.0", "unfree": False, "unfree_names": [], "drv": "/nix/store/" + n + ".drv", "out": "/nix/store/" + n} for n in names}))
         if "path-info" in cmd:
-            return Done(0, json.dumps({p: {} for p in cmd if p.startswith("/nix/store/")}))
+            if cache_silent:
+                return Done(1, "", "error: unable to download 'https://cache.nixos.org/nix-cache-info'")
+            return Done(0, json.dumps({p: None if os.path.basename(p) in built else {} for p in cmd if p.startswith("/nix/store/")}))
+        if "--dry-run" in cmd:
+            drv = cmd[-1].removesuffix("^*")
+            looked_at.append(os.path.basename(drv).removesuffix(".drv"))
+            if looked_at[-1] in built:
+                return Done(0, "", "this derivation will be built:\n  " + drv + "\n")
+            return Done(0, "", "this path will be fetched (0.10 MiB download, 0.40 MiB unpacked):\n  " + drv.removesuffix(".drv") + "\n")
+        if "show" in cmd:
+            return Done(0, json.dumps({cmd[-1]: {"outputs": {"out": {"hash": "00"}}, "env": {"url": "https://example.com/src.tar.gz"}}}))
         raise AssertionError(cmd)
-    nix.evals = evals
+    nix.evals, nix.looked_at = evals, looked_at
     return nix
 
 def no_github(cmd):
@@ -124,6 +134,17 @@ out, _, _ = resolve(pkgs, no_github, nix)
 assert all(p["status"] == "download_failed" for p in out["packages"])
 assert len(nix.evals) <= 4, len(nix.evals)
 print("one-bad-package-is-named")
+
+# What the cache holds is prebuilt, whether or not it answered when it was asked for all at once.
+# When it did, only what it lacks is looked at alone.
+for silent, alone in ((False, {"bb"}), (True, {"aa", "bb"})):
+    nix = nix_with(cache_silent=silent, built=("bb",))
+    out, _, _ = resolve([dict(pkgs[0], name=n) for n in ("aa", "bb")], no_github, nix)
+    assert set(nix.looked_at) == alone, (silent, nix.looked_at)
+    got = {p["name"]: p["arm64"] for p in out["packages"]}
+    assert got["aa"] == {"prebuilt": True, "downloads": []}, (silent, got)
+    assert got["bb"] == {"prebuilt": False, "downloads": ["https://example.com/src.tar.gz"]}, (silent, got)
+print("a-silent-cache-changes-no-lock")
 
 out, said, code = resolve([{"name": "tool", "asks": "latest", "origin": "nixpkgs"}], no_github, nix_with(meta_fails=True))
 assert out is None and code == 1, (out, code)

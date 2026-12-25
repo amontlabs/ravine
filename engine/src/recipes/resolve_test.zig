@@ -596,7 +596,7 @@ test "the resolver names the package that failed and why, and finds a release ho
         .exited => |code| try testing.expectEqual(@as(u8, 0), code),
         .signalled, .gone => return error.TestUnexpectedResult,
     }
-    for ([_][]const u8{ "branch-check-says-what-failed", "old-releases-are-found", "one-bad-package-is-named", "a-failed-command-says-why" }) |group| {
+    for ([_][]const u8{ "branch-check-says-what-failed", "old-releases-are-found", "one-bad-package-is-named", "a-silent-cache-changes-no-lock", "a-failed-command-says-why" }) |group| {
         try testing.expect(std.mem.indexOf(u8, said, group) != null);
     }
 }
