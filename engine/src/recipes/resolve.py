@@ -402,7 +402,9 @@ for pkg in ([] if branch_rejected else req["packages"]):
                 if not ok_dl:
                     failed = {"name": pkg["name"], "status": "unstated_downloads", "detail": reason}
                     break
-                entry[arch] = {"prebuilt": False, "downloads": dls}
+                # With no download there is nothing to build: the cache holds it, and did not say so
+                # when it was asked for all of them at once.
+                entry[arch] = {"prebuilt": not dls, "downloads": dls}
         if failed:
             pkg_out.append(failed)
         elif not found_any:
