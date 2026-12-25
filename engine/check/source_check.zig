@@ -3345,7 +3345,6 @@ const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/helper/runner/artifacts.zig", .reason = "the registry the tests hold the helper's files to; it writes nothing itself" },
     .{ .path = "src/helper/boundary/fuzz_targets.zig", .reason = "the boundary's fuzz targets, which only fuzz_test.zig runs" },
     .{ .path = "src/helper/boundary/test/relay_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
-    .{ .path = "src/helper/boundary/test/guard_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
     .{ .path = "src/helper/decoders/rmap/lockstep.zig", .reason = "what the tests and fuzz targets compare the reading maps with" },
     .{ .path = "src/helper/decoders/trace.zig", .reason = "the readings as text the tests and fuzz targets compare" },
     .{ .path = "src/helper/decoders/events.zig", .reason = "the events a wire reader gives as text, which the readers' tests and fuzz targets compare" },

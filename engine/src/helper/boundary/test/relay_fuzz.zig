@@ -1,9 +1,9 @@
 //! A bounded fuzz of the boundary's loop for a compressed reply
-//! (`guard.Relay`, as `relayReply` runs it) against the real compressors of the four codings it
+//! (`guard.Relay`, which `relayCompressed` runs) against the real compressors of the four codings it
 //! reads, and against what a host can do to their framing.
 //!
-//! Each run makes a reply as Track 5's `guard-fuzz` does (random bytes, text, repeats, a value
-//! put in 0 to 2 times, in `runs` or `whole`), and then, at random:
+//! Each run makes a reply (random bytes, text, repeats, a value put in 0 to 2 times, searched for
+//! in `runs` or `whole`), and then, at random:
 //!
 //! - writes the value escaped (percent, JSON `\/`, `\u00XX`) instead of as it is;
 //! - puts the value where a decoder steps over it: a zstd skippable frame, a gzip file name;
@@ -17,7 +17,7 @@
 //! - `live`: a whole reply with no value passes whole and is not cut;
 //! - `not cut`: a whole reply with a value is cut.
 //!
-//! The test runs 300 replies from a fixed seed, and every check must hold on each.
+//! The test runs 2,000 replies from a fixed seed, and every check must hold on each.
 
 const std = @import("std");
 const proto = @import("../boundary.zig");
@@ -317,7 +317,7 @@ fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs
 }
 
 test "relay fuzz: a compressed reply through the boundary's loop leaks no value and cuts no clean reply" {
-    const tallies = try fuzz(300, 20261202);
+    const tallies = try fuzz(2000, 20261202);
     var with_value: u64 = 0;
     for (tallies) |t| {
         with_value += t.with_value;
