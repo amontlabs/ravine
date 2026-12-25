@@ -6,7 +6,8 @@
 //! ssh is run by its path with its arguments as an array, so no shell of this machine reads
 //! them. It joins the command's words with spaces for the shell of the other machine, so each
 //! word is held here to characters no shell reads as anything but themselves. Whatever the
-//! user's settings say for the host, the session forwards no agent and no port.
+//! user's settings say for the host, the session forwards no agent, no port, no display and no
+//! Kerberos ticket.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -59,6 +60,11 @@ pub const fixed_options = [_][]const u8{
     "PermitLocalCommand=no",
 };
 
+/// The user's display and their Kerberos ticket are not the host's to use either. These follow
+/// `fixed_options`, by which the `ravine` of any build knows a session (`ssh/proxy.zig`). An ssh built
+/// without Kerberos takes `-k` and says nothing, and warns of the option that `-k` stands for.
+const unshared_options = [_][]const u8{ "-x", "-k" };
+
 /// The options of a session that came with OpenSSH 8.7, all three. An older ssh refuses them, and
 /// refuses the user's settings that hold one: with it there is nothing to override. No
 /// `IgnoreUnknown` lets them pass there: it would take the place of the user's own, and an option
@@ -76,7 +82,7 @@ const newer_options = [_][]const u8{
 /// The most words of a command, and the most bytes of the whole command line.
 pub const words_max = 8;
 const text_max = 2048;
-const argv_max = fixed_options.len + newer_options.len + 2 + 1 + words_max + 2;
+const argv_max = fixed_options.len + unshared_options.len + newer_options.len + 2 + 1 + words_max + 2;
 
 pub const SpawnError = error{
     /// The target, or a word of the command, is none a session is run with.
@@ -131,7 +137,7 @@ fn arguments(out: *[argv_max][]const u8, newer: bool, target: []const u8, comman
 /// Writes the options of a session into `out`, and returns how many words they are.
 fn sessionOptions(out: *[argv_max][]const u8, newer: bool, connect_timeout_s: u16, timeout_buf: *[32]u8) error{BadWord}!usize {
     var n: usize = 0;
-    for ([_][]const []const u8{ &fixed_options, if (newer) &newer_options else &.{} }) |options| {
+    for ([_][]const []const u8{ &fixed_options, &unshared_options, if (newer) &newer_options else &.{} }) |options| {
         for (options) |o| {
             out[n] = o;
             n += 1;
@@ -742,6 +748,8 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "ControlMaster=no",
         "-o",
         "PermitLocalCommand=no",
+        "-x",
+        "-k",
         "-o",
         "SessionType=default",
         "-o",
@@ -794,6 +802,7 @@ test "the user's own settings for a host change nothing of what a session needs"
     // What the system's ssh, with these settings of the user, would do with a session's arguments.
     try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n" ++
         "  SessionType none\n  StdinNull yes\n  ForkAfterAuthentication yes\n  PermitLocalCommand yes\n" ++
+        "  ForwardX11 yes\n  GSSAPIDelegateCredentials yes\n" ++
         // One option this ssh does not know, which the user has it pass over: it still does.
         "  IgnoreUnknown NoSuchOption\n  NoSuchOption yes\n");
     var body_buf: [sys.path_max + 64]u8 = undefined;
@@ -802,9 +811,10 @@ test "the user's own settings for a host change nothing of what a session needs"
     const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
     defer said.deinit(testing.allocator);
     try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
-    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n", "\nsessiontype default\n", "\nstdinnull no\n", "\nforkafterauthentication no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n", "\nsessiontype default\n", "\nstdinnull no\n", "\nforkafterauthentication no\n", "\nforwardx11 no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
     try testing.expect(std.mem.indexOf(u8, said.stdout, "\npermitlocalcommand no\n") != null);
-    for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
+    // An ssh built without Kerberos says nothing of its option.
+    for ([_][]const u8{ "\nremotecommand ", "\nlocalforward ", "\ngssapidelegatecredentials yes\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
 }
 
 test "an ssh too old to know an option of a session is not given it, and is asked once" {
@@ -881,7 +891,7 @@ const fake_ssh_preamble =
     "    -G) exit 0 ;;\n" ++
     // Whether it shares a connection: it does with a file of its name and `.shared` beside it.
     "    -O) [ -e \"$0.shared\" ] && exit 0; exit 255 ;;\n" ++
-    "    -T) shift ;;\n" ++
+    "    -T|-x|-k) shift ;;\n" ++
     "    -o) shift 2 ;;\n" ++
     "    *) break ;;\n" ++
     "  esac\n" ++
