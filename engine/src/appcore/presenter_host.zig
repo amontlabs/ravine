@@ -375,6 +375,8 @@ pub const Host = struct {
         return h.untilNext(now);
     }
 
+    /// How long until something is due. Only what a lane then does counts: anything else would stay due, and the
+    /// worker would never wait again.
     fn untilNext(h: *Host, now: Now) error{OutOfMemory}!u31 {
         if (h.engine.?.vtable.waitFd(h.engine.?.ctx) == null) return 0;
         var next: i64 = now.ms + idle_ms;
@@ -383,9 +385,9 @@ pub const Host = struct {
         };
         h.p.mu.lock();
         defer h.p.mu.unlock();
+        if (h.opinionsHeld()) |held| next = @min(next, held.opinions_ms orelse next);
         for (h.records.keys(), h.records.values()) |computer, held| {
             if (h.pollEvery(computer) != null) next = @min(next, held.poll_ms);
-            next = @min(next, held.opinions_ms orelse next);
             // The particles of the last minutes go as time passes, with no line come.
             if (held.counts.next_change_ns <= now.ns) h.countLive(held, now);
             if (held.counts.next_change_ns != stratum.never) next = @min(next, now.ms +| @divFloor(held.counts.next_change_ns -| now.ns, std.time.ns_per_ms) +| 1);
@@ -796,6 +798,7 @@ pub const Host = struct {
     pub const fetch = lanes.fetch;
     pub const reply = lanes.reply;
     pub const pollEvery = lanes.pollEvery;
+    pub const opinionsHeld = lanes.opinionsHeld;
     pub const keeps = damage.keeps;
     pub const damagedAbove = damage.damagedAbove;
     pub const noteDamage = damage.noteDamage;
@@ -832,6 +835,7 @@ pub const Host = struct {
                 if (h.viewed.computer != computer) held.is_stale = true;
             };
         }
+        if (view.poll_fleet) for (h.shown.?.computers.constSlice()) |*c| try h.wantOne(&.{ .checkpoints = .{ .computer = c.id } });
         if (view.poll_fleet and !h.viewed.polls) for (h.records.values()) |held| {
             held.poll_ms = 0;
         };

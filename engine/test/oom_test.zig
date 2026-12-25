@@ -732,6 +732,51 @@ fn presenterOverC(failing: std.mem.Allocator) !void {
     }
 }
 
+/// The fleet read through the C interface, its length first, of a host shown at `state`, where a request waits
+/// for an answer.
+fn fleetOverC(failing: std.mem.Allocator, state: *const core.State) !void {
+    var steady: Steady = .{ .child = failing };
+    const descriptors = openDescriptors();
+    defer std.debug.assert(openDescriptors() == descriptors);
+    ravine.useAllocator(steady.allocator());
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try codeOf(ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p, 0, 0);
+    try ravine.withPresenter(p, state, struct {
+        fn put(of: *const core.State, presenter: *ravine.appcore.presenter.Presenter) anyerror!void {
+            presenter.mu.lock();
+            defer presenter.mu.unlock();
+            const host = presenter.hosts.items[0];
+            host.shown = try presenter.gpa.create(core.projection.Projection);
+            host.shown.?.fill(of);
+            host.epoch = 1;
+        }
+    }.put);
+    const fleet = "{\"kind\":\"fleet\"}";
+    var out: [4096]u8 = undefined;
+    var needed: usize = 0;
+    const code = ravine.ravine_presenter_read(p, fleet, fleet.len, &out, 1, &needed);
+    if (code != @backingInt(ravine.Code.buffer_too_small)) {
+        try codeOf(code);
+        return error.TestUnexpectedResult;
+    }
+    var len: usize = 0;
+    try codeOf(ravine.ravine_presenter_read(p, fleet, fleet.len, &out, out.len, &len));
+    try testing.expectEqual(needed, len);
+    for ([_][]const u8{ "\"waiting_asks\":1}", "\"held_asks\":[{\"computer\":1,\"fingerprint\":\"0707", "\"host\":\"unlisted.example\"" }) |holds| {
+        try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
+    }
+}
+
+test "the fleet read while a request waits for an answer, every allocation failed" {
+    const state = try testing.allocator.create(core.State);
+    defer testing.allocator.destroy(state);
+    core.invariants.fixture(state);
+    try failEach(fleetOverC, .{@as(*const core.State, state)});
+}
+
 /// `statusOf` of a call that answers a code alone.
 fn codeOf(code: i32) !void {
     if (code == @backingInt(ravine.Code.out_of_memory)) return error.OutOfMemory;

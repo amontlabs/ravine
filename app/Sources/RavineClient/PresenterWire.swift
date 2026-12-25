@@ -147,7 +147,8 @@ public struct PresenterView: Hashable, Sendable {
     public var selected: UInt64?
     public var docks: [PresenterAsk]
     public var visiblePanels: [Panel]
-    /// The records of every computer that runs are read on, on every host.
+    /// The records of every computer that runs are read on, and the checkpoints of every computer are read, on
+    /// every host.
     public var pollsFleet: Bool
 
     public init(

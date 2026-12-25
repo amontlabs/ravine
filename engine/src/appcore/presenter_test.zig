@@ -1042,6 +1042,48 @@ test "the engine's own record is browsed as no computer's, and has no opinions" 
     try testing.expectEqual(0, b.s.count("opinions"));
 }
 
+test "a host waits, whatever is due that no view shows any more, and reads on what one shows again" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .running, null);
+    try b.s.addComputer(2, .stopped, null);
+    try b.s.addLineFrom(1, "{\"outside\":\"disk_tap\"}", "file_change", ",\"path\":\"/a\",\"count\":{\"id\":7,\"n\":1}");
+    const looks_at_line = "{\"computer\":1,\"selected\":2,\"docks\":[{\"kind\":\"secrets\"}]}";
+    for ([_][]const u8{
+        "{\"computer\":2}",
+        "{\"computer\":0}",
+        "{\"poll_fleet\":true}",
+        "{\"host\":1,\"computer\":1}",
+        "{}",
+    }) |elsewhere| {
+        errdefer std.debug.print("shown: {s}\n", .{elsewhere});
+        try b.show(looks_at_line);
+        const held = b.h.records.get(1).?;
+        // The matcher gave the line no opinion yet, and what a dock shows is to be read again too.
+        try testing.expect(held.opinions_ms != null);
+        for (b.h.kept.items) |kept| if (kept.ask == .secrets) {
+            kept.again_ms = b.s.ms + 100;
+        };
+        b.s.ms += 600_000;
+        try b.show(elsewhere);
+        // It is due, and nothing reads it.
+        try testing.expect(held.opinions_ms.? <= b.s.ms);
+        const asked = b.s.log.items.len;
+        for (0..5) |_| try testing.expect(b.h.step() > 0);
+        try testing.expectEqual(asked, b.s.log.items.len);
+    }
+    // Once the line is looked at again its opinion is asked for at once, and again when that is due.
+    for ([_]bool{ true, false }) |is_shown| {
+        const before = b.s.count("opinions 1");
+        if (is_shown) try b.show(looks_at_line) else {
+            b.s.ms = b.h.records.get(1).?.opinions_ms.?;
+            try b.settle();
+        }
+        try testing.expect(b.s.count("opinions 1") > before);
+        try testing.expect(b.h.records.get(1).?.opinions_ms.? > b.s.ms);
+    }
+}
+
 test "every line asked for is read, though more are asked for before the first are" {
     const b: Bench = try .open();
     defer b.close();
@@ -1084,6 +1126,115 @@ test "what is read of a computer's checkpoints and of its record's end is read a
     try b.s.setState(1, .stopped);
     try b.settle();
     try testing.expectEqual(heads + 1, b.s.count("read head"));
+}
+
+/// Two engines, that of this Mac and that of a server, followed by one presenter whose steps the test takes.
+const Two = struct {
+    sims: [2]*Sim,
+    p: *Presenter,
+
+    fn open() !Two {
+        const mac: *Sim = try .create();
+        errdefer mac.destroy();
+        const server: *Sim = try .create();
+        errdefer server.destroy();
+        var sims = [_]*Sim{ mac, server };
+        const config = "{\"hosts\":[{},{\"name\":\"devbox\",\"ssh\":{\"target\":\"devbox\"}}]}";
+        return .{ .sims = sims, .p = try .open(gpa, config, .{ .has_workers = false, .clock = .{ .ctx = mac, .read = Sim.now }, .connector = .{ .ctx = &sims, .make = make } }) };
+    }
+
+    /// Only the presenter that opens makes one, while the two are where `open` holds them.
+    fn make(ctx: ?*anyopaque, _: std.mem.Allocator, config: *const presenter_host.Config) error{OutOfMemory}!?presenter_engine.Engine {
+        const sims: *[2]*Sim = @ptrCast(@alignCast(ctx.?));
+        return .{ .ctx = sims[@intFromBool(config.ssh != null)], .vtable = &Sim.vtable };
+    }
+
+    fn close(two: *const Two) void {
+        _ = two.p.close(.detach, 0);
+        for (two.sims) |s| s.destroy();
+    }
+
+    fn settle(two: *const Two) !void {
+        for (two.p.hosts.items) |h| for (0..2_000) |_| {
+            if (h.step() > 0) break;
+        } else return error.NeverSettles;
+    }
+
+    fn show(two: *const Two, text: []const u8) !void {
+        try two.p.show(text);
+        try two.settle();
+    }
+
+    /// Fails unless the checkpoints kept up to date of host `index` are those of `computers`, each read.
+    fn expectWanted(two: *const Two, index: usize, computers: []const u64) !void {
+        const h = two.p.hosts.items[index];
+        errdefer for (h.kept.items) |kept| std.debug.print("host {d}: {t} of {?d}, is_wanted {}\n", .{ index, kept.ask, kept.ask.computer(), kept.is_wanted });
+        var count: usize = 0;
+        for (h.kept.items) |kept| count += @intFromBool(kept.is_wanted and kept.ask == .checkpoints);
+        try testing.expectEqual(computers.len, count);
+        for (computers) |computer| {
+            for (h.kept.items) |kept| {
+                if (kept.is_wanted and kept.ask == .checkpoints and kept.ask.computer() == computer) {
+                    try testing.expectEqualStrings("{\"v\":10,\"rows\":[]}", kept.value);
+                    break;
+                }
+            } else return error.NotWanted;
+        }
+    }
+};
+
+test "a window of every host has the checkpoints of every computer, of a server too, while it shows them" {
+    const two: Two = try .open();
+    defer two.close();
+    const mac, const server = two.sims;
+    try mac.addComputer(1, .stopped, null);
+    try server.addComputer(1, .running, null);
+    try server.addComputer(4, .stopped, null);
+    try two.settle();
+    for (two.sims) |s| try testing.expectEqual(0, s.count("read checkpoints"));
+
+    // What a dock asks is asked of the host shown alone.
+    const overview = "{\"poll_fleet\":true,\"docks\":[{\"kind\":\"receipts\",\"data\":{\"computer\":1}}]}";
+    try two.show(overview);
+    try two.expectWanted(1, &.{ 1, 4 });
+    try two.expectWanted(0, &.{1});
+    try testing.expectEqual(1, mac.count("read checkpoints"));
+    try testing.expectEqual(2, server.count("read checkpoints"));
+    try testing.expectEqual(1, mac.count("read receipts"));
+    try testing.expectEqual(0, server.count("read receipts"));
+
+    // A checkpoint taken there is read, and so are those of a computer that comes; one that goes leaves nothing.
+    server.mu.lock();
+    try server.emit(.{ .computer_checkpoint = .{ .computer = @fromBackingInt(4), .checkpoint = @fromBackingInt(3), .parent = null, .taken = true, .label = null } });
+    server.mu.unlock();
+    try two.settle();
+    try testing.expectEqual(3, server.count("read checkpoints"));
+    try server.addComputer(5, .stopped, null);
+    try two.settle();
+    try two.expectWanted(1, &.{ 1, 4, 5 });
+    server.mu.lock();
+    try server.emit(.{ .computer_dropped = .{ .computer = @fromBackingInt(4) } });
+    server.mu.unlock();
+    try two.settle();
+    try two.expectWanted(1, &.{ 1, 5 });
+    try testing.expectEqual(2, two.p.hosts.items[1].kept.items.len);
+
+    // Shown twice, it is kept once; shown no more, it is read no more.
+    try two.show("{\"poll_fleet\":true,\"computer\":1,\"docks\":[{\"kind\":\"checkpoints\",\"data\":{\"computer\":1}}]}");
+    try two.expectWanted(0, &.{1});
+    try two.show("{\"computer\":1}");
+    try two.expectWanted(0, &.{1});
+    try two.expectWanted(1, &.{});
+    const asked = server.count("read checkpoints");
+    server.mu.lock();
+    try server.emit(.{ .computer_checkpoint = .{ .computer = @fromBackingInt(5), .checkpoint = @fromBackingInt(6), .parent = null, .taken = true, .label = null } });
+    server.mu.unlock();
+    try two.settle();
+    try testing.expectEqual(asked, server.count("read checkpoints"));
+    // What came meanwhile is read once it is shown again.
+    try two.show(overview);
+    try two.expectWanted(1, &.{ 1, 5 });
+    try testing.expectEqual(asked + 1, server.count("read checkpoints"));
 }
 
 test "an operation that began and ended in one go is told whole, and so is each import" {
@@ -1417,6 +1568,25 @@ test "a receipt's rows say how it is cut, or why it is not" {
     try b.expectNotRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":3,\"count\":9}}", "segments");
 }
 
+/// Line `line` of the ask of `computer`.
+fn askLine(computer: u64, line: u8, status: api.AskLineStatus) !api.AskLineRow {
+    return .{
+        .computer = @fromBackingInt(computer),
+        .fingerprint = @splat(line),
+        .line = line,
+        .host = try .init("a.dev"),
+        .port = 443,
+        .method = try .init("GET"),
+        .path = try .init("/x"),
+        .body_sha256 = null,
+        .rule_version = 1,
+        .status = status,
+        .answer = if (status == .answered) .allow_once else null,
+        .copies = 1,
+        .revision = line,
+    };
+}
+
 test "the fleet lists the requests that wait for an answer on each host, and counts each computer's" {
     const b: Bench = try .open();
     defer b.close();
@@ -1426,23 +1596,7 @@ test "the fleet lists the requests that wait for an answer on each host, and cou
     try b.settle();
     try b.expectRead("{\"kind\":\"fleet\"}", "\"held_asks\":[]");
     b.s.mu.lock();
-    for ([_]struct { u64, api.AskLineStatus }{ .{ 1, .held }, .{ 1, .answered }, .{ 1, .held }, .{ 1, .not_answered } }, 1..) |of, line| {
-        try b.s.emit(.{ .ask_line = .{
-            .computer = @fromBackingInt(of[0]),
-            .fingerprint = @splat(@intCast(line)),
-            .line = @intCast(line),
-            .host = try .init("a.dev"),
-            .port = 443,
-            .method = try .init("GET"),
-            .path = try .init("/x"),
-            .body_sha256 = null,
-            .rule_version = 1,
-            .status = of[1],
-            .answer = if (of[1] == .answered) .allow_once else null,
-            .copies = 1,
-            .revision = line,
-        } });
-    }
+    for ([_]api.AskLineStatus{ .held, .answered, .held, .not_answered }, 1..) |status, line| try b.s.emit(.{ .ask_line = try askLine(1, @intCast(line), status) });
     b.s.mu.unlock();
     try b.settle();
     const fleet = try b.read("{\"kind\":\"fleet\"}");
@@ -2139,6 +2293,7 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
         if (i == 4) p.show("{\"computer\":2,\"lens\":\"diff\",\"scope\":{\"from\":1,\"to\":2},\"docks\":[{\"kind\":\"secrets\"}]}") catch |err| if (err != error.OutOfMemory) return err;
         if (i == 200) {
             for ([_]u64{ 1, 2 }) |id| try s.emit(.{ .files_imported = try imported(id, 100 + id) });
+            try s.emit(.{ .ask_line = try askLine(2, 1, .held) });
         }
         if (i > 20 and asked < texts.len and h.isLive()) {
             var id: u64 = 0;
@@ -2168,7 +2323,8 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
         .{ "{\"kind\":\"grain_gaps\",\"data\":{\"computer\":2}}", "\"gap_times\":[]" },
         .{ receiptRows("2", "0", "99"), "\"receipt_status\":\"unknown\"" },
         .{ every_entry, "\"computer_names\":{\"1\":\"c1\",\"2\":\"c2\"}" },
-        .{ "{\"kind\":\"fleet\"}", "\"held_asks\":[]" },
+        .{ "{\"kind\":\"fleet\"}", "\"waiting_asks\":1," },
+        .{ "{\"kind\":\"fleet\"}", "\"held_asks\":[{\"computer\":2,\"fingerprint\":\"0101" },
     }) |case| {
         var len: usize = 0;
         // One read that finds no memory changes nothing: the next one is answered.

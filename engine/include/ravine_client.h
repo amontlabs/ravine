@@ -900,8 +900,9 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  * "docks":[ASK,...],"visible_panels":[{"extension":"...","panel":"..."},...],"poll_fleet":bool}. All it takes
  * is read, and kept up to date while it is shown. Computer 0 is the engine's own record. A scope "from" 0 is
  * from the checkpoint before, and names no diff to read; its receipt is the ASK "receipt" with no "from". The
- * records of computers that are gone are read too when the scope crosses them. FILTER is {"kinds":BITS,
- * "is":"all"|"fact"|"report","search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
+ * records of computers that are gone are read too when the scope crosses them. "poll_fleet" has the records of
+ * the computers that run read on, and the ASK "checkpoints" of every computer kept, on every host. FILTER is
+ * {"kinds":BITS,"is":"all"|"fact"|"report","search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
  * {"kind":K,"data":{"computer":ID}} for "checkpoints", "hosts", "ssh_info" and "record_head", with "from" and
  * "to" for "diff" and "receipt", which has no "from", or null, for the checkpoint before, "since_ns" and
  * "until_ns" for "receipts", "id" for "extension", and "extension" and "panel" for "panel".

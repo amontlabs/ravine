@@ -326,19 +326,31 @@ fn shownComputer(h: *Host) ?u64 {
     return if (h.p.view.host == h.index) h.p.view.computer else null;
 }
 
+/// The record whose lines' opinions are read, and read again once `opinions_ms` passed: the computer shown's,
+/// once it is read. The matcher looks at the lines of computers, so the engine's own has none. With the lock
+/// held.
+pub fn opinionsHeld(h: *const Host) ?*Held {
+    if (h.p.view.host != h.index) return null;
+    const computer = h.p.view.computer orelse return null;
+    if (computer == 0) return null;
+    const held = h.records.get(computer) orelse return null;
+    return if (held.feed.is_read) held else null;
+}
+
 /// Reads the matcher's opinions of the lines of the computer shown.
 fn readOpinions(h: *Host, now: Now) Failure!bool {
     const gpa = h.p.gpa;
     if (h.opinions == null) {
-        const computer = shownComputer(h) orelse return false;
-        // The matcher looks at the lines of computers.
-        if (computer == 0) return false;
-        const held = h.records.get(computer) orelse return false;
+        const held = held: {
+            h.p.mu.lock();
+            defer h.p.mu.unlock();
+            break :held h.opinionsHeld() orelse return false;
+        };
         const is_due = held.opinions_stale or (if (held.opinions_ms) |at| at <= now.ms else false);
-        if (!is_due or !held.feed.is_read) return false;
+        if (!is_due) return false;
         held.opinions_stale = false;
         held.opinions_ms = null;
-        h.opinions = .{ .computer = computer, .r = try .begin(gpa, &held.feed.opinions, .{}) };
+        h.opinions = .{ .computer = held.feed.computer, .r = try .begin(gpa, &held.feed.opinions, .{}) };
     }
     const x = &h.opinions.?;
     const held = h.records.get(x.computer).?;

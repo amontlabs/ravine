@@ -275,7 +275,8 @@ pub const View = struct {
     selected: ?u64 = null,
     docks: []const presenter_ask.Ask = &.{},
     visible_panels: []const struct { extension: api.ExtensionId, panel: api.PanelId } = &.{},
-    /// The records of every computer that runs are read on, on every host.
+    /// The records of every computer that runs are read on, and the checkpoints of every computer are read, on
+    /// every host.
     poll_fleet: bool = false,
 };
 
