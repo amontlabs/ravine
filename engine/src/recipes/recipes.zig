@@ -9,8 +9,8 @@
 //!   and one host, or every line of it that cannot be used;
 //! - `nix`: the flake, the v2 lock, build hosts and build script made from a recipe and its
 //!   resolved facts;
-//! - `resolve`: the resolver seam, untrusted `resolved.json` validation & lock merging, ext4
-//!   file reading, and the isolated-VM resolver;
+//! - `resolve`: a recipe resolved in a computer of its own, untrusted `resolved.json` validation &
+//!   lock merging, and ext4 file reading;
 //! - `checked`: the nixpkgs commits known to be on the branch recipes are built from;
 //! - `store`: the registry of recipes with their v2 locks, and what names a kept disk;
 //! - `builder`: the disk of a recipe built once in a computer of its own, checked, kept, and
@@ -35,7 +35,6 @@ pub const Recipe = toml.Recipe;
 pub const Plan = preflight.Plan;
 pub const Pin = nix.Pin;
 pub const Resolved = nix.Resolved;
-pub const Resolver = resolve.Resolver;
 pub const Registry = store.Registry;
 
 test {

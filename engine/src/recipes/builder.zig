@@ -43,7 +43,6 @@ const machine = @import("machine.zig");
 const c = std.c;
 const sys = io.sys;
 const Sys = sys.Sys;
-const Arch = catalog.Arch;
 
 pub const flake_file = "flake.nix";
 pub const script_file = "build.sh";
@@ -88,13 +87,8 @@ pub const BuildLaunch = struct {
     disk_path: [:0]const u8,
     /// The script to run as root in the build computer, once.
     script: []const u8,
-    /// The same script as a file.
-    script_path: [:0]const u8,
     /// The only hosts the build computer may reach, each one approved in the preflight plan.
     allow_hosts: []const []const u8,
-    arch: Arch,
-    /// The hash the build's marker is named for.
-    content_hash: *const [nix.hash_hex_len]u8,
     cpus: u8,
     mem_mib: u32,
     /// Where what the build computer prints goes.
@@ -585,8 +579,6 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     const tmp = try entryPath(&tmp_buf, cfg, &key, store.disk_tmp_file);
     var log_buf: sys.PathBuf = undefined;
     const log_path = try entryPath(&log_buf, cfg, &key, log_file);
-    var script_buf: sys.PathBuf = undefined;
-    const script_path = try entryPath(&script_buf, cfg, &key, script_file);
 
     // What a stopped build left goes, and so does a disk kept for another base system: with it
     // gone first, no `meta.json` written below ever names a disk it was not written for.
@@ -628,10 +620,7 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     const launch: BuildLaunch = .{
         .disk_path = tmp,
         .script = script,
-        .script_path = script_path,
         .allow_hosts = hosts,
-        .arch = plan.arch,
-        .content_hash = &lock.content_hash,
         .cpus = cfg.build_cpus,
         .mem_mib = cfg.build_mem_mib,
         .log_path = log_path,
