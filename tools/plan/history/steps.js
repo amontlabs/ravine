@@ -173,7 +173,7 @@ export function readVersions(root, refs, { exclude = [] } = {}) {
     if (!commits.length) return [];
     const excluded = [...excludedShas].map((sha) => `^${sha}`);
     const log = git(['log', '--full-history', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H', ...commits, ...excluded, '--', ':(top)plan']).toString('utf8');
-    /** @type {Map<string, string>} the path each wanted object was found at, by its id */
+    /** @type {Map<string, Set<string>>} the paths each wanted object was found at, by its id: two entries' files may have held the same bytes */
     const wanted = new Map();
     const tokens = log.split('\0');
     for (let i = 0; i < tokens.length; i += 1) {
@@ -183,14 +183,14 @@ export function readVersions(root, refs, { exclude = [] } = {}) {
       const path = tokens[(i += 1)];
       if (typeof path !== 'string' || !path.startsWith('plan/') || !/^1006[0-7]{2}$/.test(newMode) || /^0+$/.test(now)) continue;
       const info = entryPath(path.slice(5));
-      if (info && !info.notes && !wanted.has(now)) wanted.set(now, path.slice(5));
+      if (info && !info.notes) wanted.set(now, (wanted.get(now) ?? new Set()).add(path.slice(5)));
     }
     const objects = readObjects(git, [...wanted.keys()]);
     const versions = [];
-    for (const [oid, path] of wanted) {
+    for (const [oid, paths] of wanted) {
       const object = objects.get(oid);
       if (object?.type !== 'blob') return null;
-      versions.push({ path, text: object.text });
+      for (const path of paths) versions.push({ path, text: object.text });
     }
     return versions;
   } catch {
