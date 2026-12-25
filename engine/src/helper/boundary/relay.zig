@@ -1214,6 +1214,10 @@ pub const HandoffListener = struct {
     pub const Serve = *const fn (shared: *Shared, fd: net.Fd, cancel: net.Fd) void;
 
     fn serveHandoff(shared: *Shared, fd: net.Fd, cancel: net.Fd) void {
+        // As much as one read of a host brings then goes to the computer in one write. The network
+        // stack gives its own end this much or more, without which this one would be writable only
+        // once nearly all of it was read.
+        net.sendRoom(fd, read_max);
         serveOr(shared, fd, .handoff, cancel);
     }
 
@@ -8922,6 +8926,39 @@ test "the Unix socket's path is bounded, a live socket and a file are left alone
     try testing.expectError(error.NotASocket, net.listenUnix(path));
     const st = net.statOf(pz) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 4), st.size);
+}
+
+test "what a host sends waits for its computer 64 KiB at a time, more than the 8 a Mac's Unix socket holds" {
+    var host: MockHost = .{ .says = &@as([2 * read_max]u8, @splat('a')) };
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "room");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try handOffAndHold(path, net.Address.loopback(host.port), "example.com");
+    defer net.close(fd);
+    // As the network stack's end.
+    const room: c_int = read_max;
+    try testing.expectEqual(@as(c_int, 0), c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVBUF, &room, @sizeOf(c_int)));
+    try (Peer{ .fd = fd }).write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const buf = try testing.allocator.alloc(u8, 2 * read_max);
+    defer testing.allocator.free(buf);
+    const deadline = net.deadlineIn(5000);
+    var waits: usize = 0;
+    while (waits < read_max / 2) {
+        _ = net.leftMs(deadline) catch break;
+        // Nothing is taken: what is there is what the boundary could write.
+        waits = @intCast(@max(0, c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK)));
+        pauseMs(1);
+    }
+    try testing.expect(waits >= read_max / 2);
 }
 
 test "stopping the listener removes its own socket only, never one put in its place" {

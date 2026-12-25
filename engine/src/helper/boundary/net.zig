@@ -103,6 +103,16 @@ fn prepare(fd: Fd) error{NotNonBlocking}!void {
     try setNonBlocking(fd);
 }
 
+/// Gives the Unix socket `fd` room for `bytes` its reader has not taken yet. A Mac gives it 8 KiB,
+/// whatever its reader asks for, so that each 8 KiB of a large write takes a wait and two calls; Linux
+/// gives it more by itself. A Mac then says it can be written once the reader's own end has room for
+/// more too: a reader that did not ask for as much holds the writer until it took nearly all. One that
+/// keeps its room works all the same.
+pub fn sendRoom(fd: Fd, bytes: c_int) void {
+    if (comptime !builtin.os.tag.isDarwin()) return;
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDBUF, &bytes, @sizeOf(c_int));
+}
+
 pub fn ipv4(a: u8, b: u8, cc: u8, d: u8) u32 {
     return std.mem.nativeToBig(u32, (@as(u32, a) << 24) | (@as(u32, b) << 16) | (@as(u32, cc) << 8) | d);
 }
