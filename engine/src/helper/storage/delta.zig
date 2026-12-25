@@ -137,6 +137,9 @@ pub const Store = struct {
     planted: Planted,
     disk: Handle,
     disk_blocks: u64,
+    /// Whether no guest runs while the store is open (`initStopped`): no change may be submitted to it,
+    /// for the open delta's `copied` is not known.
+    stopped: bool = false,
     open: ?Open = null,
     /// The batch copies go into now, and the last one flushed.
     batch: u64 = 1,
@@ -175,6 +178,17 @@ pub const Store = struct {
     /// fill the chain. A kept checkpoint's delta stays, empty or not: a drop of the next one merges
     /// into it.
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, planted: Planted, known: Known) Error!Store {
+        return openFolder(gpa, s, planted, known, false);
+    }
+
+    /// `init` for a checkpoint, a restore or a fork of a stopped computer. Only a change of a guest's
+    /// asks which blocks the open delta holds, and none comes: its copies, which can be gigabytes, are
+    /// not read back.
+    pub fn initStopped(gpa: std.mem.Allocator, s: StorageIo, planted: Planted, known: Known) Error!Store {
+        return openFolder(gpa, s, planted, known, true);
+    }
+
+    fn openFolder(gpa: std.mem.Allocator, s: StorageIo, planted: Planted, known: Known, stopped: bool) Error!Store {
         const disk = try s.open(chain_mod.disk_name);
         errdefer s.close(disk);
         const disk_len = try s.size(disk);
@@ -187,6 +201,7 @@ pub const Store = struct {
             .planted = planted,
             .disk = disk,
             .disk_blocks = disk_blocks,
+            .stopped = stopped,
             .unflushed = try .open(gpa, s, disk_blocks),
         };
         errdefer store.unflushed.deinit(gpa, s);
@@ -276,7 +291,7 @@ pub const Store = struct {
         errdefer self.s.close(idx);
         var copied = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         errdefer copied.deinit(self.gpa);
-        _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc, null);
+        if (!self.stopped) _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc, null);
         const data_len = try self.s.size(data);
         const idx_len = try self.s.size(idx);
         self.open = .{
@@ -407,6 +422,7 @@ pub const Store = struct {
     /// first block not looked at, and the batch that must be flushed before a change to those
     /// before it lands, or 0.
     fn copyUntilFull(self: *Store, first: u64, last: u64) Error!struct { next: u64, needs: u64 } {
+        std.debug.assert(!self.stopped);
         var needs: u64 = 0;
         var b = first;
         // Each step copies a run of up to `run_max` blocks, or skips a block already copied.
@@ -809,6 +825,60 @@ test "a store reopened after a crash keeps its copies and removes the empty delt
     var nb: [io_mod.name_max]u8 = undefined;
     try testing.expect(!try sim.storage().exists(chain_mod.idx_name(&nb, 1)));
     try testing.expectEqual(State.released, try store.submit(9, .write, 0, block_size));
+}
+
+test "a stopped computer's checkpoint reads nothing of the delta open before it, and leaves both as a guest finds them" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const blocks = 64;
+    try testDisk(&sim, blocks);
+    const s = sim.storage();
+    const reads = &sim.op_calls[@backingInt(io_mod.Op.read)];
+    const image1 = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(image1);
+    // What an open reads of a folder whose open delta holds nothing.
+    const of_none = of_none: {
+        var store = try Store.init(testing.allocator, s, .{}, .{});
+        try store.moment(1);
+        _ = try store.flushDisk();
+        store.deinit();
+        const before = reads.*;
+        store = try Store.initStopped(testing.allocator, s, .{}, .{ .kept = &.{1} });
+        store.deinit();
+        break :of_none reads.* - before;
+    };
+    const new: [block_size]u8 = @splat(0xAB);
+    {
+        var store = try Store.init(testing.allocator, s, .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        for (0..blocks / 2) |b| {
+            _ = try store.submit(b, .write, b * block_size, block_size);
+            try store.flushBatch();
+            try store.land(b, &new);
+        }
+    }
+    const image2 = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(image2);
+    {
+        const before = reads.*;
+        var store = try Store.initStopped(testing.allocator, s, .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        try testing.expectEqual(of_none, reads.* - before);
+        try store.moment(2);
+        try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
+    }
+    var store = try Store.init(testing.allocator, s, .{}, .{ .kept = &.{ 1, 2 } });
+    defer store.deinit();
+    for ([_]u64{ 0, blocks - 1 }) |b| {
+        try testing.expectEqual(State.waiting, try store.submit(b, .write, b * block_size, block_size));
+        try store.flushBatch();
+        try store.land(b, &@as([block_size]u8, @splat(0xCD)));
+    }
+    for ([_][]const u8{ image1, image2 }, 1..) |want, id| {
+        const got = try chain_mod.readImage(testing.allocator, s, id, blocks, false);
+        defer testing.allocator.free(got);
+        try testing.expectEqualSlices(u8, want, got);
+    }
 }
 
 test "a moment never taken leaves no delta that blocks it being made again" {
