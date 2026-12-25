@@ -67,6 +67,7 @@ priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
         return
     }
     if w.presenter_fd >= 0 { sh.fd(w.presenter_fd, .Woken) }
+    if !w.is_ready || (s.deck_open && !w.is_deck_placed) { sh.frame() }
     if s.window_visible || s.deck_open { sh.at("due", w.app.due_ns(), .Due) }
 }
 
@@ -171,7 +172,7 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
     }
     if !goes_on { return false }
     ready(mut r, mut w)
-    ravine.app.after_frame(mut w.app, ui.WindowHost.now_ns())
+    ravine.app.after_frame(mut w.app, w.is_deck_placed, ui.WindowHost.now_ns())
     true
 }
 
@@ -200,6 +201,7 @@ priv fn ready(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs {
     let is_placed = deck != 0 && w.app.s.deck_open && (w.is_deck_placed || ravine.presenter.MacShellApi.configure_deck(deck))
     if is_placed != w.is_deck_placed {
         w.is_deck_placed = is_placed
+        w.app.has_moved = true
         r.wake_now()
     }
     let keys = ravine.presenter.MacShellApi.lens_keys()

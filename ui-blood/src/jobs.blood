@@ -105,12 +105,18 @@ priv struct ServerCheck {
 priv struct ServerDone { outcome: str, detail: Option<str> = .None, remote_ravine_path: Option<str> = .None, kept_data_dir: Option<str> = .None }
 
 /// Asks for the job `op`, whose answer is taken as `what` says once it comes.
-priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose) needs { Outside } {
+priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose) -> bool needs { Outside } {
     let action = ravine.presenter.Action { do: .Local(ravine.presenter.LocalJob { op: op.clone(), args: std.json.encode(args) }) }
     let none: [u8; 0] = []
     match try ravine.presenter.act(action, mut none) {
-        .Ok(id) => app.links.waited.push(Waited { id, what })
-        .Err(error) => say(mut app, refusal(error.code))
+        .Ok(id) => {
+            app.links.waited.push(Waited { id, what })
+            true
+        }
+        .Err(error) => {
+            say(mut app, refusal(error.code))
+            false
+        }
     }
 }
 
@@ -120,9 +126,9 @@ priv fn App.data_args(app: App) -> DataArgs { DataArgs { data_dir: app.data.clon
 /// Asks how the links of this Mac stand, and which servers it knows.
 priv fn ask_mac(mut app: App) needs { Outside } {
     let (data, cli) = (app.data_args(), app.cli_args())
-    ask_job(mut app, "ssh_include_state", data, .SshLink)
-    ask_job(mut app, "cli_link_state", cli, .CliLink)
-    ask_job(mut app, "hosts_read", data, .Servers)
+    let _ = ask_job(mut app, "ssh_include_state", data, .SshLink)
+    let _ = ask_job(mut app, "cli_link_state", cli, .CliLink)
+    let _ = ask_job(mut app, "hosts_read", data, .Servers)
 }
 
 /// What a panel leaves to the window.
@@ -130,42 +136,42 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
     match local {
         .Ssh(is_on) => {
             let data = app.data_args()
-            ask_job(mut app, if is_on { "ssh_include_install" } else { "ssh_include_uninstall" }, data, .SshLink)
+            let _ = ask_job(mut app, if is_on { "ssh_include_install" } else { "ssh_include_uninstall" }, data, .SshLink)
         }
         .Cli(is_on) => {
             let cli = app.cli_args()
-            ask_job(mut app, if is_on { "cli_link_install" } else { "cli_link_remove" }, cli, .CliLink)
+            let _ = ask_job(mut app, if is_on { "cli_link_install" } else { "cli_link_remove" }, cli, .CliLink)
         }
         .CheckServer => {
             let entry = typed_server(app.panel)
-            app.links.adding = .Checking
-            app.links.says = ""
-            app.links.checked = .Some(entry.clone())
-            ask_job(mut app, "server_check", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Check)
+            if ask_job(mut app, "server_check", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Check) {
+                app.links.adding = .Checking
+                app.links.says = ""
+                app.links.checked = .Some(entry)
+            }
         }
         .AddServer => {
             let .Some(entry) = app.links.checked else { return }
             let entry = entry.clone()
-            app.links.adding = .Installing
             if app.links.is_installed {
-                register(mut app, move entry)
+                if register(mut app, move entry) { app.links.adding = .Installing }
                 return
             }
             let args = InstallArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
-            ask_job(mut app, "server_install", args, .Install { entry })
+            if ask_job(mut app, "server_install", args, .Install { entry }) { app.links.adding = .Installing }
         }
         .Update(host) => {
             let .Some(entry) = server_of(app.links, host) else { return }
             let args = InstallArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
             let words = "Updating Ravine on ${entry.name}…"
-            say(mut app, words)
-            ask_job(mut app, "server_update", args, .Update { name: entry.name.clone() })
+            if ask_job(mut app, "server_update", args, .Update { name: entry.name.clone() }) { say(mut app, words) }
         }
         .Uninstall(host) => {
             let .Some(entry) = server_of(app.links, host) else { return }
-            app.links.uninstalling = .Some(host)
-            tell(mut app, .Uninstalling(true))
-            ask_job(mut app, "server_uninstall", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Uninstall { host })
+            if ask_job(mut app, "server_uninstall", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Uninstall { host }) {
+                app.links.uninstalling = .Some(host)
+                tell(mut app, .Uninstalling(true))
+            }
         }
         .Grow(host) => {
             let .Some(entry) = server_of(app.links, host) else { return }
@@ -219,7 +225,7 @@ priv fn grow_command(entry: HostEntry) -> str {
 }
 
 /// Adds a server to the list of this Mac, and follows it once it is there.
-priv fn register(mut app: App, move entry: HostEntry) needs { Outside } {
+priv fn register(mut app: App, move entry: HostEntry) -> bool needs { Outside } {
     let args = EditArgs { data_dir: app.data.clone(), change: HostEdit { change: "add", host: entry.clone() } }
     ask_job(mut app, "hosts_change", args, .Register { entry })
 }
@@ -240,9 +246,9 @@ priv fn forget_server(mut app: App, host: u32) needs { Outside } {
     let .Some(entry) = server_of(app.links, host) else { return }
     app.links.servers.retain { server => server.host != .Some(host) }
     let (name, data) = (entry.name.clone(), app.data.clone())
-    ask_job(mut app, "hosts_change", EditArgs { data_dir: data.clone(), change: HostEdit { change: "remove", host: entry } }, .Forgotten)
+    let _ = ask_job(mut app, "hosts_change", EditArgs { data_dir: data.clone(), change: HostEdit { change: "remove", host: entry } }, .Forgotten)
     let ravine_path = app.cli_args().app_ravine_path.clone()
-    ask_job(mut app, "host_drop_ssh", NameArgs { data_dir: data, host_name: name, ravine_path }, .Forgotten)
+    let _ = ask_job(mut app, "host_drop_ssh", NameArgs { data_dir: data, host_name: name, ravine_path }, .Forgotten)
 }
 
 /// What an action the presenter took is waited for, with its number.
@@ -271,7 +277,10 @@ priv fn finish_jobs(mut app: App) needs { Outside } {
             open_preview(mut app, of, job.id)
             continue
         }
-        let .Some(answer) = got<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: job.id }), mut app.scratch) else { continue }
+        let .Some(answer) = got<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: job.id }), mut app.scratch) else {
+            finish(mut app, move job.what, ravine.presenter.PROTOCOL_VIOLATION, "")
+            continue
+        }
         finish(mut app, move job.what, answer.job.code, answer.result)
     }
 }
@@ -297,13 +306,13 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
             let .Some(done) = answered<ServerDone>(code, result) else { return fail_server(mut app, refusal(code)) }
             if done.outcome != "ok" { return fail_server(mut app, if done.detail is .Some(detail) { detail.clone() } else { "Ravine could not be installed there." }) }
             let next = HostEntry { remote_ravine_path: done.remote_ravine_path.clone(), ..move entry }
-            register(mut app, move next)
+            if !register(mut app, move next) { app.links.adding = .Idle }
         }
         .Register { entry } => {
             let .Some(done) = answered<Edited>(code, result) else { return fail_server(mut app, refusal(code)) }
             if done.error is .Some(why) { return fail_server(mut app, not_registered(why)) }
             let args = NameArgs { data_dir: app.data.clone(), host_name: entry.name.clone(), ravine_path: app.cli_args().app_ravine_path }
-            ask_job(mut app, "host_sync_ssh", args, .Forgotten)
+            let _ = ask_job(mut app, "host_sync_ssh", args, .Forgotten)
             follow_server(mut app, move entry)
             app.links.adding = .Idle
             app.links.says = ""

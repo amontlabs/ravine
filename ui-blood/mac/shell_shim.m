@@ -22,6 +22,7 @@ static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static struct { uint32_t kind; uint64_t arg; } g_events[EVENT_CAP];
 static uint32_t g_first, g_count;
 static int g_wake = -1, g_waited_on = -1;
+static bool g_installed;
 
 static void wake_locked(void) {
     while (g_wake >= 0 && write(g_wake, "\1", 1) < 0 && errno == EINTR) {}
@@ -446,17 +447,23 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
         }
     }
     if (wake_fd >= 0 && next < 0) return 0;
+    if (!g_go) {
+        g_quits = [NSMutableArray new];
+        g_look_names = @[@"system", @"dark", @"light"];
+        if (!build_menus(NSApp.mainMenu)) {
+            if (next >= 0) close(next);
+            return 0;
+        }
+    }
     os_unfair_lock_lock(&g_lock);
     int old = g_wake;
     g_wake = next;
     if (g_count > 0) wake_locked();
     os_unfair_lock_unlock(&g_lock);
     if (old >= 0) close(old);
-    if (g_go) return 1;
+    if (g_installed) return 1;
+    g_installed = true;
 
-    g_quits = [NSMutableArray new];
-    g_look_names = @[@"system", @"dark", @"light"];
-    if (!build_menus(NSApp.mainMenu)) return 0;
     [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
         name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
@@ -631,18 +638,27 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
     if (![plan isKindOfClass:NSDictionary.class]) return 0;
 
     NSData *command = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
-    NSData *errors = [log dataUsingEncoding:NSUTF8StringEncoding], *given = rv_json(environment);
+    id plan_log = plan[@"log_path"];
+    NSData *errors = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    NSData *given = rv_json(environment);
     int32_t pid = 0;
-    RavineStatus started = ravine_launcher_spawn(rv_str(command), rv_str(errors), rv_str(given), &pid);
+    RavineStatus started = ravine_launcher_spawn(
+        rv_str(command), errors ? rv_str(errors) : (RavineStr){ .ptr = NULL, .len = 0 }, rv_str(given), &pid);
     ravine_buf_free(&started.message);
     if (started.code != 0) return 0;
     // It is this process's child for as long as both run, and one that ended is waited for.
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     dispatch_source_t ended = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, queue);
-    dispatch_source_set_event_handler(ended, ^{
-        waitpid(pid, NULL, 0);
-        dispatch_source_cancel(ended);
-    });
-    dispatch_resume(ended);
+    if (ended) {
+        dispatch_source_set_event_handler(ended, ^{
+            waitpid(pid, NULL, 0);
+            dispatch_source_cancel(ended);
+        });
+        dispatch_resume(ended);
+    } else {
+        dispatch_async(queue, ^{
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        });
+    }
     return 1;
 }

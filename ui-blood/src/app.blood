@@ -670,6 +670,7 @@ priv fn settle(mut app: App) needs { Outside } {
         if (try ravine.presenter.show(view)).is_ok() { app.view = move view }
         if opens { read_sides(mut app) }
     }
+    if !app.s.deck_open { app.deck_had_focus = false }
     if app.s.overlay != .Some(.JumpTo) { app.searched = .None } else if app.searched != .Some(app.s.search.clone()) {
         app.searched = .Some(app.s.search.clone())
         app.jump = jump_items(app.s, app.fleet)
@@ -714,12 +715,12 @@ priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi } {
 
 /// After a frame: tells the state where the rows that wait for an answer stand, at `at_ns` on the window's clock, and
 /// the Mac where its own views go and what its menus say. Nothing when nothing moved since the last time.
-pub fn after_frame(mut app: App, at_ns: u64) needs { Outside } {
+pub fn after_frame(mut app: App, is_deck_placed: bool, at_ns: u64) needs { Outside } {
     if !std.mem.replace(mut app.has_moved, false) { return }
     let (strip, deck, card): (Vec<ravine.state.AskRow>, Vec<ravine.state.AskRow>, Vec<ravine.state.AskRow>) = ([], [], [])
     if app.s.window_visible { ravine.chrome.strip_asks(app.s, app.chrome(), mut strip) }
-    if app.s.deck_open { ravine.chrome.deck_asks(app.chrome(), mut deck) }
-    ravine.overview.card_menu_asks(app.s, app.overview_data(), mut card)
+    if app.s.deck_open && is_deck_placed { ravine.chrome.deck_asks(app.chrome(), mut deck) }
+    if app.s.window_visible { ravine.overview.card_menu_asks(app.s, app.overview_data(), mut card) }
     tell(mut app, .Asks { surface: .Strip, rows: move strip, at_ns })
     tell(mut app, .Asks { surface: .Deck, rows: move deck, at_ns })
     tell(mut app, .Asks { surface: .CardMenu, rows: move card, at_ns })
