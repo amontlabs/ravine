@@ -1184,17 +1184,18 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   toggleBtn?.addEventListener('click', () => togglePlay());
 
+  const onStart = (event: MouseEvent) => (event.target as Element).closest('[data-video-ended], [data-video-play]') !== null;
+  // Whether the last single click was beside the picture: on what starts a film, or in the menu of its chapters. Both leave
+  // the page as they are clicked, so the second click of a double click lands on the picture, and is theirs.
+  let clickedBeside = false;
+  const onPicture = (event: MouseEvent) => !onStart(event) && !(clickedBeside && event.detail > 1);
+
   viewport.addEventListener('click', (event) => {
-    const target = event.target as HTMLElement | null;
-    if (target?.closest('[data-video-ended], [data-video-play]')) return;
-    togglePlay();
+    if (onPicture(event)) togglePlay();
   });
 
   viewport.addEventListener('dblclick', (event) => {
-    if (!fsSupported) return;
-    const target = event.target as HTMLElement | null;
-    if (target?.closest('[data-video-ended], [data-video-play]')) return;
-    toggleFullscreen();
+    if (fsSupported && onPicture(event)) toggleFullscreen();
   });
 
   viewport.addEventListener('pointerenter', () => {
@@ -1424,10 +1425,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   stage.addEventListener('pointerdown', (event) => {
     pressed = event.target as Node;
   });
-  stage.addEventListener('click', () => {
+  stage.addEventListener('click', (event) => {
     pressed = null;
+    if (event.detail < 2) clickedBeside = onStart(event) || !viewport.contains(event.target as Node);
   }, true);
   const onWindowBlur = () => {
+    clickedBeside = false;
     focusLeftAt = document.activeElement;
   };
   window.addEventListener('blur', onWindowBlur);
