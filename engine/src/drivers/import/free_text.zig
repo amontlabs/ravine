@@ -167,36 +167,46 @@ const Secret = struct { start: usize, end: usize, more: u16 = 0 };
 
 /// The value given to the name that starts at `i`, when that is a secret's.
 fn secretAt(text: []const u8, i: usize, kind: Kind) ?Secret {
-    if (i > 0 and isNameChar(text[i - 1])) return null;
-    var at = i;
-    while (at < text.len and isNameChar(text[at])) at += 1;
-    if (!isSecretName(text[i..at])) return null;
     switch (kind) {
         .comment => {
-            at = afterBlanks(text, at);
-            if (at >= text.len or (text[at] != '=' and text[at] != ':')) return null;
-            const start = at + 1;
-            // `secret://` is a scheme.
-            if (std.mem.startsWith(u8, text[at..], "://")) return null;
-            at = afterBlanks(text, start);
-            if (at >= text.len) return null;
-            var secret: Secret = .{ .start = start, .end = text.len };
-            at = wordEnd(text, at, " \t");
+            const first = givenInComment(text, i) orelse return null;
+            var secret: Secret = .{ .start = first.start, .end = text.len };
+            var at = first.word_end;
             while (at < text.len) {
-                if (secretAt(text, at, kind)) |next| {
-                    secret.more = 1 +| next.more;
-                    break;
-                }
-                at += 1;
+                if (givenInComment(text, at)) |next| {
+                    secret.more +|= 1;
+                    at = next.word_end;
+                } else at += 1;
             }
             return secret;
         },
         .log => {
+            const at = secretNameEnd(text, i) orelse return null;
             if (at >= text.len or text[at] != '=') return null;
             const end = wordEnd(text, at + 1, " \t&'\"");
             return if (end > at + 1) .{ .start = at + 1, .end = end } else null;
         },
     }
+}
+
+/// Where what a comment gives to the secret's name that starts at `i` begins, right after the `=` or
+/// the `:`, and where its first word ends; null when no such name starts there, or nothing is given.
+fn givenInComment(text: []const u8, i: usize) ?struct { start: usize, word_end: usize } {
+    const at = afterBlanks(text, secretNameEnd(text, i) orelse return null);
+    if (at >= text.len or (text[at] != '=' and text[at] != ':')) return null;
+    // `secret://` is a scheme.
+    if (std.mem.startsWith(u8, text[at..], "://")) return null;
+    const word = afterBlanks(text, at + 1);
+    if (word >= text.len) return null;
+    return .{ .start = at + 1, .word_end = wordEnd(text, word, " \t") };
+}
+
+/// Where the secret's name that starts at `i` ends; null when none starts there.
+fn secretNameEnd(text: []const u8, i: usize) ?usize {
+    if (i > 0 and isNameChar(text[i - 1])) return null;
+    var at = i;
+    while (at < text.len and isNameChar(text[at])) at += 1;
+    return if (isSecretName(text[i..at])) at else null;
 }
 
 fn wordEnd(text: []const u8, from: usize, ends: []const u8) usize {
@@ -254,6 +264,33 @@ test "random text loses what is planted in it, and no text without a secret chan
         try testing.expectEqualStrings(want.items, got.text);
         try testing.expectEqual(removed, got.removed);
     }
+}
+
+test "a comment as long as a config that names a secret in every word is read on a small stack" {
+    const testing = std.testing;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(testing.allocator);
+    try line.appendSlice(testing.allocator, "# ");
+    while (line.items.len < 1024 * 1024) try line.appendSlice(testing.allocator, "pass=1 ");
+    const Run = struct {
+        line: []const u8,
+        got: error{OutOfMemory}!Stripped = error.OutOfMemory,
+        fn run(r: *@This()) void {
+            r.got = stripAll(testing.allocator, r.line, .comment);
+        }
+    };
+    var r: Run = .{ .line = line.items };
+    const thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Run.run, .{&r});
+    thread.join();
+    const got = try r.got;
+    defer testing.allocator.free(got.text);
+    try testing.expectEqualStrings("# pass=", got.text);
+    // As many as the count can say.
+    try testing.expectEqual(std.math.maxInt(u16), got.removed);
+    const few = try stripAll(testing.allocator, "# pass=1 pass=2 token: a b pass=3\n", .comment);
+    defer testing.allocator.free(few.text);
+    try testing.expectEqualStrings("# pass=\n", few.text);
+    try testing.expectEqual(4, few.removed);
 }
 
 test "a branch name starting with sk- stays in a reflog while real sk- keys are stripped" {
