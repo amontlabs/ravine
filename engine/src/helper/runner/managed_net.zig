@@ -574,7 +574,6 @@ pub const EnvServer = struct {
     buf: [env_text_max]u8 = @splat(0),
     len: usize = 0,
     worker: serve.UnixSocketWorker = undefined,
-    served: std.atomic.Value(u64) = .init(0),
 
     pub fn start(s: *EnvServer) serve.StartError!void {
         s.worker = .{ .listener = s.listener };
@@ -602,9 +601,8 @@ pub const EnvServer = struct {
             @memcpy(copy[0..s.len], s.buf[0..s.len]);
             break :blk s.len;
         };
-        if (serve.sendAndWaitClose(fd, copy[0..copy_len], s.send_timeout_ms, wake, stopping)) {
-            _ = s.served.fetchAdd(1, .acq_rel);
-        }
+        // Whether all of it arrived is not kept: nothing here could send it again.
+        _ = serve.sendAndWaitClose(fd, copy[0..copy_len], s.send_timeout_ms, wake, stopping);
     }
 };
 

@@ -343,8 +343,6 @@ pub const Driver = struct {
     issue_fn: *const fn (ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void,
     /// The driver's name, for the engine's status.
     name: []const u8,
-    /// Effects this driver failed because the helper that carries them out does not exist yet.
-    unavailable: ?*const u64 = null,
     /// Gives the driver the engine's sink when the engine starts, and takes it back, with null,
     /// before the engine stops: a driver that answers later never holds a sink that is gone. The
     /// call with null returns only once no call of the driver into the sink is under way, for
@@ -430,23 +428,18 @@ pub fn reachOf(effect: *const core.Effect) Reach {
 /// The driver `ravine-engine` runs with until the helpers land: it completes the effects that
 /// change only the engine's metadata, and fails every other one as `driver_unavailable`.
 pub const LocalDriver = struct {
-    /// Effects failed because no helper exists yet.
-    unavailable: u64 = 0,
     /// Results the sink had no room for.
     dropped: u64 = 0,
 
     pub fn driver(self: *LocalDriver) Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "local", .unavailable = &self.unavailable };
+        return .{ .ctx = self, .issue_fn = issue, .name = "local" };
     }
 
     fn issue(ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void {
         const self: *LocalDriver = @ptrCast(@alignCast(ctx));
         const outcome: core.effects.DriverOutcome = switch (reachOf(&row.effect)) {
             .local => .ok,
-            .helper => blk: {
-                self.unavailable += 1;
-                break :blk .{ .failed = .failed };
-            },
+            .helper => .{ .failed = .failed },
         };
         sink.complete(row, outcome) catch |err| switch (err) {
             error.Full => self.dropped += 1,
@@ -707,7 +700,6 @@ test "the local driver completes metadata and fails what needs a helper" {
     try std.testing.expectEqual(core.effects.DriverOutcome.ok, sink.take().?.driver.outcome);
     try std.testing.expectEqual(core.effects.DriverOutcome{ .failed = .failed }, sink.take().?.driver.outcome);
     try std.testing.expect(sink.take() == null);
-    try std.testing.expectEqual(@as(u64, 1), local.unavailable);
 }
 
 test "that a helper is reached again is never refused, and waits once for each computer the engine holds" {

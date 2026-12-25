@@ -6,7 +6,7 @@
 //!   names, forwarding the one request that is the callback and nothing else.
 //! - `answer`: what the browser is answered then, a page of Ravine's and never the computer's.
 //! - `opener`: opens the link in the browser, only once the port is bound.
-//! - `browser`: the computer's `BROWSER` command, which sends the link to the helper.
+//! - `browser`: the frames that the computer's `BROWSER` command sends the link in.
 //!
 //! `Session.begin` is the owner's yes made into action: read the link, bind its port, open the
 //! browser, in that order, and undo the bind when a later step fails.

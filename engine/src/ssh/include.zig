@@ -196,15 +196,6 @@ fn loadedOf(read: sys.TrustedReadError!?sys.TrustedFile) Error!?Loaded {
     return .{ .text = loaded.bytes, .mode = loaded.info.mode & 0o777 };
 }
 
-/// Where the include line of `include_path` stands in the settings file `config`.
-pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const u8) Error!State {
-    var line_buf: [line_max]u8 = undefined;
-    const line = try lineOf(&line_buf, include_path);
-    const loaded = (try readConfig(gpa, config)) orelse return .absent;
-    defer gpa.free(loaded.text);
-    return stateIn(loaded.text, line);
-}
-
 /// Unified Ravine SSH include status (`ravine.conf` or legacy `config` + `remote.conf`).
 pub const RavineState = struct {
     state: State,
@@ -860,6 +851,15 @@ pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, da
 }
 
 const testing = std.testing;
+
+/// Where the include line of `include_path` stands in the settings file `config`.
+fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const u8) Error!State {
+    var line_buf: [line_max]u8 = undefined;
+    const line = try lineOf(&line_buf, include_path);
+    const loaded = (try readConfig(gpa, config)) orelse return .absent;
+    defer gpa.free(loaded.text);
+    return stateIn(loaded.text, line);
+}
 const effective = @import("effective.zig");
 const testdir = @import("io").testdir;
 

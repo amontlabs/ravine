@@ -23,7 +23,6 @@ test "a link of a real program is read" {
     try testing.expectEqual(@as(u16, 50946), link.port);
     try testing.expectEqualStrings("/callback", link.path());
     try testing.expectEqualStrings("xyz123", link.state());
-    try testing.expect(link.hasState());
     // The query as the browser sends it, decoded: every `%XX` is one byte.
     const at = std.mem.indexOfScalar(u8, base, '?') orelse return error.TestUnexpectedResult;
     var decoded: [512]u8 = undefined;
@@ -214,7 +213,7 @@ test "the state: decoded, optional, bounded" {
     const form = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=a%20b+c%2Bd");
     try testing.expectEqualStrings("a b c+d", form.state());
     const none = try url.parse("https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa");
-    try testing.expect(!none.hasState());
+    try testing.expectEqualStrings("", none.state());
     // An empty state would match any callback: it is refused, bare or with an `=`.
     try expectName("InvalidState", "https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state=");
     try expectName("InvalidState", "https://a.example.com/?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fa&state");

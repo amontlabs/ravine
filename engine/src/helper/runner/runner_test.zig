@@ -2216,16 +2216,6 @@ fn caseAttachTimedOutDetach(slot: usize) !void {
     try run.stop();
 }
 
-/// A server on a socket of `dir`, answering every command ok.
-const Plain = struct {
-    fn command(_: *anyopaque, _: *serve.Conn, _: *const control.Command) control.Reply {
-        return .ok;
-    }
-    fn connect(_: *anyopaque, _: u16) ?sys.Fd {
-        return null;
-    }
-};
-
 fn elapsedMs(since: u64) u64 {
     const now = sys.tryAwakeNs() catch return std.math.maxInt(u64);
     return (now - since) / std.time.ns_per_ms;

@@ -169,11 +169,6 @@ pub fn Body(comptime Sink: type) type {
             try self.map.initVerified(set.of(format), side, .of(framing), sink);
         }
 
-        /// UTF-16 halves found alone in what was read, each read as U+FFFD.
-        pub fn loneHalves(self: *const Self) u32 {
-            return self.map.loneHalves();
-        }
-
         /// Takes the next bytes of the body, decoded.
         pub fn plain(self: *Self, bytes: []const u8) void {
             self.map.plain(bytes);

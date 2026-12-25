@@ -83,8 +83,7 @@ pub const Link = struct {
     path_buf: [path_len_max]u8 = undefined,
     path_len: u16 = 0,
     state_buf: [state_len_max]u8 = undefined,
-    /// 0 when the link has no `state`: a callback is then matched by its path alone, and the ask
-    /// says so.
+    /// 0 when the link has no `state`: a callback is then matched by its path alone.
     state_len: u16 = 0,
 
     pub fn host(self: *const Link) []const u8 {
@@ -97,10 +96,6 @@ pub const Link = struct {
 
     pub fn state(self: *const Link) []const u8 {
         return self.state_buf[0..self.state_len];
-    }
-
-    pub fn hasState(self: *const Link) bool {
-        return self.state_len > 0;
     }
 };
 

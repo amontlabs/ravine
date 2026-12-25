@@ -769,13 +769,6 @@ pub const Reader = struct {
     }
 };
 
-/// The serial a process of the boot has: a 64-bit count, of which records carry 32 bits; past
-/// them a process gets 0, a gap in the chain of creators and never another process's serial
-/// (patch `0002`).
-pub fn serialOf(n: u64) u32 {
-    return if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else 0;
-}
-
 const testing = std.testing;
 
 /// A region with a valid layout: ring 0 of `n0` slots and ring 1 of `n1`.
@@ -1053,13 +1046,6 @@ test "fuzz: any bytes in the rings never stop the reader and never move it past 
         try testing.expect(moved <= budget + pieces_max);
         for (seen.records[0..seen.len]) |r| try testing.expect(r.text.len <= text_max);
     }
-}
-
-test "a process past 2^32 - 1 has no serial, never another's" {
-    try testing.expectEqual(@as(u32, 0), serialOf(0));
-    try testing.expectEqual(@as(u32, 1), serialOf(1));
-    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), serialOf(std.math.maxInt(u32)));
-    try testing.expectEqual(@as(u32, 0), serialOf(@as(u64, std.math.maxInt(u32)) + 1));
 }
 
 test "a budget of one slot is never overspent, and a record in pieces still arrives whole" {

@@ -140,8 +140,6 @@ pub const Config = struct {
     /// Where those two find the user's systemd, as their `XDG_RUNTIME_DIR`
     /// (`systemd.runtimeDir`). Needed with `systemd_scope`.
     runtime_dir: []const u8 = "",
-    /// The name of the managed SSH entries file, under `{data}/ssh/`.
-    ssh_config_name: []const u8 = "config",
     /// The `ravine` program the SSH entries run as their proxy.
     ravine_bin: []const u8 = "/usr/local/bin/ravine",
     /// The user each SSH entry logs in as, in the computer.
@@ -862,10 +860,10 @@ pub const HelperDriver = struct {
         const aside = self.isSetAside(@backingInt(computer));
         const data_dir = std.mem.trimEnd(u8, self.config.data_dir, "/");
         var entries_buf: sys.PathBuf = undefined;
-        const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
+        const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ data_dir, ssh.include.local_conf_name }) catch |err| switch (err) {
             error.NameTooLong => return null,
         };
-        const installed = !aside and self.includesEntries(entries);
+        const installed = !aside and self.includesEntries();
         var ravine_buf: sys.PathBuf = undefined;
         const fallback: [:0]const u8 = blk: {
             const file = if (aside) ssh.include.aside_conf_name else ssh.include.ravine_conf_name;
@@ -899,7 +897,7 @@ pub const HelperDriver = struct {
     /// Whether the user's SSH settings include Ravine's entries (`ravine.conf` or legacy
     /// `ssh/config`) as their first setting, so they apply to every host. Settings that cannot be
     /// read include nothing.
-    fn includesEntries(self: *HelperDriver, entries: []const u8) bool {
+    fn includesEntries(self: *HelperDriver) bool {
         const user = self.config.user_ssh_config orelse return false;
         var buf: sys.PathBuf = undefined;
         const path = sys.pathZ(&buf, "{s}", .{user}) catch |err| switch (err) {
@@ -917,17 +915,7 @@ pub const HelperDriver = struct {
             .first => true,
             .absent, .misplaced => false,
         };
-        if (state_first or local_first) return true;
-        if (!std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
-            const where = ssh.include.state(self.gpa, path, entries) catch |err| switch (err) {
-                else => return false,
-            };
-            return switch (where) {
-                .first => true,
-                .absent, .misplaced => false,
-            };
-        }
-        return false;
+        return state_first or local_first;
     }
 
     /// The place of `watched` that holds computer `id`'s helper; null when none does. The caller
@@ -2249,12 +2237,10 @@ pub const HelperDriver = struct {
         if (is_any_aside or exists(try sys.pathZ(&aside_buf, "{s}/{s}", .{ ssh_dir, ssh.include.aside_conf_name }))) {
             try ssh.config.writeManaged(self.gpa, ssh_dir, ssh.include.aside_conf_name, text, opts, entries[aside_from..], null);
         }
-        if (!taken.unread) try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, opts, entries[0..n], null);
+        if (!taken.unread) try ssh.config.writeManaged(self.gpa, ssh_dir, ssh.include.local_conf_name, text, opts, entries[0..n], null);
         self.keepAside(names, &taken, .written);
         if (is_any_aside) _ = self.ssh_failures.fetchAdd(1, .monotonic);
-        if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
-            try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
-        }
+        try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
     }
 
     /// Marks in `taken` each of `aliases` that is the address of a registered server.

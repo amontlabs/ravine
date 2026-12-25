@@ -81,10 +81,6 @@ const reply_head_ms = 300_000;
 const chunk = 64 * 1024;
 
 const is_darwin = sys.is_darwin;
-const is_linux = switch (@import("builtin").os.tag) {
-    .linux => true,
-    else => false,
-};
 /// What a poll is asked for to hear that a peer ended its writing while bytes of it are unread:
 /// macOS says it as a hang-up, and Linux as `POLLRDHUP`, which Zig's `std` does not name.
 const poll_ended: i16 = if (is_darwin) c.POLL.HUP else 0x2000;
