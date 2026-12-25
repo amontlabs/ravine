@@ -82,15 +82,18 @@ pub const Removals = struct {
         r.more += other.more;
     }
 
-    /// Notes that `len` bytes at `at` were found. Windows that touch or overlap are one removal.
+    /// Notes that `len` bytes at `at` were found. Windows that touch or overlap are one removal,
+    /// until they are longer than its `len` can say: the window past that starts another.
     /// A value in base64 with no `+`, `/`, `-` or `_` in it reads the same in both alphabets:
     /// found as both, it is one removal.
     fn note(r: *Removals, secret: u32, kind: forms.Kind, at: u64, len: u32) void {
         if (r.len > 0) {
             const last = if (r.past) |*p| p else &r.list[r.len - 1];
             if (last.secret == secret and last.kind.isBase64() == kind.isBase64() and at >= last.at and at <= last.at + last.len) {
-                last.len = @intCast(@max(last.at + last.len, at + len) - last.at);
-                return;
+                if (std.math.cast(u32, @max(last.at + last.len, at + len) - last.at)) |run| {
+                    last.len = run;
+                    return;
+                }
             }
         }
         const new: Removal = .{ .secret = secret, .kind = kind, .at = at, .len = len };
@@ -936,6 +939,18 @@ test "a value past the removals listed counts once, whatever its length" {
         try testing.expectEqual(@as(u64, times), removals.count());
         try testing.expect(std.mem.find(u8, text.items, value[0..12]) == null);
     }
+}
+
+test "a run of touching matches too long for one removal goes on as another" {
+    const most = std.math.maxInt(u32);
+    var r: Removals = .{};
+    r.note(0, .raw, 7, most - 1);
+    r.note(0, .raw, 7 + most - 1, 40);
+    r.note(0, .raw, 7 + most - 1 + 40, 40);
+    try testing.expectEqualSlices(Removal, &.{
+        .{ .secret = 0, .kind = .raw, .at = 7, .len = most - 1 },
+        .{ .secret = 0, .kind = .raw, .at = 7 + most - 1, .len = 80 },
+    }, r.slice());
 }
 
 test "a value cut by chunk framing is replaced, and the framing stays where it was" {
