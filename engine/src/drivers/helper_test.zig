@@ -412,8 +412,12 @@ const Fake = struct {
     delay_lifeline_ms: u32 = 0,
     /// How many asks of its status it answers as one that still boots.
     waiting_statuses: u32 = 0,
+    /// The time its computer has booted at, on the awake clock: it boots until then.
+    booted_at_ns: u64 = 0,
     /// It says it stops, and runs on.
     ignores_stop: bool = false,
+    /// How long it holds its lock once it said it stops.
+    delay_stop_ms: u32 = 0,
     /// Where its computer is once it booted, and the disk fault it is paused for, if any.
     phase: control.Phase = .booted,
     fault: []const u8 = "",
@@ -694,6 +698,7 @@ const Fake = struct {
                 std.mem.copyForwards(u8, buf[0 .. len - nl - 1], buf[nl + 1 .. len]);
                 len -= nl + 1;
                 if (ends) {
+                    sys.sleepMs(f.delay_stop_ms);
                     f.goDown();
                     return;
                 }
@@ -783,6 +788,8 @@ const Fake = struct {
     fn where(f: *Fake, fault: []const u8) control.Reply {
         const gen = leasedGeneration(f.data, f.id) orelse return .{ .err = .{ .code = .failed } };
         const phase = phase: {
+            const now = sys.tryAwakeNs() catch 0;
+            if (f.booted_at_ns > now) break :phase .waiting;
             if (f.waiting_statuses == 0) break :phase f.phase;
             f.waiting_statuses -= 1;
             break :phase .waiting;
@@ -5910,6 +5917,81 @@ test "a start asked again while the helper the engine before started still boots
     f.apply_reply = .{ .err = .{ .code = .failed } };
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_500));
+}
+
+test "a start and a stop are done soon after their helper is, however rarely a wait may look" {
+    var b: Bench = undefined;
+    const poll_ms = 10_000;
+    try b.make(.{ .poll_ms = poll_ms });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    // The looks of the wait for its boot, and one at least for its end: one of them asleep for
+    // `poll_ms` is too long.
+    f.waiting_statuses = 3;
+    f.delay_stop_ms = 20;
+    b.computerRow(0).state = .starting;
+    var l = try b.leaseOf(1);
+    l.generation = 1;
+    l.run = true;
+    var dir_buf: sys.PathBuf = undefined;
+    try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+    const asked = try sys.tryAwakeNs();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    // The engine had its lifeline from the helper meanwhile, which takes a wait of its own.
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 0));
+    b.computerRow(0).state = .stopping;
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try testing.expect(try sys.tryAwakeNs() - asked < poll_ms * std.time.ns_per_ms);
+}
+
+test "a wait on a helper that takes long to boot looks less and less often" {
+    var b: Bench = undefined;
+    try b.make(.{ .poll_ms = 50 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    var l = try b.leaseOf(1);
+    l.generation = 1;
+    l.run = true;
+    var dir_buf: sys.PathBuf = undefined;
+    try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+    f.booted_at_ns = try sys.tryAwakeNs() + 400 * std.time.ns_per_ms;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    // At a look each millisecond there would be hundreds; sleeping an eighth of what it waited, about 40.
+    const asked = f.asked(.status);
+    errdefer std.debug.print("asked {d} times\n", .{asked});
+    try testing.expect(asked <= 80);
+}
+
+test "a cut the monitor makes is waited for no longer than it takes, however rarely a wait may look" {
+    var b: Bench = undefined;
+    const poll_ms = 10_000;
+    try b.make(.{ .cmd_timeout_ms = 5_000, .lifeline_retry_ms = 5, .poll_ms = poll_ms });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    // The monitor asks for its lifeline while the narrowing fails: the cut is the monitor's to make.
+    f.refuse_lifelines = 1;
+    f.delay_lifeline_ms = 400;
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    b.driver.driver().setView(b.world.view());
+    try waitSeen(b.sink, &b.seen, isReached);
+    sys.sleepMs(100);
+    const begun = try sys.tryAwakeNs();
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));
+    try testing.expect(try msSince(begun) < poll_ms / 2);
 }
 
 /// The process number a script wrote in `path`; null while it has not written it whole.
