@@ -107,7 +107,10 @@ pub const Files = struct {
 
     /// Answers `request`, `Told` as JSON.
     pub fn of(arena: std.mem.Allocator, request: []const u8) error{ Damaged, OutOfMemory }!Files {
-        const told: Told = try .read(arena, try json.objectOf(arena, request));
+        return ofTold(arena, &try .read(arena, try json.objectOf(arena, request)));
+    }
+
+    pub fn ofTold(arena: std.mem.Allocator, told: *const Told) error{ Damaged, OutOfMemory }!Files {
         var at: ?At = null;
         var gaps: std.ArrayList(u64) = .empty;
         for (told.lines) |*l| {
@@ -125,6 +128,14 @@ pub const Files = struct {
             .gaps = gaps.items,
             .other_counts = others.items,
         };
+    }
+
+    /// Whether what the gap `l` says is missing may be a change of a file: not when it is of a source that
+    /// reports none, by the source it names or by its count.
+    pub fn mayHide(files: *const Files, l: *const Line) bool {
+        if (tap.Which.of(l)) |w| return w == .disk_tap;
+        const count = objectOf(l.object.get("count") orelse return true) catch return true;
+        return std.mem.indexOfScalar(u64, files.other_counts, receipts.intField(count, "id") orelse return true) == null;
     }
 };
 

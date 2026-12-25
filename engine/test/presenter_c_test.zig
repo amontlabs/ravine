@@ -181,6 +181,100 @@ test "a window follows an engine on its socket, asks it for a computer and a sec
     try again.stop(gpa);
 }
 
+/// Puts another letter in the first line of the record of computer 1 on disk: its hash is no longer its own.
+fn damageRecord(data: []const u8, history: []const u8) !void {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/record/h{s}/c1", .{ data, history });
+    const names = try sys.listDir(gpa, dir);
+    defer sys.freeNames(gpa, names);
+    for (names) |name| if (std.mem.endsWith(u8, name, ".ravinerec")) {
+        var file_buf: sys.PathBuf = undefined;
+        const file = try sys.pathZ(&file_buf, "{s}/{s}", .{ dir, name });
+        const bytes = try sys.readFileAlloc(gpa, file, 1 << 22);
+        defer gpa.free(bytes);
+        const at = std.mem.indexOf(u8, bytes, "computer_added") orelse continue;
+        const fd = try sys.open(file, .write_existing);
+        defer sys.close(fd);
+        return sys.pwriteAll(fd, "X", at);
+    };
+    return error.NoLine;
+}
+
+test "a window reads how a receipt is cut, the files since, the names History takes and who waits, and has a record checked" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-presenter-parity");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
+    errdefer r.stop(gpa) catch {};
+    var w: Window = try .open(tmp.path());
+    defer w.deinit();
+    errdefer _ = ravine.ravine_presenter_close(w.p, h.RAVINE_QUIT_DETACH, 0);
+    const fleet = "{\"kind\":\"fleet\"}";
+    _ = try w.waitRead(fleet, "\"phase\":\"live\"");
+    const checkpoint = "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"checkpoints\",\"data\":{\"kind\":\"create\",\"data\":{\"computer\":1,\"label\":null}}}}}";
+    for ([_][]const u8{
+        "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"setup\",\"data\":{\"name\":\"dev\",\"network_mode\":\"limited\"}}}}}",
+        "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"computers\",\"data\":{\"kind\":\"start\",\"data\":{\"computer\":1}}}}}",
+        checkpoint,
+        checkpoint,
+    }) |text| try waitDone(&w, try w.act(text, &.{}));
+    _ = try w.waitRead(fleet, "\"waiting_asks\":0");
+    try testing.expect(std.mem.indexOf(u8, try w.read(fleet), "\"held_asks\":[]") != null);
+
+    // A request of the computer waits for an answer, as its helper says it.
+    var history: [32]u8 = undefined;
+    const helper_gen: u32 = gen: {
+        const got = try std.json.parseFromSlice(std.json.Value, gpa, try w.read("{\"kind\":\"projection\",\"data\":{}}"), .{});
+        defer got.deinit();
+        const state = got.value.object;
+        @memcpy(&history, state.get("history").?.string);
+        break :gen @intCast(state.get("computers").?.array.items[0].object.get("helper_gen").?.integer);
+    };
+    try mock.observe(.{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = helper_gen,
+        .fingerprint = @splat(0xab),
+        .host = try .init("api.example.com"),
+        .port = 0,
+        .method = try .init("GET"),
+        .path = try .init("/v1"),
+        .body_sha256 = null,
+        .rule_version = 1,
+    } });
+    _ = try w.waitRead(fleet, "\"waiting_asks\":1");
+    _ = try w.waitRead(fleet, "\"host\":\"api.example.com\"");
+
+    // What the lines read say of the receipts, of the files since the last and of History.
+    try w.show("{\"computer\":1}");
+    const to_first = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":1,\"count\":5}}";
+    _ = try w.waitRead(to_first, "\"receipt_status\":\"cut\",\"segments\":[{\"computer\":1,\"name\":\"dev\",\"after\":0,\"through\":");
+    const never_taken = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":99,\"count\":5}}";
+    try testing.expect(std.mem.endsWith(u8, try w.read(never_taken), "\"receipt_status\":\"unknown\",\"segments\":[]}"));
+    const since = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}";
+    const nothing = "\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}";
+    try testing.expectEqualStrings("{\"v\":10,\"checkpoint\":2," ++ nothing, try w.waitRead(since, "\"checkpoint\":2,"));
+    try testing.expectEqualStrings("{\"v\":10,\"gap_times\":[]}", try w.read("{\"kind\":\"grain_gaps\",\"data\":{\"computer\":1}}"));
+    const entries = "{\"kind\":\"history_rows\",\"data\":{\"count\":20}}";
+    _ = try w.waitRead(entries, "\"line_seq\":1,\"record_of\":1,\"computer\":1,");
+    _ = try w.waitRead(entries, "\"computer_names\":{\"1\":\"dev\"}");
+
+    // Checked when the window asks, and found damaged once it is.
+    const verify = "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":1}}}";
+    const verify_none = "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":9}}}";
+    var id: u64 = 9;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_presenter_act(w.p, verify_none, verify_none.len, null, 0, &id));
+    try damageRecord(tmp.path(), &history);
+    try testing.expect(std.mem.indexOf(u8, try w.read(fleet), "\"check\"") == null);
+    id = 9;
+    try testing.expectEqual(0, ravine.ravine_presenter_act(w.p, verify, verify.len, null, 0, &id));
+    try testing.expectEqual(0, id);
+    _ = try w.waitRead(fleet, "\"check\":{\"is_unchecked\":false,\"bad_seq\":1,");
+    try testing.expectEqual(0, ravine.ravine_presenter_close(w.p, h.RAVINE_QUIT_DETACH, 5_000));
+    try r.stop(gpa);
+}
+
 test "a window that closes stops the computers and the engine of this Mac when told to" {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);

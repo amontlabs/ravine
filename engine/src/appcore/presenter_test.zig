@@ -53,6 +53,8 @@ const Sim = struct {
     page_lines: usize = 1_000,
     /// The records that are damaged, and the reads that meet it.
     damaged: std.ArrayList(u64) = .empty,
+    /// What the next check of a record is refused with.
+    verify_code: ?api.ErrorCode = null,
     read_errors: std.ArrayList(struct { tag: ask.Ask.Tag, code: api.ErrorCode }) = .empty,
     next_read_error: ?presenter_engine.Error = null,
     is_stopped: bool = false,
@@ -328,6 +330,11 @@ const Sim = struct {
                 .verify => |q| {
                     const id = if (q.computer) |x| raw(x) else 0;
                     s.note("verify {d}", .{id});
+                    if (s.verify_code) |code| {
+                        s.verify_code = null;
+                        s.answer("refused", code);
+                        return .{ .reply = s.reply };
+                    }
                     const is_bad = std.mem.indexOfScalar(u64, s.damaged.items, id) != null;
                     s.answer("record_verify", .{ .ok = !is_bad, .checked_lines = 9, .first_bad_seq = if (is_bad) 4 else null });
                 },
@@ -524,15 +531,16 @@ const Bench = struct {
         unreachable;
     }
 
-    /// As if the log of `computer` held its lines after the first `count` alone.
+    /// As if the log of `computer` let the first `count` lines it holds go.
     fn letGo(b: *const Bench, computer: u64, count: usize) !void {
         const log = &b.h.records.get(computer).?.feed.log;
+        const last = log.entries.list.items[count - 1].at.seq;
         for (log.entries.list.items[0..count]) |*e| {
             log.entries.bytes -= e.raw_len;
             if (e.line.?.row.tells != null) try log.let_go.append(gpa, e.text) else gpa.free(e.text);
         }
         log.entries.list.replaceRangeAssumeCapacity(0, count, &.{});
-        log.facts_left_out = .{ .first = 1, .last = count, .from_ns = 0, .to_ns = @as(i64, @intCast(count)) * second };
+        log.facts_left_out = .{ .first = 1, .last = last, .from_ns = 0, .to_ns = @as(i64, @intCast(last)) * second };
     }
 
     fn show(b: *const Bench, text: []const u8) !void {
@@ -560,6 +568,29 @@ const Bench = struct {
         defer gpa.free(out);
         errdefer std.debug.print("{s}\nlacks {s}\n", .{ out, holds });
         try testing.expect(std.mem.indexOf(u8, out, holds) != null);
+    }
+
+    fn expectNotRead(b: *const Bench, query: []const u8, lacks: []const u8) !void {
+        const out = try b.read(query);
+        defer gpa.free(out);
+        errdefer std.debug.print("{s}\nholds {s}\n", .{ out, lacks });
+        try testing.expect(std.mem.indexOf(u8, out, lacks) == null);
+    }
+
+    /// Fails unless the lines `list` of the answer to `query` are those numbered `seqs`, each a row as
+    /// `record_rows` writes one.
+    fn expectLines(b: *const Bench, query: []const u8, list: []const u8, seqs: []const u64) !void {
+        const out = try b.read(query);
+        defer gpa.free(out);
+        errdefer std.debug.print("{s}\n", .{out});
+        const answer = try std.json.parseFromSlice(std.json.Value, gpa, out, .{});
+        defer answer.deinit();
+        const rows = answer.value.object.get(list).?.array.items;
+        for (rows[0..@min(rows.len, seqs.len)], seqs[0..@min(rows.len, seqs.len)]) |*row, seq| {
+            try testing.expectEqual(@as(i64, @intCast(seq)), row.object.get("seq").?.integer);
+            for ([_][]const u8{ "sub", "row", "raw" }) |name| try testing.expect(row.object.contains(name));
+        }
+        try testing.expectEqual(seqs.len, rows.len);
     }
 };
 
@@ -1139,6 +1170,300 @@ test "damage met by a read is looked for up the forks, computers that are gone a
     try b.settle();
     try testing.expectEqual(2, b.s.count("verify 3\n"));
     try testing.expectEqual(1, b.s.count("verify 2\n"));
+}
+
+fn asksToVerify(comptime computer: []const u8) []const u8 {
+    return "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":" ++ computer ++ "}}}";
+}
+
+test "a record a window asks to have checked is checked once for it, and what comes of it is told" {
+    const b: Bench = try .open();
+    defer b.close();
+    const unreachable_code = @backingInt(api.ErrorCode.engine_unreachable);
+    // There is no connection yet, nor a record to check.
+    try testing.expectEqual(unreachable_code, b.act(asksToVerify("0"))[0]);
+    // 3 was forked from 2, which went before it was seen.
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, null);
+    try b.s.addComputer(3, .stopped, .{ 2, 21 });
+    try b.s.emit(.{ .computer_dropped = .{ .computer = @fromBackingInt(2) } });
+    try b.settle();
+    try testing.expectEqual(0, b.s.count("verify"));
+    for ([_][]const u8{ asksToVerify("0"), asksToVerify("1"), asksToVerify("2"), asksToVerify("1") }) |text| {
+        const code, const id = b.act(text);
+        try testing.expectEqual(0, code);
+        try testing.expectEqual(0, id);
+    }
+    try b.settle();
+    for ([_][]const u8{ "verify 0\n", "verify 1\n", "verify 2\n" }) |once| try testing.expectEqual(1, b.s.count(once));
+    try testing.expectEqual(3, b.s.count("verify"));
+    try b.expectNotRead("{\"kind\":\"fleet\"}", "\"check\"");
+
+    // Asked again, it is checked again, and a check that could not run is told of too.
+    b.s.verify_code = .write_failed;
+    try testing.expectEqual(0, b.act(asksToVerify("1"))[0]);
+    try b.settle();
+    try testing.expectEqual(2, b.s.count("verify 1\n"));
+    try testing.expect((try b.p.meta(0, 1)).is_unchecked);
+    try b.s.damaged.append(b.s.arena(), 1);
+    try testing.expectEqual(0, b.act(asksToVerify("1"))[0]);
+    try b.settle();
+    try testing.expectEqual(4, (try b.p.meta(0, 1)).bad_seq);
+    try b.expectRead("{\"kind\":\"fleet\"}", "\"check\":{\"is_unchecked\":false,\"bad_seq\":4,\"checked_lines\":9");
+
+    // No record of this engine's, and one of the history seen that is no more.
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), b.act(asksToVerify("9"))[0]);
+    try testing.expectEqual(@backingInt(Code.history_changed), b.act("{\"history\":\"00000000000000000000000000000002\"," ++ comptime asksToVerify("1")[1..])[0]);
+    try testing.expectEqual(@backingInt(Code.invalid_argument), b.act("{\"do\":{\"kind\":\"verify_record\"}}")[0]);
+    try b.settle();
+    try testing.expectEqual(5, b.s.count("verify"));
+}
+
+test "a check a window asked for is made on the connection that comes next, and in no other history" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    // The connection goes with the check under way.
+    try testing.expectEqual(0, b.act(asksToVerify("1"))[0]);
+    b.s.next_read_error = error.EngineUnreachable;
+    try b.settle();
+    try testing.expectEqual(2, b.s.connections);
+    try testing.expectEqual(1, b.s.count("verify 1\n"));
+    // The state is read whole on the same one.
+    try testing.expectEqual(0, b.act(asksToVerify("1"))[0]);
+    b.s.resyncs = true;
+    try b.settle();
+    try testing.expectEqual(2, b.s.count("verify 1\n"));
+    b.s.resyncs = true;
+    try b.settle();
+    try testing.expectEqual(2, b.s.count("verify 1\n"));
+
+    try testing.expectEqual(0, b.act(asksToVerify("1"))[0]);
+    b.s.rebuild();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    try testing.expectEqual(2, b.s.count("verify 1\n"));
+}
+
+const every_entry = "{\"kind\":\"history_rows\",\"data\":{\"count\":50}}";
+
+test "an entry of History says which line it is of, and computers that are gone keep their names" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"open\"");
+    // Gone before anything followed them: the engine's own record tells of 5, and of 7 in an earlier history.
+    const added = "\"state\":\"stopped\",\"network_mode\":\"open\",\"parent_computer\":null,\"parent_checkpoint\":null";
+    try b.s.addLineFrom(0, "{\"engine_event\":40,\"history\":\"00000000000000000000000000000001\"}", "computer_added", ",\"computer_id\":5,\"name\":\"gone\"," ++ added);
+    try b.s.addLineFrom(0, "{\"engine_event\":41,\"history\":\"00000000000000000000000000000001\"}", "computer_dropped", ",\"computer_id\":5");
+    try b.s.addLineFrom(0, "{\"engine_event\":2,\"history\":\"000000000000000000000000000000ff\"}", "computer_added", ",\"computer_id\":7,\"name\":\"other\"," ++ added);
+    try b.settle();
+    b.s.mu.lock();
+    try b.s.emit(.{ .network_mode = .{ .computer = @fromBackingInt(1), .mode = .closed } });
+    b.s.mu.unlock();
+    try b.settle();
+    // A line is of the engine's own record, or of a computer's.
+    try b.expectRead(every_entry, "\"time_ns\":1000000000,\"line_seq\":1,\"record_of\":null,\"computer\":5,");
+    try b.expectRead(every_entry, "\"time_ns\":2000000000,\"line_seq\":2,\"record_of\":1,\"computer\":1,");
+    // An event no line read yet holds is of none.
+    try b.expectRead(every_entry, "\"history\":\"00000000000000000000000000000001\",\"computer\":1,\"category\":\"boundary\",\"title\":\"Set the network of c1 to closed\"");
+    // The numbers are those of the history shown: 7 is another computer's there, or none's.
+    try b.expectRead(every_entry, "\"title\":\"Set up other\"");
+    try b.expectRead(every_entry, "\"computer_names\":{\"1\":\"c1\",\"5\":\"gone\"}");
+    // They are all there, whatever is listed.
+    try b.expectRead("{\"kind\":\"history_rows\",\"data\":{\"count\":0}}", "\"computer_names\":{\"1\":\"c1\",\"5\":\"gone\"}");
+    b.s.rebuild();
+    try b.settle();
+    try b.expectRead(every_entry, "\"computer_names\":{}");
+}
+
+const since_one = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}";
+const by_disk = "{\"outside\":\"disk_tap\"}";
+const by_recorder = "{\"outside\":\"recorder\"}";
+
+test "the files since the last checkpoint are those no receipt holds, and a gap counts where it may hide one" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    for ([_][]const u8{ "{\"id\":7,\"source\":" ++ by_disk ++ "}", "{\"id\":8,\"source\":{\"outside\":\"boundary\"}}" }) |opened| {
+        const mark = try std.fmt.allocPrint(b.s.arena(), ",\"mark\":\"count_open\",\"count\":{s},\"process\":70,\"source_version\":2", .{opened});
+        try b.s.addLineFrom(1, by_recorder, "mark", mark);
+    }
+    try b.s.addLineFrom(1, by_disk, "control", ",\"control\":\"checkpoint_moment\",\"since\":0,\"count\":{\"id\":7,\"n\":1}");
+    try b.s.addLineFrom(1, by_disk, "file_change", ",\"path\":\"/a\",\"count\":{\"id\":7,\"n\":2},\"since\":0");
+    try b.settle();
+    // It never was at a checkpoint, so nothing is since one.
+    try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":null,\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}");
+
+    // 6: taken. 7 came after it, of before it. The gap 8 is of before it too: it stands before the mark 9.
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    try b.s.addLineFrom(1, by_disk, "file_change", ",\"path\":\"/late\",\"count\":{\"id\":7,\"n\":3},\"since\":0");
+    try b.s.addLineFrom(1, by_recorder, "gap", ",\"count\":{\"id\":7},\"first\":4,\"missing\":1");
+    try b.s.addLineFrom(1, by_disk, "control", ",\"control\":\"checkpoint_moment\",\"since\":1,\"count\":{\"id\":7,\"n\":5}");
+    try b.s.addLineFrom(1, by_disk, "file_change", ",\"path\":\"/b\",\"count\":{\"id\":7,\"n\":6},\"since\":1");
+    try b.s.addLineFrom(1, by_disk, "file_change", ",\"path\":\"/c\",\"count\":{\"id\":7,\"n\":7},\"since\":1");
+    // What is missing of the network hides no file.
+    try b.s.addLineFrom(1, by_recorder, "gap", ",\"count\":{\"id\":8},\"first\":1,\"missing\":2");
+    b.s.resyncs = true;
+    try b.settle();
+    try b.expectLines(since_one, "file_changes", &.{ 10, 11 });
+    try b.expectLines(since_one, "file_gaps", &.{8});
+    try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":10,\"sub\":0,\"row\":{\"seq\":10,");
+    try b.expectRead(since_one, "\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}");
+
+    // 13: the disk says that it lost some; 14 names no number, and 15 no version read.
+    try b.s.addLineFrom(1, by_disk, "disk_gap", ",\"since\":1,\"count\":{\"id\":7,\"n\":8}");
+    const lines = b.s.records.getPtr(1).?;
+    try lines.append(b.s.arena(), "{\"v\":3,\"seq\":14,\"seq\":14}");
+    try lines.append(b.s.arena(), "{\"v\":3,\"seq\":15}");
+    b.s.resyncs = true;
+    try b.settle();
+    try b.expectLines(since_one, "file_gaps", &.{ 8, 13 });
+    try b.expectRead(since_one, "\"file_gap_count\":1,\"unreadable_count\":2,\"is_cut\":false}");
+
+    // Lines let go of before the checkpoint take nothing from what is since it, and later ones may.
+    try b.letGo(1, 5);
+    try b.expectLines(since_one, "file_changes", &.{ 10, 11 });
+    try b.expectRead(since_one, "\"is_cut\":false}");
+    try b.letGo(1, 5);
+    try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":11,");
+    try b.expectRead(since_one, "\"is_cut\":true}");
+    var len: usize = 0;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), b.p.read("{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":4}}", &.{}, &len));
+}
+
+test "a fork's files are since the checkpoint it was forked at until it is at one of its own" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, .{ 1, 11 });
+    try b.s.addLineFrom(2, by_disk, "file_change", ",\"path\":\"/a\"");
+    try b.settle();
+    const since = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":2}}";
+    try b.expectRead(since, "\"checkpoint\":11,");
+    try b.expectLines(since, "file_changes", &.{2});
+    try b.s.addLine(2, "computer_checkpoint", ",\"checkpoint\":21,\"parent\":11,\"taken\":true");
+    try b.s.addLine(2, "computer_checkpoint", ",\"checkpoint\":11,\"parent\":21,\"taken\":false");
+    try b.s.addLineFrom(2, by_disk, "file_change", ",\"path\":\"/b\"");
+    b.s.resyncs = true;
+    try b.settle();
+    // It went back to that one.
+    try b.expectRead(since, "\"checkpoint\":11,");
+    try b.expectLines(since, "file_changes", &.{5});
+}
+
+test "the times of a record's gaps are read whole" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+    const gaps = "{\"kind\":\"grain_gaps\",\"data\":{\"computer\":1}}";
+    try b.expectRead(gaps, "{\"v\":10,\"gap_times\":[]}");
+    for (0..2) |_| try b.s.addLineFrom(1, by_recorder, "gap", ",\"first\":3,\"missing\":2");
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"open\"");
+    try b.s.addLineFrom(1, by_disk, "disk_gap", "");
+    b.s.resyncs = true;
+    try b.settle();
+    try b.expectRead(gaps, "{\"v\":10,\"gap_times\":[2000000000,3000000000,5000000000]}");
+    // Those of lines let go of too.
+    try b.letGo(1, 3);
+    try b.expectRead(gaps, "[2000000000,3000000000,5000000000]");
+    var len: usize = 0;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), b.p.read("{\"kind\":\"grain_gaps\",\"data\":{\"computer\":4}}", &.{}, &len));
+    try testing.expectEqual(@backingInt(Code.invalid_argument), b.p.read("{\"kind\":\"grain_gaps\",\"data\":{\"host\":1,\"computer\":1}}", &.{}, &len));
+}
+
+fn receiptRows(comptime computer: []const u8, comptime from: []const u8, comptime to: []const u8) []const u8 {
+    return "{\"kind\":\"record_rows\",\"data\":{\"computer\":" ++ computer ++ ",\"from\":" ++ from ++ ",\"to\":" ++ to ++ ",\"count\":9}}";
+}
+
+test "a receipt's rows say how it is cut, or why it is not" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"open\"");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":11,\"parent\":1,\"taken\":true");
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":12,\"parent\":11,\"taken\":true");
+    // 2 went before it was seen: its own record names it.
+    const named = ",\"computer_id\":2,\"name\":\"above\",\"state\":\"stopped\",\"network_mode\":\"open\",\"parent_computer\":1,\"parent_checkpoint\":11";
+    try b.s.addLineFrom(2, "{\"engine_event\":9,\"history\":\"00000000000000000000000000000001\"}", "computer_added", named);
+    try b.s.addLine(2, "computer_checkpoint", ",\"checkpoint\":21,\"parent\":11,\"taken\":true");
+    try b.s.addComputer(3, .stopped, .{ 2, 21 });
+    try b.s.addLine(3, "computer_checkpoint", ",\"checkpoint\":31,\"parent\":21,\"taken\":true");
+    try b.settle();
+
+    const across = receiptRows("3", "1", "31");
+    try b.expectRead(across, "{\"v\":10,\"rows\":[],\"has_more\":false,");
+    try b.expectRead(across, "\"receipt_status\":\"needs_record\",\"needs_computer\":2,\"segments\":[]}");
+    try b.show("{\"computer\":3,\"scope\":{\"from\":1,\"to\":31}}");
+    const last = "{\"computer\":3,\"name\":\"c3\",\"after\":0,\"through\":2,\"is_cut\":false,\"forked_at\":21}]}";
+    const above = "{\"computer\":2,\"name\":\"above\",\"after\":0,\"through\":2,\"is_cut\":false,\"forked_at\":11},";
+    try b.expectRead(across, "\"receipt_status\":\"cut\",\"segments\":[{\"computer\":1,\"name\":\"c1\",\"after\":2,\"through\":4,\"is_cut\":false,\"forked_at\":null}," ++ above ++ last);
+    try b.expectNotRead(across, "needs_computer");
+    // Lines let go of may be of the stretch they lie in, and of no other.
+    try b.letGo(1, 2);
+    try b.expectRead(across, "\"segments\":[{\"computer\":1,\"name\":\"c1\",\"after\":2,\"through\":4,\"is_cut\":false,\"forked_at\":null}," ++ above ++ last);
+    try b.letGo(1, 1);
+    try b.expectRead(across, "\"through\":4,\"is_cut\":true,\"forked_at\":null}," ++ above ++ last);
+
+    // From a checkpoint taken above once the fork was made, and to one no line held names.
+    try b.expectRead(receiptRows("3", "12", "31"), "\"receipt_status\":\"not_on_the_way\",\"segments\":[]}");
+    try b.expectRead(receiptRows("3", "0", "99"), "{\"v\":10,\"rows\":[],\"has_more\":false,");
+    try b.expectRead(receiptRows("3", "0", "99"), "\"receipt_status\":\"unknown\",\"segments\":[]}");
+    // The record as it goes on is no receipt.
+    try b.expectNotRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":3,\"count\":9}}", "receipt_status");
+    try b.expectNotRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":3,\"count\":9}}", "segments");
+}
+
+test "the fleet lists the requests that wait for an answer on each host, and counts each computer's" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.expectNotRead("{\"kind\":\"fleet\"}", "held_asks");
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, null);
+    try b.settle();
+    try b.expectRead("{\"kind\":\"fleet\"}", "\"held_asks\":[]");
+    b.s.mu.lock();
+    for ([_]struct { u64, api.AskLineStatus }{ .{ 1, .held }, .{ 1, .answered }, .{ 1, .held }, .{ 1, .not_answered } }, 1..) |of, line| {
+        try b.s.emit(.{ .ask_line = .{
+            .computer = @fromBackingInt(of[0]),
+            .fingerprint = @splat(@intCast(line)),
+            .line = @intCast(line),
+            .host = try .init("a.dev"),
+            .port = 443,
+            .method = try .init("GET"),
+            .path = try .init("/x"),
+            .body_sha256 = null,
+            .rule_version = 1,
+            .status = of[1],
+            .answer = if (of[1] == .answered) .allow_once else null,
+            .copies = 1,
+            .revision = line,
+        } });
+    }
+    b.s.mu.unlock();
+    try b.settle();
+    const fleet = try b.read("{\"kind\":\"fleet\"}");
+    defer gpa.free(fleet);
+    const projection = try b.read("{\"kind\":\"projection\",\"data\":{}}");
+    defer gpa.free(projection);
+    const said = try std.json.parseFromSlice(std.json.Value, gpa, fleet, .{});
+    defer said.deinit();
+    const host = said.value.object.get("hosts").?.array.items[0].object;
+    const held = host.get("held_asks").?.array.items;
+    try testing.expectEqual(2, held.len);
+    for (held, [_]i64{ 1, 3 }) |*row, line| {
+        try testing.expectEqual(line, row.object.get("line").?.integer);
+        // As the state itself lists it.
+        const text = try std.json.Stringify.valueAlloc(gpa, row.*, .{});
+        defer gpa.free(text);
+        try testing.expect(std.mem.indexOf(u8, projection, text) != null);
+    }
+    for (host.get("computers").?.array.items, [_]i64{ 2, 0 }) |*computer, count| {
+        try testing.expectEqual(count, computer.object.get("waiting_asks").?.integer);
+    }
 }
 
 const key_of_port = "\"do\":{\"kind\":\"preview_key\",\"data\":{\"port\":3}}}";
@@ -1806,6 +2131,7 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
         "{\"do\":{\"kind\":\"sequence\",\"data\":[" ++ start_one ++ "," ++ set_open ++ "]}}",
         "{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"secrets\",\"data\":{\"kind\":\"add\",\"data\":{\"name\":\"KEY\",\"allowed_hosts\":[]}}}}}",
         "{\"do\":{\"kind\":\"preview_key\",\"data\":{\"port\":3}}}",
+        asksToVerify("2"),
     };
     var asked: usize = 0;
     for (0..400) |i| {
@@ -1835,6 +2161,22 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
     try testing.expect(h.history.rows.len > 0);
     for (p.jobs.items) |job| try testing.expect(job.state == .ended);
     try testing.expect(!h.is_calling);
+    try testing.expectEqual(0, h.checks_asked.items.len);
+    var out: [16 << 10]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":2}}", "\"checkpoint\":11,\"file_changes\":[" },
+        .{ "{\"kind\":\"grain_gaps\",\"data\":{\"computer\":2}}", "\"gap_times\":[]" },
+        .{ receiptRows("2", "0", "99"), "\"receipt_status\":\"unknown\"" },
+        .{ every_entry, "\"computer_names\":{\"1\":\"c1\",\"2\":\"c2\"}" },
+        .{ "{\"kind\":\"fleet\"}", "\"held_asks\":[]" },
+    }) |case| {
+        var len: usize = 0;
+        // One read that finds no memory changes nothing: the next one is answered.
+        const code = p.read(case[0], &out, &len);
+        if (code == @backingInt(Code.out_of_memory)) try testing.expectEqual(0, p.read(case[0], &out, &len)) else try testing.expectEqual(0, code);
+        errdefer std.debug.print("{s}\nlacks {s}\n", .{ out[0..len], case[1] });
+        try testing.expect(std.mem.indexOf(u8, out[0..len], case[1]) != null);
+    }
 }
 
 test "whatever allocation fails, a presenter goes on, and ends with all of it" {

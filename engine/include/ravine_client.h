@@ -930,12 +930,20 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *     _remove, server_check, _install, _update and _uninstall, recipes_list and base_image_status;
  *   "follow_host" and HOST, whose number is in out_id; "unfollow_host", which lets go of all that was read of
  *     it; "read_older" and {"lines":N}, so many more of the record shown; "read_again"; "reconnect";
- *     "dismiss_import" and {"computer":ID}.
+ *     "dismiss_import" and {"computer":ID};
+ *   "verify_record" and {"computer":ID}, 0 for the engine's own: has the whole record of a computer followed
+ *     checked on the engine's disk, one gone too. It has no number: out_id is 0. Asked twice before it began, it
+ *     is made once, and one that the connection cut is made on the next. The "check" of the computer in "fleet",
+ *     and ravine_presenter_feed_meta, say what it found wrong or that it could not run, and lose what they said
+ *     once a check finds the record whole. A "history" that is no more is RAVINE_HISTORY_CHANGED, and a computer
+ *     that is none of this engine's RAVINE_UNKNOWN_COMPUTER.
  *
  * ravine_presenter_read: writes the answer to query, JSON, into the out_cap bytes at out, and its length in
  * out_len. RAVINE_BUFFER_TOO_SMALL says that it is longer, and out_len how long: nothing is taken of a job.
  * query is {"kind":K,"data":{"host":N,...}}, where K is
- *   "fleet": each host, its connection, its computers and what is wrong with their records;
+ *   "fleet": each host, its connection, its computers and what is wrong with their records. A computer has
+ *     "waiting_asks":N, its requests that wait for an answer, and a host whose state was read has "held_asks",
+ *     those of all its computers, as "ask_lines" of the state writes each;
  *   "projection": the state, as ravine_engine_snapshot gives it;
  *   "actions": what is under way and how the last ones ended, with sequences, imports and jobs;
  *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first.
@@ -943,10 +951,30 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *     of a version not read, "text" and "text_more", its start as it can be shown and the bytes after it, and
  *     "spoken" and "spoken_more", the same read aloud. One with no number has the "seq" of the line before it
  *     and "sub" from 1. The lines and what "disk" says are of the disk only where the window shows this record
- *     or receipt with this FILTER; for another, "disk" says that nothing was read;
+ *     or receipt with this FILTER; for another, "disk" says that nothing was read.
+ *     With a "to", it is the receipt to that checkpoint, and has "receipt_status": "cut"; "needs_record", when
+ *     the record of "needs_computer" is to be read first, as it is once the window shows the receipt; "unknown",
+ *     when the lines held do not say where to cut; or "not_on_the_way", when the computer never was at "from" on
+ *     its way to "to". Only one that is "cut" has lines and "segments", oldest first: {"computer":ID,"name":"...",
+ *     "after":SEQ,"through":SEQ,"is_cut":bool,"forked_at":CP|null}, the lines of a computer's record after one
+ *     and up to another, whether lines let go of may be among them, and the checkpoint it was forked at. A
+ *     "from" with no "to" is RAVINE_UNKNOWN_RECEIPT;
+ *   "since_checkpoint", {"computer":ID}: what the lines held say of the computer's files since the checkpoint its
+ *     disk was last at, taken or gone back to, or the one it was forked at: {"v":10,"checkpoint":CP|null,
+ *     "file_changes":[ROW,...],"file_gaps":[ROW,...],"file_gap_count":N,"unreadable_count":N,"is_cut":bool}. ROW
+ *     is as "record_rows" writes a line, and both lists are oldest first. "file_gaps" are all the lines that say
+ *     changes of files are missing, whenever; the rest is since the checkpoint: the gaps that may hide a change,
+ *     the lines that cannot be read, and whether lines let go of may be of it. With no "checkpoint", nothing is
+ *     said but "file_gaps". Lines that do not read as they must are RAVINE_UNKNOWN_RECEIPT;
+ *   "grain_gaps", {"computer":ID}: {"v":10,"gap_times":[NS,...]}, when the gaps of the record were, the last 4096
+ *     read at most, in nanoseconds since 1970 and in the order read, those of lines let go of among them;
  *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, written so, and the matcher's opinion of it;
  *   "history_rows", {"first":N,"count":N,"computers":[ID,...],"categories":["checkpoint"|"fork"|"restore"|
- *     "boundary"|"lifecycle",...],"search":"..."}: each with the CALL that takes it back, if one does;
+ *     "boundary"|"lifecycle",...],"search":"..."}: each with the CALL that takes it back, if one does. One whose
+ *     line was read has "time_ns", "line_seq", the line's number, and "record_of", the computer whose record it is
+ *     of, null for the engine's own. "computer_names" is {"<ID>":"<name>",...}, the name of every computer of the
+ *     history shown that the state or a line read names, whatever is listed: the numbers of an earlier history
+ *     are other computers', which its entries name themselves;
  *   "diff", {"computer":ID,"from":CP,"to":CP}; "network", {"computer":ID}; "traffic"; and "aux", {"ask":ASK}:
  *     what the engine answered last to what the window shows;
  *   "job_result", {"id":N}: a job, which is forgotten once it ended and was read.

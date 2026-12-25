@@ -232,6 +232,10 @@ pub const Entry = struct {
         if (e.item.line) |line| {
             try jw.objectField("time_ns");
             try jw.write(line.time_ns);
+            try jw.objectField("line_seq");
+            try jw.write(line.seq);
+            try jw.objectField("record_of");
+            try jw.write(line.scope);
         }
         try jw.objectField("computer");
         try jw.write(e.computer);
@@ -262,9 +266,16 @@ pub const Told = struct {
     server: ?[]const u8 = null,
 };
 
-/// The entries of `told`, newest first: those of the history shown in the engine's order, then what the
-/// records hold of earlier ones, by time.
-pub fn build(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}![]const Entry {
+pub const Built = struct {
+    /// Newest first: those of the history shown in the engine's order, then what the records hold of earlier
+    /// ones, by time.
+    entries: []const Entry,
+    /// The name of every computer of the history shown that `Told.names` or an event names. An earlier history
+    /// gives the same numbers to other computers, so its names are in its entries alone.
+    names: std.AutoHashMapUnmanaged(u64, []const u8),
+};
+
+pub fn build(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}!Built {
     var seen: std.AutoHashMapUnmanaged(Item.Key, void) = .empty;
     var mine: std.ArrayList(*const Item) = .empty;
     // The history of each earlier one is walked on its own, those of no named history as one.
@@ -305,7 +316,7 @@ pub fn build(arena: std.mem.Allocator, told: *const Told) error{OutOfMemory}![]c
         if (try walk.entry(item)) |e| try entries.append(arena, e);
     }
     std.mem.reverse(Entry, entries.items);
-    return entries.items;
+    return .{ .entries = entries.items, .names = walk.names };
 }
 
 /// Whether `told` lacks an event that the state shown surely had: of a secret held, or of a computer gone

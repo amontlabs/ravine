@@ -50,8 +50,9 @@ pub const Phase = enum { disconnected, connecting, live, resyncing };
 /// Why a connection takes the place of one that worked.
 pub const Reason = enum { none, reconnected, outcome_unknown, history_changed, session_evicted };
 
-/// A check of a record, made when a read meets damage and never asked for: the record a read crosses into
-/// may be that of a computer above, so a check that finds nothing goes up the forks.
+/// A check of a record, made when a read meets damage or a window asks for it. The record a read crosses into
+/// may be that of a computer above, so a check that a read gave cause to and that finds nothing goes up the
+/// forks.
 const Probe = struct {
     is_asked: bool = false,
     /// On this connection: it was made, it was made to find the line of known damage, and it found none.
@@ -127,6 +128,8 @@ pub const Failed = struct { op: u64, kind: ?api.OperationKind, computer: ?u64, c
 pub const History = struct {
     memory: std.heap.ArenaAllocator.State = .init,
     rows: []const Row = &.{},
+    /// The names of `history.Built`, an object with a member for each computer.
+    names: []const u8 = "{}",
     /// It may miss events.
     is_partial: bool = true,
 
@@ -155,6 +158,8 @@ pub const Host = struct {
     is_hurried: bool = false,
     older_lines: u32 = 0,
     reads_again: bool = false,
+    /// The records a window asked to have checked, until the worker takes them up.
+    checks_asked: std.ArrayList(u64) = .empty,
     delay_ms: u32 = retry_first_ms,
     /// The state shown, and the memory of the next.
     shown: ?*Projection = null,
@@ -265,6 +270,7 @@ pub const Host = struct {
         for (h.imports.items) |*i| i.deinit(gpa);
         h.imports.deinit(gpa);
         h.failed.deinit(gpa);
+        h.checks_asked.deinit(gpa);
         for (h.live.items) |*item| item.deinit(gpa);
         h.live.deinit(gpa);
         h.freeBuffers();
@@ -668,6 +674,7 @@ pub const Host = struct {
         for (h.imports.items) |*i| i.deinit(gpa);
         h.imports.clearRetainingCapacity();
         h.failed.clearRetainingCapacity();
+        h.checks_asked.clearRetainingCapacity();
         for (h.live.items) |*item| item.deinit(gpa);
         h.live.clearRetainingCapacity();
         h.skipped_to = 0;
@@ -793,6 +800,7 @@ pub const Host = struct {
     pub const damagedAbove = damage.damagedAbove;
     pub const noteDamage = damage.noteDamage;
     pub const walkAbove = damage.walkAbove;
+    pub const askCheck = damage.askCheck;
 
     // -------------------------------------------------------------------------------------------
     // The view and History
@@ -848,17 +856,18 @@ pub const Host = struct {
     fn boundsOf(h: *Host, computer: u64, from: u64, to: u64) error{OutOfMemory}!?[2]u64 {
         var memory: std.heap.ArenaAllocator = .init(h.p.gpa);
         defer memory.deinit();
-        var lacked: ?u64 = null;
-        const cuts = h.p.cut(memory.allocator(), &.{ .host = h.index, .computer = computer, .from = from, .to = to, .lacked = &lacked }) catch |err| switch (err) {
+        const said = h.p.wayOf(memory.allocator(), &.{ .host = h.index, .computer = computer, .from = from, .to = to }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownComputer, error.UnknownReceipt => {
-                if (lacked) |above| if (h.keeps(above)) {
-                    _ = try h.hold(above);
-                };
-                return null;
-            },
+            error.UnknownComputer => return null,
         };
-        return record_log.boundsOf(cuts, computer);
+        switch (said) {
+            .cut => |cuts| return record_log.boundsOf(cuts, computer),
+            .needs_record => |above| if (h.keeps(above)) {
+                _ = try h.hold(above);
+            },
+            .unknown, .not_on_the_way => {},
+        }
+        return null;
     }
 
     fn want(h: *Host, view: *const presenter.View) error{OutOfMemory}!void {
@@ -919,7 +928,8 @@ pub const Host = struct {
         var names = h.names.keyIterator();
         if (own_is_whole) while (names.next()) |computer| try whole.append(arena, computer.*);
         const told: history.Told = .{ .records = items, .live = h.live.items, .shown = p, .names = h.names, .whole = whole.items, .server = h.config.name };
-        const entries = try history.build(arena, &told);
+        const built = try history.build(arena, &told);
+        const entries = built.entries;
         if (try history.lacksEvents(arena, &told)) is_partial = true;
         const rows = try memory.allocator().alloc(History.Row, entries.len);
         for (rows, entries) |*to, *entry| {
@@ -930,12 +940,36 @@ pub const Host = struct {
                 .text = std.json.Stringify.valueAlloc(memory.allocator(), entry, .{}) catch return error.OutOfMemory,
             };
         }
+        const names_text = try namesText(arena, memory.allocator(), &built.names);
         h.is_history_stale = false;
         h.p.mu.lock();
         defer h.p.mu.unlock();
         h.history.memory.promote(gpa).deinit();
-        h.history = .{ .memory = memory.state, .rows = rows, .is_partial = is_partial };
+        h.history = .{ .memory = memory.state, .rows = rows, .names = names_text, .is_partial = is_partial };
         h.p.bump(.history);
         return true;
+    }
+
+    /// `names` as JSON in memory of `out`, by the computers' numbers.
+    fn namesText(arena: std.mem.Allocator, out: std.mem.Allocator, names: *const std.AutoHashMapUnmanaged(u64, []const u8)) error{OutOfMemory}![]const u8 {
+        const computers = try arena.alloc(u64, names.count());
+        var it = names.keyIterator();
+        for (computers) |*computer| computer.* = it.next().?.*;
+        std.mem.sort(u64, computers, {}, std.sort.asc(u64));
+        var text: std.Io.Writer.Allocating = .init(out);
+        var jw: io.json.Stringify = .{ .writer = &text.writer };
+        writeNames(arena, &jw, computers, names) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return text.written();
+    }
+
+    fn writeNames(arena: std.mem.Allocator, jw: *io.json.Stringify, computers: []const u64, names: *const std.AutoHashMapUnmanaged(u64, []const u8)) (error{OutOfMemory} || io.json.Error)!void {
+        try jw.beginObject();
+        for (computers) |computer| {
+            try jw.objectField(try std.fmt.allocPrint(arena, "{d}", .{computer}));
+            try io.json.writeString(jw, names.get(computer).?, null);
+        }
+        try jw.endObject();
     }
 };

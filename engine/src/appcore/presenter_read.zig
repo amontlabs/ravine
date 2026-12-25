@@ -27,6 +27,8 @@ const Held = presenter_host.Held;
 const Presenter = presenter.Presenter;
 
 const OfComputer = struct { host: u32 = 0, computer: api.ComputerId };
+/// Computer 0 is the engine's own record.
+const OfRecord = struct { host: u32 = 0, computer: u64 };
 const OfHost = struct { host: u32 = 0 };
 
 pub const Query = union(enum) {
@@ -38,6 +40,10 @@ pub const Query = union(enum) {
     /// the `first` ones.
     record_rows: struct { host: u32 = 0, computer: u64, from: u64 = 0, to: u64 = 0, first: u32 = 0, count: u32, filter: presenter.Filter = .{} },
     record_inspector: struct { host: u32 = 0, computer: u64, seq: u64, sub: u64 = 0 },
+    /// What the lines held say of the computer's files since its disk was last at a checkpoint.
+    since_checkpoint: OfRecord,
+    /// When the last gaps of a record were (`grain.Grain.gap_times`).
+    grain_gaps: OfRecord,
     history_rows: struct { host: u32 = 0, first: u32 = 0, count: u32, computers: []const u64 = &.{}, categories: []const history.Category = &.{}, search: []const u8 = "" },
     diff: struct { host: u32 = 0, computer: api.ComputerId, from: api.CheckpointId, to: api.CheckpointId },
     network: OfComputer,
@@ -93,6 +99,13 @@ fn write(p: *Presenter, arena: std.mem.Allocator, w: *std.Io.Writer, query: *con
         .actions => |q| try actionsOf(p, &jw, try hostOf(p, q.host)),
         .record_rows => |*q| try recordRows(p, arena, &jw, q),
         .record_inspector => |q| try inspector(arena, &jw, try heldOf(p, q.host, q.computer), .{ .seq = q.seq, .sub = q.sub }),
+        .since_checkpoint => |q| try sinceCheckpoint(arena, &jw, try hostOf(p, q.host), try heldOf(p, q.host, q.computer)),
+        .grain_gaps => |q| {
+            const held = try heldOf(p, q.host, q.computer);
+            try begin(&jw);
+            try field(&jw, "gap_times", held.feed.grain.gap_times.items);
+            try jw.endObject();
+        },
         .history_rows => |*q| try historyRows(&jw, try hostOf(p, q.host), q),
         .diff => |q| try kept(&jw, try hostOf(p, q.host), &.{ .diff = .{ .computer = q.computer, .from = q.from, .to = q.to } }),
         .network => |q| try kept(&jw, try hostOf(p, q.host), &.{ .hosts = .{ .computer = q.computer } }),
@@ -162,6 +175,10 @@ fn fleet(p: *const Presenter, jw: *json.Stringify) json.Error!void {
             try jw.beginArray();
             for (shown.computers.constSlice()) |*c| try computerRow(jw, h, c);
             try jw.endArray();
+            try jw.objectField("held_asks");
+            try jw.beginArray();
+            for (shown.ask_lines.constSlice()) |*ask_line| if (ask_line.status == .held) try json.write(jw, api.AskLineRow, ask_line);
+            try jw.endArray();
         }
         try jw.endObject();
     }
@@ -174,6 +191,8 @@ fn computerRow(jw: *json.Stringify, h: *const Host, c: *const api.ComputerRow) j
     const id = raw(c.id);
     var links: usize = 0;
     for (h.shown.?.links.constSlice()) |*link| links += @intFromBool(link.computer == c.id);
+    var asks: usize = 0;
+    for (h.shown.?.ask_lines.constSlice()) |*ask_line| asks += @intFromBool(ask_line.computer == c.id and ask_line.status == .held);
     try jw.beginObject();
     try field(jw, "id", id);
     try textField(jw, "name", c.name.slice());
@@ -181,6 +200,7 @@ fn computerRow(jw: *json.Stringify, h: *const Host, c: *const api.ComputerRow) j
     try field(jw, "network_mode", c.network_mode);
     if (c.pause_cause) |cause| try field(jw, "pause_cause", cause);
     try field(jw, "waiting_links", links);
+    try field(jw, "waiting_asks", asks);
     if (h.records.get(id)) |held| {
         try field(jw, "refused", held.counts.of_kind[@backingInt(grain.Kind.denied)]);
         try field(jw, "has_gap", held.counts.has_gap);
@@ -334,14 +354,91 @@ fn line(arena: std.mem.Allocator, jw: *json.Stringify, e: *const Entry) Failure!
     try textField(jw, "raw", e.raw());
 }
 
+fn lines(arena: std.mem.Allocator, jw: *json.Stringify, name: []const u8, entries: []const *const Entry) Failure!void {
+    try jw.objectField(name);
+    try jw.beginArray();
+    for (entries) |e| {
+        try jw.beginObject();
+        try line(arena, jw, e);
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
+/// The checkpoint `computer` was forked at, by its row or by its record; null when neither says one.
+fn forkedAt(h: *const Host, computer: u64) ?u64 {
+    if (h.row(computer)) |c| if (c.parent_checkpoint) |id| return raw(id);
+    const held = h.records.get(computer) orelse return null;
+    return switch (held.feed.log.origin() orelse return null) {
+        .fork => |f| f.checkpoint,
+        .set_up => null,
+    };
+}
+
+/// The name of `computer`, in the state or in its record for one gone before it was followed.
+fn writeName(jw: *json.Stringify, h: *const Host, computer: u64) json.Error!void {
+    if (h.names.get(computer)) |name| return json.writeString(jw, name, null);
+    if (h.records.get(computer)) |held| {
+        var events = std.mem.reverseIterator(held.feed.events.items);
+        while (events.nextPtr()) |item| switch (item.event) {
+            .computer_added => |*added| if (added.computer == computer) return json.writeString(jw, added.name, null),
+            else => {},
+        };
+    }
+    // As History calls one.
+    try jw.print("\"computer #{d}\"", .{computer});
+}
+
+/// How the receipt whose lines are listed is cut from those held, or why it is not.
+fn receiptWay(jw: *json.Stringify, h: *const Host, way: *const presenter.Way) json.Error!void {
+    try field(jw, "receipt_status", std.meta.activeTag(way.*));
+    if (way.* == .needs_record) try field(jw, "needs_computer", way.needs_record);
+    try jw.objectField("segments");
+    try jw.beginArray();
+    if (way.* == .cut) for (way.cut) |*cut| {
+        const of = &cut.segment;
+        try jw.beginObject();
+        try field(jw, "computer", of.computer);
+        try jw.objectField("name");
+        try writeName(jw, h, of.computer);
+        try field(jw, "after", of.after);
+        try field(jw, "through", of.through);
+        try field(jw, "is_cut", cut.log.isCut(of.after, of.through));
+        try field(jw, "forked_at", forkedAt(h, of.computer));
+        try jw.endObject();
+    };
+    try jw.endArray();
+}
+
+fn sinceCheckpoint(arena: std.mem.Allocator, jw: *json.Stringify, h: *const Host, held: *const Held) Failure!void {
+    const files = held.feed.log.files(arena, forkedAt(h, held.feed.computer)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // As of a receipt that lines which do not read are to say.
+        error.Damaged => return error.UnknownReceipt,
+    };
+    try begin(jw);
+    try field(jw, "checkpoint", files.checkpoint);
+    try lines(arena, jw, "file_changes", files.changes);
+    try lines(arena, jw, "file_gaps", files.gaps);
+    try field(jw, "file_gap_count", files.gap_count);
+    try field(jw, "unreadable_count", files.unreadable_count);
+    try field(jw, "is_cut", files.is_cut);
+    try jw.endObject();
+}
+
 fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify, q: *const @FieldType(Query, "record_rows")) Failure!void {
     const held = try heldOf(p, q.host, q.computer);
     const f = &held.feed;
+    // A receipt ends at a checkpoint.
+    if (q.to == 0 and q.from != 0) return error.UnknownReceipt;
+    const way: ?presenter.Way = if (q.to == 0) null else p.wayOf(arena, &.{ .host = q.host, .computer = q.computer, .from = q.from, .to = q.to, .places_disk = true }) catch |err| switch (err) {
+        error.OutOfMemory, error.UnknownComputer => |e| return e,
+    };
     try begin(jw);
     try jw.objectField("rows");
     try jw.beginArray();
     var window: Window = .{ .arena = arena, .jw = jw, .first = q.first, .count = q.count };
-    const disk = if (q.from == 0 and q.to == 0) whole: {
+    const disk = if (way == null) whole: {
         const disk = diskFor(f, q, null);
         var newest: disk_browser.Newest = .{ .log = f.log.entries.list.items, .extra = disk.extra.list.items };
         while (newest.next()) |e| {
@@ -349,7 +446,7 @@ fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify
         }
         break :whole disk;
     } else receipt: {
-        const cuts = try p.cut(arena, &.{ .host = q.host, .computer = q.computer, .from = q.from, .to = q.to, .places_disk = true });
+        const cuts = if (way.? == .cut) way.?.cut else &.{};
         const disk = if (record_log.boundsOf(cuts, q.computer)) |bounds| diskFor(f, q, bounds) else &nothing_read;
         var i = cuts.len;
         outer: while (i > 0) {
@@ -380,6 +477,7 @@ fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify
         .is_full = disk.is_full,
         .is_unavailable = disk.is_unavailable,
     });
+    if (way) |*of| try receiptWay(jw, try hostOf(p, q.host), of);
     try jw.endObject();
 }
 
@@ -393,8 +491,8 @@ fn inspector(arena: std.mem.Allocator, jw: *json.Stringify, held: *const Held, a
     try begin(jw);
     try line(arena, jw, e);
     if (e.line != null) {
-        const lines = try receipts.parseLines(arena, e.raw());
-        if (lines.len == 1) if (f.opinions.about(&lines[0])) |verdict| {
+        const read = try receipts.parseLines(arena, e.raw());
+        if (read.len == 1) if (f.opinions.about(&read[0])) |verdict| {
             try jw.objectField("opinion");
             try jw.write(verdict);
         };
@@ -421,5 +519,6 @@ fn historyRows(jw: *json.Stringify, h: *const Host, q: *const @FieldType(Query, 
     try jw.endArray();
     try field(jw, "has_more", met > q.first +| q.count);
     try field(jw, "is_partial", h.history.is_partial);
+    try rawField(jw, "computer_names", h.history.names);
     try jw.endObject();
 }

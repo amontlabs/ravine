@@ -1,6 +1,7 @@
 //! What a host of a presenter does when a read meets damage (`mac-app-design-v4`): it has the engine check
-//! the record, and goes up the computers it was forked from until it finds which is damaged. Nobody asks for
-//! it, a record nothing met damage in is never checked, and one is checked once on a connection.
+//! the record, and goes up the computers it was forked from until it finds which is damaged. By itself it
+//! never checks a record nothing met damage in, and one once on a connection; a window can ask for a check of
+//! any it follows (`askCheck`), which goes up nowhere.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -52,17 +53,43 @@ pub fn damagedAbove(h: *const Host, computer: u64) ?u64 {
     return null;
 }
 
-/// Checks again, on this connection, what was found damaged before, and goes on with a walk that was cut.
+/// Asks for a check of the record of `computer`, 0 for the engine's own: false when it follows none of that
+/// number. With the lock held. The worker alone changes the records held, so it takes it up (`takeAsked`).
+pub fn askCheck(h: *Host, computer: u64) error{OutOfMemory}!bool {
+    if (!h.keeps(computer)) return false;
+    if (std.mem.indexOfScalar(u64, h.checks_asked.items, computer) == null) try h.checks_asked.append(h.p.gpa, computer);
+    return true;
+}
+
+/// Has the records a window asked to have checked be the next ones to be, and all of it told.
+fn takeAsked(h: *Host) error{OutOfMemory}!void {
+    h.p.mu.lock();
+    defer h.p.mu.unlock();
+    while (h.checks_asked.getLastOrNull()) |computer| {
+        // One may be gone since.
+        if (h.keeps(computer)) {
+            const probe = &(try h.hold(computer)).probe;
+            probe.is_asked = true;
+            probe.is_silent = false;
+        }
+        h.checks_asked.items.len -= 1;
+    }
+}
+
+/// Checks again, on this connection, what was found damaged before, and goes on with a walk that was cut and
+/// with a check a window asked for.
 pub fn lookAgain(held: *Held) void {
     const before = held.probe;
     const is_known = held.feed.check != null;
+    // One made by itself is silent until something is known against the record.
+    const is_wanted = before.is_asked and !before.is_silent;
     held.probe = .{
         .walks = before.walks,
         .awaits_origin = before.awaits_origin,
         .is_tried = is_known or before.walks,
         .is_located = is_known,
-        .is_silent = !is_known,
-        .is_asked = is_known or before.walks,
+        .is_silent = !is_known and !is_wanted,
+        .is_asked = is_known or before.walks or is_wanted,
     };
 }
 
@@ -137,8 +164,9 @@ fn walkUp(h: *Host, computer: u64) error{OutOfMemory}!void {
     }
 }
 
-/// Checks one record that a read gave cause to.
+/// Checks one record that a read gave cause to, or that a window asked to have checked.
 pub fn checkRecord(h: *Host, now: Now) Failure!bool {
+    try takeAsked(h);
     const computer = for (h.records.keys(), h.records.values()) |computer, held| {
         if (held.probe.is_asked) break computer;
     } else return false;

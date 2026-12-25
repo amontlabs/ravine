@@ -136,7 +136,7 @@ const Bench = struct {
     fn build(b: *Bench, told: history.Told) ![]const Entry {
         var of = told;
         of.shown = b.shown;
-        const entries = try history.build(b.state.allocator(), &of);
+        const entries = (try history.build(b.state.allocator(), &of)).entries;
         const out = try b.state.allocator().dupe(Entry, entries);
         std.mem.reverse(Entry, out);
         return out;
@@ -552,8 +552,8 @@ fn madeAndBuilt(gpa: std.mem.Allocator, stored: []const u8, shown: *const Projec
     defer followed.deinit(gpa);
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
-    const entries = try history.build(state.allocator(), &.{ .records = &.{(&of_line)[0..1]}, .live = (&followed)[0..1], .shown = shown });
-    try testing.expectEqual(2, entries.len);
+    const built = try history.build(state.allocator(), &.{ .records = &.{(&of_line)[0..1]}, .live = (&followed)[0..1], .shown = shown });
+    try testing.expectEqual(2, built.entries.len);
 }
 
 test "History, every allocation failed" {

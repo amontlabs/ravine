@@ -297,6 +297,8 @@ const Do = union(enum) {
     read_again,
     reconnect,
     dismiss_import: api.ComputerRef,
+    /// Has the record of a computer checked, 0 for the engine's own.
+    verify_record: struct { computer: u64 },
 };
 
 const Asked = struct {
@@ -314,8 +316,16 @@ pub const Receipt = struct {
     to: u64,
     /// The lines read of the computer's record from the disk are to be placed in it too (`Cut.holds`).
     places_disk: bool = false,
-    /// Where to say whose record it needs that is not held.
-    lacked: ?*?u64 = null,
+};
+
+/// What the lines held say of a receipt (`receipt_cut.Answer.Outcome`).
+pub const Way = union(receipt_cut.Answer.Outcome) {
+    /// Its lines, oldest first.
+    cut: []const record_log.Cut,
+    /// The computer whose record is needed.
+    needs_record: u64,
+    unknown,
+    not_on_the_way,
 };
 
 /// The most steps of a sequence, and the most jobs kept that ended and nobody read: the answer to one may be
@@ -568,6 +578,16 @@ pub const Presenter = struct {
             .follow_host, .local => unreachable,
             .preview_key, .export_receipt, .import_extension, .stop_engine => return p.queueJob(host, asked.history, &asked.do, id),
             .call, .sequence, .attach, .preview => {},
+            .verify_record => |x| {
+                p.mu.lock();
+                defer p.mu.unlock();
+                if (!host.isTaking()) return @backingInt(api.ErrorCode.engine_unreachable);
+                // Its number is another computer's in another history.
+                if (asked.history) |seen| if (seen != host.state().?.history) return @backingInt(Code.history_changed);
+                if (!try host.askCheck(x.computer)) return @backingInt(api.ErrorCode.unknown_computer);
+                host.kick.raise();
+                return 0;
+            },
             .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import => {
                 p.mu.lock();
                 defer p.mu.unlock();
@@ -846,31 +866,36 @@ pub const Presenter = struct {
         return stratum.receipt(try p.cut(state.allocator(), &.{ .host = host, .computer = computer, .from = from, .to = to }), computer, to, counts, out);
     }
 
-    /// The lines held of a receipt, cut from the records of the computer and of those it was forked from: one
-    /// that needs the record of another that is not held is not known. With the lock held.
-    pub fn cut(p: *const Presenter, arena: std.mem.Allocator, of: *const Receipt) Error![]const record_log.Cut {
+    /// The lines held of a receipt: one whose cut the lines held do not say is not known. With the lock held.
+    fn cut(p: *const Presenter, arena: std.mem.Allocator, of: *const Receipt) Error![]const record_log.Cut {
+        return switch (try p.wayOf(arena, of)) {
+            .cut => |cuts| cuts,
+            .needs_record, .unknown, .not_on_the_way => error.UnknownReceipt,
+        };
+    }
+
+    /// Cuts a receipt from the records held of the computer and of those it was forked from. With the lock held.
+    pub fn wayOf(p: *const Presenter, arena: std.mem.Allocator, of: *const Receipt) error{ OutOfMemory, UnknownComputer }!Way {
         _ = try p.feedOf(of.host, of.computer);
         // No checkpoint is numbered 0.
-        if (of.to == 0) return error.UnknownReceipt;
+        if (of.to == 0) return .unknown;
         var records: std.ArrayList(receipt_cut.Record) = .empty;
         const segments = while (true) {
             const answer: receipt_cut.Answer = try .cut(arena, records.items, of.computer, if (of.from == 0) null else of.from, of.to);
             switch (answer.outcome) {
                 .cut => break answer.segments,
-                .unknown, .not_on_the_way => return error.UnknownReceipt,
+                .unknown => return .unknown,
+                .not_on_the_way => return .not_on_the_way,
                 // It never asks for one it was given.
                 .needs_record => {
                     const computer = answer.computer.?;
                     const f = p.feedOf(of.host, computer) catch |err| switch (err) {
-                        error.UnknownComputer => {
-                            if (of.lacked) |lacked| lacked.* = computer;
-                            return error.UnknownReceipt;
-                        },
+                        error.UnknownComputer => return .{ .needs_record = computer },
                     };
                     const beside = if (of.places_disk and computer == of.computer) f.disk.extra.list.items else &.{};
                     try records.append(arena, f.log.record(arena, computer, f.log.origin(), beside) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.Damaged => return error.UnknownReceipt,
+                        error.Damaged => return .unknown,
                     });
                 },
             }
@@ -882,6 +907,6 @@ pub const Presenter = struct {
             } else &.{};
             c.* = .{ .log = &(try p.feedOf(of.host, segment.computer)).log, .segment = segment, .places = places };
         }
-        return cuts;
+        return .{ .cut = cuts };
     }
 };

@@ -671,7 +671,9 @@ fn presenterOverC(failing: std.mem.Allocator) !void {
             var reading: ravine.appcore.feed.Reading = .ofAll(0);
             defer reading.deinit(presenter.gpa);
             try reading.take(presenter.gpa, "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"boundary\"},\"kind\":\"model_call\",\"model\":\"opus\"}\n" ++
-                "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}\n");
+                "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}\n" ++
+                "{\"v\":1,\"seq\":3," ++ head ++ "{\"outside\":\"disk_tap\"},\"kind\":\"file_change\",\"path\":\"/a\"}\n" ++
+                "{\"v\":1,\"seq\":4," ++ head ++ "{\"outside\":\"disk_tap\"},\"kind\":\"disk_gap\"}\n");
             try f.settle(presenter.gpa, &reading);
         }
     }.put);
@@ -697,7 +699,23 @@ fn presenterOverC(failing: std.mem.Allocator) !void {
     var out: [4096]u8 = undefined;
     const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":1,\"count\":5}}";
     try codeOf(ravine.ravine_presenter_read(p, rows, rows.len, &out, out.len, &len));
-    for ([_][]const u8{ "\"seq\":2,", "\"seq\":1,", "\"held\":2," }) |holds| try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
+    for ([_][]const u8{ "\"seq\":2,", "\"seq\":1,", "\"held\":4,", "\"receipt_status\":\"cut\",\"segments\":[{\"computer\":1,\"name\":\"computer #1\"," }) |holds| try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
+    for ([_][2][]const u8{
+        .{ "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":9,\"count\":5}}", "\"receipt_status\":\"unknown\",\"segments\":[]}" },
+        .{ "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}", "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":3,\"sub\":0,\"row\":" },
+        .{ "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}", "\"file_gaps\":[{\"seq\":4," },
+        .{ "{\"kind\":\"grain_gaps\",\"data\":{\"computer\":1}}", "{\"v\":10,\"gap_times\":[1795860000000000000]}" },
+        .{ "{\"kind\":\"history_rows\",\"data\":{\"count\":5}}", "\"computer_names\":{}}" },
+        .{ "{\"kind\":\"fleet\"}", "\"hosts\":[{" },
+    }) |case| {
+        try codeOf(ravine.ravine_presenter_read(p, case[0].ptr, case[0].len, &out, out.len, &len));
+        try testing.expect(std.mem.indexOf(u8, out[0..len], case[1]) != null);
+    }
+    // No engine is there to check a record.
+    const verify = "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":1}}}";
+    var checked: u64 = 0;
+    const code = ravine.ravine_presenter_act(p, verify, verify.len, null, 0, &checked);
+    if (code != @backingInt(api.ErrorCode.engine_unreachable)) try codeOf(code);
     // From here on this thread allocates nothing, however often it looks.
     var versions: ravine.RavineVersions = undefined;
     while (true) {

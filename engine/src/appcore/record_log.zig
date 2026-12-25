@@ -200,6 +200,12 @@ pub const RecordLog = struct {
         return if (held) |at| (if (at.order(read) == .gt) at else read) else read;
     }
 
+    /// Whether lines let go of may lie after line `after`, up to line `through`.
+    pub fn isCut(log: *const RecordLog, after: u64, through: u64) bool {
+        const out = log.leftOut() orelse return false;
+        return log.firstRead() == null or (out.last > after and out.first <= through);
+    }
+
     /// Whether lines of the record may be missing from those read.
     pub fn mayLackLines(log: *const RecordLog) bool {
         return log.entries.unreadable > 0 or log.leftOut() != null;
@@ -388,25 +394,32 @@ pub const RecordLog = struct {
         return named.keys();
     }
 
-    /// The log as a receipt is cut from it: the record of `computer`, which came from `from`. `beside`: lines
-    /// of the same record that are to be placed too (`Cut.holds`).
-    pub fn record(log: *const RecordLog, arena: std.mem.Allocator, computer: u64, from: ?record_rows.Origin, beside: []const Entry) error{ Damaged, OutOfMemory }!receipt_cut.Record {
+    /// What the lines read say of where others belong, and those of them that are held. `beside`: lines of the
+    /// same record that are to be placed too (`Cut.holds`).
+    fn told(log: *const RecordLog, arena: std.mem.Allocator, beside: []const Entry) error{ Damaged, OutOfMemory }!struct { line_places.Told, []const receipts.Line } {
         var lines: std.ArrayList(receipts.Line) = .empty;
         var held: std.ArrayList(receipts.Line) = .empty;
         for (log.let_go.items) |raw| try lines.appendSlice(arena, try receipts.parseLines(arena, raw));
+        for (log.entries.list.items) |*e| if (e.tells()) try held.appendSlice(arena, try receipts.parseLines(arena, e.raw()));
+        try lines.appendSlice(arena, held.items);
+        std.mem.sort(receipts.Line, lines.items, {}, isBefore);
+        return .{ try .of(arena, lines.items, try log.places(arena, beside)), held.items };
+    }
+
+    /// The log as a receipt is cut from it: the record of `computer`, which came from `from`. `beside` as `told`
+    /// takes it.
+    pub fn record(log: *const RecordLog, arena: std.mem.Allocator, computer: u64, from: ?record_rows.Origin, beside: []const Entry) error{ Damaged, OutOfMemory }!receipt_cut.Record {
+        const said, const held = try log.told(arena, beside);
         var unreadable: std.ArrayList(receipt_cut.Record.Unread) = .empty;
         for (log.entries.list.items) |*e| {
             if (e.line == null) try unreadable.append(arena, if (e.at.sub == 0) .{ .seq = e.at.seq, .after = null } else .{ .seq = null, .after = e.at.seq });
-            if (e.tells()) try held.appendSlice(arena, try receipts.parseLines(arena, e.raw()));
         }
-        try lines.appendSlice(arena, held.items);
-        std.mem.sort(receipts.Line, lines.items, {}, isBefore);
         return .{
             .computer = computer,
             .origin = from,
-            .told = try .of(arena, lines.items, try log.places(arena, beside)),
-            .held = held.items,
-            .marks = try receipts.causalMarks(arena, held.items),
+            .told = said,
+            .held = held,
+            .marks = try receipts.causalMarks(arena, held),
             .first = if (log.firstRead()) |e| e.at.seq else null,
             .let_go = if (log.leftOut()) |s| s.first else null,
             .unreadable = unreadable.items,
@@ -416,6 +429,52 @@ pub const RecordLog = struct {
     fn isBefore(_: void, a: receipts.Line, b: receipts.Line) bool {
         return a.seq < b.seq;
     }
+
+    /// What the lines held say of the files of the computer, which was forked at `forked_at` if at any.
+    pub fn files(log: *const RecordLog, arena: std.mem.Allocator, forked_at: ?u64) error{ Damaged, OutOfMemory }!Files {
+        const lines, _ = try log.told(arena, &.{});
+        const said: line_places.Files = try .ofTold(arena, &lines);
+        const from = if (said.at) |at| at.seq else 0;
+        const since: Cut = .{ .log = log, .segment = .{ .computer = 0, .after = from, .through = std.math.maxInt(u64), .kept = said.since }, .places = lines.places };
+        var changes: std.ArrayList(*const Entry) = .empty;
+        var gaps: std.ArrayList(*const Entry) = .empty;
+        var out: Files = .{ .checkpoint = if (said.at) |at| at.checkpoint else forked_at, .gaps = &.{} };
+        // Both are in the order of the record.
+        var next_gap: usize = 0;
+        for (log.entries.list.items) |*e| {
+            const l = if (e.line) |*l| l else {
+                out.unreadable_count += @intFromBool(since.holds(e));
+                continue;
+            };
+            while (next_gap < said.gaps.len and said.gaps[next_gap] < e.at.seq) next_gap += 1;
+            if (next_gap < said.gaps.len and said.gaps[next_gap] == e.at.seq) try gaps.append(arena, e);
+            const is_change = l.row.query == .file_change;
+            if (!is_change and l.row.shown != .gap or !since.holds(e)) continue;
+            if (is_change) try changes.append(arena, e) else for (try receipts.parseLines(arena, e.raw())) |*gap| {
+                out.gap_count += @intFromBool(said.mayHide(gap));
+            }
+        }
+        out.gaps = gaps.items;
+        if (out.checkpoint == null) return .{ .checkpoint = null, .gaps = out.gaps };
+        out.changes = changes.items;
+        out.is_cut = log.isCut(from, std.math.maxInt(u64));
+        return out;
+    }
+};
+
+/// What the lines a log holds say of the files of its computer's disk.
+pub const Files = struct {
+    /// The checkpoint the disk was last at, taken or gone back to, or else the one the computer was forked at.
+    /// Null for a computer that never was at one: nothing is then said of what came since.
+    checkpoint: ?u64,
+    /// The changes since, oldest first, and how many gaps since may hide one.
+    changes: []const *const Entry = &.{},
+    gap_count: usize = 0,
+    /// The lines since that cannot be read, and whether some since were let go of.
+    unreadable_count: usize = 0,
+    is_cut: bool = false,
+    /// Every line that says changes of files are missing, whenever, oldest first.
+    gaps: []const *const Entry,
 };
 
 /// The lines of `computer` that `cuts`, those of a receipt oldest first, reach over: after the first number,
