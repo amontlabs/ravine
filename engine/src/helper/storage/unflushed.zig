@@ -10,7 +10,8 @@
 //! The volume is most likely full when the note is made, so a start sets its bytes aside while there
 //! is room, and a note is written over them. It is never flushed: it says nothing once the machine
 //! has started again, for reads then find what the drive holds. A note a power cut tore reads as one
-//! that names everything. A start that cannot set the bytes aside goes on without.
+//! that names everything, and so does one that the drive does not give back: another file takes its
+//! place once all is on the drive. A start that cannot set the bytes aside goes on without.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
@@ -53,6 +54,8 @@ pub const Unflushed = struct {
     id_count: usize = 0,
     all_disk: bool = false,
     all_deltas: bool = false,
+    /// The drive did not give the note back.
+    unread: bool = false,
 
     /// Reads what the helper before noted, and sets the bytes of the next note aside.
     pub fn open(gpa: std.mem.Allocator, s: StorageIo, disk_blocks: u64) chain_mod.ChainError!Unflushed {
@@ -64,9 +67,17 @@ pub const Unflushed = struct {
         self.note = try gpa.alloc(u8, body_at + (parts + 7) / 8);
         self.file = s.open(chain_mod.flush_failed) catch |err| switch (err) {
             error.NotFound => null,
-            error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
+            error.NoSpace, error.AlreadyExists, error.Failed => at: {
+                self.unread = true;
+                break :at null;
+            },
+            error.Crashed => return err,
         };
-        try self.read(gpa, s);
+        self.read(gpa, s) catch |err| switch (err) {
+            error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => self.unread = true,
+            error.Crashed, error.OutOfMemory, error.Damaged, error.TooMany => return err,
+        };
+        if (self.unread) self.everything();
         self.setAside(s) catch |err| switch (err) {
             error.Crashed => return err,
             error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => {},
@@ -113,11 +124,29 @@ pub const Unflushed = struct {
     /// All that was noted is on the drive.
     pub fn clear(self: *Unflushed, s: StorageIo) io_mod.Error!void {
         if (!self.any()) return;
-        if (self.file) |h| try s.pwrite(h, &@as([header_size]u8, @splat(0)), 0);
+        if (self.unread) {
+            try self.replace(s);
+        } else if (self.file) |h| try s.pwrite(h, &@as([header_size]u8, @splat(0)), 0);
         self.id_count = 0;
         self.all_disk = false;
         self.all_deltas = false;
         self.dropped.unsetAll();
+    }
+
+    /// Puts another file in the place of one that does not read. One that cannot be removed stays, and the next
+    /// start writes everything again. Without room for another there is none, as after `open`.
+    fn replace(self: *Unflushed, s: StorageIo) io_mod.Error!void {
+        if (self.file) |h| s.close(h);
+        self.file = null;
+        s.unlink(chain_mod.flush_failed) catch |err| switch (err) {
+            error.Crashed => return err,
+            error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return,
+        };
+        self.unread = false;
+        self.setAside(s) catch |err| switch (err) {
+            error.Crashed => return err,
+            error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => {},
+        };
     }
 
     /// Blocks `first..=last` of the disk are about to change.
