@@ -812,6 +812,8 @@ pub fn exchange(up: Upstream, q: *const Query, tcp: bool, out: []u8) ExchangeErr
 /// `exchange`, every step of it by one `deadline` on the monotonic clock: the route, the
 /// connection, each write and each read share it, and bytes that trickle in never extend it.
 pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline: i64) ExchangeError!Rewritten {
+    // Its time may have run out while it waited for its turn: it asks nothing then.
+    _ = net.leftMs(deadline) catch return error.Unreachable;
     var id_bytes: [2]u8 = undefined;
     net.entropy(&id_bytes);
     const id = std.mem.readInt(u16, &id_bytes, .big);
@@ -1161,14 +1163,20 @@ pub const Server = struct {
     test_before_tcp_thread: ?*const fn (s: *Server) void = null,
     /// Tests only: no thread can be had for a UDP worker once this many run.
     test_workers_max: usize = std.math.maxInt(usize),
-    /// Tests only: a UDP worker waits this long after its answer, before it ends.
+    /// Tests only: the most UDP workers there were at once.
+    test_most_workers: usize = 0,
+    /// Tests only: a UDP worker waits this long after its answer, under a second, before it ends.
     test_answer_hold_ms: u32 = 0,
     /// Tests only: how many times the TCP loop took no connection from a socket that had one.
     test_failed_accepts: std.atomic.Value(u32) = .init(0),
 
-    /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
-    /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
-    const udp_max = 64;
+    /// Queries over UDP queued or active upstream at once: the network stack lets 128 A or AAAA
+    /// queries of a computer wait, and asks for both kinds of address for each. Past it a query is
+    /// dropped, and the network stack asks again only after 5 s. Local verdicts answer inline in
+    /// `udpLoop` without taking a slot.
+    pub const udp_max = 256;
+    /// Workers at most: each holds a thread and a socket to the upstream.
+    const udp_workers_max = 64;
     /// Workers started with the resolver, and how many wait for the next query rather than end:
     /// there are never fewer.
     const udp_workers_min = 8;
@@ -1181,14 +1189,18 @@ pub const Server = struct {
     const accept_pause_ms = 50;
 
     const UdpJob = struct {
+        /// When the query came, on the monotonic clock: its time to be answered runs from there, the
+        /// wait for a worker included.
+        came: i64,
         from: net.Address,
         len: u16,
         buf: [udp_buf_len]u8,
     };
 
     /// The queries over UDP that wait on the upstream, and the threads that ask them. There are as
-    /// many workers as queries under way while threads can be had, so one the upstream is slow to
-    /// answer, or never answers, holds up no other. With no more threads a query waits its turn.
+    /// many workers as queries under way, up to `udp_workers_max` and while threads can be had, so one
+    /// the upstream is slow to answer, or never answers, holds up no other. With no more workers a
+    /// query waits its turn.
     const UdpPool = struct {
         mutex: c.pthread_mutex_t = .{},
         /// A query was queued, the pool closed, or its last worker ended.
@@ -1200,6 +1212,21 @@ pub const Server = struct {
         workers: usize = 0,
         /// The workers that wait for a query.
         idle: usize = 0,
+
+        /// An empty pool. `jobs` is not written, as `Allocator.create` would: its 1 MiB takes memory
+        /// only as queries wait in it.
+        fn create() error{OutOfMemory}!*UdpPool {
+            const room = std.heap.page_allocator.rawAlloc(@sizeOf(UdpPool), .of(UdpPool), @returnAddress()) orelse return error.OutOfMemory;
+            const pool: *UdpPool = @ptrCast(@alignCast(room));
+            pool.mutex = .{};
+            pool.changed = .{};
+            pool.head = 0;
+            pool.count = 0;
+            pool.closed = false;
+            pool.workers = 0;
+            pool.idle = 0;
+            return pool;
+        }
 
         fn lock(pool: *UdpPool) void {
             _ = c.pthread_mutex_lock(&pool.mutex);
@@ -1218,11 +1245,13 @@ pub const Server = struct {
                 pool.idle -= 1;
             }
             const next = &pool.jobs[pool.head];
+            job.came = next.came;
             job.from = next.from;
             job.len = next.len;
             @memcpy(job.buf[0..job.len], next.buf[0..next.len]);
-            pool.head = (pool.head + 1) % udp_max;
             pool.count -= 1;
+            // From the first place again once none waits: the places past the longest wait are never used.
+            pool.head = if (pool.count == 0) 0 else (pool.head + 1) % udp_max;
             return true;
         }
     };
@@ -1233,20 +1262,22 @@ pub const Server = struct {
         const t = try std.Thread.spawn(.{}, udpWorker, .{ s, pool });
         t.detach();
         pool.workers += 1;
+        if (builtin.is_test) s.test_most_workers = @max(s.test_most_workers, pool.workers);
     }
 
     /// Queues the query `msg` for a worker, and starts one more when the queries under way have
-    /// taken them all. A query past `udp_max` is dropped.
+    /// taken them all and there may be more. A query past `udp_max` is dropped.
     fn queueUdp(s: *Server, pool: *UdpPool, msg: []const u8, from: net.Address) void {
         pool.lock();
         defer pool.unlock();
         const under_way = s.udp_inflight.load(.acquire);
         if (under_way >= udp_max) return;
-        if (under_way >= pool.workers) s.startWorker(pool) catch |err| switch (err) {
+        if (under_way >= pool.workers and pool.workers < udp_workers_max) s.startWorker(pool) catch |err| switch (err) {
             // No thread to be had: the query waits for one of the workers there are.
             error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory, error.LockedMemoryLimitExceeded, error.Unexpected => {},
         };
         const job = &pool.jobs[(pool.head + pool.count) % udp_max];
+        job.came = net.monotonicMs();
         job.from = from;
         job.len = @intCast(msg.len);
         @memcpy(job.buf[0..msg.len], msg);
@@ -1289,8 +1320,7 @@ pub const Server = struct {
         s.tcp = pair.tcp;
         s.port = pair.port;
         errdefer s.closeSockets();
-        const pool = std.heap.page_allocator.create(UdpPool) catch return error.SystemResources;
-        pool.* = .{};
+        const pool = UdpPool.create() catch return error.SystemResources;
         s.udp_pool = pool;
         errdefer s.stopUdpPool();
         {
@@ -1384,7 +1414,7 @@ pub const Server = struct {
     }
 
     fn answerUdp(s: *Server, job: *const UdpJob, out: []u8) void {
-        const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
+        const deadline = job.came + s.resolver.upstream.budgetMs();
         const reply = s.resolver.answerBy(job.buf[0..job.len], false, out, deadline, s.cancel_pipe[0]) orelse return;
         if (builtin.is_test and s.test_answer_hold_ms > 0) {
             var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
@@ -2425,8 +2455,8 @@ test "lookups the upstream never answers hold up no other lookup" {
     defer net.close(fd);
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
-    // All the places but one wait on the upstream.
-    for (0..Server.udp_max - 1) |i| {
+    // All the workers there may be but one wait on the upstream.
+    for (0..Server.udp_workers_max - 1) |i| {
         try net.sendTo(fd, testQuery(@intCast(i), "silent.example.com", type_a, false, &qbuf), server.address());
     }
     try net.sendTo(fd, testQuery(1000, "example.com", type_a, false, &qbuf), server.address());
@@ -2462,23 +2492,82 @@ test "lookups are answered by the workers the resolver started with when no othe
     try testing.expectEqual(@as(usize, asked), answered.count());
 }
 
+test "as many lookups at once as the network stack makes are all answered, by no more workers than there may be" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
+    // Each answer takes 20 ms, so that the lookups pile up.
+    var server: Server = .{ .resolver = &t.r, .test_answer_hold_ms = 20 };
+    try server.start();
+    defer server.stop();
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    for (0..Server.udp_max) |i| {
+        try net.sendTo(fd, testQuery(@intCast(i), "example.com", type_a, false, &qbuf), server.address());
+    }
+    var answered: std.StaticBitSet(Server.udp_max) = .empty;
+    for (0..Server.udp_max) |_| {
+        _ = try net.recvFrom(fd, &out, 5000);
+        try testing.expectEqual(@as(u16, 0), readU16(&out, 2) & 0xf);
+        answered.set(readU16(&out, 0));
+    }
+    try testing.expectEqual(@as(usize, Server.udp_max), answered.count());
+    const pool = server.udp_pool.?;
+    pool.lock();
+    defer pool.unlock();
+    try testing.expect(server.test_most_workers <= Server.udp_workers_max);
+}
+
+test "a lookup whose time runs out while it waits for a worker is answered as failed, and asks nothing" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var up = mock.upstream();
+    up.timeout_ms = 100;
+    const t = try TestResolver.create(open_policy, up);
+    defer t.destroy();
+    // Each worker is held past the time a lookup has, and there are no more than the first ones.
+    const workers = Server.udp_workers_min;
+    var server: Server = .{ .resolver = &t.r, .test_workers_max = workers, .test_answer_hold_ms = 900 };
+    try testing.expect(up.budgetMs() < server.test_answer_hold_ms);
+    try server.start();
+    defer server.stop();
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    for (0..workers + 1) |i| {
+        try net.sendTo(fd, testQuery(@intCast(i), "example.com", type_a, false, &qbuf), server.address());
+    }
+    for (0..workers + 1) |_| {
+        _ = try net.recvFrom(fd, &out, 5000);
+        const waited = readU16(&out, 0) == workers;
+        try testing.expectEqual(@as(u16, if (waited) rcode_servfail else 0), readU16(&out, 2) & 0xf);
+    }
+    try testing.expectEqual(@as(usize, workers), mock.count());
+}
+
 test "a worker that has answered, and not yet come back for the next lookup, counts among the most there may be" {
     const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } });
     defer t.destroy();
     var server: Server = .{ .resolver = &t.r };
     const pool = try std.heap.page_allocator.create(Server.UdpPool);
     // As many workers as there may be. One has answered: its lookup is over, and it waits for none.
-    pool.* = .{ .workers = Server.udp_max };
+    pool.* = .{ .workers = Server.udp_workers_max };
     server.udp_pool = pool;
-    server.udp_inflight.store(Server.udp_max - 1, .release);
+    server.udp_inflight.store(Server.udp_workers_max - 1, .release);
     server.queueUdp(pool, "", net.Address.loopback(1));
     pool.lock();
     const workers = pool.workers;
     // None of them is a thread to wait for.
-    pool.workers -= Server.udp_max;
+    pool.workers -= Server.udp_workers_max;
     pool.unlock();
     server.stopUdpPool();
-    try testing.expectEqual(@as(usize, Server.udp_max), workers);
+    try testing.expectEqual(@as(usize, Server.udp_workers_max), workers);
 }
 
 test "a resolver that cannot start all its first workers does not start, and closes everything" {
