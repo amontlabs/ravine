@@ -900,17 +900,12 @@ const sock_dgram = 2;
 
 /// An IPv4 address the kernel copied in network order into a 32-bit field, IPv4 mapped.
 pub fn v4Of(raw: u32) u128 {
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, raw, .little);
-    return 0xffff_0000_0000 | @as(u128, std.mem.readInt(u32, &bytes, .big));
+    return 0xffff_0000_0000 | @as(u128, @byteSwap(raw));
 }
 
 /// An IPv6 address whose bytes 0 to 7 the kernel copied into `lo` and 8 to 15 into `hi`.
 pub fn v6Of(lo: u64, hi: u64) u128 {
-    var bytes: [16]u8 = undefined;
-    std.mem.writeInt(u64, bytes[0..8], lo, .little);
-    std.mem.writeInt(u64, bytes[8..16], hi, .little);
-    return std.mem.readInt(u128, &bytes, .big);
+    return @as(u128, @byteSwap(lo)) << 64 | @byteSwap(hi);
 }
 
 /// The flow of a `tcp_syn`, `udp_send` or `egress`: ports in `gen`, addresses in `ino` (and

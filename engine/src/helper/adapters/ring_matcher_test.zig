@@ -1560,3 +1560,9 @@ test "a process report still being written during one pass is read by the next, 
         try testing.expect(!got.author_unknown);
     }
 }
+
+test "an address in the bytes the kernel gives it in reads as its numbers" {
+    // 192.0.2.7, and the sixteen bytes 0 to 15 in their two halves.
+    try testing.expectEqual(0xffff_c000_0207, rm.v4Of(0x0702_00c0));
+    try testing.expectEqual(0x0001_0203_0405_0607_0809_0a0b_0c0d_0e0f, rm.v6Of(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908));
+}
