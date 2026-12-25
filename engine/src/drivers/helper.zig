@@ -3265,7 +3265,7 @@ pub const HelperDriver = struct {
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
         // Taken before a restart: the same request, the same answer.
         if (std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) != null) return .ok;
-        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
+        var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
         defer store.deinit();
         store.moment(checkpoint_id) catch |err| return storageFailure(err);
         const taken = store.flushDisk() catch |err| return storageFailure(err);
@@ -3439,7 +3439,7 @@ pub const HelperDriver = struct {
         }
         const chain = storage.chain.Chain.load(s) catch |err| return .{ .refused = storageFailure(err) };
         if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .refused = .{ .failed = .unknown_checkpoint } };
-        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
+        var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
         defer store.deinit();
         return switch (storage.restore.swap(&store, target, save) catch |err| return .{ .refused = storageFailure(err) }) {
             .ran => .ran,
@@ -3552,7 +3552,7 @@ pub const HelperDriver = struct {
         const made_name = storage.chain.fork_raw(&name_buf, fork);
         const made = s.exists(made_name) catch |err| return storageFailure(err);
         if (!made) {
-            var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
+            var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
             defer store.deinit();
             var line: [storage.fork.log_line_max]u8 = undefined;
             var why: std.Io.Writer = .fixed(&line);
