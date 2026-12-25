@@ -523,6 +523,104 @@ test "a whole key of one line goes whatever marks stand on its two sides" {
     }
 }
 
+test "a whole key goes however a program joined or broke its lines, when no word stands beside them" {
+    // What follows the header, what stands between two lines, and what follows the last.
+    const forms = [_][3][]const u8{
+        // JavaScript, Go, Python and a comment, each joining strings, and source code as .NET writes it in JSON.
+        // Python's bytes also as one adds them with no space between.
+        .{ "\\n\" +\n  \"", "\" +\n  \"", "\" +\n  \"\\n" },
+        .{ "\\n\" + `", "` + `", "` + \"\\n" },
+        .{ "\\n\"\n b\"", "\"\n b\"", "\"\n b\"\\n" },
+        .{ "\\n\"+b\"", "\"+b\"", "\"+b\"\\n" },
+        .{ "\\\\n\\\"\\n b\\\"", "\\\"\\n b\\\"", "\\\"\\n b\\\"\\\\n" },
+        .{ "\\n'\n b'", "'\n b'", "'\n b'\\n" },
+        .{ "\\n\" +\n// \"", "\" +\n// \"", "\" +\n// \"\\n" },
+        .{ "\\n\\u0022 \\u002B \\u0022", "\\u0022 \\u002B \\u0022", "\\u0022 \\u002B \\u0022\\n" },
+        // A script that adds what `openssl base64 -A` prints, which ends no line.
+        .{ "\n", "\n", "" },
+        .{ "\r\n", "\r\n", "\n" },
+        // An editor that puts an arrow where it broke a line, in its own text and in JSON.
+        .{ "\n", "\n\u{21aa} ", "\n" },
+        .{ "\\n", "\\n\\u21aa ", "\\n" },
+    };
+    var bytes: [64][64]u8 = undefined;
+    // As long as a P-256 key, and as an RSA key of 2048 bits.
+    for ([_][2]usize{ .{ 3, 56 }, .{ 26, 24 } }) |size| {
+        const body = try std.mem.concat(gpa, u8, makeBody(size[0], size[1], &bytes));
+        defer gpa.free(body);
+        // Ruby ends a line at 60.
+        for (forms) |form| for ([_]usize{ body.len, 60, 72, 80, 100, 120 }) |width| {
+            var t: Text = .{};
+            defer t.deinit();
+            try t.put("key = \"", .{});
+            try t.putKey("-----BEGIN PRIVATE KEY-----");
+            try t.put("{s}", .{form[0]});
+            var at: usize = 0;
+            while (at < body.len) : (at += width) {
+                if (at > 0) try t.put("{s}", .{form[1]});
+                try t.putKey(body[at..@min(at + width, body.len)]);
+            }
+            try t.put("{s}", .{form[2]});
+            try t.putKey("-----END PRIVATE KEY-----");
+            try t.put("\";\n", .{});
+            const out = try scrubbed(t.has.written());
+            defer gpa.free(out);
+            errdefer std.debug.print("{d} characters, {d} a line, after {s}\n", .{ body.len, width, form[0] });
+            try testing.expectEqualStrings(t.want.written(), out);
+        };
+    }
+}
+
+test "a private key joined into one line goes when the width of a screen broke it" {
+    var bytes: [64][64]u8 = undefined;
+    const body = try std.mem.concat(gpa, u8, makeBody(26, 24, &bytes));
+    defer gpa.free(body);
+    var t: Text = .{};
+    defer t.deinit();
+    try t.put("  key: \"", .{});
+    try t.putKey("-----BEGIN PRIVATE KEY-----");
+    try t.put("\\n", .{});
+    try t.putKey(body[0..43]);
+    var at: usize = 43;
+    while (at < body.len) : (at += 80) {
+        try t.put("\n", .{});
+        try t.putKey(body[at..@min(at + 80, body.len)]);
+    }
+    try t.put("\\n", .{});
+    try t.putKey("-----END PRIVATE KEY-----");
+    try t.put("\"\n", .{});
+    const out = try scrubbed(t.has.written());
+    defer gpa.free(out);
+    try testing.expectEqualStrings(t.want.written(), out);
+}
+
+// PowerShell writes a line end as a backtick and a letter, which reads as the first of each line.
+test "a private key goes from a PowerShell text to its last line" {
+    var bytes: [64][64]u8 = undefined;
+    for ([_][2]usize{ .{ 1, 64 }, .{ 2, 64 }, .{ 3, 54 }, .{ 26, 24 } }) |size| for ([_][]const u8{ "`n", "`r`n" }) |line_end| {
+        const body = makeBody(size[0], size[1], &bytes);
+        var text: std.Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try text.writer.print("$key = \"-----BEGIN PRIVATE KEY-----{s}", .{line_end});
+        for (body) |line| try text.writer.print("{s}{s}", .{ line, line_end });
+        try text.writer.writeAll("-----END PRIVATE KEY-----\"\n");
+        const out = try scrubbed(text.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("{d} lines, the last of {d}, {s}\n", .{ size[0], size[1], line_end });
+        try expectGone(body, out);
+    };
+}
+
+test "a private key goes with a last line of one character, between empty lines" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(2, 64, &bytes)[1];
+    const text = try std.mem.concat(gpa, u8, &.{ "-----BEGIN PRIVATE KEY-----\n\n", body[0..63], "\n", body[63..], "\n\n-----END PRIVATE KEY-----\n" });
+    defer gpa.free(text);
+    const out = try scrubbed(text);
+    defer gpa.free(out);
+    try expectGone(&.{body[0..63]}, out);
+}
+
 // Each line of a log says when it was written and how bad it is, and neither stays the same.
 test "a whole key goes from a log whose lines start with different words" {
     const before = [_][]const u8{
@@ -730,6 +828,7 @@ test "base64 near a text that only names a key's lines stays" {
     defer gpa.free(blob);
     const begin = "-----BEGIN PRIVATE KEY-----";
     const end = "-----END PRIVATE KEY-----";
+    const far: [200]u8 = @splat('.');
     const texts = [_][]const []const u8{
         // A public key right after a sentence, an image, a package's checksum.
         &.{ "Never paste a file that starts with -----BEGIN OPENSSH PRIVATE KEY-----\nssh-rsa ", blob[0..372], " ana@example.org\n" },
@@ -742,6 +841,30 @@ test "base64 near a text that only names a key's lines stays" {
         &.{ "const begin = \"", begin, "\"\nfunc ", "TestThatTheServerReadsAPrivateKeyInPKCS8AndRefusesItInPKCS1", "(t *testing.T) {}\nconst end = \"", end, "\"\n" },
         &.{ "const a=\"", begin, "\";//# sourceMappingURL=data:application/json;base64,", blob[0..800], "\nconst b=\"", end, "\";" },
         &.{ "Authorization: Bearer ", blob[0..340], "\nthe key has no line that reads ", end, "\n" },
+        // A name in source code that is mixed as base64 is.
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyWithoutHeadersInBase64 + \"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyWithoutHeadersInBase64 + serviceAccountPublicKeyWithoutHeadersInBase64 + \"\\n", end, "\";\n" },
+        // A checksum with a word on one of its sides, or far from one of the two lines.
+        &.{ begin, "\nsha512-", blob[0..88], "\n", end, "\n" },
+        &.{ begin, "\n", blob[0..88], " is its checksum\n", end, "\n" },
+        &.{ begin, "\n", &far, blob[0..88], "\n", end, "\n" },
+        &.{ begin, "\n", blob[0..88], "\n", &far, end, "\n" },
+        // Two checksums with a word between them, or far from one another.
+        &.{ begin, "\n", blob[0..88], " or ", blob[88..176], "\n", end, "\n" },
+        &.{ begin, "\n", blob[0..88], "\n", &far, blob[88..176], "\n", end, "\n" },
+        // Words in other scripts, in a file and as JSON may write them.
+        &.{ "私钥以 ", begin, " 开头。公钥：", blob[0..124], " 以 ", end, " 结尾。\n" },
+        &.{ "{\"text\":\"", begin, " \\u0438 ", blob[0..124], " \\u043a ", end, "\"}\n" },
+        // Two names of one length, of which a value is made in two parts.
+        &.{ "const pem = \"", begin, "\\n\" + stagingServiceAccountPrivateKeyInBase64Part1 + stagingServiceAccountPrivateKeyInBase64Part2 + \"\\n", end, "\";\n" },
+        // A name one character shorter than the shortest key, and names of one letter.
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8 + \"\\n", end, "\";\n" },
+        &.{ "{b:\"", begin, "\",a:\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\",e:\"", end, "\"}" },
+        &.{ "a = \"", begin, "\"\nb = \"", blob[0..88], "\"\nc = \"", end, "\"\n" },
+        &.{ "{\"b\":\"", begin, "\",\"a\":\"", blob[0..88], "\",\"e\":\"", end, "\"}\n" },
+        &.{ "{\"b\" : \"", begin, "\", \"a\" : \"", blob[0..88], "\", \"e\" : \"", end, "\"}\n" },
+        &.{ "[\"b\" => \"", begin, "\", \"a\" => \"", blob[0..88], "\", \"e\" => \"", end, "\"]\n" },
+        &.{ "{\\\"b\\\":\\\"", begin, "\\\",\\\"a\\\":\\\"", blob[0..88], "\\\",\\\"e\\\":\\\"", end, "\\\"}\n" },
     };
     for (texts, 0..) |parts, i| {
         const text = try std.mem.concat(gpa, u8, parts);

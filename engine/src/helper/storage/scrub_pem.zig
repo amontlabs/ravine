@@ -254,10 +254,12 @@ const Key = struct {
     /// marks between them. The marks beside the header and the end line may then be others, as in
     /// source code that goes on after each line with a backslash. A key of one line has no such marks:
     /// that it stands close to both is what shows it. Neither has a key in a log, where the words
-    /// before one line are not those before the next: there each line is one of base64 besides.
+    /// before one line are not those before the next: there each line is one of base64 besides. Lines of
+    /// any other width are a key's where no word stands beside one (`isBare`).
     fn isBlock(key: *const Key) bool {
         const n = key.lines.len;
         if (!key.text.head or !key.text.tail or n == 0) return false;
+        if (key.isBare()) return true;
         const width = key.lines[0].chars;
         if (std.mem.indexOfScalar(usize, &usual_widths, width) == null or key.lines[n - 1].chars > width) return false;
         const mark = key.gap(1);
@@ -271,6 +273,21 @@ const Key = struct {
         if (alike) return true;
         if (!key.near(0) or !key.near(n)) return false;
         for (key.lines) |line| if (line.chars == width and !isMixed(key.window, line)) return false;
+        return true;
+    }
+
+    /// Whether only marks stand between a header, the lines and an end line, all close to one another, and a
+    /// line is as long as the shortest key, or the second as the first: what a program joined into one line, or
+    /// broke at a width of its own. A name in source code is shorter, and two of one length start alike.
+    fn isBare(key: *const Key) bool {
+        const long = for (key.lines) |line| {
+            if (line.chars >= sure_min) break true;
+        } else false;
+        if (!long) {
+            if (key.lines.len == 1 or key.lines[1].chars != key.lines[0].chars) return false;
+            if (std.mem.eql(u8, key.window[key.lines[0].from..][0..8], key.window[key.lines[1].from..][0..8])) return false;
+        }
+        for (0..key.lines.len + 1) |i| if (!key.near(i) or hasWord(key.gap(i)) or hasForeign(key.gap(i))) return false;
         return true;
     }
 
@@ -454,8 +471,11 @@ fn lastRun(window: []const u8, from: usize, to: usize, between: ?[]const u8) ?Ru
     if (to - from > 2 * mark_max + sure_min) return null;
     var at = from;
     while (nextRun(window, at, to)) |run| : (at = run.to) {
-        // The number of the end line's own line.
-        if (isNumber(window[run.from..run.to])) continue;
+        // The number of the end line's own line, or, further from it, the escaped plus between two joined texts
+        // and the letter before one (`"+b"`): no line of an even width leaves one character for the last. With
+        // no mark between lines to go by, one character may be all there is.
+        const one = run.chars == 1 or run.to - run.from == 1;
+        if (one and between != null and run.to < to or isNumber(window[run.from..run.to])) continue;
         const before = window[from..run.from];
         if (like(window[run.to..to], before, .end) != null) return run;
         if (between) |mark| if (like(mark, before, .start) != null and like(mark, before, .end) != null) return run;
@@ -646,11 +666,37 @@ fn isCased(run: []const u8) bool {
     return std.mem.indexOfAny(u8, run, std.ascii.lowercase) != null and std.mem.indexOfAny(u8, run, std.ascii.uppercase) != null;
 }
 
-/// Whether `mark` holds a word, other than those of the two lines of a key with a password.
+/// Whether `mark` holds a word, other than those of the two lines of a key with a password. The letter
+/// that Python writes before bytes (`b"`) is none, nor are the slashes of a comment and the letter of a line
+/// end in PowerShell (`` `n ``). A name of one letter in JSON (`"a" : "`) is one.
 fn hasWord(mark: []const u8) bool {
     if (std.mem.indexOf(u8, mark, "DEK-Info: ") != null) return false;
     var at: usize = 0;
-    while (nextRun(mark, at, mark.len)) |run| : (at = run.to) if (!isNumber(mark[run.from..run.to])) return true;
+    while (nextRun(mark, at, mark.len)) |run| : (at = run.to) {
+        const text = mark[run.from..run.to];
+        // One sign written as its code, `\u002B`, holds a letter and is none.
+        if (run.chars == 1 and text.len > 1) continue;
+        if (std.mem.indexOfAny(u8, text, std.ascii.letters) == null) continue;
+        if (text.len > 1) return true;
+        if (run.from > 0 and mark[run.from - 1] == '`') continue;
+        const quoted = std.mem.trimStart(u8, mark[run.to..], "\\");
+        if (quoted.len == 0 or (quoted[0] != '"' and quoted[0] != '\'')) return true;
+        // Behind the quote a line of the key starts, which may do so with a plus, or a line end is written.
+        const inside = std.mem.trimStart(u8, quoted[1..], "+");
+        if (inside.len > 0 and inside[0] != '\\') return true;
+    }
+    return false;
+}
+
+/// Whether a letter of another script than ours is in `mark`, by itself or as JSON escapes it: a character
+/// from U+00C0 on that is none of the arrows, quotes and boxes from U+2000 to U+2FFF.
+fn hasForeign(mark: []const u8) bool {
+    for (mark, 0..) |c, i| {
+        if (c >= 0xC3 and c != 0xE2) return true;
+        if (c != 'u' or i == 0 or mark[i - 1] != '\\' or !digitsAt(mark[i + 1 ..], 4, 16)) continue;
+        const code = std.fmt.parseInt(u16, mark[i + 1 ..][0..4], 16) catch continue;
+        if (code >= 0xC0 and code >> 12 != 2) return true;
+    }
     return false;
 }
 
