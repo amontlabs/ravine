@@ -27,8 +27,8 @@
   .ws-mob-only { display: inline; }
 }
 
-/* First-paint stability for the prerendered page (takeover.ts + workshop/index.html): at an address with a hash or
-   a query, the body the build drew stays hidden until the script has drawn that address's own view. */
+/* First-paint stability for the prerendered page (takeover.ts + workshop/index.html): at an address with a hash,
+   the body the build drew stays hidden until the script has drawn that address's own view. */
 .ws-hold #workshop-root[data-prerendered] .ws-body { visibility: hidden; }
 
 /* ---- Single calm Workshop bar ---- */

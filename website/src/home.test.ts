@@ -117,6 +117,28 @@ describe('the home page', () => {
     expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
   });
 
+  it('holds the Workshop back until its script has run only at an address that names a view of its own', () => {
+    vi.useFakeTimers();
+    const scripts = [...parse(workshop).querySelectorAll('head script:not([src])')].map((node) => node.textContent!);
+    const hold = new Function(scripts.find((source) => source.includes('ws-hold'))!);
+    const held = (address: string) => {
+      window.history.replaceState(null, '', address);
+      hold();
+      return document.documentElement.classList.contains('ws-hold');
+    };
+    try {
+      // A link shared elsewhere comes back with a query that says where from.
+      for (const address of ['/workshop', '/workshop?utm_source=x', '/workshop?fbclid=1']) expect(held(address), address).toBe(false);
+      for (const address of ['/workshop#built', '/workshop?utm_source=x#area/computers']) {
+        expect(held(address), address).toBe(true);
+        document.documentElement.classList.remove('ws-hold');
+      }
+    } finally {
+      document.documentElement.classList.remove('ws-hold');
+      vi.useRealTimers();
+    }
+  });
+
   it('has the shared header on Home and Workshop, and the flush footer navigation with the Legal link on every page', () => {
     const links = [...doc.querySelectorAll('.site-header nav a')];
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);

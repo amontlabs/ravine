@@ -27,7 +27,7 @@
           if (!document.querySelector('#workshop-root[data-prerendered]') && document.readyState !== 'loading') return;
           root.classList.remove('ws-hold');
         };
-        if (location.hash.length > 1 || location.search) root.classList.add('ws-hold');
+        if (location.hash.length > 1) root.classList.add('ws-hold');
         setTimeout(bare, 4000);
         addEventListener('error', (event) => { if (event.target instanceof HTMLScriptElement) bare(); }, true);
       })();
