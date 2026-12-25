@@ -960,6 +960,36 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) Rea
     return real.readFileAlloc(gpa, path, max);
 }
 
+/// Room for a `T`, none of it written. The system finds memory for a page at its first write:
+/// a large table left mostly empty takes what was put in it, and no more. `Allocator.create` and
+/// `alloc` write over the whole of it in a build with safety checks, and so does `free`:
+/// `destroyUnwritten` frees this.
+pub fn createUnwritten(gpa: std.mem.Allocator, comptime T: type) error{OutOfMemory}!*T {
+    const room = try allocUnwritten(gpa, T, 1);
+    return &room[0];
+}
+
+pub fn destroyUnwritten(gpa: std.mem.Allocator, one: anytype) void {
+    const info = @typeInfo(@TypeOf(one)).pointer;
+    comptime std.debug.assert(info.size == .one);
+    freeUnwritten(gpa, @as(*[1]info.child, one));
+}
+
+/// `createUnwritten` for `n` of them, which `freeUnwritten` frees.
+pub fn allocUnwritten(gpa: std.mem.Allocator, comptime T: type, n: usize) error{OutOfMemory}![]T {
+    comptime std.debug.assert(@sizeOf(T) > 0);
+    const len = std.math.mul(usize, n, @sizeOf(T)) catch return error.OutOfMemory;
+    if (len == 0) return &.{};
+    const bytes = gpa.rawAlloc(len, .of(T), @returnAddress()) orelse return error.OutOfMemory;
+    return @as([*]T, @ptrCast(@alignCast(bytes)))[0..n];
+}
+
+pub fn freeUnwritten(gpa: std.mem.Allocator, room: anytype) void {
+    const bytes = std.mem.sliceAsBytes(@as([]std.meta.Elem(@TypeOf(room)), room));
+    if (bytes.len == 0) return;
+    gpa.rawFree(bytes, .of(std.meta.Elem(@TypeOf(room))), @returnAddress());
+}
+
 /// A name no other file has: `prefix`, then random hex.
 pub fn uniqueName(buf: []u8, prefix: []const u8) (EntropyError || error{NameTooLong})![]const u8 {
     return real.uniqueName(buf, prefix);

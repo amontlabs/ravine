@@ -212,15 +212,17 @@ pub const Numbered = struct {
     pub const Class = enum { ordinary, kept };
 
     pub fn init(gpa: std.mem.Allocator, bytes_max: usize, entries_max: usize) error{OutOfMemory}!Numbered {
-        const bytes = try gpa.alloc(u8, bytes_max);
-        errdefer gpa.free(bytes);
-        return .{ .bytes = bytes, .entries = try gpa.alloc(Entry, entries_max) };
+        // 11 MiB for the four sources: only what lines reached takes memory.
+        const bytes = try sys.allocUnwritten(gpa, u8, bytes_max);
+        errdefer sys.freeUnwritten(gpa, bytes);
+        return .{ .bytes = bytes, .entries = try sys.allocUnwritten(gpa, Entry, entries_max) };
     }
 
     pub fn deinit(self: *Numbered, gpa: std.mem.Allocator) void {
-        std.crypto.secureZero(u8, self.bytes);
-        gpa.free(self.bytes);
-        gpa.free(self.entries);
+        // The rest was never written.
+        std.crypto.secureZero(u8, self.bytes[0..@intCast(@min(self.byte_hi, self.bytes.len))]);
+        sys.freeUnwritten(gpa, self.bytes);
+        sys.freeUnwritten(gpa, self.entries);
     }
 
     /// Gives the next number to the line `kind` and `fields`, and keeps it; dropped, its number
@@ -3333,6 +3335,25 @@ test "an ordinary line whose wrap would leave less than the kept quarter is drop
     // The same line, kept, is taken.
     n.putAs("k", "{" ++ c36 ++ "}", .kept);
     try testing.expectEqual(@as(usize, 2), n.len);
+}
+
+test "no word of a line is left in the room let go, wherever in it the lines went" {
+    const line = "{\"path\":\"/home/you/notes\"}";
+    var room: [4096]u8 align(@alignOf(Numbered.Entry)) = @splat(0);
+    // Short of the ring's end, up to it, and past it twice.
+    for ([_]u64{ 3, 30, 80 }) |lines| {
+        var held = std.heap.FixedBufferAllocator.init(&room);
+        var n = try Numbered.init(held.allocator(), 1000, 16);
+        for (1..lines + 1) |i| {
+            n.put("file", line);
+            // The recorder holds all but the last few.
+            n.forget(i -| 4);
+        }
+        try testing.expectEqual(@as(u64, 0), n.dropped);
+        try testing.expect(std.mem.find(u8, &room, "notes") != null);
+        n.deinit(held.allocator());
+        try testing.expectEqual(@as(?usize, null), std.mem.find(u8, &room, "notes"));
+    }
 }
 
 test "B6 and B7: program.* accounts route as reports and tool_call facts classify as tool_call" {
