@@ -124,7 +124,8 @@ pub const GapReason = enum {
     structure,
     /// A name longer than a fact holds.
     name_too_long,
-    /// A table of the observer is full.
+    /// A table of the observer is full, or file or directory `Gap.ino` lies in more pieces than it keeps:
+    /// its blocks are said without it until it lies in fewer.
     table_full,
     /// The log was followed again from a later transaction.
     resync,
@@ -2745,8 +2746,12 @@ pub const Observer = struct {
         self.dirs.forget(ino);
         self.owners.forget(ino);
         if (!n.inUse()) return &.{};
-        const got = ext4.extents(&self.geo, n, self.trees(), self.exts, self.tree) catch {
-            self.gap(.{ .reason = if (self.treesSpent()) .evicted else .structure, .commit = seq, .ino = ino });
+        const got = ext4.extents(&self.geo, n, self.trees(), self.exts, self.tree) catch |err| {
+            const refused_as: GapReason = switch (err) {
+                error.TooManyExtents => .table_full,
+                else => .structure,
+            };
+            self.gap(.{ .reason = if (self.treesSpent()) .evicted else refused_as, .commit = seq, .ino = ino });
             return null;
         };
         const exts = self.exts[0..got.extents];
@@ -4158,6 +4163,34 @@ test "an extent tree is read from the transaction that writes it, and every exte
     r.write(&obs, 61, &d);
     const w = r.rec.find(.write).?;
     try testing.expectEqual(@as(u64, 11), w.file.?.ino);
+}
+
+test "a file in more pieces than the observer keeps is unknown by itself, and the rest of its transaction told" {
+    const r = try Rig.init(2048, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var pieces: [ext4.extents_max + 1]image.Run = undefined;
+    for (&pieces, 0..) |*p, i| p.* = .{ .start = 100 + 2 * i, .len = 1 };
+    image.writeInodeTree(r.logical, 11, 0x81A4, pieces.len * block_size, 1, 40, &pieces, 3);
+    image.setInodeUsed(r.logical, 11, true);
+    try image.addEntry(r.logical, image.root_block, 11, "pieces", 1);
+    try r.makeFile(12, "whole", 30);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), 40, 41, image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    for (r.rec.events.items) |e| switch (e) {
+        .gap => |g| {
+            try testing.expectEqual(GapReason.table_full, g.reason);
+            try testing.expectEqual(@as(u32, 11), g.ino);
+        },
+        .fact, .commit => {},
+    };
+    try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    var d: Block = @splat(1);
+    r.write(&obs, 30, &d);
+    try testing.expectEqual(@as(u64, 12), r.rec.find(.write).?.file.?.ino);
 }
 
 test "a journaled block outside the tables, checkpointed, is not data" {

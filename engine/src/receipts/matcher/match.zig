@@ -2012,9 +2012,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             if (h.op == .create or h.is.truncate or h.is.freed) return false;
             if (h.is.content or h.op == .unowned) return true;
-            // The inode's own change, beside the data.
+            // The inode's own change, beside the data; alone where the disk source does not know the blocks.
             const key = h.file orelse return false;
-            return h.op == .change and h.parts.rest and self.lists.inCommit(self.listOf(f.count, key), f.commit).?.lands;
+            if (h.op != .change or !h.parts.rest) return false;
+            return self.lists.inCommit(self.listOf(f.count, key), f.commit).?.lands or self.isBlind(f.count, key.ino, f.commit);
         }
 
         /// Whether what fact `i` shows, beside what the reports of `sum` account for, can be the rest of data
@@ -2777,7 +2778,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 for (self.within(l.names, c, c)) |j| {
                     if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .{ .rest = true });
                 }
-                if (self.lists.inCommit(l, c)) |x| if (x.lands) try self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
+                // Of a file whose blocks are not known, no landing is seen but by this change.
+                if (self.lists.inCommit(l, c)) |x| if (x.lands or self.isBlind(f.count, key.ino, c)) try self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
             var link = self.dir_heads[self.dirBucket(key.ino, c)];
