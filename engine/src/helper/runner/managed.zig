@@ -578,7 +578,8 @@ pub const Runner = struct {
         const info = try sys.stat(disk_path);
         r.disk_bytes = info.size;
         r.disk = .{ .fd = try sys.open(disk_path, .read), .size = info.size };
-        const m = try r.gpa.create(matcher_mod.Matcher);
+        // 72 MiB of tables, of which a computer that does little fills little.
+        const m = try sys.createUnwritten(r.gpa, matcher_mod.Matcher);
         r.matcher = m;
         var secret: [16]u8 = undefined;
         try sys.randomBytes(&secret);
@@ -1045,7 +1046,7 @@ pub const Runner = struct {
         r.store = null;
         if (r.sio) |*s| s.deinit();
         r.sio = null;
-        if (r.matcher) |m| r.gpa.destroy(m);
+        if (r.matcher) |m| sys.destroyUnwritten(r.gpa, m);
         r.matcher = null;
         if (r.disk.fd >= 0) sys.close(r.disk.fd);
         r.vault.wipeAll();
