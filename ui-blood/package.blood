@@ -4,7 +4,22 @@ Package {
     name: "ravine"
     entry: "ravine.main"
     toolchain: "0.0.22"
-    caps: []
+    // The files a person picks in the Mac's own panel.
+    caps: [.Fs]
+    // `live_tests.blood` runs the engine `app/.zig-out` holds, on a folder of its own.
+    test_caps: [.Fs, .Env, .Process, .Clock]
+    // `mac/` and the engine's client library, which `README.md` says how to stage in `lib/`.
+    ffi: Ffi {
+        symbols: ["ravine_presenter_*", "ravine_mac_*"]
+        macos: Link {
+            c_sources: ["mac/shell_shim.m", "mac/secret_field.m", "mac/text_pane.m", "mac/preview_window.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            lib_dirs: ["lib"]
+            libs: ["ravine_client"]
+            frameworks: ["AppKit", "CoreServices", "CoreText", "Network", "QuartzCore", "WebKit"]
+        }
+    }
     deps: [
         Dep {
             name: "ui"

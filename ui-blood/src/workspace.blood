@@ -785,7 +785,7 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.st
     let is_break = data.bench.is_break(line.computer, line.seq)
     // VoiceOver reads what Ravine vouches for with the line: a report, a gap and a damaged line never read as a fact.
     let said: view str = if is_break { words.spoken_failed } else if whole == .Damaged { words.spoken_damaged } else { words.spoken }
-    draw_row(mut v, key, words.summary, said, i, rail, whole, picked(rows, line.seq), send(pick(rows, line.seq)), look) { mut v =>
+    draw_row(mut v, key, words.summary, said, i, rail, whole, picked(rows, line.seq), send(pick(rows, line.seq)), send(.App(.CopySelection)), look) { mut v =>
         v.text_box("seq", ravine.parts.grouped(line.seq), .Fixed(56.0), .Fixed(LINE), inks.number)
         v.text_box("time", if line.row is .Some(row) { ravine.parts.clock(row.time_ns, data.utc_offset_s) } else { "" }, .Fixed(64.0), .Fixed(LINE), inks.soft)
         v.text_box("kind", words.kind, .Fixed(48.0), .Fixed(LINE), inks.word)
@@ -809,12 +809,14 @@ priv fn picked(rows: ravine.state.Rows, number: u64) -> ravine.parts.Held { if r
 /// Picks the row numbered `number`, or lets go of it.
 priv fn pick(rows: ravine.state.Rows, number: u64) -> Event { .App(.Select(if rows.selected == .Some(number) { .None } else { .Some(number) })) }
 
-/// A row that `on_pick` picks, with its rail at the left. The dots of a report follow on from row to row.
+/// A row that `on_pick` picks and whose text `on_copy` copies once it is, with its rail at the left. The dots of a report follow on from row to row.
 /// VoiceOver reads `label`, then `said`.
 @inline
-priv fn draw_row<Msg>(mut v: ui.View<Msg>, key: u64, label: str, said: str, i: u64, rail: ravine.parts.Rail, whole: Holds, held: ravine.parts.Held, move on_pick: Msg, look: ravine.parts.Look, cells: |mut ui.View<Msg>| -> ()) {
+priv fn draw_row<Msg>(mut v: ui.View<Msg>, key: u64, label: str, said: str, i: u64, rail: ravine.parts.Rail, whole: Holds, held: ravine.parts.Held, move on_pick: Msg, move on_copy: Msg, look: ravine.parts.Look, cells: |mut ui.View<Msg>| -> ()) {
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         ravine.parts.pick_area(mut v, label, said, held, move on_pick, look)
+        // ⌘C is the row's own while it has the keyboard, so that a field keeps its own.
+        if held == .On { v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true }, move on_copy) }
         v.row("cells", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { right: 12.0 } }) { mut v =>
             v.decorative()
             ravine.parts.epistemic_rail(mut v, rail, whole == .Damaged, (i % PHASES).to_f32() * ROW, ROW, look)
@@ -828,7 +830,7 @@ priv fn draw_row<Msg>(mut v: ui.View<Msg>, key: u64, label: str, said: str, i: u
 priv const PHASES: u64 = 3
 
 /// The number a row without one is picked by: its name's own, so that a pick stays with the name when rows move.
-priv fn number_of(name: str) -> u64 { std.hash.xxh64(name, 1) }
+pub fn number_of(name: str) -> u64 { std.hash.xxh64(name, 1) }
 
 /// What the record is missing of the disk, then each file that changed and whose path holds `search`.
 priv fn draw_changes<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, search: str, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -858,7 +860,7 @@ priv fn holds_all(data: WorkspaceData) -> Holds { if data.bench.damage is .Some(
 priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravine.presenter.DiffRow, rows: ravine.state.Rows, i: u64, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let number = number_of(change.path)
     let whole = holds_all(data)
-    draw_row(mut v, i, change.path, said_of(whole), i, .Fact, whole, picked(rows, number), send(pick(rows, number)), look) { mut v =>
+    draw_row(mut v, i, change.path, said_of(whole), i, .Fact, whole, picked(rows, number), send(pick(rows, number)), send(.App(.CopySelection)), look) { mut v =>
         v.text("kind", match change.kind { .Added => "A", .Changed => "M", .Removed => "D" }, if change.kind == .Removed { inks.bad } else { inks.soft })
         ravine.parts.cut_text(mut v, "path", change.path, width - 180.0, inks.mono)
         v.text_box("delta", delta_words(change), .Fixed(110.0), .Fixed(LINE), inks.right)
@@ -889,7 +891,7 @@ priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.st
     let number = number_of(total.host)
     // A total counts every line that names the host: it holds only if the latest of them does.
     let whole: Holds = if data.bench.is_damaged(.None, total.last_seq) { .Damaged } else { .Whole }
-    draw_row(mut v, i, total.host, said_of(whole), i, .Fact, whole, picked(rows, number), send(pick(rows, number)), look) { mut v =>
+    draw_row(mut v, i, total.host, said_of(whole), i, .Fact, whole, picked(rows, number), send(pick(rows, number)), send(.App(.CopySelection)), look) { mut v =>
         ravine.parts.cut_text(mut v, "host", total.host, width - 34.0 - 4.0 * (FIGURE + 10.0), inks.mono)
         v.text_box("reached", at_least(data, ravine.parts.grouped(total.reached)), .Fixed(FIGURE), .Fixed(LINE), inks.right)
         v.text_box("out", at_least(data, size_words(total.sent)), .Fixed(FIGURE), .Fixed(LINE), inks.right)
@@ -901,7 +903,7 @@ priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.st
 priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, i: u64, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let exchange = data.exchanges[i]
     let whole: Holds = if data.bench.is_damaged(.None, exchange.seq) { .Damaged } else { .Whole }
-    draw_row(mut v, data.exchanges.len() - 1 - i, exchange.call, said_of(whole), i, .Fact, whole, picked(rows, exchange.seq), send(pick(rows, exchange.seq)), look) { mut v =>
+    draw_row(mut v, data.exchanges.len() - 1 - i, exchange.call, said_of(whole), i, .Fact, whole, picked(rows, exchange.seq), send(pick(rows, exchange.seq)), send(.App(.CopySelection)), look) { mut v =>
         v.text_box("time", ravine.parts.clock(exchange.time_ns, data.utc_offset_s), .Fixed(64.0), .Fixed(LINE), inks.soft)
         ravine.parts.cut_text(mut v, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, 150.0, inks.mono)
         ravine.parts.cut_text(mut v, "status", if exchange.status.is_empty() { "no reply yet" } else { exchange.status }, 90.0, inks.soft)

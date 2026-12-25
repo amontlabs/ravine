@@ -150,105 +150,94 @@ test "a short read has the room of the last answer and no more, and memory one l
     assert rooms == [long, 4096] && out.len() == 10 && out.cap() < 65_536
 }
 
-/// A presenter in C's shapes: its answer to a read is 5000 bytes long, it refuses every view, and it
-/// counts what it was asked to open and to close.
-priv layer LongAnswer: PresenterSys {
-    let opens: Atomic<u64> = Atomic.new(0)
-    let closes: Atomic<u32> = Atomic.new(0)
+test "an answer longer than the first room is read whole, and the next read has the same room" {
+    let out = std.bytes.Bytes.new()
+    assert long_read(mut out) == 0 && out.len() == 5000 && out.view_of()[4999] == 'x'
+    let room = out.cap()
+    assert long_read(mut out) == 0 && out.len() == 5000 && out.cap() == room
+}
 
-    fn open(config: [u8], mut out: u64) -> i32 {
-        out = 7 + opens.fetch_add(1, .Relaxed)
-        0
-    }
-    fn wake_fd(p: u64) -> i32 { if p == 0 { -1 } else { p.to_i32() } }
-    fn close(p: u64, quit_mode: i32, timeout_ms: u32) -> i32 {
-        if p == 7 && quit_mode == 2 && closes.fetch_add(1, .Relaxed) == 0 { 0 } else { 1002 }
-    }
-    fn poll_versions(p: u64, mut out: Versions) -> i32 {
-        if p == 0 { return 1001 }
-        out.total = p
-        out.dirty_mask = TOPIC_RECORD
-        0
-    }
-    fn show(p: u64, view: [u8]) -> i32 { 1003 }
-    fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32 {
-        for byte in mut secret { byte = 0 }
-        out_id = 9
-        0
-    }
-    fn read(p: u64, query: [u8], mut out: [u8], mut out_len: u64) -> i32 {
-        out_len = 5000
-        if out.len() < 5000 { return BUFFER_TOO_SMALL }
-        for i in 0..5000 { out[i] = 'x' }
-        0
-    }
-    fn grain_project(p: u64, request: GrainRequest, mut columns: [GrainColumn], mut out_len: u64) -> i32 { 0 }
-    fn stratum_counts(p: u64, host: u32, computer: u64, now_ns: i64, mut out: StratumCounts, mut particles: [ApertureParticle], mut out_len: u64) -> i32 {
-        out_len = 12
-        0
-    }
-    fn receipt_aperture(p: u64, host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut out: StratumCounts, mut slots: [ReceiptSlot], mut out_len: u64) -> i32 { 30 }
-    fn feed_meta(p: u64, host: u32, computer: u64, mut out: FeedMeta) -> i32 {
-        out.lines = 3
+/// Reads an answer of 5000 bytes.
+priv fn long_read(mut out: std.bytes.Bytes) -> i32 {
+    read_growing(mut out) { room, len =>
+        len = 5000
+        if room.len() < 5000 { return BUFFER_TOO_SMALL }
+        for i in 0..5000 { room[i] = 'x' }
         0
     }
 }
 
+/// `n` engines that no folder of this Mac holds: the C library answers of each, and reaches none.
+priv fn nowhere(n: u64) -> str {
+    let hosts: Vec<str> = ["{\"data_dir\":\"/nonexistent/ravine-$i\"}" for i in 0..n]
+    "{\"hosts\":[${std.text.join(hosts, ",")}]}"
+}
+
 test "the live presenter grows the caller's buffer until the answer fits, and keeps it" {
-    provide { LongAnswer, PresenterApi.Live } {
-        PresenterApi.open(CONFIG)?
+    provide { PresenterSys, PresenterApi.Live } {
+        PresenterApi.open(nowhere(80))?
         let out = std.bytes.Bytes.new()
-        PresenterApi.read_into("{}", mut out)?
-        assert out.len() == 5000
-        assert out.view_of()[4999] == 'x'
+        PresenterApi.read_into(std.json.encode(Query.Fleet), mut out)?
+        assert out.len() > FIRST_ROOM
+        let fleet = std.json.decode_bytes<Fleet>(out)?
+        assert fleet.hosts.len() == 80 && fleet.hosts[79].index == 79
         let room = out.cap()
-        PresenterApi.read_into("{}", mut out)?
-        assert out.len() == 5000
-        assert out.cap() == room
+        PresenterApi.read_into(std.json.encode(Query.Fleet), mut out)?
+        assert out.len() > FIRST_ROOM && out.cap() == room
+        PresenterApi.close(.Detach, 2000)?
     }
 }
 
 test "the live presenter keeps the handle it opened, and gives it up when it closes" {
-    provide { LongAnswer, PresenterApi.Live } {
-        PresenterApi.open(CONFIG)?
-        assert PresenterApi.wake_fd() == 7
-        let versions = PresenterApi.poll_versions()?
-        assert versions.total == 7 && versions.dirty_mask == TOPIC_RECORD
-        assert PresenterApi.feed_meta(0, 1)?.lines == 3
-        PresenterApi.close(.StopAll, 2000)?
+    provide { PresenterSys, PresenterApi.Live } {
         assert PresenterApi.wake_fd() == -1
-        assert (try PresenterApi.close(.StopAll, 2000)).err() == .Some(Error { code: 1002 })
+        PresenterApi.open(nowhere(1))?
+        let fd = PresenterApi.wake_fd()
+        assert fd >= 0 && PresenterApi.wake_fd() == fd
+        let versions = PresenterApi.poll_versions()?
+        assert versions.reserved == [0; 7] && versions.dirty_mask & TOPIC_ALL == versions.dirty_mask
+        assert (try PresenterApi.feed_meta(0, 1)).err() == .Some(Error { code: UNKNOWN_COMPUTER })
+        PresenterApi.close(.Detach, 2000)?
+        assert PresenterApi.wake_fd() == -1
+        assert (try PresenterApi.close(.StopAll, 2000)).err() == .Some(Error { code: INVALID_HANDLE })
     }
 }
 
 test "the live presenter opens no second presenter over the one it holds" {
-    provide { LongAnswer, PresenterApi.Live } {
-        PresenterApi.open(CONFIG)?
-        assert (try PresenterApi.open(CONFIG)).err() == .Some(Error { code: ALREADY_INITIALIZED })
-        assert PresenterApi.wake_fd() == 7
+    provide { PresenterSys, PresenterApi.Live } {
+        PresenterApi.open(nowhere(1))?
+        let fd = PresenterApi.wake_fd()
+        assert (try PresenterApi.open(nowhere(1))).err() == .Some(Error { code: ALREADY_INITIALIZED })
+        assert PresenterApi.wake_fd() == fd
+        PresenterApi.close(.Detach, 2000)?
     }
 }
 
 test "the live presenter fails with the code C answered" {
-    provide { LongAnswer, PresenterApi.Live } {
-        assert (try PresenterApi.poll_versions()).err() == .Some(Error { code: 1001 })
-        PresenterApi.open(CONFIG)?
-        assert (try PresenterApi.show("{}")).err() == .Some(Error { code: 1003 })
+    provide { PresenterSys, PresenterApi.Live } {
+        assert (try PresenterApi.poll_versions()).err() == .Some(Error { code: INVALID_HANDLE })
+        assert (try PresenterApi.open("{}")).err() == .Some(Error { code: INVALID_ARGUMENT })
+        PresenterApi.open(nowhere(1))?
+        assert (try PresenterApi.show("{\"no_such_field\":1}")).err() == .Some(Error { code: INVALID_ARGUMENT })
         let slots: [ReceiptSlot; 2] = [ReceiptSlot {}; 2]
         assert (try PresenterApi.receipt_aperture(0, 7, 1, 2, mut slots)).is_err()
+        PresenterApi.close(.Detach, 2000)?
     }
 }
 
-test "the live presenter hands the secret to C, which wipes it, and counts no particle it has no room for" {
-    provide { LongAnswer, PresenterApi.Live } {
-        PresenterApi.open(CONFIG)?
+test "the live presenter hands the secret to C, which wipes it even when nothing is sent" {
+    provide { PresenterSys, PresenterApi.Live } {
+        PresenterApi.open(nowhere(1))?
         let secret: [u8; 3] = b"abc"
-        assert PresenterApi.act("{}", mut secret)? == 9
-        assert secret == [0, 0, 0]
-        let particles: Vec<ApertureParticle> = [ApertureParticle {} for _ in 0..4]
-        let (_, shown) = PresenterApi.stratum_counts(0, 7, 0, mut particles)?
-        assert shown == 4
+        let add = Do.Call(.Secrets(.Add(SecretAdd { name: "TOKEN", allowed_hosts: ["api.github.com"] })))
+        let asked = try act(Action { history: .Some("0123456789abcdef0123456789abcdef"), do: add }, mut secret)
+        assert asked.err() == .Some(Error { code: ENGINE_UNREACHABLE }) && secret == [0, 0, 0]
+        PresenterApi.close(.Detach, 2000)?
     }
+}
+
+test "what C says it had no room to write is not counted as written" {
+    assert written(12, 4) == 4 && written(3, 4) == 3
 }
 
 test "an event of the Mac is read from its kind and its number" {
@@ -268,94 +257,46 @@ test "an event this window does not know is none" {
     assert mac_event(42, 0) == .None
 }
 
-/// What the shim below was last given.
-priv struct ShimSeen { names: str = "", ids: Vec<u64> = [], state: u32 = 0, key: Vec<u8> = [] }
-
-priv service ShimControl {
-    fn seen() -> ShimSeen
-}
-
-/// The Mac's shim in C's shapes: it keeps the menus and the key it is given, says the secret typed is
-/// as long as `host`, and opens every preview but number 0.
-priv layer Shim: MacSys, ShimControl {
-    let state: Shared<Mutex<ShimSeen>> = Shared.new_mutex(ShimSeen {})
-
-    fn seen() -> ShimSeen { state.with_mutex { s => s.clone() } }
-
-    fn poll_event(mut arg: u64) -> u32 { 0 }
-    fn register_fonts(dir: [u8]) -> u32 { 6 }
-    fn register_materials(host: u64) -> u32 { host.to_u32() }
-    fn configure_main_window(host: u64) -> u32 { host.to_u32() }
-    fn install_menus(wake_fd: i32) -> u32 { 1 }
-    fn set_menus(ids: [u64], names: [u8], state_bits: u32) {
-        let listed = std.text.from_utf8_slice(names) ?? ""
-        let numbers = std.slice.to_vec(ids)
-        state.with_mutex { s =>
-            s.names = listed.clone()
-            s.ids = numbers.clone()
-            s.state = state_bits
-        }
-    }
-    fn set_appearance(look: u32) {}
-    fn answer_quit(quit: bool) -> u32 { 2 }
-    fn set_status_item(waiting_count: u32, connected: bool) {}
-    fn configure_deck(host: u64) -> u32 { host.to_u32() }
-    fn secret_show(host: u64, x: f32, y: f32, w: f32, h: f32, dark: bool) {}
-    fn secret_focus(host: u64) {}
-    fn secret_resign(host: u64) {}
-    fn secret_hide(host: u64) {}
-    fn secret_take(host: u64, mut out: [u8], mut out_len: u64) -> u32 {
-        for byte in mut out { byte = 's' }
-        out_len = host
-        if host == 0 { 0 } else { 1 }
-    }
-    fn text_pane_show(host: u64, x: f32, y: f32, w: f32, h: f32, text: [u8], mono: bool, dark: bool) {}
-    fn text_pane_hide(host: u64) {}
-    fn preview_open(preview: u64, computer: u64, store: [u8], proxy_port: u16, key: [u8], ports: [u32], name: [u8], url: [u8]) -> u32 {
-        let given = std.slice.to_vec(key)
-        state.with_mutex { s => s.key = given.clone() }
-        preview.to_u32()
-    }
-    fn preview_allow(preview: u64, ports: [u32]) {}
-    fn preview_close(preview: u64) {}
-    fn preview_close_all() {}
-    fn preview_sweep(stores: [u8]) {}
-}
-
 test "the menus go to the shim one name a line, with no line inside a name" {
-    provide { Shim } {
-        list_menus(Menus {
-            computers: [MenuComputer { id: 0, name: "api\nrefactor" }, MenuComputer { id: 1, name: "docs" }]
-            can_reconnect: true, quit_stops: true
-        })
-        let seen = ShimControl.seen()
-        assert seen.names == "api refactor\ndocs" && seen.ids == [0, 1] && seen.state == 6
-        list_menus(Menus { computers: [], can_inspect: true })
-        assert ShimControl.seen().names == "" && ShimControl.seen().state == 1
+    let menus = Menus {
+        computers: [MenuComputer { id: 0, name: "api\nrefactor" }, MenuComputer { id: 1, name: "docs" }]
+        can_reconnect: true, quit_stops: true
     }
+    let (ids, names, state) = menu_items(menus)
+    assert names == "api refactor\ndocs" && ids == [0, 1] && state == 6
+    let (_, none, inspects) = menu_items(Menus { computers: [], can_inspect: true })
+    assert none == "" && inspects == 1
+}
+
+/// Takes a secret from a shim that says `len` bytes were typed, and that fills all the room it has.
+priv fn taken_as(len: u64, mut room: [u8]) -> u64 {
+    for byte in mut room { byte = 's' }
+    taken_secret(len != 0, len, mut room)
 }
 
 test "a secret the shim says is longer than the room for it is not taken, and nothing of it is left" {
-    provide { Shim } {
-        let room: [u8; 8] = [0; 8]
-        assert take_secret(5, mut room) == 5 && room[4] == 's'
-        assert take_secret(9, mut room) == 0 && room == [0; 8]
-        assert take_secret(8, mut room) == 8
-        assert take_secret(0, mut room) == 0 && room == [0; 8]
-    }
+    let room: [u8; 8] = [0; 8]
+    assert taken_as(5, mut room) == 5 && room[4] == 's'
+    assert taken_as(9, mut room) == 0 && room == [0; 8]
+    assert taken_as(8, mut room) == 8
+    assert taken_as(0, mut room) == 0 && room == [0; 8]
 }
 
 test "a preview's key reaches the shim and is wiped, whether the window opened or not" {
-    provide { Shim } {
+    for answer in [1u32, 0] {
         let key: [u8; 4] = b"5f1d"
-        let opened = Preview { id: 4, computer: 7, store: "store", proxy_port: 8080, ports: [196611000], name: "api", url: "http://localhost:3000" }
-        assert open_preview(opened, mut key)
-        assert key == [0; 4] && ShimControl.seen().key == [53, 102, 49, 100]
-        let again: [u8; 4] = b"5f1d"
-        let refused = Preview { id: 0, computer: 7, store: "store", proxy_port: 8080, ports: [], name: "api", url: "http://localhost:3000" }
-        assert !open_preview(refused, mut again)
-        assert again == [0; 4]
+        let given: Vec<u8> = []
+        let opened = open_with(mut key) { with =>
+            given = std.slice.to_vec(with)
+            answer
+        }
+        assert opened == (answer == 1) && key == [0; 4] && given == [53, 102, 49, 100]
     }
+}
+
+test "a text the shim writes is as long as it says, and none when it does not fit" {
+    let room: [u8; 8] = b"/Users\0\0"
+    assert text_in(room, 6) == "/Users" && text_in(room, 0) == ""
 }
 
 test "what is asked of the presenter is written as the presenter reads it" {
@@ -463,7 +404,7 @@ test "the fake presenter answers nothing before it is opened or after it is clos
         let columns: [GrainColumn; 4] = [GrainColumn {}; 4]
         let particles: Vec<ApertureParticle> = [ApertureParticle {} for _ in 0..4]
         let slots: [ReceiptSlot; 4] = [ReceiptSlot {}; 4]
-        let closed = Error { code: HANDLE_CLOSED }
+        let closed = Error { code: INVALID_HANDLE }
         assert (try show(View {})).err() == .Some(closed)
         assert (try PresenterApi.poll_versions()).err() == .Some(closed)
         assert (try read<Fleet>(.Fleet, mut scratch)).err() == .Some(closed)
@@ -802,10 +743,10 @@ test "the fake Mac keeps what it was asked, tells its events oldest first, and g
         MacShellApi.secret_show(1, ui.Rect { x: 904.0, y: 56.0, w: 336.0, h: 28.0 }, true)
         MacShellApi.set_menus(Menus { computers: [MenuComputer { id: 0, name: "api-refactor" }, MenuComputer { id: 1, name: "docs-site" }], quit_stops: true })
         MacShellApi.text_pane_show(1, ui.Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, "{}", .Mono, true)
-        assert MacShellApi.register_materials(1) && MacShellApi.configure_main_window(1) && MacShellApi.install_menus(3) && MacShellApi.configure_deck(1)
+        assert MacShellApi.register_materials(1) && MacShellApi.configure_main_window(1) && MacShellApi.open_events() == 3 && MacShellApi.configure_deck(1)
         assert MacShellApi.FakeControl.calls() == [
             "set_status_item 2 true", "secret_show 904.0 56.0 336.0 28.0", "set_menus 0:api-refactor,1:docs-site"
-            "text_pane_show mono {}", "register_materials", "configure_main_window", "install_menus", "configure_deck"
+            "text_pane_show mono {}", "register_materials", "configure_main_window", "open_events", "configure_deck"
         ]
         MacShellApi.FakeControl.type_secret("hunter2")
         let small: [u8; 4] = ['x'; 4]
@@ -1875,7 +1816,7 @@ test "a logout stops the computers through the presenter, then closes it and let
         assert stopped == [.Quit(.StopIdle), .AnswerQuit(true)]
         carry_out(s, move stopped, mut scratch)?
         assert ravine.presenter.MacShellApi.FakeControl.calls() == ["answer_quit true"]
-        assert (try ravine.presenter.show(s.view())).err() == .Some(ravine.presenter.Error { code: ravine.presenter.HANDLE_CLOSED })
+        assert (try ravine.presenter.show(s.view())).err() == .Some(ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE })
     }
 }
 

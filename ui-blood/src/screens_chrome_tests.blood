@@ -417,6 +417,27 @@ test "the titlebar counts the other computers that wait, and opens Servers while
     assert page.s.place == .Overview
 }
 
+test "the words of the key for Jump to stand in its middle, as those of the keys beside it do" {
+    let b = open(fake())
+    let (key, words) = (rect(b, bar("jump")), rect(b, bar("jump").child("shown").child("words")))
+    assert words.h > 0.0 && std.f32.abs((words.y + words.h / 2.0) - (key.y + key.h / 2.0)) <= 0.5
+}
+
+test "a command too long for the titlebar is said beside its pill while that is pointed at" {
+    let page = in_computer()
+    page.ssh_command = "ssh -F /Users/polar/Library/ravine/aside.conf api-refactor"
+    let b = open(page)
+    let said = bar("room").child("command").child("text")
+    assert is_drawn(b, bar("ssh")) && !is_drawn(b, said)
+    let pill = rect(b, bar("ssh"))
+    b.play(mut page, [.Move { x: pill.x + 4.0, y: pill.y + 4.0 }])
+    assert spoken(b, said) == page.ssh_command && rect(b, said).x > pill.right() && rect(b, said).right() < rect(b, bar("jump")).x
+    b.play(mut page, click(pill))
+    assert page.effects == [ravine.state.Effect.Copy(page.ssh_command.clone())]
+    b.play(mut page, [.Move { x: pill.x, y: 300.0 }])
+    assert !is_drawn(b, said)
+}
+
 /// The line of a row of the strip, and the keys at its right.
 priv fn link_row() -> ui.Id { strips().child("link").index(5).child("line") }
 
@@ -1639,7 +1660,7 @@ test "VoiceOver hears which of a few is picked, whether a menu is open, and what
     let page = sized(in_computer(), MAIN_MIN)
     let b = open(page)
     let jump = bar("jump").child("action")
-    assert spoken(b, jump) == "Jump to" && spoken(b, bar("jump").child("shown")) == "⌘K"
+    assert spoken(b, jump) == "Jump to" && spoken(b, bar("jump").child("shown").child("words")) == "⌘K"
     let .Some(switcher) = b.w.a11y.node(bar("switcher").child("action")) else { assert false; return }
     assert (switcher.flags & ui.EXPANDED) == 0 && spoken(b, bar("switcher").child("action")) == "api-refactor"
     take(mut page, [ravine.state.Msg.Toggle(.Switcher)])

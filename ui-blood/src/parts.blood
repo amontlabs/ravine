@@ -301,8 +301,10 @@ pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, m
             pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), pad: ui.Insets.zero()
             radius, font: unseen_font()
         }), move msg)
-        v.text_box("shown", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
-        v.decorative()
+        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.text_box("words", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+        }
     }
 }
 
@@ -824,14 +826,6 @@ pub enum Caliper {
     Hold { span: Span }
     /// The drag ended with nothing new to hold.
     Release
-}
-
-pub fn Receipt.apply(mut r: Receipt, caliper: Caliper) {
-    match caliper {
-        .Preview { span } => { r.preview = .Some(span) }
-        .Hold { span } => { r = Receipt { held: .Some(span) } }
-        .Release => { r.preview = .None }
-    }
 }
 
 pub fn Receipt.shown(r: Receipt) -> Option<Span> { if r.preview is .Some(_) { r.preview } else { r.held } }

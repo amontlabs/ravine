@@ -216,6 +216,7 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
             let key = v.style(flat_style(look, look.label_face))
             v.button_box("overview", "Overview", .Hug, .Fixed(KEY_HEIGHT), key, send(.State(.Open(.Overview))))
             let is_narrow = s.breakpoint < .Medium
+            let says_command = false
             let jump = if is_narrow { ravine.copy.SHORTCUTS_JUMP_TO } else { "Jump to ⌘K" }
             // What stands at the right is drawn whole, and the name of the computer takes what is left.
             let fixed = TRAFFIC_LIGHTS + 10.0 + 6.0 * 8.0 + ravine.parts.button_width(mut v, jump, look) + ravine.parts.button_width(mut v, "Secrets ⌘5", look)
@@ -263,10 +264,14 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                         ravine.parts.optical_pill(mut v, "ssh", data.ssh_command, send(move copy), look)
                     } else {
                         ravine.parts.optical_pill(mut v, "ssh", "ssh", send(move copy), look)
+                        // Pointed at, the pill says beside it what it copies.
+                        says_command = v.hover_within(v.scope_id().child("ssh"))
                     }
                 }
             }
-            v.spacer("room", .Fill, .Fixed(0.0))
+            if says_command {
+                v.row("room", ui.Box { h: .Fixed(KEY_HEIGHT), align: .Center }) { mut v => ravine.parts.tooltip(mut v, "command", data.ssh_command, look) }
+            } else { v.spacer("room", .Fill, .Fixed(0.0)) }
             if s.place == .Overview {
                 ravine.parts.optical_button(mut v, "new", "New computer", .Raised, .Ready, send(.State(.Toggle(.NewComputer))), look)
             }

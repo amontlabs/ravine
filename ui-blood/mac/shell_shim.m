@@ -1,5 +1,6 @@
 // Fonts, materials, the main window's chrome, the menus, the menu bar item and what macOS says to the
-// app, each event kept in one queue that Blood polls.
+// app, each event kept in one queue that Blood polls; and what the window asks of the Mac beside: its clock,
+// its keyboard, the app's folders and the start of the engine.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
 #endif
@@ -10,6 +11,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // MARK: Events
@@ -18,7 +21,7 @@ enum { EVENT_CAP = 256 };
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static struct { uint32_t kind; uint64_t arg; } g_events[EVENT_CAP];
 static uint32_t g_first, g_count;
-static int g_wake = -1;
+static int g_wake = -1, g_waited_on = -1;
 
 static void wake_locked(void) {
     while (g_wake >= 0 && write(g_wake, "\1", 1) < 0 && errno == EINTR) {}
@@ -60,6 +63,9 @@ bool rv_push(uint32_t kind, uint64_t arg) {
 
 uint32_t ravine_mac_poll_event(uint64_t *arg) {
     os_unfair_lock_lock(&g_lock);
+    // Under the lock, so that no byte is taken of an event this does not see.
+    char bytes[16];
+    while (g_waited_on >= 0 && read(g_waited_on, bytes, sizeof bytes) > 0) {}
     uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_MAC_NONE;
     if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0;
     if (g_count > 0) {
@@ -75,6 +81,27 @@ uint32_t ravine_mac_poll_event(uint64_t *arg) {
 NSString *rv_text(const uint8_t *bytes, size_t len) {
     if (!bytes || len == 0) return @"";
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+uint64_t rv_put(NSString *text, uint8_t *out, size_t cap) {
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!out || bytes.length > cap) return 0;
+    if (bytes.length > 0) memcpy(out, bytes.bytes, bytes.length);
+    return bytes.length;
+}
+
+NSData *rv_json(id object) { return [NSJSONSerialization dataWithJSONObject:object options:0 error:nil]; }
+
+RavineStr rv_str(NSData *text) { return (RavineStr){ .ptr = text.bytes, .len = text.length }; }
+
+NSDictionary *rv_answer(RavineStatus status, RavineBuf *out) {
+    id answer = nil;
+    if (status.code == 0 && out->ptr) {
+        answer = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out->ptr length:out->len] options:0 error:nil];
+    }
+    ravine_buf_free(out);
+    ravine_buf_free(&status.message);
+    return [answer isKindOfClass:NSDictionary.class] ? answer : nil;
 }
 
 static NSColor *opaque(uint32_t rgb) {
@@ -441,6 +468,19 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
     return 1;
 }
 
+int32_t ravine_mac_open_events(void) {
+    int ends[2];
+    if (g_waited_on >= 0) return g_waited_on;
+    if (pipe(ends) != 0) return -1;
+    (void)fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    bool made = fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0 && ravine_mac_install_menus(ends[1]) != 0;
+    // The shim writes to a copy of its own.
+    close(ends[1]);
+    if (made) g_waited_on = ends[0];
+    else close(ends[0]);
+    return made ? ends[0] : -1;
+}
+
 // The first seven computers have a key: ⌘2 to ⌘4, then ⌘6 to ⌘9, since ⌘5 is Secrets.
 void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
     g_menu_state = state;
@@ -524,5 +564,85 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
         [window setFrameTopLeftPoint:NSMakePoint(MAX(x, NSMinX(screen) + 8), NSMinY(item.frame) - 4)];
     }
     [window invalidateShadow];
+    return 1;
+}
+
+// MARK: The clock, the keyboard, the app's folders and what it keeps
+
+int64_t ravine_mac_clock(int64_t *utc_offset_s) {
+    if (utc_offset_s) *utc_offset_s = NSTimeZone.localTimeZone.secondsFromGMT;
+    return (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+}
+
+uint32_t ravine_mac_key_char(uint32_t code) {
+    CGEventRef press = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, true);
+    if (!press) return 0;
+    CGEventSetFlags(press, 0);
+    UniChar typed[4];
+    UniCharCount count = 0;
+    CGEventKeyboardGetUnicodeString(press, 4, &count, typed);
+    CFRelease(press);
+    return count == 1 ? typed[0] : 0;
+}
+
+static NSString *home(void) {
+    NSString *named = NSProcessInfo.processInfo.environment[@"HOME"];
+    return named.length > 0 ? named : NSHomeDirectory();
+}
+
+uint64_t ravine_mac_folder(uint32_t which, uint8_t *out, size_t cap) {
+    NSString *data = NSProcessInfo.processInfo.environment[@"RAVINE_DATA"], *path = nil;
+    if (which == RAVINE_MAC_FOLDER_DATA) path = data.length > 0 ? data : [home() stringByAppendingPathComponent:@"Library/Application Support/Ravine"];
+    if (which == RAVINE_MAC_FOLDER_RESOURCES) path = NSBundle.mainBundle.resourcePath;
+    if (which == RAVINE_MAC_FOLDER_PROGRAMS) path = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+    return rv_put(path, out, cap);
+}
+
+static NSString *const QUIT_KEY = @"ravine.quitBehavior";
+static NSArray<NSString *> *quit_names(void) { return @[@"ask", @"keep_running", @"stop_computers"]; }
+
+uint32_t ravine_mac_quit_choice(void) {
+    NSUInteger kept = [quit_names() indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:QUIT_KEY] ?: @""];
+    return kept == NSNotFound ? 0 : (uint32_t)kept;
+}
+
+void ravine_mac_keep_quit_choice(uint32_t choice) {
+    if (choice < quit_names().count) [NSUserDefaults.standardUserDefaults setObject:quit_names()[choice] forKey:QUIT_KEY];
+}
+
+// MARK: The engine
+
+uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
+    NSString *data = rv_text(data_dir, data_dir_len);
+    bool is_free = false;
+    RavineStatus asked = ravine_launcher_lock_free((RavineStr){ .ptr = (const char *)data_dir, .len = data_dir_len }, &is_free);
+    ravine_buf_free(&asked.message);
+    if (asked.code != 0 || !is_free) return 0;
+
+    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+    environment[@"HOME"] = home();
+    NSString *log = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine/engine.log"];
+    NSString *programs = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+    NSData *config = rv_json(@{
+        @"data_dir": data, @"executable_dir": programs ?: NSNull.null, @"environment": environment, @"keychain_in_memory": @NO, @"log_path": log,
+    });
+    RavineBuf out = { 0 };
+    NSDictionary *plan = rv_answer(ravine_launcher_resolve(rv_str(config), &out), &out)[@"plan"];
+    if (![plan isKindOfClass:NSDictionary.class]) return 0;
+
+    NSData *command = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
+    NSData *errors = [log dataUsingEncoding:NSUTF8StringEncoding], *given = rv_json(environment);
+    int32_t pid = 0;
+    RavineStatus started = ravine_launcher_spawn(rv_str(command), rv_str(errors), rv_str(given), &pid);
+    ravine_buf_free(&started.message);
+    if (started.code != 0) return 0;
+    // It is this process's child for as long as both run, and one that ended is waited for.
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t ended = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, queue);
+    dispatch_source_set_event_handler(ended, ^{
+        waitpid(pid, NULL, 0);
+        dispatch_source_cancel(ended);
+    });
+    dispatch_resume(ended);
     return 1;
 }

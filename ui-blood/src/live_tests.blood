@@ -1,0 +1,360 @@
+/// Ravine's window with nothing stood in for it below: the engine's own client library, linked, against an engine
+/// that runs. The engine is the one `app/Scripts/build-engine-lib.sh` made, on a folder of its own, and keeps its
+/// secrets in memory: nothing of this Mac's Ravine or of its Keychain is touched.
+namespace ravine.live_tests
+
+priv const ENGINE: str = "../app/.zig-out/bin/ravine-engine"
+/// The longest anything the engine does is waited for, in turns of 20 ms.
+priv const PATIENCE: u64 = 250
+priv const MAC: ravine.presenter.OfHost = ravine.presenter.OfHost { host: 0 }
+/// The engine's own record is that of computer 0.
+priv const ITSELF: u64 = 0
+
+/// Starts an engine on `data` as the app does, and returns its process.
+priv fn start_engine(data: str) -> u64 needs { std.sys.Process } {
+    let line = "\"$ENGINE\" --data \"$data\" --managed-by-app --keychain-in-memory >/dev/null 2>&1 & echo $$!"
+    let shell = std.sys.command("/bin/sh")
+    std.sys.arg(mut shell, "-c")
+    std.sys.arg(mut shell, line)
+    let said: Option<std.sys.Output> = try std.sys.Process.run(shell)
+    let .Some(output) = said else { return 0 }
+    std.num.parse_u64(output.stdout.trim()) ?? 0
+}
+
+priv fn is_running(process: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(process, 0)).is_ok() }
+
+/// Ends an engine that a test left behind.
+priv fn end_engine(process: u64) needs { std.sys.Process } {
+    if process > 1 && is_running(process) { assert (try std.sys.Process.kill(process, 15)).is_ok() }
+}
+
+/// Whether the engine `process` ends by itself.
+priv fn has_ended(process: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..PATIENCE {
+        if !is_running(process) { return true }
+        rest()
+    }
+    false
+}
+
+priv fn rest() needs { std.sys.Clock } { std.time.sleep(std.time.millis(20)) }
+
+priv fn read<T: std.Json>(query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi } {
+    let scratch = std.bytes.Bytes.new()
+    (try ravine.presenter.read<T>(query, mut scratch)).ok()
+}
+
+/// Waits until `is_so`, and says whether it came to be.
+@inline
+priv fn until(is_so: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..PATIENCE {
+        if is_so() { return true }
+        rest()
+    }
+    false
+}
+
+priv fn config(data: str) -> str {
+    std.json.encode(ravine.presenter.Config { hosts: [ravine.presenter.HostConfig { data_dir: .Some(data.clone()) }] })
+}
+
+priv fn is_live() -> bool needs { ravine.presenter.PresenterApi } {
+    read<ravine.presenter.Fleet>(.Fleet) is .Some(fleet) && fleet.hosts.len() == 1 && fleet.hosts[0].phase == .Live && fleet.hosts[0].history is .Some(_)
+}
+
+priv fn add(name: str, history: str) -> ravine.presenter.Action {
+    ravine.presenter.Action {
+        history: .Some(history.clone())
+        do: .Call(.Secrets(.Add(ravine.presenter.SecretAdd { name: name.clone(), allowed_hosts: ["api.github.com"] })))
+    }
+}
+
+test "the presenter in C follows an engine that runs, adds a secret whose bytes it wipes, and projects its record" {
+    provide {
+        ravine.presenter.PresenterSys, ravine.presenter.PresenterApi.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs
+    } {
+        // The path of a socket is 104 bytes at most, which the Mac's own folder for such files takes up.
+        let dir = std.r#test.TempDir.new_in("/tmp", "ravine-live")?
+        defer dir.close_quiet()
+        let engine = start_engine(dir.path())
+        defer end_engine(engine)
+        assert is_running(engine)
+
+        ravine.presenter.PresenterApi.open(config(dir.path()))?
+        assert ravine.presenter.PresenterApi.wake_fd() >= 0
+        assert until({ => is_live() })
+        let versions = ravine.presenter.PresenterApi.poll_versions()?
+        assert versions.total > 0 && versions.fleet > 0 && versions.projection > 0 && versions.dirty_mask & ravine.presenter.TOPIC_FLEET != 0
+
+        ravine.presenter.show(ravine.presenter.View { computer: .Some(ITSELF), docks: [.Secrets] })?
+        let .Some(state) = read<ravine.presenter.Projection>(.Projection(MAC)) else { fail ravine.presenter.Error { code: 0 } }
+        assert state.history.len() == 32 && state.computers.is_empty() && state.secrets.is_empty()
+
+        // What names a thing by its number is asked in the history that number is of, and in no other.
+        let delete = ravine.presenter.Do.Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret: 1 })))
+        let none: [u8; 0] = []
+        let elsewhere = ravine.presenter.Action { history: .Some("0123456789abcdef0123456789abcdef"), do: delete.clone() }
+        assert (try ravine.presenter.act(elsewhere, mut none)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.HISTORY_CHANGED })
+
+        // The value of a secret is in no memory of the window's once the call returns, taken or refused.
+        let refused: [u8; 9] = b"other-one"
+        let holds_none = ravine.presenter.Action { history: .Some(state.history.clone()), do: delete }
+        assert (try ravine.presenter.act(holds_none, mut refused)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT })
+        assert refused == [0; 9]
+        let value: [u8; 16] = b"ghp_0123456789ab"
+        let id = ravine.presenter.act(add("GITHUB_TOKEN", state.history), mut value)?
+        assert id > 0 && value == [0; 16]
+
+        assert until({ => read<ravine.presenter.Projection>(.Projection(MAC)) is .Some(now) && now.secrets.any({ secret => secret.name == "GITHUB_TOKEN" }) })
+        assert until({ => read<ravine.presenter.Kept<ravine.presenter.Secrets>>(.Aux(ravine.presenter.AuxQuery { ask: .Secrets })) is .Some(kept) && kept.value is .Some(held) && held.rows.len() == 1 })
+        assert until({ => read<ravine.presenter.Actions>(.Actions(MAC)) is .Some(actions) && actions.ended.any({ row => row.id == id && row.end == .Some(.Done) }) })
+        let moved = ravine.presenter.PresenterApi.poll_versions()?
+        assert moved.total > versions.total && moved.projection > versions.projection && moved.actions > versions.actions
+
+        // What a frame is drawn from, of the record the engine keeps of itself.
+        assert until({ => (try ravine.presenter.PresenterApi.feed_meta(0, ITSELF)).ok() is .Some(meta) && meta.lines > 0 && !meta.is_unchecked })
+        let meta = ravine.presenter.PresenterApi.feed_meta(0, ITSELF)?
+        assert meta.last_seq > 0 && meta.first_ns != std.i64.MIN && !meta.is_bad && meta.bad_seq == 0
+        let .Some(rows) = read<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { computer: ITSELF, count: 50 })) else { fail ravine.presenter.Error { code: 0 } }
+        assert rows.is_read && !rows.rows.is_empty() && rows.rows[0].row is .Some(newest) && newest.seq == rows.rows[0].seq
+        let words = ravine.workspace.Words.of(rows.rows[0], 0)
+        assert !words.kind.is_empty() && !words.spoken.is_empty()
+
+        let columns: Vec<ravine.presenter.GrainColumn> = Vec.filled(8, ravine.presenter.GrainColumn {})
+        let request = ravine.presenter.GrainRequest { computer: ITSELF, host: 0, t0_ns: meta.first_ns, t1_ns: std.sys.Clock.wall().ns, keeps_later: true }
+        ravine.presenter.PresenterApi.grain_project(request, mut columns)?
+        // Its lines are what the engine did, which the bench marks and does not count.
+        assert columns.any({ column => column.flags & 2 != 0 })
+
+        let particles: Vec<ravine.presenter.ApertureParticle> = [ravine.presenter.ApertureParticle {} for _ in 0..12]
+        let (counts, shown) = ravine.presenter.PresenterApi.stratum_counts(0, ITSELF, std.sys.Clock.wall().ns, mut particles)?
+        assert shown <= 12 && counts.of_kind[4] == 0 && !counts.has_gap
+        let slots: [ravine.presenter.ReceiptSlot; 12] = [ravine.presenter.ReceiptSlot {}; 12]
+        let cut = try ravine.presenter.PresenterApi.receipt_aperture(0, ITSELF, 0, 1, mut slots)
+        assert cut.err() == .Some(ravine.presenter.Error { code: ravine.presenter.UNKNOWN_RECEIPT })
+        assert (try ravine.presenter.PresenterApi.feed_meta(0, 99)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.UNKNOWN_COMPUTER })
+
+        // A window that lets go leaves the engine running, and one that stops it ends it.
+        ravine.presenter.PresenterApi.close(.Detach, 0)?
+        assert ravine.presenter.PresenterApi.wake_fd() == -1 && is_running(engine)
+        ravine.presenter.PresenterApi.open(config(dir.path()))?
+        assert until({ => is_live() })
+        ravine.presenter.PresenterApi.close(.StopIdle, 5000)?
+        assert has_ended(engine)
+    }
+}
+
+// The windows
+
+/// Has the main window take `msg`, with no turn after it.
+priv fn give(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, move msg: ravine.app.Msg) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    assert r.send(mut w, .Main, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+}
+
+/// The same, and the turn after it.
+priv fn send(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, move msg: ravine.app.Msg) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    give(mut r, mut w, move msg)
+    assert ravine.turn(mut r, mut w)
+}
+
+/// A key typed in the main window: `scalar` with no modifier, as the Mac's own loop posts it.
+priv fn typed(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, scalar: u32) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    assert ui.WindowHost.post_event(r.window_handle(.Main), 8, 0, 0, scalar.to_i64()) != 0
+    for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+}
+
+test "the windows follow an engine that runs by its descriptor alone, add a secret typed in the Mac's field, and quit" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterSys, ravine.presenter.PresenterApi.Live, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "ravine-live")?
+        defer dir.close_quiet()
+        let engine = start_engine(dir.path())
+        defer end_engine(engine)
+        ravine.presenter.MacShellApi.FakeControl.set_data(dir.path())
+
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(20)
+        let w = ravine.Windows.new()
+        ravine.open(mut r, mut w)?
+        assert w.presenter_fd >= 0
+        // Nothing here asks the presenter anything: its descriptor alone wakes the window.
+        for _ in 0..PATIENCE { if w.app.s.is_connected { break }; assert ravine.turn(mut r, mut w) }
+        assert w.app.s.is_connected && w.app.fleet.hosts.len() == 1 && w.app.engines.len() == 1 && w.app.toasts.is_empty()
+        let calls = ravine.presenter.MacShellApi.FakeControl.calls()
+        for call in ["start_engine ${dir.path()}", "configure_main_window", "open_events", "register_materials", "set_status_item 0 true"] { assert calls.contains(call) }
+
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .State(.Form(.Some(.AddSecret))))
+        send(mut r, mut w, .Dock(.Text { field: .SecretName, text: "GITHUB_TOKEN" }))
+        send(mut r, mut w, .Dock(.Text { field: .SecretHosts, text: "api.github.com, github.com" }))
+        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("secret_show ") })
+        // Return with nothing typed asks nothing, and the form stays with what was typed in it.
+        ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.dock_form == .Some(.AddSecret) && w.app.dock.secret_name == "GITHUB_TOKEN" && w.app.toasts.len() == 1
+        ravine.presenter.MacShellApi.FakeControl.type_secret("ghp_0123456789ab")
+        ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.dock_form is .None && w.app.dock.secret_name == "" && w.app.dock.secret_hosts == ""
+        for _ in 0..PATIENCE { if !w.app.secrets.is_empty() { break }; assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets.len() == 1 && w.app.secrets[0].name == "GITHUB_TOKEN" && w.app.secrets[0].allowed_hosts == ["api.github.com", "github.com"]
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("secret_hide")
+
+        // With no computer active a quit stops the engine: the presenter is closed a turn after its descriptor was let go.
+        give(mut r, mut w, .State(.Quit))
+        assert w.app.leaving == .Some(.StopIdle) && ravine.presenter.PresenterApi.wake_fd() >= 0
+        assert !ravine.turn(mut r, mut w)
+        assert ravine.presenter.PresenterApi.wake_fd() == -1 && has_ended(engine)
+    }
+}
+
+/// The windows over the fake presenter and the fake Mac, after their first turns.
+priv fn fake_windows(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>) -> ravine.Windows needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} fails { ravine.presenter.Error } {
+    r.set_idle_wait_ms(0)
+    let w = ravine.Windows.new()
+    ravine.open(mut r, mut w)?
+    for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+    w
+}
+
+test "what is read is made ready once, by what is looked at, and the Mac is told of it" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        assert w.app.lanes.lanes.len() == 3 && w.app.lanes.counts.len() == 3 && w.app.entries.len() == 5
+        // The fork's lane leaves its parent's, and every lane is on the axis.
+        assert w.app.lanes.lanes[1].fork is .Some(fork) && fork.parent == 0 && w.app.lanes.lanes[0].crest.len() > 0
+        let calls = ravine.presenter.MacShellApi.FakeControl.calls()
+        assert calls.contains("set_menus 0:api-refactor,1:api-refactor-try,2:docs-site") && calls.contains("set_status_item 2 true")
+        assert w.app.look.materials && w.app.look.label_face == ui.FACE_USER + 1
+        assert w.app.links.ssh == .On && w.app.links.cli == .Off && w.app.toasts.is_empty()
+
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        let shown = w.app.shown
+        assert shown.window.count == 8
+        assert shown.window.words.len() == 8 && shown.window.has_gap
+        assert shown.bench.checkpoints.len() == 3
+        assert shown.columns.len() == 240 && shown.meta.lines == 8
+        assert shown.chamber.words.len() == 3
+        assert w.app.workspace_data() is .Some(_)
+        send(mut r, mut w, .State(.Select(.Some(8))))
+        send(mut r, mut w, .State(.ToggleInspector))
+        assert w.app.shown.inspected is .Some(line) && line.line.seq == 8
+        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show wrap {\"v\":1,\"seq\":8") })
+        send(mut r, mut w, .State(.CopySelection))
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard().starts_with("{\"v\":1,\"seq\":8") && w.app.toasts == ["Copied"]
+
+        // The fork has the past of the computer it came from under its own.
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 8 })))
+        assert w.app.shown.bench.stretches.len() == 2 && w.app.shown.bench.stretches[0].computer == 7 && w.app.shown.bench.damage is .Some(_)
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("text_pane_hide")
+    }
+}
+
+test "the letters and the keys that pick a lens reach the state from the window, whatever the keyboard's layout" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        typed(mut r, mut w, 0xE9)
+        assert w.app.s.lens == .Diff && w.app.shown.diff.value is .Some(diff) && diff.rows.len() == 2
+        typed(mut r, mut w, '"')
+        assert w.app.s.lens == .Network && w.app.shown.totals.len() == 1
+        typed(mut r, mut w, '&')
+        assert w.app.s.lens == .Record
+        typed(mut r, mut w, 'b')
+        assert w.app.s.dock == .Some(.Boundary) && w.app.shown.hosts is .Some(lists) && lists.denied == ["registry.npmjs.org"]
+        assert w.app.dock_data().secrets.len() == 2
+        assert ui.WindowHost.post_event(r.window_handle(.Main), 7, 0, 27, 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock is .None
+    }
+}
+
+test "the deck and Settings are windows of their own, and a quit the Mac waits on is answered once the presenter is closed" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.MacShellApi.FakeControl.tell(.StatusItem)
+        ravine.presenter.MacShellApi.FakeControl.tell(.Settings)
+        send(mut r, mut w, .Woken)
+        assert ravine.turn(mut r, mut w)
+        assert r.is_open(.Deck) && r.is_open(.Settings) && ravine.presenter.MacShellApi.FakeControl.calls().contains("configure_deck")
+        assert w.app.s.asks.any({ standing => standing.surface == .Deck }) && w.app.s.asks.any({ standing => standing.surface == .Strip })
+        send(mut r, mut w, .State(.Settings(false)))
+        send(mut r, mut w, .State(.Deck(false)))
+        assert !r.is_open(.Deck) && !r.is_open(.Settings)
+
+        // Escape lets go of what Overview holds before it does anything of the window's.
+        send(mut r, mut w, .State(.QuitPolicy(.KeepRunning)))
+        assert ravine.presenter.MacShellApi.quit_policy() == .KeepRunning
+        ravine.presenter.MacShellApi.FakeControl.tell(.Quit { leaving: true })
+        give(mut r, mut w, .Woken)
+        assert w.app.leaving == .Some(.Detach) && !ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("answer_quit") })
+        assert !ravine.turn(mut r, mut w)
+        let calls = ravine.presenter.MacShellApi.FakeControl.calls()
+        assert calls[calls.len() - 1] == "answer_quit true" && calls[calls.len() - 2] == "preview_close_all"
+        assert (try ravine.presenter.PresenterApi.poll_versions()).err() == .Some(ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE })
+    }
+}
+
+test "the main window comes forward when Ravine is opened from the deck, and for the question a quit asks" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        // It is open already, and may stand behind the windows of another app.
+        assert w.app.s.window_visible && !w.app.comes_forward
+        give(mut r, mut w, .Chrome(.State(.Mac(.Reopen))))
+        assert w.app.comes_forward
+        assert ravine.turn(mut r, mut w)
+        assert !w.app.comes_forward
+        // A computer runs, so a quit asks before it does anything.
+        ravine.presenter.MacShellApi.FakeControl.tell(.Quit { leaving: true })
+        give(mut r, mut w, .Woken)
+        assert w.app.s.overlay == .Some(.QuitConfirm) && w.app.comes_forward
+        assert ravine.turn(mut r, mut w) && !w.app.comes_forward
+        // Moving about while it is asked brings nothing forward again.
+        give(mut r, mut w, .State(.QuitRemember(true)))
+        assert !w.app.comes_forward
+        give(mut r, mut w, .State(.QuitChoice(.Cancel)))
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("answer_quit false")
+    }
+}
+
+// The Mac
+
+test "the Mac's shim answers through the linked C, and does nothing to a window that is not there" {
+    provide { ui.WindowHost, ravine.presenter.MacSys, ravine.presenter.MacShellApi.Live, std.sys.Clock.Live } {
+        let clock = ravine.presenter.MacShellApi.clock()
+        let apart = clock.now_ns - std.sys.Clock.wall().ns
+        assert apart < 1_000_000_000 && apart > -1_000_000_000 && clock.utc_offset_s % 900 == 0
+        let keys = ravine.presenter.MacShellApi.lens_keys()
+        for i in 0..4 { assert keys[i] != 0; for j in 0..i { assert keys[i] != keys[j] } }
+        assert ravine.presenter.MacShellApi.folder(.Data).starts_with("/") && ravine.presenter.MacShellApi.folder(.Programs).starts_with("/")
+        // The name the web data already on a Mac is under.
+        assert ravine.presenter.MacShellApi.preview_store("0000000000000000000000000000abcd", 7) == "08566743-0445-81ef-bc95-87b75daf5680"
+        assert ravine.presenter.MacShellApi.register_fonts("../app/Sources/RavineAppUI/Resources/Fonts") == 3
+        assert !ravine.presenter.MacShellApi.register_materials(0) && !ravine.presenter.MacShellApi.configure_main_window(0) && !ravine.presenter.MacShellApi.configure_deck(0)
+        ravine.presenter.MacShellApi.set_menus(ravine.presenter.Menus { computers: [ravine.presenter.MenuComputer { id: 0, name: "atlas" }], can_inspect: true })
+        ravine.presenter.MacShellApi.preview_allow(9, [(3000u32 << 16) | 49152])
+        ravine.presenter.MacShellApi.preview_close(9)
+        let secret: [u8; 8] = [7; 8]
+        assert ravine.presenter.MacShellApi.secret_take(0, mut secret) == 0 && secret == [0; 8]
+        assert ravine.presenter.MacShellApi.poll_event() is .None
+    }
+}

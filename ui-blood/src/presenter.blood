@@ -1,6 +1,6 @@
 /// What Ravine's window talks to, as two services: the engine's presenter, which holds every value
 /// the window shows, and the Mac, which draws what Blood cannot. A `Live` layer calls C; the `Fake`
-/// layers of `fakes.blood` answer from memory, so a screen is tested with no C linked.
+/// layers of `fakes.blood` answer from memory, so a screen is tested with no engine and no window.
 namespace ravine.presenter
 
 /// `RavineVersions`: a count for each thing the window shows, which moves on when that thing changed, and
@@ -79,7 +79,8 @@ pub const UNKNOWN_COMPUTER: i32 = 15
 pub const OPERATION_UNDER_WAY: i32 = 17
 /// The lines held do not say where to cut the receipt, or hold no such line.
 pub const UNKNOWN_RECEIPT: i32 = 30
-pub const HANDLE_CLOSED: i32 = 1002
+/// No presenter is open.
+pub const INVALID_HANDLE: i32 = 1001
 /// What was sent is not what the presenter reads: a field it does not know, or one it needs and lacks.
 pub const INVALID_ARGUMENT: i32 = 1003
 /// A presenter is open already.
@@ -132,28 +133,27 @@ pub service PresenterApi {
     fn close(mode: QuitMode, timeout_ms: u32) fails { Error }
 }
 
-/// The presenter's C functions as `ravine_client.h` declares them: op `x` is `ravine_presenter_x`, a
-/// `[T]` is a pointer and a length, a `mut` is a pointer, and each answers 0 or a code. It is a plain
-/// service, which a test can answer for: `package.blood` grants no `ffi`, and a package that names a C
-/// symbol without that grant has every test refused.
-pub service PresenterSys {
-    fn open(config: [u8], mut out: u64) -> i32
-    fn wake_fd(p: u64) -> i32
-    fn close(p: u64, quit_mode: i32, timeout_ms: u32) -> i32
-    fn poll_versions(p: u64, mut out: Versions) -> i32
-    fn show(p: u64, view: [u8]) -> i32
-    fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32
-    fn read(p: u64, query: [u8], mut out: [u8], mut out_len: u64) -> i32
+/// The presenter's C functions as `ravine_client.h` declares them: a `[T]` is a pointer and a length, a `mut`
+/// is a pointer, and each answers 0 or a code.
+pub extern service PresenterSys {
+    fn open(config: [u8], mut out: u64) -> i32 = "ravine_presenter_open"
+    fn wake_fd(p: u64) -> i32 = "ravine_presenter_wake_fd"
+    fn close(p: u64, quit_mode: i32, timeout_ms: u32) -> i32 = "ravine_presenter_close"
+    fn poll_versions(p: u64, mut out: Versions) -> i32 = "ravine_presenter_poll_versions"
+    fn show(p: u64, view: [u8]) -> i32 = "ravine_presenter_show"
+    fn act(p: u64, action: [u8], mut secret: [u8], mut out_id: u64) -> i32 = "ravine_presenter_act"
+    fn read(p: u64, query: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ravine_presenter_read"
     fn grain_project(p: u64, request: GrainRequest, mut columns: [GrainColumn], mut out_len: u64) -> i32
+        = "ravine_presenter_grain_project"
     fn stratum_counts(
         p: u64, host: u32, computer: u64, now_ns: i64,
         mut out: StratumCounts, mut particles: [ApertureParticle], mut out_len: u64,
-    ) -> i32
+    ) -> i32 = "ravine_presenter_stratum_counts"
     fn receipt_aperture(
         p: u64, host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64,
         mut out: StratumCounts, mut slots: [ReceiptSlot], mut out_len: u64,
-    ) -> i32
-    fn feed_meta(p: u64, host: u32, computer: u64, mut out: FeedMeta) -> i32
+    ) -> i32 = "ravine_presenter_receipt_aperture"
+    fn feed_meta(p: u64, host: u32, computer: u64, mut out: FeedMeta) -> i32 = "ravine_presenter_feed_meta"
 }
 
 priv fn checked(code: i32) fails { Error } {
@@ -182,6 +182,9 @@ priv fn read_growing(mut out: std.bytes.Bytes, read: (mut [u8], mut u64) -> i32)
         out.resize(std.num.min(std.num.max(len, out.len() * 2), MAX_ANSWER), 0)
     }
 }
+
+/// How many of the `n` things there are to write were written in the `room` given for them.
+priv fn written(n: u64, room: u64) -> u64 { std.num.min(n, room) }
 
 pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
     let handle: Atomic<u64> = Atomic.new(0)
@@ -220,7 +223,7 @@ pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
         let counts = StratumCounts {}
         let n: u64 = 0
         checked(PresenterSys.stratum_counts(p, host, computer, now_ns, mut counts, mut particles, mut n))?
-        (counts, std.num.min(n, particles.len()))
+        (counts, written(n, particles.len()))
     }
     fn receipt_aperture(
         host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
@@ -229,7 +232,7 @@ pub layer PresenterApi.Live: PresenterApi needs { PresenterSys } {
         let counts = StratumCounts {}
         let n: u64 = 0
         checked(PresenterSys.receipt_aperture(p, host, computer, from, to, mut counts, mut slots, mut n))?
-        (counts, std.num.min(n, slots.len()))
+        (counts, written(n, slots.len()))
     }
     fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
         let out = FeedMeta {}
@@ -315,9 +318,11 @@ priv fn mac_event(kind: u32, arg: u64) -> Option<MacEvent> {
 }
 
 /// A computer of the Go menu: the number its item answers with in `MacEvent.Computer`, and its name.
+@derive(Eq)
 pub struct MenuComputer { pub id: u64, pub name: str }
 
 /// What the Go menu lists, in its order, and what the menus let be done now.
+@derive(Eq)
 pub struct Menus {
     pub computers: Vec<MenuComputer>
     pub can_inspect: bool = false, pub can_reconnect: bool = false, pub quit_stops: bool = false
@@ -342,8 +347,9 @@ pub service MacShellApi {
     /// Call it after the first frame: the first run on a Mac compiles the materials.
     fn register_materials(host: u64) -> bool
     fn configure_main_window(host: u64) -> bool
-    /// Adds Ravine's menus and starts the events: `wake_fd` gets a byte when one comes while none waits.
-    fn install_menus(wake_fd: i32) -> bool
+    /// Adds Ravine's menus and starts the events. Answers a descriptor that is readable once one waits and
+    /// that `poll_event` empties, -1 when there is none. Call it once Blood has opened a window.
+    fn open_events() -> i32
     fn set_menus(menus: Menus)
     fn set_appearance(look: Look)
     fn set_status_item(waiting: u32, connected: bool)
@@ -371,72 +377,103 @@ pub service MacShellApi {
     /// Removes the web data of every computer but `stores`. Call it only once every server has said
     /// which computers it has.
     fn preview_sweep(stores: [str])
+    /// The name of the web data of `computer` in `history`, for `Preview.store` and `preview_sweep`.
+    fn preview_store(history: str, computer: u64) -> str
     fn copy_to_clipboard(host: u64, text: str)
+    fn clock() -> Clock
+    /// What the keys that pick a lens type in the keyboard layout of now, by `ravine.state.KEY_LENS_*`.
+    fn lens_keys() -> [u32; 4]
+    /// Empty when the Mac has no such folder.
+    fn folder(which: Folder) -> str
+    /// What quitting does while computers are active, as it was last kept.
+    fn quit_policy() -> ravine.state.QuitPolicy
+    fn keep_quit_policy(policy: ravine.state.QuitPolicy)
+    /// Starts the engine the app holds on `data`, unless one runs there: whether it started one.
+    fn start_engine(data: str) -> bool
 }
 
-/// The shim's C functions as `mac/ravine_mac.h` declares them: op `x` is `ravine_mac_x`. A plain
-/// service for the reason `PresenterSys` is one.
-pub service MacSys {
-    fn poll_event(mut arg: u64) -> u32
-    fn register_fonts(dir: [u8]) -> u32
-    fn register_materials(host: u64) -> u32
-    fn configure_main_window(host: u64) -> u32
-    fn install_menus(wake_fd: i32) -> u32
-    fn set_menus(ids: [u64], names: [u8], state: u32)
-    fn set_appearance(look: u32)
-    fn answer_quit(quit: bool) -> u32
-    fn set_status_item(waiting_count: u32, connected: bool)
-    fn configure_deck(host: u64) -> u32
-    fn secret_show(host: u64, x: f32, y: f32, w: f32, h: f32, dark: bool)
-    fn secret_focus(host: u64)
-    fn secret_resign(host: u64)
-    fn secret_hide(host: u64)
-    fn secret_take(host: u64, mut out: [u8], mut out_len: u64) -> u32
+/// The Mac's time in nanoseconds since 1970, and how many seconds its clock is ahead of UTC.
+@derive(Copy, Eq, Show)
+pub struct Clock { pub now_ns: i64, pub utc_offset_s: i64 }
+
+/// A folder the window needs: the engine's data directory, the app's resources, and its programs.
+@derive(Copy, Eq, Show)
+pub enum Folder { Data, Resources, Programs }
+
+/// The shim's C functions as `mac/ravine_mac.h` declares them.
+pub extern service MacSys {
+    fn poll_event(mut arg: u64) -> u32 = "ravine_mac_poll_event"
+    fn register_fonts(dir: [u8]) -> u32 = "ravine_mac_register_fonts"
+    fn register_materials(host: u64) -> u32 = "ravine_mac_register_materials"
+    fn configure_main_window(host: u64) -> u32 = "ravine_mac_configure_main_window"
+    fn open_events() -> i32 = "ravine_mac_open_events"
+    fn set_menus(ids: [u64], names: [u8], state: u32) = "ravine_mac_set_menus"
+    fn set_appearance(look: u32) = "ravine_mac_set_appearance"
+    fn answer_quit(quit: bool) -> u32 = "ravine_mac_answer_quit"
+    fn set_status_item(waiting_count: u32, connected: bool) = "ravine_mac_set_status_item"
+    fn configure_deck(host: u64) -> u32 = "ravine_mac_configure_deck"
+    fn secret_show(host: u64, x: f32, y: f32, w: f32, h: f32, dark: bool) = "ravine_mac_secret_show"
+    fn secret_focus(host: u64) = "ravine_mac_secret_focus"
+    fn secret_resign(host: u64) = "ravine_mac_secret_resign"
+    fn secret_hide(host: u64) = "ravine_mac_secret_hide"
+    fn secret_take(host: u64, mut out: [u8], mut out_len: u64) -> u32 = "ravine_mac_secret_take"
     fn text_pane_show(host: u64, x: f32, y: f32, w: f32, h: f32, text: [u8], mono: bool, dark: bool)
-    fn text_pane_hide(host: u64)
+        = "ravine_mac_text_pane_show"
+    fn text_pane_hide(host: u64) = "ravine_mac_text_pane_hide"
     fn preview_open(
         preview: u64, computer: u64, store: [u8], proxy_port: u16, key: [u8], ports: [u32], name: [u8], url: [u8],
-    ) -> u32
-    fn preview_allow(preview: u64, ports: [u32])
-    fn preview_close(preview: u64)
-    fn preview_close_all()
-    fn preview_sweep(stores: [u8])
+    ) -> u32 = "ravine_mac_preview_open"
+    fn preview_allow(preview: u64, ports: [u32]) = "ravine_mac_preview_allow"
+    fn preview_close(preview: u64) = "ravine_mac_preview_close"
+    fn preview_close_all() = "ravine_mac_preview_close_all"
+    fn preview_sweep(stores: [u8]) = "ravine_mac_preview_sweep"
+    fn preview_store(history: [u8], computer: u64, mut out: [u8]) -> u64 = "ravine_mac_preview_store"
+    fn clock(mut utc_offset_s: i64) -> i64 = "ravine_mac_clock"
+    fn key_char(code: u32) -> u32 = "ravine_mac_key_char"
+    fn folder(which: u32, mut out: [u8]) -> u64 = "ravine_mac_folder"
+    fn quit_choice() -> u32 = "ravine_mac_quit_choice"
+    fn keep_quit_choice(choice: u32) = "ravine_mac_keep_quit_choice"
+    fn start_engine(data_dir: [u8]) -> u32 = "ravine_mac_start_engine"
 }
 
-/// Lists `menus` for the shim, which reads the names one a line: a name of two lines would put every
-/// item after it under the number of another.
-priv fn list_menus(menus: Menus) needs { MacSys } {
+/// What the shim is given of `menus`: the numbers of their computers, the names, one a line, and the bits of
+/// what can be done now. A name of two lines would put every item after it under the number of another.
+priv fn menu_items(menus: Menus) -> (Vec<u64>, str, u32) {
+    let ids: Vec<u64> = [computer.id for computer in menus.computers]
+    let names: Vec<str> = [std.text.replace(computer.name, "\n", " ") for computer in menus.computers]
     let inspect: u32 = if menus.can_inspect { 1 } else { 0 }
     let reconnect: u32 = if menus.can_reconnect { 2 } else { 0 }
     let stops: u32 = if menus.quit_stops { 4 } else { 0 }
-    let ids: Vec<u64> = [computer.id for computer in menus.computers]
-    let names: Vec<str> = [std.text.replace(computer.name, "\n", " ") for computer in menus.computers]
-    MacSys.set_menus(ids, std.text.join(names, "\n"), inspect | reconnect | stops)
+    (ids, std.text.join(names, "\n"), inspect | reconnect | stops)
 }
 
-/// Takes what was typed in the secret field into `out`, and returns its length: 0, with nothing of it
-/// left in `out`, when the shim took none or says it is longer than `out`.
-priv fn take_secret(host: u64, mut out: [u8]) -> u64 needs { MacSys } {
-    let len: u64 = 0
-    if MacSys.secret_take(host, mut out, mut len) != 0 && len <= out.len() { return len }
+/// The length of the secret the shim put in `out`: 0, with nothing of it left in `out`, when it took none or says
+/// it is longer than `out`.
+priv fn taken_secret(is_taken: bool, len: u64, mut out: [u8]) -> u64 {
+    if is_taken && len <= out.len() { return len }
     std.mem.volatile_zero(mut out)
     0
 }
 
-/// Opens the window of `preview` with `key`, and wipes `key` whatever the shim answers.
-priv fn open_preview(preview: Preview, mut key: [u8]) -> bool needs { MacSys } {
-    let p = preview
-    let opened = MacSys.preview_open(p.id, p.computer, p.store, p.proxy_port, key, p.ports, p.name, p.url) != 0
+/// Has `open` open a window with `key`, and wipes `key` whatever it answers.
+priv fn open_with(mut key: [u8], open: |[u8]| -> u32) -> bool {
+    let opened = open(key) != 0
     std.mem.volatile_zero(mut key)
     opened
 }
+
+/// The first `len` bytes of `room`, where the shim wrote a text: empty when it wrote none.
+priv fn text_in(room: [u8], len: u64) -> str { std.text.from_utf8_slice(room[0..std.num.min(len, room.len())]) ?? "" }
 
 pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn register_fonts(dir: str) -> u32 { MacSys.register_fonts(dir) }
     fn register_materials(host: u64) -> bool { MacSys.register_materials(host) != 0 }
     fn configure_main_window(host: u64) -> bool { MacSys.configure_main_window(host) != 0 }
-    fn install_menus(wake_fd: i32) -> bool { MacSys.install_menus(wake_fd) != 0 }
-    fn set_menus(menus: Menus) { list_menus(menus) }
+    fn open_events() -> i32 { MacSys.open_events() }
+    fn set_menus(menus: Menus) {
+        let (ids, names, state) = menu_items(menus)
+        MacSys.set_menus(ids, names, state)
+    }
     fn set_appearance(look: Look) { MacSys.set_appearance(match look { .System => 0, .Dark => 1, .Light => 2 }) }
     fn set_status_item(waiting: u32, connected: bool) { MacSys.set_status_item(waiting, connected) }
     fn configure_deck(host: u64) -> bool { MacSys.configure_deck(host) != 0 }
@@ -455,17 +492,53 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn secret_focus(host: u64) { MacSys.secret_focus(host) }
     fn secret_resign(host: u64) { MacSys.secret_resign(host) }
     fn secret_hide(host: u64) { MacSys.secret_hide(host) }
-    fn secret_take(host: u64, mut out: [u8]) -> u64 { take_secret(host, mut out) }
+    fn secret_take(host: u64, mut out: [u8]) -> u64 {
+        let len: u64 = 0
+        let is_taken = MacSys.secret_take(host, mut out, mut len) != 0
+        taken_secret(is_taken, len, mut out)
+    }
     fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
         MacSys.text_pane_show(host, frame.x, frame.y, frame.w, frame.h, text, wrap == .Mono, dark)
     }
     fn text_pane_hide(host: u64) { MacSys.text_pane_hide(host) }
-    fn preview_open(preview: Preview, mut key: [u8]) -> bool { open_preview(preview, mut key) }
+    fn preview_open(preview: Preview, mut key: [u8]) -> bool {
+        let p = preview
+        open_with(mut key) { with => MacSys.preview_open(p.id, p.computer, p.store, p.proxy_port, with, p.ports, p.name, p.url) }
+    }
     fn preview_allow(preview: u64, ports: [u32]) { MacSys.preview_allow(preview, ports) }
     fn preview_close(preview: u64) { MacSys.preview_close(preview) }
     fn preview_close_all() { MacSys.preview_close_all() }
     fn preview_sweep(stores: [str]) { MacSys.preview_sweep(std.text.join(std.slice.to_vec(stores), "\n")) }
+    fn preview_store(history: str, computer: u64) -> str {
+        let uuid: [u8; 36] = [0; 36]
+        let len = MacSys.preview_store(history, computer, mut uuid)
+        text_in(uuid, len)
+    }
     fn copy_to_clipboard(host: u64, text: str) { let _ = ui.WindowHost.clipboard_write(host, text) }
+    fn clock() -> Clock {
+        let utc_offset_s: i64 = 0
+        let now_ns = MacSys.clock(mut utc_offset_s)
+        Clock { now_ns, utc_offset_s }
+    }
+    fn lens_keys() -> [u32; 4] {
+        [
+            MacSys.key_char(ravine.state.KEY_LENS_1), MacSys.key_char(ravine.state.KEY_LENS_2)
+            MacSys.key_char(ravine.state.KEY_LENS_3), MacSys.key_char(ravine.state.KEY_LENS_4)
+        ]
+    }
+    fn folder(which: Folder) -> str {
+        let number: u32 = match which { .Data => 0, .Resources => 1, .Programs => 2 }
+        let path: [u8; 1024] = [0; 1024]
+        let len = MacSys.folder(number, mut path)
+        text_in(path, len)
+    }
+    fn quit_policy() -> ravine.state.QuitPolicy {
+        match MacSys.quit_choice() { 1 => .KeepRunning, 2 => .StopComputers, _ => .Ask }
+    }
+    fn keep_quit_policy(policy: ravine.state.QuitPolicy) {
+        MacSys.keep_quit_choice(match policy { .Ask => 0, .KeepRunning => 1, .StopComputers => 2 })
+    }
+    fn start_engine(data: str) -> bool { MacSys.start_engine(data) != 0 }
 }
 
 /// What a line is shown as (`RavineLineKind`, in its order): the `kind` of a particle and of a slot, and
@@ -992,6 +1065,10 @@ pub struct Fleet {
     pub image: str = ""
 }
 
+/// A program of this Mac that a computer may reach, under the name it was given.
+@derive(std.Json, Eq, Show)
+pub struct ServiceRow { pub port: u16, pub name: str }
+
 /// A computer's row of the state. A fork names the computer it came from and the checkpoint it started
 /// at. `hosts` are those it may reach, `read_hosts` those whose traffic the boundary reads, and
 /// `ask_revision` the number of its open ask as last seen.
@@ -1001,7 +1078,7 @@ pub struct ComputerRow {
     pub last_checkpoint: Option<u64> = .None, pub parent_computer: Option<u64> = .None
     pub parent_checkpoint: Option<u64> = .None, pub op: Option<u64> = .None
     pub hosts: Vec<str>, pub read_hosts: Vec<str>, pub ask_unlisted: bool = false, pub ask_revision: u64 = 0
-    pub pause_cause: Option<PauseCause> = .None
+    pub pause_cause: Option<PauseCause> = .None, pub services: Vec<ServiceRow> = []
 }
 
 /// A secret, never its value.
@@ -1104,13 +1181,24 @@ pub fn AskLineRow.reads_whole(line: AskLineRow) -> bool {
 
 pub fn LinkRow.reads_whole(link: LinkRow) -> bool { chars_of(link.url) <= ASK_WHOLE_MAX }
 
+/// A rule of a computer: of the port `service` of this Mac when that is not 0.
+@derive(std.Json)
+pub struct Rule { pub method: str = "", pub path: str = "", pub service: u16 = 0 }
+
+@derive(std.Json)
+pub struct RuleRow { pub computer: u64, pub rule: Rule }
+
+/// An extension installed on a computer.
+@derive(std.Json)
+pub struct ExtensionRow { pub computer: u64, pub id: str, pub enabled: bool }
+
 /// What `Query.Projection` answers: the state of one engine. Every number in it is of `history`.
 @derive(std.Json)
 pub struct Projection {
     pub history: str, pub seq: u64
     pub computers: Vec<ComputerRow>, pub secrets: Vec<SecretRow>, pub attachments: Vec<AttachmentRow>
     pub links: Vec<LinkRow>, pub ports: Vec<PortRow>, pub operations: Vec<OperationRow>
-    pub ask_lines: Vec<AskLineRow>
+    pub ask_lines: Vec<AskLineRow>, pub rules: Vec<RuleRow> = [], pub extensions: Vec<ExtensionRow> = []
 }
 
 pub fn Projection.computer(p: Projection, id: u64) -> Option<view ComputerRow> {
@@ -1458,6 +1546,63 @@ pub struct Fact { pub kind: str, pub text: str }
 /// missing of the span: the rows are then at least what changed.
 @derive(std.Json)
 pub struct Diff { pub gaps: Vec<Fact> = [], pub omitted_gaps: u64 = 0, pub rows: Vec<DiffRow> }
+
+/// What `Ask.SshInfo` reads: the command that reaches a computer, and whether `~/.ssh/config` makes it work.
+@derive(std.Json)
+pub struct SshInfo { pub config_installed: bool, pub ssh_command: str }
+
+/// Where an extension comes from. A `Missing` one left the engine, and computers still have it.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ExtensionOrigin { Shipped, Imported, Missing }
+
+/// How many rules an extension brings, by what they do.
+@derive(std.Json, Copy)
+pub struct RuleGrants { pub allow: u32 = 0, pub hold: u32 = 0, pub deny: u32 = 0 }
+
+/// What installing an extension would grant.
+@derive(std.Json)
+pub struct ExtensionGrants {
+    pub hosts_to_allow: Vec<str> = [], pub hosts_to_read: Vec<str> = [], pub rules: RuleGrants = RuleGrants {}
+    pub services: Vec<ServiceRow> = []
+}
+
+/// An extension the engine holds. One that is `Missing` has no more than its id.
+@derive(std.Json)
+pub struct ExtensionSummary {
+    pub id: str, pub origin: ExtensionOrigin, pub name: Option<str> = .None, pub digest: Option<str> = .None
+    pub grants: Option<ExtensionGrants> = .None
+}
+
+/// What `Ask.Extensions` reads.
+@derive(std.Json)
+pub struct ExtensionList { pub extensions: Vec<ExtensionSummary> }
+
+/// The screen a panel is of.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PanelScreen { Traffic, Computer, Overview }
+
+@derive(std.Json)
+pub struct PanelRow {
+    pub extension: str, pub panel: str
+    @std.Json(rename: "where")
+    pub screen: Option<PanelScreen> = .None
+}
+
+/// What `Ask.Panels` and `Query.Traffic` read.
+@derive(std.Json)
+pub struct PanelList { pub panels: Vec<PanelRow> }
+
+/// A figure of a panel, whose value is a number, a text, a yes or no, or nothing.
+@derive(std.Json)
+pub struct PanelItem { pub label: str, pub value: std.json.Value }
+
+/// One part of a panel. Only a `summary` has items: a table and a list have rows, which nothing here reads.
+@derive(std.Json)
+pub struct PanelWidget { pub kind: str, pub items: Vec<PanelItem> = [] }
+
+/// What `Ask.Panel` reads: what the panel makes of a computer's record, `counted` rows of it.
+@derive(std.Json)
+pub struct PanelView { pub counted: u64, pub widgets: Vec<PanelWidget> }
 
 /// Says what the window shows.
 pub fn show(view: View) needs { PresenterApi } fails { Error } {

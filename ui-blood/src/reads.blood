@@ -1,0 +1,544 @@
+/// What the window reads of the presenter, and makes ready to draw. Each is read again when the presenter says it
+/// moved on, or when the person looks at something else, and never for a frame.
+namespace ravine.app
+
+/// The answer to `query`. None when it was refused: what was read before stands.
+priv fn got<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
+    (try ravine.presenter.read<T>(query, mut scratch)).ok()
+}
+
+/// What an engine last answered to a read the window shows. None until it did.
+priv fn kept<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
+    let .Some(answer) = got<ravine.presenter.Kept<T>>(query, mut scratch) else { return .None }
+    answer.value
+}
+
+priv fn aux(host: u32, move ask: ravine.presenter.Ask) -> ravine.presenter.Query { .Aux(ravine.presenter.AuxQuery { host, ask }) }
+
+// The engines
+
+/// Reads again what `dirty` says moved on of each host followed, and all of one that was not read yet. A host whose
+/// engine shows no state keeps what was read of it.
+priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi } {
+    let followed: Vec<u32> = [host.index for host in fleet.hosts if host.is_followed]
+    engines.retain { engine => followed.contains(engine.host) }
+    for host in followed {
+        let of = ravine.presenter.OfHost { host }
+        let at = engines.find_index { engine => engine.host == host }
+        if at is .Some(i) {
+            if dirty & (ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_FLEET) != 0 {
+                if move got<ravine.presenter.Projection>(.Projection(of), mut scratch) is .Some(next) { engines[i].projection = move next }
+            }
+            if dirty & (ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS) != 0 {
+                if move got<ravine.presenter.Actions>(.Actions(of), mut scratch) is .Some(next) { engines[i].actions = move next }
+            }
+            if dirty & ravine.presenter.TOPIC_HISTORY != 0 {
+                if move got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) is .Some(next) { engines[i].history = move next }
+            }
+            continue
+        }
+        let .Some(projection) = got<ravine.presenter.Projection>(.Projection(of), mut scratch) else { continue }
+        let .Some(actions) = got<ravine.presenter.Actions>(.Actions(of), mut scratch) else { continue }
+        let history = got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) ?? ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+        engines.push(ravine.presenter.Engine { host, projection, actions, history })
+    }
+}
+
+/// The hosts for `ravine.state.Msg.Fleet`, each with how many operations its engine carries out.
+priv fn hosts_seen(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine]) -> Vec<ravine.state.HostSeen> {
+    let hosts = ravine.state.seen(fleet)
+    for host in mut hosts {
+        if ravine.presenter.engine_of(engines, host.host) is .Some(engine) { host.operations = engine.projection.operations.len().to_u32() }
+    }
+    hosts
+}
+
+/// What waits for an answer on every host.
+priv fn waiting(engines: [ravine.presenter.Engine]) -> u32 {
+    let n: u64 = 0
+    for engine in engines {
+        n += engine.projection.links.len()
+        for line in engine.projection.ask_lines { if line.status == .Held { n += 1 } }
+    }
+    n.to_u32()
+}
+
+// Overview
+
+priv const MINUTE: i64 = 60_000_000_000
+/// How many columns the ridge of a lane is counted in.
+priv const LANE_COLUMNS: u64 = 256
+
+/// The lanes of Overview, one for each computer of the fleet in its order, on an axis that ends now.
+pub struct Lanes {
+    pub lanes: Vec<ravine.parts.Lane> = []
+    pub counts: Vec<ravine.presenter.StratumCounts> = []
+    pub from_ns: i64 = 0
+    pub to_ns: i64 = MINUTE
+    /// When the counts are others with no line come.
+    pub next_change_ns: i64 = std.i64.MAX
+}
+
+/// Where a computer's record starts and ends, and when it was forked from which.
+@derive(Copy)
+priv struct Life { host: u32, id: u64, from_ns: i64, to_ns: i64, parent: Option<u64>, forked_ns: Option<i64> }
+
+/// `ns` in nanoseconds from `from` to `to`, as a share of the way. Two times can be further apart than a time holds.
+priv fn share(ns: i64, from: i64, to: i64) -> f32 {
+    ui.clamp01(((ns.to_f64() - from.to_f64()) / std.num.max<f64>(to.to_f64() - from.to_f64(), 1.0)).to_f32())
+}
+
+/// Where the axis starts for records that start at `earliest`: a whole hour, quarter or minute before it.
+priv fn axis_start(earliest: i64, now: i64) -> i64 {
+    let span = now.to_f64() - earliest.to_f64()
+    let step: i64 = if span >= 60.0 * MINUTE.to_f64() { 60 * MINUTE } else if span >= 15.0 * MINUTE.to_f64() { 15 * MINUTE } else { MINUTE }
+    let start = if earliest > std.i64.MIN + step { earliest - std.i64.rem_floor(earliest, step) } else { earliest }
+    std.num.min(start, now - MINUTE)
+}
+
+/// The moment of the newest line held of a computer's record.
+priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi } {
+    let newest = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, count: 1 }), mut scratch)?
+    if newest.rows.is_empty() { return .None }
+    .Some((newest.rows[0].row?).time_ns)
+}
+
+/// Whether nothing more comes to the record of a computer in this state.
+priv fn is_still(state: ravine.presenter.ComputerState) -> bool { state is .Stopped | .Paused }
+
+priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, history: [ravine.presenter.HistoryRow], now: i64, mut scratch: std.bytes.Bytes) -> Life needs { ravine.presenter.PresenterApi } {
+    let id = computer.id
+    let (from, to, forked): (Option<i64>, Option<i64>, Option<i64>) = (.None, .None, .None)
+    for row in history {
+        if row.computer != .Some(id) || row.time_ns is .None { continue }
+        let at = row.time_ns ?? 0
+        from = .Some(std.num.min(from ?? at, at))
+        to = .Some(std.num.max(to ?? at, at))
+        if row.category == .Fork { forked = .Some(at) }
+    }
+    if (try ravine.presenter.PresenterApi.feed_meta(host, id)).ok() is .Some(meta) && meta.first_ns != std.i64.MIN {
+        from = .Some(std.num.min(from ?? meta.first_ns, meta.first_ns))
+    }
+    let start = std.num.min(std.num.max(from ?? now - 5 * MINUTE, forked ?? std.i64.MIN), now)
+    let end = if is_still(computer.state) { std.num.max(last_line_ns(host, id, mut scratch) ?? start, to ?? start) } else { now }
+    let parent: Option<u64> = if projection.computer(id) is .Some(row) { row.parent_computer } else { .None }
+    Life { host, id, from_ns: start, to_ns: std.num.clamp(end, start, now), parent, forked_ns: forked }
+}
+
+/// The lanes at `now`. `is_filtered` says that the History read is not whole: the lanes then read their own.
+priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes) -> Lanes needs { ravine.presenter.PresenterApi } {
+    let lives: Vec<Life> = []
+    for host in fleet.hosts {
+        let engine = ravine.presenter.engine_of(engines, host.index)
+        let whole: Option<ravine.presenter.HistoryRows> = if is_filtered {
+            got<ravine.presenter.HistoryRows>(ravine.overview.Screen {}.history_query(host.index), mut scratch)
+        } else { .None }
+        for computer in host.computers {
+            let .Some(of) = engine else {
+                lives.push(Life { host: host.index, id: computer.id, from_ns: now - MINUTE, to_ns: now, parent: .None, forked_ns: .None })
+                continue
+            }
+            let rows: [ravine.presenter.HistoryRow] = if whole is .Some(history) { history.rows } else { of.history.rows }
+            lives.push(life_of(host.index, computer, of.projection, rows, now, mut scratch))
+        }
+    }
+    if lives.is_empty() { return Lanes { from_ns: now - MINUTE, to_ns: now } }
+    let earliest = now
+    for life in lives { earliest = std.num.min(earliest, life.from_ns) }
+    let out = Lanes { from_ns: axis_start(earliest, now), to_ns: now }
+    let columns: Vec<ravine.presenter.GrainColumn> = Vec.filled(LANE_COLUMNS, ravine.presenter.GrainColumn {})
+    let at: u64 = 0
+    for host in fleet.hosts {
+        for computer in host.computers {
+            let life = lives[at]
+            at += 1
+            let none: [ravine.presenter.ApertureParticle; 0] = []
+            let counts = if (try ravine.presenter.PresenterApi.stratum_counts(life.host, life.id, now, mut none)).ok() is .Some((found, _)) { found } else { ravine.presenter.StratumCounts {} }
+            if counts.next_change_ns > now { out.next_change_ns = std.num.min(out.next_change_ns, counts.next_change_ns) }
+            let request = ravine.presenter.GrainRequest { computer: life.id, host: life.host, t0_ns: life.from_ns, t1_ns: std.num.max(life.to_ns, life.from_ns + 1), keeps_later: true }
+            let is_counted = (try ravine.presenter.PresenterApi.grain_project(request, mut columns)).is_ok()
+            let parent = life.parent
+            let above: Option<u64> = if parent is .Some(id) { lives.find_index({ other => other.host == life.host && other.id == id }) } else { .None }
+            out.counts.push(counts)
+            out.lanes.push(ravine.parts.Lane {
+                name: computer.name.clone(), from: share(life.from_ns, out.from_ns, now), to: share(life.to_ns, out.from_ns, now)
+                lifecycle: ravine.parts.aperture_of(host, computer, counts).lifecycle
+                crest: if is_counted { ravine.parts.ridge_crest([sum(column) for column in columns]) } else { [] }
+                fork: if above is .Some(lane) { .Some(ravine.parts.Fork { parent: lane, at: share(life.forked_ns ?? life.from_ns, out.from_ns, now) }) } else { .None }
+            })
+        }
+    }
+    out
+}
+
+priv fn sum(column: ravine.presenter.GrainColumn) -> u64 {
+    let n: u64 = 0
+    for count in column.counts { n += count }
+    n
+}
+
+// A computer
+
+/// How many columns the bench on the spine is counted in.
+priv const BENCH_COLUMNS: u64 = 240
+/// The particles an aperture has at most (`RAVINE_APERTURE_SLOTS`).
+priv const SLOTS: u64 = 12
+/// How many lines of the record are read at once, and how many of them before the first in view: the wheel
+/// moves among them with nothing read.
+priv const LINES_READ: u32 = 256
+priv const LINES_BEFORE: u64 = 96
+/// How many lines Network and Traffic are made of.
+priv const LENS_LINES: u32 = 2000
+/// How far a list goes on whose end is not read, and how many older lines are read from the disk at its end.
+priv const LINES_BEYOND: u64 = 128
+priv const LINES_OLDER: u32 = 500
+
+/// What a computer's reads were made for. Another is read again.
+@derive(Eq)
+priv struct Looked {
+    place: ravine.state.Place = .Overview
+    lens: ravine.presenter.Lens = .Record
+    span: ravine.state.Span = .Live
+    filter: ravine.presenter.Filter = ravine.presenter.Filter {}
+    selected: Option<u64> = .None
+}
+
+/// The computer shown, as its engine last answered of it.
+pub struct Shown {
+    pub meta: ravine.presenter.FeedMeta = ravine.presenter.FeedMeta {}
+    pub chamber: ravine.workspace.Chamber
+    pub bench: ravine.workspace.Bench
+    pub columns: Vec<ravine.presenter.GrainColumn> = []
+    pub window: ravine.workspace.Window
+    pub inspected: Option<ravine.workspace.Inspected> = .None
+    pub diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    pub totals: Vec<ravine.workspace.HostTotal> = []
+    pub exchanges: Vec<ravine.workspace.Exchange> = []
+    pub panels: Vec<ravine.workspace.Panel> = []
+    /// The panels of the Traffic lens, which the view asks for.
+    pub panel_refs: Vec<ravine.presenter.PanelRef> = []
+    pub hosts: Option<ravine.presenter.HostLists> = .None
+    pub ssh: Option<ravine.presenter.SshInfo> = .None
+    /// The command `ssh` gives, or nothing.
+    pub ssh_command: str = ""
+    pub next_change_ns: i64 = std.i64.MAX
+    /// The highest line the record had when it was last read.
+    priv newest: u64 = 0
+    priv looked: Looked = Looked {}
+}
+
+/// Nothing read of any computer.
+priv fn nothing_shown() -> Shown {
+    Shown {
+        chamber: ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
+        bench: ravine.workspace.Bench.of([ravine.workspace.Stretch { computer: 0, name: "", from_ns: 0, to_ns: 1 }], .None)
+        window: ravine.workspace.Window.of(0, 0, no_rows(), 0)
+        diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
+    }
+}
+
+priv fn no_rows() -> ravine.presenter.RecordRows {
+    ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: false, code: 0, held: 0, may_lack_lines: false, total_lines: 0, total_reports: 0
+        disk: ravine.presenter.DiskReading {}
+    }
+}
+
+/// The computers `id` was forked from, the nearest first, as far as the engine still has them.
+priv fn above(projection: ravine.presenter.Projection, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = id
+    loop {
+        let .Some(row) = projection.computer(at) else { break }
+        let .Some(parent) = row.parent_computer else { break }
+        if parent == id || found.contains(parent) || projection.computer(parent) is .None { break }
+        found.push(parent)
+        at = parent
+    }
+    found
+}
+
+/// The checkpoints of a receipt in the presenter's terms: from 0, one it finds the first of itself.
+priv fn ends(span: ravine.state.Span) -> (u64, u64) { match span { .Live => (0, 0), .Receipt { from, to } => (from, to) } }
+
+/// What the window reads of `computer` of `host` beside what the state asks for: what reaches it over SSH, the
+/// checkpoints of the computers it was forked from, the last receipt for Diff, and the panels of Traffic.
+priv fn asks_beside(s: ravine.state.State, projection: ravine.presenter.Projection, shown: Shown, computer: u64) -> Vec<ravine.presenter.Ask> {
+    let asks: Vec<ravine.presenter.Ask> = [.SshInfo(ravine.presenter.OfComputer { computer })]
+    for parent in above(projection, computer) { asks.push(.Checkpoints(ravine.presenter.OfComputer { computer: parent })) }
+    if s.lens == .Traffic { asks.push(.Panels) }
+    if s.dock == .Some(.Boundary) && s.overlay != .Some(.Extensions) { asks.push(.Extensions) }
+    if s.lens == .Diff && diff_span(s, projection, shown, computer) is .Some(span) {
+        if s.span == .Live || ends(s.span).0 == 0 { asks.push(.Diff(ravine.presenter.Between { computer, from: span.from, to: span.to })) }
+    }
+    asks
+}
+
+/// The checkpoints Diff compares: those of the receipt shown, or of the last one while the record goes on.
+priv fn diff_span(s: ravine.state.State, projection: ravine.presenter.Projection, shown: Shown, computer: u64) -> Option<ravine.parts.Span> {
+    match s.span {
+        .Live => ravine.workspace.last_receipt(projection.computer(computer)?, shown.bench)
+        .Receipt { from, to } => .Some(ravine.parts.Span { from: if from == 0 { shown.bench.before(to)? } else { from }, to })
+    }
+}
+
+/// The past of `computer` on the spine: its own record after those of the computers it was forked from, each up to
+/// the fork.
+priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, meta: ravine.presenter.FeedMeta, now: i64, mut scratch: std.bytes.Bytes) -> ravine.workspace.Bench needs { ravine.presenter.PresenterApi } {
+    let ids: Vec<u64> = [computer.id]
+    ids.append_copy(above(projection, computer.id))
+    let stretches: Vec<ravine.workspace.Stretch> = []
+    // From the one shown to the one furthest above it: each ends where the one before it began.
+    let to = if is_still(computer.state) { last_line_ns(host.index, computer.id, mut scratch) ?? now } else { now }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(row) = projection.computer(id) else { continue }
+        let taken = kept<ravine.presenter.Checkpoints>(aux(host.index, .Checkpoints(ravine.presenter.OfComputer { computer: id })), mut scratch)
+        let checkpoints: Vec<ravine.presenter.CheckpointRow> = if move taken is .Some(rows) { rows.rows } else { [] }
+        for checkpoint in checkpoints { if i == 0 { to = std.num.max(to, checkpoint.created_at_ns) } }
+        let first: Option<i64> = if i == 0 { .Some(meta.first_ns) } else if (try ravine.presenter.PresenterApi.feed_meta(host.index, id)).ok() is .Some(of) { .Some(of.first_ns) } else { .None }
+        let from = if (first ?? std.i64.MIN) != std.i64.MIN { first ?? to } else if !checkpoints.is_empty() { oldest(checkpoints) } else { to - MINUTE }
+        let damage: Option<ravine.workspace.Damage> = .None
+        for c in host.computers {
+            if c.id != id { continue }
+            let .Some(check) = c.check else { continue }
+            let .Some(seq) = check.bad_seq else { continue }
+            damage = .Some(ravine.workspace.Damage { seq, at_ns: line_ns(host.index, id, seq, mut scratch) ?? from })
+        }
+        stretches.push(ravine.workspace.Stretch { computer: id, name: row.name.clone(), from_ns: std.num.min(from, to), to_ns: to, checkpoints, damage })
+        to = std.num.min(from, to)
+    }
+    if stretches.is_empty() { stretches.push(ravine.workspace.Stretch { computer: computer.id, name: computer.name.clone(), from_ns: now - MINUTE, to_ns: now }) }
+    stretches.reverse()
+    ravine.workspace.Bench.of(stretches, computer.damaged_above)
+}
+
+priv fn oldest(checkpoints: Vec<ravine.presenter.CheckpointRow>) -> i64 {
+    let at = std.i64.MAX
+    for checkpoint in checkpoints { at = std.num.min(at, checkpoint.created_at_ns) }
+    at
+}
+
+priv fn line_ns(host: u32, computer: u64, seq: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi } {
+    let line = got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut scratch)?
+    .Some((line.row?).time_ns)
+}
+
+/// What each column of the bench counts: of a computer it was forked from, only what came before the fork.
+priv fn read_columns(host: u32, bench: ravine.workspace.Bench) -> Vec<ravine.presenter.GrainColumn> needs { ravine.presenter.PresenterApi } {
+    let all: Vec<ravine.presenter.GrainColumn> = Vec.filled(BENCH_COLUMNS, ravine.presenter.GrainColumn {})
+    let one: Vec<ravine.presenter.GrainColumn> = Vec.filled(BENCH_COLUMNS, ravine.presenter.GrainColumn {})
+    let own = bench.stretches.len() - 1
+    let (t0_ns, end) = (bench.stretches[0].from_ns, bench.stretches[own].to_ns)
+    let t1_ns = std.num.max(end, t0_ns + 1)
+    for s in 0..bench.stretches.len() {
+        let request = ravine.presenter.GrainRequest { computer: bench.stretches[s].computer, host, t0_ns, t1_ns, keeps_later: s == own }
+        if (try ravine.presenter.PresenterApi.grain_project(request, mut one)).is_err() { continue }
+        let last = if s == own { BENCH_COLUMNS } else { (share(bench.stretches[s].to_ns, t0_ns, t1_ns) * BENCH_COLUMNS.to_f32()).to_u64() }
+        for i in 0..std.num.min(last, BENCH_COLUMNS) {
+            for stratum in 0..all[i].counts.len() { all[i].counts[stratum] += one[i].counts[stratum] }
+            all[i].flags |= one[i].flags
+        }
+    }
+    all
+}
+
+priv fn read_chamber(host: u32, computer: u64, span: ravine.state.Span, now: i64) -> ravine.workspace.Chamber needs { ravine.presenter.PresenterApi } {
+    if span is .Receipt { from, to } {
+        let slots: [ravine.presenter.ReceiptSlot; 12] = [ravine.presenter.ReceiptSlot {}; 12]
+        if (try ravine.presenter.PresenterApi.receipt_aperture(host, computer, from, to, mut slots)).ok() is .Some((counts, n)) {
+            return ravine.workspace.Chamber.receipt(counts, slots[0..n])
+        }
+    } else {
+        let particles: Vec<ravine.presenter.ApertureParticle> = [ravine.presenter.ApertureParticle {} for _ in 0..SLOTS]
+        if (try ravine.presenter.PresenterApi.stratum_counts(host, computer, now, mut particles)).ok() is .Some((counts, n)) {
+            return ravine.workspace.Chamber.live(counts, particles[0..n])
+        }
+    }
+    ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
+}
+
+/// How many lines the list that `answer` is of holds, from the first of those asked for: the whole record says it,
+/// and any other goes on for as long as lines come after those read.
+priv fn count_of(s: ravine.state.State, first: u64, answer: ravine.presenter.RecordRows) -> u64 {
+    let is_whole = s.span == .Live && s.filter == ravine.presenter.Filter {}
+    if is_whole { answer.held } else { first + answer.rows.len() + (if answer.has_more { LINES_BEYOND } else { 0 }) }
+}
+
+/// Whether `window` holds every line that the list draws where it is scrolled to.
+priv fn covers(s: ravine.state.State, window: ravine.workspace.Window) -> bool {
+    let at = ravine.state.list_at(s.rows[0], window.count)
+    let end = window.first + window.answer.rows.len()
+    at.first >= window.first && (at.end <= end || end >= window.count)
+}
+
+/// The lines around those in view of the record's list.
+priv fn read_window(s: ravine.state.State, offset: i64, count: u64, mut scratch: std.bytes.Bytes) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
+    // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
+    let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
+    let .RecordRows(asked) = query else { return .None }
+    let top = std.num.min(s.rows[0].top, asked.first.to_u64() + LINES_BEFORE)
+    let first = top.saturating_sub(LINES_BEFORE)
+    let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
+        host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: first.to_u32(), count: LINES_READ, filter: asked.filter.clone()
+    }), mut scratch)?
+    let whole = count_of(s, first, answer)
+    .Some(ravine.workspace.Window.of(first, whole, answer, offset))
+}
+
+/// The newest lines of the kinds `kinds` that hold what is searched for, for the lens made of them.
+priv fn read_kinds(s: ravine.state.State, host: u32, computer: u64, kinds: u64, mut scratch: std.bytes.Bytes) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
+    let (from, to) = ends(s.span)
+    let filter = ravine.presenter.Filter { kinds: .Some(kinds), search: s.filter.search.clone() }
+    got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }), mut scratch) ?? no_rows()
+}
+
+/// The bits of `ravine.presenter.Filter.kinds` that Network and Traffic are made of.
+priv const HOST_LINES: u64 = 8
+priv const CALL_LINES: u64 = 3
+
+/// The first figures of each panel of Traffic that counted something.
+priv fn read_panels(host: u32, computer: u64, refs: [ravine.presenter.PanelRef], mut scratch: std.bytes.Bytes) -> Vec<ravine.workspace.Panel> needs { ravine.presenter.PresenterApi } {
+    let panels: Vec<ravine.workspace.Panel> = []
+    for of in refs {
+        let ask = ravine.presenter.PanelAsk { computer, extension: of.extension.clone(), panel: of.panel.clone() }
+        let .Some(view) = kept<ravine.presenter.PanelView>(aux(host, .Panel(ask)), mut scratch) else { continue }
+        if view.counted == 0 { continue }
+        for widget in view.widgets {
+            if widget.items.is_empty() { continue }
+            for item in widget.items {
+                let value = match item.value { .Str(text) => text.clone(), .Null => "—", _ => std.json.encode(item.value) }
+                panels.push(ravine.workspace.Panel { title: item.label.clone(), value })
+            }
+            break
+        }
+    }
+    panels
+}
+
+/// How many lines came to the list shown since `newest`, of those it lists.
+priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes.Bytes) -> u64 needs { ravine.presenter.PresenterApi } {
+    let .Workspace { host, computer } = s.place else { return 0 }
+    let query = ravine.presenter.RowsQuery { host, computer, count: LINES_READ, filter: s.filter.clone() }
+    let .Some(answer) = got<ravine.presenter.RecordRows>(.RecordRows(query), mut scratch) else { return 0 }
+    let n: u64 = 0
+    for line in answer.rows { if line.seq > newest { n += 1 } }
+    n
+}
+
+/// The engine's word for how far the Linux image is, while one is made ready.
+@derive(std.Json)
+priv struct ImageStatus { state: str, downloaded_bytes: u64 = 0, total_bytes: u64 = 0 }
+
+priv fn image_of(fleet: ravine.presenter.Fleet) -> Option<ravine.panels.Progress> {
+    if fleet.image.is_empty() { return .None }
+    let .Some(status) = (try std.json.decode<ImageStatus>(fleet.image)).ok() else { return .None }
+    if status.state == "downloading" || status.state == "converting" || status.state == "preparing" {
+        return .Some(ravine.panels.Progress { sent: status.downloaded_bytes, total: status.total_bytes })
+    }
+    .None
+}
+
+// What the docks and the panels read
+
+/// The extensions as the panel of them lists them, for `computer`.
+priv fn catalog_of(list: ravine.presenter.ExtensionList, projection: Option<view ravine.presenter.Projection>, computer: Option<u64>) -> Vec<ravine.panels.Entry> {
+    [
+        ravine.panels.Entry {
+            id: of.id.clone(), name: if of.name is .Some(name) { name.clone() } else { of.id.clone() }
+            digest: if of.digest is .Some(digest) { digest.clone() } else { "" }
+            is_imported: of.origin == .Imported, on: installed(projection, computer, of.id)
+        }
+        for of in list.extensions
+    ]
+}
+
+/// How `computer` has the extension `id`: not at all, on or off.
+priv fn installed(projection: Option<view ravine.presenter.Projection>, computer: Option<u64>, id: str) -> Option<bool> {
+    let (.Some(state), .Some(of)) = (projection, computer) else { return .None }
+    for row in state.extensions { if row.computer == of && row.id == id { return .Some(row.enabled) } }
+    .None
+}
+
+/// What installing the extension whose key is `id` would change.
+priv fn detail_of(list: ravine.presenter.ExtensionList, id: Option<ui.Id>) -> Option<ravine.panels.Detail> {
+    let key = id?
+    for of in list.extensions {
+        if ui.key(of.id) != key { continue }
+        let .Some(grants) = of.grants else { return .None }
+        return .Some(ravine.panels.Detail {
+            allows: grants.hosts_to_allow.clone(), reads: grants.hosts_to_read.clone()
+            rules: grants.rules.allow + grants.rules.hold + grants.rules.deny
+        })
+    }
+    .None
+}
+
+/// The programs of this Mac that `computer` may reach, and how many rules decide the calls of each.
+priv fn services_of(projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Service> {
+    let .Some(row) = projection.computer(computer) else { return [] }
+    let services: Vec<ravine.dock.Service> = []
+    for of in row.services {
+        let (rules, passes_all): (u32, bool) = (0, false)
+        for rule in projection.rules {
+            if rule.computer != computer || rule.rule.service != of.port { continue }
+            rules += 1
+            if rule.rule.method.is_empty() && rule.rule.path.is_empty() { passes_all = true }
+        }
+        services.push(ravine.dock.Service { port: of.port, name: of.name.clone(), rules, all_calls: passes_all })
+    }
+    services
+}
+
+/// The services that the extensions installed on `computer` ask for.
+priv fn presets_of(list: ravine.presenter.ExtensionList, projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Preset> {
+    let presets: Vec<ravine.dock.Preset> = []
+    for of in list.extensions {
+        if installed(.Some(projection), .Some(computer), of.id) is .None { continue }
+        if of.grants is .Some(grants) {
+            for service in grants.services { presets.push(ravine.dock.Preset { port: service.port, name: service.name.clone() }) }
+        }
+    }
+    presets
+}
+
+/// The extensions of `computer` as its boundary shows them.
+priv fn extensions_of(list: ravine.presenter.ExtensionList, projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Extension> {
+    let extensions: Vec<ravine.dock.Extension> = []
+    for row in projection.extensions {
+        if row.computer != computer { continue }
+        let (name, digest) = (row.id.clone(), "")
+        for of in list.extensions {
+            if of.id != row.id { continue }
+            if of.name is .Some(found) { name = found.clone() }
+            if of.digest is .Some(found) { digest = found.clone() }
+        }
+        extensions.push(ravine.dock.Extension { id: row.id.clone(), name, digest, is_enabled: row.enabled })
+    }
+    extensions
+}
+
+/// What Jump to lists for `search`: the computers and the panels whose name holds it, those that start with it first.
+priv fn jump_items(s: ravine.state.State, fleet: ravine.presenter.Fleet) -> Vec<ravine.panels.JumpItem> {
+    let all: Vec<ravine.panels.JumpItem> = []
+    for host in fleet.hosts {
+        if !host.is_followed { continue }
+        for computer in host.computers {
+            let detail = "${ravine.parts.state_word(computer)}${if host.name is .Some(name) { " · $name" } else { "" }}"
+            all.push(ravine.panels.JumpItem { title: computer.name.clone(), detail, go: .Place(.Workspace { host: host.index, computer: computer.id }) })
+        }
+    }
+    all.push(ravine.panels.JumpItem { title: "Overview", detail: "Every computer", go: .Place(.Overview) })
+    all.push(ravine.panels.JumpItem { title: "New computer", detail: "", go: .Panel(.NewComputer) })
+    all.push(ravine.panels.JumpItem { title: ravine.copy.ONBOARDING_HOSTS_TITLE, detail: "", go: .Panel(.Servers) })
+    all.push(ravine.panels.JumpItem { title: ravine.copy.EXTENSIONS_TITLE, detail: "", go: .Panel(.Extensions) })
+    if s.place != .Overview { all.push(ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", go: .Panel(.Import) }) }
+    let wanted = std.text.lower(s.search.trim())
+    let (first, rest): (Vec<ravine.panels.JumpItem>, Vec<ravine.panels.JumpItem>) = ([], [])
+    for item in move all {
+        let title = std.text.lower(item.title)
+        if title.starts_with(wanted) { first.push(move item) } else if title.contains(wanted) { rest.push(move item) }
+    }
+    first.append_move(move rest)
+    first
+}

@@ -14,8 +14,23 @@ the fork lists each change and where it stands upstream.
 | `package.blood` | The package and what it depends on | Yes, except `toolchain`, `url` and `rev`, which `bump.sh` writes |
 | `package.lock` | The commit and the hash of each package | No, `blood pkg lock` writes it |
 | `src/theme.blood` | Colors, sizes, geometry and interface text | Yes. No tool writes it: change a value here and in `app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift` together |
+| `src/main.blood` | The three windows: what each shows, and one turn of them | Yes |
+| `src/app.blood`, `src/reads.blood`, `src/jobs.blood` | What the windows show: what is read of the engine, and what is asked of it, of this Mac and of its servers | Yes |
+| `mac/` | What only macOS can draw or answer, in Objective-C. `ravine_mac.h` says what each function does | Yes |
+| `lib/` | The engine's client library and its header, copied from `app/.zig-out`. Git ignores it | No, `Scripts/build-blood-app.sh` fills it |
+| `dist/` | The app. Git ignores it | No, `Scripts/build-blood-app.sh` makes it |
 
 ## Check and test
+
+The package links the engine's client library, so put it in `lib/` first, and again each time the engine
+changes:
+
+```sh
+ui-blood/Scripts/build-blood-app.sh --stage-only
+```
+
+That builds the engine when `app/.zig-out` has none, and takes the debug symbols out of the library: Blood
+runs a test again each time when it links more than 16 MiB.
 
 Run `blood` from this folder. It looks for `package.blood` in the current folder and the ones above
 it, not at the path you give it.
@@ -23,11 +38,32 @@ it, not at the path you give it.
 ```sh
 cd ui-blood
 blood check .
-blood test src/theme_tests.blood
+blood lint src/
+blood test src/state_tests.blood
 ```
+
+Each `src/*_tests.blood` is a suite, and several can run at once. `src/live_tests.blood` starts the
+`ravine-engine` of `app/.zig-out` on a folder of its own under `/tmp`, with its secrets in memory, and
+opens windows that are not shown.
+
+`mac/shim_tests.m` judges `mac/` alone. Its first lines say how to build and run it.
 
 If you name a store with `--db`, use one that no other checkout uses. `blood` works on the project
 the store was created for, and only warns when you are in another one.
+
+## Build the app
+
+```sh
+ui-blood/Scripts/build-blood-app.sh
+```
+
+The script makes `ui-blood/dist/RavineBlood.app` with the engine inside, signs it for this Mac alone,
+and checks the signature and that the app links nothing but macOS's own libraries. It runs the `blood`
+on your `PATH`; set `BLOOD` to use another one. `--engine` builds the engine again first.
+
+The app is named `com.ravine.RavineBlood`, so its settings are not those of `Ravine.app`. The engine's
+data is the same folder for both: set `RAVINE_DATA` to try the app on another. Without the VM runtime in
+`app/.vm-out`, which `vm/stage.sh` puts there, the app opens and sets up no computer.
 
 ## The pinned version
 
@@ -77,4 +113,5 @@ ships. The entry gives:
   whose files the app contains, for example the Unicode data in `std/unicode.blood`.
 
 The entry is not there yet. That file counts in the `vm/` tree hash, so any change to it needs a new
-VM runtime. Add the entry in the change that first ships this interface.
+VM runtime. Add the entry in the change that first ships this interface. Until then
+`Scripts/build-blood-app.sh` writes it in the copy that `RavineBlood.app` holds.

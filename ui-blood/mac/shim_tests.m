@@ -1,7 +1,7 @@
 // The shim, judged on Blood's real Mac host and real Metal, with no window shown. From this folder, with
 // BLOOD at pkg/ui of the Blood checkout:
 //
-//   xcrun clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I$BLOOD/mac shim_tests.m shell_shim.m text_pane.m \
+//   xcrun clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I$BLOOD/mac shim_tests.m shell_shim.m text_pane.m ../lib/libravine_client.a \
 //     $BLOOD/mac/{shell,metal,a11y}_mac.m -Wl,-framework,{Cocoa,Metal,QuartzCore,CoreText,ImageIO,Carbon} \
 //     -Wl,-framework,{UniformTypeIdentifiers,CoreVideo,IOSurface,Network,WebKit} -o "$OUT/shim_tests"
 //   "$OUT/shim_tests" ../../app/Sources/RavineAppUI/Resources/Fonts [materials.png [test_name]]
@@ -21,6 +21,7 @@
 #include <mach/mach_vm.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -793,7 +794,55 @@ static void test_preview_policy(void) {
     }
     for (NSString *url in @[@"https://cdn.example/x.js", @"HTTP://a/", @"about:blank", @"data:text/html,x", @"blob:http://a/1"]) CHECK(allows_subframe([NSURL URLWithString:url]));
     for (NSString *url in @[@"file:///etc/hosts", @"mailto:a@b.c", @"vscode://open", @"httpx://a", @""]) CHECK(!allows_subframe([NSURL URLWithString:url]));
-    CHECK(has_backslash_in_authority(@"http://a\\b:1/") && has_backslash_in_authority(@"http://a\\") && !has_backslash_in_authority(@"http://a/b\\c"));
+    // The one validate.zig keeps: the web data already on a Mac is under it.
+    NSData *history = [@"0000000000000000000000000000abcd" dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t store[36];
+    CHECK(ravine_mac_preview_store(history.bytes, history.length, 7, store, sizeof store) == 36);
+    CHECK([rv_text(store, sizeof store) isEqualToString:@"08566743-0445-81ef-bc95-87b75daf5680"]);
+    CHECK(ravine_mac_preview_store(history.bytes, history.length, 7, store, 35) == 0);
+}
+
+// Run it last: the events wake its own pipe from then on.
+static void test_open_events(void) {
+    int fd = ravine_mac_open_events();
+    CHECK(fd >= 0 && ravine_mac_open_events() == fd);
+    struct pollfd waited = { .fd = fd, .events = POLLIN };
+    while (ravine_mac_poll_event(NULL) != RAVINE_MAC_NONE) {}
+    CHECK(poll(&waited, 1, 0) == 0);
+    // One that comes while another waits writes no byte, and neither does one taken leave any.
+    CHECK(rv_push(RAVINE_MAC_REOPEN, 0) && rv_push(RAVINE_MAC_SETTINGS, 0) && poll(&waited, 1, 0) == 1);
+    CHECK(next_is(RAVINE_MAC_REOPEN, 0) && next_is(RAVINE_MAC_SETTINGS, 0) && next_is(RAVINE_MAC_NONE, 0) && poll(&waited, 1, 0) == 0);
+    CHECK(rv_push(RAVINE_MAC_REOPEN, 0) && poll(&waited, 1, 0) == 1 && next_is(RAVINE_MAC_REOPEN, 0));
+}
+
+// What the window asks of the Mac beside its events.
+static void test_mac_answers(void) {
+    int64_t offset = -1, now = ravine_mac_clock(&offset);
+    CHECK(llabs(now - (int64_t)(NSDate.date.timeIntervalSince1970 * 1e9)) < 2000000000 && offset == NSTimeZone.localTimeZone.secondsFromGMT);
+    // The four keys that pick a lens type four characters, whatever the layout.
+    NSMutableSet *typed = [NSMutableSet new];
+    for (uint32_t code = 18; code <= 21; code++) [typed addObject:@(ravine_mac_key_char(code))];
+    CHECK(typed.count == 4 && ![typed containsObject:@0]);
+
+    uint8_t path[1024];
+    setenv("RAVINE_DATA", "/tmp/ravine-shim-tests", 1);
+    uint64_t len = ravine_mac_folder(RAVINE_MAC_FOLDER_DATA, path, sizeof path);
+    CHECK([rv_text(path, len) isEqualToString:@"/tmp/ravine-shim-tests"] && ravine_mac_folder(RAVINE_MAC_FOLDER_DATA, path, 5) == 0);
+    unsetenv("RAVINE_DATA");
+    len = ravine_mac_folder(RAVINE_MAC_FOLDER_DATA, path, sizeof path);
+    CHECK([rv_text(path, len) hasSuffix:@"/Library/Application Support/Ravine"]);
+    len = ravine_mac_folder(RAVINE_MAC_FOLDER_PROGRAMS, path, sizeof path);
+    CHECK(len > 0 && [NSFileManager.defaultManager fileExistsAtPath:rv_text(path, len)] && ravine_mac_folder(9, path, sizeof path) == 0);
+
+    CHECK(ravine_mac_quit_choice() == 0);
+    ravine_mac_keep_quit_choice(2);
+    ravine_mac_keep_quit_choice(3);
+    CHECK(ravine_mac_quit_choice() == 2);
+
+    // No engine is started where the person says none is.
+    setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
+    CHECK(ravine_mac_start_engine((const uint8_t *)"/tmp/ravine-shim-tests", 22) == 0);
+    unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
 }
 
 // What the preview proxy at `port` answers for `path`: a page that looks for a port of the Mac, then puts what
@@ -1008,10 +1057,12 @@ int main(int argc, char **argv) {
         RUN(test_secret_window_goes());
         RUN(test_pane());
         RUN(test_deck());
+        RUN(test_mac_answers());
         RUN(test_preview_policy());
         RUN(test_preview());
         RUN(test_preview_sweep());
         RUN(test_preview_reopened());
+        RUN(test_open_events());
         blood_ui_close(g_host);
         NSString *name = NSProcessInfo.processInfo.processName;
         [NSUserDefaults.standardUserDefaults removePersistentDomainForName:name];

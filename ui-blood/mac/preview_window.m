@@ -14,37 +14,28 @@
 
 // MARK: What a page can load
 
-// Between the scheme and the path, WebKit reads a `\` as a `/` and Foundation does not, so the two would
-// not agree on the host.
-static bool has_backslash_in_authority(NSString *address) {
-    NSRange start = [address rangeOfString:@"://"];
-    if (start.location == NSNotFound) return false;
-    NSString *rest = [address substringFromIndex:NSMaxRange(start)];
-    NSRange end = [rest rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
-    return [end.location == NSNotFound ? rest : [rest substringToIndex:end.location] containsString:@"\\"];
+// What the engine's client library says of `url` for a preview of `computer` in `history`: `data_store_id`,
+// and whether it loads in the `main_frame`, as an open forward of the computer alone does, and in a `subframe`.
+static NSDictionary *preview_check(NSString *history, uint64_t computer, NSURL *url, NSSet<NSNumber *> *ports) {
+    NSMutableArray *addresses = [NSMutableArray new];
+    for (NSNumber *open in ports) {
+        [addresses addObject:@{ @"guest_port": @(open.unsignedIntValue >> 16), @"host_port": @(open.unsignedIntValue & 0xffff) }];
+    }
+    NSData *asked = rv_json(@{ @"history": history, @"computer": @(computer), @"url": url.absoluteString ?: @"", @"addresses": addresses });
+    RavineBuf out = { 0 };
+    return rv_answer(ravine_preview_check(rv_str(asked), &out), &out);
 }
 
 static bool allows_main_frame(NSURL *url, uint64_t computer, NSSet<NSNumber *> *ports) {
-    if (!url || has_backslash_in_authority(url.absoluteString)) return false;
-    NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
-    NSString *scheme = parts.scheme.lowercaseString, *host = parts.percentEncodedHost.lowercaseString;
-    bool tls = [scheme isEqualToString:@"https"];
-    if (!(tls || [scheme isEqualToString:@"http"]) || parts.percentEncodedUser || parts.percentEncodedPassword) return false;
-    if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
-    // Read whole: cut to 32 bits, a longer number would pass for an open port.
-    long long port = parts.port ? parts.port.longLongValue : tls ? 443 : 80;
-    if (port < 1 || port > 65535) return false;
-    for (NSNumber *open in ports) {
-        unsigned pair = open.unsignedIntValue;
-        NSString *name = [NSString stringWithFormat:@"%u.c%llu.localhost", pair >> 16, computer];
-        if (port == (pair & 0xffff) && [host isEqualToString:name]) return true;
-    }
-    return false;
+    return [preview_check(@"", computer, url, ports)[@"main_frame"] boolValue];
 }
 
 // A frame inside the page loads what a web page can; any other scheme would hand the address to an app.
-static bool allows_subframe(NSURL *url) {
-    return [@[@"http", @"https", @"about", @"data", @"blob"] containsObject:url.scheme.lowercaseString ?: @""];
+static bool allows_subframe(NSURL *url) { return [preview_check(@"", 0, url, nil)[@"subframe"] boolValue]; }
+
+uint64_t ravine_mac_preview_store(const uint8_t *history, size_t history_len, uint64_t computer, uint8_t *out, size_t cap) {
+    NSString *store = preview_check(rv_text(history, history_len), computer, nil, nil)[@"data_store_id"];
+    return rv_put(store, out, cap);
 }
 
 // WebKit's content rules: every load of this Mac's own names and addresses is blocked but the open

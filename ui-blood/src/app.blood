@@ -1,0 +1,786 @@
+/// Ravine's window over the engine's presenter: what is read, what the person looks at and what is typed, in one
+/// value. `update` takes what a frame, the presenter or the Mac told, does what the state leaves to do outside it,
+/// and reads again only what moved on. A frame draws what is made ready here, and reads nothing.
+namespace ravine.app
+
+pub enum Msg {
+    /// For `ravine.state.reduce`, as it is.
+    State(ravine.state.Msg)
+    Chrome(ravine.chrome.Event)
+    Overview(ravine.overview.Event)
+    Workspace(ravine.workspace.Event)
+    Dock(ravine.dock.Event)
+    Panels(ravine.panels.Event)
+    /// Escape, which nothing on the screen took.
+    Escape
+    /// The presenter's descriptor or the Mac's became readable.
+    Woken
+    /// Something shown is another now with nothing told: `App.due_ns`.
+    Due
+    /// The deck's window took the keyboard, or let it go.
+    DeckFocus(bool)
+}
+
+/// Where the Mac's own views were last put, so that they are told of a place once.
+priv struct Natives {
+    secret: Option<ui.Rect> = .None
+    pane: Option<ui.Rect> = .None
+    text: str = ""
+    dark: bool = true
+}
+
+/// What the Mac was last told of the menus and the menu bar.
+priv struct Told { menus: ravine.presenter.Menus, waiting: u32 = 0, is_connected: bool = false, is_first: bool = true }
+
+pub struct App {
+    pub s: ravine.state.State = ravine.state.State.new()
+    pub look: ravine.parts.Look = ravine.parts.Look.of(.Dark)
+    pub size: ui.Size = MAIN_SIZE
+    /// The main window's handle, 0 before it opened.
+    pub window: u64 = 0
+    pub fleet: ravine.presenter.Fleet = ravine.presenter.Fleet { hosts: [] }
+    pub engines: Vec<ravine.presenter.Engine> = []
+    pub lanes: Lanes = Lanes {}
+    pub entries: Vec<ravine.overview.Entry> = []
+    pub shown: Shown
+    pub overview: ravine.overview.Screen = ravine.overview.Screen {}
+    pub workspace: ravine.workspace.Screen = ravine.workspace.Screen.new()
+    pub dock: ravine.dock.Drafts = ravine.dock.Drafts.new()
+    pub panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
+    /// The secrets of the host shown, the extensions its engine holds, and what the docks make of both.
+    pub secrets: Vec<ravine.presenter.SecretSummary> = []
+    pub extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
+    pub services: Vec<ravine.dock.Service> = []
+    pub presets: Vec<ravine.dock.Preset> = []
+    pub installed: Vec<ravine.dock.Extension> = []
+    pub stored: str = ""
+    /// What the panels list.
+    pub jump: Vec<ravine.panels.JumpItem> = []
+    pub recipes: Vec<ravine.panels.Recipe>
+    pub image: Option<ravine.panels.Progress> = .None
+    pub catalog: Vec<ravine.panels.Entry> = []
+    pub detail: Option<ravine.panels.Detail> = .None
+    /// What was asked of this Mac and of its servers, and what came of it.
+    pub links: Links = Links {}
+    pub toasts: Vec<str> = []
+    /// What the keys that pick a lens type, by `ravine.state.KEY_LENS_*`.
+    pub lens_keys: [u32; 4] = [0; 4]
+    /// The engine's data directory, and the app's own folders.
+    pub data: str = ""
+    pub resources: str = ""
+    pub programs: str = ""
+    /// The window goes once nothing waits on the presenter's descriptor: how the presenter is then closed.
+    pub leaving: Option<ravine.presenter.QuitMode> = .None
+    /// The main window is wanted in front of every other, where it may be open already.
+    pub comes_forward: bool = false
+    /// Something changed since the rows that wait for an answer were last told, and the Mac's views last placed.
+    pub has_moved: bool = true
+    /// The answer to the quits the Mac waits on, given once the presenter is closed.
+    priv answer: Option<bool> = .None
+    /// What takes the keyboard after the next frame.
+    priv focus: Option<ui.Id> = .None
+    priv view: ravine.presenter.View = ravine.presenter.View {}
+    priv clock: ravine.presenter.Clock = ravine.presenter.Clock { now_ns: 0, utc_offset_s: 0 }
+    /// The window's own clock when `clock` was read.
+    priv host_ns: u64 = 0
+    priv toasts_until_ns: i64 = std.i64.MAX
+    priv engine_asked_ns: i64 = std.i64.MIN
+    priv policy: ravine.state.QuitPolicy = .Ask
+    priv searched: Option<str> = .None
+    priv deck_had_focus: bool = false
+    /// The last action whose end was told, by its host.
+    priv ended: Map<u32, u64> = Map.new()
+    priv has_swept: bool = false
+    priv natives: Natives = Natives {}
+    priv told: Told
+    /// What stands for an engine that was not read yet.
+    priv no_actions: ravine.presenter.Actions
+    priv no_ports: Vec<ravine.presenter.PortRow> = []
+    priv no_attachments: Vec<ravine.presenter.AttachmentRow> = []
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// How large the main window opens the first time.
+pub const MAIN_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
+/// How long a line stays at the foot of the window, and how many stand there at once.
+priv const TOAST_NS: i64 = 6_000_000_000
+priv const TOASTS_MOST: u64 = 3
+/// An engine that goes away is not started again sooner than this.
+priv const ENGINE_AGAIN_NS: i64 = 5_000_000_000
+/// How long closing waits for the engine to stop.
+priv const CLOSE_MS: u32 = 3500
+
+/// The window before anything is read.
+pub fn App.new() -> App {
+    App {
+        shown: nothing_shown()
+        recipes: [
+            ravine.panels.Recipe { name: "Limited", says: "Reaches only the hosts you allow.", mode: .Limited },
+            ravine.panels.Recipe { name: "Open", says: "Reaches every host.", mode: .Open },
+            ravine.panels.Recipe { name: "Closed", says: "Reaches no host.", mode: .Closed },
+        ]
+        told: Told { menus: ravine.presenter.Menus { computers: [] } }
+        no_actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+    }
+}
+
+/// What the window reaches outside itself: the presenter, the Mac, its file panel and the file picked in it.
+bundle Outside = { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs }
+
+/// Opens the presenter on the engine of this Mac, starts that engine unless it runs, and asks what the panels say
+/// of this Mac. It fails when there is no presenter: the window then has nothing to show.
+pub fn start(mut app: App) needs { Outside } fails { ravine.presenter.Error } {
+    app.data = ravine.presenter.MacShellApi.folder(.Data)
+    app.resources = ravine.presenter.MacShellApi.folder(.Resources)
+    app.programs = ravine.presenter.MacShellApi.folder(.Programs)
+    app.policy = ravine.presenter.MacShellApi.quit_policy()
+    app.s.quit_policy = app.policy
+    app.clock = ravine.presenter.MacShellApi.clock()
+    let config = ravine.presenter.Config { hosts: [ravine.presenter.HostConfig { data_dir: .Some(app.data.clone()) }] }
+    ravine.presenter.PresenterApi.open(std.json.encode(config))?
+    keep_engine(mut app)
+    ask_mac(mut app)
+    refresh(mut app, ravine.presenter.TOPIC_ALL)
+    settle(mut app)
+}
+
+/// Starts the engine of this Mac when it is not there, and not twice in a row.
+priv fn keep_engine(mut app: App) needs { Outside } {
+    let is_there = app.fleet.hosts.any { host => host.name is .None && host.phase is .Live | .Resyncing }
+    if is_there || app.leaving is .Some(_) || app.clock.now_ns.saturating_sub(app.engine_asked_ns) < ENGINE_AGAIN_NS { return }
+    app.engine_asked_ns = app.clock.now_ns
+    let _ = ravine.presenter.MacShellApi.start_engine(app.data)
+}
+
+/// Closes the presenter as `leaving` says, and answers the Mac. Nothing may wait on its descriptor any more. Whether
+/// the engine did as asked: the presenter is closed and the app leaves all the same.
+pub fn close(mut app: App) -> bool needs { Outside } {
+    let .Some(mode) = app.leaving else { return false }
+    ravine.presenter.MacShellApi.preview_close_all()
+    let is_done = (try ravine.presenter.PresenterApi.close(mode, CLOSE_MS)).is_ok()
+    if app.answer is .Some(answer) { let _ = ravine.presenter.MacShellApi.answer_quit(answer) }
+    is_done
+}
+
+// What the frames draw
+
+/// The host whose secrets, extensions and actions are shown: that of the computer shown, and this Mac in Overview.
+pub fn App.host(app: App) -> u32 { match app.s.place { .Workspace { host, .. } => host, .Overview => 0 } }
+
+pub fn App.computer(app: App) -> Option<u64> { match app.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None } }
+
+pub fn App.engine(app: App) -> Option<view ravine.presenter.Engine> { ravine.presenter.engine_of(app.engines, app.host()) }
+
+priv fn App.actions(app: App) -> view ravine.presenter.Actions { if app.engine() is .Some(engine) { engine.actions } else { app.no_actions } }
+
+priv fn App.ports(app: App) -> [ravine.presenter.PortRow] { if app.engine() is .Some(engine) { engine.projection.ports } else { app.no_ports } }
+priv fn App.attachments(app: App) -> [ravine.presenter.AttachmentRow] {
+    if app.engine() is .Some(engine) { engine.projection.attachments } else { app.no_attachments }
+}
+
+/// The computer shown, as its engine's state has it.
+priv fn App.row(app: App) -> Option<view ravine.presenter.ComputerRow> {
+    let .Some(engine) = app.engine() else { return .None }
+    let .Some(id) = app.computer() else { return .None }
+    engine.projection.computer(id)
+}
+
+pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
+    ravine.chrome.ChromeData {
+        fleet: app.fleet, engines: app.engines, ssh_command: app.shown.ssh_command
+        ssh_enabled: app.shown.ssh is .Some(ssh) && ssh.config_installed, toasts: app.toasts
+    }
+}
+
+/// Where the main window puts its parts.
+pub fn App.frame(app: App) -> ravine.chrome.Frame { ravine.chrome.frame(app.s, app.chrome(), app.size) }
+
+pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
+    ravine.overview.OverviewData {
+        frame: app.frame().stage, utc_offset_s: app.clock.utc_offset_s, fleet: app.fleet, hosts: app.engines, lanes: app.lanes.lanes
+        counts: app.lanes.counts, from_ns: app.lanes.from_ns, to_ns: app.lanes.to_ns, history: app.entries, screen: app.overview
+    }
+}
+
+/// What the workspace draws. None while the engine's state or the fleet does not hold the computer.
+pub fn App.workspace_data(app: App) -> Option<ravine.workspace.WorkspaceData> {
+    let .Some(id) = app.computer() else { return .None }
+    let .Some(engine) = app.engine() else { return .None }
+    let .Some(row) = engine.projection.computer(id) else { return .None }
+    for host in app.fleet.hosts {
+        if host.index != engine.host { continue }
+        for computer in host.computers {
+            if computer.id != id { continue }
+            return .Some(ravine.workspace.WorkspaceData {
+                frame: app.frame().stage, width: app.size.w, utc_offset_s: app.clock.utc_offset_s, host, computer, row, actions: engine.actions
+                meta: app.shown.meta, chamber: app.shown.chamber, bench: app.shown.bench, columns: app.shown.columns, window: app.shown.window
+                inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
+                diff: app.shown.diff, hosts: app.shown.totals, exchanges: app.shown.exchanges, panels: app.shown.panels
+                ssh: app.shown.ssh_command, screen: app.workspace
+            })
+        }
+    }
+    .None
+}
+
+pub fn App.dock_data(app: App) -> ravine.dock.DockData {
+    ravine.dock.DockData {
+        host: app.host(), computer: app.row(), hosts: if app.shown.hosts is .Some(lists) { .Some(lists) } else { .None }
+        ports: app.ports(), attachments: app.attachments()
+        services: app.services, presets: app.presets, secrets: app.secrets, extensions: app.installed, actions: app.actions()
+        stored: app.stored, drafts: app.dock
+    }
+}
+
+pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
+    ravine.panels.PanelsData {
+        fleet: app.fleet, host: app.host(), computer: app.computer(), actions: app.actions(), jump: app.jump, recipes: app.recipes
+        image: app.image, ssh: app.links.ssh, cli: app.links.cli, adding: app.links.adding, add_says: app.links.says
+        uninstalling: app.links.uninstalling, catalog: app.catalog
+        detail: if app.detail is .Some(detail) { .Some(detail) } else { .None }, drafts: app.panel
+    }
+}
+
+/// When something shown is another with nothing told, on the window's own clock: a line at the foot of the window
+/// goes, an aperture lets go of a line, or the axis of Overview falls a minute behind.
+pub fn App.due_ns(app: App) -> u64 {
+    let next = std.num.min(app.toasts_until_ns, if app.s.place == .Overview { app.lanes.next_change_ns } else { app.shown.next_change_ns })
+    next = std.num.min(next, app.clock.now_ns.saturating_add(MINUTE))
+    app.host_ns.saturating_add(std.num.max<i64>(next.saturating_sub(app.clock.now_ns), 1_000_000).to_u64())
+}
+
+// What the window is told
+
+/// Takes `msg`, then does what follows from it: what it asks for is asked, and what is shown now is read.
+pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outside, ui.WindowHost } {
+    app.clock = ravine.presenter.MacShellApi.clock()
+    app.host_ns = ui.WindowHost.now_ns()
+    take(mut app, move msg)
+    settle(mut app)
+    app.has_moved = true
+    if std.mem.take(mut app.focus) is .Some(id) { cmds.focus(id) }
+}
+
+/// What the parts of the window are drawn in: the screen under the bar, and what hangs or floats over all of it.
+priv fn stage() -> ui.Id { ui.key("window").child("page").child("body").child("stage") }
+priv fn floats() -> ui.Id { ui.key("window") }
+
+priv fn take(mut app: App, move msg: Msg) needs { Outside } {
+    match move msg {
+        .State(told) => {
+            if told is .Resized(window) { app.size = ui.Size { w: window.w, h: window.h } }
+            let opens_jump = told is .Toggle(.JumpTo)
+            tell(mut app, move told)
+            if opens_jump { focus_jump(mut app) }
+        }
+        .Chrome(event) => {
+            for told in move event.msgs(app.s, app.chrome()) { tell(mut app, move told) }
+            focus_jump(mut app)
+        }
+        .Overview(event) => {
+            let is_filter = event is .Search(_) | .Filter(_) | .ClearFilters
+            let names = event is .Name(_)
+            for told in move app.overview.apply(app.s, app.fleet, app.engines, move event) { tell(mut app, move told) }
+            if is_filter { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
+            if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, naming) }
+        }
+        .Workspace(event) => tell_workspace(mut app, move event)
+        .Dock(event) => {
+            let msgs = event.msgs(app.s, app.dock_data())
+            let sent = !msgs.is_empty()
+            if event is .Ask { ask: .AddSecret, .. } { add_secret(mut app, move msgs) } else { for told in move msgs { tell(mut app, move told) } }
+            app.dock.apply(move event, sent)
+        }
+        .Panels(event) => {
+            let msgs = event.msgs(app.s, app.panels_data())
+            let sent = !msgs.is_empty()
+            for told in move msgs { tell(mut app, move told) }
+            if event is .Local(local) { ask_local(mut app, local) }
+            if event is .Inspect(id) { app.detail = detail_of(app.extensions, id) }
+            app.panel.apply(move event, sent)
+        }
+        .Escape => {
+            // What Overview holds open goes before anything the window does.
+            if app.s.place != .Overview || app.s.popover is .Some(_) || app.s.overlay is .Some(_) || !app.overview.escape() { tell(mut app, .Escape) }
+        }
+        .Woken => {
+            if (try ravine.presenter.PresenterApi.poll_versions()).ok() is .Some(versions) { refresh(mut app, versions.dirty_mask) }
+            while ravine.presenter.MacShellApi.poll_event() is .Some(event) { tell_mac(mut app, event) }
+        }
+        .Due => {
+            if app.toasts_until_ns <= app.clock.now_ns {
+                app.toasts.clear()
+                app.toasts_until_ns = std.i64.MAX
+            }
+            if app.s.place == .Overview { look_at_lanes(mut app) } else { read_shown(mut app, READ_CHAMBER | READ_PAST) }
+        }
+        .DeckFocus(has_focus) => {
+            // A click anywhere else puts the deck away, once it had the keyboard to lose.
+            if app.deck_had_focus && !has_focus { tell(mut app, .Deck(false)) }
+            app.deck_had_focus = has_focus
+        }
+    }
+}
+
+/// The field of Jump to has the keyboard as it opens.
+priv fn focus_jump(mut app: App) {
+    if app.s.overlay == .Some(.JumpTo) && app.searched is .None { app.focus = .Some(floats().child("jump").child("middle").child("card").child("search").child("field")) }
+}
+
+priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs { Outside } {
+    let filters = event is .Shortcut(.Filter)
+    let names = event is .Name(_) | .Shortcut(.Checkpoint)
+    let last: Option<ravine.parts.Span> = if app.row() is .Some(row) { ravine.workspace.last_receipt(row, app.shown.bench) } else { .None }
+    let reads = ravine.workspace.Reads {
+        window: app.shown.window, inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
+        ssh: app.shown.ssh_command, host: app.host(), computer: app.computer() ?? 0, last
+    }
+    for told in move app.workspace.apply(app.s, reads, move event) { tell(mut app, move told) }
+    if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
+    if names { app.focus = .Some(ravine.workspace.naming_field(floats())) }
+}
+
+/// What the Mac told: the keys of its own views first, then all of it to the state.
+priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside } {
+    match event {
+        .SecretKey(.Return) => {
+            let ask = ravine.dock.Event.Ask { pin: ravine.state.Pin.of(app.s, app.host()), ask: .AddSecret }
+            let msgs = ask.msgs(app.s, app.dock_data())
+            add_secret(mut app, move msgs)
+        }
+        .SecretKey(.Tab | .BackTab) | .PaneKey(.Tab | .BackTab) => ravine.presenter.MacShellApi.secret_resign(app.window)
+        .SecretLines => say(mut app, ravine.copy.HOSTS_SECRET_LINES)
+        .PreviewClosed(id) => app.links.open_previews.retain { preview => preview.id != id }
+        _ => {}
+    }
+    tell(mut app, .Mac(event))
+    if event == .JumpTo { focus_jump(mut app) }
+}
+
+/// Has the state take `msg`, and does what it leaves to do, in order.
+priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
+    let was_asking = app.s.overlay == .Some(.QuitConfirm)
+    if msg is .Mac(.Reopen) { app.comes_forward = true }
+    for effect in move ravine.state.reduce(mut app.s, move msg) { carry_out(mut app, move effect) }
+    // The Mac may wait on the answer, and so may the person who asked for the quit from another app.
+    if !was_asking && app.s.overlay == .Some(.QuitConfirm) { app.comes_forward = true }
+}
+
+priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outside } {
+    match move effect {
+        .Act(action) => {
+            let none: [u8; 0] = []
+            let _ = ask(mut app, action, mut none)
+        }
+        .Copy(text) => copy(mut app, text)
+        .CopyLine(number) => {
+            let text = picked_text(app, number)
+            if !text.is_empty() { copy(mut app, text) }
+        }
+        .SetLook(look) => ravine.presenter.MacShellApi.set_appearance(look)
+        .Shortcut(shortcut) => tell_workspace(mut app, .Shortcut(shortcut))
+        .Quit(mode) => app.leaving = .Some(mode)
+        .AnswerQuit(quits) => if app.leaving is .Some(_) { app.answer = .Some(quits) } else { let _ = ravine.presenter.MacShellApi.answer_quit(quits) }
+    }
+}
+
+priv fn copy(mut app: App, text: str) needs { ravine.presenter.MacShellApi } {
+    ravine.presenter.MacShellApi.copy_to_clipboard(app.window, text)
+    say(mut app, ravine.copy.ONBOARDING_COPIED)
+}
+
+/// What ⌘C copies of the row picked, which is number `number`: the text of a line as the inspector shows it, and
+/// of a row of another lens what it is named by.
+priv fn picked_text(app: App, number: u64) -> str {
+    if app.s.lens == .Record {
+        if app.shown.inspected is .Some(inspected) && inspected.line.seq == number { return inspected.shown().to_owned() }
+        return ""
+    }
+    for exchange in app.shown.exchanges { if app.s.lens == .Traffic && exchange.seq == number { return exchange.call.clone() } }
+    for total in app.shown.totals { if app.s.lens == .Network && ravine.workspace.number_of(total.host) == number { return total.host.clone() } }
+    if app.s.lens == .Diff && app.shown.diff.value is .Some(diff) {
+        for change in diff.rows { if ravine.workspace.number_of(change.path) == number { return change.path.clone() } }
+    }
+    ""
+}
+
+/// Says `words` at the foot of the window for a while.
+priv fn say(mut app: App, words: str) {
+    if app.toasts.len() >= TOASTS_MOST { app.toasts.drop_front(1) }
+    app.toasts.push(words.clone())
+    app.toasts_until_ns = app.clock.now_ns.saturating_add(TOAST_NS)
+}
+
+/// Starts `action`, with the value of the secret it adds. Whether the presenter took it: when it did not, why is
+/// said. `secret` is wiped in every case.
+priv fn ask(mut app: App, action: ravine.presenter.Action, mut secret: [u8]) -> bool needs { Outside } {
+    match try ravine.presenter.act(action, mut secret) {
+        .Ok(id) => {
+            follow_up(mut app, action, id)
+            true
+        }
+        .Err(error) => {
+            let stops = action.do is .Call(.Computers(.Stop(_))) && app.s.quit_phase == .Stopping
+            if stops { tell(mut app, .StopFailed(error.code)) } else { say(mut app, refusal(error.code)) }
+            false
+        }
+    }
+}
+
+/// Adds the secret typed: `msgs` ask for it and hold no value, which the Mac's own field gives here, straight to the
+/// engine. With nothing typed there nothing is asked, and the form closes only once the engine was asked.
+priv fn add_secret(mut app: App, move msgs: Vec<ravine.state.Msg>) needs { Outside } {
+    for msg in msgs {
+        let .Act(action) = msg else { continue }
+        let value: [u8; 4096] = [0; 4096]
+        let len = ravine.presenter.MacShellApi.secret_take(app.window, mut value)
+        if len == 0 {
+            say(mut app, "A secret's value is 1 to 4096 bytes long. Type it again.")
+            return
+        }
+        // The state is asked as of any action: it starts none in a history its host has left.
+        let held = ravine.state.reduce(mut app.s, .Act(action.clone()))
+        let is_taken = !held.is_empty() && ask(mut app, action, mut value[0..len])
+        std.mem.volatile_zero(mut value)
+        if is_taken {
+            app.dock.secret_added()
+            tell(mut app, .Form(.None))
+        }
+        return
+    }
+}
+
+// What is read again
+
+/// Reads again what the topics of `dirty` hold, and nothing else.
+priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
+    if dirty == 0 { return }
+    if dirty & ravine.presenter.TOPIC_FLEET != 0 {
+        if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
+        app.image = image_of(app.fleet)
+        if app.s.overlay == .Some(.JumpTo) { app.jump = jump_items(app.s, app.fleet) }
+        keep_engine(mut app)
+    }
+    let of_engines = ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_JOBS
+    if dirty & of_engines != 0 { read_engines(mut app.engines, app.fleet, app.overview, dirty, mut app.scratch) }
+    if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION) != 0 {
+        let hosts = hosts_seen(app.fleet, app.engines)
+        tell(mut app, .Fleet(move hosts))
+        follow_previews(mut app)
+    }
+    if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
+    if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
+        tell_ends(mut app)
+        follow_previews(mut app)
+    }
+    if dirty & ravine.presenter.TOPIC_JOBS != 0 { finish_jobs(mut app) }
+    if app.s.place == .Overview {
+        if dirty & ravine.presenter.TOPIC_ALL & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY) != 0 { look_at_lanes(mut app) }
+        if dirty & (ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_PROJECTION) != 0 { read_sides(mut app) }
+        return
+    }
+    let parts: u64 = 0
+    if dirty & ravine.presenter.TOPIC_RECORD != 0 {
+        tell_arrived(mut app)
+        parts |= READ_WINDOW | READ_CHAMBER | READ_PAST | READ_LINE | READ_LENS
+    }
+    if dirty & ravine.presenter.TOPIC_FLEET != 0 { parts |= READ_PAST }
+    if dirty & ravine.presenter.TOPIC_AUX != 0 { parts |= READ_PAST | READ_LENS | READ_SIDES }
+    if dirty & ravine.presenter.TOPIC_PROJECTION != 0 { parts |= READ_PAST | READ_SIDES }
+    read_shown(mut app, parts)
+}
+
+priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi } {
+    app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch)
+}
+
+/// Says of each action that was refused or failed since the last time why it was, once.
+priv fn tell_ends(mut app: App) needs { Outside } {
+    let told: Vec<(i32, bool)> = []
+    for engine in app.engines {
+        // What ended before the window was there is not told.
+        let is_first = app.ended.get_view(engine.host) is .None
+        let last = app.ended.lookup(engine.host) ?? 0
+        let newest = last
+        for row in engine.actions.ended {
+            newest = std.num.max(newest, row.id)
+            if row.id <= last || is_first || row.is_past || !(row.end is .Some(.Refused) | .Some(.Failed)) { continue }
+            told.push((row.code, row.sends("stop")))
+        }
+        app.ended.insert(engine.host, newest)
+    }
+    for (code, stops) in told {
+        if stops && app.s.quit_phase == .Stopping { tell(mut app, .StopFailed(code)) } else { say(mut app, refusal(code)) }
+    }
+}
+
+/// The lines that came to the record since it was last read push those in view down, which stay where they are.
+priv fn tell_arrived(mut app: App) needs { Outside } {
+    let .Workspace { host, computer } = app.s.place else { return }
+    let .Some(meta) = (try ravine.presenter.PresenterApi.feed_meta(host, computer)).ok() else { return }
+    let newest = std.mem.replace(mut app.shown.newest, meta.last_seq)
+    let rows = app.s.rows[0]
+    if newest == 0 || meta.last_seq <= newest || (rows.top == 0 && rows.within == 0.0) { return }
+    let lines = arrived_since(app.s, newest, mut app.scratch)
+    if lines > 0 { tell_workspace(mut app, .Arrived { place: app.s.place, lens: .Record, lines }) }
+}
+
+/// The parts of what is read of the computer shown.
+priv const READ_WINDOW: u64 = 1
+priv const READ_CHAMBER: u64 = 2
+priv const READ_PAST: u64 = 4
+priv const READ_LINE: u64 = 8
+priv const READ_LENS: u64 = 16
+priv const READ_SIDES: u64 = 32
+priv const READ_ALL: u64 = 63
+
+priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterApi } {
+    let .Workspace { host, computer } = app.s.place else { return }
+    let now = app.clock.now_ns
+    let offset = app.clock.utc_offset_s
+    if parts & READ_PAST != 0 {
+        app.shown.meta = (try ravine.presenter.PresenterApi.feed_meta(host, computer)).ok() ?? ravine.presenter.FeedMeta {}
+        if app.shown.newest == 0 { app.shown.newest = app.shown.meta.last_seq }
+        if ravine.presenter.engine_of(app.engines, host) is .Some(engine) {
+            for h in app.fleet.hosts {
+                if h.index != host { continue }
+                for c in h.computers { if c.id == computer { app.shown.bench = read_bench(h, c, engine.projection, app.shown.meta, now, mut app.scratch) } }
+            }
+        }
+        app.shown.columns = read_columns(host, app.shown.bench)
+    }
+    if parts & READ_CHAMBER != 0 {
+        app.shown.chamber = read_chamber(host, computer, app.s.span, now)
+        let next = app.shown.chamber.counts.next_change_ns
+        app.shown.next_change_ns = if next > now { next } else { std.i64.MAX }
+    }
+    if parts & READ_WINDOW != 0 {
+        if move read_window(app.s, offset, app.shown.window.count, mut app.scratch) is .Some(window) { app.shown.window = move window }
+        let _ = read_older(app.s, app.shown.window, host)
+    }
+    if parts & READ_LINE != 0 {
+        app.shown.inspected = .None
+        if app.s.rows[0].selected is .Some(seq) {
+            if move got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut app.scratch) is .Some(line) {
+                app.shown.inspected = .Some(ravine.workspace.Inspected.of(move line, offset))
+            }
+        }
+    }
+    if parts & READ_LENS != 0 { read_lens(mut app, host, computer) }
+    if parts & READ_SIDES != 0 { read_sides(mut app) }
+}
+
+/// Has the presenter read older lines from the disk once the list is scrolled to the end of those held. Whether it
+/// does: when it does not, the next lines that come or another scroll ask again.
+priv fn read_older(s: ravine.state.State, window: ravine.workspace.Window, host: u32) -> bool needs { ravine.presenter.PresenterApi } {
+    let disk = window.answer.disk
+    let at = ravine.state.list_at(s.rows[0], window.count)
+    if s.lens != .Record || at.end < window.count || window.answer.has_more || !disk.has_older || disk.is_reading { return false }
+    let none: [u8; 0] = []
+    (try ravine.presenter.act(ravine.presenter.Action { host, do: .ReadOlder(ravine.presenter.Lines { lines: LINES_OLDER }) }, mut none)).is_ok()
+}
+
+/// What the lens shown is made of, when that is not the record's list.
+priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.presenter.PresenterApi } {
+    match app.s.lens {
+        .Record => {}
+        .Diff => {
+            let span: Option<ravine.parts.Span> = if app.engine() is .Some(engine) { diff_span(app.s, engine.projection, app.shown, computer) } else { .None }
+            app.shown.diff = if span is .Some(of) {
+                got<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: of.from, to: of.to }), mut app.scratch)
+                    ?? ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true }
+            } else {
+                // Without two checkpoints there is nothing to compare.
+                ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff { rows: [] }) }
+            }
+        }
+        .Network => app.shown.totals = ravine.workspace.host_totals(read_kinds(app.s, host, computer, HOST_LINES, mut app.scratch).rows)
+        .Traffic => {
+            let calls = read_kinds(app.s, host, computer, CALL_LINES, mut app.scratch)
+            let words = [ravine.workspace.Words.of(line, app.clock.utc_offset_s) for line in calls.rows]
+            app.shown.exchanges = ravine.workspace.exchanges(calls.rows, words)
+            if move kept<ravine.presenter.PanelList>(.Traffic(ravine.presenter.OfHost { host }), mut app.scratch) is .Some(list) {
+                app.shown.panel_refs = [
+                    ravine.presenter.PanelRef { extension: row.extension.clone(), panel: row.panel.clone() } for row in list.panels if row.screen == .Some(.Traffic)
+                ]
+            }
+            app.shown.panels = read_panels(host, computer, app.shown.panel_refs, mut app.scratch)
+        }
+    }
+}
+
+/// What the docks and the panels read of the host shown, and the command that reaches the computer.
+priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi } {
+    let host = app.host()
+    if app.s.dock is .Some(_) {
+        if move kept<ravine.presenter.Secrets>(aux(host, .Secrets), mut app.scratch) is .Some(held) { app.secrets = held.rows }
+        app.stored = ""
+        for of in app.fleet.hosts { if of.index == host { if of.name is .Some(name) { app.stored = ravine.dock.stored_words(name) } } }
+    }
+    let lists_extensions = app.s.dock == .Some(.Boundary) || app.s.overlay == .Some(.Extensions)
+    if lists_extensions {
+        if move kept<ravine.presenter.ExtensionList>(aux(host, .Extensions), mut app.scratch) is .Some(list) { app.extensions = move list }
+    }
+    let computer = app.computer()
+    let engine = ravine.presenter.engine_of(app.engines, host)
+    app.catalog = catalog_of(app.extensions, if engine is .Some(of) { .Some(of.projection) } else { .None }, computer)
+    app.detail = detail_of(app.extensions, app.panel.inspected)
+    let .Some(id) = computer else { return }
+    let of = ravine.presenter.OfComputer { computer: id }
+    if engine is .Some(engine) {
+        app.services = services_of(engine.projection, id)
+        app.presets = presets_of(app.extensions, engine.projection, id)
+        app.installed = extensions_of(app.extensions, engine.projection, id)
+    }
+    if app.s.dock == .Some(.Boundary) {
+        if move kept<ravine.presenter.HostLists>(aux(host, .Hosts(of)), mut app.scratch) is .Some(lists) { app.shown.hosts = .Some(move lists) }
+    }
+    if move kept<ravine.presenter.SshInfo>(aux(host, .SshInfo(of)), mut app.scratch) is .Some(ssh) {
+        app.shown.ssh_command = ssh.ssh_command.clone()
+        app.shown.ssh = .Some(move ssh)
+    }
+}
+
+// What follows from the state
+
+/// What the presenter keeps fresh: what the state shows, and what the window reads beside it.
+priv fn view_of(app: App) -> ravine.presenter.View {
+    let view = app.s.view()
+    let .Some(computer) = app.computer() else { return view }
+    if app.engine() is .Some(engine) {
+        for ask in move asks_beside(app.s, engine.projection, app.shown, computer) { if !(view.docks.any { asked => asked == ask }) { view.docks.push(move ask) } }
+    }
+    if app.s.lens == .Traffic { view.visible_panels = app.shown.panel_refs.clone() }
+    view
+}
+
+/// Makes everything true to the state: the drafts and the screens, what the presenter keeps fresh, what is read of
+/// what is looked at now, and what the Mac shows and keeps.
+priv fn settle(mut app: App) needs { Outside } {
+    let now: Option<ravine.dock.Boundary> = if app.row() is .Some(row) { .Some(ravine.dock.Boundary.of(row)) } else { .None }
+    app.workspace.settle(app.s)
+    app.overview.settle(app.s, app.engines)
+    app.dock.settle(app.s, now)
+    app.panel.settle(app.s, app.fleet, app.links.uninstalling)
+    look_again(mut app)
+    let view = view_of(app)
+    if view != app.view {
+        // A dock or a panel that opens shows what was last read of it at once, and the rest once it comes.
+        let opens = view.docks != app.view.docks
+        if (try ravine.presenter.show(view)).is_ok() { app.view = move view }
+        if opens { read_sides(mut app) }
+    }
+    if app.s.overlay != .Some(.JumpTo) { app.searched = .None } else if app.searched != .Some(app.s.search.clone()) {
+        app.searched = .Some(app.s.search.clone())
+        app.jump = jump_items(app.s, app.fleet)
+    }
+    let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face))
+    app.look = ravine.parts.Look {
+        materials, reduce_motion: app.s.reduced_motion, text_face: faces.0, label_face: faces.1, mono_face: faces.2
+        ..ravine.parts.Look.of(app.s.appearance())
+    }
+    if app.s.quit_policy != app.policy {
+        app.policy = app.s.quit_policy
+        ravine.presenter.MacShellApi.keep_quit_policy(app.policy)
+    }
+}
+
+/// Reads what is looked at now and was not a moment ago.
+priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi } {
+    let next = Looked {
+        place: app.s.place, lens: app.s.lens, span: app.s.span, filter: app.s.filter.clone(), selected: app.s.rows[0].selected
+    }
+    let was = std.mem.replace(mut app.shown.looked, next.clone())
+    if app.s.place == .Overview {
+        if was.place != .Overview {
+            app.shown = nothing_shown()
+            look_at_lanes(mut app)
+        }
+        return
+    }
+    if was.place != next.place {
+        app.shown = nothing_shown()
+        app.shown.looked = next
+        read_shown(mut app, READ_ALL)
+        return
+    }
+    let parts: u64 = 0
+    if was.span != next.span || was.filter != next.filter { parts |= READ_WINDOW | READ_CHAMBER | READ_LENS }
+    if was.lens != next.lens { parts |= READ_LENS }
+    if was.selected != next.selected { parts |= READ_LINE }
+    if !covers(app.s, app.shown.window) { parts |= READ_WINDOW }
+    if parts != 0 { read_shown(mut app, parts) }
+}
+
+/// After a frame: tells the state where the rows that wait for an answer stand, at `at_ns` on the window's clock, and
+/// the Mac where its own views go and what its menus say. Nothing when nothing moved since the last time.
+pub fn after_frame(mut app: App, at_ns: u64) needs { Outside } {
+    if !std.mem.replace(mut app.has_moved, false) { return }
+    let (strip, deck, card): (Vec<ravine.state.AskRow>, Vec<ravine.state.AskRow>, Vec<ravine.state.AskRow>) = ([], [], [])
+    if app.s.window_visible { ravine.chrome.strip_asks(app.s, app.chrome(), mut strip) }
+    if app.s.deck_open { ravine.chrome.deck_asks(app.chrome(), mut deck) }
+    ravine.overview.card_menu_asks(app.s, app.overview_data(), mut card)
+    tell(mut app, .Asks { surface: .Strip, rows: move strip, at_ns })
+    tell(mut app, .Asks { surface: .Deck, rows: move deck, at_ns })
+    tell(mut app, .Asks { surface: .CardMenu, rows: move card, at_ns })
+    place_natives(mut app)
+    let menus = app.s.menus()
+    let (waits, is_connected) = (waiting(app.engines), app.s.is_connected)
+    if app.told.is_first || menus != app.told.menus { ravine.presenter.MacShellApi.set_menus(menus) }
+    if app.told.is_first || waits != app.told.waiting || is_connected != app.told.is_connected { ravine.presenter.MacShellApi.set_status_item(waits, is_connected) }
+    app.told = Told { menus, waiting: waits, is_connected, is_first: false }
+}
+
+/// Puts the Mac's secret field and its text pane where the frame left room for them, or takes them away.
+priv fn place_natives(mut app: App) needs { Outside } {
+    let at = app.frame()
+    let slot: Option<ui.Rect> = if app.s.window_visible { ravine.dock.secret_slot(app.s) } else { .None }
+    let secret: Option<ui.Rect> = if slot is .Some(r) { .Some(ui.Rect.new(at.dock.x + r.x, at.dock.y + r.y, r.w, r.h)) } else { .None }
+    let has_turned = app.natives.dark != app.s.dark
+    if secret != app.natives.secret || (has_turned && secret is .Some(_)) {
+        if secret is .Some(rect) { ravine.presenter.MacShellApi.secret_show(app.window, rect, app.s.dark) } else { ravine.presenter.MacShellApi.secret_hide(app.window) }
+    }
+    let pane: Option<ui.Rect> = if app.workspace_data() is .Some(data) { ravine.workspace.raw_pane(app.s, data) } else { .None }
+    let text: str = if pane is .Some(_) && app.shown.inspected is .Some(inspected) { inspected.shown().to_owned() } else { "" }
+    if pane != app.natives.pane || text != app.natives.text || (has_turned && pane is .Some(_)) {
+        if pane is .Some(rect) { ravine.presenter.MacShellApi.text_pane_show(app.window, rect, text, .Wrap, app.s.dark) } else { ravine.presenter.MacShellApi.text_pane_hide(app.window) }
+    }
+    app.natives = Natives { secret, pane, text, dark: app.s.dark }
+}
+
+/// Why something asked for was not done, in words: the engine's codes are not the person's to read.
+priv fn refusal(code: i32) -> str {
+    match code {
+        1 => "Ravine's engine is not running. Start it, then try again."
+        4 => "Ravine's engine refused one of the values. Check them, then try again."
+        9 => "Ravine holds as many of these as it can. Remove one, then try again."
+        11 => "The connection dropped before Ravine's engine answered. Check the current state before trying again."
+        12 => "This action is not allowed from here."
+        14 => "There is not enough disk space. Free some space, then try again."
+        16 => "The computer cannot do this in its current state. Wait for it to settle, then try again."
+        17 => "Another action is still running on this computer. Wait for it to finish, then try again."
+        19 => "Stop the computer first, then try again."
+        20 => "This host name is not valid. Use a name such as api.example.com."
+        21 => "A secret with this name already exists. Choose another name."
+        22 => "A secret needs at least one allowed host. Add one, then try again."
+        26 => "This port is already in use on your Mac. Choose another port."
+        27 => "This link waited too long and expired. Ask for it again from the computer."
+        29 => "This version of Ravine cannot do this yet."
+        31 => "Ravine could not write to disk. Check free space, then try again."
+        34 => "Ravine could not carry out this action on the computer."
+        35 => "This extension changed since its grants were shown. Read what it grants again, then confirm."
+        38 => "This extension is enabled on a computer, or being changed there. Disable it there first."
+        39 => "Ravine refused this extension's manifest. Fix what it names, then import it again."
+        40 => "An extension with this ID is already imported."
+        45 => "A rule this extension brings has the ID of a rule the computer already has. Remove that rule first."
+        46 => "The file or folder on your Mac cannot be read. Nothing was copied."
+        47 => "Something is already at that place in the computer. Nothing was replaced: choose another destination."
+        48 => "There is too much to copy. An import takes at most 200,000 items and 16 GiB."
+        49 => "A file changed on your Mac while it was copied. Nothing was placed: import again."
+        50 => "The computer's disk has too little room for the copy. Nothing was placed."
+        51 => "What you chose is itself an env file or Git-ignored. Turn on Env files or Git-ignored files to send it."
+        53 => "This computer can already reach that port on your Mac. Revoke it first to grant it again."
+        1011 => "Ravine's engine was rebuilt since this was shown. Check the current state, then try again."
+        _ => "Ravine could not do this. Check the current state, then try again."
+    }
+}

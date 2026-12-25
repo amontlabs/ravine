@@ -41,8 +41,14 @@ enum { RAVINE_MAC_LOOK_SYSTEM = 0, RAVINE_MAC_LOOK_DARK = 1, RAVINE_MAC_LOOK_LIG
 enum { RAVINE_MAC_CAN_INSPECT = 1, RAVINE_MAC_CAN_RECONNECT = 2, RAVINE_MAC_QUIT_STOPS = 4 };
 
 // Takes the oldest event, or answers RAVINE_MAC_NONE. One byte is written to the wake descriptor when
-// an event arrives while none waits: read that byte first, then poll until RAVINE_MAC_NONE.
+// an event arrives while none waits: read that byte first, then poll until RAVINE_MAC_NONE. The bytes of
+// ravine_mac_open_events are read here.
 uint32_t ravine_mac_poll_event(uint64_t *arg);
+
+// ravine_mac_install_menus with a pipe made for it. Answers the end to wait on, which is readable once an
+// event waits, or -1 when it cannot. Polling empties it: nothing else reads it or closes it. Called again, it
+// answers the same end.
+int32_t ravine_mac_open_events(void);
 
 // Registers every font file of the folder for this process, and answers how many it has.
 uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len);
@@ -112,8 +118,33 @@ void ravine_mac_preview_close_all(void);
 // server has said which computers it has.
 void ravine_mac_preview_sweep(const uint8_t *stores, size_t stores_len);
 
+// Writes in `out` the UUID of the web data of `computer` in `history`, for ravine_mac_preview_open and
+// ravine_mac_preview_sweep, and answers its length: 0 when it has none or `cap` is shorter.
+uint64_t ravine_mac_preview_store(const uint8_t *history, size_t history_len, uint64_t computer, uint8_t *out, size_t cap);
+
+// The time in nanoseconds since 1970, and how many seconds the clock on the wall is ahead of UTC now.
+int64_t ravine_mac_clock(int64_t *utc_offset_s);
+
+// The character that the key numbered `code` types with no modifier in the keyboard layout of now, 0 for none.
+uint32_t ravine_mac_key_char(uint32_t code);
+
+// Writes in `out` a folder's path, and answers its length: 0 when there is none or `cap` is shorter. DATA is the
+// engine's data directory, which RAVINE_DATA names, RESOURCES the app's resources and PROGRAMS its own program's.
+enum { RAVINE_MAC_FOLDER_DATA = 0, RAVINE_MAC_FOLDER_RESOURCES = 1, RAVINE_MAC_FOLDER_PROGRAMS = 2 };
+uint64_t ravine_mac_folder(uint32_t which, uint8_t *out, size_t cap);
+
+// What quitting does while computers are active, kept from one run to the next: 0 asks, 1 leaves them running
+// and 2 stops them.
+uint32_t ravine_mac_quit_choice(void);
+void ravine_mac_keep_quit_choice(uint32_t choice);
+
+// Starts the engine the app holds on `data_dir`, as ravine_launcher_resolve plans it, unless one runs there.
+// Answers 1 when it started one. The engine goes on after the app.
+uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len);
+
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
+#include "../lib/ravine_client.h"
 
 // Blood's own C interface (pkg/ui/mac/ui_abi.h).
 void *blood_mac_nswindow(uint64_t host);
@@ -124,6 +155,13 @@ uint32_t blood_mac_register_material(
 // Says whether the event is in the queue.
 bool rv_push(uint32_t kind, uint64_t arg);
 NSString *rv_text(const uint8_t *bytes, size_t len);
+// Writes `text` in the `cap` bytes at `out`, and answers its length: 0 when it does not fit.
+uint64_t rv_put(NSString *text, uint8_t *out, size_t cap);
+// `object` as JSON, for a call of the engine's client library that takes it while the answer is held.
+NSData *rv_json(id object);
+RavineStr rv_str(NSData *text);
+// The object such a call answered in `out`, which this frees with what `status` says. Nil when it failed.
+NSDictionary *rv_answer(RavineStatus status, RavineBuf *out);
 NSColor *rv_color(uint32_t light, uint32_t dark);
 NSFont *rv_font(NSString *face, CGFloat size);
 // The key a text view turned into `command`: 13, 27, 9, 25, or 0 for any other.

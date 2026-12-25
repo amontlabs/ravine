@@ -133,7 +133,11 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             .Leave => { page.line = .None }
             .Open { at } => { page.opened_line = .Some(at) }
         }
-        .Trim { caliper } => page.receipt.apply(caliper)
+        .Trim { caliper } => match caliper {
+            .Preview { span } => { page.receipt.preview = .Some(span) }
+            .Hold { span } => { page.receipt = ravine.parts.Receipt { held: .Some(span) } }
+            .Release => { page.receipt.preview = .None }
+        }
         .Overview { did } => match did {
             .Hover { at } => { page.place = .Some(at) }
             .Leave => { page.place = .None }
@@ -1159,8 +1163,9 @@ test "a box to tick is read as a switch, the one picked of a few says so, and a 
     play_kit(mut w, mut kit, [.Move { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }, .Down { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }, .Up { x: dark_key.x + 5.0, y: dark_key.y + 5.0 }])
     assert kit.picked == 0
     // The key shows its shortcut, and is named for what it does.
-    assert kit_spoken(w, kit_id("jump").child("action")).0 == "Jump to" && kit_spoken(w, kit_id("jump").child("shown")).0 == "⌘K"
+    assert kit_spoken(w, kit_id("jump").child("action")).0 == "Jump to" && kit_spoken(w, kit_id("jump").child("shown").child("words")).0 == "⌘K"
     assert w.a11y.node(kit_id("jump").child("shown")) is .None
+    assert w.a11y.node(kit_id("jump").child("shown").child("words")) is .None
     let jump = kit_rect(w, kit_id("jump"))
     play_kit(mut w, mut kit, [.Move { x: jump.x + 5.0, y: jump.y + 5.0 }, .Down { x: jump.x + 5.0, y: jump.y + 5.0 }, .Up { x: jump.x + 5.0, y: jump.y + 5.0 }])
     assert kit.heard[kit.heard.len() - 1] == .Pick(9)

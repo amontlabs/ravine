@@ -968,6 +968,19 @@ test "the inspector opens on a line, and the well of its raw text is where the M
 
 priv fn raw_pane(app: App) -> Option<ui.Rect> { ravine.workspace.raw_pane(app.state, workspace_data(app)) }
 
+test "⌘C copies the row picked once it has the keyboard, and stays the filter's own while that is typed in" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    press(mut w, mut app, "reply 200")
+    assert app.state.rows[0].selected == .Some(1204)
+    let copy = ui.Input.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }
+    play(mut w, mut app, [copy.clone()])
+    assert app.effects.any({ effect => effect == ravine.state.Effect.CopyLine(1204) })
+    app.effects.clear()
+    play(mut w, mut app, [.Focus { id: ravine.workspace.filter_field(stage()) }, copy])
+    assert app.effects.is_empty()
+}
+
 test "a line leads to the others of its request" {
     let app = App.at(.Dark, .Record)
     app.told(.Select(.Some(1203)))
@@ -1551,7 +1564,10 @@ test "a window that is resized lays the screen out again as it is: with the insp
         assert w.surfaces().len() == 0 && !w.reads_viewport()
         for (width, height) in [(1600.0f32, 900.0f32), (1000.0, 640.0)] {
             w.input_with(mut app, .Resize { width, height }, draw, on)
-            assert w.step_with(app, mut shell, ui.OutlineText {}, draw) is .Relayout
+            // Each of these screens holds a list: Blood draws it once more for the rows the new size shows, and until
+            // then lays the frame out as it is, which takes a frame with no surface that did not read the window's size.
+            assert w.step_with(app, mut shell, ui.OutlineText {}, draw) == .Rebuild { cause: .Viewport }
+            assert w.surfaces().len() == 0 && !w.reads_viewport()
             let page = w.rect_of(ui.key("window")) ?? ui.Rect.zero()
             assert page.w == width && page.h == height
             // The screen fills what the titlebar, the strips, the spine and the dock leave, to the window's edge.

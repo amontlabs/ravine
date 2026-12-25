@@ -1,5 +1,5 @@
 /// The presenter and the Mac in memory, for tests: a small fleet answered in the presenter's own words, and a
-/// Mac that keeps what it was asked to draw. No C is linked.
+/// Mac that keeps what it was asked to draw. Neither calls C.
 namespace ravine.presenter
 
 /// The version every answer starts with, as the presenter writes it.
@@ -98,8 +98,18 @@ priv const DIFF_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,
 /// The history of the fake's Mac, which is another each time its engine is rebuilt.
 priv fn mac_history(rebuilds: u64) -> str { "000000000000000000000000000000a${1 + rebuilds % 9}" }
 
-@derive(Copy)
-priv struct FakeJob { id: u64, what: JobWhat }
+/// `answer` is what it gives once it ends, as JSON, or empty.
+priv struct FakeJob { id: u64, what: JobWhat, answer: str = "" }
+
+/// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
+priv fn fake_local(op: str) -> str {
+    match op {
+        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false}"
+        "cli_link_state" => "{\"v\":10,\"status\":\"absent\"}"
+        "hosts_read" => "{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"
+        _ => ""
+    }
+}
 
 priv struct FakePresenter {
     priv is_open: bool = false
@@ -134,7 +144,7 @@ priv fn taken<T: std.Json>(text: str) -> T fails { Error } {
 }
 
 priv fn opened(state: Shared<Mutex<FakePresenter>>) fails { Error } {
-    if !(state.with_mutex { s => s.is_open }) { fail Error { code: HANDLE_CLOSED } }
+    if !(state.with_mutex { s => s.is_open }) { fail Error { code: INVALID_HANDLE } }
 }
 
 /// Fails unless the fake has `computer` on `host`: 7 and 8 on the Mac until it is rebuilt, 7 alone
@@ -425,12 +435,13 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             .Local(_) => .Some(.Local)
             _ => .None
         }
+        let answer = if asked.do is .Local(local) { fake_local(local.op) } else { "" }
         let sent = if has_secret { "$action +secret" } else { action.clone() }
         state.with_mutex { s =>
             s.last_id += 1
             s.acts.push(move sent)
             if job is .Some(what) {
-                s.jobs.push(FakeJob { id: s.last_id, what })
+                s.jobs.push(FakeJob { id: s.last_id, what, answer: answer.clone() })
                 s.moved(TOPIC_JOBS)
             } else {
                 s.moved(TOPIC_ACTIONS)
@@ -444,18 +455,18 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         let q = taken<Query>(query)?
         if q is .JobResult(of) {
             // A job is read once: it is forgotten with the answer that holds it.
-            let found: Option<JobWhat> = state.with_mutex { s =>
+            let found: Option<(JobWhat, str)> = state.with_mutex { s =>
                 let at = s.jobs.find_index { job => job.id == of.id }
-                let what: Option<JobWhat> = if at is .Some(i) { .Some(s.jobs[i].what) } else { .None }
+                let job: Option<(JobWhat, str)> = if at is .Some(i) { .Some((s.jobs[i].what, s.jobs[i].answer.clone())) } else { .None }
                 s.jobs.retain { job => job.id != of.id }
-                if what is .Some(_) { s.moved(TOPIC_JOBS) }
-                what
+                if job is .Some(_) { s.moved(TOPIC_JOBS) }
+                job
             }
-            let .Some(what) = found else { fail Error { code: INVALID_ARGUMENT } }
+            let .Some((what, answer)) = found else { fail Error { code: INVALID_ARGUMENT } }
             // The job's own fields come after the version, as the presenter writes them.
             let row = versioned(std.json.encode(JobRow { id: of.id, host: .Some(0), what, state: .Ended, code: 0 }))
             let key = ",\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$FAKE_KEY\"}"
-            let result = if what == .PreviewKey { key } else { "" }
+            let result = if what == .PreviewKey { key } else if answer.is_empty() { "" } else { ",\"result\":$answer" }
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
@@ -524,7 +535,12 @@ priv struct FakeMac {
     priv clipboard: str = ""
     /// How many quits the Mac waits on.
     priv quits: u32 = 0
+    priv quit_policy: ravine.state.QuitPolicy = .Ask
+    priv data: str = "/fake/data"
 }
+
+/// One second after the last line of the fake's records.
+priv const FAKE_NOW: i64 = 10_000_000_000
 
 priv fn note(state: Shared<Mutex<FakeMac>>, call: str) {
     state.with_mutex { s => s.calls.push(call.clone()) }
@@ -536,6 +552,8 @@ pub service MacShellApi.FakeControl {
     fn tell(event: MacEvent)
     /// The person types `text` in the secret field.
     fn type_secret(text: str)
+    /// The engine's data directory is `path`: "/fake/data" until told.
+    fn set_data(path: str)
     /// Every call that drew or changed something, in order: its name, then what it was given.
     fn calls() -> Vec<str>
     fn clipboard() -> str
@@ -551,6 +569,7 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
             s.events.push(event)
         }
     }
+    fn set_data(path: str) { state.with_mutex { s => s.data = path.clone() } }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
@@ -567,9 +586,9 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         note(state, "configure_main_window")
         true
     }
-    fn install_menus(wake_fd: i32) -> bool {
-        note(state, "install_menus")
-        true
+    fn open_events() -> i32 {
+        note(state, "open_events")
+        3
     }
     fn set_menus(menus: Menus) {
         let listed: Vec<str> = ["${computer.id}:${computer.name}" for computer in menus.computers]
@@ -621,6 +640,19 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn preview_allow(preview: u64, ports: [u32]) { note(state, "preview_allow $preview") }
     fn preview_close(preview: u64) { note(state, "preview_close $preview") }
     fn preview_close_all() { note(state, "preview_close_all") }
-    fn preview_sweep(stores: [str]) { note(state, "preview_sweep") }
+    fn preview_sweep(stores: [str]) { note(state, "preview_sweep ${std.text.join(std.slice.to_vec(stores), ",")}") }
+    fn preview_store(history: str, computer: u64) -> str { "$history/$computer" }
     fn copy_to_clipboard(host: u64, text: str) { state.with_mutex { s => s.clipboard = text.clone() } }
+    fn clock() -> Clock { Clock { now_ns: FAKE_NOW, utc_offset_s: 3600 } }
+    /// A French keyboard: the four keys type no digit.
+    fn lens_keys() -> [u32; 4] { ['&', 0xE9, '"', '\''] }
+    fn folder(which: Folder) -> str {
+        match which { .Data => state.with_mutex { s => s.data.clone() }, .Resources => "/fake/Resources", .Programs => "/fake/MacOS" }
+    }
+    fn quit_policy() -> ravine.state.QuitPolicy { state.with_mutex { s => s.quit_policy } }
+    fn keep_quit_policy(policy: ravine.state.QuitPolicy) { state.with_mutex { s => s.quit_policy = policy } }
+    fn start_engine(data: str) -> bool {
+        note(state, "start_engine $data")
+        true
+    }
 }
