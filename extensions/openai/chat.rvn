@@ -32,6 +32,20 @@ request {
     else -> unknown
   }
 
+  # The kinds of tool that Google has, by their keys, as the map of Gemini's own calls tells them.
+  classify google_tool of key {
+    == "functionDeclarations" "function_declarations" "computerUse" "computer_use" -> program
+    == "googleSearch" "google_search" "googleSearchRetrieval" "google_search_retrieval"
+       "codeExecution" "code_execution" "urlContext" "url_context" "fileSearch" "file_search"
+       "googleMaps" "google_maps" "enterpriseWebSearch" "enterprise_web_search"
+       "mcpServers" "mcp_servers" "retrieval" -> provider
+    else -> unknown
+  }
+
+  proc declare_google {
+    if key { declare google_tool key } else { declare unknown "" }
+  }
+
   on begin tools if object and at(1) { reset tool.kind, tool.name }
   on begin tools if at(1) or object { declare unknown "" }
   on end tools if object and at(1) { declare tool_kind tool.kind }
@@ -53,6 +67,17 @@ request {
   # Any value but `null` asks the provider to search the web for the model.
   on begin number bool web_search_options { declare provider "web_search_options" }
   on string web_search_options if last { declare provider "web_search_options" }
+
+  # Google takes on this path, under `extra_body`, what only Gemini's own requests have. Each key of
+  # an element of its `tools` turns on one kind of tool, most of which Google runs, and cached content
+  # holds what a request cached before, tools among them, which this request does not write.
+  on begin (extra_body|extraBody).google.tools if at(3) and not object or not at(3) and object { declare unknown "" }
+  on string (extra_body|extraBody).google.tools if last { declare unknown "" }
+  on number bool (extra_body|extraBody).google.tools { declare unknown "" }
+  on begin number bool null (extra_body|extraBody).google.tools.* if not at(4) { do declare_google }
+  on string (extra_body|extraBody).google.tools.* if not at(4) and last { do declare_google }
+  on begin number bool (extra_body|extraBody).google.(cached_content|cachedContent) if not at(3) { declare unknown "cachedContent" }
+  on string (extra_body|extraBody).google.(cached_content|cachedContent) if not at(3) and last { declare unknown "cachedContent" }
 
   # A gateway's models to fall back on, each read as `model` is.
   on string models {

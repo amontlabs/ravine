@@ -517,6 +517,38 @@ test "a Google request that carries cachedContent may hold the provider's tools"
     try expectTools(.gemini, "{\"contents\":[],\"tools\":[{\"googleSearch\":{}}],\"cachedContent\":\"c\"}", .{ .provider = 1, .unknown = 1 });
 }
 
+test "a Chat Completions request reaches past the boundary by what Google takes under extra_body" {
+    const cases = [_]struct { []const u8, decoders.Count }{
+        .{ "{\"cached_content\":\"cachedContents/abc\"}", .{ .unknown = 1 } },
+        .{ "{\"cachedContent\":\"cachedContents/abc\"}", .{ .unknown = 1 } },
+        .{ "{\"cached_content\":{\"name\":\"c\"}}", .{ .unknown = 1 } },
+        .{ "{\"cached_content\":[\"c\"]}", .{ .unknown = 1 } },
+        .{ "{\"cached_content\":7}", .{ .unknown = 1 } },
+        .{ "{\"cached_content\":null}", .{} },
+        .{ "{\"tools\":[{\"google_search\":{}}]}", .{ .provider = 1 } },
+        .{ "{\"tools\":[{\"google_search\":{\"exclude_domains\":[\"a\"]}},{\"code_execution\":{},\"url_context\":{}}]}", .{ .provider = 3 } },
+        .{ "{\"tools\":[\"google_search\"]}", .{ .unknown = 1 } },
+        .{ "{\"tools\":\"google_search\"}", .{ .unknown = 1 } },
+        .{ "{\"tools\":[{\"function_declarations\":[{\"name\":\"f\"},{\"name\":\"g\"}]}]}", .{ .program = 1 } },
+        .{ "{\"tools\":[{\"teleport\":{}},{\"\":{}}]}", .{ .unknown = 2 } },
+        .{ "{\"tools\":[]}", .{} },
+        .{ "{\"tools\":null}", .{} },
+        .{ "{\"thinking_config\":{\"include_thoughts\":true}}", .{} },
+    };
+    for (cases) |case| for ([_][]const u8{ "extra_body", "extraBody" }) |name| {
+        errdefer std.debug.print("{s}: {s}\n", .{ name, case[0] });
+        var buf: [256]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buf, "{{\"model\":\"m\",\"messages\":[],\"{s}\":{{\"google\":{s}}}}}", .{ name, case[0] });
+        try expectTools(.openai_chat, doc, case[1]);
+    };
+    // Each tool is told by its name, and the same names elsewhere turn nothing on.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try request(.openai_chat, "{\"extra_body\":{\"google\":{\"tools\":[{\"google_search\":{}}]}}}", &out);
+    try testing.expect(std.mem.find(u8, out.items, "tool_declared index=0 runs=provider kind=google_search name=\n") != null);
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"cached_content\":\"c\",\"google\":{\"tools\":[{\"google_search\":{}}]}}]}]}", .{});
+}
+
 test "a Responses request with a saved prompt may hold the provider's tools" {
     try expectTools(.openai_responses, "{\"model\":\"m\",\"prompt\":{\"id\":\"pmpt_1\",\"version\":\"2\"},\"input\":[]}", .{ .unknown = 1 });
     try expectTools(.openai_responses, "{\"model\":\"m\",\"prompt\":\"pmpt_1\",\"input\":[]}", .{ .unknown = 1 });
