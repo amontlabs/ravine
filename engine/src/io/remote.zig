@@ -11,7 +11,8 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const hosts = @import("hosts.zig");
-const Said = @import("said.zig").Said;
+const said_mod = @import("said.zig");
+const Said = said_mod.Said;
 const proc = @import("proc.zig");
 const socket = @import("socket.zig");
 
@@ -280,16 +281,6 @@ fn endTalk(pid: Pid) void {
     };
     talk.said.finish();
     std.heap.page_allocator.destroy(talk);
-}
-
-/// Prints `text`, which a session said, as what a session says is printed.
-fn tell(text: []const u8) void {
-    var said: Said = undefined;
-    said.start(messages_fd) catch return;
-    defer said.finish();
-    sys.setNonBlocking(said.given) catch return;
-    // More than a pipe holds is cut: it is not waited for.
-    _ = c.write(said.given, text.ptr, text.len);
 }
 
 /// As `run`, its standard error on a pipe.
@@ -668,7 +659,7 @@ pub fn runBounded(
     const ended: ?Ended = if (timed_out) null else waitUntil(session.pid, deadline);
     if (ended == null) reap(session.pid);
     // What ssh itself failed of is the user's to read, whatever the caller does with the rest.
-    if (capture_stderr and ended != null and std.meta.eql(ended.?, .{ .exited = 255 })) tell(said.text.items);
+    if (capture_stderr and ended != null and std.meta.eql(ended.?, .{ .exited = 255 })) said_mod.tell(messages_fd, said.text.items);
 
     const stdout = try out.text.toOwnedSlice(gpa);
     errdefer gpa.free(stdout);

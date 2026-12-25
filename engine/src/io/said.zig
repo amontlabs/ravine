@@ -33,13 +33,18 @@ pub const Said = struct {
     given: Fd,
     printer: *Printer,
 
-    /// Starts to print, on `out`, what is written to `given`. The caller calls `finish`.
+    /// Starts to print, on `out`, what an ssh writes to `given`. The caller calls `finish`.
     pub fn start(self: *Said, out: Fd) error{SpawnFailed}!void {
         const own: ?[2]Fd = if (c.isatty(out) != 0) terminal() catch |err| switch (err) {
             // No terminal is left to give: what it says still comes.
             error.SpawnFailed => null,
         } else null;
-        const ends = own orelse sys.pipe() catch return error.SpawnFailed;
+        return self.startWith(own orelse sys.pipe() catch return error.SpawnFailed, out);
+    }
+
+    /// `start`, through `ends`: the printer reads the first, and `given` is the other. Both are closed
+    /// when it fails.
+    fn startWith(self: *Said, ends: [2]Fd, out: Fd) error{SpawnFailed}!void {
         errdefer for (ends) |end| sys.close(end);
         sys.setNonBlocking(ends[0]) catch return error.SpawnFailed;
         const printer = std.heap.page_allocator.create(Printer) catch return error.SpawnFailed;
@@ -63,6 +68,18 @@ pub const Said = struct {
         self.printer.release();
     }
 };
+
+/// Prints `text`, which a session said, on `out` as what a session says is printed.
+pub fn tell(out: Fd, text: []const u8) void {
+    // A pipe on a terminal too: no ssh writes to this one, and a Mac's terminal takes 1024 bytes at once.
+    const ends = sys.pipe() catch return;
+    var said: Said = undefined;
+    said.startWith(ends, out) catch return;
+    defer said.finish();
+    sys.setNonBlocking(said.given) catch return;
+    // More than a pipe holds is cut: it is not waited for.
+    _ = c.write(said.given, text.ptr, text.len);
+}
 
 /// The thread that prints one session. It and the caller each hold it, and the last to let go
 /// frees it: a write the system does not come back from holds up the thread alone.
@@ -342,6 +359,22 @@ test "what a session says is printed whole, with nothing a terminal obeys, howev
     try testing.expectEqualStrings("a\\xe2\\x82", try printed(&buf, &.{ "a\xe2", "\x82" }, false));
     const long: [3000]u8 = @splat('l');
     try testing.expectEqualStrings(&long, try printed(&buf, &.{&long}, false));
+}
+
+test "a text told on a terminal is printed to its end" {
+    const ends = try terminal();
+    defer for (ends) |end| sys.close(end);
+    // A greeting, and the reason after it: more than a Mac's terminal takes at once.
+    const text = @as([1100]u8, @splat('g')) ++ "\nEND\r\n";
+    const teller = try std.Thread.spawn(.{}, tell, .{ ends[1], text });
+    defer teller.join();
+    var buf: [8192]u8 = undefined;
+    var got: usize = 0;
+    while (std.mem.indexOf(u8, buf[0..got], "END\r\n") == null) {
+        if (!try socket.pollReadable(ends[0], 20_000)) return error.TestUnexpectedResult;
+        got += try sys.readSome(ends[0], buf[got..]);
+    }
+    try testing.expectEqualStrings(text, buf[0..got]);
 }
 
 /// A session that says more than any pipe holds, on `out`, and ends.
