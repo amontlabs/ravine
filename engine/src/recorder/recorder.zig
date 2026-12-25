@@ -1842,7 +1842,7 @@ pub const Scope = struct {
                                 break :outer;
                             }
                         }
-                        if (!containsAsciiIgnoreCase(match_bytes, needle)) continue;
+                        if (!containsAsciiIgnoreCase(match_bytes, needle) and !holdsText(match_bytes, needle)) continue;
                     }
                     const full = if (q.limit) |lim| picked.items.len >= lim else false;
                     const over = if (q.byte_budget) |budget| used + line.bytes.len + 1 > budget else false;
@@ -2395,7 +2395,8 @@ pub const BrowseQuery = struct {
     after_seq: ?u64 = null,
     /// Exclusive upper bound: only lines with `seq < before_seq` (null = from the newest line).
     before_seq: ?u64 = null,
-    /// Case-insensitive ASCII substring matched against each stored line's bytes.
+    /// What a line has to hold, capital or small in ASCII: as the line is stored, or as a person reads its
+    /// texts (`holdsText`).
     search: ?[]const u8 = null,
     /// Maximum bytes of lines (including trailing newlines) to return in one page.
     byte_budget: ?usize = null,
@@ -2424,6 +2425,40 @@ pub const BrowsePage = struct {
     leaked: bool = false,
     all_clean_json: bool = true,
 };
+
+/// Whether the texts in `line`, which is JSON, read as `typed` somewhere. A space in it is also the way from
+/// one text of a list to the next, as a command's arguments are read: `"npm","install"`. A quote and a
+/// backslash stand behind a backslash there.
+fn holdsText(line: []const u8, typed: []const u8) bool {
+    if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
+    return for (0..line.len) |from| {
+        var rest = line[from..];
+        for (typed, 0..) |t, i| {
+            if (t == ' ') if (nextText(rest)) |next| {
+                rest = next;
+                continue;
+            };
+            const stored = switch (t) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                else => typed[i..][0..1],
+            };
+            if (!std.ascii.startsWithIgnoreCase(rest, stored)) break;
+            rest = rest[stored.len..];
+        } else break true;
+    } else false;
+}
+
+/// Where the next text of a list starts, when `line` starts where one ends; null when it does not, and when
+/// what comes next is the name of a field. An empty text is passed over, as where a command is shown.
+fn nextText(line: []const u8) ?[]const u8 {
+    var rest = line;
+    while (std.mem.startsWith(u8, rest, "\",\"")) rest = rest[3..];
+    if (rest.len == line.len) return null;
+    var end: usize = 0;
+    while (end < rest.len and rest[end] != '"') end += if (rest[end] == '\\') 2 else 1;
+    return if (std.mem.startsWith(u8, rest[@min(end, rest.len)..], "\":")) null else rest;
+}
 
 /// Case-insensitive ASCII substring search (non-ASCII bytes compare verbatim).
 pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -5269,6 +5304,52 @@ test "planted: a kind the relay starts writing that the record does not know is 
     try testing.expectEqual(@as(usize, 2), missed.len);
     try testing.expectEqualStrings("tunnel_opened", missed[0]);
     try testing.expectEqualStrings("reply_delayed", missed[1]);
+}
+
+test "a search finds a command of several words, a quote and a backslash as they are read and typed" {
+    const gpa = testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(gpa, &ops, "/search", 1);
+    defer scope.close();
+    const Command = struct {
+        argv: []const []const u8,
+        pub fn writeFields(self: @This(), jw: *json.Stringify) json.Error!void {
+            try jw.objectField("argv");
+            try jw.write(self.argv);
+            try jw.objectField("op");
+            try jw.write("exec");
+            try jw.objectField("pid");
+            try jw.write(7);
+            try jw.objectField("path");
+            try jw.write("/my hunter2\\xff");
+            try jw.objectField("path_escaped");
+            try jw.write(true);
+        }
+    };
+    const command: Command = .{ .argv = &.{ "npm", "install", "--prefix", "my app", "", "say \"hi\"", "C:\\tmp", "k\":v" } };
+    try scope.append(1_000_000, "process", .{ .inside_report = .kernel_ring }, command);
+    try scope.commit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const found = [_][]const u8{ "npm install", "NPM Install --pre", "--prefix my app", "app say \"hi\" c:\\TMP", "my app", "tmp k\":v" };
+    // As the line is stored, too.
+    const stored = [_][]const u8{ "\"argv\":[\"npm\",\"install\"", "say \\\"hi", "c:\\\\tmp" };
+    const other = [_][]const u8{ "npm  install", "npminstall", "install npm", "npm \"install", "npm\\install", "v ", "exec p" };
+    for ([_][]const []const u8{ &found, &stored, &other }, [_]u64{ 1, 1, 0 }) |texts, lines| for (texts) |typed| {
+        out.clearRetainingCapacity();
+        errdefer std.debug.print("{s}\n", .{typed});
+        try testing.expectEqual(lines, (try scope.browse(gpa, .{ .search = typed }, &out)).lines);
+    };
+    // What is taken out of a line is not found in it.
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "PLACE" }} };
+    const guard = words.guard(gpa);
+    for ([_][]const u8{ "my hunter2", "my PLACE" }, [_]u64{ 0, 1 }) |typed, lines| {
+        out.clearRetainingCapacity();
+        try testing.expectEqual(lines, (try scope.browse(gpa, .{ .search = typed, .guard = &guard }, &out)).lines);
+    }
 }
 
 test "browse pages newest-first across blocks, skips non-matching blocks, searches case-insensitively, and tracks exact report_count" {
