@@ -3413,6 +3413,7 @@ const RuntimeSnap = struct {
     clock_due: ?u64,
     crash_after_flushes: ?u64,
     record_behind: bool,
+    later_unkept: bool,
     had: @FieldType(Runtime, "had"),
     inputs_flushed: u64,
 
@@ -3509,6 +3510,7 @@ const RuntimeSnap = struct {
             .clock_due = rt.clock_due,
             .crash_after_flushes = rt.crash_after_flushes,
             .record_behind = rt.record_behind,
+            .later_unkept = rt.later_unkept,
             .had = rt.had,
             .inputs_flushed = rt.stats.inputs_flushed,
         };
@@ -3660,6 +3662,7 @@ const RuntimeSnap = struct {
             .clock_due = self.clock_due,
             .crash_after_flushes = self.crash_after_flushes,
             .record_behind = self.record_behind,
+            .later_unkept = self.later_unkept,
             .had = self.had,
             .stats = .{ .inputs_flushed = self.inputs_flushed },
         };
@@ -3950,6 +3953,7 @@ fn hashVal(h: *sim_sys.StateHasher, val: anytype) void {
 fn hashKeychainMemory(m: *const keychain.Memory, h: *sim_sys.StateHasher) void {
     hashVal(h, m.locked);
     hashVal(h, m.refuse_writes);
+    hashVal(h, m.refuse_new);
     hashVal(h, m.said_store);
     hashVal(h, m.items.count());
     var mix: sim_sys.StateHasher.SetMixer = .{};
@@ -4129,6 +4133,7 @@ fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) e
         hashVal(&h, rt.clock_due);
         hashVal(&h, rt.crash_after_flushes);
         hashVal(&h, rt.record_behind);
+        hashVal(&h, rt.later_unkept);
         hashVal(&h, rt.had.next);
 
         hashVal(&h, rt.vault.entries.items.len);

@@ -102,13 +102,15 @@ pub fn freeItems(gpa: std.mem.Allocator, items: []Item) void {
 
 /// Items held in memory, under a lock, as long as the value lives: a test that stops and starts
 /// an engine keeps one across both. `locked` makes every call `Locked`, and `refuse_writes`
-/// makes `put` and `remove` `Unavailable`, as a Keychain that refuses them.
+/// makes `put` and `remove` `Unavailable`, as a Keychain that refuses them. `refuse_new` refuses
+/// only a `put` under a name that holds no item.
 pub const Memory = struct {
     gpa: std.mem.Allocator,
     mutex: sys.Mutex = .{},
     items: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     locked: bool = false,
     refuse_writes: bool = false,
+    refuse_new: bool = false,
     /// Where it says it keeps its items, for tests of what the engine does with that.
     said_store: Store = .memory,
     /// Calls made, of each kind, for tests that count them.
@@ -138,6 +140,7 @@ pub const Memory = struct {
             .gpa = gpa,
             .locked = m.locked,
             .refuse_writes = m.refuse_writes,
+            .refuse_new = m.refuse_new,
             .said_store = m.said_store,
             .puts = m.puts,
             .removes = m.removes,
@@ -177,7 +180,7 @@ pub const Memory = struct {
         m.mutex.lock();
         defer m.mutex.unlock();
         if (m.locked) return error.Locked;
-        if (m.refuse_writes) return error.Unavailable;
+        if (m.refuse_writes or (m.refuse_new and !m.items.contains(account))) return error.Unavailable;
         const copy = m.gpa.dupe(u8, data) catch |err| switch (err) {
             error.OutOfMemory => return error.Unavailable,
         };

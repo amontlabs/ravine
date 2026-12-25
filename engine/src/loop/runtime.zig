@@ -172,6 +172,9 @@ pub const Runtime = struct {
     /// durable: the record catches up from the ring, from the last event each scope holds,
     /// before the next input is taken. The ring holds two inputs' events, so nothing is lost.
     record_behind: bool = false,
+    /// The start could not set aside the value of a secret this state has not numbered yet
+    /// (`loadVault`): a secret added now first does it for the item whose place it takes.
+    later_unkept: bool = false,
     /// What helpers said that the engine has, by the names they gave it.
     had: Had = .{},
     stats: Stats = .{},
@@ -224,6 +227,7 @@ pub const Runtime = struct {
         rt.clock_due = null;
         rt.crash_after_flushes = opts.crash_after_flushes;
         rt.record_behind = false;
+        rt.later_unkept = false;
         rt.had = .{};
         rt.stats = .{};
         rt.dir = try datadir.openWithSys(ops, opts.data);
@@ -338,7 +342,7 @@ pub const Runtime = struct {
             // another secret, whose item then takes its place. It stays under this name: the state
             // may be an earlier copy, and the secret one a later state holds.
             if (id) |own| if (@backingInt(own) >= st.next.secret) {
-                _ = rt.setAside(item.value);
+                if (!rt.setAside(item.value)) rt.later_unkept = true;
                 id = null;
             };
             if (id) |own| if (digestOf(st, own)) |recorded| {
@@ -408,6 +412,24 @@ pub const Runtime = struct {
         rt.keychain.put(aside, secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
             error.Locked, error.Unavailable => return false,
         };
+        return true;
+    }
+
+    /// Sets aside the value under the name of `id`, the secret about to be added, as the start was to.
+    /// Returns whether the new secret's item can take that place with nothing lost.
+    fn setAsideUnder(rt: *Runtime, id: api.SecretId) error{CallNotTaken}!bool {
+        const items = rt.keychain.list(rt.gpa) catch |err| switch (err) {
+            error.Locked, error.Unavailable => return false,
+            error.OutOfMemory => return error.CallNotTaken,
+        };
+        defer keychain.freeItems(rt.gpa, items);
+        var acc_buf: [keychain.account_max]u8 = undefined;
+        const account = rt.accountOf(&acc_buf, id);
+        for (items) |it| {
+            if (!std.mem.eql(u8, it.account, account)) continue;
+            const item = secret_vault.decodeItem(it.data) orelse continue;
+            if (item.value.len > 0 and !rt.setAside(item.value)) return false;
+        }
         return true;
     }
 
@@ -533,9 +555,12 @@ pub const Runtime = struct {
         // the core numbers it with the state's next secret number.
         defer if (secret_value != null) rt.vault.trim();
         const first_id: ?api.SecretId = if (secret_value != null and inputs.isFreshRequest(rt.store.state, &in)) @fromBackingInt(rt.store.state.next.secret) else null;
-        if (first_id) |id| rt.keepFirst(id, secret_value.?) catch |err| switch (err) {
-            error.Locked, error.Unavailable => return rt.refuse(.write_failed, sink),
-        };
+        if (first_id) |id| {
+            if (rt.later_unkept and !try rt.setAsideUnder(id)) return rt.refuse(.write_failed, sink);
+            rt.keepFirst(id, secret_value.?) catch |err| switch (err) {
+                error.Locked, error.Unavailable => return rt.refuse(.write_failed, sink),
+            };
+        }
         try rt.applyInput(&in, secret_value, sink);
         if (first_id) |id| try rt.settleFirst(id, secret_value.?);
         const core_answer = rt.outputs.answer orelse return;
@@ -2159,6 +2184,33 @@ test "a secret that takes its value back leaves the value another copy of the da
     try open(c);
     try testing.expectEqualStrings("value-of-wednesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
     try testing.expect(searched);
+}
+
+test "a new secret takes the place of a later one only once that one's value is set aside" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    // On the copy, the Keychain gives its items and lets them be written over, and takes no new one.
+    std.mem.swap(SimSys, &c.sim, &was.copy);
+    c.kc.refuse_new = true;
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    defer c.close();
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    c.session = @backingInt(c.answered.?.registered);
+    c.number = 1;
+    const add = try addSecret("own", &.{"api.example.com"}, "value-of-wednesday");
+    const first = try c.send(add);
+    c.kc.refuse_new = false;
+    const second = try c.send(add);
+    // Today's data still has the value of its own secret.
+    c.rt.close(.clean);
+    std.mem.swap(SimSys, &c.sim, &was.copy);
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+    try testing.expect(first == .refused and first.refused == .write_failed);
+    try testing.expect(second == .reply and second.reply == .accepted);
 }
 
 /// A machine whose disk gives nothing of one file, and counts how often it is asked.
