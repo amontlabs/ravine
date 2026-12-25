@@ -201,6 +201,7 @@ test "a long random text that reads like a key's start by chance stays whole, an
     const pairs = [_][2][]const u8{
         .{ "\xA3ghr_" ++ refresh ++ "Sghu_" ++ summed ++ "9laptop", "\xA3ghr_" ++ stars(refresh.len) ++ "Sghu_" ++ stars(summed.len) ++ "9laptop" },
         .{ "Sghu_" ++ summed ++ "Sghr_" ++ refresh ++ "9laptop", "Sghu_" ++ stars(summed.len) ++ "Sghr_" ++ stars(refresh.len) ++ "9laptop" },
+        .{ "Sghu_" ++ summed ++ "9highs_and_lows", "Sghu_" ++ stars(summed.len) ++ "9highs_and_lows" },
         .{ "\xA3ghr_" ++ refresh ++ "ghu_" ++ summed[0..12] ++ "\x00", "\xA3ghr_" ++ stars(refresh.len + 16) ++ "\x00" },
     };
     for (pairs) |pair| {

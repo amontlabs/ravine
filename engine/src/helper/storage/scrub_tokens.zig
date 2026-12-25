@@ -68,8 +68,8 @@ pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
 }
 
 /// Where the bytes start that go of the token of prefix `t` at `i` that ends at `end`: all of them after
-/// its prefix, or with it when few follow it. It depends on nothing but the token, so a text and its copy
-/// in an index stay the same.
+/// its prefix, or with it when few follow it. Given `i` and `end`, this depends only on the token length;
+/// note that `tokenEnd` itself can still depend on surrounding bytes (e.g. `isInRandom`).
 pub fn goesFrom(i: usize, end: usize, t: []const u8) usize {
     return if (end - i >= t.len + stars_min) i + t.len else i;
 }
@@ -134,13 +134,14 @@ fn isInRandom(bytes: []const u8, i: usize, t: []const u8) bool {
     return isRandom(before[from..]) and isRandom(run[whole..]);
 }
 
-/// Whether a GitHub prefix is in `bytes[from..to]` with neither a whole key nor stars behind it.
+/// Whether a GitHub prefix is in `bytes[from..to]` with neither a whole key nor stars behind it,
+/// and is not an ordinary word inside `bytes[from..]` (`isWord`).
 fn holdsCut(bytes: []const u8, from: usize, to: usize) bool {
     for (github) |t| {
         var at = from;
         while (std.mem.indexOfPos(u8, bytes[0..to], at, t)) |i| : (at = i + 1) {
             const rest = bytes[i + t.len ..];
-            if (!isStarred(rest) and summedLen(rest) == null) return true;
+            if (!isStarred(rest) and summedLen(rest) == null and !isWord(bytes[from..], i - from, t)) return true;
         }
     }
     return false;

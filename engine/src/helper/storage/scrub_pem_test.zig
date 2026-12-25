@@ -614,11 +614,19 @@ test "a private key goes from a PowerShell text to its last line" {
 test "a private key goes with a last line of one character, between empty lines" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(2, 64, &bytes)[1];
-    const text = try std.mem.concat(gpa, u8, &.{ "-----BEGIN PRIVATE KEY-----\n\n", body[0..63], "\n", body[63..], "\n\n-----END PRIVATE KEY-----\n" });
-    defer gpa.free(text);
-    const out = try scrubbed(text);
+    var t: Text = .{};
+    defer t.deinit();
+    try t.putKey("-----BEGIN PRIVATE KEY-----");
+    try t.put("\n\n", .{});
+    try t.putKey(body[0..63]);
+    try t.put("\n", .{});
+    try t.putKey(body[63..]);
+    try t.put("\n\n", .{});
+    try t.putKey("-----END PRIVATE KEY-----");
+    try t.put("\n", .{});
+    const out = try scrubbed(t.has.written());
     defer gpa.free(out);
-    try expectGone(&.{body[0..63]}, out);
+    try testing.expectEqualStrings(t.want.written(), out);
 }
 
 // Each line of a log says when it was written and how bad it is, and neither stays the same.
@@ -857,8 +865,12 @@ test "base64 near a text that only names a key's lines stays" {
         &.{ "{\"text\":\"", begin, " \\u0438 ", blob[0..124], " \\u043a ", end, "\"}\n" },
         // Two names of one length, of which a value is made in two parts.
         &.{ "const pem = \"", begin, "\\n\" + stagingServiceAccountPrivateKeyInBase64Part1 + stagingServiceAccountPrivateKeyInBase64Part2 + \"\\n", end, "\";\n" },
-        // A name one character shorter than the shortest key, and names of one letter.
+        // A name one character shorter than the shortest key, and longer identifiers in source code.
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8 + \"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80 + \"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format + \"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8FormatForProdEnv1 + \"\\n", end, "\";\n" },
+        &.{ "const pem = `", begin, "\n${serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format}\n", end, "`;\n" },
         &.{ "{b:\"", begin, "\",a:\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\",e:\"", end, "\"}" },
         &.{ "a = \"", begin, "\"\nb = \"", blob[0..88], "\"\nc = \"", end, "\"\n" },
         &.{ "{\"b\":\"", begin, "\",\"a\":\"", blob[0..88], "\",\"e\":\"", end, "\"}\n" },
