@@ -1,5 +1,5 @@
 //! What a login token is to a fork's scrub (`scrub.zig`): a known program's prefix, whatever
-//! follows it, unless packed bytes hold it by chance or it is a part of a word.
+//! follows it, unless packed bytes or a long random text hold it by chance or it is a part of a word.
 //!
 //! In the fork, stars stand where a token stood, as many as it had bytes, behind its prefix, which is
 //! the same in everyone's. A text stays one, as JSON and a row of a database must, and one that
@@ -43,10 +43,18 @@ pub fn tokenChar(c: u8) bool {
 /// has the login back unless its prefix is gone.
 ///
 /// Null too when the scrub was here before (`isStarred`), and when the prefix is a part of a word
-/// (`isWord`).
+/// (`isWord`) or of a long random text (`isInRandom`).
+///
+/// A whole key of GitHub's ends where its sum does: the next column of a row may start right there. With
+/// a cut one behind it, both go.
 pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
-    if (isStarred(bytes[i + t.len ..]) or isWord(bytes, i, t)) return null;
+    if (isStarred(bytes[i + t.len ..])) return null;
     const end = runEnd(bytes, i + t.len, token_span_max);
+    if (isAny(t, &github)) if (summedLen(bytes[i + t.len .. end])) |len| {
+        const whole = i + t.len + len;
+        return if (holdsCut(bytes, whole, end)) end else whole;
+    };
+    if (isWord(bytes, i, t) or isInRandom(bytes, i, t)) return null;
     if (t.len > chance_max or end - i >= token_min) return end;
     // The number of the next page, where a page of a database ends in the token: it starts with two
     // zeros in one of fewer than 65,536 pages. By chance they follow one prefix in 65,536.
@@ -98,6 +106,59 @@ fn isWord(bytes: []const u8, i: usize, t: []const u8) bool {
     if (!std.mem.startsWith(u8, t, "sk-")) return false;
     if (cut and run.len <= 8 and std.mem.indexOfAny(u8, run, "-_") == null) return false;
     return plain(run) >= 4 and std.mem.indexOfNone(u8, run, letters ++ "-_.") == null;
+}
+
+/// The prefixes of GitHub's keys. One place in 3.4 million of a random text in base64url reads like one
+/// of them; a longer prefix comes there once in hundreds of MB.
+const github = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
+
+/// How much random text stands on each side of a prefix that it holds by chance. The ids and sums that a row
+/// keeps are shorter, and a key cut short can stand between two of them with nothing that tells them apart.
+const beside_min = 128;
+/// The same where a key could lack nothing but its sum, which its other characters give: a row may hold several
+/// ids on each side of it.
+const beside_near = 400;
+
+/// Whether prefix `t` at `i`, with no whole key behind it, came by chance in a long random text in
+/// base64url, such as the encrypted answers that Codex keeps, which no program takes back with stars in
+/// them.
+fn isInRandom(bytes: []const u8, i: usize, t: []const u8) bool {
+    if (!isAny(t, &github)) return false;
+    const before = bytes[i -| token_span_max..i];
+    const from = if (std.mem.lastIndexOfNone(u8, before, base64url)) |other| other + 1 else 0;
+    const run = denseStart(bytes[i + t.len .. runEnd(bytes, i + t.len, token_span_max)]);
+    // What `ghr_` starts is of 76 characters, and every other key of 36 but an app's token.
+    const whole: usize = if (std.mem.eql(u8, t, "ghr_")) 76 else 36;
+    const beside: usize = if (plain(run) < whole - 6) beside_min else beside_near;
+    if (before.len - from < beside or run.len < whole + beside or isApps(run)) return false;
+    return isRandom(before[from..]) and isRandom(run[whole..]);
+}
+
+/// Whether a GitHub prefix is in `bytes[from..to]` with neither a whole key nor stars behind it.
+fn holdsCut(bytes: []const u8, from: usize, to: usize) bool {
+    for (github) |t| {
+        var at = from;
+        while (std.mem.indexOfPos(u8, bytes[0..to], at, t)) |i| : (at = i + 1) {
+            const rest = bytes[i + t.len ..];
+            if (!isStarred(rest) and summedLen(rest) == null) return true;
+        }
+    }
+    return false;
+}
+
+/// How many characters of `run` are a whole GitHub key, whose last six are the CRC-32 of the ones before
+/// them, in base 62; null when it starts with none.
+fn summedLen(run: []const u8) ?usize {
+    next: for ([_]usize{ 36, 76 }) |len| {
+        if (run.len < len) return null;
+        var sum = std.hash.Crc32.hash(run[0 .. len - 6]);
+        for (0..6) |back| {
+            if (run[len - 1 - back] != (digits ++ capitals ++ letters)[sum % 62]) continue :next;
+            sum /= 62;
+        }
+        return len;
+    }
+    return null;
 }
 
 /// Whether `run`, after `sk-ant-`, says a kind of key and its version, or is cut within the kind.
@@ -242,7 +303,14 @@ fn isAny(prefix: []const u8, of: []const []const u8) bool {
 
 /// What `text` starts with of the characters of base64 as an address writes it: no dot.
 fn denseStart(text: []const u8) []const u8 {
-    return text[0 .. std.mem.indexOfNone(u8, text, letters ++ capitals ++ digits ++ "-_") orelse text.len];
+    return text[0 .. std.mem.indexOfNone(u8, text, base64url) orelse text.len];
+}
+
+/// Whether `dense`, what follows a GitHub prefix, is an app's token of its number and a signed text, as GitHub
+/// makes them since 2026.
+fn isApps(dense: []const u8) bool {
+    const number = std.mem.indexOfNone(u8, dense, digits) orelse return false;
+    return number > 0 and std.mem.startsWith(u8, dense[number..], "_eyJ");
 }
 
 /// Whether what follows prefix `t` at `i` makes a whole key, by its program's form. Of a prefix that is
@@ -253,12 +321,10 @@ fn hasForm(text: []const u8, i: usize, t: []const u8) bool {
     // Words and hashes lack one of the three. So does one GitHub key in 500, and one GitLab key in
     // 30, which are shorter.
     const mixed = std.mem.indexOfAny(u8, dense, letters) != null and std.mem.indexOfAny(u8, dense, capitals) != null and std.mem.indexOfAny(u8, dense, digits) != null;
-    if (is(t, &.{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" })) {
+    if (is(t, &github)) {
         if (!mixed) return false;
         if (plain(dense) >= 36) return true;
-        // An app's token of its number and a signed text, since 2026.
-        const number = std.mem.indexOfNone(u8, dense, digits) orelse return false;
-        return number > 0 and std.mem.startsWith(u8, dense[number..], "_eyJ");
+        return isApps(dense);
     }
     if (is(t, &.{"github_pat_"})) return mixed and plain(dense) == 22 and dense.len > 23 and dense[22] == '_' and plain(dense[23..]) >= 59;
     if (is(t, &.{"glpat-"})) return mixed and dense.len >= 20;
@@ -286,6 +352,7 @@ fn hasForm(text: []const u8, i: usize, t: []const u8) bool {
 const letters = "abcdefghijklmnopqrstuvwxyz";
 const capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const digits = "0123456789";
+const base64url = letters ++ capitals ++ digits ++ "-_";
 
 /// How many letters and digits `bytes` starts with.
 fn plain(bytes: []const u8) usize {

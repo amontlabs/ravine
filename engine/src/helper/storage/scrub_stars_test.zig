@@ -107,6 +107,9 @@ test "a whole key goes wherever it stands: only its public start is left, and a 
         .{ "\x01\x02\x0al", "\x12\x04" },
         // Two texts that a program put one behind the other.
         .{ "thetoken", " " },
+        // A name as long as a random text, and a random one that is short.
+        .{ "the-long-name-of-the-setting-that-holds-the-", " " },
+        .{ "V1StGXR8_Z5jdHi6B-myT", " " },
     };
     for (keys) |key| for (places) |place| {
         const text = try std.mem.concat(gpa, u8, &.{ place[0], key[0], key[1], place[1] });
@@ -118,6 +121,97 @@ test "a whole key goes wherever it stands: only its public start is left, and a 
         defer gpa.free(out);
         try testing.expectEqualStrings(want, out);
     };
+}
+
+test "a long random text that reads like a key's start by chance stays whole, and a key between two texts goes" {
+    // Of GitHub's form, and whether the last six characters are the sum of the others: an app's token has none.
+    const long = "0123456789abcdefghijABCDEFGHIJ";
+    const summed = long ++ "3mpb" ++ "CX";
+    // A sum is of six characters, also a small one.
+    const zero = long[0..29] ++ "10AE" ++ "sT3";
+    const refresh = long ++ long ++ "01234567891C" ++ "PI01";
+    const github = [_]struct { []const u8, []const u8, bool }{
+        .{ "ghp_", summed, true },
+        .{ "gho_", zero, true },
+        .{ "ghu_", summed, true },
+        .{ "ghs_", summed, true },
+        .{ "ghs_", "1234567_eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", false },
+        .{ "ghr_", refresh, true },
+    };
+    var prng = std.Random.DefaultPrng.init(41);
+    for (github) |key| {
+        // What Codex keeps of an answer is encrypted, in base64url: OpenAI refuses it when a character is another. With
+        // less of such a text on one side of it, a prefix may start a key that something cut, between two ids of a row.
+        var random: [3000]u8 = undefined;
+        for (&random) |*c| c.* = std.base64.url_safe_alphabet_chars[prng.random().int(u6)];
+        // No letter right before the prefix, which with words behind it would make it a part of a word.
+        random[1499] = '-';
+        // Of a key's characters, with no sum at the end.
+        var like: [76]u8 = undefined;
+        for (&like) |*c| c.* = std.base64.url_safe_alphabet_chars[prng.random().uintLessThan(u6, 62)];
+        const whole: usize = if (std.mem.eql(u8, key[0], "ghr_")) 76 else 36;
+        const words = "the-long-name-of-a-branch-that-says-what-it-is-for-and-who-asked-for-it-and-when-" ++
+            "it-is-to-be-merged-into-the-next-one-that-is-cut-at-the-end-of-the-month";
+        // With letters and digits alone behind the prefix, a key could lack no more than its sum, which can be worked
+        // out: then more is asked for on each side, for a row may hold several ids.
+        for ([_]usize{ 400, 128 }) |room| for ([_]struct { []const u8, []const u8, bool }{
+            .{ random[0..1500], random[1600..], true },
+            .{ random[0..room], random[1600..][0..room], true },
+            .{ random[0 .. room - 1], random[1600..], false },
+            .{ random[0..1500], random[1600..][0 .. room - 1], false },
+            .{ words, random[1600..], false },
+            .{ random[0..1500], words, false },
+        }, 0..) |place, n| {
+            @memset(like[whole - 7 ..][0..2], 'a');
+            like[if (room == 128) whole - 7 else whole - 6] = '-';
+            const text = try std.mem.concat(gpa, u8, &.{ "{\"encrypted_content\":\"", place[0], key[0], like[0..whole], place[1], "\"}\n" });
+            defer gpa.free(text);
+            const out = try forked(text);
+            defer gpa.free(out);
+            errdefer std.debug.print("{s} in place {d} of {d}\n", .{ key[0], n, room });
+            if (place[2]) try testing.expectEqualStrings(text, out) else try testing.expect(std.mem.indexOf(u8, out, like[0..8]) == null);
+        };
+
+        // A key goes from between two such texts, and one with a sum leaves them whole.
+        {
+            const text = try std.mem.concat(gpa, u8, &.{ random[0..1500], key[0], key[1], random[1600..] });
+            defer gpa.free(text);
+            const out = try forked(text);
+            defer gpa.free(out);
+            const at = 1500 + key[0].len;
+            try testing.expectEqualStrings(text[0..at], out[0..at]);
+            try testing.expectEqual(null, std.mem.indexOfNone(u8, out[at..][0..key[1].len], "*"));
+            if (key[2]) try testing.expectEqualStrings(text[at + key[1].len ..], out[at + key[1].len ..]);
+        }
+
+        // Three columns of a row, as PostgreSQL writes them: the byte before each says its length, and may be a letter
+        // or a digit. The key is whole, then cut. One that ends with its sum is told from the column behind it.
+        for ([_]usize{ key[1].len, key[1].len - 6 }) |len| {
+            const row = try std.mem.concat(gpa, u8, &.{ random[0..43], "S", key[0], key[1][0..len], "3claude-opus-4-5 on the desk" });
+            defer gpa.free(row);
+            const out = try forked(row);
+            defer gpa.free(out);
+            const at = 44 + key[0].len;
+            try testing.expectEqualStrings(row[0..at], out[0..at]);
+            try testing.expectEqual(null, std.mem.indexOfNone(u8, out[at..][0..len], "*"));
+            if (key[2] and len == key[1].len) try testing.expectEqualStrings(row[at + len ..], out[at + len ..]);
+        }
+    }
+    // Two keys side by side, as a table of logins keeps them. A cut one goes with the whole one before it.
+    const pairs = [_][2][]const u8{
+        .{ "\xA3ghr_" ++ refresh ++ "Sghu_" ++ summed ++ "9laptop", "\xA3ghr_" ++ stars(refresh.len) ++ "Sghu_" ++ stars(summed.len) ++ "9laptop" },
+        .{ "Sghu_" ++ summed ++ "Sghr_" ++ refresh ++ "9laptop", "Sghu_" ++ stars(summed.len) ++ "Sghr_" ++ stars(refresh.len) ++ "9laptop" },
+        .{ "\xA3ghr_" ++ refresh ++ "ghu_" ++ summed[0..12] ++ "\x00", "\xA3ghr_" ++ stars(refresh.len + 16) ++ "\x00" },
+    };
+    for (pairs) |pair| {
+        const out = try forked(pair[0]);
+        defer gpa.free(out);
+        try testing.expectEqualStrings(pair[1], out);
+    }
+}
+
+fn stars(comptime n: usize) *const [n]u8 {
+    return &@as([n]u8, @splat('*'));
 }
 
 test "a key of a kind with a common start is broken also where a line or an escape cuts it" {
