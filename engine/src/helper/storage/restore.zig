@@ -186,6 +186,8 @@ fn commit(s: StorageIo, save: u64) io_mod.Error!bool {
         }
         try s.rename(chain_mod.restore_tmp, chain_mod.disk_name);
         try s.syncDir();
+    } else {
+        try s.syncDir();
     }
     try s.unlink(chain_mod.restore_marker);
     try s.syncDir();
@@ -198,9 +200,12 @@ pub fn recover(s: StorageIo) io_mod.Error!?u64 {
     if (try markedSave(s)) |id| {
         // Reads see a marker whose flush never ran, or failed. Lost to a power cut while the swap has
         // the disk away, it would leave no disk: it is written and flushed again before the swap.
-        const m = try s.open(chain_mod.restore_marker);
-        defer s.close(m);
-        try mark(s, m, id);
+        // Once `restore.tmp` is gone, both renames have completed and rewriting the marker is unneeded.
+        if (try s.exists(chain_mod.restore_tmp)) {
+            const m = try s.open(chain_mod.restore_marker);
+            defer s.close(m);
+            try mark(s, m, id);
+        }
         if (try commit(s, id)) return id;
         return null;
     }
@@ -502,4 +507,19 @@ test "a restore of a fork that never started keeps what its file says of its par
     }
     try testing.expectEqual(Swapped.ran, try swap(&store, 1, 2));
     try testing.expectEqualStrings(journal_place.forked_unfollowed, sim.contents(chain_mod.journal_place).?);
+}
+
+test "recover finishes cleanup without rewriting the marker when both renames already completed" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var nb: [io_mod.name_max]u8 = undefined;
+    try sim.writeDurable(chain_mod.base_name(&nb, 7), "saved-base");
+    try sim.writeDurable(chain_mod.restore_marker, &encodeMarker(7));
+    // Any write (such as rewriting the marker on a full volume) would fail here.
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.write)] + 1, .op = .write, .effect = .no_space };
+    try testing.expectEqual(@as(?u64, 7), try recover(sim.storage()));
+    try testing.expect(!sim.struck);
+    try testing.expect(sim.contents(chain_mod.restore_marker) == null);
+    try testing.expect(sim.contents(chain_mod.disk_name) != null);
 }

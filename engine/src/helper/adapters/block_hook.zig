@@ -188,8 +188,9 @@ pub const Hook = struct {
         if (len == 0) return self.letThrough(kind);
         const id = self.next_req_id;
         self.next_req_id += 1;
-        self.copyInSteps(offset, len) catch |err| return self.refuse(id, err);
-        const state = self.store.submit(id, deltaKind(kind), offset, len) catch |err| return self.refuse(id, err);
+        const dkind = deltaKind(kind);
+        self.copyInSteps(dkind, offset, len) catch |err| return self.refuse(id, err);
+        const state = self.store.submit(id, dkind, offset, len) catch |err| return self.refuse(id, err);
         switch (state) {
             .released => {},
             .waiting => {
@@ -228,13 +229,13 @@ pub const Hook = struct {
     /// Copies what a change longer than a batch replaces, so that `submit` finds it copied. A
     /// moment made between two batches has a delta that holds none of the copies: they start over,
     /// and the change goes through.
-    fn copyInSteps(self: *Hook, offset: u64, len: u64) delta.Error!void {
+    fn copyInSteps(self: *Hook, kind: delta.Kind, offset: u64, len: u64) delta.Error!void {
         const blocks = try self.store.blocksOf(offset, len);
         if (blocks.last - blocks.first < self.store.batch_cap) return;
         var open = self.store.openId();
         var next = blocks.first;
         while (next <= blocks.last) {
-            next = try self.store.copyStep(next, blocks.last);
+            next = try self.store.copyStep(kind, next, blocks.last);
             self.letInBetween();
             const now = self.store.openId();
             if (now == open) continue;
