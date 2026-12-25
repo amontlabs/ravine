@@ -3,7 +3,7 @@
 #
 #   check.sh          every part, in parallel waves with content-addressed caching
 #   check.sh PART     one part: all, parallel, fast-gate, deps, typecheck, tests, build,
-#                     engine, engine-tests, engine-sims, app, plan, commits, links or acceptance
+#                     engine, engine-tests, engine-sims, app, blood-pin, plan, commits, links or acceptance
 #
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
@@ -1615,6 +1615,12 @@ mac_app() {
 
 app() { step app mac_app; }
 
+# The commit of Blood's fork that ui-blood is built from: its manifest and its lock name the one in ui-blood/PIN,
+# and no checkout of one computer. It needs neither `blood` nor the network.
+blood_pin_check() { "$ROOT/ui-blood/bump.sh" --check; }
+
+blood_pin() { step blood-pin blood_pin_check; }
+
 # The plan of this checkout: always run live because governance depends on git history/HEAD.
 plan_check() {
   (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check) || return 1
@@ -1926,6 +1932,7 @@ run_parallel_waves() {
   launch fast workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
   launch fast ci-checks-tests ci_checks_suite
   launch fast vm-stage-tests vm_stage_tests
+  launch fast blood-pin blood_pin_check
   launch fast plan-check plan_check
   launch fast commits commits_check
   launch fast links lychee_links
@@ -2013,13 +2020,14 @@ fast_gate() { run_parallel_waves fast; }
 run_parallel_all() { run_parallel_waves all; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|plan|commits|links|acceptance]"
+[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|blood-pin|plan|commits|links|acceptance]"
 case "$part" in
   all | parallel) run_parallel_all ;;
   fast-gate) fast_gate ;;
   engine-tests) engine_tests ;;
   engine-sims) engine_sims ;;
+  blood-pin) blood_pin ;;
   deps | typecheck | tests | build | engine | app | plan | commits | links | acceptance) "$part" ;;
-  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, plan, commits, links or acceptance)" ;;
+  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, blood-pin, plan, commits, links or acceptance)" ;;
 esac
 finish

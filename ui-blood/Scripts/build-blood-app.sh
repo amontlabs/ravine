@@ -76,6 +76,29 @@ for file in "$license" "$notices" "$unicode"; do
   [[ -f "$file" ]] || die "$file is missing: the app must carry Blood's license, which its archive has beside the compiler"
 done
 
+# What a Linux server is set up with, when app/Scripts/stage-linux-server.sh staged it: all of it or none, as
+# app/Scripts/bundle-app.sh takes it for a debug build.
+linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
+linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
+bundle_linux=0
+if [[ -d "$linux_x86_64_out" ]]; then
+  linux_missing=()
+  for file in "${linux_payload[@]}"; do
+    [[ -s "$linux_x86_64_out/$file" ]] || linux_missing+=("$file")
+  done
+  [[ ${#linux_missing[@]} -eq 0 ]] ||
+    die "incomplete Linux x86_64 server bundle in $linux_x86_64_out (missing: ${linux_missing[*]}): run app/Scripts/stage-linux-server.sh"
+  "$app/Scripts/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
+  # A payload staged before a change to the engine or the runtime is the server's old program.
+  linux_source="$("$app/Scripts/stage-linux-server.sh" --source-hash)"
+  if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
+    echo "build-blood-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
+  fi
+  bundle_linux=1
+else
+  echo "build-blood-app.sh: note: $linux_x86_64_out not staged (run app/Scripts/stage-linux-server.sh to bundle Linux server installs)" >&2
+fi
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 # From the package's folder: Blood looks for its manifest there and above, not where the entry is.
@@ -98,7 +121,7 @@ cp "$app/Resources/Info.plist" "$plist"
   -c "Set :CFBundleDisplayName RavineBlood" "$plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 fonts="$app/Sources/RavineAppUI/Resources/Fonts"
-cp "$fonts"/*.woff2 "$fonts/OFL.txt" "$bundle/Contents/Resources/Fonts/"
+cp "$fonts"/*.woff2 "$fonts/OFL.txt" "$here/resources/Fonts"/*.woff2 "$bundle/Contents/Resources/Fonts/"
 
 # app/Resources/THIRD_PARTY_NOTICES.txt has no entry for Blood yet, as README.md says: this app carries its own.
 {
@@ -129,6 +152,15 @@ else
   echo "build-blood-app.sh: note: no VM runtime in app/.vm-out (vm/stage.sh stages one): this app sets up no computer" >&2
 fi
 
+# Data, not programs of this Mac: with no execute bit, codesign seals them as resources.
+if [[ $bundle_linux -eq 1 ]]; then
+  mkdir -p "$bundle/Contents/Resources/linux_x86_64"
+  for file in "${linux_payload[@]}"; do
+    copy_fast "$linux_x86_64_out/$file" "$bundle/Contents/Resources/linux_x86_64/$file"
+    chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$file"
+  done
+fi
+
 # The whole bundle first, then what must keep an entitlement or an identifier of its own, then the seal over them.
 codesign --force --deep --sign - "$bundle"
 sign_executable - "com.amontlabs.ravine.cli" "$bundle/Contents/Helpers/ravine"
@@ -143,7 +175,7 @@ linked="$(otool -L "$bundle/Contents/MacOS/Ravine")"
 if grep -E 'libswift|SwiftUI' <<<"$linked" >&2; then die "the app links Swift, and Blood's interface needs none"; fi
 if tail -n +2 <<<"$linked" | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' >&2; then die "the app links a library that is not the Mac's own"; fi
 for file in MacOS/Ravine MacOS/ravine-helper Helpers/ravine Helpers/RavineEngine.app/Contents/MacOS/ravine-engine \
-  Resources/Fonts/OFL.txt Resources/THIRD_PARTY_NOTICES.txt; do
+  Resources/Fonts/OFL.txt Resources/Fonts/ibm-plex-mono-400-italic.woff2 Resources/THIRD_PARTY_NOTICES.txt; do
   [[ -e "$bundle/Contents/$file" ]] || die "$bundle has no Contents/$file"
 done
 

@@ -34,8 +34,10 @@ static bool allows_main_frame(NSURL *url, uint64_t computer, NSSet<NSNumber *> *
 static bool allows_subframe(NSURL *url) { return [preview_check(@"", 0, url, nil)[@"subframe"] boolValue]; }
 
 uint64_t ravine_mac_preview_store(const uint8_t *history, size_t history_len, uint64_t computer, uint8_t *out, size_t cap) {
-    NSString *store = preview_check(rv_text(history, history_len), computer, nil, nil)[@"data_store_id"];
-    return rv_put(store, out, cap);
+    @autoreleasepool {
+        NSString *store = preview_check(rv_text(history, history_len), computer, nil, nil)[@"data_store_id"];
+        return rv_put(store, out, cap);
+    }
 }
 
 // WebKit's content rules: every load of this Mac's own names and addresses is blocked but the open
@@ -344,6 +346,8 @@ static NSMutableArray<RavinePreview *> *g_previews;
 
 // MARK: The previews that are open
 
+NSUInteger rv_preview_count(void) { return g_previews.count; }
+
 static RavinePreview *find(uint64_t preview) {
     for (RavinePreview *it in g_previews) if (it->_preview == preview) return it;
     return nil;
@@ -368,63 +372,77 @@ uint32_t ravine_mac_preview_open(
     uint16_t proxy_port, const uint8_t *key, size_t key_len,
     const uint32_t *ports, size_t port_count,
     const uint8_t *name, size_t name_len, const uint8_t *url, size_t url_len) {
-    NSUUID *data = [[NSUUID alloc] initWithUUIDString:rv_text(store, store_len)];
-    NSURL *address = [NSURL URLWithString:rv_text(url, url_len)];
-    if (!data || !address || !is_key(key, key_len) || proxy_port == 0) return 0;
-    RavinePreview *it = find(preview);
-    if (!it) {
-        // The computer's proxy was opened again: the window of the last opening has a key that is gone.
-        for (RavinePreview *old in g_previews.copy) if ([old->_store isEqual:data]) [old close];
-        bool guarded = false;
-        WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
-        if (!config) return 0;
-        if (!g_previews) g_previews = [NSMutableArray new];
-        [g_previews addObject:it = [RavinePreview new]];
-        it->_preview = preview;
-        it->_computer = computer;
-        it->_store = data;
-        NSRect frame = NSMakeRect(0, 0, 1100, 760);
-        it->_web = [[WKWebView alloc] initWithFrame:frame configuration:config];
-        it->_web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        it->_web.accessibilityIdentifier = @"ravine.preview.webView";
-        it->_web.navigationDelegate = it;
-        it->_web.UIDelegate = it;
-        it->_window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-            | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-        it->_window.releasedWhenClosed = NO;
-        it->_window.identifier = @"ravine.preview.window";
-        it->_window.delegate = it;
-        [it->_window.contentView addSubview:it->_web];
-        NSMutableArray *notices = [NSMutableArray new];
-        if (key_len == 0) [notices addObject:@"Other programs on this Mac can use this preview until the computer restarts"];
-        if (!guarded) [notices addObject:@"Some lookups may skip this computer's rules"];
-        it->_notices = notices;
-        // Over the window Ravine shows now, on its screen.
-        NSWindow *over = NSApp.mainWindow;
-        NSRect at = [it->_window frameRectForContentRect:frame], on = over.frame;
-        at.origin = NSMakePoint(round(NSMidX(on) - NSWidth(at) / 2), round(NSMidY(on) - NSHeight(at) / 2));
-        if (over.visible && over.screen) [it->_window setFrame:[it->_window constrainFrameRect:at toScreen:over.screen] display:NO];
-        else [it->_window center];
+    @autoreleasepool {
+        NSUUID *data = [[NSUUID alloc] initWithUUIDString:rv_text(store, store_len)];
+        NSURL *address = [NSURL URLWithString:rv_text(url, url_len)];
+        if (!data || !address || !is_key(key, key_len) || proxy_port == 0) return 0;
+        RavinePreview *it = find(preview);
+        if (!it) {
+            // The computer's proxy was opened again: the window of the last opening has a key that is gone.
+            for (RavinePreview *old in g_previews.copy) if ([old->_store isEqual:data]) [old close];
+            bool guarded = false;
+            WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
+            if (!config) return 0;
+            if (!g_previews) g_previews = [NSMutableArray new];
+            [g_previews addObject:it = [RavinePreview new]];
+            it->_preview = preview;
+            it->_computer = computer;
+            it->_store = data;
+            NSRect frame = NSMakeRect(0, 0, 1100, 760);
+            it->_web = [[WKWebView alloc] initWithFrame:frame configuration:config];
+            // A firm press on a link would open what it leads to in a panel of macOS's own, outside the rules.
+            it->_web.allowsLinkPreview = NO;
+            it->_web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            it->_web.accessibilityIdentifier = @"ravine.preview.webView";
+            it->_web.navigationDelegate = it;
+            it->_web.UIDelegate = it;
+            it->_window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+            it->_window.releasedWhenClosed = NO;
+            it->_window.identifier = @"ravine.preview.window";
+            it->_window.delegate = it;
+            [it->_window.contentView addSubview:it->_web];
+            NSMutableArray *notices = [NSMutableArray new];
+            if (key_len == 0) [notices addObject:@"Other programs on this Mac can use this preview until the computer restarts"];
+            if (!guarded) [notices addObject:@"Some lookups may skip this computer's rules"];
+            it->_notices = notices;
+            // Over the window Ravine shows now, on its screen.
+            NSWindow *over = NSApp.mainWindow;
+            NSRect at = [it->_window frameRectForContentRect:frame], on = over.frame;
+            at.origin = NSMakePoint(round(NSMidX(on) - NSWidth(at) / 2), round(NSMidY(on) - NSHeight(at) / 2));
+            if (over.visible && over.screen) [it->_window setFrame:[it->_window constrainFrameRect:at toScreen:over.screen] display:NO];
+            else [it->_window center];
+        }
+        it->_window.title = [rv_text(name, name_len) stringByAppendingString:@" · Preview in Ravine"];
+        // A page that is there keeps its address until another takes its place: this one may be refused.
+        if (!it->_shows) {
+            it->_asked = address;
+            [it say:nil];
+        }
+        [it allow:set_of(ports, port_count)];
+        [it load:address];
+        [it->_window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+        return 1;
     }
-    it->_window.title = [rv_text(name, name_len) stringByAppendingString:@" · Preview in Ravine"];
-    // A page that is there keeps its address until another takes its place: this one may be refused.
-    if (!it->_shows) {
-        it->_asked = address;
-        [it say:nil];
-    }
-    [it allow:set_of(ports, port_count)];
-    [it load:address];
-    [it->_window makeKeyAndOrderFront:nil];
-    [NSApp activate];
-    return 1;
 }
 
-void ravine_mac_preview_allow(uint64_t preview, const uint32_t *ports, size_t port_count) { [find(preview) allow:set_of(ports, port_count)]; }
+void ravine_mac_preview_allow(uint64_t preview, const uint32_t *ports, size_t port_count) {
+    @autoreleasepool {
+        [find(preview) allow:set_of(ports, port_count)];
+    }
+}
 
-void ravine_mac_preview_close(uint64_t preview) { [find(preview) close]; }
+void ravine_mac_preview_close(uint64_t preview) {
+    @autoreleasepool {
+        [find(preview) close];
+    }
+}
 
 void ravine_mac_preview_close_all(void) {
-    for (RavinePreview *it in g_previews.copy) [it close];
+    @autoreleasepool {
+        for (RavinePreview *it in g_previews.copy) [it close];
+    }
 }
 
 static NSArray<NSString *> *g_keep;
@@ -453,10 +471,12 @@ static void sweep(void) {
 }
 
 void ravine_mac_preview_sweep(const uint8_t *stores, size_t stores_len) {
-    g_keep = [rv_text(stores, stores_len).uppercaseString componentsSeparatedByString:@"\n"];
-    g_sweep_again = g_sweeping;
-    if (g_sweeping) return;
-    // Making a data store sets WebKit up; listing them before that crashes in its run loop.
-    (void)WKWebsiteDataStore.defaultDataStore;
-    sweep();
+    @autoreleasepool {
+        g_keep = [rv_text(stores, stores_len).uppercaseString componentsSeparatedByString:@"\n"];
+        g_sweep_again = g_sweeping;
+        if (g_sweeping) return;
+        // Making a data store sets WebKit up; listing them before that crashes in its run loop.
+        (void)WKWebsiteDataStore.defaultDataStore;
+        sweep();
+    }
 }

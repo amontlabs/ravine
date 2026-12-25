@@ -22,7 +22,9 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_checks, g_failed;
@@ -55,6 +57,59 @@ static bool next_is(uint32_t kind, uint64_t arg) {
 
 static void drain(void) { for (uint64_t arg; ravine_mac_poll_event(&arg) != RAVINE_MAC_NONE;) {} }
 
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *pool);
+
+// Whether `call` leaves an object in its caller's autorelease pool. Each push marks the pool's next place, so two
+// marks are side by side when nothing was left between them, but at the end of a page.
+static bool leaves_objects(void (^call)(void)) {
+    void **first = objc_autoreleasePoolPush(), **next = objc_autoreleasePoolPush();
+    while (next != first + 1) {
+        first = next;
+        next = objc_autoreleasePoolPush();
+    }
+    objc_autoreleasePoolPop(next);
+    call();
+    next = objc_autoreleasePoolPush();
+    objc_autoreleasePoolPop(first);
+    return next != first + 1;
+}
+
+#define LEAVES_NOTHING(...) do { \
+    bool leaves = leaves_objects(^{ __VA_ARGS__; }); \
+    if (leaves) printf("  objects left by %s\n", #__VA_ARGS__); \
+    CHECK(!leaves); \
+} while (0)
+
+// The fonts this package holds itself, beside those of app/.
+static const char *own_fonts(void) {
+    return [@(__FILE__).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"../resources/Fonts"].UTF8String;
+}
+
+// The face Core Text finds for a family at a weight, asked as Blood's family_desc asks. The caller releases it.
+static CTFontRef copy_face(NSString *family, double weight) {
+    NSDictionary *traits = @{(id)kCTFontWeightTrait: @(weight)};
+    CTFontDescriptorRef asked = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{(id)kCTFontFamilyNameAttribute: family, (id)kCTFontTraitsAttribute: traits});
+    CTFontDescriptorRef found = CTFontDescriptorCreateMatchingFontDescriptor(asked, (__bridge CFSetRef)[NSSet setWithObject:(id)kCTFontFamilyNameAttribute]);
+    CFRelease(asked);
+    if (!found) return NULL;
+    CTFontRef face = CTFontCreateWithFontDescriptor(found, 13, NULL);
+    CFRelease(found);
+    return face;
+}
+
+static bool face_is(NSString *family, double asked, NSString *name, double weight) {
+    CTFontRef face = copy_face(family, asked);
+    if (!face) return false;
+    NSString *got = CFBridgingRelease(CTFontCopyPostScriptName(face));
+    double at = [((NSDictionary *)CFBridgingRelease(CTFontCopyTraits(face)))[(id)kCTFontWeightTrait] doubleValue];
+    CFRelease(face);
+    bool same = [got isEqualToString:name] && fabs(at - weight) < 0.001;
+    if (!same) printf("  %s at %.2f is %s at %.3f\n", family.UTF8String, asked, got.UTF8String, at);
+    return same;
+}
+
 static void test_fonts(const char *dir) {
     uint32_t files = ravine_mac_register_fonts((const uint8_t *)dir, strlen(dir));
     CHECK(files >= 3 && ravine_mac_register_fonts((const uint8_t *)dir, strlen(dir)) == files);
@@ -68,6 +123,18 @@ static void test_fonts(const char *dir) {
         CHECK([[NSFont fontWithDescriptor:asked size:13].fontName isEqualToString:faces[i]]);
     }
     CHECK([rv_font(@"IBMPlexMono-Regular", 12).familyName isEqualToString:@"IBM Plex Mono"]);
+
+    // The italic, which this package holds itself. With it there, the family's own face stays upright.
+    const char *own = own_fonts();
+    CHECK(ravine_mac_register_fonts((const uint8_t *)own, strlen(own)) == 1);
+    CTFontRef italic = CTFontCreateWithName(CFSTR("IBMPlexMono-Italic"), 12, NULL);
+    CHECK([(NSString *)CFBridgingRelease(CTFontCopyPostScriptName(italic)) isEqualToString:@"IBMPlexMono-Italic"]);
+    CHECK((CTFontGetSymbolicTraits(italic) & kCTFontTraitItalic) != 0);
+    CFRelease(italic);
+    CHECK(face_is(@"IBM Plex Mono", 0, @"IBMPlexMono-Regular", 0));
+    // Blood's weights 0 to 3, each a face of its own in the one variable file.
+    CHECK(face_is(@"IBM Plex Sans", 0, @"IBMPlexSans-Regular", 0) && face_is(@"IBM Plex Sans", 0.23, @"IBMPlexSans-Medium", 0.2));
+    CHECK(face_is(@"IBM Plex Sans", 0.3, @"IBMPlexSans-SemiBold", 0.3) && face_is(@"IBM Plex Sans", 0.4, @"IBMPlexSans-Bold", 0.4));
 }
 
 static QuadInst quad(float x, float y, float w, float h, uint32_t kind, float radius, float edge, float fill, float ring) {
@@ -511,6 +578,8 @@ static void test_window(void) {
     CHECK(!window().toolbar.visible);
     [NSNotificationCenter.defaultCenter postNotificationName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION object:window()];
     CHECK(window().toolbar.visible);
+    // AppKit lets no click through from the first notice to the one that ends it.
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidExitFullScreenNotification object:window()];
 }
 
 // How often a text is in the memory this process holds. `masked` is the text with each byte turned over,
@@ -754,15 +823,29 @@ static void test_pane(void) {
     ravine_mac_text_pane_hide(g_host);
 }
 
+static NSStatusItem *status_item(void) {
+    for (NSWindow *it in NSApp.windows) if ([it.className isEqualToString:@"NSStatusBarWindow"]) return [it valueForKey:@"statusItem"];
+    return nil;
+}
+
+// The deck's window, as Blood opens it: hidden until it is placed.
+static uint64_t open_deck(void) {
+    uint64_t host = blood_ui_open(340, 460, (const uint8_t *)"deck", 4, UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN);
+    ((__bridge NSWindow *)blood_mac_nswindow(host)).alphaValue = 0;
+    return host;
+}
+
 static void test_deck(void) {
     ravine_mac_set_status_item(3, true);
-    CHECK(ravine_mac_configure_deck(g_host) == 1 && ravine_mac_configure_deck(0) == 0);
-    CALayer *layer = window().contentView.layer;
-    CHECK(layer.cornerRadius == 10 && layer.masksToBounds);
-    layer.cornerRadius = 0;
-    NSStatusItem *item = nil;
-    for (NSWindow *it in NSApp.windows) if ([it.className isEqualToString:@"NSStatusBarWindow"]) item = [it valueForKey:@"statusItem"];
-    NSStatusBarButton *button = item.button;
+    uint64_t host = open_deck();
+    NSWindow *deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+    CHECK(ravine_mac_configure_deck(host) == 1 && ravine_mac_configure_deck(0) == 0);
+    CHECK(deck.contentView.layer.cornerRadius == 10 && deck.contentView.layer.masksToBounds);
+    // Over every app's windows, on every Space and beside a full-screen one, and moved by Mission Control.
+    CHECK(deck.level == NSPopUpMenuWindowLevel);
+    CHECK(deck.collectionBehavior == (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary));
+    blood_ui_close(host);
+    NSStatusBarButton *button = status_item().button;
     CHECK([button.title isEqualToString:@"3"] && button.image.template && !button.appearsDisabled);
     NSBitmapImageRep *drawn = [[NSBitmapImageRep alloc] initWithData:button.image.TIFFRepresentation];
     CHECK([drawn colorAtX:drawn.pixelsWide / 4 y:drawn.pixelsHigh / 2].alphaComponent > 0.9);
@@ -772,6 +855,155 @@ static void test_deck(void) {
     CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
     ravine_mac_set_status_item(0, false);
     CHECK(button.title.length == 0 && button.appearsDisabled);
+}
+
+// The monitors that wait for the button of a mouse to go down: whether each hears of other apps, and what it does.
+// AppKit has some of its own, for other events.
+enum { ANY_BUTTON = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown };
+static NSMutableArray<NSDictionary *> *g_monitors;
+static int g_removed_twice;
+
+static void follow_monitors(void) {
+    if (g_monitors) return;
+    g_monitors = [NSMutableArray new];
+    for (NSNumber *global in @[@NO, @YES]) {
+        SEL name = global.boolValue ? @selector(addGlobalMonitorForEventsMatchingMask:handler:) : @selector(addLocalMonitorForEventsMatchingMask:handler:);
+        Method method = class_getClassMethod(NSEvent.class, name);
+        id (*add)(id, SEL, NSEventMask, id) = (id (*)(id, SEL, NSEventMask, id))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^id(id self, NSEventMask mask, id heard) {
+            id monitor = add(self, name, mask, heard);
+            if (monitor && mask == ANY_BUTTON) [g_monitors addObject:@{@"monitor": monitor, @"global": global, @"heard": heard}];
+            return monitor;
+        }));
+    }
+    NSMutableArray *gone = [NSMutableArray new]; // kept, so that none made later has the address of one
+    Method method = class_getClassMethod(NSEvent.class, @selector(removeMonitor:));
+    void (*drop)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id self, id monitor) {
+        NSUInteger at = [g_monitors indexOfObjectPassingTest:^BOOL(NSDictionary *one, NSUInteger i, BOOL *stop) {
+            (void)i, (void)stop;
+            return one[@"monitor"] == monitor;
+        }];
+        if (at != NSNotFound) {
+            [g_monitors removeObjectAtIndex:at];
+            [gone addObject:monitor];
+        } else if ([gone containsObject:monitor]) {
+            g_removed_twice++;
+        }
+        drop(self, @selector(removeMonitor:), monitor);
+    }));
+}
+
+static NSEvent *click(NSEventType type, NSWindow *in, NSPoint at) {
+    return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:0 windowNumber:in.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+}
+
+// A click on another app at this place of the screen.
+static void click_elsewhere(NSPoint at) {
+    for (NSDictionary *one in g_monitors.copy) {
+        if ([one[@"global"] boolValue]) ((void (^)(NSEvent *))one[@"heard"])(click(NSEventTypeLeftMouseDown, nil, at));
+    }
+}
+
+// A click on a window of Ravine's own, in that window's points. Says whether it goes on to the window.
+static bool own_click(NSEventType type, NSWindow *in, NSPoint at) {
+    NSEvent *event = click(type, in, at), *left = nil;
+    for (NSDictionary *one in g_monitors.copy) {
+        if (![one[@"global"] boolValue]) left = ((NSEvent *(^)(NSEvent *))one[@"heard"])(event);
+    }
+    return left == event;
+}
+
+static NSPoint middle_of(NSRect r) { return NSMakePoint(NSMidX(r), NSMidY(r)); }
+static NSPoint beside(NSWindow *deck) { return NSMakePoint(NSMinX(deck.frame) - 20, NSMidY(deck.frame)); }
+
+// Says whether Blood hears that its window was closed: event 10 of ui_host_abi.h.
+static bool has_closed(uint64_t host) {
+    HostEvent events[64];
+    bool closed = false;
+    for (int turn = 0; turn < 20 && !closed; turn++) {
+        uint64_t n = blood_ui_poll(host, 10, events, 64);
+        for (uint64_t i = 0; i < n; i++) closed = closed || events[i].kind == 10;
+    }
+    return closed;
+}
+
+// Two monitors watch for a click outside the deck for as long as it is on screen, and none does once it is not,
+// however it goes. Blood is not asked for events while the deck is shown, so that no click of a person is heard.
+static void test_deck_outside_click(void) {
+    follow_monitors();
+    ravine_mac_set_status_item(0, true);
+    NSWindow *item = status_item().button.window;
+    CHECK(wait_for(^bool { return !NSIsEmptyRect(item.frame); })); // it has no height until it is laid out
+    uint64_t host = open_deck();
+    NSWindow *deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+    ravine_mac_configure_deck(host);
+    CHECK(g_monitors.count == 0);
+    [deck orderFrontRegardless];
+    CHECK(deck.visible && g_monitors.count == 2);
+    CHECK([[NSSet setWithArray:[g_monitors valueForKey:@"global"]] isEqual:[NSSet setWithObjects:@NO, @YES, nil]]);
+    ravine_mac_configure_deck(host);
+    ravine_mac_configure_deck(host);
+    CHECK(g_monitors.count == 2);
+    [deck orderOut:nil];
+    CHECK(g_monitors.count == 0);
+    [deck orderFrontRegardless];
+    CHECK(g_monitors.count == 2);
+
+    // A click in the deck leaves it, and so does one on the menu bar item, which puts it away itself. The item has a
+    // window for each display.
+    click_elsewhere(middle_of(deck.frame));
+    click_elsewhere(middle_of(item.frame));
+    [NSApp sendEvent:click(NSEventTypeLeftMouseDown, nil, middle_of(deck.frame))];
+    CHECK(deck.visible && g_monitors.count == 2);
+    for (NSWindow *it in NSApp.windows) if ([it isKindOfClass:item.class]) own_click(NSEventTypeLeftMouseDown, it, NSMakePoint(5, 5));
+    CHECK(deck.visible && g_monitors.count == 2);
+    click_elsewhere(beside(deck));
+    CHECK(!deck.visible && g_monitors.count == 0);
+    CHECK(has_closed(host)); // Shell.on_close hears of it
+    blood_ui_close(host);
+
+    // One in another window of Ravine, given in that window's own points, puts it away too, and goes on to it.
+    static const NSEventType buttons[] = {NSEventTypeLeftMouseDown, NSEventTypeRightMouseDown, NSEventTypeOtherMouseDown};
+    for (int button = 0; button < 3; button++) {
+        host = open_deck();
+        deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+        ravine_mac_configure_deck(host);
+        [deck orderFrontRegardless];
+        CHECK(own_click(buttons[button], window(), [window() convertPointFromScreen:middle_of(deck.frame)]) && deck.visible);
+        CHECK(own_click(buttons[button], window(), [window() convertPointFromScreen:beside(deck)]) && !deck.visible);
+        CHECK(g_monitors.count == 0);
+        blood_ui_close(host);
+    }
+
+    // Opened and closed again and again: by a click that AppKit hands out, by AppKit itself, by Blood before it ever
+    // shows, and by Blood with another in its place.
+    for (int turn = 0; turn < 12; turn++) {
+        host = open_deck();
+        deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+        ravine_mac_configure_deck(host);
+        if (turn % 4 != 2) [deck orderFrontRegardless];
+        CHECK(g_monitors.count == (turn % 4 != 2 ? 2 : 0));
+        uint64_t next = 0;
+        if (turn % 4 == 0) {
+            [NSApp sendEvent:click(NSEventTypeLeftMouseDown, nil, beside(deck))];
+            CHECK(!deck.visible);
+        }
+        if (turn % 4 == 1) [deck close];
+        if (turn % 4 == 3) {
+            next = open_deck();
+            ravine_mac_configure_deck(next);
+            CHECK(g_monitors.count == 0);
+            [(__bridge NSWindow *)blood_mac_nswindow(next) orderFrontRegardless];
+            CHECK(g_monitors.count == 2);
+        }
+        blood_ui_close(host);
+        CHECK(g_monitors.count == (next ? 2 : 0));
+        if (next) blood_ui_close(next);
+        CHECK(g_monitors.count == 0);
+    }
+    CHECK(g_removed_twice == 0);
+    ravine_mac_set_status_item(0, false);
 }
 
 // The cases of engine/src/appcore/validate.zig, for computer 7 with two forwards open.
@@ -804,7 +1036,8 @@ static void test_preview_policy(void) {
 
 // Run it last: the events wake its own pipe from then on.
 static void test_open_events(void) {
-    int fd = ravine_mac_open_events();
+    __block int fd = -1;
+    LEAVES_NOTHING(fd = ravine_mac_open_events());
     CHECK(fd >= 0 && ravine_mac_open_events() == fd);
     struct pollfd waited = { .fd = fd, .events = POLLIN };
     while (ravine_mac_poll_event(NULL) != RAVINE_MAC_NONE) {}
@@ -928,6 +1161,158 @@ static uint32_t open_preview(uint64_t preview, uint16_t proxy, const char *key, 
         ports, 2, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url));
 }
 
+// No call leaves an object in the pool of whoever made it, where a copy of a secret or a web view would go on after
+// the call. ravine_mac_open_events is judged by its own test.
+static void test_leaves_nothing(void) {
+    uint8_t out[256], masked[20];
+    const uint8_t *fonts = (const uint8_t *)own_fonts(), *text = (const uint8_t *)"a\nb", *store = (const uint8_t *)STORE.UTF8String;
+    __block uint64_t len = 0;
+    uint8_t *into = out;
+    uint64_t *into_len = &len;
+    for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~('a' + i);
+    LEAVES_NOTHING(ravine_mac_install_menus(-1));
+    LEAVES_NOTHING(rv_push(RAVINE_MAC_REOPEN, 0); ravine_mac_poll_event(NULL));
+    LEAVES_NOTHING(ravine_mac_register_fonts(fonts, strlen((const char *)fonts)));
+    LEAVES_NOTHING(ravine_mac_register_materials(g_host));
+    LEAVES_NOTHING(ravine_mac_configure_main_window(g_host));
+    uint64_t ids[] = {7, 8}, *id = ids;
+    LEAVES_NOTHING(ravine_mac_set_menus(id, 2, text, 3, 0));
+    LEAVES_NOTHING(ravine_mac_set_menus(NULL, 0, NULL, 0, 0));
+    LEAVES_NOTHING(ravine_mac_set_appearance(RAVINE_MAC_LOOK_LIGHT));
+    LEAVES_NOTHING(ravine_mac_answer_quit(false));
+    LEAVES_NOTHING(ravine_mac_set_status_item(12, true));
+    uint64_t deck = open_deck();
+    LEAVES_NOTHING(ravine_mac_configure_deck(deck));
+    blood_ui_close(deck);
+    LEAVES_NOTHING(ravine_mac_secret_show(g_host, 500, 60, 200, 28, true));
+    LEAVES_NOTHING(ravine_mac_secret_focus(g_host));
+    type(masked, sizeof masked);
+    LEAVES_NOTHING(ravine_mac_secret_resign(g_host));
+    LEAVES_NOTHING(ravine_mac_secret_take(g_host, into, 256, into_len));
+    CHECK(len == sizeof masked);
+    memset_s(out, sizeof out, 0, sizeof out);
+    LEAVES_NOTHING(ravine_mac_secret_hide(g_host));
+    LEAVES_NOTHING(ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, text, 3, true, true));
+    LEAVES_NOTHING(ravine_mac_text_pane_hide(g_host));
+    uint32_t ports[] = {3000u << 16 | 49152}, *port = ports;
+    LEAVES_NOTHING(open_preview(8, 1, "", "http://3000.c7.localhost:49152/"));
+    LEAVES_NOTHING(ravine_mac_preview_allow(8, port, 1));
+    LEAVES_NOTHING(ravine_mac_preview_close(8));
+    CHECK(!find(8) && open_preview(8, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    LEAVES_NOTHING(ravine_mac_preview_close_all());
+    LEAVES_NOTHING(ravine_mac_preview_store((const uint8_t *)"0000000000000000000000000000abcd", 32, 7, into, 36));
+    LEAVES_NOTHING(ravine_mac_preview_sweep(store, 36));
+    CHECK(wait_for(^bool { return !g_sweeping; }));
+    LEAVES_NOTHING(ravine_mac_clock(NULL));
+    LEAVES_NOTHING(ravine_mac_key_char(18));
+    LEAVES_NOTHING(ravine_mac_folder(RAVINE_MAC_FOLDER_DATA, into, 256));
+    LEAVES_NOTHING(ravine_mac_folder(RAVINE_MAC_FOLDER_PROGRAMS, into, 256));
+    LEAVES_NOTHING(ravine_mac_quit_choice());
+    LEAVES_NOTHING(ravine_mac_keep_quit_choice(0));
+    setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
+    LEAVES_NOTHING(ravine_mac_start_engine((const uint8_t *)"/tmp/ravine-shim-tests", 22));
+    unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+    drain();
+}
+
+static NSArray<NSString *> *lines_of(NSString *file) {
+    NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    return [text hasSuffix:@"\n"] ? [[text substringToIndex:text.length - 1] componentsSeparatedByString:@"\n"] : @[];
+}
+
+// Asks this process what it is doing, as `kill -USR1` does, and answers the line it adds to `file`.
+static NSDictionary *told(NSString *file) {
+    NSUInteger before = lines_of(file).count;
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    CHECK(wait_for(^bool { return lines_of(file).count > before; }) && lines_of(file).count == before + 1);
+    NSData *last = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
+    id answer = last ? [NSJSONSerialization JSONObjectWithData:last options:0 error:nil] : nil;
+    return [answer isKindOfClass:NSDictionary.class] ? answer : nil;
+}
+
+static NSArray *sides(NSRect r) { return @[@(NSMinX(r)), @(NSMinY(r)), @(NSWidth(r)), @(NSHeight(r))]; }
+
+static void test_signal(void) {
+    struct sigaction now;
+    sigaction(SIGUSR1, NULL, &now);
+    CHECK(now.sa_handler == SIG_IGN);
+    if (now.sa_handler != SIG_IGN) return; // The signal would end this program.
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *file = [folder stringByAppendingPathComponent:@"trace.jsonl"], *link = [folder stringByAppendingPathComponent:@"link"];
+    setenv("RAVINE_TRACE_FILE", file.UTF8String, 1);
+
+    ravine_mac_configure_main_window(g_host);
+    ravine_mac_set_appearance(RAVINE_MAC_LOOK_DARK);
+    uint8_t masked[20];
+    for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
+    ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
+    ravine_mac_secret_focus(g_host);
+    type(masked, sizeof masked);
+    drain();
+    for (uint32_t i = 0; i < 3; i++) rv_push(RAVINE_MAC_PANE_KEY, i);
+    NSDictionary *said = told(file);
+    CHECK([said[@"event"] isEqual:@"ravine_mac.sigusr1"] && [said[@"pid"] isEqual:@(getpid())]);
+    CHECK([said[@"main"][@"visible"] isEqual:@(window().visible)] && [said[@"main"][@"frame"] isEqual:sides(window().frame)]);
+    CHECK([said[@"deck"] isEqual:NSNull.null] && [said[@"previews"] isEqual:@0] && [said[@"events"] isEqual:@3]);
+    CHECK([said[@"dark"] isEqual:@YES] && [said[@"look"] isEqual:@"dark"]);
+    CHECK([said[@"more_contrast"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast)]);
+    CHECK([said[@"less_motion"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)]);
+    NSData *line = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t clear[sizeof masked];
+    for (size_t i = 0; i < sizeof masked; i++) clear[i] = (uint8_t)~masked[i];
+    CHECK(line.length > 0 && !memmem(line.bytes, line.length, clear, sizeof clear));
+    memset_s(clear, sizeof clear, 0, sizeof clear);
+    ravine_mac_secret_hide(g_host);
+    drain();
+    struct stat made;
+    CHECK(stat(file.UTF8String, &made) == 0 && (made.st_mode & 0777) == 0600);
+
+    // It says what is there now: a deck and a preview while they are open. RAVINE_TRACE can name the file.
+    unsetenv("RAVINE_TRACE_FILE");
+    setenv("RAVINE_TRACE", file.UTF8String, 1);
+    uint64_t deck = open_deck();
+    ravine_mac_configure_deck(deck);
+    CHECK(open_preview(9, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    said = told(file);
+    CHECK([said[@"deck"][@"visible"] isEqual:@NO] && [said[@"deck"][@"frame"] isEqual:sides(((__bridge NSWindow *)blood_mac_nswindow(deck)).frame)]);
+    CHECK([said[@"previews"] isEqual:@1] && [said[@"events"] isEqual:@0]);
+    ravine_mac_preview_close(9);
+    blood_ui_close(deck);
+    said = told(file);
+    CHECK([said[@"deck"] isEqual:NSNull.null] && [said[@"previews"] isEqual:@0]);
+
+    // Any other RAVINE_TRACE is a word of the tracer's, a link is not followed and a pipe that nobody reads is not
+    // waited on: the line goes to standard error.
+    NSUInteger lines = lines_of(file).count;
+    NSString *unread = [folder stringByAppendingPathComponent:@"pipe"];
+    CHECK(symlink(file.UTF8String, link.UTF8String) == 0 && mkfifo(unread.UTF8String, 0600) == 0);
+    for (NSString *trace in @[@"debug", link, unread]) {
+        setenv("RAVINE_TRACE", trace.UTF8String, 1);
+        NSString *errors = [folder stringByAppendingPathComponent:@"errors"];
+        int kept = dup(STDERR_FILENO), other = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        dup2(other, STDERR_FILENO);
+        close(other);
+        CHECK([told(errors)[@"pid"] isEqual:@(getpid())]);
+        dup2(kept, STDERR_FILENO);
+        close(kept);
+    }
+    CHECK(lines_of(file).count == lines);
+    unsetenv("RAVINE_TRACE");
+    // With nobody at the other end of standard error, this program goes on: SIGPIPE would end it here.
+    int ends[2], kept = dup(STDERR_FILENO);
+    CHECK(pipe(ends) == 0 && close(ends[0]) == 0);
+    dup2(ends[1], STDERR_FILENO);
+    close(ends[1]);
+    void (*before)(int) = signal(SIGPIPE, SIG_DFL);
+    kill(getpid(), SIGUSR1);
+    wait_up_to(0.3, ^bool { return false; });
+    signal(SIGPIPE, before);
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
 static void test_preview(void) {
     const char *key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const char *url = "http://3000.c7.localhost:49152/";
@@ -938,6 +1323,7 @@ static void test_preview(void) {
     CHECK(open_preview(1, proxy, key, url) == 1);
     RavinePreview *first = find(1);
     CHECK(first->_notices.count == 0); // both ways around the proxy are off in this WebKit
+    CHECK(!first->_web.allowsLinkPreview); // a firm press on a link opens no page of its own beside this one
     CHECK(!nw_proxy_config_get_failover_allowed(first->_web.configuration.websiteDataStore.proxyConfigurations[0]));
     CHECK(wait_for(^bool { return first->_web.title.length > 0; }) && [first->_web.title isEqualToString:@"rtc undefined"]);
     CHECK([[NSSet setWithArray:asked] isEqual:[NSSet setWithObjects:@"3000.c7.localhost:49152", @"/", nil]]); // not the port of the Mac
@@ -1057,7 +1443,10 @@ int main(int argc, char **argv) {
         RUN(test_secret_window_goes());
         RUN(test_pane());
         RUN(test_deck());
+        RUN(test_deck_outside_click());
         RUN(test_mac_answers());
+        RUN(test_leaves_nothing());
+        RUN(test_signal());
         RUN(test_preview_policy());
         RUN(test_preview());
         RUN(test_preview_sweep());

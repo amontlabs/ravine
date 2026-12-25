@@ -53,26 +53,30 @@ static NSString *readable(const uint8_t *text, size_t len) {
 void ravine_mac_text_pane_show(
     uint64_t host, float x, float y, float w, float h,
     const uint8_t *text, size_t text_len, bool mono, bool dark) {
-    if (!blood_mac_nswindow(host)) return;
-    RavineTextPane *pane = rv_overlay(host, RavineTextPane.class) ?: make_pane();
-    NSTextView *view = pane.text;
-    rv_place(host, pane, NSMakeRect(x, y, w, h), dark, NSViewHeightSizable);
-    view.font = mono ? rv_font(@"IBMPlexMono-Regular", 12) : rv_font(@"IBMPlexSans-Regular", 13);
-    view.horizontallyResizable = mono;
-    view.textContainer.widthTracksTextView = !mono;
-    view.textContainer.size = NSMakeSize(mono ? CGFLOAT_MAX : pane.contentSize.width, CGFLOAT_MAX);
-    view.autoresizingMask = mono ? NSViewNotSizable : NSViewWidthSizable;
-    // Lines that scrolled sideways left the view as wide as the longest of them.
-    if (!mono) [view setFrameSize:NSMakeSize(pane.contentSize.width, NSHeight(view.frame))];
-    // The same text keeps its selection and its place.
-    NSString *string = readable(text, text_len);
-    if ([string isEqualToString:view.string]) return;
-    // TextKit lays out what is in sight, so nothing in a view that has no size yet.
-    view.frame = (NSRect){.size = pane.contentSize};
-    view.string = string;
-    [view scrollPoint:NSZeroPoint];
+    @autoreleasepool {
+        if (!blood_mac_nswindow(host)) return;
+        RavineTextPane *pane = rv_overlay(host, RavineTextPane.class) ?: make_pane();
+        NSTextView *view = pane.text;
+        rv_place(host, pane, NSMakeRect(x, y, w, h), dark, NSViewHeightSizable);
+        view.font = mono ? rv_font(@"IBMPlexMono-Regular", 12) : rv_font(@"IBMPlexSans-Regular", 13);
+        view.horizontallyResizable = mono;
+        view.textContainer.widthTracksTextView = !mono;
+        view.textContainer.size = NSMakeSize(mono ? CGFLOAT_MAX : pane.contentSize.width, CGFLOAT_MAX);
+        view.autoresizingMask = mono ? NSViewNotSizable : NSViewWidthSizable;
+        // Lines that scrolled sideways left the view as wide as the longest of them.
+        if (!mono) [view setFrameSize:NSMakeSize(pane.contentSize.width, NSHeight(view.frame))];
+        // The same text keeps its selection and its place.
+        NSString *string = readable(text, text_len);
+        if ([string isEqualToString:view.string]) return;
+        // TextKit lays out what is in sight, so nothing in a view that has no size yet.
+        view.frame = (NSRect){.size = pane.contentSize};
+        view.string = string;
+        [view scrollPoint:NSZeroPoint];
+    }
 }
 
 void ravine_mac_text_pane_hide(uint64_t host) {
-    rv_remove(rv_overlay(host, RavineTextPane.class));
+    @autoreleasepool {
+        rv_remove(rv_overlay(host, RavineTextPane.class));
+    }
 }

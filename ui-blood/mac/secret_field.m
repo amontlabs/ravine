@@ -149,50 +149,62 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
 static RavineSecretField *field_of(uint64_t host) { return rv_overlay(host, RavineSecretField.class); }
 
 void ravine_mac_secret_show(uint64_t host, float x, float y, float w, float h, bool dark) {
-    RavineSecretField *field = field_of(host);
-    if (!field) {
-        field = [RavineSecretField new];
-        field.bordered = field.bezeled = field.drawsBackground = field.allowsEditingTextAttributes = NO;
-        field.automaticTextCompletionEnabled = NO;
-        field.focusRingType = NSFocusRingTypeNone;
-        field.font = rv_font(@"IBMPlexSans-Regular", 13);
-        field.textColor = rv_color(0x111318, 0xf3f5f8);
-        field.lineBreakMode = NSLineBreakByClipping;
-        field.cell.usesSingleLineMode = field.cell.scrollable = YES;
-        NSDictionary *faint = @{NSForegroundColorAttributeName: rv_color(0x616976, 0x848c9b), NSFontAttributeName: field.font};
-        field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Paste the value" attributes:faint];
-        field.accessibilityLabel = @"Paste the value";
-        field.accessibilityIdentifier = @"ravine.panel.secrets.valueField";
+    @autoreleasepool {
+        RavineSecretField *field = field_of(host);
+        if (!field) {
+            field = [RavineSecretField new];
+            field.bordered = field.bezeled = field.drawsBackground = field.allowsEditingTextAttributes = NO;
+            field.automaticTextCompletionEnabled = NO;
+            field.focusRingType = NSFocusRingTypeNone;
+            field.font = rv_font(@"IBMPlexSans-Regular", 13);
+            field.textColor = rv_color(0x111318, 0xf3f5f8);
+            field.lineBreakMode = NSLineBreakByClipping;
+            field.cell.usesSingleLineMode = field.cell.scrollable = YES;
+            NSDictionary *faint = @{NSForegroundColorAttributeName: rv_color(0x616976, 0x848c9b), NSFontAttributeName: field.font};
+            field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Paste the value" attributes:faint];
+            field.accessibilityLabel = @"Paste the value";
+            field.accessibilityIdentifier = @"ravine.panel.secrets.valueField";
+        }
+        CGFloat line = field.intrinsicContentSize.height;
+        rv_place(host, field, NSMakeRect(x, y + round((h - line) / 2), w, line), dark, NSViewMinYMargin);
     }
-    CGFloat line = field.intrinsicContentSize.height;
-    rv_place(host, field, NSMakeRect(x, y + round((h - line) / 2), w, line), dark, NSViewMinYMargin);
 }
 
 void ravine_mac_secret_focus(uint64_t host) {
-    RavineSecretField *field = field_of(host);
-    if (!field.currentEditor) [field.window makeFirstResponder:field];
+    @autoreleasepool {
+        RavineSecretField *field = field_of(host);
+        if (!field.currentEditor) [field.window makeFirstResponder:field];
+    }
 }
 
-void ravine_mac_secret_resign(uint64_t host) { rv_resign((__bridge NSWindow *)blood_mac_nswindow(host)); }
+void ravine_mac_secret_resign(uint64_t host) {
+    @autoreleasepool {
+        rv_resign((__bridge NSWindow *)blood_mac_nswindow(host));
+    }
+}
 
 void ravine_mac_secret_hide(uint64_t host) {
-    RavineSecretField *field = field_of(host);
-    [field wipe];
-    rv_remove(field);
+    @autoreleasepool {
+        RavineSecretField *field = field_of(host);
+        [field wipe];
+        rv_remove(field);
+    }
 }
 
 uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, uint64_t *out_len) {
-    RavineSecretField *field = field_of(host);
-    // Asking the field for its text would make a copy that nothing overwrites.
-    id kept = [field.cell objectValue];
-    NSString *text = field.editor.textStorage.mutableString ?: ([kept isKindOfClass:NSString.class] ? kept : nil);
-    NSRange left = NSMakeRange(0, text.length);
-    NSUInteger used = 0;
-    bool whole = out && cap > 0 && text.length > 0
-        && [text getBytes:out maxLength:cap usedLength:&used encoding:NSUTF8StringEncoding options:0 range:left remainingRange:&left]
-        && left.length == 0;
-    [field wipe];
-    if (!whole && out) memset_s(out, cap, 0, cap);
-    if (out_len) *out_len = whole ? used : 0;
-    return whole;
+    @autoreleasepool {
+        RavineSecretField *field = field_of(host);
+        // Asking the field for its text would make a copy that nothing overwrites.
+        id kept = [field.cell objectValue];
+        NSString *text = field.editor.textStorage.mutableString ?: ([kept isKindOfClass:NSString.class] ? kept : nil);
+        NSRange left = NSMakeRange(0, text.length);
+        NSUInteger used = 0;
+        bool whole = out && cap > 0 && text.length > 0
+            && [text getBytes:out maxLength:cap usedLength:&used encoding:NSUTF8StringEncoding options:0 range:left remainingRange:&left]
+            && left.length == 0;
+        [field wipe];
+        if (!whole && out) memset_s(out, cap, 0, cap);
+        if (out_len) *out_len = whole ? used : 0;
+        return whole;
+    }
 }

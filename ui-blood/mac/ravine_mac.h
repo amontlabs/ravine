@@ -63,7 +63,9 @@ uint32_t ravine_mac_configure_main_window(uint64_t host);
 // Adds Ravine's menus to Blood's and starts sending events, the first of which is
 // RAVINE_MAC_APPEARANCE. Call it once Blood has opened a window. `wake_fd` is the write end of a pipe; it
 // is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none). It
-// answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated.
+// answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated. From then on SIGUSR1 ends
+// the app no more: it adds one line of JSON on the windows and the events to the file RAVINE_TRACE_FILE names,
+// or RAVINE_TRACE when it is a path, or to standard error.
 uint32_t ravine_mac_install_menus(int32_t wake_fd);
 
 // What the menus show: the computers of the Go menu in their order, by id and by name (one name a
@@ -79,7 +81,8 @@ uint32_t ravine_mac_answer_quit(bool quit);
 // Shows the menu bar item, dimmed while not connected, with the count of what waits when there is one.
 void ravine_mac_set_status_item(uint32_t waiting_count, bool connected);
 
-// Rounds the panel's corners and hangs it under the menu bar item. Call it each time the panel shows.
+// Rounds the panel's corners, puts it over every app on every Space and hangs it under the menu bar item. Call it
+// each time the panel shows. While it is on screen, a click anywhere but on it or on the menu bar item closes it.
 uint32_t ravine_mac_configure_deck(uint64_t host);
 
 // The secret field, in window points from the top left; it stays at the same distance from the top and
@@ -175,4 +178,6 @@ void rv_place(uint64_t host, NSView *view, NSRect rect, bool dark, NSAutoresizin
 void rv_resign(NSWindow *window);
 // Takes `view` off the window, and the keyboard with it when it has it.
 void rv_remove(NSView *view);
+// How many previews are open.
+NSUInteger rv_preview_count(void);
 #endif

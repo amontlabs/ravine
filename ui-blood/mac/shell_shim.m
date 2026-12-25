@@ -1,6 +1,7 @@
-// Fonts, materials, the main window's chrome, the menus, the menu bar item and what macOS says to the
-// app, each event kept in one queue that Blood polls; and what the window asks of the Mac beside: its clock,
-// its keyboard, the app's folders and the start of the engine.
+// Fonts, materials, the main window's chrome, the menus, the menu bar item and its panel, and what macOS says to
+// the app, each event kept in one queue that Blood polls; what the app says of itself on SIGUSR1; and what the
+// window asks of the Mac beside: its clock, its keyboard, the app's folders and the start of the engine.
+// Each function that Blood calls has an autorelease pool of its own, so that what it makes ends with the call.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
 #endif
@@ -11,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -63,18 +65,20 @@ bool rv_push(uint32_t kind, uint64_t arg) {
 }
 
 uint32_t ravine_mac_poll_event(uint64_t *arg) {
-    os_unfair_lock_lock(&g_lock);
-    // Under the lock, so that no byte is taken of an event this does not see.
-    char bytes[16];
-    while (g_waited_on >= 0 && read(g_waited_on, bytes, sizeof bytes) > 0) {}
-    uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_MAC_NONE;
-    if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0;
-    if (g_count > 0) {
-        g_first = (g_first + 1) % EVENT_CAP;
-        g_count--;
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_lock);
+        // Under the lock, so that no byte is taken of an event this does not see.
+        char bytes[16];
+        while (g_waited_on >= 0 && read(g_waited_on, bytes, sizeof bytes) > 0) {}
+        uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_MAC_NONE;
+        if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0;
+        if (g_count > 0) {
+            g_first = (g_first + 1) % EVENT_CAP;
+            g_count--;
+        }
+        os_unfair_lock_unlock(&g_lock);
+        return kind;
     }
-    os_unfair_lock_unlock(&g_lock);
-    return kind;
 }
 
 // MARK: Shared by the views laid over Blood's
@@ -175,18 +179,20 @@ void rv_remove(NSView *view) {
 
 // A face the process already has, registered before or installed on the Mac, counts as registered.
 uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
-    NSString *folder = rv_text(dir, dir_len);
-    uint32_t registered = 0;
-    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil]) {
-        if (![@[@"ttf", @"otf", @"woff2"] containsObject:name.pathExtension.lowercaseString]) continue;
-        NSURL *file = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]];
-        CFErrorRef error = NULL;
-        bool ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)file, kCTFontManagerScopeProcess, &error);
-        CFIndex code = error ? CFErrorGetCode(error) : 0;
-        if (error) CFRelease(error);
-        registered += ok || code == kCTFontManagerErrorAlreadyRegistered || code == kCTFontManagerErrorDuplicatedName;
+    @autoreleasepool {
+        NSString *folder = rv_text(dir, dir_len);
+        uint32_t registered = 0;
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil]) {
+            if (![@[@"ttf", @"otf", @"woff2"] containsObject:name.pathExtension.lowercaseString]) continue;
+            NSURL *file = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]];
+            CFErrorRef error = NULL;
+            bool ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)file, kCTFontManagerScopeProcess, &error);
+            CFIndex code = error ? CFErrorGetCode(error) : 0;
+            if (error) CFRelease(error);
+            registered += ok || code == kCTFontManagerErrorAlreadyRegistered || code == kCTFontManagerErrorDuplicatedName;
+        }
+        return registered;
     }
-    return registered;
 }
 
 // Fragment functions over Blood's quads, each cut to the quad's clip as Blood cuts its own. rv_raised: a
@@ -267,11 +273,13 @@ static const char MATERIALS[] =
     "}\n";
 
 uint32_t ravine_mac_register_materials(uint64_t host) {
-    static const char *const names[] = {"rv_raised", "rv_recess", "rv_ridge"};
-    for (uint32_t i = 0; i < 3; i++) {
-        if (!blood_mac_register_material(host, i + 1, MATERIALS, sizeof(MATERIALS) - 1, names[i], strlen(names[i]))) return 0;
+    @autoreleasepool {
+        static const char *const names[] = {"rv_raised", "rv_recess", "rv_ridge"};
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!blood_mac_register_material(host, i + 1, MATERIALS, sizeof(MATERIALS) - 1, names[i], strlen(names[i]))) return 0;
+        }
+        return 1;
     }
-    return 1;
 }
 
 // MARK: What macOS says to the app
@@ -281,24 +289,35 @@ static NSArray<NSString *> *g_look_names;
 static uint32_t g_look, g_menu_state;
 static NSMenu *g_go;
 static NSStatusItem *g_status;
+static __weak NSWindow *g_main, *g_deck;
 static NSMutableArray<NSValue *> *g_quits;
 // Blood posts it for its window: AppKit tells only the window's delegate.
 static NSNotificationName const FULL_SCREEN_FAILED = @"BloodUiWindowDidFailToEnterFullScreenNotification";
 
-static void push_appearance(void) {
+static uint64_t appearance(void) {
     NSWorkspace *mac = NSWorkspace.sharedWorkspace;
-    rv_push(RAVINE_MAC_APPEARANCE, (is_dark(NSApp.effectiveAppearance) ? RAVINE_MAC_DARK : 0)
+    return (is_dark(NSApp.effectiveAppearance) ? RAVINE_MAC_DARK : 0)
         | (mac.accessibilityDisplayShouldIncreaseContrast ? RAVINE_MAC_MORE_CONTRAST : 0)
-        | (mac.accessibilityDisplayShouldReduceMotion ? RAVINE_MAC_LESS_MOTION : 0) | (uint64_t)g_look << 8);
+        | (mac.accessibilityDisplayShouldReduceMotion ? RAVINE_MAC_LESS_MOTION : 0) | (uint64_t)g_look << 8;
 }
+
+static void push_appearance(void) { rv_push(RAVINE_MAC_APPEARANCE, appearance()); }
+
+static void follow_deck(NSWindow *window);
+static void watch_clicks(void);
 
 @interface RavineShim : NSObject <NSMenuItemValidation>
 @end
 
 @implementation RavineShim
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    (void)path, (void)object, (void)change, (void)context;
-    push_appearance();
+    (void)path, (void)change, (void)context;
+    if (object == NSApp) push_appearance();
+    else watch_clicks();
+}
+- (void)deckCloses:(NSNotification *)note {
+    (void)note;
+    follow_deck(nil);
 }
 - (void)displayOptionsChanged:(NSNotification *)note {
     (void)note;
@@ -347,26 +366,81 @@ static RavineShim *shim(void) {
 }
 
 void ravine_mac_set_appearance(uint32_t look) {
-    if (look >= g_look_names.count) return;
-    g_look = look;
-    [NSUserDefaults.standardUserDefaults setObject:g_look_names[look] forKey:LOOK_KEY];
-    NSAppearanceName name = look == RAVINE_MAC_LOOK_DARK ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
-    NSApp.appearance = look == RAVINE_MAC_LOOK_SYSTEM ? nil : [NSAppearance appearanceNamed:name];
-    push_appearance();
+    @autoreleasepool {
+        if (look >= g_look_names.count) return;
+        g_look = look;
+        [NSUserDefaults.standardUserDefaults setObject:g_look_names[look] forKey:LOOK_KEY];
+        NSAppearanceName name = look == RAVINE_MAC_LOOK_DARK ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+        NSApp.appearance = look == RAVINE_MAC_LOOK_SYSTEM ? nil : [NSAppearance appearanceNamed:name];
+        push_appearance();
+    }
 }
 
 uint32_t ravine_mac_answer_quit(bool quit) {
-    NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
-    // Resuming one can bring in another, which waits for an answer of its own.
-    NSArray<NSValue *> *pending = [g_quits copy];
-    [g_quits removeAllObjects];
-    for (NSValue *value in pending) {
-        NSAppleEventManagerSuspensionID waiting = value.pointerValue;
-        NSAppleEventDescriptor *no = [NSAppleEventDescriptor descriptorWithInt32:userCanceledErr];
-        if (!quit) [[events replyAppleEventForSuspensionID:waiting] setParamDescriptor:no forKeyword:keyErrorNumber];
-        [events resumeWithSuspensionID:waiting];
+    @autoreleasepool {
+        NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
+        // Resuming one can bring in another, which waits for an answer of its own.
+        NSArray<NSValue *> *pending = [g_quits copy];
+        [g_quits removeAllObjects];
+        for (NSValue *value in pending) {
+            NSAppleEventManagerSuspensionID waiting = value.pointerValue;
+            NSAppleEventDescriptor *no = [NSAppleEventDescriptor descriptorWithInt32:userCanceledErr];
+            if (!quit) [[events replyAppleEventForSuspensionID:waiting] setParamDescriptor:no forKeyword:keyErrorNumber];
+            [events resumeWithSuspensionID:waiting];
+        }
+        return (uint32_t)pending.count;
     }
-    return (uint32_t)pending.count;
+}
+
+// MARK: What the app says of itself
+
+static id place_of(NSWindow *window) {
+    if (!window) return NSNull.null;
+    NSRect at = window.frame;
+    return @{ @"visible": @(window.visible), @"frame": @[@(NSMinX(at)), @(NSMinY(at)), @(NSWidth(at)), @(NSHeight(at))] };
+}
+
+// One line of JSON, with nothing in it that a person typed or that a computer answered. The file is made for
+// this user alone. A link is not followed and a pipe that nobody reads is not waited on: standard error takes the
+// line then, and a closed one does not end the app.
+static void dump(void) {
+    os_unfair_lock_lock(&g_lock);
+    uint32_t events = g_count;
+    os_unfair_lock_unlock(&g_lock);
+    uint64_t looks = appearance();
+    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:@{
+        @"event": @"ravine_mac.sigusr1", @"pid": @(getpid()), @"main": place_of(g_main), @"deck": place_of(g_deck),
+        @"previews": @(rv_preview_count()), @"events": @(events), @"look": g_look_names[g_look],
+        @"dark": @((looks & RAVINE_MAC_DARK) != 0), @"more_contrast": @((looks & RAVINE_MAC_MORE_CONTRAST) != 0),
+        @"less_motion": @((looks & RAVINE_MAC_LESS_MOTION) != 0),
+    } options:NSJSONWritingSortedKeys error:nil] mutableCopy];
+    [line appendBytes:"\n" length:1];
+
+    NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
+    NSString *file = environment[@"RAVINE_TRACE_FILE"], *trace = environment[@"RAVINE_TRACE"];
+    if (file.length == 0) file = [trace containsString:@"/"] ? trace : nil;
+    int fd = file ? open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600) : -1;
+    if (fd < 0) fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return;
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    while (write(fd, line.bytes, line.length) < 0 && errno == EINTR) {}
+    close(fd);
+}
+
+// The signal itself is ignored, so it does not end the app, and the source hears of it all the same. The line is
+// written on the main thread, between two events, where every call is allowed.
+static void answer_signal(void) {
+    static dispatch_source_t asked;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        asked = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
+        if (!asked) return;
+        signal(SIGUSR1, SIG_IGN);
+        dispatch_source_set_event_handler(asked, ^{
+            @autoreleasepool { dump(); }
+        });
+        dispatch_resume(asked);
+    });
 }
 
 // MARK: Menus
@@ -435,98 +509,108 @@ static bool build_menus(NSMenu *bar) {
 }
 
 uint32_t ravine_mac_install_menus(int32_t wake_fd) {
-    // A write must neither wait on a full pipe nor end the app when the other end is gone.
-    int next = wake_fd < 0 ? -1 : fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
-    if (next >= 0) {
-        int flags = fcntl(next, F_GETFL);
-        if (flags < 0 || fcntl(next, F_SETFL, flags | O_NONBLOCK) < 0) {
-            close(next);
-            next = -1;
-        } else {
-            (void)fcntl(next, F_SETNOSIGPIPE, 1);
+    @autoreleasepool {
+        // A write must neither wait on a full pipe nor end the app when the other end is gone.
+        int next = wake_fd < 0 ? -1 : fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
+        if (next >= 0) {
+            int flags = fcntl(next, F_GETFL);
+            if (flags < 0 || fcntl(next, F_SETFL, flags | O_NONBLOCK) < 0) {
+                close(next);
+                next = -1;
+            } else {
+                (void)fcntl(next, F_SETNOSIGPIPE, 1);
+            }
         }
-    }
-    if (wake_fd >= 0 && next < 0) return 0;
-    if (!g_go) {
-        g_quits = [NSMutableArray new];
-        g_look_names = @[@"system", @"dark", @"light"];
-        if (!build_menus(NSApp.mainMenu)) {
-            if (next >= 0) close(next);
-            return 0;
+        if (wake_fd >= 0 && next < 0) return 0;
+        if (!g_go) {
+            g_quits = [NSMutableArray new];
+            g_look_names = @[@"system", @"dark", @"light"];
+            if (!build_menus(NSApp.mainMenu)) {
+                if (next >= 0) close(next);
+                return 0;
+            }
         }
-    }
-    os_unfair_lock_lock(&g_lock);
-    int old = g_wake;
-    g_wake = next;
-    if (g_count > 0) wake_locked();
-    os_unfair_lock_unlock(&g_lock);
-    if (old >= 0) close(old);
-    if (g_installed) return 1;
-    g_installed = true;
+        os_unfair_lock_lock(&g_lock);
+        int old = g_wake;
+        g_wake = next;
+        if (g_count > 0) wake_locked();
+        os_unfair_lock_unlock(&g_lock);
+        if (old >= 0) close(old);
+        if (g_installed) return 1;
+        g_installed = true;
 
-    [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
-    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
-        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
-    NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
-    [events setEventHandler:shim() andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
-    [events setEventHandler:shim() andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
-    NSUInteger saved = [g_look_names indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:LOOK_KEY] ?: @""];
-    ravine_mac_set_appearance(saved == NSNotFound ? RAVINE_MAC_LOOK_SYSTEM : (uint32_t)saved);
-    return 1;
+        answer_signal();
+        [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
+            name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+        NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
+        [events setEventHandler:shim() andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+        [events setEventHandler:shim() andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+        NSUInteger saved = [g_look_names indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:LOOK_KEY] ?: @""];
+        ravine_mac_set_appearance(saved == NSNotFound ? RAVINE_MAC_LOOK_SYSTEM : (uint32_t)saved);
+        return 1;
+    }
 }
 
 int32_t ravine_mac_open_events(void) {
-    int ends[2];
-    if (g_waited_on >= 0) return g_waited_on;
-    if (pipe(ends) != 0) return -1;
-    (void)fcntl(ends[0], F_SETFD, FD_CLOEXEC);
-    bool made = fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0 && ravine_mac_install_menus(ends[1]) != 0;
-    // The shim writes to a copy of its own.
-    close(ends[1]);
-    if (made) g_waited_on = ends[0];
-    else close(ends[0]);
-    return made ? ends[0] : -1;
+    @autoreleasepool {
+        int ends[2];
+        if (g_waited_on >= 0) return g_waited_on;
+        if (pipe(ends) != 0) return -1;
+        (void)fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+        bool made = fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0 && ravine_mac_install_menus(ends[1]) != 0;
+        // The shim writes to a copy of its own.
+        close(ends[1]);
+        if (made) g_waited_on = ends[0];
+        else close(ends[0]);
+        return made ? ends[0] : -1;
+    }
 }
 
 // The first seven computers have a key: ⌘2 to ⌘4, then ⌘6 to ⌘9, since ⌘5 is Secrets.
 void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
-    g_menu_state = state;
-    if (!ids || !names || names_len == 0) count = 0;
-    for (NSMenuItem *item in g_go.itemArray) {
-        if (item.tag == RAVINE_MAC_COMPUTER) [g_go removeItem:item];
+    @autoreleasepool {
+        g_menu_state = state;
+        if (!ids || !names || names_len == 0) count = 0;
+        for (NSMenuItem *item in g_go.itemArray) {
+            if (item.tag == RAVINE_MAC_COMPUTER) [g_go removeItem:item];
+        }
+        // Split at the character itself: searched for as text, a newline before a combining mark is not found.
+        NSCharacterSet *newline = [NSCharacterSet characterSetWithCharactersInString:@"\n"];
+        NSArray<NSString *> *lines = [rv_text(names, names_len) componentsSeparatedByCharactersInSet:newline];
+        NSUInteger shown = g_go ? MIN(count, lines.count) : 0;
+        for (NSUInteger i = 0; i < shown; i++) {
+            NSString *key = i < 7 ? [NSString stringWithFormat:@"%lu", i + (i < 3 ? 2 : 3)] : @"";
+            add(g_go, (NSInteger)i + 2, RAVINE_MAC_COMPUTER, lines[i], key).representedObject = @(ids[i]);
+        }
+        if (shown == 0) return;
+        NSMenuItem *line = NSMenuItem.separatorItem;
+        line.tag = RAVINE_MAC_COMPUTER;
+        [g_go insertItem:line atIndex:(NSInteger)shown + 2];
     }
-    // Split at the character itself: searched for as text, a newline before a combining mark is not found.
-    NSCharacterSet *newline = [NSCharacterSet characterSetWithCharactersInString:@"\n"];
-    NSArray<NSString *> *lines = [rv_text(names, names_len) componentsSeparatedByCharactersInSet:newline];
-    NSUInteger shown = g_go ? MIN(count, lines.count) : 0;
-    for (NSUInteger i = 0; i < shown; i++) {
-        NSString *key = i < 7 ? [NSString stringWithFormat:@"%lu", i + (i < 3 ? 2 : 3)] : @"";
-        add(g_go, (NSInteger)i + 2, RAVINE_MAC_COMPUTER, lines[i], key).representedObject = @(ids[i]);
-    }
-    if (shown == 0) return;
-    NSMenuItem *line = NSMenuItem.separatorItem;
-    line.tag = RAVINE_MAC_COMPUTER;
-    [g_go insertItem:line atIndex:(NSInteger)shown + 2];
 }
 
 // MARK: The main window, the menu bar item and its panel
 
 uint32_t ravine_mac_configure_main_window(uint64_t host) {
-    NSWindow *window = window_of(host);
-    if (!window) return 0;
-    if (!window.toolbar) {
-        window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"ravine.main"];
-        window.toolbar.displayMode = NSToolbarDisplayModeIconOnly;
-        window.toolbar.allowsUserCustomization = NO;
+    @autoreleasepool {
+        NSWindow *window = window_of(host);
+        if (!window) return 0;
+        g_main = window;
+        if (!window.toolbar) {
+            window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"ravine.main"];
+            window.toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+            window.toolbar.allowsUserCustomization = NO;
+        }
+        window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+        window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        // Observed once however often this is called.
+        for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, FULL_SCREEN_FAILED]) {
+            [NSNotificationCenter.defaultCenter removeObserver:shim() name:name object:window];
+            [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(fullScreenChanged:) name:name object:window];
+        }
+        return [window setFrameAutosaveName:@"ravine.main"];
     }
-    window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
-    window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
-    // Observed once however often this is called.
-    for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, FULL_SCREEN_FAILED]) {
-        [NSNotificationCenter.defaultCenter removeObserver:shim() name:name object:window];
-        [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(fullScreenChanged:) name:name object:window];
-    }
-    return [window setFrameAutosaveName:@"ravine.main"];
 }
 
 // The mark of design/geometry.json with half a point around it. A template: the menu bar colors it.
@@ -543,53 +627,107 @@ static NSImage *brand_mark(void) {
 }
 
 void ravine_mac_set_status_item(uint32_t waiting_count, bool connected) {
-    if (!g_status) {
-        g_status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-        g_status.button.image = brand_mark();
-        g_status.button.imagePosition = NSImageLeading;
-        g_status.button.target = shim();
-        g_status.button.action = @selector(statusItem:);
+    @autoreleasepool {
+        if (!g_status) {
+            g_status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+            g_status.button.image = brand_mark();
+            g_status.button.imagePosition = NSImageLeading;
+            g_status.button.target = shim();
+            g_status.button.action = @selector(statusItem:);
+        }
+        NSStatusBarButton *button = g_status.button;
+        button.title = waiting_count > 0 ? [NSString stringWithFormat:@"%u", waiting_count] : @"";
+        button.appearsDisabled = !connected;
+        button.accessibilityLabel = waiting_count > 0 ? [NSString stringWithFormat:@"Ravine, %u waiting", waiting_count] : @"Ravine";
     }
-    NSStatusBarButton *button = g_status.button;
-    button.title = waiting_count > 0 ? [NSString stringWithFormat:@"%u", waiting_count] : @"";
-    button.appearsDisabled = !connected;
-    button.accessibilityLabel = waiting_count > 0 ? [NSString stringWithFormat:@"Ravine, %u waiting", waiting_count] : @"Ravine";
+}
+
+// A click on the deck is for it, and one on the menu bar item has Ravine put it away: the item has a window of the
+// same class on each display. Any other closes the deck as AppKit would, so Blood says so to Shell.on_close;
+// `performClose:` does nothing to a window with no close button.
+static void clicked(NSEvent *event) {
+    NSWindow *deck = g_deck, *item = g_status.button.window;
+    NSPoint at = event.window ? [event.window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
+    if ([event.window isKindOfClass:item.class] || NSPointInRect(at, item.frame) || NSPointInRect(at, deck.frame)) return;
+    [deck close];
+}
+
+// Two monitors while the deck is on screen, for the clicks on Ravine's own windows and for those on every other
+// app's, and none while it is not.
+static void watch_clicks(void) {
+    static NSMutableArray *monitors;
+    for (id monitor in monitors) [NSEvent removeMonitor:monitor];
+    monitors = [NSMutableArray new];
+    if (!g_deck.visible) return;
+    NSEventMask down = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    id own = [NSEvent addLocalMonitorForEventsMatchingMask:down handler:^NSEvent *(NSEvent *event) {
+        clicked(event);
+        return event;
+    }];
+    id others = [NSEvent addGlobalMonitorForEventsMatchingMask:down handler:^(NSEvent *event) { clicked(event); }];
+    if (own) [monitors addObject:own];
+    if (others) [monitors addObject:others];
+}
+
+// Follows whether `window` is on screen until it closes, in the place of the deck that was followed before.
+static void follow_deck(NSWindow *window) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSWindow *before = g_deck;
+    if (before) {
+        [before removeObserver:shim() forKeyPath:@"visible"];
+        [center removeObserver:shim() name:NSWindowWillCloseNotification object:before];
+    }
+    g_deck = window;
+    if (window) {
+        [window addObserver:shim() forKeyPath:@"visible" options:0 context:NULL];
+        [center addObserver:shim() selector:@selector(deckCloses:) name:NSWindowWillCloseNotification object:window];
+    }
+    watch_clicks();
 }
 
 uint32_t ravine_mac_configure_deck(uint64_t host) {
-    NSWindow *window = window_of(host);
-    if (!window) return 0;
-    CALayer *layer = window.contentView.layer;
-    layer.cornerRadius = 10;
-    layer.cornerCurve = kCACornerCurveContinuous;
-    layer.masksToBounds = YES;
-    window.hasShadow = YES;
-    NSWindow *item = g_status.button.window;
-    if (item.screen) {
-        NSRect screen = item.screen.visibleFrame;
-        CGFloat x = MIN(NSMidX(item.frame) - NSWidth(window.frame) / 2, NSMaxX(screen) - NSWidth(window.frame) - 8);
-        [window setFrameTopLeftPoint:NSMakePoint(MAX(x, NSMinX(screen) + 8), NSMinY(item.frame) - 4)];
+    @autoreleasepool {
+        NSWindow *window = window_of(host);
+        if (!window) return 0;
+        CALayer *layer = window.contentView.layer;
+        layer.cornerRadius = 10;
+        layer.cornerCurve = kCACornerCurveContinuous;
+        layer.masksToBounds = YES;
+        window.hasShadow = YES;
+        window.level = NSPopUpMenuWindowLevel;
+        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        NSWindow *item = g_status.button.window;
+        if (item.screen) {
+            NSRect screen = item.screen.visibleFrame;
+            CGFloat x = MIN(NSMidX(item.frame) - NSWidth(window.frame) / 2, NSMaxX(screen) - NSWidth(window.frame) - 8);
+            [window setFrameTopLeftPoint:NSMakePoint(MAX(x, NSMinX(screen) + 8), NSMinY(item.frame) - 4)];
+        }
+        [window invalidateShadow];
+        follow_deck(window);
+        return 1;
     }
-    [window invalidateShadow];
-    return 1;
 }
 
 // MARK: The clock, the keyboard, the app's folders and what it keeps
 
 int64_t ravine_mac_clock(int64_t *utc_offset_s) {
-    if (utc_offset_s) *utc_offset_s = NSTimeZone.localTimeZone.secondsFromGMT;
-    return (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+    @autoreleasepool {
+        if (utc_offset_s) *utc_offset_s = NSTimeZone.localTimeZone.secondsFromGMT;
+        return (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+    }
 }
 
 uint32_t ravine_mac_key_char(uint32_t code) {
-    CGEventRef press = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, true);
-    if (!press) return 0;
-    CGEventSetFlags(press, 0);
-    UniChar typed[4];
-    UniCharCount count = 0;
-    CGEventKeyboardGetUnicodeString(press, 4, &count, typed);
-    CFRelease(press);
-    return count == 1 ? typed[0] : 0;
+    @autoreleasepool {
+        CGEventRef press = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, true);
+        if (!press) return 0;
+        CGEventSetFlags(press, 0);
+        UniChar typed[4];
+        UniCharCount count = 0;
+        CGEventKeyboardGetUnicodeString(press, 4, &count, typed);
+        CFRelease(press);
+        return count == 1 ? typed[0] : 0;
+    }
 }
 
 static NSString *home(void) {
@@ -598,67 +736,75 @@ static NSString *home(void) {
 }
 
 uint64_t ravine_mac_folder(uint32_t which, uint8_t *out, size_t cap) {
-    NSString *data = NSProcessInfo.processInfo.environment[@"RAVINE_DATA"], *path = nil;
-    if (which == RAVINE_MAC_FOLDER_DATA) path = data.length > 0 ? data : [home() stringByAppendingPathComponent:@"Library/Application Support/Ravine"];
-    if (which == RAVINE_MAC_FOLDER_RESOURCES) path = NSBundle.mainBundle.resourcePath;
-    if (which == RAVINE_MAC_FOLDER_PROGRAMS) path = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
-    return rv_put(path, out, cap);
+    @autoreleasepool {
+        NSString *data = NSProcessInfo.processInfo.environment[@"RAVINE_DATA"], *path = nil;
+        if (which == RAVINE_MAC_FOLDER_DATA) path = data.length > 0 ? data : [home() stringByAppendingPathComponent:@"Library/Application Support/Ravine"];
+        if (which == RAVINE_MAC_FOLDER_RESOURCES) path = NSBundle.mainBundle.resourcePath;
+        if (which == RAVINE_MAC_FOLDER_PROGRAMS) path = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+        return rv_put(path, out, cap);
+    }
 }
 
 static NSString *const QUIT_KEY = @"ravine.quitBehavior";
 static NSArray<NSString *> *quit_names(void) { return @[@"ask", @"keep_running", @"stop_computers"]; }
 
 uint32_t ravine_mac_quit_choice(void) {
-    NSUInteger kept = [quit_names() indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:QUIT_KEY] ?: @""];
-    return kept == NSNotFound ? 0 : (uint32_t)kept;
+    @autoreleasepool {
+        NSUInteger kept = [quit_names() indexOfObject:[NSUserDefaults.standardUserDefaults stringForKey:QUIT_KEY] ?: @""];
+        return kept == NSNotFound ? 0 : (uint32_t)kept;
+    }
 }
 
 void ravine_mac_keep_quit_choice(uint32_t choice) {
-    if (choice < quit_names().count) [NSUserDefaults.standardUserDefaults setObject:quit_names()[choice] forKey:QUIT_KEY];
+    @autoreleasepool {
+        if (choice < quit_names().count) [NSUserDefaults.standardUserDefaults setObject:quit_names()[choice] forKey:QUIT_KEY];
+    }
 }
 
 // MARK: The engine
 
 uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
-    NSString *data = rv_text(data_dir, data_dir_len);
-    bool is_free = false;
-    RavineStatus asked = ravine_launcher_lock_free((RavineStr){ .ptr = (const char *)data_dir, .len = data_dir_len }, &is_free);
-    ravine_buf_free(&asked.message);
-    if (asked.code != 0 || !is_free) return 0;
+    @autoreleasepool {
+        NSString *data = rv_text(data_dir, data_dir_len);
+        bool is_free = false;
+        RavineStatus asked = ravine_launcher_lock_free((RavineStr){ .ptr = (const char *)data_dir, .len = data_dir_len }, &is_free);
+        ravine_buf_free(&asked.message);
+        if (asked.code != 0 || !is_free) return 0;
 
-    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
-    environment[@"HOME"] = home();
-    NSString *log = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine/engine.log"];
-    NSString *programs = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
-    NSData *config = rv_json(@{
-        @"data_dir": data, @"executable_dir": programs ?: NSNull.null, @"environment": environment, @"keychain_in_memory": @NO, @"log_path": log,
-    });
-    RavineBuf out = { 0 };
-    NSDictionary *plan = rv_answer(ravine_launcher_resolve(rv_str(config), &out), &out)[@"plan"];
-    if (![plan isKindOfClass:NSDictionary.class]) return 0;
+        NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+        environment[@"HOME"] = home();
+        NSString *log = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine/engine.log"];
+        NSString *programs = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+        NSData *config = rv_json(@{
+            @"data_dir": data, @"executable_dir": programs ?: NSNull.null, @"environment": environment, @"keychain_in_memory": @NO, @"log_path": log,
+        });
+        RavineBuf out = { 0 };
+        NSDictionary *plan = rv_answer(ravine_launcher_resolve(rv_str(config), &out), &out)[@"plan"];
+        if (![plan isKindOfClass:NSDictionary.class]) return 0;
 
-    NSData *command = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
-    id plan_log = plan[@"log_path"];
-    NSData *errors = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
-    NSData *given = rv_json(environment);
-    int32_t pid = 0;
-    RavineStatus started = ravine_launcher_spawn(
-        rv_str(command), errors ? rv_str(errors) : (RavineStr){ .ptr = NULL, .len = 0 }, rv_str(given), &pid);
-    ravine_buf_free(&started.message);
-    if (started.code != 0) return 0;
-    // It is this process's child for as long as both run, and one that ended is waited for.
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    dispatch_source_t ended = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, queue);
-    if (ended) {
-        dispatch_source_set_event_handler(ended, ^{
-            waitpid(pid, NULL, 0);
-            dispatch_source_cancel(ended);
-        });
-        dispatch_resume(ended);
-    } else {
-        dispatch_async(queue, ^{
-            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        });
+        NSData *command = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
+        id plan_log = plan[@"log_path"];
+        NSData *errors = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        NSData *given = rv_json(environment);
+        int32_t pid = 0;
+        RavineStatus started = ravine_launcher_spawn(
+            rv_str(command), errors ? rv_str(errors) : (RavineStr){ .ptr = NULL, .len = 0 }, rv_str(given), &pid);
+        ravine_buf_free(&started.message);
+        if (started.code != 0) return 0;
+        // It is this process's child for as long as both run, and one that ended is waited for.
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_source_t ended = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, queue);
+        if (ended) {
+            dispatch_source_set_event_handler(ended, ^{
+                waitpid(pid, NULL, 0);
+                dispatch_source_cancel(ended);
+            });
+            dispatch_resume(ended);
+        } else {
+            dispatch_async(queue, ^{
+                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            });
+        }
+        return 1;
     }
-    return 1;
 }
