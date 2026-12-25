@@ -1028,6 +1028,7 @@ pub const World = struct {
             .nothing_flushed => {
                 w.lying.flush = noFlush;
                 w.lying.flushDir = noFlushDir;
+                w.lying.handOver = null;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
             .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => {},

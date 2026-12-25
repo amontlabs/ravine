@@ -640,6 +640,7 @@ const no_flush_vtable: sys.Sys.VTable = blk: {
     var vt = sys.real.vtable.*;
     vt.flush = noopFlush;
     vt.flushDir = noopFlushDir;
+    vt.handOver = null;
     break :blk vt;
 };
 

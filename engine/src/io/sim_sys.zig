@@ -9,6 +9,9 @@
 //!   when that directory is flushed. A flushed file whose entry was never flushed is lost with
 //!   its entry.
 //!
+//! What was handed over (`sys.handOver`) is as any change not flushed, which a crash may keep, cut or
+//! lose, until a flush of anything passes and makes it durable, or one drops it (`fail_dropping`).
+//!
 //! A flush makes durable the changes made since the flush before, never the cache as a whole: a
 //! change that a failed flush dropped (`fail_dropping`) stays in the cache only, as on Linux
 //! after an `fsync` that failed.
@@ -414,6 +417,7 @@ const EntryChange = struct {
 const WriteChange = struct {
     node: u32,
     offset: u64,
+    handed: bool = false,
     len: usize,
     heap: ?[]u8 = null,
     buf: [inline_cap]u8 = undefined,
@@ -440,7 +444,9 @@ const WriteChange = struct {
     }
 
     fn clone(self: *const WriteChange, gpa: Allocator) error{OutOfMemory}!WriteChange {
-        return init(gpa, self.node, self.offset, self.slice());
+        var out = try init(gpa, self.node, self.offset, self.slice());
+        out.handed = self.handed;
+        return out;
     }
 
     fn deinit(self: *WriteChange, gpa: Allocator) void {
@@ -451,9 +457,17 @@ const WriteChange = struct {
 /// A change made but not flushed, in the order it was made.
 const Pending = union(enum) {
     write: WriteChange,
-    truncate: struct { node: u32, len: u64 },
+    truncate: struct { node: u32, len: u64, handed: bool = false },
     /// The entries a call changed in one step: one, or the two of a rename.
     entries: struct { first: ?EntryChange, second: ?EntryChange },
+
+    /// The file the change is of, when it was handed over.
+    fn handedOf(p: *const Pending) ?u32 {
+        return switch (p.*) {
+            inline .write, .truncate => |*x| if (x.handed) x.node else null,
+            .entries => null,
+        };
+    }
 
     fn clone(p: *const Pending, gpa: Allocator) error{OutOfMemory}!Pending {
         return switch (p.*) {
@@ -656,6 +670,7 @@ pub const SimSys = struct {
         h.int(self.pending.items.len);
         for (self.pending.items) |*p| {
             h.int(@as(u8, @backingInt(std.meta.activeTag(p.*))));
+            h.int(@as(u8, @intFromBool(p.handedOf() != null)));
             switch (p.*) {
                 .write => |*w| {
                     self.visitNodeCanonical(w.node, canon_map, &canon_next, hash_mtime, h);
@@ -1243,6 +1258,23 @@ pub const SimSys = struct {
         }
     }
 
+    /// Takes what was handed over out of the list, in the order it was made: onto the disk with `.whole`,
+    /// dropped with `.lost`. Its files stay `dirty`: other changes of theirs may be left.
+    fn settleHanded(self: *SimSys, keep: Keep) void {
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            const node = self.pending.items[i].handedOf() orelse {
+                i += 1;
+                continue;
+            };
+            self.nodes.items[node].dirty = true;
+            if (keep == .lost) self.nodes.items[node].dropped = true;
+            var p = self.pending.orderedRemove(i);
+            self.toDisk(&p, keep);
+            p.deinit(self.gpa);
+        }
+    }
+
     /// Takes the changes to the entries of `dir` not flushed out of the list, in the order they
     /// were made, those of the entry `only` alone when it is given: onto the disk with `.whole`,
     /// dropped with `.lost`. The other half of a rename stays.
@@ -1575,6 +1607,7 @@ pub const SimSys = struct {
         .awakeNs = awakeNs,
         .randomBytes = randomBytes,
         .peerIdentity = peerIdentity,
+        .handOver = handOver,
     };
 
     /// Every peer of a simulated machine is the same program, the same on every run: Ravine's
@@ -1679,11 +1712,27 @@ pub const SimSys = struct {
         }
         const f = self.file(fd) orelse return error.WriteFailed;
         if (plan == .drop) {
+            self.settleHanded(.lost);
             self.settleFile(f.node, .lost);
             return error.WriteFailed;
         }
+        self.settleHanded(.whole);
         self.settleFile(f.node, .whole);
         if (self.after(plan)) return error.WriteFailed;
+    }
+
+    /// For the faults and the counts, a call of `flush`: one that would fail does here, and only what the
+    /// file itself holds is dropped.
+    fn handOver(ctx: *anyopaque, fd: Fd) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.flush);
+        const f = self.file(fd) orelse return error.WriteFailed;
+        if (plan == .drop) self.settleFile(f.node, .lost);
+        if (plan == .go or plan == .crash_after) for (self.pending.items) |*p| switch (p.*) {
+            inline .write, .truncate => |*x| x.handed = x.handed or x.node == f.node,
+            .entries => {},
+        };
+        if (self.after(plan) or plan != .go) return error.WriteFailed;
     }
 
     fn flushDir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
@@ -1697,9 +1746,11 @@ pub const SimSys = struct {
         const dir = self.resolve(path) orelse return error.WriteFailed;
         if (self.nodes.items[dir].kind != .directory) return error.WriteFailed;
         if (plan == .drop) {
+            self.settleHanded(.lost);
             self.settleEntries(dir, null, .lost);
             return error.WriteFailed;
         }
+        self.settleHanded(.whole);
         self.settleEntries(dir, null, .whole);
         if (self.after(plan)) return error.WriteFailed;
     }
@@ -1962,6 +2013,29 @@ fn writeFile(s: *const sys.Sys, path: [:0]const u8, bytes: []const u8, flush_it:
     defer s.close(fd);
     try s.writeAll(fd, bytes);
     if (flush_it) try s.flush(fd);
+}
+
+test "what was handed over is durable once a flush of another file passes, and lost for good when one drops it" {
+    for ([_]enum { none, passes, drops }{ .none, .passes, .drops }) |flushed| {
+        var first: SimSys = .init(testing.allocator, .{});
+        defer first.deinit();
+        const before = first.ops();
+        const a = try before.open("/a", .create_exclusive);
+        const b = try before.open("/b", .create_exclusive);
+        try before.flushDir("/");
+        try before.writeAll(a, "handed");
+        try before.handOver(a);
+        try before.writeAll(a, " and not");
+        var sim = try first.clone(testing.allocator);
+        defer sim.deinit();
+        const s = sim.ops();
+        if (flushed == .drops) sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail_dropping };
+        if (flushed != .none) s.flush(b) catch |err| try testing.expectEqual(error.WriteFailed, err);
+        if (flushed == .drops) try s.flush(b);
+        sim.crash();
+        sim.restart();
+        try testing.expectEqualStrings(if (flushed == .passes) "handed" else "", sim.contents("/a") orelse return error.TestUnexpectedResult);
+    }
 }
 
 test "a write not flushed is lost in a crash" {
