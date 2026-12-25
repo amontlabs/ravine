@@ -170,7 +170,8 @@ pub const Config = struct {
     tool_timeout_ms: u32 = 100_000,
     /// How long one under way may still take once the driver is let go.
     tool_stop_ms: u32 = 5_000,
-    /// How often a wait looks again.
+    /// How often a wait looks again. For a helper's lifeline, its boot, its end and the cut of its
+    /// lifeline it is the most: those look more often at first (`Looks`).
     poll_ms: u32 = 50,
     /// Where a line about what the driver did by itself goes: the engine's log.
     say: *const fn (line: []const u8) void = sayToLog,
@@ -193,6 +194,23 @@ pub const Config = struct {
     import_ssh_wait_ms: u32 = 120_000,
     /// How long `waitSsh` waits between failed SSH tries.
     import_ssh_retry_ms: u32 = 1_000,
+};
+
+/// The sleeps of a wait that looks at a helper again and again: each an eighth of those before it
+/// together, at least 1 ms and at most `Config.poll_ms`. What takes a helper 50 ms is seen within 7 of
+/// it, and one that takes seconds is looked at no more often than every `poll_ms`.
+const Looks = struct {
+    slept_ms: u32 = 0,
+
+    fn sleep(l: *Looks, poll_ms: u32) void {
+        sys.sleepMs(l.next(poll_ms));
+    }
+
+    fn next(l: *Looks, poll_ms: u32) u32 {
+        const ms = @min(@max(l.slept_ms / 8, 1), poll_ms);
+        l.slept_ms +|= ms;
+        return ms;
+    }
 };
 
 pub const workers_max = 8;
@@ -2655,13 +2673,14 @@ pub const HelperDriver = struct {
     /// again, as it does once the engine that held the last one ended.
     fn waitLifeline(self: *HelperDriver, id: u64, gen: u32) Stopping!bool {
         const deadline = deadlineIn(self.config.cmd_timeout_ms);
+        var looks: Looks = .{};
         while (true) {
             const held = self.lifelineOf(id, gen) orelse return false;
             if (held) return true;
             if (self.stopped()) return error.Stopping;
             if (passed(deadline) or self.leaseStale(id)) return false;
             self.askLifelineNow(id);
-            sys.sleepMs(self.config.poll_ms);
+            looks.sleep(self.config.poll_ms);
         }
     }
 
@@ -2669,6 +2688,7 @@ pub const HelperDriver = struct {
 
     fn waitBooted(self: *HelperDriver, client: *control.Client, id: u64, generation: u64, pid: *?c.pid_t) Stopping!Booted {
         const deadline = deadlineIn(self.config.start_timeout_ms);
+        var looks: Looks = .{};
         while (true) {
             if (self.stopped()) return error.Stopping;
             switch (try self.ask(client, id, .status)) {
@@ -2684,7 +2704,7 @@ pub const HelperDriver = struct {
                 }
             }
             if (passed(deadline)) return .timed_out;
-            sys.sleepMs(self.config.poll_ms);
+            looks.sleep(self.config.poll_ms);
         }
     }
 
@@ -2760,6 +2780,7 @@ pub const HelperDriver = struct {
 
     fn waitGone(self: *HelperDriver, id: u64, ms: u32) Stopping!bool {
         const deadline = deadlineIn(ms);
+        var looks: Looks = .{};
         while (true) {
             if (self.stopped()) return error.Stopping;
             switch (self.life(id)) {
@@ -2767,7 +2788,7 @@ pub const HelperDriver = struct {
                 .alive, .unknown => {},
             }
             if (passed(deadline)) return false;
-            sys.sleepMs(self.config.poll_ms);
+            looks.sleep(self.config.poll_ms);
         }
     }
 
@@ -4458,7 +4479,8 @@ pub const HelperDriver = struct {
             .done => {},
             .asked => {
                 const deadline = deadlineIn(self.config.cmd_timeout_ms);
-                while (!self.cutSettled(id) and !passed(deadline) and !self.stopped()) sys.sleepMs(self.config.poll_ms);
+                var looks: Looks = .{};
+                while (!self.cutSettled(id) and !passed(deadline) and !self.stopped()) looks.sleep(self.config.poll_ms);
             },
             .unwatched => if (self.takeUnwatchedLine(id)) |line| sys.close(line),
         }
@@ -5551,6 +5573,22 @@ test {
     _ = @import("helper_test.zig");
     _ = @import("import/import.zig");
     _ = peer;
+}
+
+test "a wait on a helper sleeps an eighth of what it waited, a millisecond at least and poll_ms at most" {
+    var looks: Looks = .{};
+    var waited: u32 = 0;
+    var n: usize = 0;
+    while (waited < 10_000) : (n += 1) {
+        const ms = looks.next(50);
+        try std.testing.expect(ms >= 1 and ms <= 50 and (ms == 1 or ms <= waited / 8));
+        if (waited > 500) try std.testing.expectEqual(@as(u32, 50), ms);
+        waited += ms;
+    }
+    // Ten seconds take few more looks than the 200 there are in them every 50 ms.
+    try std.testing.expect(n < 250);
+    var short: Looks = .{};
+    for (0..100) |_| try std.testing.expectEqual(@as(u32, 1), short.next(1));
 }
 
 test "a stop asked of a stale computer's helper starts again when another helper is watched" {
