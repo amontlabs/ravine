@@ -17,7 +17,6 @@ const helper_daemon = @import("helper_daemon");
 const ssh = @import("ssh");
 const helper_build = @import("helper_build.zig");
 const builder = @import("builder.zig");
-const nix = @import("nix.zig");
 const fixtures = @import("fixtures_test.zig");
 
 const testing = std.testing;
@@ -127,7 +126,6 @@ const Setup = struct {
     disk_len: usize = 0,
     log_buf: sys.PathBuf = undefined,
     log_len: usize = 0,
-    hash: [nix.hash_hex_len]u8 = fixtures.sha_a.*,
 
     fn init(helper_script: []const u8) !Setup {
         var s: Setup = .{ .tmp = try fixtures.TmpDir.init() };
@@ -165,10 +163,7 @@ const Setup = struct {
         return .{
             .disk_path = s.disk(),
             .script = "#!/bin/sh\necho the build script\n",
-            .script_path = s.log(),
             .allow_hosts = hosts,
-            .arch = .arm64,
-            .content_hash = &s.hash,
             .cpus = 2,
             .mem_mib = 2048,
             .log_path = s.log(),
@@ -583,7 +578,6 @@ const Sent = struct {
     data_len: usize = 0,
     log_buf: sys.PathBuf = undefined,
     log_len: usize = 0,
-    hash: [nix.hash_hex_len]u8 = fixtures.sha_a.*,
 
     const computer: u64 = 0x2a;
     const script = "#!/bin/sh\necho the build script\n";
@@ -665,10 +659,7 @@ const Sent = struct {
         return .{
             .disk_path = s.log(),
             .script = script,
-            .script_path = s.log(),
             .allow_hosts = &build_hosts,
-            .arch = .arm64,
-            .content_hash = &s.hash,
             .cpus = 2,
             .mem_mib = 2048,
             .log_path = s.log(),

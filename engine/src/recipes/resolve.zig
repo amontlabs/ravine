@@ -127,24 +127,6 @@ pub const Report = struct {
     }
 };
 
-/// Seam for resolving a recipe: `VmResolver` in production, or a stand-in in tests.
-pub const Resolver = struct {
-    ctx: *anyopaque,
-    resolve_fn: *const fn (*anyopaque, std.mem.Allocator, *const Recipe, ?*const nix.Resolved, Mode, Scope, *Report) Error!nix.OwnedResolved,
-
-    pub fn resolve(
-        self: Resolver,
-        gpa: std.mem.Allocator,
-        recipe: *const Recipe,
-        previous: ?*const nix.Resolved,
-        mode: Mode,
-        scope: Scope,
-        report: *Report,
-    ) Error!nix.OwnedResolved {
-        return self.resolve_fn(self.ctx, gpa, recipe, previous, mode, scope, report);
-    }
-};
-
 // ---------------------------------------------------------------------------------------------
 // Reading `/var/lib/ravine/recipe/resolved.json` from an ext4 disk image
 // ---------------------------------------------------------------------------------------------
@@ -829,29 +811,8 @@ pub fn resolveScriptAlloc(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Real isolated-VM resolver (`VmResolver`)
+// Resolving in a computer of its own
 // ---------------------------------------------------------------------------------------------
-
-pub const VmResolver = struct {
-    cfg: *const builder.Config,
-
-    pub fn resolver(self: *VmResolver) Resolver {
-        return .{ .ctx = self, .resolve_fn = doResolve };
-    }
-
-    fn doResolve(
-        ctx: *anyopaque,
-        gpa: std.mem.Allocator,
-        recipe: *const Recipe,
-        previous: ?*const nix.Resolved,
-        mode: Mode,
-        scope: Scope,
-        report: *Report,
-    ) Error!nix.OwnedResolved {
-        const self: *VmResolver = @ptrCast(@alignCast(ctx));
-        return resolveInVm(gpa, self.cfg, recipe, previous, mode, scope, report);
-    }
-};
 
 /// Zero-VM fast path: when `previous` already satisfies every package in `recipe` per
 /// `shouldKeepPrevious`, reconstructs and validates `nix.OwnedResolved` directly without spawning
@@ -979,7 +940,7 @@ fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u
     const base = sys.pathZ(&base_buf, "{s}", .{cfg.base_disk_path}) catch return error.IoFailed;
     if (!store.nonEmptyFile(s, base)) return error.BaseMissing;
 
-    // Make `{data}/recipes/resolve/` for transient resolve disks, logs and scripts.
+    // Make `{data}/recipes/resolve/` for transient resolve disks and logs.
     var recipes_buf: sys.PathBuf = undefined;
     const recipes_dir = sys.pathZ(&recipes_buf, "{s}/recipes", .{cfg.data_dir}) catch return error.IoFailed;
     var resolve_dir_buf: sys.PathBuf = undefined;
@@ -991,8 +952,6 @@ fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u
     const run_name = s.uniqueName(&run_name_buf, "run-") catch return error.IoFailed;
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = sys.pathZ(&disk_buf, "{s}/{s}.raw", .{ resolve_dir, run_name }) catch return error.IoFailed;
-    var script_buf: sys.PathBuf = undefined;
-    const script_path = sys.pathZ(&script_buf, "{s}/{s}.sh", .{ resolve_dir, run_name }) catch return error.IoFailed;
     var log_buf: sys.PathBuf = undefined;
     const log_path = sys.pathZ(&log_buf, "{s}/{s}.log", .{ resolve_dir, run_name }) catch return error.IoFailed;
 
@@ -1014,13 +973,6 @@ fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u
         error.WriteFailed => {},
     };
 
-    var script_name_buf: [72]u8 = undefined;
-    const script_leaf = std.fmt.bufPrint(&script_name_buf, "{s}.sh", .{run_name}) catch return error.IoFailed;
-    s.writeFileAtomic(resolve_dir, script_leaf, script) catch return error.IoFailed;
-    defer s.unlink(script_path) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
-
     try copyBaseDisk(s, base, disk_path);
     defer s.unlink(disk_path) catch |err| switch (err) {
         error.WriteFailed => {},
@@ -1029,14 +981,10 @@ fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u
         error.WriteFailed => {},
     };
 
-    const zero_hash: [nix.hash_hex_len]u8 = @splat('0');
     const launch: builder.BuildLaunch = .{
         .disk_path = disk_path,
         .script = script,
-        .script_path = script_path,
         .allow_hosts = hosts,
-        .arch = Arch.native,
-        .content_hash = &zero_hash,
         .cpus = cfg.build_cpus,
         .mem_mib = cfg.build_mem_mib,
         .log_path = log_path,
@@ -1078,9 +1026,9 @@ fn takeLock(cfg: *const builder.Config, path: [:0]const u8) Error!store.FileLock
     };
 }
 
-/// Removes the disks, scripts and logs of resolves whose process ended without removing them. The
-/// caller has the turn. What cannot be removed stays for the next, and so do the files of a
-/// resolve with no lock while one of them changed lately (`store.changedLately`).
+/// Removes the files of resolves whose process ended without removing them. The caller has the turn.
+/// What cannot be removed stays for the next, and so do the files of a resolve with no lock while
+/// one of them changed lately (`store.changedLately`).
 fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) void {
     const names = s.listDir(gpa, resolve_dir) catch return;
     defer sys.freeNames(gpa, names);

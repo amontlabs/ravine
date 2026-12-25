@@ -1122,10 +1122,9 @@ fn resolveLocal(
     var cfg = local_vm.config(data, world, &vm);
     // A recipe whose lock holds all it names is resolved with no computer.
     if (vm.noRoom() != null) cfg.runner.spawn_fn = refuseBuild;
-    var vm_resolver: resolve.VmResolver = .{ .cfg = &cfg };
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
-    const resolved = vm_resolver.resolver().resolve(world.gpa, recipe, previous, mode, scope, report) catch |err| {
+    const resolved = resolve.resolveInVm(world.gpa, &cfg, recipe, previous, mode, scope, report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .failed = .{ .recipe = .recipe_cancelled } };
         if (vm.noRoom()) |failed| return .{ .failed = failed };
         return .{ .failed = try resolveFailure(world, err, report) };

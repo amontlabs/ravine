@@ -223,9 +223,9 @@ const Seen = struct {
     hosts: [nix.build_hosts_max][]const u8 = undefined,
     host_count: usize = 0,
     script: []u8 = &.{},
-    arch: catalog.Arch = .arm64,
     cpus: u8 = 0,
     mem_mib: u32 = 0,
+    /// The hash the script names its marker for.
     hash: [nix.hash_hex_len]u8 = undefined,
     disk_bytes: u64 = 0,
     /// Whether the disk it was handed held, byte for byte, what the base system's disk does.
@@ -262,8 +262,11 @@ const FakeBuild = struct {
         _ = self.spawns.fetchAdd(1, .acq_rel);
         self.polls = 0;
         gpa.free(self.seen.script);
-        self.seen = .{ .arch = launch.arch, .cpus = launch.cpus, .mem_mib = launch.mem_mib, .hash = launch.content_hash.* };
+        self.seen = .{ .cpus = launch.cpus, .mem_mib = launch.mem_mib };
         self.seen.script = gpa.dupe(u8, launch.script) catch return error.RunnerFailed;
+        const marker = "\"$dir/built-";
+        const hash_at = (std.mem.indexOf(u8, launch.script, marker) orelse return error.RunnerFailed) + marker.len;
+        self.seen.hash = launch.script[hash_at..][0..nix.hash_hex_len].*;
         self.seen.disk_bytes = (sys.stat(launch.disk_path) catch return error.RunnerFailed).size;
         for (launch.allow_hosts) |host| {
             self.seen.hosts[self.seen.host_count] = host;
@@ -296,13 +299,14 @@ const FakeBuild = struct {
         // What the computer says as it powers off, after its script's last word.
         defer for (0..200) |_| log.appendSlice(gpa, "[  OK  ] Stopped a unit of the base system.\r\n") catch |err| std.debug.print("the build's log is cut: {t}\n", .{err});
 
-        // The script on the disk is the one the launch holds.
-        const on_disk = try fixtures.readFile(launch.script_path);
+        // The script kept beside the disk is the one the launch holds.
+        var kept_buf: sys.PathBuf = undefined;
+        const on_disk = try fixtures.readFile(try sys.pathZ(&kept_buf, "{s}/{s}", .{ std.fs.path.dirname(launch.disk_path).?, builder.script_file }));
         defer gpa.free(on_disk);
         try testing.expectEqualStrings(launch.script, on_disk);
 
         try log.appendSlice(gpa, "ravine-recipe: building the recipe\n");
-        var fetches = Fetches.of(launch.script, launch.arch);
+        var fetches = Fetches.of(launch.script);
         while (fetches.next()) |fetch| {
             if (catalog.parseHttpsUrl(fetch.url)) |parsed| {
                 if (!hostAllowed(launch.allow_hosts, parsed.host)) {
@@ -336,7 +340,7 @@ const FakeBuild = struct {
         const img = try headOf(launch.disk_path, self.base.len);
         defer gpa.free(img);
         self.seen.disk_was_base = std.mem.eql(u8, img, self.base);
-        try buildOnDisk(img, launch.content_hash, .{
+        try buildOnDisk(img, &self.seen.hash, .{
             .identity = self.mode == .keeps_identity,
             .marker = self.mode != .no_marker,
             .unclean = self.mode == .unclean,
@@ -344,7 +348,7 @@ const FakeBuild = struct {
         const fd = try sys.open(launch.disk_path, .write_existing);
         defer sys.close(fd);
         try sys.pwriteAll(fd, img, 0);
-        try log.print(gpa, "ravine-recipe: built {s}\n", .{launch.content_hash});
+        try log.print(gpa, "ravine-recipe: built {s}\n", .{&self.seen.hash});
         return true;
     }
 
@@ -365,18 +369,16 @@ const FakeBuild = struct {
     }
 };
 
-/// The fixed-output fetches the flake inside a build script names for one architecture.
+/// The fixed-output fetches the flake inside a build script names for arm64, the processor of the
+/// computer the stand-in runs.
 const Fetches = struct {
     section: []const u8,
     at: usize = 0,
 
     const Fetch = struct { url: []const u8, hash: []const u8 };
 
-    fn of(script: []const u8, arch: catalog.Arch) Fetches {
-        const head = switch (arch) {
-            .arm64 => "packages.\"aarch64-linux\".default",
-            .x86_64 => "packages.\"x86_64-linux\".default",
-        };
+    fn of(script: []const u8) Fetches {
+        const head = "packages.\"aarch64-linux\".default";
         const start = std.mem.indexOf(u8, script, head) orelse return .{ .section = "" };
         const rest = script[start + head.len ..];
         const end = std.mem.indexOf(u8, rest, "packages.\"") orelse std.mem.indexOf(u8, rest, "RAVINE_FLAKE_END") orelse rest.len;
@@ -778,7 +780,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
     try testing.expectEqualStrings(&registered.content_hash, &first.key.content_hash);
     try testing.expectEqualStrings(&registered.content_hash, &fake.seen.hash);
-    try testing.expectEqual(catalog.Arch.arm64, fake.seen.arch);
+    try testing.expectEqual(catalog.Arch.arm64, first.key.arch);
 
     // The build computer was handed a copy of the base system's disk, and the base is as it was.
     try testing.expect(fake.seen.disk_was_base);
@@ -1217,7 +1219,7 @@ test "lock-moves-only-on-update" {
 // ---------------------------------------------------------------------------------------------
 
 test "what a build computer is started with has no member for a secret" {
-    const want = [_][]const u8{ "disk_path", "script", "script_path", "allow_hosts", "arch", "content_hash", "cpus", "mem_mib", "log_path" };
+    const want = [_][]const u8{ "disk_path", "script", "allow_hosts", "cpus", "mem_mib", "log_path" };
     const names = @typeInfo(builder.BuildLaunch).@"struct".field_names;
     try testing.expectEqual(want.len, names.len);
     inline for (names, want) |name, wanted| try testing.expectEqualStrings(wanted, name);
@@ -1476,7 +1478,7 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     const x86 = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .x86_64);
     const x86_built = try builder.ensureBuilt(gpa, &cfg, x86, &fixtures.packages_only_resolved, &build);
     try testing.expect(x86_built.built);
-    try testing.expectEqual(catalog.Arch.x86_64, fake.seen.arch);
+    try testing.expectEqual(catalog.Arch.x86_64, x86_built.key.arch);
     try testing.expectEqualStrings(&key.content_hash, &x86_built.key.content_hash);
     const other = try smallPlan(report, fixtures.bare, &fixtures.bare_resolved, .arm64);
     const other_built = try builder.ensureBuilt(gpa, &cfg, other, &fixtures.bare_resolved, &build);

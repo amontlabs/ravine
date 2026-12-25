@@ -220,9 +220,8 @@ test "resolveInVm runs the stand-in resolve computer, reads resolved.json, and r
 
     const recipe = try read(recipe_update_src);
     defer gpa.destroy(recipe);
-    var vm: resolve.VmResolver = .{ .cfg = &cfg };
     var report: resolve.Report = .{};
-    var resolved = try vm.resolver().resolve(gpa, recipe, null, .add, .all, &report);
+    var resolved = try resolve.resolveInVm(gpa, &cfg, recipe, null, .add, .all, &report);
     defer resolved.deinit();
 
     try testing.expectEqual(@as(u32, 1), fake.spawns);
@@ -230,7 +229,7 @@ test "resolveInVm runs the stand-in resolve computer, reads resolved.json, and r
     try testing.expectEqualStrings("0.177.4", resolved.value.findPackage("codex").?.version);
     try testing.expectEqualStrings("0.24.2", resolved.value.findPackage("lychee").?.version);
 
-    // Transient resolve disk, script and log were cleaned up.
+    // Transient resolve disk and log were cleaned up.
     var rdir_buf: sys.PathBuf = undefined;
     const rdir = try sys.pathZ(&rdir_buf, "{s}/recipes/resolve", .{tmp.path()});
     const leftover = try sys.listDir(gpa, rdir);
@@ -292,9 +291,8 @@ test "resolveInVm reads guest resolve.log from ext4 when resolved.json is missin
 
     const recipe = try read(recipe_update_src);
     defer gpa.destroy(recipe);
-    var vm: resolve.VmResolver = .{ .cfg = &cfg };
     var report: resolve.Report = .{};
-    try testing.expectError(error.ResolveFailed, vm.resolver().resolve(gpa, recipe, null, .add, .all, &report));
+    try testing.expectError(error.ResolveFailed, resolve.resolveInVm(gpa, &cfg, recipe, null, .add, .all, &report));
     try testing.expect(failing.saw_network_stage);
     try testing.expect(failing.saw_batch_eval);
     try testing.expect(std.mem.indexOf(u8, report.logTail(), "failed at stage nix-install") != null);
