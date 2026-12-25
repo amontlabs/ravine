@@ -150,7 +150,7 @@ export class Painter {
     return this.ctx.measureText(str).width;
   }
 
-  /** Split-flap change from one string to another of the same length, character by character. */
+  /** Split-flap change from one string to another, character by character. */
   flipText(from: string, to: string, x: number, y: number, t0: number, t: number, o: { alpha: number; size?: number; from: RGB; to: RGB }) {
     if (o.alpha <= 0.004) return;
     const c = this.ctx;
@@ -160,9 +160,10 @@ export class Painter {
     c.textBaseline = 'middle';
     const adv = c.measureText('0').width;
     c.lineJoin = 'round';
-    for (let i = 0; i < from.length; i++) {
+    for (let i = 0; i < Math.max(from.length, to.length); i++) {
       const f = seg(t, t0 + i * 0.034, t0 + i * 0.034 + 0.13);
-      const ch = f < 0.5 ? from[i] : to[i];
+      const ch = (f < 0.5 ? from : to).charAt(i);
+      if (!ch) continue;
       const sy = f < 0.5 ? 1 - 2 * f : 2 * f - 1;
       c.save();
       c.translate(x + i * adv, y);
