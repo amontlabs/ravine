@@ -527,7 +527,8 @@ pub const Shared = struct {
     authority: mint.Authority,
     leaf_key: mint.KeyPair,
     server_ctx: *tls.Ctx,
-    client_ctx: *tls.Ctx,
+    /// What hosts are checked against. A connection that is not read never needs it.
+    host_side: host_trust.HostSide,
     leaves: std.ArrayList(Leaf) = .empty,
     leaves_index: std.StringHashMapUnmanaged(usize) = .empty,
     leaves_mutex: c.pthread_mutex_t = .{},
@@ -595,14 +596,18 @@ pub const Shared = struct {
 
     /// Takes `cfg`, the first policy, over. Its roots and its TLS settings are the boundary's
     /// for as long as it runs; a newer policy changes what is allowed and the secrets, not them.
+    /// With no roots in it, `host_side` awaits them.
     pub fn init(gpa: std.mem.Allocator, cfg: config.Config, record: *rec.Record, authority_seed: [32]u8) InitError!*Shared {
         const first = try Applied.create(gpa, cfg);
         errdefer first.release();
         var err: [200]u8 = undefined;
         const server_ctx = tls.stls_ctx_new(1, null, @intFromBool(first.cfg.tls13_only_inside), &err, err.len) orelse return error.TlsSetupFailed;
         errdefer tls.stls_ctx_free(server_ctx);
-        const client_ctx = host_trust.clientCtx(first.cfg.roots, &err) orelse return error.TlsSetupFailed;
-        errdefer tls.stls_ctx_free(client_ctx);
+        var host_side: host_trust.HostSide = if (first.cfg.roots.len == 0)
+            host_trust.HostSide.awaited() catch return error.TlsSetupFailed
+        else
+            .ready(host_trust.clientCtx(first.cfg.roots, &err) orelse return error.TlsSetupFailed);
+        errdefer host_side.deinit();
 
         var leaf_seed: [32]u8 = undefined;
         net.entropy(&leaf_seed);
@@ -626,7 +631,7 @@ pub const Shared = struct {
             .authority = authority,
             .leaf_key = leaf_key,
             .server_ctx = server_ctx,
-            .client_ctx = client_ctx,
+            .host_side = host_side,
         };
         self.policies.registry.initInPlace(&first.cfg);
         errdefer self.policies.registry.deinit();
@@ -1715,13 +1720,22 @@ const Connection = struct {
             return "policy-narrowed";
         }
         const conn = self.startHostTls() catch {
+            const why = self.whyNoHostTls();
             self.noteHostHandshake();
             self.endUpstream(false);
-            return "host-handshake-failed";
+            return why;
         };
         self.unreached = false;
         self.noteEnded(conn);
         return null;
+    }
+
+    /// Why `startHostTls` failed. A handshake that began failed, which `noteHostHandshake` records in
+    /// full; before one, the policy cut the connection, or there was nothing to check the host
+    /// against.
+    fn whyNoHostTls(self: *const Connection) []const u8 {
+        if (self.upstream.conn != null) return "host-handshake-failed";
+        return if (self.entry.isCut()) "policy-narrowed" else "tls-setup-failed";
     }
 
     /// Records why the host's TLS handshake failed.
@@ -1785,11 +1799,13 @@ const Connection = struct {
     /// Shakes hands with the host as the one the hello names, its certificate checked for that
     /// name. HTTP/1.1 is the one protocol offered: the one the boundary reads.
     fn startHostTls(self: *Connection) (net.Error || error{NotSetUp})!*tls.Conn {
+        // A policy that cuts the connection meanwhile shuts its host's socket, which ends the wait.
+        const ctx = try self.shared.host_side.get(self.shared.timeouts.handshake_ms, self.cancel, self.upstream.fd);
         var host_z: [255:0]u8 = undefined;
         @memcpy(host_z[0..self.host.len], self.host);
         host_z[self.host.len] = 0;
         const alpn_wire = "\x08http/1.1";
-        const conn = tls.stls_client_new(self.shared.client_ctx, self.upstream.fd, &host_z, alpn_wire.ptr, alpn_wire.len) orelse return error.NotSetUp;
+        const conn = tls.stls_client_new(ctx, self.upstream.fd, &host_z, alpn_wire.ptr, alpn_wire.len) orelse return error.NotSetUp;
         self.upstream.conn = conn;
         try self.upstream.handshake(self.shared.timeouts.handshake_ms);
         return conn;
@@ -1988,7 +2004,10 @@ const Connection = struct {
         const up_conn: ?*tls.Conn = if (self.unreached) null else self.startHostTls() catch {
             if (self.upstream.conn == null) {
                 self.endUpstream(false);
-                self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
+                if (self.entry.isCut())
+                    self.refuse("policy-narrowed", clienthello.alert_access_denied, hello)
+                else
+                    self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
                 return;
             }
             self.noteHostHandshake();
@@ -5351,7 +5370,7 @@ pub const Harness = struct {
             .authority = undefined,
             .leaf_key = undefined,
             .server_ctx = undefined,
-            .client_ctx = undefined,
+            .host_side = .{},
             .decoders = decoders,
         };
         try h.shared.startHolds();
@@ -7568,7 +7587,7 @@ const TlsRig = struct {
         const cert = h.shared.authority.cert;
         if (tls.stls_ctx_set_server_creds(server_ctx, cert.ptr, cert.len, key.ptr, key.len) == 0) return error.TlsSetupFailed;
         h.shared.server_ctx = server_ctx;
-        h.shared.client_ctx = client_ctx;
+        h.shared.host_side = .ready(client_ctx);
         return .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .shared = h.shared };
     }
 
@@ -7697,6 +7716,76 @@ fn whyIn(lines: []const u8, comptime kind: []const u8) []const u8 {
         return line[at .. std.mem.findScalarPos(u8, line, at, '"') orelse line.len];
     }
     return "";
+}
+
+test "a connection that is read waits for what its host is checked against, unless it is cut, and never goes on without" {
+    const get = "GET /v1/models HTTP/1.1\r\nHost: new.example\r\n\r\n";
+    const Program = struct {
+        r: *ReadRig,
+        buf: [4096]u8 = undefined,
+        reply: []const u8 = "",
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(p: *@This()) void {
+            defer p.done.store(true, .release);
+            var s = p.r.tls.program(p.r.path, p.r.host.port) catch return;
+            defer s.end(false);
+            s.writeAll(get, 3000) catch return;
+            p.reply = replyOf(&s, &p.buf) catch "";
+        }
+    };
+    // Its host is reached at once, or once you let a request go.
+    for ([_][]const u8{ ",\"allow\":[\"new.example\"]" ++ read_new, read_new }, [_]bool{ false, true }) |more, asks| for ([_]enum { given, none, cut }{ .given, .none, .cut }) |how| {
+        errdefer std.debug.print("{t}, asks: {}\n", .{ how, asks });
+        var r: ReadRig = undefined;
+        try r.start(more, true);
+        defer r.stop();
+        r.h.shared.host_side = try .awaited();
+        defer {
+            // The rig frees the context.
+            r.h.shared.host_side.ctx.store(null, .release);
+            r.h.shared.host_side.deinit();
+        }
+        var p: Program = .{ .r = &r };
+        const t = try std.Thread.spawn(.{}, Program.run, .{&p});
+        var key: ?hold.Key = null;
+        {
+            defer t.join();
+            // Whatever fails below, nothing waits for ever.
+            var given = false;
+            defer if (!given) r.h.shared.host_side.give(null);
+            if (asks) {
+                try waitParked(r.h, 1);
+                key = try r.give(1, .once);
+            }
+            const deadline = net.deadlineIn(3000);
+            while (r.reached() == 0) {
+                _ = try net.leftMs(deadline);
+                pauseMs(1);
+            }
+            pauseMs(50);
+            try testing.expect(!p.done.load(.acquire));
+            switch (how) {
+                .given, .none => {
+                    given = true;
+                    r.h.shared.host_side.give(if (how == .given) r.tls.client_ctx else null);
+                },
+                // Taken once every connection it cuts ended, long before a wait for the host does.
+                .cut => try r.h.apply("{\"computer\":\"c1\",\"epoch\":2,\"rule_version\":2,\"mode\":\"closed\",\"roots\":\"r\"}", 3000),
+            }
+        }
+        if (how == .given) {
+            try testing.expect(std.mem.endsWith(u8, p.reply, "\r\n\r\nok"));
+            continue;
+        }
+        try testing.expect(std.mem.find(u8, p.reply, "200 OK") == null);
+        try waitNoneLive(r.h);
+        const why = if (how == .none) "tls-setup-failed" else "policy-narrowed";
+        const lines = try r.h.lines();
+        try testing.expectEqualStrings(why, if (asks) whyIn(lines, "host-not-reached") else whyIn(lines, "connection"));
+        // Your yes is there for the next try, unless the network was closed, which uses it up.
+        if (key) |k| try testing.expectEqual(how == .cut, r.h.shared.holds.spentYes(k, 1));
+    };
 }
 
 test "a yes given after a restart is spent by the list, also when Ravine reads the host" {
@@ -9070,7 +9159,15 @@ fn handOffAndHold(path: []const u8, dst: net.Address, name: []const u8) !net.Fd 
 }
 
 test "stopping the listener cuts a connection waiting on its host's TLS handshake, at once" {
-    // A host that takes the connection and never answers: the boundary waits in its handshake.
+    // A host that takes the connection and never answers: the boundary waits in its handshake, or
+    // for what it checks the host against.
+    for ([_]bool{ true, false }) |has_roots| {
+        errdefer std.debug.print("has its roots: {}\n", .{has_roots});
+        try stopWhileInHandshake(has_roots);
+    }
+}
+
+fn stopWhileInHandshake(has_roots: bool) !void {
     const silent = try net.listenTcp(net.Address.loopback(0));
     defer net.close(silent);
     const roots = testRoots() orelse return error.TestUnexpectedResult;
@@ -9080,8 +9177,8 @@ test "stopping the listener cuts a connection waiting on its host's TLS handshak
     defer h.destroy();
     h.shared.dial = .{ .test_unchecked = true };
     var err: [200]u8 = undefined;
-    h.shared.client_ctx = tls.stls_ctx_new(0, roots.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult;
-    defer tls.stls_ctx_free(h.shared.client_ctx);
+    h.shared.host_side = if (has_roots) .ready(tls.stls_ctx_new(0, roots.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult) else try .awaited();
+    defer h.shared.host_side.deinit();
     var path_buf: [128]u8 = undefined;
     const path = try testSocketPath(&path_buf, "tls");
     var l: HandoffListener = undefined;
@@ -9562,7 +9659,7 @@ test "B19: a computer's authority lasts ten years from its start, and a host's c
     const shared = try Shared.init(testing.allocator, cfg, &record, @splat(7));
     defer {
         tls.stls_ctx_free(shared.server_ctx);
-        tls.stls_ctx_free(shared.client_ctx);
+        shared.host_side.deinit();
         shared.authority.deinit(testing.allocator);
         shared.policies.deinit();
         testing.allocator.destroy(shared);

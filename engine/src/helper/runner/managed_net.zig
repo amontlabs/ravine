@@ -112,6 +112,7 @@ pub const StartError = error{ OutOfMemory, BadPath, RecordFailed, BoundaryFailed
 pub const Net = struct {
     gpa: std.mem.Allocator,
     computer_text: [16]u8,
+    /// The file of the roots hosts are checked against; empty when `trustBy` brings them.
     roots: []const u8,
     record: boundary.record.Record = undefined,
     record_open: bool = false,
@@ -258,6 +259,13 @@ pub const Net = struct {
         });
         const sup = &(n.supervisor orelse return error.GvproxyFailed);
         _ = sup.start(applied, leased) catch return error.GvproxyFailed;
+    }
+
+    /// Gives a boundary started with no roots what it checks hosts against, once, and hands `ctx` over
+    /// to it. With null, no host whose traffic is read is reached.
+    pub fn trustBy(n: *Net, ctx: ?*boundary.tls.Ctx) void {
+        const shared = n.shared orelse return if (ctx) |unused| boundary.tls.stls_ctx_free(unused);
+        shared.host_side.give(ctx);
     }
 
     /// Opens gvproxy's log at `path`. One that cannot be opened keeps no computer from its network:
@@ -634,7 +642,7 @@ pub fn pemOf(gpa: std.mem.Allocator, der: []const u8) error{OutOfMemory}![]u8 {
 }
 
 /// Frees what `relay.Shared.init` made, once no connection is served: the policies, the
-/// authority, every certificate made for a host, and the two TLS contexts.
+/// authority, every certificate made for a host, and the TLS contexts of both sides.
 fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.policies.deinit();
     s.authority.deinit(gpa);
@@ -642,7 +650,7 @@ fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.deinitHolds();
     std.crypto.secureZero(u8, std.mem.asBytes(&s.leaf_key));
     boundary.tls.stls_ctx_free(s.server_ctx);
-    boundary.tls.stls_ctx_free(s.client_ctx);
+    s.host_side.deinit();
     gpa.destroy(s);
 }
 

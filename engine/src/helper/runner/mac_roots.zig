@@ -229,9 +229,10 @@ pub const Load = struct {
         l.free();
     }
 
-    /// The roots, or why there are none, within `timeout_ms`. Once, and `l` is gone after.
-    pub fn take(l: *Load, timeout_ms: u32) Error![]u8 {
-        const until = (sys.tryAwakeNs() catch 0) + @as(u64, timeout_ms) * std.time.ns_per_ms;
+    /// The roots, or why there are none, within `timeout_ms`; once `stop` is readable, the time is up
+    /// too, -1 for none. Once, and `l` is gone after.
+    pub fn take(l: *Load, timeout_ms: u32, stop: sys.Fd) Error![]u8 {
+        var until = (sys.tryAwakeNs() catch 0) + @as(u64, timeout_ms) * std.time.ns_per_ms;
         while (true) {
             {
                 l.mutex.lock();
@@ -249,7 +250,12 @@ pub const Load = struct {
                 l.mutex.unlock();
             }
             const now = sys.tryAwakeNs() catch until;
-            _ = io.socket.pollReadable(l.wake.read_fd, @intCast((until -| now) / std.time.ns_per_ms + 1)) catch sys.sleepMs(1);
+            var fds = [_]io.socket.PollFd{
+                .{ .fd = l.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+                .{ .fd = stop, .events = io.socket.poll_in, .revents = 0 },
+            };
+            _ = io.socket.pollMany(&fds, @intCast((until -| now) / std.time.ns_per_ms + 1)) catch sys.sleepMs(1);
+            if (fds[1].revents != 0) until = 0;
         }
     }
 
@@ -357,11 +363,17 @@ test "roots that come too late are dropped, and a failure to read them is said" 
     // The thread frees what it holds after nobody waits: not with the test's own allocator, which
     // would look for leaks before that.
     const gpa = std.heap.c_allocator;
-    try testing.expectError(error.TimedOut, (try Load.begin(gpa, Slow.late)).take(20));
+    try testing.expectError(error.TimedOut, (try Load.begin(gpa, Slow.late)).take(20, -1));
+    var stop = try sys.Wake.init();
+    defer stop.deinit();
+    stop.signal();
+    const asked = try sys.tryAwakeNs();
+    try testing.expectError(error.TimedOut, (try Load.begin(gpa, Slow.late)).take(60_000, stop.read_fd));
+    try testing.expect(try sys.tryAwakeNs() - asked < 30 * std.time.ns_per_s);
     Slow.gate.store(true, .release);
     while (!Slow.left.load(.acquire)) sys.sleepMs(1);
-    try testing.expectError(error.Unavailable, (try Load.begin(gpa, Slow.refused)).take(5000));
-    const got = try (try Load.begin(gpa, Slow.there)).take(5000);
+    try testing.expectError(error.Unavailable, (try Load.begin(gpa, Slow.refused)).take(5000, -1));
+    const got = try (try Load.begin(gpa, Slow.there)).take(5000, -1);
     defer gpa.free(got);
     try testing.expectEqualStrings("roots", got);
 }

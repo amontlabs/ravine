@@ -4814,7 +4814,7 @@ const TestRoot = struct {
         for (fds) |fd| try io.socket.setNonBlocking(fd);
         const server = tls.stls_server_new(server_ctx, fds[0], leaf.ptr, leaf.len, null) orelse return error.TestUnexpectedResult;
         defer tls.stls_free(server);
-        const client_side = tls.stls_client_new(shared.client_ctx, fds[1], host.ptr, "", 0) orelse return error.TestUnexpectedResult;
+        const client_side = tls.stls_client_new(try shared.host_side.get(10_000, -1, -1), fds[1], host.ptr, "", 0) orelse return error.TestUnexpectedResult;
         defer tls.stls_free(client_side);
         for (0..64) |_| {
             const a = tls.stls_handshake(client_side);
@@ -4878,6 +4878,15 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
     const cut = std.mem.lastIndexOf(u8, good, "-----END CERTIFICATE-----") orelse return error.TestUnexpectedResult;
     const broken = try std.mem.concat(gpa, u8, &.{ good, good[0 .. cut - 200], "\n-----END CERTIFICATE-----\n" });
     defer gpa.free(broken);
+    const elsewhere = try daemon.lock.TestDir.make();
+    defer elsewhere.remove();
+    var ob: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&ob, "{s}/file.pem", .{elsewhere.path()});
+    {
+        const text = try @import("boundary").mint.pem(gpa, "CERTIFICATE", stranger.cert);
+        defer gpa.free(text);
+        try sys.writeFileAtomic(elsewhere.path(), "file.pem", text);
+    }
     for ([_]?[]const u8{ null, "not a list", broken }, 3..) |left, generation| {
         try sys.unlink(list);
         if (left) |text| {
@@ -4887,12 +4896,13 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
         try w.setLease(generation, try limited(1, &.{"example.com"}));
         var run: Running = undefined;
         var opts = options(&w, generation);
+        opts.roots = file;
         opts.shipped_roots = TestRoot.refused;
         opts.say = TestRoot.say;
         TestRoot.said_len = 0;
         try run.startWith(&w, opts);
         defer run.end();
-        try testing.expectEqualStrings(opts.roots, run.r.net.roots);
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &stranger, "example.com", "example.com"));
         try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &root, "example.com", "example.com")).?);
         const said = TestRoot.said_buf[0..TestRoot.said_len];
         try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
@@ -4926,6 +4936,52 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
             try testing.expect(std.mem.indexOf(u8, said, "NotAList") != null);
         }
         try run.stop();
+    }
+}
+
+test "a start waits for no roots of macOS and neither does a stop, and a host waits to be checked against them" {
+    const Late = struct {
+        var gate: std.atomic.Value(bool) = .init(false);
+        fn read(allocator: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+            while (!gate.load(.acquire)) sys.sleepMs(1);
+            return TestRoot.shipped(allocator);
+        }
+    };
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var root = try TestRoot.make(gpa, 0x31);
+    defer root.deinit(gpa);
+    var stranger = try TestRoot.make(gpa, 0x32);
+    defer stranger.deinit(gpa);
+    const fake = fakeOf(0);
+    for ([_]bool{ true, false }, 1..) |come, generation| {
+        fake.reset();
+        Late.gate.store(false, .release);
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var lib = krun.Lib.fromTable(fake_tables[0]);
+        defer lib.close() catch |err| std.debug.print("libkrun's stand-in stays open: {t}\n", .{err});
+        var opts = options(&w, generation);
+        opts.shipped_roots = Late.read;
+        opts.shipped_roots_wait_ms = 120_000;
+        // What reads the roots frees what it holds after the stop: not with the test's own allocator,
+        // which would look for leaks before that.
+        const r = try managed.Runner.create(std.heap.c_allocator, &lib, opts);
+        var there = true;
+        defer if (there) r.deinit();
+        try testing.expectEqual(managed.Claimed.boot, try r.claim());
+        try r.start();
+        const shared = r.net.shared orelse return error.TestUnexpectedResult;
+        try testing.expectError(error.TimedOut, shared.host_side.get(20, -1, -1));
+        if (come) {
+            Late.gate.store(true, .release);
+            try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(r, &root, "example.com", "example.com"));
+            try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(r, &stranger, "example.com", "example.com")).?);
+        }
+        const asked = try sys.tryAwakeNs();
+        there = false;
+        r.deinit();
+        try testing.expect(try sys.tryAwakeNs() - asked < 60 * std.time.ns_per_s);
+        Late.gate.store(true, .release);
     }
 }
 
