@@ -1,16 +1,12 @@
 import data from 'virtual:workshop-data';
 import { mountChrome } from '../chrome';
 import { installNavigation } from '../nav';
-import { chunk } from './chunks';
 import { createWorkshopRoute } from './route';
 import './workshop.css';
 
 (window as Window & { __workshopData?: unknown }).__workshopData = data;
 
-// Keep __WORKSHOP_BUILD__ and the lazy notes import directly in the entry chunk so every build
-// stamps its id and notes chunk reference into dist/workshop/index.html's primary module script.
-const build = __WORKSHOP_BUILD__;
-const loadNotes = chunk(() => import('virtual:workshop-notes').then((module) => module.default), build);
+const loadNotes = () => import('virtual:workshop-notes').then((module) => module.default);
 
 function mount() {
   const rootEl = document.getElementById('workshop-root');

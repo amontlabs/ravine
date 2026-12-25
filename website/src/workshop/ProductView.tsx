@@ -622,7 +622,7 @@ function RowPanel({
           <div className="ws-notes-scroll" tabIndex={0} role="region" aria-label="Internal design notes">
             {notes.notes === undefined || notes.notes === 'loading' ? (
               <p className="ws-hint">Loading notes…</p>
-            ) : notes.notes === 'error' || notes.notes === 'changed' ? (
+            ) : notes.notes === 'error' ? (
               <p className="ws-hint">Notes could not load. Reload the page to try again.</p>
             ) : noteText ? (
               <Markdown text={noteText} />

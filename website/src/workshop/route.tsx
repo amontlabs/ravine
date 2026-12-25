@@ -8,7 +8,6 @@ import data from 'virtual:workshop-data';
 import { ensureSymbols, type RouteController, type RouteMetadata } from '../nav';
 import { App } from './App';
 import { Boundary } from './Boundary';
-import { chunk } from './chunks';
 import type { BuildData, Notes } from './plan';
 import { takeOver } from './takeover';
 import './workshop.css';
@@ -70,7 +69,7 @@ export function createWorkshopRoute(options: WorkshopRouteOptions): RouteControl
 /** Lazy route entry used when starting on / and navigating to /workshop. */
 export function loadWorkshopRoute(): RouteController {
   (window as Window & { __workshopData?: unknown }).__workshopData = data;
-  const loadNotes = chunk(() => import('virtual:workshop-notes').then((module) => module.default), __WORKSHOP_BUILD__);
+  const loadNotes = () => import('virtual:workshop-notes').then((module) => module.default);
   const main = document.createElement('main');
   main.id = 'main';
   main.className = 'workshop';

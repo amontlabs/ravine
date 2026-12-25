@@ -39,7 +39,7 @@ npm --prefix website run typecheck
 npm --prefix website test
 ```
 
-`npm test` runs the Node test suites in `scripts/*.test.mjs` (theme, films, the tools typecheck, the Workshop's prerender and build id, and `prepare-vercel`) followed by the Vitest suites in `src/`.
+`npm test` runs the Node test suites in `scripts/*.test.mjs` (theme, films, the tools typecheck, the Workshop's prerender, and `prepare-vercel`) followed by the Vitest suites in `src/`.
 
 ## The Workshop page
 
