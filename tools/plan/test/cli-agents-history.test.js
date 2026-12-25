@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { copyFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanup, git, run, temp } from './helpers.js';
 import { clean, head, readJson, withRepo, writeJson } from './cli-helpers.js';
@@ -33,6 +33,29 @@ test('--by agents refuses an entry the owner ever ruled on, even after its verdi
     git(root, 'reset', '-q', '--hard', before);
     assert.equal((await run(root, ['take', 'linux-vm-engine'])).code, 0);
     assert.equal((await run(root, ['check'])).code, 0);
+  });
+});
+
+test('--by agents refuses an entry the owner ruled on when another entry\'s file once held the same bytes', async () => {
+  await withRepo(async (root) => {
+    const name = 'engine/decisions/linux-vm-engine.json';
+    const copy = join(root, 'plan', 'engine/decisions/started-from-a-copy.json');
+    assert.equal((await run(root, ['take', 'linux-vm-engine'])).code, 0);
+    copyFileSync(join(root, 'plan', name), copy);
+    git(root, 'add', copy);
+    git(root, 'commit', '-q', '-m', 'Start a decision from a copy');
+    git(root, 'rm', '-q', copy);
+    git(root, 'commit', '-q', '-m', 'Drop the copy');
+    const { verdict: _verdict, ...bare } = readJson(root, name);
+    writeJson(root, name, bare);
+    git(root, 'commit', '-q', '-am', 'Clear the verdict');
+    // All of it is merged, so only the owner's ruling itself stands in the way.
+    git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const before = head(root);
+    const refused = await run(root, ['take', 'linux-vm-engine', '--by', 'agents']);
+    assert.equal(refused.code, 1, refused.out);
+    assert.match(refused.err, /linux-vm-engine was ruled on by the owner/);
+    assert.equal(head(root), before);
   });
 });
 
