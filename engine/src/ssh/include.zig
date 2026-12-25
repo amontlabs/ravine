@@ -373,24 +373,57 @@ fn takesPlaceOf(item: []const u8, name: []const u8) bool {
     return globMatch(item, name);
 }
 
-/// The words of a settings line, split at spaces, tabs and `=`, with the quotes taken off, up to
-/// its comment: a `#` after a space or a tab, where a word would start.
+/// The words of a settings line as ssh reads them, up to its comment: a `#` where a word would start.
+/// The quotes of either kind around a word, or around a part of it, are taken off, and so is a
+/// backslash before a quote or another backslash, or before a space outside quotes; any other stays.
 const LineWords = struct {
     rest: []const u8,
+    /// Holds a word that something was taken off, until the next one is read. A longer one is cut.
+    buf: *Buf,
+
+    const Buf = [64 * 1024]u8;
+
+    /// The words after the keyword of the line `raw` when that is `keyword`, else null.
+    fn after(keyword: []const u8, raw: []const u8, buf: *Buf) ?LineWords {
+        var line: LineWords = .{ .rest = std.mem.trim(u8, raw, " \t\r"), .buf = buf };
+        if (!std.ascii.eqlIgnoreCase(line.word(" \t=") orelse return null, keyword)) return null;
+        // One `=` may stand between the two.
+        line.rest = std.mem.trimStart(u8, line.rest, " \t");
+        if (std.mem.startsWith(u8, line.rest, "=")) line.rest = line.rest[1..];
+        return line;
+    }
 
     fn next(self: *LineWords) ?[]const u8 {
-        const trimmed = std.mem.trimStart(u8, self.rest, " \t=");
-        if (trimmed.len == 0) return null;
-        const passed = self.rest[0 .. self.rest.len - trimmed.len];
-        if (trimmed[0] == '#' and passed.len > 0 and passed[passed.len - 1] != '=') return null;
-        if (trimmed[0] == '"') {
-            const close = std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse trimmed.len;
-            self.rest = if (close < trimmed.len) trimmed[close + 1 ..] else "";
-            return trimmed[1..close];
+        return self.word(" \t");
+    }
+
+    /// The next word, up to any of `ends` outside quotes.
+    fn word(self: *LineWords, ends: []const u8) ?[]const u8 {
+        const rest = std.mem.trimStart(u8, self.rest, " \t");
+        if (rest.len == 0 or rest[0] == '#') return null;
+        var quote: ?u8 = null;
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (quote != null and rest[i] == quote.?) {
+                quote = null;
+                continue;
+            }
+            if (quote == null and std.mem.indexOfScalar(u8, ends, rest[i]) != null) break;
+            if (quote == null and (rest[i] == '"' or rest[i] == '\'')) {
+                quote = rest[i];
+                continue;
+            }
+            if (rest[i] == '\\' and i + 1 < rest.len) switch (rest[i + 1]) {
+                '"', '\'', '\\' => i += 1,
+                ' ' => i += @intFromBool(quote == null),
+                else => {},
+            };
+            if (len < self.buf.len) self.buf[len] = rest[i];
+            len += 1;
         }
-        const end = std.mem.indexOfAny(u8, trimmed, " \t=") orelse trimmed.len;
-        self.rest = trimmed[end..];
-        return trimmed[0..end];
+        self.rest = rest[i..];
+        return if (len == i) rest[0..i] else self.buf[0..@min(len, self.buf.len)];
     }
 };
 
@@ -426,19 +459,22 @@ fn listTakesPlaceOfAny(patterns: anytype, aliases: []const []const u8) ?usize {
     }
 }
 
-/// Earliest index in `aliases` that the single settings line `raw` takes the place of, or null.
-fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8) ?usize {
-    const line = std.mem.trim(u8, raw, " \t\r");
-    if (line.len == 0 or line[0] == '#') return null;
-    var it: LineWords = .{ .rest = line };
-    const keyword = it.next() orelse return null;
-    if (std.ascii.eqlIgnoreCase(keyword, "host")) return listTakesPlaceOfAny(it, aliases);
-    if (!std.ascii.eqlIgnoreCase(keyword, "match")) return null;
+/// Earliest index in `aliases` that the single settings line `raw` takes the place of, or null. Its
+/// words are read with `buf`.
+fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8, buf: *LineWords.Buf) ?usize {
+    if (LineWords.after("host", raw, buf)) |patterns| return listTakesPlaceOfAny(patterns, aliases);
+    var words = LineWords.after("match", raw, buf) orelse return null;
     var best: ?usize = null;
-    while (it.next()) |criterion| {
-        if (!criterionTakesArgument(criterion)) continue;
-        const argument = it.next() orelse return best;
-        const is_host = std.ascii.eqlIgnoreCase(criterion, "host") or std.ascii.eqlIgnoreCase(criterion, "originalhost");
+    while (words.next()) |word| {
+        if (!criterionTakesArgument(word)) continue;
+        const end = std.mem.indexOfScalar(u8, word, '=') orelse word.len;
+        const is_host = std.ascii.eqlIgnoreCase(word[0..end], "host") or std.ascii.eqlIgnoreCase(word[0..end], "originalhost");
+        // Its argument follows a `=`, or is the next word, before which an older ssh takes a `=` too.
+        var argument = word[@min(end + 1, word.len)..];
+        if (argument.len == 0) {
+            words.rest = std.mem.trimStart(u8, words.rest, " \t=");
+            argument = words.next() orelse return best;
+        }
         if (!is_host) continue;
         if (listTakesPlaceOfAny(std.mem.splitScalar(u8, argument, ','), aliases[0 .. best orelse aliases.len])) |idx| best = idx;
     }
@@ -451,10 +487,11 @@ fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8) ?usize {
 pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
     if (aliases.len == 0) return null;
     var best: ?usize = null;
+    var buf: LineWords.Buf = undefined;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const limit = best orelse aliases.len;
-        if (lineTakesPlaceOfAny(raw, aliases[0..limit])) |idx| {
+        if (lineTakesPlaceOfAny(raw, aliases[0..limit], &buf)) |idx| {
             best = idx;
             if (idx == 0) return 0;
         }
@@ -520,6 +557,7 @@ const Reserved = struct {
     taken: []bool,
     /// The files read, each once: two that include each other have an end.
     seen: std.ArrayList([]const u8) = .empty,
+    buf: LineWords.Buf = undefined,
 
     fn read(gpa: std.mem.Allocator, dir: []const u8, text: []const u8, aliases: []const []const u8, taken: []bool) error{OutOfMemory}!void {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -539,13 +577,11 @@ const Reserved = struct {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw| {
             for (self.aliases, self.taken) |alias, *one| {
-                if (!one.* and lineTakesPlaceOfAny(raw, &.{alias}) != null) one.* = true;
+                if (!one.* and lineTakesPlaceOfAny(raw, &.{alias}, &self.buf) != null) one.* = true;
             }
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len == 0 or line[0] == '#') continue;
-            var it: LineWords = .{ .rest = line };
-            if (!std.ascii.eqlIgnoreCase(it.next() orelse continue, "include")) continue;
-            while (it.next()) |pattern| try self.follow(pattern);
+            var words = LineWords.after("include", raw, &self.buf) orelse continue;
+            // The files it names are read with the same buffer.
+            while (words.next()) |pattern| try self.follow(try self.arena.dupe(u8, pattern));
         }
     }
 
@@ -754,18 +790,15 @@ fn splitConfigPath(dir_buf: *sys.PathBuf, user_ssh_config: [:0]const u8) Error!s
 }
 
 /// Appends every non-wildcard, non-negated alias from `Host` lines in a managed Ravine SSH
-/// config file (`{data}/ssh/config` or `{data}/ssh/remote.conf`) to `out`. Slices point into
-/// `managed_text`, which must outlive `out`.
+/// config file (`{data}/ssh/config` or `{data}/ssh/remote.conf`) to `out`: Ravine writes those lines
+/// with no quotes and no comment. Slices point into `managed_text`, which must outlive `out`.
 fn collectManagedAliases(gpa: std.mem.Allocator, out: *std.ArrayList([]const u8), managed_text: []const u8) error{OutOfMemory}!void {
     var lines = std.mem.splitScalar(u8, managed_text, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var it: LineWords = .{ .rest = line };
-        const keyword = it.next() orelse continue;
-        if (!std.ascii.eqlIgnoreCase(keyword, "host")) continue;
-        while (it.next()) |item| {
-            if (item.len == 0 or item[0] == '!' or std.mem.eql(u8, item, "*")) continue;
+        var words = std.mem.tokenizeAny(u8, raw, " \t\r");
+        if (!std.ascii.eqlIgnoreCase(words.next() orelse continue, "host")) continue;
+        while (words.next()) |item| {
+            if (item[0] == '!' or std.mem.eql(u8, item, "*")) continue;
             try out.append(gpa, item);
         }
     }
@@ -971,6 +1004,18 @@ test "a Host or Match line takes the place of a computer exactly when ssh applie
         "Match host *.devbox # !api.devbox",
         "Match originalhost web.devbox # host api.devbox",
         "Match host *.devbox,!api.devbox",
+        // Quotes of either kind come off a word or a part of it, and an escape keeps a space in one.
+        "Host 'api.devbox'",
+        "Host api\".dev\"box",
+        "Host \"api\".devbox",
+        "Host web\\ x api.devbox",
+        "Host 'a #b' api.devbox",
+        "Host \\'api.devbox",
+        "Host api\\.devbox",
+        "Match host=\"web.devbox,api.devbox\"",
+        // A `=` parts the keyword from its words, and no name from another.
+        "Host = api.devbox",
+        "Host a=api.devbox",
     }) |line| {
         var text_buf: [256]u8 = undefined;
         const text = try std.fmt.bufPrint(&text_buf, "{s}\n  User applied\n", .{line});
@@ -1185,6 +1230,9 @@ test "a Host line of the user's settings that names a computer is a collision" {
         .{ .text = "Match host prod\n", .at = 0 },
         .{ .text = "Match originalhost a,try-bun\n", .at = 1 },
         .{ .text = "Match host=main\n", .at = 2 },
+        .{ .text = "Match host = main\n", .at = 2 },
+        .{ .text = "Match host 'main'\n", .at = 2 },
+        .{ .text = "Match exec test=1 host main\n", .at = 2 },
         .{ .text = "Host * !prod\nHost m*n\n", .at = 2 },
     };
     for (hits) |h| {
@@ -1228,6 +1276,8 @@ test "a host named in a file the settings include is taken exactly when ssh appl
     const aliases = [_][]const u8{ "prod", "nas", "secret", "kept", "spaced", "try-bun" };
     var spaced_buf: [sys.path_max + 64]u8 = undefined;
     var many_buf: [sys.path_max + 64]u8 = undefined;
+    var single_buf: [sys.path_max + 64]u8 = undefined;
+    var escaped_buf: [sys.path_max + 64]u8 = undefined;
     for ([_][]const u8{
         "Include config.d/work",
         "Include config.d/*",
@@ -1241,6 +1291,8 @@ test "a host named in a file the settings include is taken exactly when ssh appl
         "Host other\n  Include config.d/deep/*",
         try std.fmt.bufPrint(&spaced_buf, "Include \"{s}/elsewhere/ssh/spaced name\"", .{td.path()}),
         try std.fmt.bufPrint(&many_buf, "Include {s}/elsewhere/*/spaced* config.d/w* # config.d/home.conf", .{td.path()}),
+        try std.fmt.bufPrint(&single_buf, "Include '{s}/elsewhere/ssh/spaced name'", .{td.path()}),
+        try std.fmt.bufPrint(&escaped_buf, "Include {s}/elsewhere/ssh/spaced\\ n?me", .{td.path()}),
         "# Include config.d/work",
     }) |line| {
         errdefer std.debug.print("settings: {s}\n", .{line});
@@ -1253,7 +1305,8 @@ test "a host named in a file the settings include is taken exactly when ssh appl
             var body_buf: [2 * sys.path_max]u8 = undefined;
             const applied = applied: {
                 var out: [16384]u8 = undefined;
-                const text = try inHome(&body_buf, td.path(), line);
+                // The paths written with a quote or an escape are whole already.
+                const text = if (std.mem.indexOfAny(u8, line, "'\\") != null) line else try inHome(&body_buf, td.path(), line);
                 try testdir.writeFile(td.path(), "asked", text);
                 var asked_buf: sys.PathBuf = undefined;
                 const asked = try sys.pathZ(&asked_buf, "{s}/asked", .{td.path()});
