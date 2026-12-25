@@ -889,6 +889,11 @@ test "the range gvproxy hands over is the one Ravine's resolver gives placeholde
     try testing.expectEqual(@as(u64, p.size), @as(u64, 1) << (32 - bits));
 }
 
+test "the resolver has a place for both lookups of every query the network stack lets wait" {
+    // For each A or AAAA query the network stack asks for both kinds of address.
+    try testing.expect(boundary.dns.Server.udp_max >= 2 * gvproxy.Budget.forComputers(1).max_dns_lookups);
+}
+
 test "a policy's rules and its asking on unlisted hosts reach the boundary, at the engine's rule version" {
     var p: lease.Policy = .{ .epoch = 7, .mode = .limited, .ask_unlisted = true };
     try p.hosts.add("api.example.com");
