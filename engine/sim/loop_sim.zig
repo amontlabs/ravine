@@ -3580,12 +3580,14 @@ const RuntimeSnap = struct {
         const engine_scope = try self.rec_engine_scope.restore(gpa, &w.ops, scratch);
         errdefer {
             var tmp_es = engine_scope;
+            if (tmp_es.standing) |st| gpa.destroy(st);
             tmp_es.blocks.deinit(gpa);
         }
 
         var computers: std.AutoArrayHashMapUnmanaged(u64, *recorder.Scope) = .empty;
         errdefer {
             for (computers.values()) |s| {
+                if (s.standing) |st| gpa.destroy(st);
                 s.blocks.deinit(gpa);
                 gpa.destroy(s);
             }

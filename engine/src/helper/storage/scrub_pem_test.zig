@@ -868,9 +868,12 @@ test "base64 near a text that only names a key's lines stays" {
         // A name one character shorter than the shortest key, and longer identifiers in source code.
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8 + \"\\n", end, "\";\n" },
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80 + \"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\"+serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80+\"\\n", end, "\";\n" },
+        &.{ "const pem = \"", begin, "\\n\" +\n  serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80 +\n  \"\\n", end, "\";\n" },
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format + \"\\n", end, "\";\n" },
         &.{ "const pem = \"", begin, "\\n\" + serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8FormatForProdEnv1 + \"\\n", end, "\";\n" },
         &.{ "const pem = `", begin, "\n${serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80}\n", end, "`;\n" },
+        &.{ "const pem = `", begin, "\n${ serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS80 }\n", end, "`;\n" },
         &.{ "const pem = `", begin, "\n${serviceAccountPrivateKeyOfMyStagingClusterWithoutHeadersInPKCS8Format}\n", end, "`;\n" },
         &.{ "{b:\"", begin, "\",a:\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\",e:\"", end, "\"}" },
         &.{ "a = \"", begin, "\"\nb = \"", blob[0..88], "\"\nc = \"", end, "\"\n" },

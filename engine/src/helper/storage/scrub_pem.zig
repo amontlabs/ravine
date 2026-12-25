@@ -293,29 +293,70 @@ const Key = struct {
     }
 
     /// Whether the runs between header and end line are unquoted source identifiers concatenated
-    /// (`"-----BEGIN...-----\n" + ident + "\n-----END...-----"`) or interpolated
-    /// (`` `-----BEGIN...-----\n${ident}\n-----END...-----` ``) rather than literal key text.
+    /// (`"-----BEGIN...-----\n" + ident + "\n-----END...-----"`, compact or split across lines) or
+    /// interpolated (`` `-----BEGIN...-----\n${ident}\n-----END...-----` ``) rather than literal key text.
     fn isConcatOrTemplate(key: *const Key) bool {
         const n = key.lines.len;
         if (n == 0) return false;
-        for (key.lines) |line| {
-            if (std.mem.indexOfNone(u8, key.window[line.from..line.to], std.ascii.letters ++ "0123456789") != null) return false;
-        }
         const first = key.gap(0);
         const last = key.gap(n);
-        if (n == 1 and std.mem.endsWith(u8, first, "{") and std.mem.startsWith(u8, last, "}")) return true;
-        const before = std.mem.trimEnd(u8, first, " \t");
+        // Template interpolation: `{ident}` / `${ ident }`.
+        if (n == 1 and
+            std.mem.endsWith(u8, std.mem.trimEnd(u8, first, " \t"), "{") and
+            std.mem.startsWith(u8, std.mem.trimStart(u8, last, " \t"), "}"))
+        {
+            const text = key.window[key.lines[0].from..key.lines[0].to];
+            return std.mem.indexOfNone(u8, text, std.ascii.letters ++ "0123456789") == null;
+        }
+        // String concatenation: `<quote> + ident (+ ident)* + <quote>`.
+        // Newlines are permitted only after `+` (Prettier-style layout), never before `+` (so diff lines
+        // such as `"\n+KEY\n+"` never match). Compact `"..."+ident+"..."` lets `runAt` consume the trailing `+`.
+        const before = std.mem.trimEnd(u8, first, " \t\r\n");
         if (!std.mem.endsWith(u8, before, "+")) return false;
         const pre_plus = std.mem.trimEnd(u8, before[0 .. before.len - 1], " \t");
-        if (pre_plus.len == 0 or (pre_plus[pre_plus.len - 1] != '"' and pre_plus[pre_plus.len - 1] != '\'' and pre_plus[pre_plus.len - 1] != '`')) return false;
-        const after = std.mem.trimStart(u8, last, " \t");
-        if (!std.mem.startsWith(u8, after, "+")) return false;
-        const post_plus = std.mem.trimStart(u8, after[1..], " \t\\");
-        if (post_plus.len == 0 or (post_plus[0] != '"' and post_plus[0] != '\'' and post_plus[0] != '`')) return false;
+        if (pre_plus.len == 0 or !isQuote(pre_plus[pre_plus.len - 1])) return false;
+        // Reject `" + "+` (a quoted literal whose base64 starts with `+`): only one closing quote may stand here.
+        if (countQuotes(pre_plus) != 1) return false;
+
+        const after_ws = std.mem.trimStart(u8, last, " \t");
+        const last_line = key.window[key.lines[n - 1].from..key.lines[n - 1].to];
+        const compact_tail = std.mem.endsWith(u8, last_line, "+") and !std.mem.startsWith(u8, after_ws, "+");
+        const post_plus = if (compact_tail)
+            std.mem.trimStart(u8, last, "\\")
+        else blk: {
+            if (!std.mem.startsWith(u8, after_ws, "+")) return false;
+            break :blk std.mem.trimStart(u8, after_ws[1..], " \t\r\n\\");
+        };
+        if (post_plus.len == 0 or !isQuote(post_plus[0])) return false;
+        if (countQuotes(post_plus) != 1) return false;
+
+        for (key.lines, 0..) |line, idx| {
+            var text = key.window[line.from..line.to];
+            if (compact_tail and idx + 1 == n) text = text[0 .. text.len - 1];
+            if (text.len == 0) return false;
+            // Allow `+` between compactly concatenated identifiers (`ident1+ident2`), never `/`, `=`, or `++`.
+            if (text[0] == '+' or text[text.len - 1] == '+') return false;
+            if (std.mem.indexOf(u8, text, "++") != null) return false;
+            if (std.mem.indexOfNone(u8, text, std.ascii.letters ++ "0123456789+") != null) return false;
+        }
         for (1..n) |i| {
-            if (!std.mem.eql(u8, std.mem.trim(u8, key.gap(i), " \t"), "+")) return false;
+            const g = std.mem.trimStart(u8, key.gap(i), " \t");
+            if (!std.mem.startsWith(u8, g, "+")) return false;
+            if (std.mem.trim(u8, g[1..], " \t\r\n").len != 0) return false;
         }
         return true;
+    }
+
+    fn isQuote(c: u8) bool {
+        return c == '"' or c == '\'' or c == '`';
+    }
+
+    fn countQuotes(s: []const u8) usize {
+        var n: usize = 0;
+        for (s) |c| if (isQuote(c)) {
+            n += 1;
+        };
+        return n;
     }
 
     /// Whether the text's first run is the end of a line, by what follows it: the mark that follows
