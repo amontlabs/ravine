@@ -529,7 +529,9 @@ test "a Chat Completions request reaches past the boundary by what Google takes 
         .{ "{\"tools\":[{\"google_search\":{\"exclude_domains\":[\"a\"]}},{\"code_execution\":{},\"url_context\":{}}]}", .{ .provider = 3 } },
         .{ "{\"tools\":[\"google_search\"]}", .{ .unknown = 1 } },
         .{ "{\"tools\":\"google_search\"}", .{ .unknown = 1 } },
-        .{ "{\"tools\":[{\"function_declarations\":[{\"name\":\"f\"},{\"name\":\"g\"}]}]}", .{ .program = 1 } },
+        .{ "{\"tools\":[{\"function_declarations\":[{\"name\":\"f\"},{\"name\":\"g\"}]}]}", .{ .program = 2 } },
+        .{ "{\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\"},{\"name\":\"g\"}]}]}", .{ .program = 2 } },
+        .{ "{\"tools\":[{\"function_declarations\":[]}]}", .{} },
         .{ "{\"tools\":[{\"teleport\":{}},{\"\":{}}]}", .{ .unknown = 2 } },
         .{ "{\"tools\":[]}", .{} },
         .{ "{\"tools\":null}", .{} },
@@ -546,6 +548,10 @@ test "a Chat Completions request reaches past the boundary by what Google takes 
     defer out.deinit(gpa);
     _ = try request(.openai_chat, "{\"extra_body\":{\"google\":{\"tools\":[{\"google_search\":{}}]}}}", &out);
     try testing.expect(std.mem.find(u8, out.items, "tool_declared index=0 runs=provider kind=google_search name=\n") != null);
+    out.clearRetainingCapacity();
+    _ = try request(.openai_chat, "{\"extra_body\":{\"google\":{\"tools\":[{\"function_declarations\":[{\"name\":\"f\"},{\"name\":\"g\"}]}]}}}", &out);
+    try testing.expect(std.mem.find(u8, out.items, "tool_declared index=0 runs=program kind= name=f\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "tool_declared index=1 runs=program kind= name=g\n") != null);
     try expectTools(.openai_chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"cached_content\":\"c\",\"google\":{\"tools\":[{\"google_search\":{}}]}}]}]}", .{});
 }
 

@@ -74,6 +74,14 @@ request {
   on begin (extra_body|extraBody).google.tools if at(3) and not object or not at(3) and object { declare unknown "" }
   on string (extra_body|extraBody).google.tools if last { declare unknown "" }
   on number bool (extra_body|extraBody).google.tools { declare unknown "" }
+  on begin (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations) if at(4) {
+    if object { reset tool.name } else { declare unknown "" }
+  }
+  on end (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations) if at(4) and object { declare program "" }
+  on string (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations) if at(4) and last { declare unknown "" }
+  on number bool null (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations) if at(4) { declare unknown "" }
+  on string (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations).name { add tool.name piece }
+  on begin end string number bool null (extra_body|extraBody).google.tools.(functionDeclarations|function_declarations) { }
   on begin number bool null (extra_body|extraBody).google.tools.* if not at(4) { do declare_google }
   on string (extra_body|extraBody).google.tools.* if not at(4) and last { do declare_google }
   on begin number bool (extra_body|extraBody).google.(cached_content|cachedContent) if not at(3) { declare unknown "cachedContent" }
