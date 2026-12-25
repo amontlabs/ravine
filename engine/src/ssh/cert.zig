@@ -13,7 +13,6 @@
 const std = @import("std");
 const io = @import("io");
 const clients = @import("clients.zig");
-const hostkey = @import("hostkey.zig");
 const keygen = @import("keygen.zig");
 const wire = @import("wire.zig");
 
@@ -42,34 +41,6 @@ const min_nonce_len = 16;
 const max_nonce_len = 128;
 const key_id_max = 256;
 const key_type = "ssh-ed25519";
-
-/// Exact packed byte size of `valid principals` containing `"ravine"`.
-const principals_payload_len = 4 + client_principal.len;
-/// Exact packed byte size of `extensions` containing `permit-port-forwarding` then `permit-pty`.
-const extensions_payload_len = (4 + ext_port_forwarding.len + 4) + (4 + ext_pty.len + 4);
-/// Exact byte size of an `ssh-ed25519` public key blob (`string("ssh-ed25519") || string(pk32)`).
-const sig_key_payload_len = hostkey.key_len;
-/// Exact byte size of an `ssh-ed25519` signature blob (`string("ssh-ed25519") || string(sig64)`).
-const sig_blob_payload_len = 4 + key_type.len + 4 + Ed25519.Signature.encoded_length;
-
-/// Exact byte length of the to-be-signed prefix of a Ravine client certificate.
-const tbs_len =
-    (4 + cert_type_name.len) +
-    (4 + nonce_len) +
-    (4 + Ed25519.PublicKey.encoded_length) +
-    8 + // serial
-    4 + // cert type
-    (4 + client_key_id.len) +
-    (4 + principals_payload_len) +
-    8 + // valid_after
-    8 + // valid_before
-    4 + // critical_options (empty)
-    (4 + extensions_payload_len) +
-    4 + // reserved (empty)
-    (4 + sig_key_payload_len);
-
-/// Exact total binary length of a signed Ravine client certificate blob.
-const cert_blob_len = tbs_len + (4 + sig_blob_payload_len);
 
 pub const Ca = struct {
     keypair: Ed25519.KeyPair,
@@ -297,105 +268,51 @@ pub fn signUserKey(gpa: std.mem.Allocator, data_dir: []const u8, subject_pubkey_
     sys.randomBytes(&serial_bytes) catch return error.EntropyFailed;
     const serial = std.mem.readInt(u64, &serial_bytes, .big);
 
-    return signWithKeyPair(gpa, ca.keypair, subject_pk, nonce, serial) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.SignFailed => error.SignFailed,
-    };
+    return encode(gpa, ca.keypair, subject_pk, nonce, serial, .{});
 }
 
-/// Deterministic signing helper for tests and callers that already hold the CA `Ed25519.KeyPair`.
-pub fn signUserKeyDeterministic(
-    gpa: std.mem.Allocator,
-    ca_keypair: Ed25519.KeyPair,
-    subject_pubkey_line: []const u8,
-    nonce: [nonce_len]u8,
-    serial: u64,
-) error{ BadKey, SignFailed, OutOfMemory }![]u8 {
-    const subject_pk = parseValidEd25519Public(subject_pubkey_line) catch return error.BadKey;
-    return signWithKeyPair(gpa, ca_keypair, subject_pk, nonce, serial);
+/// What a certificate allows, and for how long: by default, what each client's does.
+const Fields = struct {
+    cert_type: u32 = ssh_cert_type_user,
+    principals: []const []const u8 = &.{client_principal},
+    /// Valid forever, so that a computer's clock cannot break a login.
+    valid_after: u64 = 0,
+    valid_before: u64 = std.math.maxInt(u64),
+    critical: []const [2][]const u8 = &.{},
+    /// In the order of their names, as the format asks.
+    extensions: []const [2][]const u8 = &.{ .{ ext_port_forwarding, "" }, .{ ext_pty, "" } },
+    reserved: []const u8 = "",
+};
+
+/// The certificate line of `subject` signed by `ca`, owned by `gpa`.
+fn encode(gpa: std.mem.Allocator, ca: Ed25519.KeyPair, subject: Ed25519.PublicKey, nonce: [nonce_len]u8, serial: u64, fields: Fields) error{ SignFailed, OutOfMemory }![]u8 {
+    // A client's takes 369 bytes.
+    var blob: [1024]u8 = undefined;
+    var n = putString(&blob, 0, cert_type_name);
+    n = putString(&blob, n, &nonce);
+    n = putString(&blob, n, &subject.bytes);
+    n = putU64(&blob, n, serial);
+    n = putU32(&blob, n, fields.cert_type);
+    n = putString(&blob, n, client_key_id);
+    n = putStrings(&blob, n, fields.principals);
+    n = putU64(&blob, n, fields.valid_after);
+    n = putU64(&blob, n, fields.valid_before);
+    n = putStrings(&blob, n, @ptrCast(fields.critical));
+    n = putStrings(&blob, n, @ptrCast(fields.extensions));
+    n = putString(&blob, n, fields.reserved);
+    n = putStrings(&blob, n, &.{ key_type, &ca.public_key.bytes });
+    // The signature covers every byte before it.
+    const sig = ca.sign(blob[0..n], null) catch return error.SignFailed;
+    n = putStrings(&blob, n, &.{ key_type, &sig.toBytes() });
+    return std.fmt.allocPrint(gpa, "{s} {b64} {s}\n", .{ cert_type_name, blob[0..n], client_key_id });
 }
 
-fn signWithKeyPair(
-    gpa: std.mem.Allocator,
-    ca_keypair: Ed25519.KeyPair,
-    subject_pk: Ed25519.PublicKey,
-    nonce: [nonce_len]u8,
-    serial: u64,
-) error{ SignFailed, OutOfMemory }![]u8 {
-    var blob: [cert_blob_len]u8 = undefined;
-    var pos: usize = 0;
-
-    pos = putString(&blob, pos, cert_type_name);
-    pos = putString(&blob, pos, &nonce);
-    pos = putString(&blob, pos, &subject_pk.bytes);
-    pos = putU64(&blob, pos, serial);
-    pos = putU32(&blob, pos, ssh_cert_type_user);
-    pos = putString(&blob, pos, client_key_id);
-
-    // Valid principals: string(string("ravine")).
-    var principals_buf: [principals_payload_len]u8 = undefined;
-    _ = putString(&principals_buf, 0, client_principal);
-    pos = putString(&blob, pos, &principals_buf);
-
-    // Valid forever: 0 .. maxInt(u64) so guest clock skew cannot break login.
-    pos = putU64(&blob, pos, 0);
-    pos = putU64(&blob, pos, std.math.maxInt(u64));
-
-    // Critical options: empty.
-    pos = putString(&blob, pos, "");
-
-    // Extensions: strictly lexically ordered `permit-port-forwarding`, `permit-pty`.
-    var ext_buf: [extensions_payload_len]u8 = undefined;
-    var ep: usize = 0;
-    ep = putString(&ext_buf, ep, ext_port_forwarding);
-    ep = putString(&ext_buf, ep, "");
-    ep = putString(&ext_buf, ep, ext_pty);
-    ep = putString(&ext_buf, ep, "");
-    std.debug.assert(ep == extensions_payload_len);
-    pos = putString(&blob, pos, &ext_buf);
-
-    // Reserved: empty.
-    pos = putString(&blob, pos, "");
-
-    // Signature key: string(string("ssh-ed25519") || string(ca_pk32)).
-    var sig_key_buf: [sig_key_payload_len]u8 = undefined;
-    var skp: usize = 0;
-    skp = putString(&sig_key_buf, skp, key_type);
-    skp = putString(&sig_key_buf, skp, &ca_keypair.public_key.bytes);
-    std.debug.assert(skp == sig_key_payload_len);
-    pos = putString(&blob, pos, &sig_key_buf);
-    std.debug.assert(pos == tbs_len);
-
-    // Ed25519 signature over every preceding byte.
-    const sig = ca_keypair.sign(blob[0..tbs_len], null) catch return error.SignFailed;
-    const sig_bytes = sig.toBytes();
-
-    var sig_blob_buf: [sig_blob_payload_len]u8 = undefined;
-    var sbp: usize = 0;
-    sbp = putString(&sig_blob_buf, sbp, key_type);
-    sbp = putString(&sig_blob_buf, sbp, &sig_bytes);
-    std.debug.assert(sbp == sig_blob_payload_len);
-    pos = putString(&blob, pos, &sig_blob_buf);
-    std.debug.assert(pos == cert_blob_len);
-
-    const b64_len = std.base64.standard.Encoder.calcSize(blob.len);
-    const total_len = cert_type_name.len + 1 + b64_len + 1 + client_key_id.len + 1;
-    const out = try gpa.alloc(u8, total_len);
-    var w: usize = 0;
-    @memcpy(out[w..][0..cert_type_name.len], cert_type_name);
-    w += cert_type_name.len;
-    out[w] = ' ';
-    w += 1;
-    _ = std.base64.standard.Encoder.encode(out[w..][0..b64_len], &blob);
-    w += b64_len;
-    out[w] = ' ';
-    w += 1;
-    @memcpy(out[w..][0..client_key_id.len], client_key_id);
-    w += client_key_id.len;
-    out[w] = '\n';
-    w += 1;
-    std.debug.assert(w == total_len);
-    return out;
+/// Writes one string that holds `items`, each a string in it.
+fn putStrings(dst: []u8, offset: usize, items: []const []const u8) usize {
+    var end = offset + 4;
+    for (items) |item| end = putString(dst, end, item);
+    _ = putU32(dst, offset, @intCast(end - offset - 4));
+    return end;
 }
 
 /// Strictly verifies an OpenSSH user certificate line returned by a server:
@@ -616,96 +533,8 @@ const testdir = @import("io").testdir;
 
 /// Builds a custom certificate line for negative verification tests (wrong type, principals,
 /// expiry, critical options, or forbidden extensions).
-fn buildCustomCert(
-    gpa: std.mem.Allocator,
-    ca_kp: Ed25519.KeyPair,
-    subject_pk: Ed25519.PublicKey,
-    opts: struct {
-        cert_type: u32 = ssh_cert_type_user,
-        principals: []const []const u8 = &.{client_principal},
-        valid_after: u64 = 0,
-        valid_before: u64 = std.math.maxInt(u64),
-        critical: []const [2][]const u8 = &.{},
-        extensions: []const [2][]const u8 = &.{
-            .{ ext_port_forwarding, "" },
-            .{ ext_pty, "" },
-        },
-        reserved: []const u8 = "",
-    },
-) ![]u8 {
-    var blob: std.ArrayList(u8) = .empty;
-    defer blob.deinit(gpa);
-
-    try appendStr(gpa, &blob, cert_type_name);
-    const nonce: [nonce_len]u8 = @splat(0x55);
-    try appendStr(gpa, &blob, &nonce);
-    try appendStr(gpa, &blob, &subject_pk.bytes);
-    try appendU64(gpa, &blob, 42);
-    try appendU32(gpa, &blob, opts.cert_type);
-    try appendStr(gpa, &blob, client_key_id);
-
-    var pbuf: std.ArrayList(u8) = .empty;
-    defer pbuf.deinit(gpa);
-    for (opts.principals) |p| try appendStr(gpa, &pbuf, p);
-    try appendStr(gpa, &blob, pbuf.items);
-
-    try appendU64(gpa, &blob, opts.valid_after);
-    try appendU64(gpa, &blob, opts.valid_before);
-
-    var cbuf: std.ArrayList(u8) = .empty;
-    defer cbuf.deinit(gpa);
-    for (opts.critical) |kv| {
-        try appendStr(gpa, &cbuf, kv[0]);
-        try appendStr(gpa, &cbuf, kv[1]);
-    }
-    try appendStr(gpa, &blob, cbuf.items);
-
-    var ebuf: std.ArrayList(u8) = .empty;
-    defer ebuf.deinit(gpa);
-    for (opts.extensions) |kv| {
-        try appendStr(gpa, &ebuf, kv[0]);
-        try appendStr(gpa, &ebuf, kv[1]);
-    }
-    try appendStr(gpa, &blob, ebuf.items);
-
-    try appendStr(gpa, &blob, opts.reserved);
-
-    var skbuf: [sig_key_payload_len]u8 = undefined;
-    var skp: usize = 0;
-    skp = putString(&skbuf, skp, key_type);
-    skp = putString(&skbuf, skp, &ca_kp.public_key.bytes);
-    try appendStr(gpa, &blob, &skbuf);
-
-    const sig = try ca_kp.sign(blob.items, null);
-    const sig_bytes = sig.toBytes();
-    var sbuf: [sig_blob_payload_len]u8 = undefined;
-    var sp: usize = 0;
-    sp = putString(&sbuf, sp, key_type);
-    sp = putString(&sbuf, sp, &sig_bytes);
-    try appendStr(gpa, &blob, &sbuf);
-
-    const b64_len = std.base64.standard.Encoder.calcSize(blob.items.len);
-    const b64 = try gpa.alloc(u8, b64_len);
-    defer gpa.free(b64);
-    _ = std.base64.standard.Encoder.encode(b64, blob.items);
-    return std.fmt.allocPrint(gpa, "{s} {s} {s}\n", .{ cert_type_name, b64, client_key_id });
-}
-
-fn appendU32(gpa: std.mem.Allocator, list: *std.ArrayList(u8), v: u32) !void {
-    var b: [4]u8 = undefined;
-    std.mem.writeInt(u32, &b, v, .big);
-    try list.appendSlice(gpa, &b);
-}
-
-fn appendU64(gpa: std.mem.Allocator, list: *std.ArrayList(u8), v: u64) !void {
-    var b: [8]u8 = undefined;
-    std.mem.writeInt(u64, &b, v, .big);
-    try list.appendSlice(gpa, &b);
-}
-
-fn appendStr(gpa: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
-    try appendU32(gpa, list, @intCast(s.len));
-    try list.appendSlice(gpa, s);
+fn buildCustomCert(gpa: std.mem.Allocator, ca_kp: Ed25519.KeyPair, subject_pk: Ed25519.PublicKey, fields: Fields) ![]u8 {
+    return encode(gpa, ca_kp, subject_pk, @splat(0x55), 42, fields);
 }
 
 fn writeRawFile(path: [:0]const u8, bytes: []const u8, mode: u32) !void {
@@ -877,7 +706,7 @@ test "verifyClientCert rejects tampered signatures, wrong subject, wrong CA, wro
     defer other_subject.deinit(gpa);
     const subject_pk = try keygen.parsePublicKey(subject.public_line);
 
-    const good = try signUserKeyDeterministic(gpa, ca_kp, subject.public_line, @splat(0x44), 7);
+    const good = try encode(gpa, ca_kp, subject_pk, @splat(0x44), 7, .{});
     defer gpa.free(good);
     try verifyClientCert(gpa, good, subject.public_line, null);
 
@@ -901,12 +730,11 @@ test "verifyClientCert rejects tampered signatures, wrong subject, wrong CA, wro
         var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, good, "\n"), ' ');
         _ = parts.next().?;
         const b64 = parts.next().?;
-        var raw: [cert_blob_len]u8 = undefined;
-        try std.base64.standard.Decoder.decode(&raw, b64);
+        const raw = try gpa.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(b64));
+        defer gpa.free(raw);
+        try std.base64.standard.Decoder.decode(raw, b64);
         raw[raw.len - 1] ^= 0x01;
-        var bad_b64: [std.base64.standard.Encoder.calcSize(cert_blob_len)]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&bad_b64, &raw);
-        const bad_sig_line = try std.fmt.allocPrint(gpa, "{s} {s} {s}\n", .{ cert_type_name, bad_b64, client_key_id });
+        const bad_sig_line = try std.fmt.allocPrint(gpa, "{s} {b64} {s}\n", .{ cert_type_name, raw, client_key_id });
         defer gpa.free(bad_sig_line);
         try testing.expectError(error.BadSignature, verifyClientCert(gpa, bad_sig_line, subject.public_line, null));
     }
