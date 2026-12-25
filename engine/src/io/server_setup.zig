@@ -2090,7 +2090,8 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     const of_served = seen.served != null and !seen.showsFound(judged);
     const ravine_path = if (of_served or said.ravine_path.len == 0) said.served_path else said.ravine_path;
     if (ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, ravine_path);
-    res.serves_data_dir = !is(u8, said.same_data, "no");
+    // It compares the service's directory with the one asked for: with none asked for, it says nothing.
+    res.serves_data_dir = opts.remote_data_dir == null or !is(u8, said.same_data, "no");
     var data_unusable = false;
     if (opts.remote_data_dir == null and said.own_data.len > 0) {
         data_unusable = !hosts.validRemoteData(said.own_data);
