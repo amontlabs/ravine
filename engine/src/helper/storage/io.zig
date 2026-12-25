@@ -625,10 +625,22 @@ pub const PosixStorageIo = struct {
             return error.Failed;
         };
         defer _ = c.closedir(d);
+        return namesOf(d, out);
+    }
+
+    /// Adds to `out` the names in the open folder `d`, read from its start. A reading that fails part
+    /// way is an error, never a folder with fewer files: a start folds away every delta that its first
+    /// listing does not name.
+    fn namesOf(d: *c.DIR, out: *Names) Error!void {
         rewinddir(d);
         // One entry per name of the folder, and at most the names a listing holds and two more.
         for (0..names_max + 3) |_| {
-            const e = c.readdir(d) orelse return;
+            // `readdir` returns null both at the end and on a failure; only errno tells them apart.
+            c._errno().* = 0;
+            const e = c.readdir(d) orelse {
+                if (c._errno().* != 0) return error.Failed;
+                return;
+            };
             const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             // None the store gives is as long: it is another program's, and says nothing here.
@@ -1417,6 +1429,27 @@ test "a file whose name is longer than any the store gives does not keep a folde
     try std.testing.expectEqual(@as(usize, 1), names.len);
     try std.testing.expectEqualStrings("ckpt-000000000001.idx", names.slice()[0].slice());
     try s.unlink("ckpt-000000000001.idx");
+}
+
+test "a folder whose reading fails is never taken for one that holds fewer files" {
+    var dir = try ProbeDir.make("cut");
+    defer dir.remove();
+    var posix = try PosixStorageIo.init(dir.path());
+    defer posix.deinit();
+    const s = posix.storage();
+    s.close(try s.create("ckpt-000000000001.idx", true));
+    const fd = c.dup(posix.dir_fd);
+    try std.testing.expect(fd >= 0);
+    const d = PosixStorageIo.fdopendir(fd) orelse return error.TestUnexpectedResult;
+    // It closes `fd` too.
+    defer _ = c.closedir(d);
+    // Behind the open folder's back its descriptor becomes a file's, which the system reads no
+    // names from: it answers with an error, as a drive that fails does.
+    const file = try s.open("ckpt-000000000001.idx");
+    defer s.close(file);
+    try std.testing.expectEqual(fd, c.dup2(PosixStorageIo.fdOf(file), fd));
+    var names: Names = .{};
+    try std.testing.expectError(error.Failed, PosixStorageIo.namesOf(d, &names));
 }
 
 test "a clone shares its source's blocks or is not made: no copy, and no file left under its name" {
