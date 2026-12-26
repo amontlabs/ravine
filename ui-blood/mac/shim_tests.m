@@ -1574,44 +1574,75 @@ static void test_recipe_limit(void) {
 
     CHECK(begun_recipe(folder, NULL, @"touch begun\ni=0\nwhile [ $i -lt 120 ]; do echo 'Building the disk'; sleep 0.05; i=$((i + 1)); done\n"));
     bool has_ended = false;
-    for (int minutes = 11; minutes < 170 && !has_ended; minutes += 53) { // 11, 64, 117
+    for (int minutes = 11; minutes < 200 && !has_ended; minutes += 53) { // 11, 64, 117, 170
         g_ahead_ms = (uint64_t)minutes * MINUTE_MS;
         has_ended = recipe_ends(0.2, &ok);
         if (has_ended) printf("  stopped after %d minutes: %s\n", minutes, recipe_said().UTF8String);
         CHECK(!has_ended);
     }
     if (!has_ended) {
-        g_ahead_ms = 160 * MINUTE_MS + 1000;
+        g_ahead_ms = 190 * MINUTE_MS + 1000;
         CHECK(!recipe_ends(0.2, &ok));
-        g_ahead_ms = 170 * MINUTE_MS;
+        g_ahead_ms = 200 * MINUTE_MS;
         CHECK(recipe_ends(3, &ok) && !ok);
         NSString *said = recipe_said();
-        CHECK([said hasPrefix:@"ravine had not finished after 170 minutes, and was stopped. It last said:\nBuilding the disk\n"]);
+        CHECK([said hasPrefix:@"ravine had not finished after 200 minutes, and was stopped. It last said:\nBuilding the disk\n"]);
         CHECK([said hasSuffix:@"\nBuilding the disk"]);
     }
+    g_ahead_ms = 0;
+
+    // Singular "1 second" and INT_MAX ms (no scientific notation).
+    CHECK(begun_recipe(folder, "1000", @"touch begun\nwhile :; do echo; sleep 0.05; done\n"));
+    g_ahead_ms = 1000;
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK([recipe_said() isEqualToString:@"ravine had not finished after 1 second, and was stopped."]);
+    g_ahead_ms = 0;
+
+    CHECK(begun_recipe(folder, "2147483647", @"touch begun\nwhile :; do echo; sleep 0.05; done\n"));
+    g_ahead_ms = 2147483647ULL;
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK([recipe_said() isEqualToString:@"ravine had not finished after 2147483.647 seconds, and was stopped."]);
     g_ahead_ms = 0;
 
     // More than there is room for: what is left out is the oldest of it, never its end, and never part of a character.
     CHECK(begun_recipe(folder, NULL, @"i=0\nwhile [ $i -lt 300 ]; do printf 'éééééééé'; i=$((i + 1)); done\nprintf ' the last of it'\ntouch begun\n"
                                 "while [ ! -e go ]; do sleep 0.02; echo; done\n"));
-    g_ahead_ms = 171 * MINUTE_MS;
+    g_ahead_ms = 201 * MINUTE_MS;
     CHECK(recipe_ends(3, &ok) && !ok);
     g_ahead_ms = 0;
     NSString *said = recipe_said();
     NSUInteger bytes = [said lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    CHECK([said hasPrefix:@"ravine had not finished after 170 minutes, and was stopped. It last said:\né"] && [said hasSuffix:@"é the last of it"]);
+    CHECK([said hasPrefix:@"ravine had not finished after 200 minutes, and was stopped. It last said:\né"] && [said hasSuffix:@"é the last of it"]);
     CHECK(bytes > 4000 && bytes <= 4096);
 
     // One that ends just as its time is up was not stopped: how it ended is what is told.
     for (int turn = 0; turn < 6; turn++) {
         bool fails = turn % 2 == 1;
         CHECK(begun_recipe(folder, NULL, [NSString stringWithFormat:@"echo 'recipe failed: no disk'\ntouch begun\nwhile [ ! -e go ]; do sleep 0.02; done\nexit %d\n", fails]));
-        g_ahead_ms = 171 * MINUTE_MS;
+        g_ahead_ms = 201 * MINUTE_MS;
         CHECK([NSFileManager.defaultManager createFileAtPath:[folder stringByAppendingPathComponent:@"go"] contents:nil attributes:nil]);
         CHECK(recipe_ends(3, &ok) && ok == !fails);
         CHECK([recipe_said() isEqualToString:fails ? @"recipe failed: no disk" : @""]);
         g_ahead_ms = 0;
     }
+
+    // Repeated failed launches (missing binary) must not leak file descriptors.
+    NSString *missing = [folder stringByAppendingPathComponent:@"does-not-exist"];
+    setenv("RAVINE_CLI_BIN", missing.UTF8String, 1);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    int (^open_fds)(void) = ^int {
+        int count = 0;
+        for (int fd = 0; fd < 256; fd++) if (fcntl(fd, F_GETFD) != -1) count++;
+        return count;
+    };
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1 && recipe_ends(2, &ok) && !ok);
+    int fds_before = open_fds();
+    for (int i = 0; i < 20; i++) {
+        CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1);
+        CHECK(recipe_ends(2, &ok) && !ok);
+    }
+    int fds_after = open_fds();
+    CHECK(fds_after == fds_before);
 
     unsetenv("RAVINE_CLI_BIN");
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];

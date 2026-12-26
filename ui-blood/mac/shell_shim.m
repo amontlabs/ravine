@@ -942,10 +942,10 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
 
 enum {
     RECIPE_ERROR_CAP = 4096,
-    // Policy, for the owner to tune. `ravine` allows each of the two steps of a setup on a server 80 minutes (`build_ms`
-    // in engine/src/command/calls.zig), and says why it gave up on one: this is 10 minutes past both, so that only one
-    // that hangs is stopped here.
-    RECIPE_TIMEOUT_MS = (2 * 80 + 10) * 60 * 1000,
+    // Policy, for the owner to tune. `ravine` allows up to 30 minutes for a local commit check (`recipe.zig`) plus
+    // 80 minutes for each of the two steps of a setup on a server (`build_ms` in engine/src/command/calls.zig):
+    // 200 minutes is 10 minutes past all three, so that only a hung run is stopped here.
+    RECIPE_TIMEOUT_MS = (30 + 2 * 80 + 10) * 60 * 1000,
     // How long `ravine` and what it started have to end once asked to, before they are killed: a build has a helper of
     // its own to end first.
     RECIPE_STOP_MS = 10 * 1000,
@@ -1018,10 +1018,22 @@ static int recipe_limit_ms(void) {
 // What is said of a recipe that was stopped after `limit_ms`: that, and the end of what it printed, RECIPE_ERROR_CAP bytes
 // at most.
 static NSData *timed_out_text(int limit_ms, Tail *tail) {
-    enum { MINUTE_MS = 60 * 1000 };
-    int minutes = limit_ms / MINUTE_MS;
-    NSString *limit = limit_ms % MINUTE_MS != 0 ? [NSString stringWithFormat:@"%g seconds", limit_ms / 1000.0]
-        : minutes == 1 ? @"1 minute" : [NSString stringWithFormat:@"%d minutes", minutes];
+    enum { MINUTE_MS = 60 * 1000, SECOND_MS = 1000 };
+    NSString *limit = nil;
+    if (limit_ms % MINUTE_MS == 0) {
+        int minutes = limit_ms / MINUTE_MS;
+        limit = minutes == 1 ? @"1 minute" : [NSString stringWithFormat:@"%d minutes", minutes];
+    } else if (limit_ms % SECOND_MS == 0) {
+        int seconds = limit_ms / SECOND_MS;
+        limit = seconds == 1 ? @"1 second" : [NSString stringWithFormat:@"%d seconds", seconds];
+    } else {
+        int whole = limit_ms / SECOND_MS, frac = limit_ms % SECOND_MS;
+        char frac_buf[4];
+        snprintf(frac_buf, sizeof frac_buf, "%03d", frac);
+        size_t flen = 3;
+        while (flen > 1 && frac_buf[flen - 1] == '0') frac_buf[--flen] = '\0';
+        limit = [NSString stringWithFormat:@"%d.%s seconds", whole, frac_buf];
+    }
     NSString *stopped = [NSString stringWithFormat:@"ravine had not finished after %@, and was stopped.", limit];
     NSMutableData *text = [[stopped stringByAppendingString:@" It last said:\n"] dataUsingEncoding:NSUTF8StringEncoding].mutableCopy;
     NSData *said = tail_text(tail, RECIPE_ERROR_CAP - text.length);
@@ -1065,7 +1077,10 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
     bool started = [task launchAndReturnError:error];
     [output.fileHandleForWriting closeAndReturnError:nil];
     if (!started) {
+        task.terminationHandler = nil;
         [output.fileHandleForReading closeAndReturnError:nil];
+        [ended.fileHandleForReading closeAndReturnError:nil];
+        [ended.fileHandleForWriting closeAndReturnError:nil];
         return RECIPE_NOT_STARTED;
     }
 
@@ -1111,11 +1126,15 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
     }
     [output.fileHandleForReading closeAndReturnError:nil];
     if (stage == RUNNING) return RECIPE_ENDED;
-    // What it started was asked to end when it was, and has as long to.
+    // What it started in its process group was asked to end when it was, and has as long to; repeat SIGKILL briefly
+    // if survivors keep forking past the stop deadline.
+    uint64_t kill_end = 0;
     while (kill(-pid, 0) == 0) {
-        if (awake_ms() >= kill_at) {
+        uint64_t now = awake_ms();
+        if (now >= kill_at) {
             kill(-pid, SIGKILL);
-            break;
+            if (kill_end == 0) kill_end = now + RECIPE_DRAIN_MS;
+            else if (now >= kill_end) break;
         }
         usleep(20 * 1000);
     }

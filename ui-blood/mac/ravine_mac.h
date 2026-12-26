@@ -150,9 +150,9 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len);
 // Runs `ravine computers setup --recipe ...` off the main thread. Answers 1 when started, 0 when another
 // recipe is already running or a required argument is empty. RAVINE_CLI_BIN overrides `ravine_path` when
 // set and non-empty. Pushes RAVINE_MAC_RECIPE_DONE with arg 1 on exit 0 and 0 on failure. One that takes more
-// than 170 minutes, or than RAVINE_RECIPE_TIMEOUT_MS when set, is stopped with what it started and has failed. The
-// 170 minutes are past the two steps of 80 minutes that `ravine` allows a setup on a server, and are a policy for the
-// owner to tune.
+// than 200 minutes, or than RAVINE_RECIPE_TIMEOUT_MS when set, is stopped with its process group and has failed.
+// The 200 minutes are past a 30-minute local commit check plus the two 80-minute server steps that `ravine` allows,
+// and are a policy for the owner to tune.
 uint32_t ravine_mac_run_recipe(
     const uint8_t *ravine_path, size_t ravine_path_len,
     const uint8_t *data_dir, size_t data_dir_len,

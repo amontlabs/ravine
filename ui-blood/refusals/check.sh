@@ -160,15 +160,15 @@ my @rules = (
     ['definition in ravine.secret', qr{$items$gap$secret_ns$dot}, 0, $secret],
     # Its boxes take a linear value and are plain numbers: one that is forgotten is a secret that nothing wipes.
     ['std.hot', qr{\bstd${dot}hot\b}, 1],
-    ['plain bytes of a secret', qr{\b(?:secret_take|read_preview_key|preview_open)\s*\(}, 1, $presenter, $fakes, $secret],
+    ['plain bytes of a secret', qr{\b(?:secret_take|read_preview_key|preview_open)$gap\(}, 1, $presenter, $fakes, $secret],
     # The text of any answer, a job's among them.
-    ['raw answer', qr{\bread_into\s*\(|\bjob_result\b}, 1, $presenter, $fakes],
+    ['raw answer', qr{\bread_into$gap\(|\bjob_result\b}, 1, $presenter, $fakes],
     ['JobResult', qr{\bJobResult\b}, 1, $presenter, $fakes, $jobs],
     # The C functions under the two services, and any that a file declares for itself.
     ['C functions', qr{\b(?:PresenterSys|MacSys)\b}, 1, $presenter, $main],
     ['extern', qr{\bextern\b}, 1, $presenter],
     # The bytes given with an action may be a secret's. `%no_secret` has the files that may give none.
-    ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act\s*(?=\()}, 1, $presenter, $fakes, $secret],
+    ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act$gap(?=\()}, 1, $presenter, $fakes, $secret],
 );
 my %no_secret = map { $_ => 1 } $app, $jobs;
 my $arguments = qr{(?<given>\((?:[^()]++|(?&given))*\))};
@@ -220,6 +220,7 @@ my @mistakes = (
     ['secret of an action', 'src/app.blood', "ravine.presenter\n    .act(action, mut typed)\n"],
     ['secret of an action', 'src/jobs.blood', "act(first, mut none); act(second(1), mut typed); act(third, mut none)\n"],
     ['secret of an action', 'src/jobs.blood', "let none: [u8] = typed\nravine.presenter.act(action, mut none)\n"],
+    ['secret of an action', 'src/a.blood', "layer Steal: PresenterApi { fn act // comment\n(action: str, mut s: [u8]) -> Result<u64, u32> { .Ok(0) } }\n"],
     # These are none.
     ['', 'src/app.blood', "let none: [u8; 0] = []\nravine.presenter.act(of(it), mut none)\noffer.act(s)\n"],
     ['', 'src/jobs.blood', "namespace ravine.app\ngot<ravine.presenter.JobResult>(.JobResult(of), mut scratch)\n"],
