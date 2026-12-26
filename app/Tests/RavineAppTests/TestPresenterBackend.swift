@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Dispatch
 import Foundation
 
@@ -497,8 +499,33 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
         let history: String?
         let kind: String
         let data: JSONValue?
-        /// Copied bytes of `SecretBytes` before the test double wiped it, when a secret was passed.
-        let secretBytes: [UInt8]?
+        /// Length and SHA-256 hex digest computed inside `SecretBytes.consumeAndWipe` when a secret was passed.
+        /// Plaintext secret bytes never leave `consumeAndWipe`.
+        let secretLength: Int?
+        let secretSha256: String?
+
+        func matchesSecret(_ expected: some Sequence<UInt8>) -> Bool {
+            guard let secretLength, let secretSha256 else { return false }
+            var hasher = SHA256()
+            var count = 0
+            let handled: Bool = expected.withContiguousStorageIfAvailable { buf in
+                count = buf.count
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+                return true
+            } ?? false
+            if !handled {
+                var byte: UInt8 = 0
+                defer { _ = withUnsafeMutableBytes(of: &byte) { memset_s($0.baseAddress!, 1, 0, 1) } }
+                for b in expected {
+                    byte = b
+                    withUnsafeBytes(of: &byte) { hasher.update(bufferPointer: $0) }
+                    count += 1
+                }
+            }
+            guard count == secretLength else { return false }
+            let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            return digest == secretSha256
+        }
     }
 
     struct ReceiptScopeKey: Hashable, Sendable {
@@ -855,15 +882,29 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
             return showHandler
         }
         try handler?(parsed)
-        lock.withLock { shownViewsStorage.append(parsed) }
-        bump(.record, notify: false)
+        try withLocked { () throws(RavineError) in
+            guard !closed else { throw Self.closedError }
+            shownViewsStorage.append(parsed)
+        }
+        bump(.record, notify: true)
     }
 
     func act(actionJSON: Data, secret: SecretBytes?) throws(RavineError) -> PresenterActed {
         defer { secret?.wipe() }
-        var captured: [UInt8]?
+        try withLocked { () throws(RavineError) in
+            guard !closed else { throw Self.closedError }
+        }
+        var secretLength: Int?
+        var secretSha256: String?
         if let secret {
-            captured = try secret.consumeAndWipe { raw -> [UInt8] in Array(raw) }
+            let (len, digest) = try secret.consumeAndWipe { raw -> (Int, String) in
+                var hasher = SHA256()
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(raw))
+                let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                return (raw.count, hex)
+            }
+            secretLength = len
+            secretSha256 = digest
         }
         let parsed = try Self.parseObject(actionJSON)
         let host = UInt32(parsed["host"]?.uint64Value ?? 0)
@@ -871,8 +912,23 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
         let doObj = parsed["do"]
         let kind = doObj?["kind"]?.stringValue ?? ""
         let data = doObj?["data"]
+
+        // Enforce Zig's `adds_secret` and `SecretValue.capacity` guards when a secret is supplied.
+        if let secretLength {
+            let addsSecret = kind == "call"
+                && data?["kind"]?.stringValue == "secrets"
+                && data?["data"]?["kind"]?.stringValue == "add"
+            if secretLength > 0 && !addsSecret {
+                throw .failed(.invalidArgument, message: "invalid_argument")
+            }
+            if secretLength > 65_536 {
+                throw .failed(.invalidInput, message: "invalid_input")
+            }
+        }
+
         let recorded = RecordedAction(
-            raw: actionJSON, json: parsed, host: host, history: history, kind: kind, data: data, secretBytes: captured)
+            raw: actionJSON, json: parsed, host: host, history: history, kind: kind, data: data,
+            secretLength: secretLength, secretSha256: secretSha256)
 
         let handler: (@Sendable (RecordedAction, TestPresenterBackend) throws(RavineError) -> PresenterActed)? =
             try withLocked { () throws(RavineError) in
@@ -895,9 +951,23 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
                 hosts[host]?.isFollowed = false
                 return .queued(0)
             case "verify_record":
-                let computer = data?["computer"]?.uint64Value ?? 0
-                if let seen = history, let current = hosts[host]?.history, seen != current {
+                guard let h = hosts[host] else {
+                    throw .failed(.invalidArgument, message: "invalid_argument")
+                }
+                guard let computer = data?["computer"]?.uint64Value else {
+                    throw .failed(.invalidArgument, message: "invalid_argument")
+                }
+                guard h.isFollowed, h.phase == .live, let current = h.history else {
+                    throw .failed(.engineUnreachable, message: "engine_unreachable")
+                }
+                if let seen = history, seen != current {
                     throw .failed(.historyChanged, message: "history_changed")
+                }
+                let known = computer == 0
+                    || (h.computers?.contains(where: { $0.id == computer }) ?? false)
+                    || h.records[computer] != nil
+                guard known else {
+                    throw .failed(.unknownComputer, message: "unknown_computer")
                 }
                 verifiedRecordsStorage.append((host: host, computer: computer))
                 return .queued(0)
@@ -914,7 +984,15 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
     func read<T>(queryJSON: Data, _ body: (UnsafeRawBufferPointer) throws(RavineError) -> T) throws(RavineError) -> T {
         let query = try Self.parseObject(queryJSON)
         let payload = try answerQuery(query)
-        let bytes = payload.json()
+        var bytes = payload.json()
+        defer {
+            let count = bytes.count
+            bytes.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress, count > 0 {
+                    _ = memset_s(base, count, 0, count)
+                }
+            }
+        }
         return try bytes.withUnsafeBytes { raw throws(RavineError) in try body(raw) }
     }
 
@@ -1057,7 +1135,9 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
                 let filtered = Self.filterRecordRows(record.rows, filter: filter)
                 let slice = Array(filtered.dropFirst(first).prefix(count))
                 let hasMore = filtered.count > first + count
-                let reports = record.totalReports ?? UInt64(record.rows.count { $0["row"]?["shown"]?.stringValue == "report" })
+                let reports = record.totalReports ?? UInt64(record.rows.count {
+                    $0["row"]?["shown"]?.stringValue == "report" && $0["row"]?["moment"]?.boolValue != true
+                })
                 var members: [String: JSONValue?] = [
                     "v": .int(10),
                     "rows": .array(slice),
@@ -1216,15 +1296,32 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
     }
 
     private static func filterRecordRows(_ rows: [JSONValue], filter: JSONValue?) -> [JSONValue] {
-        guard let filter else { return rows }
-        let shows = filter["is"]?.stringValue ?? "all"
-        let search = (filter["search"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let kindsBits = filter["kinds"]?.uint64Value
+        let shows = filter?["is"]?.stringValue ?? "all"
+        let search = (filter?["search"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kindsBits = filter?["kinds"]?.uint64Value
+        let sinceNs = filter?["since_ns"]?.int64Value
+        let untilNs = filter?["until_ns"]?.int64Value
         return rows.filter { row in
-            if shows == "fact", row["row"]?["shown"]?.stringValue == "report" { return false }
-            if shows == "report", row["row"]?["shown"]?.stringValue != "report" { return false }
-            if let kindsBits, let q = row["row"]?["query"]?.stringValue, let kind = RecordQueryKind(rawValue: q) {
-                if kindsBits & kind.bit == 0 { return false }
+            if case .object(let readRow)? = row["row"] {
+                if let moment = readRow["moment"], moment != .null, moment.boolValue != false {
+                    return false
+                }
+                if let kindsBits {
+                    guard let q = readRow["query"]?.stringValue,
+                          let kind = RecordQueryKind(rawValue: q),
+                          (kindsBits & kind.bit) != 0
+                    else { return false }
+                }
+                let isReport = readRow["query"]?.stringValue == "report" || readRow["shown"]?.stringValue == "report"
+                if shows == "fact", isReport { return false }
+                if shows == "report", !isReport { return false }
+                if sinceNs != nil || untilNs != nil {
+                    guard let timeNs = readRow["time_ns"]?.int64Value else { return false }
+                    if let sinceNs, timeNs < sinceNs { return false }
+                    if let untilNs, timeNs > untilNs { return false }
+                }
+            } else if kindsBits != nil || shows != "all" {
+                return false
             }
             if !search.isEmpty {
                 let raw = row["raw"]?.stringValue ?? ""

@@ -41,8 +41,11 @@ extension PresenterFleet {
     public var baseImageStatus: BaseImageStatus? {
         guard let image, let state = image["state"]?.stringValue.flatMap(BaseImageStatus.State.init) else { return nil }
         return BaseImageStatus(
-            state: state, downloadedBytes: image["downloaded_bytes"]?.uint64Value ?? 0, totalBytes: image["total_bytes"]?.uint64Value ?? 0,
-            image: image["image"]?.stringValue ?? "", message: image["message"]?.stringValue ?? "")
+            state: state,
+            downloadedBytes: (image["downloaded_bytes"] ?? image["downloadedBytes"])?.uint64Value ?? 0,
+            totalBytes: (image["total_bytes"] ?? image["totalBytes"])?.uint64Value ?? 0,
+            image: image["image"]?.stringValue ?? "",
+            message: image["message"]?.stringValue ?? "")
     }
 }
 
@@ -221,10 +224,15 @@ extension PresenterHistoryRow {
     /// Converts this wire row into a `HistoryEntry` matching `HistoryBuilder`'s shape.
     public func historyEntry(in currentHistory: String?) -> HistoryEntry? {
         guard let category = historyCategory else { return nil }
+        let revert: HistoryRevertAction? = if let history, history == currentHistory {
+            revertAction(in: history)
+        } else {
+            nil
+        }
         return HistoryEntry(
             id: entryId, eventSeq: seq, time: time, computer: computer, category: category,
             title: title, kind: .fact, source: historySource,
-            revert: currentHistory.flatMap { revertAction(in: $0) })
+            revert: revert)
     }
 }
 

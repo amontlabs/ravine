@@ -872,13 +872,15 @@ import Testing
         #expect(notAllowedText.contains("OPENAI_KEY"))
         #expect(h.bridge.readText(.failed(.logDamaged, message: "log_damaged")) == RavineError.failed(.logDamaged, message: "log_damaged").readMessage)
 
-        // 8. Secret bytes captured by TestPresenterBackend and wiped immediately.
+        // 8. Secret length & SHA-256 digest captured inside consumeAndWipe; bytes wiped immediately.
         let secret = SecretBytes(copying: Array("SECRET_PAYLOAD".utf8))
         guard case .started = try h.bridge.act(.addSecret(name: "NEW", allowedHosts: ["a.dev"], value: secret)) else {
             throw E2EFailure("addSecret not started")
         }
         #expect(secret.isWiped && secret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
-        #expect(h.backend.recordedActions.last?.secretBytes == Array("SECRET_PAYLOAD".utf8))
+        #expect(h.backend.recordedActions.last?.secretLength == "SECRET_PAYLOAD".utf8.count)
+        #expect(h.backend.recordedActions.last?.matchesSecret("SECRET_PAYLOAD".utf8) == true)
+        #expect(h.backend.recordedActions.last?.matchesSecret("WRONG_PAYLOAD".utf8) == false)
 
         // 9. Async watcher wake via bump(notify: true).
         let beforeAux = h.bridge.auxVersion
@@ -931,15 +933,34 @@ import Testing
         #expect(w.scope(of: 1) == .receipt(ReceiptSpan(from: 2, to: 5)))
 
         let filter = PresenterRecordFilter(shows: .reports, search: "needle")
-        try w.syncView(to: h.bridge, record: filter, selected: 42, docks: [.secrets], visiblePanels: [.init(extension: "ext", panel: "p")], pollsFleet: true)
+        try w.syncView(to: h.bridge, record: filter, selected: .line(42), docks: [.secrets], visiblePanels: [.init(extension: "ext", panel: "p")], pollsFleet: true)
         #expect(h.bridge.view.computer == 1 && h.bridge.view.lens == .diff)
         #expect(h.bridge.view.scope == PresenterView.Scope(from: 2, to: 5))
         #expect(h.bridge.view.record == filter && h.bridge.view.selected == 42)
         #expect(h.bridge.view.docks == [.secrets] && h.bridge.view.pollsFleet)
         #expect(h.backend.lastShownView?["computer"]?.uint64Value == 1)
 
+        // RecordSelectionUpdate.unchanged preserves selection; .none clears it; selectRecordLine sets/clears it.
+        try w.syncView(to: h.bridge, selected: .unchanged)
+        #expect(w.selectedRecordSeq == 42 && h.bridge.view.selected == 42)
+        try w.syncView(to: h.bridge, selected: .none)
+        #expect(w.selectedRecordSeq == nil && h.bridge.view.selected == nil)
+        w.selectRecordLine(77)
+        #expect(w.selectedRecordSeq == 77 && w.presenterView().selected == 77)
+
         w.returnToLive(for: 1)
         #expect(w.scope(of: 1) == .live)
+
+        // Switching computers clears selectedRecordSeq; Overview never passes selected.
+        w.openComputer(2, in: h.bridge.projection)
+        #expect(w.selectedRecordSeq == nil && w.presenterView().selected == nil)
+        w.selectRecordLine(88)
+        w.showOverview()
+        #expect(w.selectedRecordSeq == nil && w.presenterView().selected == nil)
+        w.selectRecordLine(99)
+        #expect(w.presenterView().selected == nil, "Overview never sends a selected line")
+        w.openComputer(1, in: h.bridge.projection)
+        #expect(w.selectedRecordSeq == nil)
 
         // Retries, history filters & toast dismissal.
         let beforeTry = w.triesAgain
@@ -974,6 +995,171 @@ import Testing
                 PresenterTestWire.computerRow(id: 2, name: "beta"),
             ]).json()))
         #expect(w2.peerTabOrder == [2, 1])
+
+        await h.close()
+    }
+
+    /// Covers Wave 0B judge fixes: camelCase baseImageStatus decoding, history reset of non-paused toasts/docks/panels/selection,
+    /// dock pruning, direct pauseCause replacement, verifyRecord guards, secret guards, filterRecordRows parity, show notification,
+    /// historyEntry revert history check, and damagedAncestor self-reference guard.
+    @Test func wave0BJudgeFixesHold() async throws {
+        let h = try PresenterHarness(hosts: [.local, .remote("devbox")])
+        let w = h.window
+        let h1 = PresenterTestWire.historyHex(1)
+        let h2 = PresenterTestWire.historyHex(2)
+
+        // HIGH #3: PresenterFleet.baseImageStatus reads camelCase keys produced by RavineJSON.decode AND snake_case keys.
+        h.backend.setFleetImage(.members([
+            "state": .string("downloading"),
+            "downloaded_bytes": .uint(250_000_000),
+            "total_bytes": .uint(500_000_000),
+            "image": .string("Ubuntu 26.04 LTS arm64 cloud image"),
+            "message": .string("Downloading"),
+        ]))
+        h.backend.bump(.fleet, notify: false)
+        h.sync()
+        let decodedImage = try #require(h.bridge.fleet.baseImageStatus)
+        #expect(decodedImage.state == .downloading)
+        #expect(decodedImage.downloadedBytes == 250_000_000 && decodedImage.totalBytes == 500_000_000)
+        #expect(decodedImage.percent == 50 && decodedImage.image == "Ubuntu 26.04 LTS arm64 cloud image")
+        let directSnake = PresenterFleet(hosts: [], image: .members([
+            "state": .string("converting"),
+            "downloaded_bytes": .uint(100),
+            "total_bytes": .uint(400),
+        ]))
+        #expect(directSnake.baseImageStatus?.downloadedBytes == 100 && directSnake.baseImageStatus?.totalBytes == 400)
+
+        // MEDIUM #6: verifyRecord requires a seen history (.engineUnreachable before first projection).
+        #expect(throws: RavineError.failed(.engineUnreachable, message: "verify_record")) {
+            try h.bridge.verifyRecord(computer: 1)
+        }
+        #expect(throws: RavineError.failed(.engineUnreachable, message: "engine_unreachable")) {
+            try h.backend.verifyRecord(host: 0, history: h1, computer: 1)
+        }
+
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "alpha", state: .running),
+                PresenterTestWire.computerRow(id: 2, name: "beta", state: .paused, pauseCause: .diskFull),
+            ]))
+        // Unknown computer rejected with .unknownComputer in TestPresenterBackend.
+        #expect(throws: RavineError.failed(.unknownComputer, message: "unknown_computer")) {
+            try h.bridge.verifyRecord(computer: 999)
+        }
+
+        // LOW #8: direct pauseCause change (.diskFull -> .diskFailed) replaces the .paused toast in place.
+        let initialPauseToast = try #require(w.toasts.items.first { $0.about == .paused(computer: 2) })
+        #expect(initialPauseToast.message == UserText.paused("beta", for: .diskFull, on: .local))
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 2,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "alpha", state: .running),
+                PresenterTestWire.computerRow(id: 2, name: "beta", state: .paused, pauseCause: .diskFailed),
+            ]))
+        let updatedPauseToasts = w.toasts.items.filter { $0.about == .paused(computer: 2) }
+        #expect(updatedPauseToasts.count == 1)
+        #expect(updatedPauseToasts[0].message == UserText.paused("beta", for: .diskFailed, on: .local))
+
+        // HIGH #2: activeDocks prunes docks targeting dropped computers while retaining host-wide docks.
+        w.openComputer(1, in: h.bridge.projection)
+        w.selectRecordLine(12)
+        w.activeDocks = [.checkpoints(computer: 1), .checkpoints(computer: 2), .secrets, .extension(id: "ext", computer: 1), .extension(id: "ext", computer: nil)]
+        w.visiblePanels = [.init(extension: "ext", panel: "p")]
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 3,
+            computers: [PresenterTestWire.computerRow(id: 2, name: "beta", state: .running)]))
+        #expect(w.activeView == .overview && w.selectedRecordSeq == nil)
+        #expect(w.activeDocks == [.checkpoints(computer: 2), .secrets, .extension(id: "ext", computer: nil)])
+
+        // HIGH #1 & HIGH #2: history change clears ALL toasts (including non-.paused), selectedRecordSeq, activeDocks, visiblePanels.
+        w.openComputer(2, in: h.bridge.projection)
+        w.selectRecordLine(55)
+        w.pushToast(.error, "Non-paused notice from h1")
+        #expect(w.toasts.items.count == 1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: h2, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "fresh", state: .running)]))
+        #expect(w.toasts.items.isEmpty)
+        #expect(w.selectedRecordSeq == nil && w.activeDocks.isEmpty && w.visiblePanels.isEmpty)
+
+        // HIGH #4: adds_secret and 65_536-byte capacity guards in TestPresenterBackend.act (wiping secret on refusal).
+        let wrongActionSecret = SecretBytes(copying: Array("SHOULD_NOT_PASS".utf8))
+        #expect(throws: RavineError.failed(.invalidArgument, message: "invalid_argument")) {
+            _ = try h.backend.act(host: 0, history: h2, "call", UserAction.start(computer: 1).engineCall, secret: wrongActionSecret)
+        }
+        #expect(wrongActionSecret.isWiped && wrongActionSecret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        let oversizedSecret = SecretBytes(copying: [UInt8](repeating: 0x41, count: 65_537))
+        #expect(throws: RavineError.failed(.invalidInput, message: "invalid_input")) {
+            _ = try h.backend.act(
+                host: 0, history: h2, "call",
+                UserAction.addSecret(name: "BIG", allowedHosts: ["a.dev"], value: SecretBytes(count: 0)).engineCall,
+                secret: oversizedSecret)
+        }
+        #expect(oversizedSecret.isWiped && oversizedSecret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+
+        // MEDIUM #7: show(viewJSON:) wakes watcher asynchronously & filterRecordRows matches Zig lists().
+        let beforeRecord = h.bridge.recordVersion
+        try h.bridge.show(PresenterView(computer: 1))
+        try await waitUntil("show(viewJSON:) notifies watcher") { h.bridge.recordVersion > beforeRecord }
+
+        h.backend.modifyRecord(host: 0, computer: 1) { rec in
+            rec.rows = [
+                PresenterTestWire.recordRow(seq: 1, computer: 1, timeNs: 1_000, kind: "model_call", fields: ["model": .string("m1")]),
+                PresenterTestWire.recordRow(seq: 2, computer: 1, timeNs: 2_000, kind: "control", fields: ["control": .string("checkpoint_moment")], moment: true),
+                PresenterTestWire.recordRow(seq: 3, computer: 1, timeNs: 3_000, kind: "agent_note", is: .report, fields: ["text": .string("note")]),
+                PresenterTestWire.unreadableRow(seq: 4, computer: 1, raw: "corrupt-note"),
+            ]
+        }
+        let allRows = try h.bridge.recordRows(PresenterRecordWindow(computer: 1, count: 10)).rows
+        #expect(allRows.map(\.seq) == [1, 3, 4], "moment mark excluded even with unfiltered query")
+        let boundedRows = try h.bridge.recordRows(
+            PresenterRecordWindow(computer: 1, filter: .init(sinceNs: 1_500, untilNs: 3_500), count: 10)).rows
+        #expect(boundedRows.map(\.seq) == [3, 4], "since_ns/until_ns filters readable rows while keeping unreadable when kinds==nil && shows==.all")
+        let factsOnly = try h.bridge.recordRows(
+            PresenterRecordWindow(computer: 1, filter: .init(shows: .facts), count: 10)).rows
+        #expect(factsOnly.map(\.seq) == [1], "unreadable rows excluded when shows != .all")
+        let kindsOnly = try h.bridge.recordRows(
+            PresenterRecordWindow(computer: 1, filter: .init(kinds: [.modelCall]), count: 10)).rows
+        #expect(kindsOnly.map(\.seq) == [1], "unreadable rows excluded when kinds != nil")
+
+        // LOW #9: historyEntry only populates revert when row.history == currentHistory (and non-nil).
+        let revertCall = UserAction.setNetworkMode(computer: 1, mode: .limited).engineCall
+        let sameHist = PresenterHistoryRow(seq: 1, history: h2, computer: 1, category: "boundary", title: "Opened", revert: revertCall)
+        let otherHist = PresenterHistoryRow(seq: 2, history: h1, computer: 1, category: "boundary", title: "Old", revert: revertCall)
+        let nilHist = PresenterHistoryRow(seq: 3, history: nil, computer: 1, category: "boundary", title: "V0", revert: revertCall)
+        #expect(sameHist.historyEntry(in: h2)?.revert != nil)
+        #expect(otherHist.historyEntry(in: h2)?.revert == nil)
+        #expect(nilHist.historyEntry(in: h2)?.revert == nil)
+        #expect(sameHist.historyEntry(in: nil)?.revert == nil)
+
+        // LOW #9: damagedAncestor ignores self-referential damagedAbove == computer.
+        h.backend.stageCheck(host: 0, computer: 1, check: nil, damagedAbove: 1)
+        h.sync()
+        #expect(h.bridge.damagedAncestor(of: 1) == nil)
+
+        // LOW #9: non-shown-host forkAncestors and secretsWithoutValue track `fleet` for @Observable invalidation.
+        let devbox = HostID.remote("devbox")
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "parent", state: .running),
+                PresenterTestWire.computerRow(id: 2, name: "child", state: .running, parentComputer: 1, parentCheckpoint: 5),
+            ],
+            secrets: [PresenterTestWire.secretRow(id: 10, name: "REMOTE_KEY", hosts: ["api.example.com"])]),
+            on: devbox)
+        h.backend.stageSecrets([PresenterTestWire.secretSummary(id: 10, name: "REMOTE_KEY", valueMissing: true)], host: 1)
+        h.sync()
+        final class Invalidated: @unchecked Sendable { var count = 0 }
+        let forkInv = Invalidated()
+        let secInv = Invalidated()
+        withObservationTracking { _ = h.bridge.forkAncestors(of: 2, on: devbox) } onChange: { forkInv.count += 1 }
+        withObservationTracking { _ = h.bridge.secretsWithoutValue(on: devbox) } onChange: { secInv.count += 1 }
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "parent", state: .stopped)]),
+            on: devbox)
+        #expect(forkInv.count == 1 && secInv.count == 1)
 
         await h.close()
     }

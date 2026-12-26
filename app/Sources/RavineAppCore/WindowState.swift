@@ -2,6 +2,13 @@ import Foundation
 import Observation
 import RavineClient
 
+/// How a `PresenterView` update changes the inspected record line selection.
+public enum RecordSelectionUpdate: Equatable, Sendable {
+    case unchanged
+    case none
+    case line(UInt64)
+}
+
 /// View-local and per-host window state, cleanly decoupled from engine state (`PresenterBridge`).
 ///
 /// Each host followed by `FleetStore` owns one `WindowState` holding navigation, per-computer lens
@@ -21,6 +28,7 @@ public final class WindowState {
     public internal(set) var activeView: ActiveView = .overview {
         didSet {
             guard activeView != oldValue else { return }
+            if selectedRecordSeq != nil { selectedRecordSeq = nil }
             tracer?.record(category: .store, name: "window.activeView", fields: ["view": Self.traceName(activeView)])
         }
     }
@@ -106,8 +114,8 @@ public final class WindowState {
     @ObservationIgnored private var currentHistory: String?
     /// Present computer IDs from the last reconciled projection (`nil` before any projection).
     private var presentComputers: Set<UInt64>?
-    /// Computers already notified for a disk pause in the current history.
-    @ObservationIgnored private var pauseTold: Set<UInt64> = []
+    /// Computers already notified for a disk pause in the current history, and which cause was shown.
+    @ObservationIgnored private var pauseTold: [UInt64: PauseCause] = [:]
 
     public init(
         host: HostID = .local,
@@ -139,9 +147,12 @@ public final class WindowState {
             historyFilter = nil
             historyComputers = []
             activeView = .overview
+            selectedRecordSeq = nil
+            activeDocks = []
+            visiblePanels = []
             if extensionImport != .importing { extensionImport = .idle }
-            pauseTold = []
-            toasts.keep { _ in false }
+            pauseTold = [:]
+            if !toasts.items.isEmpty { toasts = ToastQueue() }
             peerTabOrder = savedPeerTabOrder(projection.history)
         }
         let present = Set(projection.computers.map(\.id))
@@ -152,6 +163,11 @@ public final class WindowState {
         }
         scopeByComputer = scopeByComputer.filter { present.contains($0.key) }
         lensByComputer = lensByComputer.filter { present.contains($0.key) }
+        let prunedDocks = activeDocks.filter { ask in
+            guard let computer = Self.targetComputer(of: ask) else { return true }
+            return present.contains(computer)
+        }
+        if prunedDocks != activeDocks { activeDocks = prunedDocks }
         reconcilePauseToasts(projection)
     }
 
@@ -161,14 +177,33 @@ public final class WindowState {
             case .paused(let id): projection.computer(id)?.pauseCause != nil
             }
         }
-        pauseTold = pauseTold.filter { projection.computer($0)?.pauseCause != nil }
+        pauseTold = pauseTold.filter { projection.computer($0.key)?.pauseCause != nil }
         for computer in projection.computers {
             guard let cause = computer.pauseCause else { continue }
-            if pauseTold.insert(computer.id).inserted {
+            if pauseTold[computer.id] != cause {
+                pauseTold[computer.id] = cause
                 toasts.push(
                     .warning, UserText.paused(computer.name, for: cause, on: host),
                     about: .paused(computer: computer.id))
             }
+        }
+    }
+
+    private static func targetComputer(of ask: PresenterAsk) -> UInt64? {
+        switch ask {
+        case .checkpoints(let c),
+             .hosts(let c),
+             .sshInfo(let c),
+             .recordHead(let c),
+             .receipts(let c, _, _),
+             .receipt(let c, _, _),
+             .diff(let c, _, _),
+             .panel(let c, _, _):
+            return c
+        case .extension(_, let c):
+            return c
+        case .secrets, .extensions, .panels:
+            return nil
         }
     }
 
@@ -414,10 +449,15 @@ public final class WindowState {
     // Syncing PresenterView into Zig
     // -----------------------------------------------------------------------------------------
 
+    /// Sets or clears the currently inspected record line sequence number.
+    public func selectRecordLine(_ seq: UInt64?) {
+        if selectedRecordSeq != seq { selectedRecordSeq = seq }
+    }
+
     /// Builds the `PresenterView` matching this window's current state (with optional per-field overrides).
     public func presenterView(
         record: PresenterRecordFilter? = nil,
-        selected: UInt64?? = nil,
+        selected: RecordSelectionUpdate = .unchanged,
         docks: [PresenterAsk]? = nil,
         visiblePanels: [PresenterView.Panel]? = nil,
         pollsFleet: Bool? = nil
@@ -427,13 +467,18 @@ public final class WindowState {
         let scope: PresenterView.Scope? = computer.flatMap { id in
             if case .receipt(let span) = self.scope(of: id) { PresenterView.Scope(span) } else { nil }
         }
+        let resolvedSelected: UInt64? = switch selected {
+        case .unchanged: selectedRecordSeq
+        case .none: nil
+        case .line(let seq): seq
+        }
         return PresenterView(
             host: 0,
             computer: computer,
             lens: lens,
             scope: scope,
             record: record ?? recordFilter,
-            selected: selected ?? selectedRecordSeq,
+            selected: computer == nil ? nil : resolvedSelected,
             docks: docks ?? activeDocks,
             visiblePanels: visiblePanels ?? self.visiblePanels,
             pollsFleet: pollsFleet ?? self.pollsFleet)
@@ -444,13 +489,17 @@ public final class WindowState {
         to bridge: PresenterBridge,
         host: HostID? = nil,
         record: PresenterRecordFilter? = nil,
-        selected: UInt64?? = nil,
+        selected: RecordSelectionUpdate = .unchanged,
         docks: [PresenterAsk]? = nil,
         visiblePanels: [PresenterView.Panel]? = nil,
         pollsFleet: Bool? = nil
     ) throws(RavineError) {
         if let record { recordFilter = record }
-        if let selected { selectedRecordSeq = selected }
+        switch selected {
+        case .unchanged: break
+        case .none: selectedRecordSeq = nil
+        case .line(let seq): selectedRecordSeq = seq
+        }
         if let docks { activeDocks = docks }
         if let visiblePanels { self.visiblePanels = visiblePanels }
         if let pollsFleet { self.pollsFleet = pollsFleet }

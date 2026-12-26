@@ -315,7 +315,8 @@ public final class PresenterBridge {
     public func verifyRecord(computer: UInt64?, on host: HostID? = nil) throws(RavineError) {
         try checkOpen()
         let num = try number(host)
-        try handle.verifyRecord(host: num, history: history(num), computer: computer ?? 0)
+        guard let seen = history(num) else { throw .failed(.engineUnreachable, message: "verify_record") }
+        try handle.verifyRecord(host: num, history: seen, computer: computer ?? 0)
     }
 
     /// Retries an automatic integrity check of the engine's own record.
@@ -361,6 +362,7 @@ public final class PresenterBridge {
         if host == nil || host == shownHost {
             p = projection
         } else if let num = try? number(host) {
+            _ = fleet
             p = try? handle.projection(host: num)
         } else {
             p = nil
@@ -380,7 +382,7 @@ public final class PresenterBridge {
     /// integrity failure, if any.
     public func damagedAncestor(of computer: UInt64, on host: HostID? = nil) -> (computer: UInt64, pin: VerifyPin)? {
         guard let resolved = host ?? shownHost, let hostState = self.host(resolved) else { return nil }
-        if let row = hostState.computers?.first(where: { $0.id == computer }), let above = row.damagedAbove {
+        if let row = hostState.computers?.first(where: { $0.id == computer }), let above = row.damagedAbove, above != computer {
             if let ancestorRow = hostState.computers?.first(where: { $0.id == above }),
                let check = ancestorRow.check, !check.isUnchecked
             {
@@ -411,6 +413,7 @@ public final class PresenterBridge {
         if host == nil || host == shownHost {
             shownSecrets = projection?.secrets ?? []
         } else if let num = try? number(host) {
+            _ = fleet
             shownSecrets = (try? handle.projection(host: num)?.secrets) ?? []
         } else {
             shownSecrets = []
