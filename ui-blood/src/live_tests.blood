@@ -1357,3 +1357,44 @@ test "LOW 4: closed overlays suppress background recipes_list and server_check V
         assert ravine.presenter.MacShellApi.FakeControl.announcements().any({ a => a.polite && a.text == "The check could not run." })
     }
 }
+
+test "pasting >256-byte multi-byte UTF-8 into Workspace filter keeps real C Presenter.show unpoisoned" {
+    provide {
+        ravine.presenter.PresenterSys, ravine.presenter.PresenterApi.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs
+    } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "ravine-live-filter")?
+        defer dir.close_quiet()
+        let engine = start_engine(dir.path())
+        defer end_engine(engine)
+
+        ravine.presenter.PresenterApi.open(config(dir.path()))?
+        defer { let _ = try ravine.presenter.PresenterApi.close(.Detach, 0) }
+        assert until({ => is_live() })
+
+        // Non-vacuous contrast: raw unclamped >256B search MUST be rejected by real C Presenter.show with INVALID_ARGUMENT.
+        let pasted = "${"🚀".repeat(40)}${"漢".repeat(47)}"
+        assert pasted.len() == 301
+        let raw_bad = ravine.presenter.View {
+            host: 0, computer: .Some(ITSELF), lens: .Record
+            record: ravine.presenter.Filter { search: pasted.clone() }
+        }
+        assert (try ravine.presenter.show(raw_bad)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT })
+
+        // Through ravine.state.reduce(.Filter) + State.view(): clamped to <= 256B on UTF-8 cluster boundary and accepted by real C Presenter.show!
+        let s = ravine.state.State.new()
+        let _ = ravine.state.reduce(mut s, .Fleet([ravine.state.HostSeen {
+            host: 0, history: .Some("0123456789abcdef0123456789abcdef"), is_local: true, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 0, id: ITSELF, name: "engine", state: .Running }]
+        }]))
+        let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: ITSELF }))
+        let _ = ravine.state.reduce(mut s, .Filter(ravine.presenter.Filter { search: pasted }))
+        let view = s.view()
+        // Real C Presenter.show MUST accept the encoded view (not return error.Damaged / INVALID_ARGUMENT).
+        assert (try ravine.presenter.show(view)).is_ok()
+        assert view.record.search.len() == 256
+        // RecordRows query from State.rows_query also stays clamped and succeeds against the real C presenter.
+        let .Some(q) = s.rows_query(16) else { assert false; return }
+        let scratch = std.bytes.Bytes.new()
+        assert (try ravine.presenter.read<ravine.presenter.RecordRows>(q, mut scratch)).is_ok()
+    }
+}

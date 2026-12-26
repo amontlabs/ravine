@@ -2134,3 +2134,38 @@ test "quitting from the menu bar deck closes the deck popover before opening Qui
     let _ = reduce(mut s, .Quit)
     assert !s.deck_open && s.overlay == .Some(.QuitConfirm)
 }
+
+test "Workspace filter search clamps >256B multi-byte UTF-8, ZWJ emoji, and single-cluster inputs cleanly in reduce, view, and rows_query" {
+    let s = window(1440.0, [.Open(.Workspace { host: 0, computer: 7 })])
+
+    // 1. 86 × 3-byte CJK "漢" = 258 bytes -> clamped to 85 × "漢" = 255 bytes.
+    let cjk = "漢".repeat(86)
+    assert cjk.len() == 258
+    let _ = reduce(mut s, .Filter(ravine.presenter.Filter { search: cjk }))
+    assert s.filter.search.len() == 255 && s.filter.search == "漢".repeat(85)
+    assert s.view().record.search.len() == 255
+
+    // 2. 250 ASCII 'a' + 25-byte ZWJ family emoji "👨‍👩‍👧‍👦" = 275 bytes -> snapped cleanly before the ZWJ cluster (250 bytes).
+    let zwj = "${"a".repeat(250)}👨‍👩‍👧‍👦"
+    assert zwj.len() == 275
+    let _ = reduce(mut s, .Filter(ravine.presenter.Filter { search: zwj }))
+    assert s.filter.search.len() == 250 && s.filter.search == "a".repeat(250)
+    assert s.view().record.search.len() == 250
+
+    // 3. Single >256B grapheme cluster ('a' + 140 × 2-byte combining acute accent = 281 bytes) -> codepoint-clamped <= 256B (255 bytes).
+    let giant = "a${"\u{0301}".repeat(140)}"
+    assert giant.len() == 281
+    let _ = reduce(mut s, .Filter(ravine.presenter.Filter { search: giant }))
+    assert s.filter.search.len() <= 256 && s.filter.search.len() == 255 && s.filter.search == "a${"\u{0301}".repeat(127)}"
+    assert s.view().record.search.len() == 255
+
+    // 4. Defense-in-depth: direct field mutation bypassing reduce still clamps in State.view() and State.rows_query().
+    s.filter.search = "🚀".repeat(80)
+    assert s.filter.search.len() == 320
+    assert s.view().record.search.len() == 256 && s.view().record.search == "🚀".repeat(64)
+    if s.rows_query(64) is .Some(.RecordRows(q)) {
+        assert q.filter.search.len() == 256 && q.filter.search == "🚀".repeat(64)
+    } else {
+        assert false
+    }
+}

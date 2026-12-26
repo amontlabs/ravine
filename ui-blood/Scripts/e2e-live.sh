@@ -149,7 +149,7 @@ fi
 
 need_app=0
 if [[ $skip_app -eq 0 ]]; then
-  if [[ $rebuild -eq 1 || ! -x "$app_exe" ]]; then
+  if [[ $rebuild -eq 1 || ! -x "$app_exe" || ! -f "$bundle/Contents/Resources/ravine_materials.metallib" ]]; then
     need_app=1
   elif [[ "$ui_blood/lib/libravine_client.a" -nt "$app_exe" \
        || "$zig_out/bin/ravine-engine" -nt "$app_exe" \
@@ -237,22 +237,36 @@ grep -q 'caps: \[.Fs, .Env, .Process, .Clock, .Stdio\]' "$probe_pkg/package.bloo
 
 probe_bin="$work/live_e2e_probe"
 probe_env=()
+fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
+fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
+fork_src=""
 if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
-  fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
-  fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
-  if [[ ( -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ) && -f "$BLOOD_FORK_SRC/std/package.blood" ]]; then
+  fork_src="$BLOOD_FORK_SRC"
+else
+  cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
+  if [[ -d "$cached_fork" ]]; then
+    fork_src="$cached_fork"
+  fi
+fi
+if [[ -n "$fork_src" ]]; then
+  [[ -d "$fork_src" ]] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
+  [[ -f "$fork_src/std/package.blood" ]] || die "Blood fork checkout $fork_src is missing std/package.blood"
+  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
+    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
+  if [[ -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ]]; then
     mkdir -p "$work/std-src"
-    git -C "$BLOOD_FORK_SRC" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
+    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
     printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
     (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood_bin" --db "$work/std-db" build --std-store "$work/std-store")
+    [[ -s "$work/std-store/sysroot.k2" ]] || die "failed to seal std-store from $fork_src ($fork_commit)"
     probe_env+=("BLOOD_STD_STORE=$work/std-store")
   fi
-  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]] && git -C "$BLOOD_FORK_SRC" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null; then
+  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]]; then
     mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
     mkdir -p "$work/pkg-cache/git"
-    git clone --bare --quiet "$BLOOD_FORK_SRC" "$mirror"
+    git clone --bare --quiet "$fork_src" "$mirror"
     git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
-    (cd -- "$probe_pkg" && BLOOD_PKG_CACHE="$work/pkg-cache" "$blood_bin" pkg fetch --offline >/dev/null)
+    (cd -- "$probe_pkg" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood_bin" pkg fetch --offline >/dev/null)
     probe_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
   fi
 fi

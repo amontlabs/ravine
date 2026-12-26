@@ -1016,8 +1016,9 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
                 let is_working = data.adding is .Checking | .Installing
                 ravine.parts.optical_button_id(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, key_state(!is_working), "ravine.panel.hosts.back", send(.Show(.List)), look)
                 match data.adding {
-                    .Idle | .Failed => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, key_state(!data.drafts.target.trim().is_empty()), "ravine.panel.hosts.checkAgain", send(.Local(.CheckServer)), look)
-                    .Checking => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Raised, .InFlight, "ravine.panel.hosts.checkAgain", send(.Local(.CheckServer)), look)
+                    .Idle => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, key_state(!data.drafts.target.trim().is_empty()), "ravine.panel.hosts.add", send(.Local(.CheckServer)), look)
+                    .Failed => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, key_state(!data.drafts.target.trim().is_empty()), "ravine.panel.hosts.checkAgain", send(.Local(.CheckServer)), look)
+                    .Checking => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_CHECK_HOST, .Raised, .InFlight, "ravine.panel.hosts.add", send(.Local(.CheckServer)), look)
                     .Checked => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_INSTALL_AND_ADD, .Primary, .Ready, "ravine.panel.hosts.installAndAdd", send(.Local(.AddServer)), look)
                     .Installing => ravine.parts.optical_button_id(mut v, "next", ravine.copy.ONBOARDING_INSTALL_AND_ADD, .Raised, .InFlight, "ravine.panel.hosts.installAndAdd", send(.Local(.AddServer)), look)
                 }

@@ -11,6 +11,7 @@
 # the store to build in; the default is one that is made for this build and removed after it. The app is signed ad hoc:
 # it is for this Mac, and is not a release.
 set -euo pipefail
+export BLOOD_DAEMON=0
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 app="$(cd "$here/../app" && pwd)"
@@ -138,26 +139,41 @@ macos_sdk="$(xcrun --sdk macosx --show-sdk-path)" || die "macOS SDK not found"
 "$metallib_bin" "$work/ravine_materials.air" -o "$work/ravine_materials.metallib"
 "$metallib_bin" --app-store-validate "$work/ravine_materials.metallib"
 
-# When BLOOD_FORK_SRC points at a local checkout of the pinned Blood fork, seal its std/ into a
-# temporary std-store (unless BLOOD_STD_STORE already names an existing sealed store) so the built
-# app uses the fork's std/rt/buf.blood, and seed an offline package mirror if BLOOD_PKG_CACHE is unset.
+# Resolve pinned Blood fork checkout (explicit BLOOD_FORK_SRC or cached tool dir), seal its std/
+# into a temporary std-store (unless BLOOD_STD_STORE already names an existing sealed store) so the
+# built app uses the fork's std/rt/buf.blood, and seed an offline package mirror if BLOOD_PKG_CACHE
+# is unset. Fail closed whenever an explicitly supplied or cached fork lacks std/ or BLOOD_FORK_COMMIT.
 build_env=()
+fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$here/PIN")"
+fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$here/PIN")"
+fork_src=""
 if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
-  fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$here/PIN")"
-  fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$here/PIN")"
-  if [[ ( -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ) && -f "$BLOOD_FORK_SRC/std/package.blood" ]]; then
+  fork_src="$BLOOD_FORK_SRC"
+else
+  cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
+  if [[ -d "$cached_fork" ]]; then
+    fork_src="$cached_fork"
+  fi
+fi
+if [[ -n "$fork_src" ]]; then
+  [[ -d "$fork_src" ]] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
+  [[ -f "$fork_src/std/package.blood" ]] || die "Blood fork checkout $fork_src is missing std/package.blood"
+  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
+    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
+  if [[ -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ]]; then
     mkdir -p "$work/std-src"
-    git -C "$BLOOD_FORK_SRC" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
+    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
     printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
     (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store")
+    [[ -s "$work/std-store/sysroot.k2" ]] || die "failed to seal std-store from $fork_src ($fork_commit)"
     build_env+=("BLOOD_STD_STORE=$work/std-store")
   fi
-  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]] && git -C "$BLOOD_FORK_SRC" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null; then
+  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]]; then
     mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
     mkdir -p "$work/pkg-cache/git"
-    git clone --bare --quiet "$BLOOD_FORK_SRC" "$mirror"
+    git clone --bare --quiet "$fork_src" "$mirror"
     git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
-    (cd "$here" && BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" pkg fetch --offline >/dev/null)
+    (cd "$here" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" pkg fetch --offline >/dev/null)
     build_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
   fi
 fi

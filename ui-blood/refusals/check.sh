@@ -61,6 +61,52 @@ done
 fail=0
 checked=0
 
+# Resolve pinned Blood fork checkout (explicit BLOOD_FORK_SRC or cached tool dir), seal its std/
+# into $tmp/std-store when BLOOD_STD_STORE is unset or 0, and seed an offline package mirror when
+# BLOOD_PKG_CACHE is unset. Fail closed if an explicit or cached fork lacks std/ or BLOOD_FORK_COMMIT.
+fork_commit=$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$pkg/PIN")
+fork_repo=$(sed -n 's/^BLOOD_FORK_REPO=//p' "$pkg/PIN")
+fork_src=""
+if [ -n "${BLOOD_FORK_SRC:-}" ]; then
+    fork_src=$BLOOD_FORK_SRC
+else
+    cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
+    if [ -d "$cached_fork" ]; then
+        fork_src=$cached_fork
+    fi
+fi
+if [ -n "$fork_src" ]; then
+    if [ ! -d "$fork_src" ] || [ ! -f "$fork_src/std/package.blood" ]; then
+        echo "FAIL: Blood fork checkout $fork_src is missing std/package.blood" >&2
+        exit 2
+    fi
+    if ! git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null 2>&1; then
+        echo "FAIL: Blood fork checkout $fork_src does not contain pinned commit $fork_commit" >&2
+        exit 2
+    fi
+    if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
+        mkdir -p -- "$tmp/std-src" || exit 1
+        git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$tmp/std-src" || exit 1
+        printf 'Workspace { members: ["std"] }\n' > "$tmp/std-src/workspace.blood" || exit 1
+        (cd -- "$tmp/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$tmp/std-db" build --std-store "$tmp/std-store" >/dev/null) || {
+            echo "FAIL: could not seal std-store from $fork_src ($fork_commit)" >&2
+            exit 2
+        }
+        [ -s "$tmp/std-store/sysroot.k2" ] || { echo "FAIL: sealed std-store missing sysroot.k2" >&2; exit 2; }
+        BLOOD_STD_STORE="$tmp/std-store"
+        export BLOOD_STD_STORE
+    fi
+    if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
+        mirror="$tmp/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+        mkdir -p -- "$tmp/pkg-cache/git" || exit 1
+        git clone --bare --quiet "$fork_src" "$mirror" || exit 1
+        git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git" || exit 1
+        (cd -- "$ws" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$tmp/pkg-cache" "$blood" pkg fetch --offline >/dev/null) || exit 1
+        BLOOD_PKG_CACHE="$tmp/pkg-cache"
+        export BLOOD_PKG_CACHE
+    fi
+fi
+
 # Runs `blood check` on the copy: sets `out` and `rc`.
 check_copy() {
     rc=0

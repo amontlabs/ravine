@@ -2959,8 +2959,11 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
     for want in [
         "ravine.panel.hosts.targetField", "ravine.panel.hosts.nameField",
         "ravine.panel.hosts.dataDirField", "ravine.panel.hosts.back",
-        "ravine.panel.hosts.checkAgain",
+        "ravine.panel.hosts.add",
     ] { assert has_ax_id(sv_add_ids, want) }
+    sv.adding = .Failed
+    sv_b.show(sv)
+    assert has_ax_id(packed_ax_ids(sv_b.w), "ravine.panel.hosts.checkAgain")
 
     let ex = fake()
     let _ = ravine.state.reduce(mut ex.s, .Toggle(.Extensions))

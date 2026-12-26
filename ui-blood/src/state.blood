@@ -860,6 +860,23 @@ priv fn told(mut s: State, event: ravine.presenter.MacEvent) -> Vec<Effect> {
     []
 }
 
+/// Maximum UTF-8 byte length accepted by Zig `api.RecordSearchText` in `Presenter.show` and `RecordRows`.
+priv const FILTER_SEARCH_MAX_BYTES: u64 = 256
+
+/// Clamps `s` to at most `FILTER_SEARCH_MAX_BYTES` UTF-8 bytes on a grapheme-cluster boundary,
+/// falling back to a UTF-8 scalar boundary if a single grapheme cluster itself exceeds the cap.
+priv fn clamp_search(s: str) -> str {
+    if s.len() <= FILTER_SEARCH_MAX_BYTES { return s.clone() }
+    let at = ui.snap_utf8_cluster(s, 0, s.len(), FILTER_SEARCH_MAX_BYTES)
+    let cut = if at == 0 { s.floor_char_boundary(FILTER_SEARCH_MAX_BYTES) } else { at }
+    s[0..cut].clone()
+}
+
+priv fn clamp_filter(filter: ravine.presenter.Filter) -> ravine.presenter.Filter {
+    if filter.search.len() <= FILTER_SEARCH_MAX_BYTES { return filter.clone() }
+    ravine.presenter.Filter { search: clamp_search(filter.search), ..filter }
+}
+
 /// Takes `msg` into the state, and returns what is left to do outside it, in order.
 pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     let shown = slot(s.lens)
@@ -874,9 +891,12 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
                 rewind(mut s)
             }
         }
-        .Filter(filter) => if s.filter != filter {
-            s.filter = filter
-            rewind(mut s)
+        .Filter(filter) => {
+            let clamped = clamp_filter(filter)
+            if s.filter != clamped {
+                s.filter = move clamped
+                rewind(mut s)
+            }
         }
         .Select(line) => if in_computer { s.rows[shown].selected = line }
         .Scrolled { dy, count, height } => if in_computer { scroll(mut s.rows[shown], dy, count, height) }
@@ -994,7 +1014,7 @@ pub fn State.view(s: State) -> ravine.presenter.View {
             .Live => .None
             .Receipt { from, to } => .Some(ravine.presenter.Scope { from, to })
         }
-        record: s.filter.clone(), selected, docks, poll_fleet: s.deck_open
+        record: clamp_filter(s.filter), selected, docks, poll_fleet: s.deck_open
     }
 }
 
@@ -1009,6 +1029,6 @@ pub fn State.rows_query(s: State, count: u64) -> Option<ravine.presenter.Query> 
     .Some(.RecordRows(ravine.presenter.RowsQuery {
         host, computer, from, to
         first: std.num.min(at.first, std.u32.MAX_U64).to_u32(), count: (at.end - at.first).to_u32()
-        filter: s.filter.clone()
+        filter: clamp_filter(s.filter)
     }))
 }

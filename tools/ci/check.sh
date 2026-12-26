@@ -1638,12 +1638,50 @@ blood_resolve_fork() {
   "$ROOT/tools/ci/install-blood.sh" --verify --fork-only --print-fork
 }
 
-# blood_check_run: verifies pinned Blood compiler + ui-blood/PIN, then runs `blood check .` and
-# `blood lint src/` in an isolated store with BLOOD_DAEMON=0.
+# Prepares sealed BLOOD_STD_STORE (once per run) and offline BLOOD_PKG_CACHE from the verified
+# pinned Blood fork checkout inside WORK, exporting BLOOD_FORK_SRC / BLOOD_STD_STORE / BLOOD_PKG_CACHE.
+# Fails closed if the fork lacks std/package.blood or BLOOD_FORK_COMMIT.
+blood_prepare_fork_env() {
+  local work=$1 blood=$2 fork_src=$3 fork_commit fork_repo mirror
+  fork_commit=$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ROOT/ui-blood/PIN")
+  fork_repo=$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ROOT/ui-blood/PIN")
+  if [ ! -d "$fork_src" ] || [ ! -f "$fork_src/std/package.blood" ]; then
+    echo "blood-ci: Blood fork checkout $fork_src is missing std/package.blood" >&2
+    return 1
+  fi
+  if ! git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null 2>&1; then
+    echo "blood-ci: Blood fork checkout $fork_src does not contain pinned commit $fork_commit" >&2
+    return 1
+  fi
+  export BLOOD_FORK_SRC="$fork_src"
+  if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
+    mkdir -p "$work/std-src" || return 1
+    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src" || return 1
+    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood" || return 1
+    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store") || return 1
+    [ -s "$work/std-store/sysroot.k2" ] || {
+      echo "blood-ci: failed to seal std-store from $fork_src ($fork_commit)" >&2
+      return 1
+    }
+    export BLOOD_STD_STORE="$work/std-store"
+  fi
+  if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
+    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+    mkdir -p "$work/pkg-cache/git" || return 1
+    git clone --bare --quiet "$fork_src" "$mirror" || return 1
+    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git" || return 1
+    (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" --color never pkg fetch --offline >/dev/null) || return 1
+    export BLOOD_PKG_CACHE="$work/pkg-cache"
+  fi
+}
+
+# blood_check_run: verifies pinned Blood compiler + fork + ui-blood/PIN, seals fork std-store once,
+# then runs `blood check .` and `blood lint src/` in an isolated store with BLOOD_DAEMON=0.
 blood_check_run() {
-  local blood
+  local blood fork_src
   blood_pin_check || return 1
   blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
   (
     local work work_q log rc
     work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-check.XXXXXX") || exit 1
@@ -1651,6 +1689,8 @@ blood_check_run() {
     trap "rm -rf $work_q" EXIT
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
 
     log="$work/check.log"
     rc=0
@@ -1674,12 +1714,24 @@ blood_check_run() {
 
 blood_check() { step blood-check blood_check_run; }
 
-# blood_refusals_run: verifies pinned Blood compiler + PIN, then runs ui-blood/refusals/check.sh.
+# blood_refusals_run: verifies pinned Blood compiler + fork + PIN, seals fork std-store once,
+# then runs ui-blood/refusals/check.sh.
 blood_refusals_run() {
-  local blood
+  local blood fork_src
   blood_pin_check || return 1
   blood=$(blood_resolve_compiler) || return 1
-  "$ROOT/ui-blood/refusals/check.sh" "$blood"
+  fork_src=$(blood_resolve_fork) || return 1
+  (
+    local work work_q
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-refusals.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    "$ROOT/ui-blood/refusals/check.sh" "$blood"
+  )
 }
 
 blood_refusals() { step blood-refusals blood_refusals_run; }
@@ -1815,10 +1867,11 @@ blood_tests_run() {
     echo "blood-tests: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} blood suite suites=() selected=() total_suites shard_note=""
+  local zig=${ZIG:-zig} blood fork_src suite suites=() selected=() total_suites shard_note=""
   local shard_idx=1 shard_total=1 i
   blood_pin_check || return 1
   blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
   zig_present "$zig" || return 1
   RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
   ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
@@ -1860,9 +1913,6 @@ blood_tests_run() {
     selected=("${suites[@]}")
   fi
 
-  # Warm Blood's dependency cache once before running isolated per-suite stores.
-  (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --color never pkg fetch) || return 1
-
   (
     local work work_q suites_passed=0 tests_passed=0 idx=0 rc suite_log count
     work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-tests.XXXXXX") || exit 1
@@ -1870,6 +1920,11 @@ blood_tests_run() {
     trap "rm -rf $work_q" EXIT
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    if [ -z "${BLOOD_PKG_CACHE:-}" ]; then
+      (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --color never pkg fetch) || exit 1
+    fi
 
     for suite in "${selected[@]}"; do
       idx=$((idx + 1))
@@ -1903,9 +1958,10 @@ blood_app_bundle_run() {
     echo "blood-app-bundle: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} blood bundle="$ROOT/ui-blood/dist/RavineBlood.app"
+  local zig=${ZIG:-zig} blood fork_src bundle="$ROOT/ui-blood/dist/RavineBlood.app"
   blood_pin_check || return 1
   blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
   zig_present "$zig" || return 1
 
   (
@@ -1916,9 +1972,14 @@ blood_app_bundle_run() {
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
 
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
     BLOOD="$blood" BLOOD_DB="$work/db" BLOOD_DAEMON=0 ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --engine || exit 1
     [ -x "$bundle/Contents/MacOS/Ravine" ] || {
       echo "blood-app-bundle: missing executable $bundle/Contents/MacOS/Ravine" >&2
+      exit 1
+    }
+    [ -s "$bundle/Contents/Resources/ravine_materials.metallib" ] || {
+      echo "blood-app-bundle: missing precompiled $bundle/Contents/Resources/ravine_materials.metallib" >&2
       exit 1
     }
     codesign --verify --deep --strict "$bundle" || exit 1
