@@ -2652,8 +2652,10 @@ private final class HoldingCloseClient: PresenterClient, @unchecked Sendable {
     @Test func anOlderServerPastABreakingVersionIsUpdatedInPlace() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
         try await updating([older], unsupported: true) { fleet, _, _, installs in
-            try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
-            #expect(fleet.serverUpdateState[devbox] == .same && fleet.remoteVersions[devbox] == "0.2.0")
+            try await waitUntil("devbox updated and live") {
+                installs() == 1 && fleet.reachability(of: devbox) == .live && fleet.serverUpdateState[devbox] == .same
+            }
+            #expect(fleet.remoteVersions[devbox] == "0.2.0")
         }
         // Unreadable hosts.json surfaces registryError.
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-unread-\(UUID().uuidString)")

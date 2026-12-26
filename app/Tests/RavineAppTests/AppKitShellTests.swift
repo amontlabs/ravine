@@ -59,7 +59,8 @@ private final class Shell {
     }
 
     init(
-        computers: [String] = [], remotes: [String: RemotePlatform?] = [:], bridgeFactory: FleetStore.BridgeFactory? = nil
+        computers: [String] = [], remotes: [String: RemotePlatform?] = [:],
+        bridgeFactory: FleetStore.BridgeFactory? = nil, tracer: AppKitTracer = .shared
     ) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-shell-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -81,7 +82,7 @@ private final class Shell {
             defaults: nil,
             cliLinkReader: FleetHarness.noCliLink,
             bridgeFactory: bridgeFactory)
-        model = ShellModel(fleet: fleet, shell: ShellState())
+        model = ShellModel(fleet: fleet, shell: ShellState(), tracer: tracer)
         final class Late { weak var shell: Shell? }
         let late = Late()
         controller = MainWindowController(model, slots: ShellSlots(
@@ -898,21 +899,21 @@ private final class Shell {
         let trace = AppTracer(
             config: TracerConfig(enabled: true, categories: .all, enableValidation: true, enableStepCapture: true, ringBufferCapacity: 512),
             sink: { lines.append($0) })
-        let tracer = AppKitTracer.shared
+        let tracer = AppKitTracer()
         tracer.install(tracer: trace, answersSignal: false)
         // The window of a test is not on screen, nor its process the active one.
         (tracer.windowIsShown, tracer.appIsActive, tracer.secureInputIsOn) = ({ _ in true }, { false }, { false })
-        defer {
-            tracer.uninstall()
-            (tracer.windowIsShown, tracer.appIsActive) = ({ $0.isVisible }, { NSApp?.isActive ?? false })
-        }
-        let s = try await Shell(computers: ["api", "web"])
+        defer { tracer.uninstall() }
+        let s = try await Shell(computers: ["api", "web"], tracer: tracer)
         try await body(s, tracer, trace, { lines.joined() })
         await s.close()
     }
 
     private func settled(_ s: Shell) async throws {
-        try await s.shows("the change rests") { s.root.overlay.shown == s.shell.overlay }
+        try await s.shows("the change rests") {
+            let wantedDock = s.model.window.dockHost(in: s.model.bridge.projection).flatMap { s.shell.dock(for: $0) }
+            return s.root.overlay.shown == s.shell.overlay && s.root.dock?.content == wantedDock
+        }
         try await Task.sleep(for: AppKitTracer.settleDelay + .milliseconds(80))
     }
 

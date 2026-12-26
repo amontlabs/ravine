@@ -30,6 +30,7 @@ final class AppKitTracer {
     private var tokens: [NSObjectProtocol] = []
     private var responder: NSKeyValueObservation?
     private var settle: Task<Void, Never>?
+    private var settleGeneration: UInt64 = 0
     private var closedByEscape = false
     private var saidSecretInput = false
     /// The secret's field that says it has the keyboard, before AppKit says it of the window.
@@ -118,6 +119,7 @@ final class AppKitTracer {
     func detach() {
         if window != nil { record(.focus, "focus.windowDetached", windowFields) }
         settle?.cancel()
+        settleGeneration &+= 1
         for token in tokens { NotificationCenter.default.removeObserver(token) }
         tokens = []
         responder?.invalidate()
@@ -227,10 +229,26 @@ final class AppKitTracer {
     private func checkOnceSettled() {
         guard tracer?.config.enableValidation == true else { return }
         settle?.cancel()
+        settleGeneration &+= 1
+        let generation = settleGeneration
         settle = Task { [weak self] in
             do { try await Task.sleep(for: Self.settleDelay) } catch { return }
-            self?.check(trigger: "settle")
+            guard let self, !Task.isCancelled, self.settleGeneration == generation else { return }
+            // `ShellState` updates synchronously while `RootView` follows one async turn later; if a
+            // transition is in flight when this timer wakes, wait one more settle window before reporting.
+            if self.hasSurfaceMismatch {
+                do { try await Task.sleep(for: Self.settleDelay) } catch { return }
+                guard !Task.isCancelled, self.settleGeneration == generation else { return }
+            }
+            self.check(trigger: "settle")
         }
+    }
+
+    private var hasSurfaceMismatch: Bool {
+        guard let window, let root, let shell = model?.shell, windowIsShown(window) else { return false }
+        let overlayMatches = root.overlay.shown == shell.overlay && (root.overlay.plate != nil) == (shell.overlay != .none)
+        let dockMatches = root.dock == nil || shownDock == wantedDock
+        return !overlayMatches || !dockMatches
     }
 
     /// Reports each rule of the window that does not hold; the app goes on. `click` is where one landed.

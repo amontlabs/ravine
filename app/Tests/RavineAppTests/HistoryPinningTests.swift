@@ -174,7 +174,7 @@ import Testing
                 }
             }
         }
-        #expect(calls >= 14, "the views were not found: \(calls) calls")
+        #expect(calls >= 40, "the views were not found: \(calls) calls")
         #expect(missing == [], "these calls do not name their history")
         #expect(liveReads == [], "these calls read the live history instead of pinning what was drawn")
     }

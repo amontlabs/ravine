@@ -1,9 +1,8 @@
 import Foundation
 import RavineClient
 
-/// Opens connections to one remote host's engine. Each `open` is one new client, as a
-/// `EngineSessionController.ClientFactory` makes one; `shutDown` ends whatever the transport keeps
-/// running for its host.
+/// Opens connections to one remote host's engine. Each `open` makes one new client; `shutDown`
+/// ends whatever the transport keeps running for its host.
 public protocol RemoteHostTransport: AnyObject, Sendable {
     var endpoint: SSHEndpoint { get }
     /// What the host reported once reached; nil before.

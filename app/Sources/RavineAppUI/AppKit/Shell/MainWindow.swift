@@ -66,7 +66,7 @@ final class RootView: ModelPane {
         toasts.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
         toasts.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
         overlay.onBackdropClick = {
-            AppKitTracer.shared.noteBackdropClick()
+            model.tracer.noteBackdropClick()
             model.shell.close()
         }
         for part in [topBar, health, confirm, waiting, sidebar] as [ModelPane] {
@@ -173,7 +173,7 @@ final class RootView: ModelPane {
         }
         stage?.additionalSafeAreaInsets.right = dock == nil ? 0 : DesignTokens.Layout.dockWidth
         stage?.needsLayout = true
-        AppKitTracer.shared.noteDockChange()
+        model.tracer.noteDockChange()
         KeyViewLoop.refresh(in: window)
     }
 
@@ -186,7 +186,7 @@ final class RootView: ModelPane {
         case .switcher: Switcher.panel(model, at: topBar.switcher.convert(topBar.switcher.bounds, to: overlay).minX)
         case .panel(let panel): slots.panel(panel)
         }
-        AppKitTracer.shared.noteOverlayChange(from: overlay.shown, to: wanted)
+        model.tracer.noteOverlayChange(from: overlay.shown, to: wanted)
         if let panel { overlay.show(wanted, panel) } else { overlay.hide() }
         KeyViewLoop.refresh(in: window)
     }
@@ -307,14 +307,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = content
         RavineMainWindow.current = window
         model.shell.window = window
-        AppKitTracer.shared.attach(window: window, root: content, model: model)
+        model.tracer.attach(window: window, root: content, model: model)
         content.showStage()
         content.showOverlay()
     }
 
     func windowWillClose(_ notification: Notification) {
         guard let window else { return }
-        AppKitTracer.shared.detach()
+        model.tracer.detach()
         window.takeKeyboardBack()
         window.contentView = nil
         if RavineMainWindow.current === window { RavineMainWindow.current = nil }

@@ -174,7 +174,6 @@ final class WorkspaceView: FollowingPane {
         PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
     }
 
-    /// The state is not read yet, or the computer was dropped: nothing of it can be seen or have the keyboard.
     /// Hides how the copy shown went. It is the one of the computer drawn, in the history it was drawn in.
     private func dismissImport() {
         bridge.ask(on: host, window: windowState) { () throws(RavineError) in
@@ -182,6 +181,7 @@ final class WorkspaceView: FollowingPane {
         }
     }
 
+    /// The state is not read yet, or the computer was dropped: nothing of it can be seen or have the keyboard.
     private func showGone() {
         while spine.closePopovers() {}
         for view in [spine, bar, lensView, over, importLine] as [NSView?] { view?.setShown(false) }

@@ -7,10 +7,12 @@ import RavineClient
 final class ShellModel {
     let fleet: FleetStore
     let shell: ShellState
+    let tracer: AppKitTracer
 
-    init(fleet: FleetStore, shell: ShellState) {
+    init(fleet: FleetStore, shell: ShellState, tracer: AppKitTracer = .shared) {
         self.fleet = fleet
         self.shell = shell
+        self.tracer = tracer
     }
 
     /// The presenter bridge following every host.
@@ -30,7 +32,7 @@ final class ShellModel {
         } ?? false
         guard before != .none || shell.pendingConfirmation != nil || shell.dock(for: dockHost) != nil || isOpened else { return false }
         shell.unwindEscape(bridge: bridge, window: window, host: host)
-        AppKitTracer.shared.noteEscape(before: before, after: shell.overlay)
+        tracer.noteEscape(before: before, after: shell.overlay)
         return true
     }
 }

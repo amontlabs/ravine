@@ -386,7 +386,9 @@ public final class PresenterBridge {
     public func dismissImport(computer: UInt64, on host: HostID? = nil, history: String? = nil) throws(RavineError) {
         try checkOpen()
         let number = try number(host)
-        guard history == nil || history == self.history(number) else { throw .failed(.historyChanged, message: "dismiss_import") }
+        if let current = self.history(number), let history, history != current {
+            throw .failed(.historyChanged, message: "dismiss_import")
+        }
         _ = try handle.act(host: number, history: history, "dismiss_import", .members(["computer": .uint(computer)]))
     }
 
