@@ -79,18 +79,22 @@ final class PreviewWindows: PreviewShowing {
     }
 
     /// Closes the window of another opening of the computer's preview, when there is one. When the
-    /// new window closes, the computer's preview proxy is closed through `bridge`.
-    func show(_ target: PortPreview.Target, key proxyKey: PreviewKeyText?, computerName: String, bridge: PresenterBridge, host: HostID) {
+    /// new window closes, the computer's preview proxy is closed through `bridge`, and any refusal
+    /// or failure is surfaced as a toast on `windowState`.
+    func show(
+        _ target: PortPreview.Target, key proxyKey: PreviewKeyText?, computerName: String,
+        bridge: PresenterBridge, host: HostID, window windowState: WindowState? = nil
+    ) {
         let key = key(target, bridge: bridge, host: host)
         open[key]?.closeWindow()
-        let window = makeWindow(target, proxyKey, computerName) { [weak self, weak bridge] in
+        let window = makeWindow(target, proxyKey, computerName) { [weak self, weak bridge, weak windowState] in
             self?.open[key] = nil
             // A proxy nobody previews through is closed: no program of the Mac keeps a way into
             // the computer's ports and rules.
             guard let bridge, !bridge.isClosed, let p = bridge.projection(of: host), p.history == key.history,
                   let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
             else { return }
-            _ = try? bridge.act(.closePort(port: row.id), on: host, history: key.history)
+            _ = bridge.send(.closePort(port: row.id), on: host, window: windowState, history: key.history)
         }
         open[key] = window
         window.start()

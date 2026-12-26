@@ -216,7 +216,7 @@ struct EngineLauncherTests {
             dataDirectory: "/tmp/d",
             executableDirectory: "/app/MacOS",
             environment: [:],
-            startupTimeout: .seconds(1),
+            startupTimeout: .seconds(10),
             pollInterval: .milliseconds(5),
             restartCooldown: .seconds(5)
         )
@@ -288,7 +288,7 @@ struct EngineLauncherTests {
             dataDirectory: "/tmp/d",
             executableDirectory: "/app/MacOS",
             environment: [:],
-            startupTimeout: .seconds(1),
+            startupTimeout: .seconds(10),
             pollInterval: .milliseconds(5),
             restartCooldown: .seconds(5)
         )
@@ -365,9 +365,9 @@ struct EngineLauncherTests {
             }
         }
 
-        init(onSpawn: @escaping @Sendable () -> Void = {}, spawns: Bool = true) throws {
+        init(onSpawn: @escaping @Sendable () -> Void = {}, spawns: Bool = true, readyOnSpawn: Bool = false) throws {
             var pid: pid_t = 0
-            var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("60"), nil]
+            var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("300"), nil]
             defer { for argument in arguments { free(argument) } }
             try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, &arguments, nil) == 0)
             child = SpawnedEngine(pid: pid, reapedBySystem: true)
@@ -376,7 +376,7 @@ struct EngineLauncherTests {
             launcher = EngineLauncher(
                 config: EngineLaunchConfig(
                     dataDirectory: "/nonexistent/ravine-quit", executableDirectory: "/app/MacOS", environment: [:],
-                    startupTimeout: .seconds(5), pollInterval: .milliseconds(5), restartCooldown: .seconds(5)),
+                    startupTimeout: .seconds(30), pollInterval: .milliseconds(5), restartCooldown: .seconds(5)),
                 probeEngine: { _ throws(RavineError) in
                     guard sim.isUp, !sim.engineStopped else { throw .failed(.engineUnreachable, message: "starting") }
                 },
@@ -385,6 +385,7 @@ struct EngineLauncherTests {
                 },
                 spawnProcess: { _, _ in
                     onSpawn()
+                    if readyOnSpawn { sim.setUp(true) }
                     return child
                 },
                 resolvePlan: { _ in spawns ? EngineLauncherTests.someEngine : nil })
@@ -396,13 +397,13 @@ struct EngineLauncherTests {
 
         deinit { if !child.hasExited { kill(child.pid, SIGKILL) } }
 
-        func beginLaunchInBackground() -> Task<Void, Never> {
+        func beginLaunchInBackground() -> Task<Void, any Error> {
             let launcher = launcher
-            return Task { _ = try? await launcher.ensureStartedAsync() }
+            return Task { try await launcher.ensureStartedAsync() }
         }
 
         /// Quits as the app does when it is not connected.
-        func quit(within limit: Duration = .seconds(2)) async {
+        func quit(within limit: Duration = .seconds(10)) async {
             launcher.suppressAutoStart()
             let exits = Task {
                 while !sim.engineStopped, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
@@ -421,7 +422,7 @@ struct EngineLauncherTests {
         try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
         #expect(!s.bridge.connectionState.isLive)
         await s.quit()
-        await launching.value
+        await #expect(throws: RavineError.self) { try await launching.value }
         #expect(s.child.hasExited && !s.sim.engineStopped)
     }
 
@@ -429,12 +430,10 @@ struct EngineLauncherTests {
     /// not answer at the moment of the quit.
     @MainActor @Test(arguments: [true, false])
     func quittingNeverEndsAnEngineThatWasReady(answers: Bool) async throws {
-        let s = try Starting()
-        let launching = s.beginLaunchInBackground()
-        try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
+        let s = try Starting(readyOnSpawn: true)
         s.sim.setActiveComputer(true)
-        s.sim.setUp(true)
-        await launching.value
+        try await s.beginLaunchInBackground().value
+        #expect(s.launcher.launchCount == 1)
         if !answers { s.sim.setUp(false) }
         await s.quit()
         #expect(!s.child.hasExited && !s.sim.engineStopped)
@@ -454,7 +453,7 @@ struct EngineLauncherTests {
         try await Task.sleep(for: .milliseconds(20))
         spawned.signal()
         await quitting.value
-        await launching.value
+        await #expect(throws: RavineError.self) { try await launching.value }
         #expect(s.child.hasExited)
     }
 

@@ -232,7 +232,7 @@ final class NewComputerPanel: PanelPane {
             foot.append(PanelBlock("chain.\(phase.step)") {
                 let step = OpticalLabel("\(phase.step)/\(CopyInPhase.steps)", .ink3, face: .mono, size: Plex.Size.caption)
                 let row = Stack.row([Spinner(size: 11), OpticalLabel(text, .ink2, size: Plex.Size.small), step], spacing: 6)
-                row.setAccessibilityIdentifier(ID.panelNewComputerCopyInProgress)
+                row.setGroup(ID.panelNewComputerCopyInProgress)
                 return row
             })
         } else if busy, sent?.text == nil, base == nil {

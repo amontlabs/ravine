@@ -144,7 +144,7 @@ private final class PreviewWebDataFixture {
             made.append(NotedWindow(target))
             return made.last!
         }
-        windows.show(target, key: nil, computerName: "web", bridge: f.bridge, host: devbox)
+        windows.show(target, key: nil, computerName: "web", bridge: f.bridge, host: devbox, window: f.fleet.window(for: devbox))
         let window = try #require(made.first)
 
         f.fleet.select(host: .local)

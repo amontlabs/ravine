@@ -9,7 +9,10 @@ public protocol PreviewShowing: AnyObject {
     func showAgain(_ target: PortPreview.Target, computerName: String, bridge: PresenterBridge, host: HostID) -> Bool
     /// Shows `target` in a window of its own, which gives the proxy `key`: nil for a proxy that
     /// asks for none and serves any program of the Mac, which the window says.
-    func show(_ target: PortPreview.Target, key: PreviewKeyText?, computerName: String, bridge: PresenterBridge, host: HostID)
+    func show(
+        _ target: PortPreview.Target, key: PreviewKeyText?, computerName: String,
+        bridge: PresenterBridge, host: HostID, window: WindowState?
+    )
 }
 
 /// The previews asked for on one computer, each kept from the click until its window shows or its
@@ -158,14 +161,14 @@ public final class PreviewRequests {
         }
         switch answer {
         case .success(.key(let key)):
-            windows.show(shown.target, key: key, computerName: shown.name, bridge: bridge, host: window.host)
+            windows.show(shown.target, key: key, computerName: shown.name, bridge: bridge, host: window.host, window: window)
         case .success(.none):
             // The computer's helper is of before keys, so any program of the Mac can use this
             // preview until the computer restarts: it is shown, and its window says so.
-            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host)
+            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host, window: window)
         case .failure(let error) where error.code == .invalidInput:
             // The engine is of before keys: none of its previews has one.
-            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host)
+            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host, window: window)
         case .success(.forgotten) where !first.reopened:
             requests[0].reopened = true
             do throws(RavineError) {

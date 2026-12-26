@@ -66,6 +66,7 @@ private final class PreviewSim: @unchecked Sendable {
     var keysByProxy: [UInt64: PreviewKey] = [:]
     var forcedPreviewKey: PreviewKey?
     var failNextKey: [UInt64: RavineError] = [:]
+    var failNextClosePort: RavineError?
     var gateKeys = false
     var pendingKeys: [(jobId: UInt64, proxy: UInt64)] = []
     var holdNotify = false
@@ -178,7 +179,13 @@ private final class PreviewSim: @unchecked Sendable {
             }
             let id = nextActionId
             nextActionId += 1
-            if let call = recorded.data { applyCallLocked(call) }
+            if let call = recorded.data {
+                if case .closePort = UserAction(engineCall: call), let err = failNextClosePort {
+                    failNextClosePort = nil
+                    throw err
+                }
+                applyCallLocked(call)
+            }
             stageNow(notify: true)
             return .queued(id)
         case "preview_key":
@@ -559,6 +566,27 @@ private final class PreviewSim: @unchecked Sendable {
         var dumped = ""
         dump(answer, to: &dumped)
         #expect(!dumped.contains(key.text) && "\(answer)".contains("…"))
+        try await bridge.close()
+    }
+
+    /// Closing a preview window whose `closePort` is refused surfaces the error as a toast on `window`
+    /// instead of discarding it silently.
+    @Test func closingAWindowWithRefusedClosePortSurfacesErrorToast() async throws {
+        let (bridge, window, sim, previews) = try start()
+        try await show(previews)
+        let firstWindow = try #require(previews.made.first)
+        sim.locked { $0.failNextClosePort = .failed(.driverFailed, message: "driver_failed") }
+        firstWindow.close()
+        #expect(window.toasts.items.map(\.kind) == [.error])
+        #expect(window.toasts.items.map(\.message) == [RavineErrorCode.driverFailed.userMessage])
+
+        // Re-opening after a failed close still finds the open proxy; an unreachable close surfaces a warning toast.
+        try await show(previews)
+        let secondWindow = try #require(previews.made.last)
+        sim.locked { $0.failNextClosePort = .failed(.engineUnreachable, message: "engine_unreachable") }
+        secondWindow.close()
+        #expect(window.toasts.items.map(\.kind) == [.error, .warning])
+        #expect(window.toasts.items.last?.message == UserText.notConnectedForAction)
         try await bridge.close()
     }
 }

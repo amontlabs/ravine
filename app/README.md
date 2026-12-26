@@ -158,8 +158,8 @@ while `RAVINE_TRACE` turns tracing on. With tracing off, the app does not handle
 signal ends the app as it does any macOS program. The state goes to `RAVINE_TRACE_FILE`, or to
 standard error when `RAVINE_TRACE_FILE` is not set, as with `RAVINE_TRACE=debug`. The app writes at
 most one dump a second: a signal that comes sooner is dropped. The dump holds the main window and
-its first responder, a summary of its view tree, the shell's panels and the frames of the top
-bar's controls, the store, and the ring buffer.
+its first responder, a summary of its view tree, the shell's panels, docks and the frames of the top
+bar's controls, and the ring buffer.
 
 An invariant check that fails does not stop the app. It writes the failure to the trace, adds one
 to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds:
