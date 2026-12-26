@@ -50,7 +50,9 @@ probe="$ws/src/zz_refusal_probe.blood"
 mkdir -p -- "$ws/src" "$ws/refusals" "$ws/e2e" || exit 1
 cp -- "$pkg/package.blood" "$pkg/package.lock" "$ws/" || exit 1
 cp -- "$here"/*.blood "$ws/refusals/" || exit 1
-cp -- "$pkg/e2e"/*.blood "$ws/e2e/" || exit 1
+if [ -d "$pkg/e2e" ]; then
+    cp -- "$pkg/e2e"/*.blood "$ws/e2e/" || exit 1
+fi
 for f in "$pkg"/src/*.blood; do
     case "$f" in
         *_tests.blood | */zz_refusal_probe.blood) continue ;;

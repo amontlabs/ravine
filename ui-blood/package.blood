@@ -8,7 +8,7 @@ Package {
     caps: [.Fs]
     // `live_tests.blood` runs the engine `app/.zig-out` holds, on a folder of its own.
     test_caps: [.Fs, .Env, .Process, .Clock]
-    // What `blood check` must refuse (`refusals/check.sh`) and standalone live E2E probe (`Scripts/e2e-live.sh`).
+    // What `blood check` and `RavineBlood.app` leave out: `refusals/check.sh`, `Scripts/e2e-live.sh`, and `Scripts/visual-regression.sh` load them separately.
     unloaded: ["refusals/*.blood", "e2e/*.blood"]
     // `mac/` and the engine's client library, which `README.md` says how to stage in `lib/`.
     ffi: Ffi {
