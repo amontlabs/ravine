@@ -72,13 +72,36 @@ else
   fi
 fi
 
-# Ensure ui-blood/lib/libravine_client.a is staged (built from this checkout if absent).
-if [ ! -f "$ui_blood/lib/libravine_client.a" ]; then
+# Ensure BOTH ui-blood/lib/libravine_client.a and ui-blood/lib/ravine_client.h are staged and
+# up to date relative to engine/ sources before building the ephemeral package.
+need_stage=0
+if [ ! -f "$ui_blood/lib/libravine_client.a" ] || [ ! -f "$ui_blood/lib/ravine_client.h" ]; then
+  need_stage=1
+elif ! cmp -s "$root/engine/include/ravine_client.h" "$ui_blood/lib/ravine_client.h" 2>/dev/null; then
+  need_stage=1
+elif [ -n "$(find "$root/engine" \( -name '.zig-cache' -o -name 'zig-out' \) -prune -o -type f \
+    \( -newer "$ui_blood/lib/libravine_client.a" -o -newer "$ui_blood/lib/ravine_client.h" \) \
+    -print -quit 2>/dev/null || true)" ]; then
+  need_stage=1
+fi
+if [ "$need_stage" -eq 1 ]; then
+  RAVINE_SKIP_HELPER_CODESIGN=1 "$root/app/Scripts/build-engine-lib.sh" safe
   "$ui_blood/Scripts/build-blood-app.sh" --stage-only
 fi
+[ -f "$ui_blood/lib/libravine_client.a" ] || die "missing staged $ui_blood/lib/libravine_client.a"
+[ -f "$ui_blood/lib/ravine_client.h" ] || die "missing staged $ui_blood/lib/ravine_client.h"
 
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd -P)"
+
+# Clear any stale manifest or numbered screen PNGs from a previous run so a failed build or
+# partial render never leaves a stale `"verdict": "pass"` behind.
+rm -f "$out_dir/manifest.json"
+for stale_png in "$out_dir"/[0-9][0-9]-*.png; do
+  if [ -e "$stale_png" ]; then
+    rm -f "$stale_png"
+  fi
+done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-visual-regression.XXXXXX")"
 work_q="$(printf '%q' "$work")"
@@ -102,10 +125,12 @@ pkg="$work/pkg"
 mkdir -p "$pkg/src" "$pkg/e2e" "$pkg/mac" "$pkg/lib"
 copy_fast "$ui_blood/package.lock" "$pkg/package.lock"
 for f in "$ui_blood"/mac/*; do
-  [ -f "$f" ] && copy_fast "$f" "$pkg/mac/$(basename "$f")"
+  if [ -f "$f" ]; then
+    copy_fast "$f" "$pkg/mac/$(basename "$f")"
+  fi
 done
 copy_fast "$ui_blood/lib/libravine_client.a" "$pkg/lib/libravine_client.a"
-[ -f "$ui_blood/lib/ravine_client.h" ] && copy_fast "$ui_blood/lib/ravine_client.h" "$pkg/lib/ravine_client.h"
+copy_fast "$ui_blood/lib/ravine_client.h" "$pkg/lib/ravine_client.h"
 for f in "$ui_blood"/src/*.blood; do
   case "$f" in
     *_tests.blood) continue ;;
@@ -126,12 +151,17 @@ pub fn main() -> u8 {
 }
 BLOOD_EOF
 
-# Derive package.blood for the ephemeral build (entry = ravine.visual_golden_entry, caps = [.Fs, .Env],
-# no unloaded globs since refusals/ is not copied into the ephemeral package).
-perl -pe '
-  s{entry:\s*"ravine\.main"}{entry: "ravine.visual_golden_entry"};
-  s{caps:\s*\[\.Fs\]}{caps: [.Fs, .Env, .Stdio, .Clock, .Process]};
-  s{^\s*unloaded:\s*\[[^\]]*\]\r?\n}{}g;
+# Derive package.blood for the ephemeral build (entry = ravine.visual_golden_entry,
+# caps = [.Fs, .Env, .Stdio, .Clock, .Process], no unloaded globs since refusals/ is not copied).
+perl -0777 -e '
+  local $/;
+  my $text = <>;
+  my $n_entry = ($text =~ s{entry:\s*"ravine\.main"}{entry: "ravine.visual_golden_entry"}g);
+  my $n_caps = ($text =~ s{caps:\s*\[\.Fs\]}{caps: [.Fs, .Env, .Stdio, .Clock, .Process]}g);
+  my $n_unloaded = ($text =~ s{^[ \t]*unloaded:\s*\[[^\]]*\]\r?\n}{}mg);
+  die "visual-regression.sh: package.blood rewrite mismatch (entry=$n_entry, caps=$n_caps, unloaded=$n_unloaded)\n"
+    unless $n_entry == 1 && $n_caps == 1 && $n_unloaded == 1;
+  print $text;
 ' "$ui_blood/package.blood" >"$pkg/package.blood"
 
 echo "visual-regression: building headless Metal golden renderer..."

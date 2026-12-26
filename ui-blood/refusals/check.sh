@@ -289,7 +289,8 @@ my %places;
 my $files = 0;
 find({ no_chdir => 1, wanted => sub {
     my $path = $_ eq $root ? '' : substr($_, length($root) + 1);
-    # What Blood does not load: a name that starts with a dot, and what `package.blood` has as `unloaded`.
+    # Skip dot-entries and `refusals/` (deliberately broken fixtures); `e2e/` is intentionally
+    # scanned even though `package.blood` lists it as `unloaded`.
     if ($path eq 'refusals' || $path =~ m{(?:\A|/)\.[^/]*\z}) { $File::Find::prune = 1; return }
     return unless $path =~ /\.blood\z/ && -f $_;
     open my $file, '<', $_ or die "$path: $!\n";

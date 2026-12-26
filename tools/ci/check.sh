@@ -15,9 +15,10 @@
 # The engine, app and blood-{shim-tests,linux-shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
 # on PATH, and elsewhere it says it is skipped.
-# The blood-pin part runs in all/fast-gate without `blood` or network. The other blood-* parts run
-# only when explicitly requested and fail loudly if the pinned Blood compiler ($BLOOD) or fork
-# ($BLOOD_FORK_SRC) is missing or mismatched.
+# The blood-pin part runs in all/fast-gate without `blood` or network. The blood-linux-shim-tests
+# part runs only when explicitly requested and needs only `cc` ($CC) and `zig` ($ZIG). The other
+# blood-* parts run only when explicitly requested and fail loudly if the pinned Blood compiler
+# ($BLOOD) or fork ($BLOOD_FORK_SRC) is missing or mismatched.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 source "$CI_DIR/lib/swift-tests.sh"
 
@@ -1861,7 +1862,7 @@ blood_linux_shim_tests_run() {
     run_native_pass() {
       local label=$1 subdir=$2 sanitize=$3 bin log rc summary count
       shift 3
-      mkdir -p "$work/$subdir"
+      mkdir -p "$work/$subdir/home" "$work/$subdir/xdg-config" "$work/$subdir/xdg-state" "$work/$subdir/xdg-data"
       bin="$work/$subdir/linux_shim_tests"
       log="$work/$subdir/run.log"
       echo "blood-linux-shim-tests [$label]: compiling..."
@@ -1871,14 +1872,20 @@ blood_linux_shim_tests_run() {
       }
       echo "blood-linux-shim-tests [$label]: running..."
       rc=0
-      if [ "$sanitize" -eq 1 ]; then
-        (cd "$linux_dir" && \
-          ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
-          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-          "$bin") >"$log" 2>&1 || rc=$?
-      else
-        (cd "$linux_dir" && "$bin") >"$log" 2>&1 || rc=$?
-      fi
+      (
+        cd "$linux_dir" || exit 1
+        unset RAVINE_DATA RAVINE_RESOURCES RAVINE_TRACE RAVINE_TRACE_FILE RAVINE_NO_AUTOSTART_ENGINE RAVINE_RECIPE_TIMEOUT_MS
+        export HOME="$work/$subdir/home"
+        export XDG_CONFIG_HOME="$work/$subdir/xdg-config"
+        export XDG_STATE_HOME="$work/$subdir/xdg-state"
+        export XDG_DATA_HOME="$work/$subdir/xdg-data"
+        export DBUS_SESSION_BUS_ADDRESS=""
+        if [ "$sanitize" -eq 1 ]; then
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1"
+          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+        fi
+        "$bin"
+      ) >"$log" 2>&1 || rc=$?
       cat "$log"
       if [ "$rc" -ne 0 ]; then
         echo "blood-linux-shim-tests [$label]: failed (rc=$rc)" >&2
@@ -1895,26 +1902,27 @@ blood_linux_shim_tests_run() {
     }
 
     run_musl_cross() {
-      local target=$1 subdir=$2 want_machine=$3 bin log rc size
+      local label=$1 target=$2 subdir=$3 want_machine=$4 bin log rc size
+      shift 4
       mkdir -p "$work/$subdir"
       bin="$work/$subdir/linux_shim_tests"
       log="$work/$subdir/build.log"
-      echo "blood-linux-shim-tests [$target]: cross-compiling static ELF..."
+      echo "blood-linux-shim-tests [$label]: cross-compiling static ELF..."
       rc=0
-      (cd "$linux_dir" && "$zig" cc -target "$target" -static -std=c11 -Wall -Wextra -Werror "${linux_sources[@]}" -lpthread -lm -o "$bin") >"$log" 2>&1 || rc=$?
+      (cd "$linux_dir" && "$zig" cc -target "$target" -static -std=c11 -Wall -Wextra -Werror "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") >"$log" 2>&1 || rc=$?
       if [ -s "$log" ]; then
         cat "$log"
       fi
       if [ "$rc" -ne 0 ]; then
-        echo "blood-linux-shim-tests [$target]: cross-compile failed (rc=$rc)" >&2
+        echo "blood-linux-shim-tests [$label]: cross-compile failed (rc=$rc)" >&2
         return 1
       fi
       if grep -qi 'warning:' "$log"; then
-        echo "blood-linux-shim-tests [$target]: compiler emitted warnings" >&2
+        echo "blood-linux-shim-tests [$label]: compiler emitted warnings" >&2
         return 1
       fi
       if [ ! -s "$bin" ]; then
-        echo "blood-linux-shim-tests [$target]: missing or empty ELF binary" >&2
+        echo "blood-linux-shim-tests [$label]: missing or empty ELF binary" >&2
         return 1
       fi
       if ! perl -e '
@@ -1928,11 +1936,11 @@ blood_linux_shim_tests_run() {
         my $machine = unpack("v", substr($hdr, 18, 2));
         exit(($ei_class == 2 && $ei_data == 1 && $machine == $want) ? 0 : 1);
       ' "$bin" "$want_machine"; then
-        echo "blood-linux-shim-tests [$target]: invalid 64-bit little-endian ELF header (expected e_machine=$want_machine)" >&2
+        echo "blood-linux-shim-tests [$label]: invalid 64-bit little-endian ELF header (expected e_machine=$want_machine)" >&2
         return 1
       fi
       size=$(wc -c <"$bin" | tr -d ' ')
-      echo "blood-linux-shim-tests [$target]: static ELF ok (${size} bytes, e_machine=${want_machine}, 0 warnings)"
+      echo "blood-linux-shim-tests [$label]: static ELF ok (${size} bytes, e_machine=${want_machine}, 0 warnings)"
     }
 
     run_native_pass "native plain" plain 0 || exit 1
@@ -1940,10 +1948,12 @@ blood_linux_shim_tests_run() {
     run_native_pass "native asan+ubsan" asan 1 \
       -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
     run_native_pass "native with-client" client 0 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
-    run_musl_cross x86_64-linux-musl musl-x86_64 62 || exit 1
-    run_musl_cross aarch64-linux-musl musl-aarch64 183 || exit 1
+    run_musl_cross "x86_64-linux-musl" x86_64-linux-musl musl-x86_64 62 || exit 1
+    run_musl_cross "x86_64-linux-musl with-client" x86_64-linux-musl musl-x86_64-client 62 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
+    run_musl_cross "aarch64-linux-musl" aarch64-linux-musl musl-aarch64 183 || exit 1
+    run_musl_cross "aarch64-linux-musl with-client" aarch64-linux-musl musl-aarch64-client 183 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
 
-    local verdict="blood-linux-shim-tests: 4 native passes (${total_checks} checks, 0 failed) + 2 musl static ELFs ok"
+    local verdict="blood-linux-shim-tests: 4 native passes (${total_checks} checks, 0 failed) + 4 musl static ELFs ok"
     echo "$verdict"
     cache_put blood-linux-shim-tests "$verdict" "$total_checks" "$key_before"
   )
