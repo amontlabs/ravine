@@ -78,8 +78,9 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
         .optional => |o| if (v == .null) {
             out.* = null;
         } else {
-            out.* = @as(o.child, undefined);
-            try into(o.child, &out.*.?, arena, v, fields);
+            var inner: o.child = undefined;
+            try into(o.child, &inner, arena, v, fields);
+            out.* = inner;
         },
         .array => |a| {
             comptime std.debug.assert(a.child == u8);
@@ -111,14 +112,25 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
             switch (tag) {
                 inline else => |t| {
                     const F = @FieldType(T, @tagName(t));
-                    out.* = @unionInit(T, @tagName(t), if (F == void) {} else undefined);
-                    if (F == void) return if (fields == .strict and o.contains("data")) error.Damaged;
-                    return into(F, &@field(out.*, @tagName(t)), arena, o.get("data") orelse return error.Damaged, fields);
+                    if (F == void) {
+                        if (fields == .strict and o.contains("data")) return error.Damaged;
+                        out.* = @unionInit(T, @tagName(t), {});
+                        return;
+                    }
+                    return intoUnionCase(T, @tagName(t), out, arena, o.get("data") orelse return error.Damaged, fields);
                 },
             }
         },
         else => @compileError("no JSON form of " ++ @typeName(T)),
     }
+}
+
+/// Initializes one case of a union into a local before writing `out.*`, in its own frame so a debug
+/// build never sums the payloads of all cases onto one stack frame.
+noinline fn intoUnionCase(comptime T: type, comptime name: []const u8, out: *T, arena: std.mem.Allocator, v: Value, fields: Fields) Error!void {
+    var inner: @FieldType(T, name) = undefined;
+    try into(@FieldType(T, name), &inner, arena, v, fields);
+    out.* = @unionInit(T, name, inner);
 }
 
 fn textOf(v: Value) error{Damaged}![]const u8 {
@@ -181,4 +193,34 @@ test "a history is read as it is written alone, and nothing that nests past what
     const deep = @as([64]u8, @splat('[')) ++ @as([64]u8, @splat(']'));
     try testing.expectError(error.Damaged, parse(Of, arena, "{\"any\":" ++ deep ++ "}"));
     _ = try parse(Of, arena, "{\"any\":" ++ deep[1 .. deep.len - 1] ++ "}");
+}
+
+test "optional slices, nested optionals and unions read back whole under safe optimization" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const Target = struct {
+        name: ?[]const u8 = null,
+        data_dir: ?[]const u8 = null,
+        nested: ??[]const u8 = null,
+        ssh: ?struct { target: []const u8, remote_data: ?[]const u8 = null, remote_ravine: ?[]const u8 = null } = null,
+        choice: union(enum) { empty, text: ?[]const u8 } = .empty,
+    };
+    const got = try parse(Target, arena, "{\"name\":\"srv\",\"data_dir\":\"/tmp/d\",\"nested\":\"deep\",\"ssh\":{\"target\":\"u@h\",\"remote_data\":\"/r/d\",\"remote_ravine\":\"/r/bin\"},\"choice\":{\"kind\":\"text\",\"data\":\"hi\"}}");
+    try testing.expectEqualStrings("srv", got.name.?);
+    try testing.expectEqualStrings("/tmp/d", got.data_dir.?);
+    try testing.expectEqualStrings("deep", got.nested.?.?);
+    try testing.expectEqualStrings("u@h", got.ssh.?.target);
+    try testing.expectEqualStrings("/r/d", got.ssh.?.remote_data.?);
+    try testing.expectEqualStrings("/r/bin", got.ssh.?.remote_ravine.?);
+    try testing.expectEqualStrings("hi", got.choice.text.?);
+
+    const cleared = try parse(Target, arena, "{\"name\":null,\"nested\":null,\"ssh\":null,\"choice\":{\"kind\":\"empty\"}}");
+    try testing.expectEqual(null, cleared.name);
+    try testing.expectEqual(null, cleared.data_dir);
+    try testing.expectEqual(null, cleared.nested);
+    try testing.expectEqual(null, cleared.ssh);
+    try testing.expectEqual(.empty, cleared.choice);
+    try testing.expectError(error.Damaged, parse(Target, arena, "{\"choice\":{\"kind\":\"empty\",\"data\":null}}"));
+    try testing.expectError(error.Damaged, parse(Target, arena, "{\"choice\":{\"kind\":\"text\"}}"));
 }
