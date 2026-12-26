@@ -3080,11 +3080,21 @@ const Exchange = struct {
         const differing: rules.Reading.Flags = @bitCast(rules.Reading.triggeredBy(path));
         var norm_buf: [rules.request_path_max]u8 = undefined;
         var matched: ?model.Route = null;
+        var saw_unmatched = false;
         for (0..rules.readings_max) |i| {
             const flags: rules.Reading.Flags = @intCast(i);
             if (flags & ~differing != 0) continue;
-            const read = rules.normalizePath(path, &norm_buf, @bitCast(flags)) orelse return error.AmbiguousRoute;
-            const r = d.route(std.mem.trimEnd(u8, read, "/")) orelse continue;
+            const reading: rules.Reading = @bitCast(flags);
+            const read = rules.normalizePath(path, &norm_buf, reading) orelse return error.AmbiguousRoute;
+            const r = d.route(std.mem.trimEnd(u8, read, "/")) orelse {
+                // `leading_name` treats `//v1/messages` as scheme-relative host `v1` + `/messages`;
+                // an SDK with a trailing-slash base URL legitimately sends `//v1/messages`, and
+                // stripping a leading segment cannot turn a suffix-matched model route into an
+                // unmapped API endpoint like `/v1/batches` or `/v1/threads/runs`.
+                if (!reading.leading_name) saw_unmatched = true;
+                continue;
+            };
+            if (saw_unmatched) return error.AmbiguousRoute;
             if (matched) |*prev| {
                 if (prev.format != r.format or !std.mem.eql(u8, prev.name, r.name)) {
                     return error.AmbiguousRoute;
@@ -3107,6 +3117,7 @@ const Exchange = struct {
                 matched = copy;
             }
         }
+        if (matched != null and saw_unmatched) return error.AmbiguousRoute;
         return matched;
     }
 

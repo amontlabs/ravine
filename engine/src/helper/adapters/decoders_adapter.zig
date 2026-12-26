@@ -1310,11 +1310,14 @@ test "a model call is read as one however its path is written, where its host re
 
 test "HIGH-1: model route path normalization across all readings and ambiguous cross-format refusal" {
     var rb: [16384]u8 = undefined;
-    // keep_empty_for_dots reading resolves `/v1//../messages` to `/v1/messages`.
-    const dots = try callOnce("open", "api.anthropic.com", "/v1//../messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
-    try testing.expect(std.mem.find(u8, dots.record, "model_asked=m") != null);
-    const dots_broken = try callOnce("open", "api.anthropic.com", "/v1//../messages", "{\"model\":", &rb);
-    try testing.expect(!dots_broken.sent);
+    // `/v1//../messages` disagrees across `keep_empty_for_dots` readings (`/messages` unmapped vs
+    // `/v1/messages` matched) and must fail closed with 400 rather than guessing which the upstream uses.
+    inline for (.{ "open", "limited" }) |mode| {
+        const dots = try callOnce(mode, "api.anthropic.com", "/v1//../messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!dots.sent);
+        try testing.expectEqualStrings("400", &dots.status);
+        try testing.expect(std.mem.find(u8, dots.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
 
     // Percent-encoded unreserved bytes in `/models/` must normalize before extracting the model.
     const encoded_models = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta/%6dodels/gemini-2.5-pro:generateContent", "{\"contents\":[]}", &rb);
@@ -1333,6 +1336,26 @@ test "HIGH-1: model route path normalization across all readings and ambiguous c
     try testing.expect(!split_model.sent);
     try testing.expectEqualStrings("400", &split_model.status);
     try testing.expect(std.mem.find(u8, split_model.record, "\"why\":\"ambiguous-model-route\"") != null);
+}
+
+test "JUDGE MEDIUM: mapped-vs-unmapped model route disagreement fails closed with 400" {
+    var rb: [16384]u8 = undefined;
+    // OpenAI Batch API disguised as Responses via `%2f`: one reading is unmapped (`/v1/batches/`),
+    // another matches `openai-responses` (`/v1/batches/responses/`). Must fail closed with 400.
+    inline for (.{ "limited", "open" }) |mode| {
+        const batch = try callOnce(mode, "api.openai.com", "/v1/batches/responses%2fx/..", "{\"model\":\"gpt-5\",\"input\":\"hi\"}", &rb);
+        try testing.expect(!batch.sent);
+        try testing.expectEqualStrings("400", &batch.status);
+        try testing.expect(std.mem.find(u8, batch.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+    // OpenAI Assistants API disguised as Gemini via `;`: one reading matches `gemini`, another is
+    // unmapped (`/v1/threads/runs`). Must fail closed with 400.
+    inline for (.{ "limited", "open" }) |mode| {
+        const runs = try callOnce(mode, "api.openai.com", "/v1/threads/runs;x:generateContent", "{\"contents\":[]}", &rb);
+        try testing.expect(!runs.sent);
+        try testing.expectEqualStrings("400", &runs.status);
+        try testing.expect(std.mem.find(u8, runs.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
 }
 
 test "JUDGE HIGH-1: routeOf fails closed on null readings, path-override headers, and null vs non-null model" {
