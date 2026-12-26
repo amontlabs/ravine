@@ -565,7 +565,7 @@ pub const Reading = packed struct(u6) {
     }
 
     /// The flags that can change how `path` reads: the others read it as they do cleared.
-    fn triggeredBy(path: []const u8) Reading {
+    pub fn triggeredBy(path: []const u8) Reading {
         var r: Reading = .{};
         var has_double_slash = false;
         var dots: usize = 0;
@@ -596,7 +596,7 @@ pub const Reading = packed struct(u6) {
 };
 
 /// The number of combinations of `Reading`'s flags.
-const readings_max = 1 << @bitSizeOf(Reading);
+pub const readings_max = 1 << @bitSizeOf(Reading);
 
 /// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
 /// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,

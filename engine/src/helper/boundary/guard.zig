@@ -28,12 +28,11 @@ pub const Verdict = enum {
 
 pub const Cut = enum { none, value_found, not_decodable, too_large };
 
-/// The searches of a compressed reply, none of which changes it: of what it decodes to, of its bytes
-/// as they came (for what the decoder steps over), and of the readers' views of what it decodes to
-/// (`escaped.zig`), those of text in UTF-16 among them. Used again for another by `reset`.
-pub const SecretDetectors = struct {
+/// Searches one byte stream for secret values in plain/base64, escaped (`escaped.zig`), hex, and
+/// UTF-16/UTF-32 (`wide.zig`) forms, without changing the stream. Used both for decoded plaintext
+/// and for raw wire bytes of compressed replies and compressed WebSocket messages.
+pub const StreamDetectors = struct {
     det: redact.Detector,
-    raw: redact.Detector,
     esc: escaped.Detector,
     esc2: escaped.Detector,
     hex: escaped.Detector,
@@ -55,32 +54,47 @@ pub const SecretDetectors = struct {
     wide_level: u8 = 0,
     turns: [3]u64 = @splat(0),
 
-    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
-        var det = try redact.Detector.init(gpa, set);
-        errdefer det.deinit(gpa);
-        var raw = try redact.Detector.init(gpa, set);
-        errdefer raw.deinit(gpa);
-        var esc = try escaped.Detector.init(gpa, set, .{});
-        errdefer esc.deinit(gpa);
-        var esc2 = try escaped.Detector.init(gpa, set, .{ .nest = true });
-        errdefer esc2.deinit(gpa);
-        var hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
-        errdefer hex.deinit(gpa);
-        var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
-        errdefer hex_odd.deinit(gpa);
-        var wides: [escaped.wide_options.len]escaped.Detector = undefined;
+    /// Initializes `d` in place to avoid putting the ~30 KiB detector bundle on a worker thread stack.
+    pub fn initInPlace(d: *StreamDetectors, gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!void {
+        d.det = try redact.Detector.init(gpa, set);
+        errdefer d.det.deinit(gpa);
+        d.esc = try escaped.Detector.init(gpa, set, .{});
+        errdefer d.esc.deinit(gpa);
+        d.esc2 = try escaped.Detector.init(gpa, set, .{ .nest = true });
+        errdefer d.esc2.deinit(gpa);
+        d.hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
+        errdefer d.hex.deinit(gpa);
+        d.hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
+        errdefer d.hex_odd.deinit(gpa);
         var n: usize = 0;
-        errdefer for (wides[0..n]) |*w| w.deinit(gpa);
-        for (&wides, escaped.wide_options) |*w, opts| {
+        errdefer for (d.wide[0..n]) |*w| w.deinit(gpa);
+        for (&d.wide, escaped.wide_options) |*w, opts| {
             w.* = try escaped.Detector.init(gpa, set, opts);
             n += 1;
         }
-        const left = try escaped.Detector.init(gpa, set, .{ .nest = true, .left = true });
-        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .wide = wides, .finder = .{ .min = set.w }, .left = left };
+        d.left = try escaped.Detector.init(gpa, set, .{ .nest = true, .left = true });
+        d.finder = .{ .min = set.w };
+        d.wide_from = 0;
+        d.stretches = 0;
+        d.begun = 0;
+        d.level = 0;
+        d.wide_level = 0;
+        d.turns = @splat(0);
     }
 
-    pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
-        d.raw.deinit(gpa);
+    pub fn create(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!*StreamDetectors {
+        const d = try gpa.create(StreamDetectors);
+        errdefer gpa.destroy(d);
+        try d.initInPlace(gpa, set);
+        return d;
+    }
+
+    pub fn destroy(d: *StreamDetectors, gpa: std.mem.Allocator) void {
+        d.deinit(gpa);
+        gpa.destroy(d);
+    }
+
+    pub fn deinit(d: *StreamDetectors, gpa: std.mem.Allocator) void {
         d.esc.deinit(gpa);
         d.esc2.deinit(gpa);
         d.hex.deinit(gpa);
@@ -92,9 +106,8 @@ pub const SecretDetectors = struct {
         d.* = undefined;
     }
 
-    pub fn reset(d: *SecretDetectors) void {
+    pub fn reset(d: *StreamDetectors) void {
         d.det.reset();
-        d.raw.reset();
         d.esc.reset();
         d.esc2.reset();
         d.hex.reset();
@@ -111,7 +124,7 @@ pub const SecretDetectors = struct {
         d.turns = @splat(0);
     }
 
-    pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
+    pub fn feed(d: *StreamDetectors, bytes: []const u8) void {
         d.det.feed(bytes);
         unescape.Turns.side_by_side.feed(Readers{ .d = d, .set = &.{ &d.esc, &d.esc2, &d.left }, .at = &d.level, .turns = d.turns[0..2] }, bytes);
         d.finder.feed(bytes, d);
@@ -121,7 +134,7 @@ pub const SecretDetectors = struct {
 
     /// The detectors that share a text, for `unescape.Turns`.
     const Readers = struct {
-        d: *SecretDetectors,
+        d: *StreamDetectors,
         /// With four, the last three are given it together.
         set: []const *escaped.Detector,
         at: *u8,
@@ -161,7 +174,7 @@ pub const SecretDetectors = struct {
 
     // What the finder calls.
 
-    pub fn wideFrom(d: *SecretDetectors, at: u64) void {
+    pub fn wideFrom(d: *StreamDetectors, at: u64) void {
         d.wide_from = at;
         d.stretches += 1;
         d.wide_level = 0;
@@ -169,19 +182,15 @@ pub const SecretDetectors = struct {
         d.begun = d.wide[0].det.m.total;
     }
 
-    pub fn wideText(d: *SecretDetectors, bytes: []const u8) void {
+    pub fn wideText(d: *StreamDetectors, bytes: []const u8) void {
         unescape.Turns.wide.feed(Readers{ .d = d, .set = &.{ &d.wide[0], &d.wide[1], &d.wide[2], &d.wide[3] }, .at = &d.wide_level, .turns = d.turns[2..3] }, bytes);
     }
 
-    pub fn wideEnd(d: *SecretDetectors) void {
+    pub fn wideEnd(d: *StreamDetectors) void {
         for (&d.wide, 0..) |*w, i| if (i == 0 or d.wide_level > 0) w.finish();
     }
 
-    pub fn feedRaw(d: *SecretDetectors, bytes: []const u8) void {
-        d.raw.feed(bytes);
-    }
-
-    pub fn finish(d: *SecretDetectors) void {
+    pub fn finish(d: *StreamDetectors) void {
         d.esc.finish();
         if (d.level > 0) d.esc2.finish();
         if (d.level > 1) d.left.finish();
@@ -190,18 +199,17 @@ pub const SecretDetectors = struct {
         if (d.finder.isIn()) d.wideEnd();
     }
 
-    pub fn found(d: *const SecretDetectors) bool {
+    pub fn found(d: *const StreamDetectors) bool {
         for (&d.wide) |*w| if (w.foundAny()) return true;
         if (d.left.foundAny()) return true;
-        return d.det.found.count() > 0 or d.raw.found.count() > 0 or
+        return d.det.found.count() > 0 or
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
     /// A place in what was given: how much came before it, how long each view was then, and how often
     /// each had started again.
     pub const Place = struct {
-        plain: u64,
-        raw: u64,
+        total: u64,
         side: [3]u64,
         hex: [2]u64,
         wide: [escaped.wide_options.len]u64,
@@ -210,10 +218,9 @@ pub const SecretDetectors = struct {
     };
 
     /// Where what was given so far ends.
-    pub fn place(d: *const SecretDetectors) Place {
+    pub fn place(d: *const StreamDetectors) Place {
         var p: Place = .{
-            .plain = d.det.m.total,
-            .raw = d.raw.m.total,
+            .total = d.det.m.total,
             .side = .{ d.esc.det.m.total, d.esc2.det.m.total, d.left.det.m.total },
             .hex = .{ d.hex.det.m.total, d.hex_odd.det.m.total },
             .wide = undefined,
@@ -233,27 +240,87 @@ pub const SecretDetectors = struct {
 
     /// Whether no match that is not found yet covers a byte before `p`. It depends on how much
     /// came since and never on what: whatever a value starts with looks as anything else.
-    pub fn isPast(d: *const SecretDetectors, p: *const Place) bool {
-        if (d.det.m.holdFrom() < p.plain or d.raw.m.holdFrom() < p.raw) return false;
-        if (!d.hex.isPast(p.plain, p.hex[0]) or !d.hex_odd.isPast(p.plain, p.hex[1])) return false;
+    pub fn isPast(d: *const StreamDetectors, p: *const Place) bool {
+        if (d.det.m.holdFrom() < p.total) return false;
+        if (!d.hex.isPast(p.total, p.hex[0]) or !d.hex_odd.isPast(p.total, p.hex[1])) return false;
         // A view that started again since goes on from the one before it, and counts as it did.
         var at = p.side[0];
-        if (!d.esc.isPast(p.plain, at)) return false;
+        if (!d.esc.isPast(p.total, at)) return false;
         for ([_]*const escaped.Detector{ &d.esc2, &d.left }, p.side[1..], 0..) |v, own, i| {
             if (d.level <= i) break;
             if (p.turns[i] == d.turns[i]) at = own;
-            if (!v.isPast(p.plain, at)) return false;
+            if (!v.isPast(p.total, at)) return false;
         }
-        if (!d.finder.isIn() or p.plain <= d.wide_from) return true;
+        if (!d.finder.isIn() or p.total <= d.wide_from) return true;
         // A stretch is told of late: how long its view was at a place already past is not known then,
         // but it was no longer than its text.
         const known = p.stretches == d.stretches;
-        const first = if (known) p.wide[0] else d.begun + (p.plain - d.wide_from);
+        const first = if (known) p.wide[0] else d.begun + (p.total - d.wide_from);
         for (&d.wide, p.wide, 0..) |*w, own, i| {
             if (i > 0 and d.wide_level == 0) break;
-            if (!w.isPast(p.plain, if (i > 0 and known and p.turns[2] == d.turns[2]) own else first)) return false;
+            if (!w.isPast(p.total, if (i > 0 and known and p.turns[2] == d.turns[2]) own else first)) return false;
         }
         return true;
+    }
+};
+
+/// The searches of a compressed reply, none of which changes it: of what it decodes to (`plain`),
+/// and of its bytes as they came (`raw`, for what the decoder steps over such as zstd skippable
+/// frames, gzip FEXTRA/FCOMMENT/FNAME, or brotli metadata blocks), each running the full plain,
+/// escaped, hex, and UTF-16/UTF-32 detector suite. Used again for another by `reset`.
+pub const SecretDetectors = struct {
+    plain: *StreamDetectors,
+    raw: *StreamDetectors,
+
+    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
+        const plain = try StreamDetectors.create(gpa, set);
+        errdefer plain.destroy(gpa);
+        const raw = try StreamDetectors.create(gpa, set);
+        return .{ .plain = plain, .raw = raw };
+    }
+
+    pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
+        d.raw.destroy(gpa);
+        d.plain.destroy(gpa);
+        d.* = undefined;
+    }
+
+    pub fn reset(d: *SecretDetectors) void {
+        d.plain.reset();
+        d.raw.reset();
+    }
+
+    pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
+        d.plain.feed(bytes);
+    }
+
+    pub fn feedRaw(d: *SecretDetectors, bytes: []const u8) void {
+        d.raw.feed(bytes);
+    }
+
+    pub fn finish(d: *SecretDetectors) void {
+        d.plain.finish();
+        d.raw.finish();
+    }
+
+    pub fn found(d: *const SecretDetectors) bool {
+        return d.plain.found() or d.raw.found();
+    }
+
+    pub const Place = struct {
+        plain: StreamDetectors.Place,
+        raw: StreamDetectors.Place,
+    };
+
+    pub fn place(d: *const SecretDetectors) Place {
+        return .{
+            .plain = d.plain.place(),
+            .raw = d.raw.place(),
+        };
+    }
+
+    pub fn isPast(d: *const SecretDetectors, p: *const Place) bool {
+        return d.plain.isPast(&p.plain) and d.raw.isPast(&p.raw);
     }
 };
 
@@ -384,6 +451,21 @@ pub const Guard = struct {
     /// decoded, so they were never searched (a zstd block cut short gives nothing, and its
     /// literals may hold a value as it is).
     pub fn finish(g: *Guard) Verdict {
+        if (!g.isCut()) {
+            const FlushSink = struct {
+                g: *Guard,
+                pub fn plain(s: *@This(), bytes: []const u8) void {
+                    s.g.detectors.feedPlain(bytes);
+                }
+            };
+            var flush_sink: FlushSink = .{ .g = g };
+            g.dec.finish(g.scratch, &flush_sink) catch |err| {
+                g.cut = switch (err) {
+                    error.TooLarge => .too_large,
+                    error.BadCoding, error.OutOfMemory => .not_decodable,
+                };
+            };
+        }
         if (!g.isCut()) {
             g.detectors.finish();
             if (g.detectors.found()) g.cut = .value_found;
