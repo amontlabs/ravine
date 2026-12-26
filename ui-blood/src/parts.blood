@@ -209,6 +209,7 @@ priv const TOGGLE_KNOB: f32 = 16.0
 pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, move msg: Msg, look: Look) {
     let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
     let radius = TOGGLE_KNOB / 2.0
+    let label_w = ui.nonneg_f32(width - TOGGLE_WIDTH - 8.0)
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT) }) { mut v =>
         plate_recess(mut v, track, radius + 2.0, look)
         let knob = toggle_knob(track, setting.done)
@@ -218,23 +219,22 @@ pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: 
             plate_raised(mut v, knob, radius, look)
         }
         let font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let text_style = v.style(ui.Style { color: .Some(look.palette.ink2), font })
         if setting.in_flight() {
             action_area(mut v, label, progress, move msg)
             v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, "")
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
-                v.text("text", label, v.style(ui.Style { color: .Some(look.palette.ink2), font }))
+                cut_text(mut v, "text", label, label_w, text_style)
             }
             ghost_knob(mut v, "sent", toggle_knob(track, setting.sent), radius, look)
         } else {
-            v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
-                pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 }
-                bg: .Some(ui.Color.clear())
-                color: .Some(look.palette.ink2)
-                hover_color: .Some(look.palette.ink)
-                font
-            }), move msg)
+            action_area(mut v, label, "", move msg)
             v.describe_switch(setting.done)
+            v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
+                v.decorative()
+                cut_text(mut v, "text", label, label_w, text_style)
+            }
         }
     }
 }
@@ -1749,15 +1749,19 @@ priv fn card_style(look: Look) -> ui.Style {
 }
 
 /// The card of a `popover` that came up by itself: only the card takes the pointer, and a press beside it goes to
-/// what is there. `met` answers what the pointer does over it. Its parts have the ids they have in a `popover`.
+/// what is there. Escape sends `close`; `met` answers what the pointer does over it. Its parts have the ids they
+/// have in a `popover`.
 @inline
-pub fn hover_card<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, look: Look, met: |move ui.InputEvent| -> ui.Reply<Msg>, body: |mut ui.View<Msg>| -> ()) {
+pub fn hover_card<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, move close: Msg, look: Look, met: |move ui.InputEvent| -> ui.Reply<Msg>, body: |mut ui.View<Msg>| -> ()) {
     let (left, top) = (ui.nonneg_f32(at.x), ui.nonneg_f32(at.y))
     let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) })
     defer v.end(move over)
     let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top } })
     defer v.end(move place)
-    v.col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) }) { mut v => body(mut v) }
+    v.col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, move close)
+        body(mut v)
+    }
     v.on_input { move e => met(move e) }
 }
 

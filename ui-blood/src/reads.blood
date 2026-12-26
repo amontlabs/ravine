@@ -62,11 +62,11 @@ priv fn hosts_seen(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
     hosts
 }
 
-/// What waits for an answer on every followed host (falling back to `FleetHost.held_asks` before Projection arrives).
-priv fn waiting(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine]) -> u32 {
+/// What waits for an answer on every followed, live host (falling back to `FleetHost.held_asks` before Projection arrives).
+pub fn waiting(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine]) -> u32 {
     let n: u64 = 0
     for host in fleet.hosts {
-        if !host.is_followed { continue }
+        if !host.is_followed || host.phase != .Live { continue }
         if ravine.presenter.engine_of(engines, host.index) is .Some(engine) {
             n += engine.projection.links.len()
             for line in engine.projection.ask_lines { if line.status == .Held { n += 1 } }
@@ -515,11 +515,11 @@ priv fn installed(projection: Option<view ravine.presenter.Projection>, computer
     .None
 }
 
-/// What installing the extension whose key is `id` would change.
-priv fn detail_of(list: ravine.presenter.ExtensionList, id: Option<ui.Id>) -> Option<ravine.panels.Detail> {
+/// What installing the extension whose exact id is `id` would change.
+priv fn detail_of(list: ravine.presenter.ExtensionList, id: Option<view str>) -> Option<ravine.panels.Detail> {
     let key = id?
     for of in list.extensions {
-        if ui.key(of.id) != key { continue }
+        if of.id != key { continue }
         let .Some(grants) = of.grants else { return .None }
         return .Some(ravine.panels.Detail {
             allows: grants.hosts_to_allow.clone(), reads: grants.hosts_to_read.clone()
@@ -527,6 +527,72 @@ priv fn detail_of(list: ravine.presenter.ExtensionList, id: Option<ui.Id>) -> Op
         })
     }
     .None
+}
+
+/// Standing non-service network rules of `computer`, pre-formatted so warm frames allocate nothing.
+pub fn rules_of(projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.StandingRule> {
+    let out: Vec<ravine.dock.StandingRule> = []
+    for row in projection.rules {
+        if row.computer != computer || row.rule.service != 0 { continue }
+        let r = row.rule
+        let detail: str = match r.tool {
+            .Equals { data } => "tool: $data"
+            .VersionedPrefix { data } => "tool: $data…"
+            .Any => "every tool"
+            .None => if !r.method.is_empty() && !r.path.is_empty() { "${r.method} ${r.path}" }
+                else if !r.method.is_empty() { r.method.clone() }
+                else if !r.path.is_empty() { r.path.clone() }
+                else { "" }
+        }
+        let is_whole_host = r.method.is_empty() && r.path.is_empty() && r.tool == .None && !r.host.is_empty()
+        let summary = if detail.is_empty() { r.host.clone() }
+            else if r.host.is_empty() { detail.clone() }
+            else { "${r.host} · $detail" }
+        out.push(ravine.dock.StandingRule {
+            id: r.id.clone(), host: r.host.clone(), action: r.action, detail, summary, is_whole_host, extension: r.extension.clone()
+        })
+    }
+    out
+}
+
+/// Whether `s` is a valid SSH host/computer alias (`engine/src/ssh/names.zig:validAlias`): 1..=32 bytes of
+/// `[a-z0-9-]`, starting with `[a-z]`, never `"localhost"`.
+pub fn valid_ssh_alias(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 || s == "localhost" { return false }
+    let first = s.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_conf_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == '"' || b == '`' || b == '$' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Builds the SSH command safely from validated `ssh_alias`, host name, and this Mac's SSH link state.
+/// Never copies raw server-supplied `ssh.ssh_command`.
+pub fn safe_ssh_command(host: ravine.presenter.FleetHost, ssh: ravine.presenter.SshInfo, ssh_link: ravine.panels.Link, conf_path: str, data_dir: str) -> str {
+    let alias = ssh.ssh_alias.trim()
+    if !valid_ssh_alias(alias) { return "" }
+    let fallback_conf = if !conf_path.is_empty() { conf_path.clone() } else { "$data_dir/ssh/ravine.conf" }
+    if host.name is .Some(server_name) {
+        if !valid_ssh_alias(server_name) || server_name == "local" { return "" }
+        let qualified = "$alias.$server_name"
+        if ssh_link == .On { return "ssh $qualified" }
+        if !valid_conf_path(fallback_conf) { return "" }
+        return "ssh -F \"$fallback_conf\" $qualified"
+    }
+    if ssh_link == .On && ssh.config_installed { return "ssh $alias" }
+    if !valid_conf_path(fallback_conf) { return "" }
+    "ssh -F \"$fallback_conf\" $alias"
 }
 
 /// The programs of this Mac that `computer` may reach, and how many rules decide the calls of each.
@@ -551,7 +617,10 @@ priv fn presets_of(list: ravine.presenter.ExtensionList, projection: ravine.pres
     for of in list.extensions {
         if installed(.Some(projection), .Some(computer), of.id) is .None { continue }
         if of.grants is .Some(grants) {
-            for service in grants.services { presets.push(ravine.dock.Preset { port: service.port, name: service.name.clone() }) }
+            for service in grants.services {
+                let id = ravine.dock.service_grant_name(service.id, service.name, service.port)
+                presets.push(ravine.dock.Preset { id, port: service.port, name: service.name.clone() })
+            }
         }
     }
     presets
@@ -587,7 +656,8 @@ priv fn jump_items(s: ravine.state.State, fleet: ravine.presenter.Fleet) -> Vec<
     all.push(ravine.panels.JumpItem { title: "New computer", detail: "", go: .Panel(.NewComputer) })
     all.push(ravine.panels.JumpItem { title: ravine.copy.ONBOARDING_HOSTS_TITLE, detail: "", go: .Panel(.Servers) })
     all.push(ravine.panels.JumpItem { title: ravine.copy.EXTENSIONS_TITLE, detail: "", go: .Panel(.Extensions) })
-    if s.place != .Overview { all.push(ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", go: .Panel(.Import) }) }
+    let is_local_workspace = s.place is .Workspace { host, .. } && fleet.hosts.any { h => h.index == host && h.name is .None }
+    if is_local_workspace { all.push(ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", go: .Panel(.Import) }) }
     let wanted = std.text.lower(s.search.trim())
     let (first, rest): (Vec<ravine.panels.JumpItem>, Vec<ravine.panels.JumpItem>) = ([], [])
     for item in move all {

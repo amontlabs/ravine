@@ -13,8 +13,15 @@ pub enum Jump { Place(ravine.state.Place), Panel(ravine.state.Overlay) }
 /// One thing Jump to offers.
 pub struct JumpItem { pub title: str, pub detail: str, pub go: Jump }
 
-/// A way to set a computer up: its name, what it says of itself, and the network mode it starts in.
-pub struct Recipe { pub name: str, pub says: str, pub mode: ravine.presenter.NetworkMode }
+/// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs.
+pub struct Recipe {
+    pub name: str
+    pub system: str = ""
+    /// Pre-formatted single-line summary (e.g., "ubuntu-26.04 · 2 packages · 1 host"), built on decode.
+    pub says: str = ""
+    pub allowed_hosts: Vec<str> = []
+    pub required_secrets: Vec<str> = []
+}
 
 /// How far something that takes a while is.
 @derive(Copy, Eq, Show)
@@ -47,17 +54,23 @@ priv struct Said { page: Servers, uninstalling: Option<u32> }
 pub struct Drafts {
     /// The row of Jump to that Return opens.
     pub cursor: u64 = 0
-    /// The computer to set up: its name, the host it is made on, and its recipe by its place in the list.
+    /// The computer to set up: its name, host, network mode, optional recipe index, and optional copy-in.
     pub name: str = ""
     pub server: u32 = 0
-    pub recipe: u64 = 0
+    pub mode: ravine.presenter.NetworkMode = .Limited
+    pub recipe: Option<u64> = .None
+    pub copy_source: str = ""
+    pub copy_dest: str = ""
+    pub copy_ignored: bool = false
+    pub copy_env: bool = false
+    pub copy_https: bool = false
     pub servers: Servers = .List
     /// The server to add: how SSH reaches it, the name it goes by, and its data folder, empty for the usual one.
     pub target: str = ""
     pub label: str = ""
     pub folder: str = ""
-    /// The extension looked at, by the `ui.key` of its id.
-    pub inspected: Option<ui.Id> = .None
+    /// The extension looked at, by its exact id.
+    pub inspected: Option<str> = .None
     /// What Import copies from this Mac, where it lands in the computer's home, and what goes with it: nothing
     /// that Git ignores and no env file until ticked, each time Import opens.
     pub source: str = ""
@@ -82,6 +95,8 @@ pub struct PanelsData {
     pub actions: view ravine.presenter.Actions
     pub jump: [JumpItem]
     pub recipes: [Recipe]
+    pub recipe_busy: bool
+    pub recipes_error: view str
     /// The Linux image an engine fetches before it sets its first computer up.
     pub image: Option<Progress>
     pub ssh: Link
@@ -96,10 +111,10 @@ pub struct PanelsData {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Name, Target, Label, Folder, Dest }
+pub enum Field { Name, CopyDest, Target, Label, Folder, Dest }
 
 @derive(Copy, Eq, Show)
-pub enum Tick { IncludeIgnored, IncludeEnv, HttpsRemotes }
+pub enum Tick { CopyIgnored, CopyEnv, CopyHttps, IncludeIgnored, IncludeEnv, HttpsRemotes }
 
 /// What only the caller can carry out, with this Mac or over SSH: `Event.msgs` has no message for it.
 @derive(Copy, Eq, Show)
@@ -112,14 +127,18 @@ pub enum Local {
     Update(u32)
     Ssh(bool)
     Cli(bool)
+    /// Pick or clear the file/folder to copy into a newly created local computer, or run the selected recipe.
+    ChooseCopyIn
+    ClearCopyIn
+    RunRecipe
     /// Ask the person for the file or folder to import, into `Drafts.source`, and for an extension's manifest.
     ChooseSource
     ImportExtension
 }
 
-/// Something to ask of an engine. An extension is named by the `ui.key` of its id.
+/// Something to ask of an engine. An extension is named by its exact index in `PanelsData.catalog`.
 @derive(Copy, Eq)
-pub enum Ask { Setup, Install(ui.Id), Enable(ui.Id), Disable(ui.Id), Remove(ui.Id), ImportFiles }
+pub enum Ask { Setup, Install(u64), Enable(u64), Disable(u64), Remove(u64), ImportFiles }
 
 pub enum Event {
     /// A message the window's state takes as it is. One built in each frame owns no text.
@@ -130,9 +149,11 @@ pub enum Event {
     /// Go where the row of Jump to at this place goes.
     Go(u64)
     Server(u32)
-    Recipe(u64)
+    Mode(ravine.presenter.NetworkMode)
+    Recipe(Option<u64>)
     Show(Servers)
-    Inspect(Option<ui.Id>)
+    /// Inspect `PanelsData.catalog[index]`, or none to go back to the list.
+    Inspect(Option<u64>)
     /// Stop following a server: Ravine and its computers stay on it.
     Unfollow(u32)
     Local(Local)
@@ -164,13 +185,13 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
                 .Install(_) | .Enable(_) | .Disable(_) | .Remove(_) => [.Act(action)]
             }
         }
-        .Text { .. } | .Tick(_) | .Cursor(_) | .Server(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
+        .Text { .. } | .Tick(_) | .Cursor(_) | .Server(_) | .Mode(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
     }
 }
 
-/// The id of the extension whose key is `id`, and the digest the person was shown.
-priv fn entry(data: PanelsData, id: ui.Id) -> Option<view Entry> {
-    for e in data.catalog { if ui.key(e.id) == id { return .Some(e) } }
+/// The catalog index of the extension whose exact id is `id`.
+priv fn entry_index(data: PanelsData, id: str) -> Option<u64> {
+    for i in 0..data.catalog.len() { if data.catalog[i].id == id { return .Some(i) } }
     .None
 }
 
@@ -178,28 +199,40 @@ priv fn Ask.call(ask: Ask, data: PanelsData) -> Option<ravine.presenter.Call> {
     let d = data.drafts
     match ask {
         .Setup => {
-            if d.name.trim().is_empty() || d.recipe >= data.recipes.len() { return .None }
-            let setup = ravine.presenter.Setup { name: d.name.trim(), network_mode: data.recipes[d.recipe].mode }
+            if d.recipe is .Some(_) || data.recipe_busy || d.name.trim().is_empty() { return .None }
+            let copy_in: Option<ravine.presenter.ImportSpec> = if !d.copy_source.is_empty() {
+                if server_name(data.fleet, d.server) is .Some(_) || !dest_problem(d.copy_dest).is_empty() { return .None }
+                .Some(ravine.presenter.ImportSpec {
+                    source: d.copy_source.clone(), dest: d.copy_dest.clone()
+                    include_ignored: d.copy_ignored, include_env: d.copy_env, https_remotes: d.copy_https
+                })
+            } else { .None }
+            let setup = ravine.presenter.Setup { name: d.name.trim(), network_mode: d.mode, copy_in }
             .Some(.Computers(.Setup(move setup)))
         }
-        .Remove(id) => {
-            let found = entry(data, id)?
+        .Remove(idx) => {
+            if idx >= data.catalog.len() { return .None }
+            let found = data.catalog[idx]
             if data.actions.under_way.any({ a => a.key.what == .Extension && a.key.name == found.id }) { return .None }
             .Some(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: found.id.clone() })))
         }
-        .Install(id) | .Enable(id) => {
-            let (found, computer) = (entry(data, id)?, data.computer?)
+        .Install(idx) | .Enable(idx) => {
+            if idx >= data.catalog.len() { return .None }
+            let computer = data.computer?
+            let found = data.catalog[idx]
             if is_changing(data, found.id) { return .None }
             let install = ravine.presenter.ExtensionInstall { computer, id: found.id.clone(), shown_digest: found.digest.clone() }
             .Some(.Extensions(if ask is .Install(_) { .Install(move install) } else { .Enable(move install) }))
         }
-        .Disable(id) => {
-            let found = entry(data, id)?
+        .Disable(idx) => {
+            if idx >= data.catalog.len() { return .None }
+            let found = data.catalog[idx]
             if is_changing(data, found.id) { return .None }
             let off = ravine.presenter.ExtensionOn { computer: data.computer?, id: found.id.clone() }
             .Some(.Extensions(.Disable(move off)))
         }
         .ImportFiles => {
+            if server_name(data.fleet, data.host) is .Some(_) { return .None }
             if d.source.is_empty() || !dest_problem(d.dest).is_empty() { return .None }
             let spec = ravine.presenter.ImportSpec {
                 source: d.source.clone(), dest: d.dest.clone(), include_ignored: d.include_ignored
@@ -210,6 +243,14 @@ priv fn Ask.call(ask: Ask, data: PanelsData) -> Option<ravine.presenter.Call> {
     }
 }
 
+priv fn clear_copy_in(mut d: Drafts) {
+    d.copy_source = ""
+    d.copy_dest = ""
+    d.copy_ignored = false
+    d.copy_env = false
+    d.copy_https = false
+}
+
 /// Whether an action on the extension `id` is under way on the computer shown, or on the extension itself.
 priv fn is_changing(data: PanelsData, id: str) -> bool {
     data.actions.under_way.any { a => (a.key.what == .ExtensionOn || a.key.what == .Extension) && a.key.name == id }
@@ -218,27 +259,42 @@ priv fn is_changing(data: PanelsData, id: str) -> bool {
 /// Takes a change of what is typed or picked, and empties a form whose request was `sent`: one that asked
 /// nothing keeps what was typed in it. Call it after `Event.msgs`, which reads the drafts as they were drawn,
 /// with whether that gave any message, then `settle`.
-pub fn Drafts.apply(mut d: Drafts, move e: Event, sent: bool) {
+pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) {
     match move e {
         .Text { field, text } => match field {
             .Name => d.name = text
+            .CopyDest => d.copy_dest = text
             .Target => d.target = text
             .Label => d.label = text
             .Folder => d.folder = text
             .Dest => d.dest = text
         }
+        .Tick(.CopyIgnored) => d.copy_ignored = !d.copy_ignored
+        .Tick(.CopyEnv) => d.copy_env = !d.copy_env
+        .Tick(.CopyHttps) => d.copy_https = !d.copy_https
         .Tick(.IncludeIgnored) => d.include_ignored = !d.include_ignored
         .Tick(.IncludeEnv) => d.include_env = !d.include_env
         .Tick(.HttpsRemotes) => d.https_remotes = !d.https_remotes
         .Cursor(at) => d.cursor = at
         // What is typed in Jump to lists other things: Return opens the first of them.
         .State(.Search(_)) | .Go(_) => d.cursor = 0
-        .Server(host) => d.server = host
-        .Recipe(at) => d.recipe = at
+        .Server(host) => {
+            d.server = host
+            if host != 0 { clear_copy_in(mut d) }
+        }
+        .Mode(mode) => d.mode = mode
+        .Recipe(at) => {
+            d.recipe = at
+            if at is .Some(_) { clear_copy_in(mut d) }
+        }
         .Show(page) => d.servers = page
         .Unfollow(_) => d.servers = .List
-        .Inspect(id) => d.inspected = id
-        .Ask { ask: .Setup, .. } => if sent { d.name = "" }
+        .Inspect(opt) => d.inspected = if opt is .Some(i) && i < catalog.len() { .Some(catalog[i].id.clone()) } else { .None }
+        .Local(.ClearCopyIn) => clear_copy_in(mut d)
+        .Ask { ask: .Setup, .. } => if sent {
+            d.name = ""
+            clear_copy_in(mut d)
+        }
         .Ask { ask: .ImportFiles, .. } => if sent { d = Drafts { source: "", dest: "", ..move d } }
         .Ask { ask: .Remove(_), .. } => if sent { d.inspected = .None }
         .Ask { .. } | .State(_) | .Local(_) => {}
@@ -246,14 +302,24 @@ pub fn Drafts.apply(mut d: Drafts, move e: Event, sent: bool) {
 }
 
 /// Keeps the drafts true to the window: call it once the state took what an event asked, and whenever the
-/// fleet was read again, with the server Ravine is being uninstalled from. Import opens with nothing ticked
-/// that sends more than the person chose, the page of a server that is gone is the list, and what a page says
-/// of its server is put in words once, not in each frame.
+/// fleet was read again, with the server Ravine is being uninstalled from. Import and NewComputer open with
+/// nothing ticked that sends more than the person chose, the page of a server that is gone is the list, and
+/// what a page says of its server is put in words once, not in each frame.
 pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.presenter.Fleet, uninstalling: Option<u32>) {
     if s.overlay != .Some(.Import) {
         d.include_ignored = false
         d.include_env = false
     }
+    if s.overlay != .Some(.NewComputer) {
+        d.copy_ignored = false
+        d.copy_env = false
+        d.copy_https = false
+    }
+    if !(fleet.hosts.any { h => h.is_followed && h.index == d.server }) {
+        d.server = 0
+        for h in fleet.hosts { if h.is_followed { d.server = h.index; break } }
+    }
+    if server_name(fleet, d.server) is .Some(_) { clear_copy_in(mut d) }
     let shown: Option<u32> = match d.servers {
         .Detail(index) | .Removing(index) => .Some(index)
         .List | .Adding => .None
@@ -396,41 +462,99 @@ priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pan
     }
 }
 
+priv const NEW_MODES: [(ravine.presenter.NetworkMode, str); 3] = [(.Limited, "Limited"), (.Open, "Open"), (.Closed, "Closed")]
+
 priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let mono = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    let server = data.drafts.server
+    let mode_picked = data.drafts.mode
+    let is_remote = server_name(data.fleet, server) is .Some(_)
+    let followed: u64 = 0
+    for host in data.fleet.hosts { if host.is_followed { followed += 1 } }
+    let picked_recipe: Option<u64> = if data.drafts.recipe is .Some(i) && i < data.recipes.len() { .Some(i) } else { .None }
+    let has_copy = picked_recipe is .None && !is_remote && !data.drafts.copy_source.is_empty()
+    let copy_problem = if has_copy { dest_problem(data.drafts.copy_dest) } else { "" }
+    let (copy_ignored, copy_env, copy_https) = (data.drafts.copy_ignored, data.drafts.copy_env, data.drafts.copy_https)
     title(mut v, "New computer", look)
-    ravine.parts.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look) { move text => send(.Text { field: .Name, text }) }
-    ravine.parts.small_caps_label(mut v, "on", "Server", look)
-    v.row("servers", ui.Box { gap: 6.0 }) { mut v =>
-        for host in data.fleet.hosts {
-            if !host.is_followed { continue }
-            let label: view str = if host.name is .Some(name) { name } else { ravine.copy.ONBOARDING_THIS_MAC }
-            v.row_ix(host.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
-                ravine.parts.optical_choice(mut v, "pick", label, data.drafts.server == host.index, .Ready, send(.Server(host.index)), look)
+    v.scroll("body", ui.Box { max_h: 440.0, gap: 10.0 }) { mut v =>
+        ravine.parts.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look) { move text => send(.Text { field: .Name, text }) }
+        if followed > 1 {
+            ravine.parts.small_caps_label(mut v, "on", "Server", look)
+            v.row("servers", ui.Box { gap: 6.0 }) { mut v =>
+                for host in data.fleet.hosts {
+                    if !host.is_followed { continue }
+                    let label: view str = if host.name is .Some(name) { name } else { ravine.copy.ONBOARDING_THIS_MAC }
+                    v.row_ix(host.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
+                        ravine.parts.optical_choice(mut v, "pick", label, server == host.index, key_state(!data.recipe_busy), send(.Server(host.index)), look)
+                    }
+                }
             }
         }
-    }
-    ravine.parts.small_caps_label(mut v, "as", "Recipe", look)
-    for i in 0..data.recipes.len() {
-        v.row_at("recipe", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            ravine.parts.optical_choice(mut v, "pick", data.recipes[i].name, data.drafts.recipe == i, .Ready, send(.Recipe(i)), look)
-            v.text_box("says", data.recipes[i].says, .Fill, .Hug, quiet)
+        ravine.parts.small_caps_label(mut v, "net", "Network", look)
+        v.row("modes", ui.Box { gap: 6.0 }) { mut v =>
+            for (mode, label) in NEW_MODES {
+                ravine.parts.optical_choice(mut v, label, label, mode_picked == mode, key_state(!data.recipe_busy), send(.Mode(mode)), look)
+            }
         }
-    }
-    if data.image is .Some(progress) {
-        v.text("image", "Getting the Linux image ready", quiet)
-        v.stack("bar", ui.Box { h: .Fixed(8.0) }) { mut v =>
-            v.decorative()
-            ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INNER, 8.0), 4.0, look)
-            let share = if progress.total == 0 { 0.0 } else { ui.clamp01(progress.sent.to_f32() / progress.total.to_f32()) }
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, INNER * share, 8.0), fill: p.ink2, radius: 4.0 })
+        ravine.parts.small_caps_label(mut v, "as", "Recipe", look)
+        v.row("recipe_none", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            ravine.parts.optical_choice(mut v, "pick", "None", picked_recipe is .None, key_state(!data.recipe_busy), send(.Recipe(.None)), look)
+            v.text_box("says", "Blank computer", .Fill, .Hug, quiet)
+        }
+        for i in 0..data.recipes.len() {
+            v.row_at("recipe", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                ravine.parts.optical_choice(mut v, "pick", data.recipes[i].name, picked_recipe == .Some(i), key_state(!data.recipe_busy), send(.Recipe(.Some(i))), look)
+                v.text_box("says", data.recipes[i].says, .Fill, .Hug, quiet)
+            }
+        }
+        if !data.recipes_error.is_empty() {
+            v.text_box("recipes_error", data.recipes_error, .Fill, .Hug, quiet)
+        }
+        if picked_recipe is .None {
+            ravine.parts.small_caps_label(mut v, "copy_title", "Copy files in", look)
+            if is_remote {
+                v.text_box("copy_remote", ravine.copy.IMPORTS_ON_SERVER, .Fill, .Hug, quiet)
+            } else {
+                v.row("copy_from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let shown_source: view str = if has_copy { data.drafts.copy_source } else { ravine.copy.IMPORTS_CHOOSE_WHY }
+                    v.text_box("source", shown_source, .Fill, .Hug, if has_copy { mono } else { quiet })
+                    let choose = if has_copy { ravine.copy.IMPORTS_CHANGE } else { ravine.copy.IMPORTS_CHOOSE }
+                    ravine.parts.optical_button(mut v, "choose", choose, .Raised, key_state(!data.recipe_busy), send(.Local(.ChooseCopyIn)), look)
+                    if has_copy {
+                        ravine.parts.optical_button(mut v, "clear", ravine.copy.IMPORTS_REMOVE, .Raised, key_state(!data.recipe_busy), send(.Local(.ClearCopyIn)), look)
+                    }
+                }
+                if has_copy {
+                    ravine.parts.field(mut v, "copy_dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest, look) { move text => send(.Text { field: .CopyDest, text }) }
+                    if !copy_problem.is_empty() { v.text_box("copy_problem", copy_problem, .Fill, .Hug, quiet) }
+                    ravine.parts.optical_toggle(mut v, "copy_ignored", ravine.copy.IMPORTS_IGNORED, "", INNER, ravine.parts.Setting { done: copy_ignored, sent: copy_ignored }, send(.Tick(.CopyIgnored)), look)
+                    ravine.parts.optical_toggle(mut v, "copy_env", ravine.copy.IMPORTS_ENV, "", INNER, ravine.parts.Setting { done: copy_env, sent: copy_env }, send(.Tick(.CopyEnv)), look)
+                    ravine.parts.optical_toggle(mut v, "copy_https", ravine.copy.IMPORTS_HTTPS, "", INNER, ravine.parts.Setting { done: copy_https, sent: copy_https }, send(.Tick(.CopyHttps)), look)
+                }
+            }
+        }
+        if data.image is .Some(progress) {
+            v.text("image", "Getting the Linux image ready", quiet)
+            v.stack("bar", ui.Box { h: .Fixed(8.0) }) { mut v =>
+                v.decorative()
+                ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INNER, 8.0), 4.0, look)
+                let share = if progress.total == 0 { 0.0 } else { ui.clamp01(progress.sent.to_f32() / progress.total.to_f32()) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, INNER * share, 8.0), fill: p.ink2, radius: 4.0 })
+            }
         }
     }
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
-        let create = Event.Ask { pin: ravine.state.Pin.of(s, data.drafts.server), ask: .Setup }
-        ravine.parts.optical_button(mut v, "create", "Create", .Primary, key_state(!data.drafts.name.trim().is_empty()), send(move create), look)
+        let is_ready = !data.drafts.name.trim().is_empty() && !data.recipe_busy && copy_problem.is_empty()
+        if picked_recipe is .Some(_) {
+            let state: ravine.parts.ButtonState = if data.recipe_busy { .InFlight } else { key_state(is_ready) }
+            ravine.parts.optical_button(mut v, "create", "Create", if data.recipe_busy { .Raised } else { .Primary }, state, send(.Local(.RunRecipe)), look)
+        } else {
+            let create = Event.Ask { pin: ravine.state.Pin.of(s, server), ask: .Setup }
+            ravine.parts.optical_button(mut v, "create", "Create", .Primary, key_state(is_ready), send(move create), look)
+        }
     }
 }
 
@@ -542,12 +666,12 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
 
 /// One extension: where it is from, what installing it would change, and the key that does, pressed only once
 /// that was read and there is a computer to change.
-priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, found: Entry, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, idx: u64, found: Entry, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
     let mono = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
-    let (pin, id) = (ravine.state.Pin.of(s, data.host), ui.key(found.id))
+    let pin = ravine.state.Pin.of(s, data.host)
     let is_busy = is_changing(data, found.id)
     title(mut v, found.name, look)
     v.row("origin", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -568,12 +692,12 @@ priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pa
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "back", ravine.copy.EXTENSIONS_OPEN_ALL, .Raised, .Ready, send(.Inspect(.None)), look)
         if found.is_imported {
-            ravine.parts.optical_button(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, if is_busy { .Raised } else { .Danger }, key_state(!is_busy), send(.Ask { pin, ask: .Remove(id) }), look)
+            ravine.parts.optical_button(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, if is_busy { .Raised } else { .Danger }, key_state(!is_busy), send(.Ask { pin, ask: .Remove(idx) }), look)
         }
         let (does, ask): (str, Ask) = match found.on {
-            .None => (ravine.copy.EXTENSIONS_INSTALL, .Install(id))
-            .Some(true) => (ravine.copy.EXTENSIONS_DISABLE, .Disable(id))
-            .Some(false) => (ravine.copy.EXTENSIONS_ENABLE, .Enable(id))
+            .None => (ravine.copy.EXTENSIONS_INSTALL, .Install(idx))
+            .Some(true) => (ravine.copy.EXTENSIONS_DISABLE, .Disable(idx))
+            .Some(false) => (ravine.copy.EXTENSIONS_ENABLE, .Enable(idx))
         }
         let is_ready = data.computer is .Some(_) && data.detail is .Some(_)
         let state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(is_ready) }
@@ -586,8 +710,8 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: P
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
     if data.drafts.inspected is .Some(id) {
-        if entry(data, id) is .Some(found) {
-            draw_extension(mut v, s, data, found, look, send)
+        if entry_index(data, id) is .Some(idx) {
+            draw_extension(mut v, s, data, idx, data.catalog[idx], look, send)
             return
         }
     }
@@ -601,7 +725,7 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: P
         let items = items_of(mut v, look)
         for i in 0..data.catalog.len() {
             let e = data.catalog[i]
-            item(mut v, "extension", i, e.name, false, items, send(.Inspect(.Some(ui.key(e.id))))) { mut v =>
+            item(mut v, "extension", i, e.name, false, items, send(.Inspect(.Some(i)))) { mut v =>
                 v.text("name", e.name, name)
                 let state = match e.on {
                     .None => ravine.copy.EXTENSIONS_NOT_INSTALLED

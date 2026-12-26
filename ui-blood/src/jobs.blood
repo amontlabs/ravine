@@ -11,6 +11,7 @@ priv enum Purpose {
     SshLink
     CliLink
     Servers
+    Recipes
     Check
     Install { entry: HostEntry }
     Register { entry: HostEntry }
@@ -20,8 +21,8 @@ priv enum Purpose {
     Forgotten
     /// A receipt as text, for the clipboard.
     ReceiptCopy
-    /// A receipt the engine writes at `path`.
-    ReceiptFile { path: str }
+    /// A receipt the engine writes to a file (returns `WrittenExport`).
+    ReceiptFile
     Extension
     PreviewKey { of: PreviewAsk }
 }
@@ -39,6 +40,7 @@ priv struct OpenPreview { id: u64, host: u32, computer: u64, ports: Vec<u32> }
 pub struct Links {
     pub ssh: ravine.panels.Link = .Off
     pub cli: ravine.panels.Link = .Off
+    pub ssh_conf_path: str = ""
     pub adding: ravine.panels.Adding = .Idle
     /// What the check of a server found, or why a step failed.
     pub says: str = ""
@@ -61,10 +63,30 @@ priv struct DataArgs { data_dir: str }
 priv struct CliArgs { app_ravine_path: str, include_macos_standard_dirs: bool = true }
 
 @derive(std.Json)
-priv struct SshState { state: str, is_symlink: bool = false }
+priv struct SshState {
+    state: str, is_symlink: bool = false
+    ravine_conf_path: str = "", local_config_path: str = "", remote_config_path: str = ""
+}
 
 @derive(std.Json)
 priv struct CliState { status: str }
+
+@derive(std.Json)
+priv struct RecipePkg { name: str, version: str = "" }
+
+@derive(std.Json)
+priv struct RecipeWire {
+    name: str, system: str = "", packages: Vec<RecipePkg> = []
+    allowed_hosts: Vec<str> = [], required_secrets: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct RecipeList {
+    recipes: Vec<RecipeWire> = [], earlier_ravine: Vec<str> = [], error: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WrittenExport { kind: str, data: str }
 
 /// A server of `hosts.json`.
 @derive(std.Json, Eq)
@@ -123,15 +145,36 @@ priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose)
     }
 }
 
-priv fn App.cli_args(app: App) -> CliArgs { CliArgs { app_ravine_path: "${app.programs}/../Helpers/ravine" } }
+/// Canonical `Contents/Helpers/ravine` next to `Contents/MacOS` (`app.programs`), with no `..` segments
+/// (`engine/src/ssh/names.zig:validPath` rejects `..`).
+pub fn helpers_ravine_path(programs: str) -> str {
+    let end = programs.len()
+    while end > 0 && programs.byte(end - 1) == '/' { end -= 1 }
+    let base = programs[0..end]
+    let last_slash: Option<u64> = .None
+    for i in 0..base.len() { if base.byte(i) == '/' { last_slash = .Some(i) } }
+    match last_slash {
+        .Some(slash) if slash > 0 => "${base[0..slash]}/Helpers/ravine"
+        _ => "/Helpers/ravine"
+    }
+}
+
+priv fn App.cli_args(app: App) -> CliArgs { CliArgs { app_ravine_path: helpers_ravine_path(app.programs) } }
 priv fn App.data_args(app: App) -> DataArgs { DataArgs { data_dir: app.data.clone() } }
 
-/// Asks how the links of this Mac stand, and which servers it knows.
+/// Asks for the recipes registered in this Mac's data directory.
+priv fn ask_recipes(mut app: App) needs { Outside } {
+    let data = app.data_args()
+    let _ = ask_job(mut app, "recipes_list", data, .Recipes)
+}
+
+/// Asks how the links of this Mac stand, which servers it knows, and which recipes are registered.
 priv fn ask_mac(mut app: App) needs { Outside } {
     let (data, cli) = (app.data_args(), app.cli_args())
-    let _ = ask_job(mut app, "ssh_include_state", data, .SshLink)
+    let _ = ask_job(mut app, "ssh_include_state", data.clone(), .SshLink)
     let _ = ask_job(mut app, "cli_link_state", cli, .CliLink)
-    let _ = ask_job(mut app, "hosts_read", data, .Servers)
+    let _ = ask_job(mut app, "hosts_read", data.clone(), .Servers)
+    let _ = ask_job(mut app, "recipes_list", data, .Recipes)
 }
 
 /// What a panel leaves to the window.
@@ -180,6 +223,33 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             let .Some(entry) = server_of(app.links, host) else { return }
             copy(mut app, grow_command(entry))
             say(mut app, "${ravine.copy.ONBOARDING_GROW_STORE_WHY} ${grow_command(entry)}")
+        }
+        .ChooseCopyIn => {
+            let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
+            if picked_file(options) is .Some(path) {
+                app.panel.copy_source = path.clone()
+                if app.panel.copy_dest.is_empty() { app.panel.copy_dest = std.path.file_name(path) ?? "" }
+            }
+        }
+        .ClearCopyIn => {}
+        .RunRecipe => {
+            if app.recipe_busy { return }
+            let .Some(i) = app.panel.recipe else { return }
+            if i >= app.recipes.len() { return }
+            let name = app.panel.name.trim()
+            if name.is_empty() { return }
+            let recipe = app.recipes[i].name.clone()
+            let mode = match app.panel.mode { .Limited => "limited", .Open => "open", .Closed => "closed" }
+            let server = ""
+            for h in app.fleet.hosts {
+                if h.index == app.panel.server { if h.name is .Some(n) { server = n.clone() } }
+            }
+            let ravine_path = helpers_ravine_path(app.programs)
+            if ravine.presenter.MacShellApi.run_recipe(ravine_path, app.data, recipe, server, name, mode) {
+                app.recipe_busy = true
+            } else {
+                say(mut app, "The ravine command could not be started.")
+            }
         }
         .ChooseSource => {
             let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
@@ -287,7 +357,7 @@ priv fn forget_server(mut app: App, host: u32) needs { Outside } {
 priv fn follow_up(mut app: App, action: ravine.presenter.Action, id: u64) needs { Outside } {
     match action.do {
         .ExportReceipt(export) => {
-            let what: Purpose = if export.dest_path is .Some(path) { .ReceiptFile { path: path.clone() } } else { .ReceiptCopy }
+            let what: Purpose = if export.dest_path is .Some(_) { .ReceiptFile } else { .ReceiptCopy }
             app.links.waited.push(Waited { id, what })
         }
         .ImportExtension(_) => app.links.waited.push(Waited { id, what: .Extension })
@@ -326,16 +396,50 @@ priv fn answered<T: std.Json>(code: i32, result: str) -> Option<T> {
     (try std.json.decode<T>(result)).ok()
 }
 
+priv fn recipe_says(r: RecipeWire) -> str {
+    let parts: Vec<str> = []
+    if !r.system.is_empty() { parts.push(r.system.clone()) }
+    if !r.packages.is_empty() {
+        parts.push(if r.packages.len() == 1 { "1 package" } else { "${r.packages.len()} packages" })
+    }
+    if !r.allowed_hosts.is_empty() {
+        parts.push(if r.allowed_hosts.len() == 1 { "1 host" } else { "${r.allowed_hosts.len()} hosts" })
+    }
+    if !r.required_secrets.is_empty() {
+        parts.push(if r.required_secrets.len() == 1 { "1 secret" } else { "${r.required_secrets.len()} secrets" })
+    }
+    std.text.join(parts, " · ")
+}
+
 priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs { Outside } {
     match move what {
         .SshLink => if answered<SshState>(code, result) is .Some(found) {
             app.links.ssh = if found.state == "first" { .On } else if found.is_symlink { .Blocked } else { .Off }
+            if !found.ravine_conf_path.is_empty() { app.links.ssh_conf_path = found.ravine_conf_path.clone() }
+            recompute_ssh_command(mut app)
         } else { say(mut app, "Ravine could not read or change your SSH settings.") }
         .CliLink => if answered<CliState>(code, result) is .Some(found) {
             app.links.cli = if found.status == "linked" { .On } else if found.status == "file_in_way" { .Blocked } else { .Off }
         } else { say(mut app, "Ravine could not read or change the link to its command.") }
         .Servers => if move answered<HostList>(code, result) is .Some(list) { for entry in move list.hosts { follow_server(mut app, move entry) } }
             else { say(mut app, "Ravine could not read its list of servers.") }
+        .Recipes => if move answered<RecipeList>(code, result) is .Some(list) {
+            if list.error is .Some(_) {
+                app.recipes_error = "Recipes could not be read."
+            } else {
+                app.recipes_error = ""
+                app.recipes = [
+                    ravine.panels.Recipe {
+                        name: r.name.clone(), system: r.system.clone(), says: recipe_says(r)
+                        allowed_hosts: r.allowed_hosts.clone(), required_secrets: r.required_secrets.clone()
+                    }
+                    for r in list.recipes
+                ]
+                if app.panel.recipe is .Some(i) && i >= app.recipes.len() { app.panel.recipe = .None }
+            }
+        } else {
+            app.recipes_error = "Recipes could not be read."
+        }
         .Check => finish_check(mut app, answered<ServerCheck>(code, result))
         .Install { entry } => {
             let .Some(done) = answered<ServerDone>(code, result) else { return fail_server(mut app, refusal(code)) }
@@ -375,7 +479,13 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
             }
         }
         .ReceiptCopy => if answered<str>(code, result) is .Some(text) { copy(mut app, text) } else { say(mut app, refusal(code)) }
-        .ReceiptFile { path } => say(mut app, if code == 0 { "Exported ${std.path.file_name(path) ?? path}" } else { refusal(code) })
+        .ReceiptFile => if code != 0 {
+            say(mut app, refusal(code))
+        } else if answered<WrittenExport>(code, result) is .Some(found) && found.kind == "written" && !found.data.is_empty() {
+            say(mut app, "Exported ${std.path.file_name(found.data) ?? found.data}")
+        } else {
+            say(mut app, refusal(ravine.presenter.PROTOCOL_VIOLATION))
+        }
         .Extension => say(mut app, if code == 0 { ravine.copy.EXTENSIONS_IMPORTED } else { refusal(code) })
         .Forgotten | .PreviewKey { .. } => {}
     }

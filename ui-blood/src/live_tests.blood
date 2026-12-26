@@ -589,3 +589,133 @@ test "the Mac's shim answers through the linked C, and does nothing to a window 
         assert ravine.presenter.MacShellApi.poll_event() is .None
     }
 }
+
+test "startup loads real recipes, uses canonical Helpers/ravine path, omits JumpTo Import on remote, and SecretKey Escape closes Overview preview first" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        // 1. App.new() starts with NO dummy recipes (Limited/Open/Closed).
+        assert ravine.app.App.new().recipes.is_empty()
+
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 2. Canonical Helpers/ravine path (no "..") sent to cli_link_state.
+        let acts = ravine.presenter.PresenterApi.FakeControl.acts()
+        assert acts.any({ a => a.contains("cli_link_state") && a.contains("/fake/Helpers/ravine") && !a.contains("..") })
+
+        // 3. Jump to omits Import on remote workspace (1, 3) and includes it on local workspace (0, 7).
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        assert !w.app.jump.any({ item => item.go == .Panel(.Import) })
+        send(mut r, mut w, .State(.Escape))
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        assert w.app.jump.any({ item => item.go == .Panel(.Import) })
+        send(mut r, mut w, .State(.Escape))
+
+        // 4. MacEvent.SecretKey(.Escape) on Overview dismisses Overview preview before closing Secrets dock.
+        send(mut r, mut w, .State(.Open(.Overview)))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .Overview(.AperturePin { host: 0, computer: 7, y: 180.0 }))
+        assert w.app.s.dock is .Some(.Secrets { .. }) && w.app.overview.preview != .Idle
+        ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Escape))
+        send(mut r, mut w, .Woken)
+        assert w.app.overview.preview == .Idle && w.app.s.dock is .Some(.Secrets { .. })
+    }
+}
+
+test "recipes run via MacShellApi, helpers_ravine_path and safe_ssh_command harden paths/SSH, particle click scrolls, ReceiptFile rejects bad JSON, italic font guards >=4, and Network/Traffic search skips READ_LENS" {
+    // 7e: Canonical Helpers/ravine path without "..".
+    assert ravine.app.helpers_ravine_path("/Applications/Ravine.app/Contents/MacOS") == "/Applications/Ravine.app/Contents/Helpers/ravine"
+    assert ravine.app.helpers_ravine_path("/Applications/Ravine.app/Contents/MacOS/") == "/Applications/Ravine.app/Contents/Helpers/ravine"
+
+    // 7f: safe_ssh_command never copies raw remote ssh_command and rejects invalid aliases/conf paths.
+    let remote = ravine.presenter.FleetHost { index: 1, name: .Some("prod"), is_followed: true, phase: .Live, reason: .None, code: 0, computers: [] }
+    let malicious = ravine.presenter.SshInfo { ssh_alias: "dev", user: "ubuntu", config_installed: true, ssh_command: "ssh dev; rm -rf ~" }
+    assert ravine.app.safe_ssh_command(remote, malicious, .On, "/Users/me/.ravine/ssh/ravine.conf", "/Users/me/.ravine") == "ssh dev.prod"
+    assert ravine.app.safe_ssh_command(remote, malicious, .Off, "/Users/me/.ravine/ssh/ravine.conf", "/Users/me/.ravine") == "ssh -F \"/Users/me/.ravine/ssh/ravine.conf\" dev.prod"
+    let bad_alias = ravine.presenter.SshInfo { ssh_alias: "dev;id", config_installed: true, ssh_command: "ssh dev" }
+    assert ravine.app.safe_ssh_command(remote, bad_alias, .On, "/Users/me/.ravine/ssh/ravine.conf", "/Users/me/.ravine") == ""
+    assert ravine.app.safe_ssh_command(remote, malicious, .Off, "/bad/\"path", "/Users/me/.ravine") == ""
+
+    // Part B #5: Italic font guard requires >= 4 bundled font faces.
+    assert ravine.italic_font_name(0) == "Menlo-Italic"
+    assert ravine.italic_font_name(3) == "Menlo-Italic"
+    assert ravine.italic_font_name(4) == "IBMPlexMono-Italic"
+
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // Item 1: real recipes loaded at startup & refreshed on NewComputer open; RunRecipe + RecipeDone error/ok.
+        assert w.app.recipes.len() == 1 && w.app.recipes[0].name == "web"
+        assert w.app.recipes[0].says == "ubuntu-26.04 · 1 package · 1 host · 1 secret"
+        let before_acts = ravine.presenter.PresenterApi.FakeControl.acts().len()
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        let after_acts = ravine.presenter.PresenterApi.FakeControl.acts()
+        assert after_acts.len() > before_acts && after_acts[after_acts.len() - 1].contains("recipes_list")
+
+        send(mut r, mut w, .Panels(.Recipe(.Some(0))))
+        send(mut r, mut w, .Panels(.Text { field: .Name, text: "my-web" }))
+        send(mut r, mut w, .Panels(.Local(.RunRecipe)))
+        assert w.app.recipe_busy
+        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("run_recipe /fake/Helpers/ravine /fake/data web  my-web limited") })
+
+        ravine.presenter.MacShellApi.FakeControl.set_recipe_error("recipe failed: missing secret")
+        ravine.presenter.MacShellApi.FakeControl.tell(.RecipeDone { ok: false })
+        send(mut r, mut w, .Woken)
+        assert !w.app.recipe_busy && w.app.s.overlay == .Some(.NewComputer) && w.app.toasts.contains("recipe failed: missing secret")
+
+        send(mut r, mut w, .Panels(.Local(.RunRecipe)))
+        assert w.app.recipe_busy
+        ravine.presenter.MacShellApi.FakeControl.tell(.RecipeDone { ok: true })
+        send(mut r, mut w, .Woken)
+        assert !w.app.recipe_busy && w.app.s.overlay is .None && w.app.panel.name == "" && w.app.panel.recipe is .None
+
+        // 7f: chrome.ssh_enabled reflects this Mac's links.ssh == .On.
+        assert w.app.links.ssh == .On && w.app.chrome().ssh_enabled
+
+        // Part B #2: Overview 96pt chamber particle click opens Live Record, clears filter, selects seq=2, AND scrolls rows[0].top to row_of(2).
+        send(mut r, mut w, .State(.Open(.Overview)))
+        send(mut r, mut w, .Overview(.AperturePin { host: 0, computer: 7, y: 180.0 }))
+        send(mut r, mut w, .Overview(.ApertureRead(.Open { at: 2 })))
+        let target = ravine.state.LineSelection.at(2)
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 } && w.app.s.span == .Live && w.app.s.lens == .Record
+        assert w.app.s.filter == ravine.presenter.Filter {} && w.app.s.rows[0].selected == .Some(target)
+        assert w.app.s.rows[0].top == w.app.shown.window.row_of(target) && w.app.s.rows[0].top > 0
+
+        // Part B #3: Malformed ReceiptFile JSON (wrong kind or wrong type) toasts refusal instead of "Exported ...".
+        send(mut r, mut w, .State(.Span(.Receipt { from: 2, to: 3 })))
+        w.app.toasts.clear()
+        ravine.presenter.PresenterApi.FakeControl.set_export_file_result(.Some("{\"v\":10,\"kind\":\"text\",\"data\":\"/tmp/wrong.md\"}"))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/wrong.md"))
+        send(mut r, mut w, .Workspace(.ExportFile { format: .Markdown, pin: ravine.state.Pin.of(w.app.s, 0), host: 0, computer: 7, from: 2, to: 3 }))
+        send(mut r, mut w, .Woken)
+        assert !w.app.toasts.any({ t => t.starts_with("Exported") }) && w.app.toasts.len() == 1
+
+        w.app.toasts.clear()
+        ravine.presenter.PresenterApi.FakeControl.set_export_file_result(.Some("123"))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/bad.md"))
+        send(mut r, mut w, .Workspace(.ExportFile { format: .Markdown, pin: ravine.state.Pin.of(w.app.s, 0), host: 0, computer: 7, from: 2, to: 3 }))
+        send(mut r, mut w, .Woken)
+        assert !w.app.toasts.any({ t => t.starts_with("Exported") }) && w.app.toasts.len() == 1
+        ravine.presenter.PresenterApi.FakeControl.set_export_file_result(.None)
+
+        // Part B #6: Search-only filter changes on Network and Traffic do NOT issue redundant READ_LENS (count=2000) reads.
+        send(mut r, mut w, .State(.Span(.Live)))
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        give(mut r, mut w, .State(.Lens(.Network)))
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ q => q.contains("\"count\":2000") })
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        give(mut r, mut w, .State(.Filter(ravine.presenter.Filter { search: "github" })))
+        assert !ravine.presenter.PresenterApi.FakeControl.reads().any({ q => q.contains("\"count\":2000") })
+
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        give(mut r, mut w, .State(.Lens(.Traffic)))
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ q => q.contains("\"count\":2000") })
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        give(mut r, mut w, .State(.Filter(ravine.presenter.Filter { search: "opus" })))
+        assert !ravine.presenter.PresenterApi.FakeControl.reads().any({ q => q.contains("\"count\":2000") })
+    }
+}

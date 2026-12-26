@@ -273,6 +273,8 @@ pub enum MacEvent {
     SecretLines
     PaneKey(NativeKey)
     PreviewClosed(u64)
+    /// `ravine_mac_run_recipe` ended (`ok` is true on exit 0).
+    RecipeDone { ok: bool }
     NewComputer
     Servers
     Settings
@@ -306,6 +308,7 @@ priv fn mac_event(kind: u32, arg: u64) -> Option<MacEvent> {
         7 => .Some(.SecretLines)
         8 => .Some(.PaneKey(native_key(arg)?))
         9 => .Some(.PreviewClosed(arg))
+        10 => .Some(.RecipeDone { ok: arg == 1 })
         32 => .Some(.NewComputer)
         33 => .Some(.Servers)
         34 => .Some(.Settings)
@@ -393,6 +396,11 @@ pub service MacShellApi {
     fn keep_quit_policy(policy: ravine.state.QuitPolicy)
     /// Starts the engine the app holds on `data`, unless one runs there: whether it started one.
     fn start_engine(data: str) -> bool
+    /// Runs `ravine computers setup --recipe ...` off the main thread. Answers false when another
+    /// recipe is already running or a required argument is empty.
+    fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool
+    /// The error text of the last failed `run_recipe`, empty when none.
+    fn recipe_error() -> str
 }
 
 /// The Mac's time in nanoseconds since 1970, and how many seconds its clock is ahead of UTC.
@@ -437,6 +445,8 @@ pub extern service MacSys {
     fn quit_choice() -> u32 = "ravine_mac_quit_choice"
     fn keep_quit_choice(choice: u32) = "ravine_mac_keep_quit_choice"
     fn start_engine(data_dir: [u8]) -> u32 = "ravine_mac_start_engine"
+    fn run_recipe(ravine_path: [u8], data_dir: [u8], recipe: [u8], server: [u8], name: [u8], mode: [u8]) -> u32 = "ravine_mac_run_recipe"
+    fn recipe_error(mut out: [u8]) -> u64 = "ravine_mac_recipe_error"
 }
 
 /// What the shim is given of `menus`: the numbers of their computers, the names, one a line, and the bits of
@@ -542,6 +552,14 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
         MacSys.keep_quit_choice(match policy { .Ask => 0, .KeepRunning => 1, .StopComputers => 2 })
     }
     fn start_engine(data: str) -> bool { MacSys.start_engine(data) != 0 }
+    fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool {
+        MacSys.run_recipe(ravine_path, data_dir, recipe, server, name, mode) != 0
+    }
+    fn recipe_error() -> str {
+        let out: [u8; 4096] = [0; 4096]
+        let len = MacSys.recipe_error(mut out)
+        text_in(out, len)
+    }
 }
 
 /// What a line is shown as (`RavineLineKind`, in its order): the `kind` of a particle and of a slot, and
@@ -1193,12 +1211,34 @@ pub fn AskLineRow.reads_whole(line: AskLineRow) -> bool {
 
 pub fn LinkRow.reads_whole(link: LinkRow) -> bool { chars_of(link.url) <= ASK_WHOLE_MAX }
 
+/// What a standing rule does to matching requests.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum RuleAction { Allow, Hold, Deny }
+
+/// Which provider-run tool a standing rule matches, if any.
+@derive(std.Json, Eq, Show) @std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ToolMatch { None, Any, Equals { data: str }, VersionedPrefix { data: str } }
+
 /// A rule of a computer: of the port `service` of this Mac when that is not 0.
 @derive(std.Json)
-pub struct Rule { pub method: str = "", pub path: str = "", pub service: u16 = 0 }
+pub struct Rule {
+    pub id: str = ""
+    pub action: RuleAction = .Allow
+    pub host: str = ""
+    pub method: str = ""
+    pub path: str = ""
+    pub reason: str = ""
+    pub tool: ToolMatch = .None
+    pub extension: str = ""
+    pub service: u16 = 0
+}
 
 @derive(std.Json)
 pub struct RuleRow { pub computer: u64, pub rule: Rule }
+
+/// A TCP port a program in a computer listens on, as reported by the computer.
+@derive(std.Json, Copy, Eq, Show)
+pub struct ListenerRow { pub computer: u64, pub port: u16, pub loopback_only: bool = false, pub passed: bool = false }
 
 /// An extension installed on a computer.
 @derive(std.Json)
@@ -1211,6 +1251,7 @@ pub struct Projection {
     pub computers: Vec<ComputerRow>, pub secrets: Vec<SecretRow>, pub attachments: Vec<AttachmentRow>
     pub links: Vec<LinkRow>, pub ports: Vec<PortRow>, pub operations: Vec<OperationRow>
     pub ask_lines: Vec<AskLineRow>, pub rules: Vec<RuleRow> = [], pub extensions: Vec<ExtensionRow> = []
+    pub listeners: Vec<ListenerRow> = [], pub port_grants: Vec<PortRange> = []
 }
 
 pub fn Projection.computer(p: Projection, id: u64) -> Option<view ComputerRow> {
@@ -1595,9 +1636,14 @@ pub struct Fact { pub kind: str, pub text: str }
 @derive(std.Json)
 pub struct Diff { pub gaps: Vec<Fact> = [], pub omitted_gaps: u64 = 0, pub rows: Vec<DiffRow> }
 
-/// What `Ask.SshInfo` reads: the command that reaches a computer, and whether `~/.ssh/config` makes it work.
+/// What `Ask.SshInfo` reads: the alias, user, command that reaches a computer, and whether `~/.ssh/config` makes it work.
 @derive(std.Json)
-pub struct SshInfo { pub config_installed: bool, pub ssh_command: str }
+pub struct SshInfo {
+    pub ssh_alias: str = ""
+    pub user: str = ""
+    pub config_installed: bool
+    pub ssh_command: str
+}
 
 /// Where an extension comes from. A `Missing` one left the engine, and computers still have it.
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
@@ -1607,11 +1653,15 @@ pub enum ExtensionOrigin { Shipped, Imported, Missing }
 @derive(std.Json, Copy)
 pub struct RuleGrants { pub allow: u32 = 0, pub hold: u32 = 0, pub deny: u32 = 0 }
 
+/// A service preset requested by an extension: lowercase wire `id`, display `name`, and `port`.
+@derive(std.Json)
+pub struct ServicePresetRow { pub id: str = "", pub port: u16, pub name: str }
+
 /// What installing an extension would grant.
 @derive(std.Json)
 pub struct ExtensionGrants {
     pub hosts_to_allow: Vec<str> = [], pub hosts_to_read: Vec<str> = [], pub rules: RuleGrants = RuleGrants {}
-    pub services: Vec<ServiceRow> = []
+    pub services: Vec<ServicePresetRow> = []
 }
 
 /// An extension the engine holds. One that is `Missing` has no more than its id.

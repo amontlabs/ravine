@@ -265,10 +265,11 @@ priv fn overview_data(app: App) -> ravine.overview.OverviewData {
 }
 
 priv fn workspace_data(app: App) -> ravine.workspace.WorkspaceData {
+    let hi: u64 = if app.state.place is .Workspace { host, .. } && host.to_u64() < app.fleet.hosts.len() { host.to_u64() } else { 0 }
     ravine.workspace.WorkspaceData {
         frame: app.frame().stage, width: app.size.w
-        host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.hosts[0].projection.computers[0]
-        actions: app.hosts[0].actions, meta: app.meta, chamber: app.chamber, bench: app.bench, columns: app.columns, window: app.window
+        host: app.fleet.hosts[hi], computer: app.fleet.hosts[hi].computers[0], row: app.hosts[hi].projection.computers[0]
+        actions: app.hosts[hi].actions, meta: app.meta, chamber: app.chamber, bench: app.bench, columns: app.columns, window: app.window
         inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }
         diff: app.diff, diff_gaps: app.diff_gaps
         since: if app.since is .Some(since) { .Some(since) } else { .None }
@@ -2274,4 +2275,78 @@ test "workspace diff and network selection uses exact string equality and surviv
         show(mut w, app)
         assert picked_rows(w) == ["pypi.org"]
     }
+}
+
+test "workspace More menu shows Import only for local computers, disabled when not running" {
+    let app = App.at(.Dark, .Record)
+    app.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+    let w = open(app)
+    let more = ui.key("window").child("more").child("place").child("card")
+    assert w.rect_of(more.child("import")) is .Some(_)
+    press(mut w, mut app, ravine.copy.IMPORTS_OPEN)
+    assert app.state.overlay == .Some(.Import)
+
+    // Stopped local computer: still shown in More menu, but disabled.
+    let stopped = App.at(.Dark, .Record)
+    stopped.fleet.hosts[0].computers[0].state = .Stopped
+    stopped.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+    let sw = open(stopped)
+    assert sw.rect_of(more.child("import")) is .Some(_)
+    let .Some(node) = sw.a11y.node(more.child("import")) else { assert false; return }
+    assert (node.flags & ui.DISABLED) != 0
+
+    // Remote server workspace: Import row is NEVER rendered.
+    let remote = App.new(.Dark)
+    remote.fleet.hosts[1].phase = .Live
+    remote.told(.Open(.Workspace { host: 1, computer: 1 }))
+    remote.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+    let rw = open(remote)
+    assert rw.rect_of(more.child("import")) is .None
+}
+
+test "Overview hover_card Escape takes priority over inline History restore confirmation" {
+    let app = App.new(.Dark)
+    let row_id = ravine.overview.RowId { host: 0, seq: 30, time_ns: .Some(T0 + 20 * MINUTE) }
+    app.overview.restoring = .Some(ravine.overview.Restoring {
+        row: row_id, question: "Restore atlas to #11?"
+        offer: ravine.state.Offer.of(app.state, 0, .Call(.Checkpoints(.Restore(ravine.presenter.Restore { computer: 1, checkpoint: 11 }))))
+    })
+    app.overview.preview = .Open { host: 0, computer: 1, y: 120.0, pinned: false }
+    let w = open(app)
+    play(mut w, mut app, [.Key { key: .Escape }])
+    // First Escape closes hover_card, leaving inline restore intact.
+    assert app.overview.preview == .Idle && app.overview.restoring is .Some(_)
+    // Second Escape clears inline restore.
+    play(mut w, mut app, [.Key { key: .Escape }])
+    assert app.overview.restoring is .None
+}
+
+test "Overview 96pt chamber stratum and particle clicks reset span to Live and clear stale filter" {
+    let app = App.new(.Dark)
+    app.overview.preview = .Open { host: 0, computer: 1, y: 120.0, pinned: false }
+    let stratum_msgs = app.overview.apply(app.state, app.fleet, app.hosts, .ApertureStratum { host: 0, computer: 1, kind: .ToolCall })
+    assert stratum_msgs.any { m => m is .Span(.Live) }
+    assert stratum_msgs.any { m => m is .Lens(.Record) }
+    assert stratum_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter { kinds: .Some(ravine.workspace.kind_bit(.ToolCall)) } }
+
+    app.overview.preview = .Open { host: 0, computer: 1, y: 120.0, pinned: false }
+    let particle_msgs = app.overview.apply(app.state, app.fleet, app.hosts, .ApertureRead(.Open { at: 1199 }))
+    assert particle_msgs.any { m => m is .Span(.Live) }
+    assert particle_msgs.any { m => m is .Lens(.Record) }
+    assert particle_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter {} }
+    assert particle_msgs.any { m => m is .Select(.Some(sel)) && sel == ravine.state.LineSelection.at(1199) }
+}
+
+test "chamber hover caption uses italic face for Report particles in Overview and Workspace" {
+    let over = App.new(.Dark)
+    over.overview.preview = .Open { host: 0, computer: 1, y: 120.0, pinned: false }
+    over.overview.reading = .Some(1199)
+    let ow = open(over)
+    assert leaning(ow).contains("Report · All 214 tests pass")
+
+    let work = App.at(.Dark, .Record)
+    work.told(.Popover(.Some(.Aperture { host: 0, computer: 1 })))
+    work.workspace.reading = .Some(1199)
+    let ww = open(work)
+    assert leaning(ww).contains("Report · All 214 tests pass")
 }

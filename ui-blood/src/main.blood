@@ -142,22 +142,30 @@ priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
 
 bundle Outside = { ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs }
 
+/// The italic face name to register given how many bundled font files were registered: only use
+/// `IBMPlexMono-Italic` when all 4 bundled fonts (including italic) are present; fall back to `Menlo-Italic`.
+pub fn italic_font_name(registered: u32) -> str {
+    if registered >= 4 { "IBMPlexMono-Italic" } else { "Menlo-Italic" }
+}
+
 /// Opens the presenter, and the faces the windows draw with. It fails when there is no presenter.
 pub fn open(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } fails { ravine.presenter.Error } {
     // ⌘Q asks the state, and a window that closes ends nothing.
     r.set_quit_policy(.Explicit)
     ravine.app.start(mut w.app)?
     w.presenter_fd = ravine.presenter.PresenterApi.wake_fd()
-    if ravine.presenter.MacShellApi.register_fonts("${w.app.resources}/Fonts") > 0 {
+    let registered = ravine.presenter.MacShellApi.register_fonts("${w.app.resources}/Fonts")
+    let italic = italic_font_name(registered)
+    if registered > 0 {
         r.font(FACE_TEXT, "IBM Plex Sans")
         r.font(FACE_LABEL, "IBM Plex Sans", 1)
         r.font(FACE_MONO, "IBM Plex Mono")
         // By its own name: the family's would give the upright one.
-        r.font(FACE_ITALIC, "IBMPlexMono-Italic")
+        r.font(FACE_ITALIC, italic)
         w.app.look = ravine.parts.Look { text_face: FACE_TEXT, label_face: FACE_LABEL, mono_face: FACE_MONO, italic_face: FACE_ITALIC, ..w.app.look }
     } else {
         // An app that holds no fonts draws in the Mac's, and so does what leans.
-        r.font(FACE_ITALIC, "Menlo-Italic")
+        r.font(FACE_ITALIC, italic)
         w.app.look = ravine.parts.Look { italic_face: FACE_ITALIC, ..w.app.look }
     }
 }

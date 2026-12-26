@@ -480,11 +480,17 @@ priv fn scroll(mut rows: Rows, dy: f32, count: u64, height: f32) {
     rows.within = (y - rows.top.to_f64() * row).to_f32()
 }
 
+/// Whether the window currently shows a computer of this Mac (local engine).
+priv fn on_local_computer(s: State) -> bool {
+    s.place is .Workspace { host, .. } && s.locals.contains(host)
+}
+
 /// Shows `next` over the window, with nothing typed in it yet and nothing hanging over it. Leaving the
 /// quit question any other way than by an answer to it keeps the app open. While Ravine is uninstalled
 /// from a server, Servers is what floats, whatever was asked for.
 priv fn float(mut s: State, next: Option<Overlay>) -> Vec<Effect> {
     let shown: Option<Overlay> = if s.uninstalling && next != .Some(.QuitConfirm) { .Some(.Servers) } else { next }
+    if shown == .Some(.Import) && !on_local_computer(s) { return [] }
     let leaves_quit = s.overlay == .Some(.QuitConfirm) && shown != .Some(.QuitConfirm)
     if s.overlay != shown { s.search = "" }
     s.overlay = shown
@@ -500,8 +506,8 @@ priv fn rewind(mut s: State) {
 priv fn toggle(mut s: State, overlay: Overlay) -> Vec<Effect> {
     if overlay == .QuitConfirm { return [] }
     let is_open = s.overlay == .Some(overlay)
-    // Files are imported into the computer shown.
-    if overlay == .Import && !is_open && s.place == .Overview { return [] }
+    // Files are imported only into a local computer of this Mac.
+    if overlay == .Import && !is_open && !on_local_computer(s) { return [] }
     float(mut s, if is_open { .None } else { .Some(overlay) })
 }
 
@@ -688,6 +694,7 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     s.is_connected = !s.locals.is_empty() && s.locals.all { host => !s.unreached.contains(host) }
     for place in s.kept.keys() { if !has(s.computers, place) { let _ = s.kept.remove(place) } }
     if !has(s.computers, s.place) { arrive(mut s, .Overview) }
+    if s.overlay == .Some(.Import) && !on_local_computer(s) { s.overlay = .None }
     if s.quit_phase != .Stopping { return [] }
     // An engine that is lost while its computers stop will not say that they did.
     if s.active > 0 && !s.is_connected { return refuse(mut s, .Disconnected) }
@@ -770,6 +777,7 @@ priv fn stop(mut s: State) -> Vec<Effect> {
 /// A quit under `policy`: at once when nothing is active, else as the policy says. A second one while
 /// the computers stop does not wait for them.
 priv fn quit(mut s: State, policy: QuitPolicy) -> Vec<Effect> {
+    s.deck_open = false
     if s.quit_phase == .Stopping { return leave(mut s, .Detach) }
     if s.quit_phase == .Running { s.quit_failure = .None }
     if s.active == 0 { return leave(mut s, .StopIdle) }
@@ -842,7 +850,7 @@ priv fn told(mut s: State, event: ravine.presenter.MacEvent) -> Vec<Effect> {
         .Reconnect => return [
             .Act(ravine.presenter.Action { host, do: .Reconnect }) for host in s.unreached
         ]
-        .SecretFocus(_) | .SecretLines | .PreviewClosed(_) => {}
+        .SecretFocus(_) | .SecretLines | .PreviewClosed(_) | .RecipeDone { .. } => {}
     }
     []
 }

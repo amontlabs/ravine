@@ -679,7 +679,10 @@ priv fn draw_chamber<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State,
             }
             v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                 if read is .Some(i) && i < data.chamber.words.len() {
-                    v.text_box("line", data.chamber.words[i], .Fill, .Hug, word)
+                    let line_style = if data.chamber.marks[i].kind == .Report {
+                        v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.italic_face) })
+                    } else { word }
+                    v.text_box("line", data.chamber.words[i], .Fill, .Hug, line_style)
                     return
                 }
                 for i in 0..ravine.copy.STRATA.len() {
@@ -700,6 +703,10 @@ priv fn draw_more<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         ravine.parts.menu_row(mut v, "ssh", "SSH…", if data.ssh.is_empty() { .Disabled } else { .Ready }, send(opened(MENU_SSH)), look)
         if data.row.last_checkpoint is .Some(last) {
             ravine.parts.menu_row(mut v, "fork", "Fork from #$last…", if data.host.phase == .Live { .Ready } else { .Disabled }, send(naming(s, data, .Some(last))), look)
+        }
+        if data.host.name is .None {
+            let imports = free == .Ready && data.computer.state == .Running
+            ravine.parts.menu_row(mut v, "import", ravine.copy.IMPORTS_OPEN, if imports { .Ready } else { .Disabled }, send(.App(.Toggle(.Import))), look)
         }
         ravine.parts.menu_rule(mut v, "rule", look)
         let stops = free == .Ready && data.computer.state is .Running | .Paused | .NotObserved

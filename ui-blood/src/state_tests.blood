@@ -263,13 +263,15 @@ test "an event of the Mac is read from its kind and its number" {
     assert mac_event(5, 27) == .Some(.SecretKey(.Escape))
     assert mac_event(8, 25) == .Some(.PaneKey(.BackTab))
     assert mac_event(9, 42) == .Some(.PreviewClosed(42))
+    assert mac_event(10, 1) == .Some(.RecipeDone { ok: true })
+    assert mac_event(10, 0) == .Some(.RecipeDone { ok: false })
     assert mac_event(37, 7) == .Some(.Computer(7))
     assert mac_event(41, 0) == .Some(.QuitOther)
 }
 
 test "an event this window does not know is none" {
     assert mac_event(5, 65) == .None
-    assert mac_event(10, 0) == .None
+    assert mac_event(11, 0) == .None
     assert mac_event(42, 0) == .None
 }
 
@@ -2092,4 +2094,26 @@ test "a question keeps where it was asked, and the window's is the one a message
     assert s.confirm is .Some(confirm) && confirm.origin == .Deck
     assert confirm_msg(s, stop_in(MAC, 7), .Deck) is .Confirm(.Some(asked)) && asked.origin == .Deck
     assert Confirm { title: "Stop?", action: stop_in(MAC, 7) }.origin == .Window
+}
+
+test "Import overlay is refused on remote workspaces and allowed only on local computers" {
+    let s = window(1440.0, [])
+    let _ = reduce(mut s, .Open(.Workspace { host: 1, computer: 3 }))
+    let _ = reduce(mut s, .Toggle(.Import))
+    assert s.overlay is .None
+    // Also when the window was hidden and reopened into Import on a remote workspace.
+    s.window_visible = false
+    let _ = reduce(mut s, .Toggle(.Import))
+    assert s.overlay is .None
+    // On a local computer workspace, Import opens cleanly.
+    let _ = reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = reduce(mut s, .Toggle(.Import))
+    assert s.overlay == .Some(.Import)
+}
+
+test "quitting from the menu bar deck closes the deck popover before opening QuitConfirm" {
+    let s = window(1440.0, [.Deck(true)])
+    assert s.deck_open && s.active > 0
+    let _ = reduce(mut s, .Quit)
+    assert !s.deck_open && s.overlay == .Some(.QuitConfirm)
 }

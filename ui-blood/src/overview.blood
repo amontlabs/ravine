@@ -443,13 +443,16 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             .Open { at } => {
                 let .Some((host, computer)) = screen.preview_target() else { return [] }
                 screen.let_go()
-                return [.Open(.Workspace { host, computer }), .Lens(.Record), .Select(.Some(ravine.state.LineSelection.at(at)))]
+                return [
+                    .Open(.Workspace { host, computer }), .Span(.Live), .Lens(.Record)
+                    .Filter(ravine.presenter.Filter {}), .Select(.Some(ravine.state.LineSelection.at(at)))
+                ]
             }
         }
         .ApertureStratum { host, computer, kind } => {
             screen.let_go()
             return [
-                .Open(.Workspace { host, computer }), .Lens(.Record)
+                .Open(.Workspace { host, computer }), .Span(.Live), .Lens(.Record)
                 .Filter(ravine.presenter.Filter { kinds: .Some(ravine.workspace.kind_bit(kind)) })
             ]
         }
@@ -618,7 +621,7 @@ priv fn draw_preview<Msg: std.Clone>(mut v: ui.View<Msg>, data: OverviewData, lo
         return
     }
     let is_going = data.screen.preview is .Closing { .. }
-    ravine.parts.hover_card(mut v, "aperture_preview", at, look, { move e => match e.kind {
+    ravine.parts.hover_card(mut v, "aperture_preview", at, send(.ApertureClose), look, { move e => match e.kind {
         .Move if is_going => .Send(send(.ApertureCardEnter))
         .Leave => .Send(send(.ApertureLeave { at_ns: e.time_ns }))
         _ => .Pass
@@ -650,7 +653,10 @@ priv fn draw_inside<Msg>(mut v: ui.View<Msg>, data: OverviewData, spot: Spot, lo
         v.col("words", ui.Box { h: .Fixed(ravine.copy.STRATA.len().to_f32() * STRATUM_ROW), justify: .Center }) { mut v =>
             if data.preview_chamber is .Some(chamber) && data.screen.reading is .Some(seq) {
                 if chamber.marks.find_index({ mark => mark.seq == seq }) is .Some(i) && i < chamber.words.len() {
-                    v.text_box("line", chamber.words[i], .Fill, .Hug, word)
+                    let line_style = if chamber.marks[i].kind == .Report {
+                        v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.italic_face) })
+                    } else { word }
+                    v.text_box("line", chamber.words[i], .Fill, .Hug, line_style)
                     return
                 }
             }
@@ -1134,5 +1140,5 @@ priv fn draw_restoring<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32,
         ravine.parts.optical_button(mut v, "restore", "Restore", .Primary, .Ready, send(.Restore), look)
     }
     v.key(.Enter, ui.Mods { cmd: true }, send(.Restore))
-    v.key(.Escape, ui.Mods {}, send(.LetGo))
+    if data.screen.preview == .Idle { v.key(.Escape, ui.Mods {}, send(.LetGo)) }
 }

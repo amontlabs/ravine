@@ -113,9 +113,10 @@ priv struct FakeJob { id: u64, what: JobWhat, answer: str = "" }
 /// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
 priv fn fake_local(op: str) -> str {
     match op {
-        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false}"
+        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false,\"ravine_conf_path\":\"/fake/data/ssh/ravine.conf\"}"
         "cli_link_state" => "{\"v\":10,\"status\":\"absent\"}"
         "hosts_read" => "{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"
+        "recipes_list" => "{\"v\":10,\"recipes\":[{\"name\":\"web\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"api.github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[],\"error\":null}"
         _ => ""
     }
 }
@@ -125,11 +126,14 @@ priv struct FakePresenter {
     priv versions: Versions = Versions {}
     priv shown: str = ""
     priv acts: Vec<str> = []
+    priv reads: Vec<str> = []
     /// Lines that came after the eight a record starts with, and whether those of its agent are one call.
     priv arrived: u64 = 0
     priv is_call: bool = false
     /// How many times the engine of the Mac was rebuilt.
     priv rebuilds: u64 = 0
+    /// When set, `ExportReceipt` with `dest_path` returns this raw JSON result instead of valid `written`.
+    priv export_file_override: Option<str> = .None
     /// The jobs asked for and not read yet.
     priv jobs: Vec<FakeJob> = []
     priv last_id: u64 = 0
@@ -450,6 +454,11 @@ pub service PresenterApi.FakeControl {
     fn shown() -> str
     /// Every action sent, in order, with ` +secret` after one that came with a secret.
     fn acts() -> Vec<str>
+    /// Every query passed to `read_into`, in order, and clearing that list.
+    fn reads() -> Vec<str>
+    fn clear_reads()
+    /// Overrides the JSON result returned for a file `ExportReceipt` job.
+    fn set_export_file_result(raw: Option<str>)
 }
 
 /// A presenter in memory, the same at each `provide`, which answers once opened and refuses what the
@@ -484,6 +493,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
     fn shown() -> str { state.with_mutex { s => s.shown.clone() } }
     fn acts() -> Vec<str> { state.with_mutex { s => s.acts.clone() } }
+    fn reads() -> Vec<str> { state.with_mutex { s => s.reads.clone() } }
+    fn clear_reads() { state.with_mutex { s => s.reads.clear() } }
+    fn set_export_file_result(raw: Option<str>) { state.with_mutex { s => s.export_file_override = raw.clone() } }
 
     fn open(config: str) fails { Error } {
         if (state.with_mutex { s => s.is_open }) { fail Error { code: ALREADY_INITIALIZED } }
@@ -535,7 +547,8 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             .ExportReceipt(export) => if export.dest_path is .Some(path) {
                 // An engine writes on the disk of its own machine, where a server's is not the person's.
                 if asked.host != 0 { fail Error { code: NOT_ALLOWED } }
-                "{\"v\":10,\"kind\":\"written\",\"data\":${std.json.encode(path)}}"
+                let over = state.with_mutex { s => s.export_file_override.clone() }
+                over ?? "{\"v\":10,\"kind\":\"written\",\"data\":${std.json.encode(path)}}"
             } else { std.json.encode("# Receipt\n") }
             _ => ""
         }
@@ -556,6 +569,7 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         out.clear()
         opened(state)?
         let q = taken<Query>(query)?
+        state.with_mutex { s => s.reads.push(query.clone()) }
         if q is .JobResult(of) {
             // A job is read once: it is forgotten with the answer that holds it.
             let found: Option<(JobWhat, str)> = state.with_mutex { s =>
@@ -644,7 +658,8 @@ priv struct FakeMac {
     priv quits: u32 = 0
     priv quit_policy: ravine.state.QuitPolicy = .Ask
     priv data: str = "/fake/data"
-    priv has_fonts: bool = true
+    priv font_count: u32 = 6
+    priv recipe_error: str = ""
 }
 
 /// One second after the last line of the fake's records.
@@ -664,6 +679,10 @@ pub service MacShellApi.FakeControl {
     fn set_data(path: str)
     /// The app was built without fonts of its own.
     fn leave_fonts_out()
+    /// Sets how many font files `register_fonts` reports.
+    fn set_font_count(n: u32)
+    /// Sets the error text returned by `recipe_error`.
+    fn set_recipe_error(text: str)
     /// Every call that drew or changed something, in order: its name, then what it was given.
     fn calls() -> Vec<str>
     fn clipboard() -> str
@@ -680,14 +699,16 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         }
     }
     fn set_data(path: str) { state.with_mutex { s => s.data = path.clone() } }
-    fn leave_fonts_out() { state.with_mutex { s => s.has_fonts = false } }
+    fn leave_fonts_out() { state.with_mutex { s => s.font_count = 0 } }
+    fn set_font_count(n: u32) { state.with_mutex { s => s.font_count = n } }
+    fn set_recipe_error(text: str) { state.with_mutex { s => s.recipe_error = text.clone() } }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
 
     fn register_fonts(dir: str) -> u32 {
         note(state, "register_fonts $dir")
-        if state.with_mutex({ s => s.has_fonts }) { 6 } else { 0 }
+        state.with_mutex { s => s.font_count }
     }
     fn register_materials(host: u64) -> bool {
         note(state, "register_materials")
@@ -766,4 +787,10 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         note(state, "start_engine $data")
         true
     }
+    fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool {
+        if ravine_path.is_empty() || data_dir.is_empty() || recipe.is_empty() || name.is_empty() || mode.is_empty() { return false }
+        note(state, "run_recipe $ravine_path $data_dir $recipe $server $name $mode")
+        true
+    }
+    fn recipe_error() -> str { state.with_mutex { s => s.recipe_error.clone() } }
 }
