@@ -1,14 +1,18 @@
 #!/bin/sh
-# Checks what `blood check` must refuse of a secret's bytes (`src/secret.blood`).
+# Checks what `blood check` must refuse of a secret's bytes (`src/secret.blood`), then searches the sources for what it
+# accepts.
 #
 # Each `*.blood` here is one mistake. It is checked alone, as one more file of a copy of this package, and must be
 # refused exactly once: with the kind its first line ends on and, when its second line is `/// expect: TEXT`, with
 # TEXT in the refusal. The copy is checked without any of them before and after, and must be accepted both times, so
 # a refusal is the fixture's own. `package.blood` keeps these files out of the package (`unloaded`).
 #
-# The compiler does not say where a call is written, so two counts of the sources follow: only `src/secret.blood`
-# is of the namespace that can open a `SecretBytes`, and only it, the two services and their fakes name the calls
-# that fill or read plain bytes of a secret.
+# There are ways to those bytes that the compiler accepts. The text of every `.blood` file that Blood loads from this
+# package is searched for the ones that are known: `@rules` below has each, with the files that may hold it. Files named
+# `*_tests.blood`, which no build takes, are held to the first two rules alone. This says where such code is written. It
+# does not say that there is no other way, nor what the files that may hold it do with the bytes. Whether a job is of a
+# preview's key is known only when its answer is read: `ravine.presenter.read` refuses that one then, and
+# `src/secret_tests.blood` checks that it does.
 #
 #   ui-blood/refusals/check.sh [path/to/blood]      default: $BLOOD, then `blood` on PATH
 set -u
@@ -137,28 +141,123 @@ if [ "$checked" -eq 0 ]; then
 fi
 accepted 'after the fixtures' || true
 
-# Where the calls are written, which no refusal says.
-homes=$(grep -lE '^[[:space:]]*namespace[[:space:]]+ravine\.secret([^a-z0-9_.]|$)' "$pkg"/src/*.blood | sed "s|^$pkg/||" | tr '\n' ' ')
-if [ "$homes" = 'src/secret.blood ' ]; then
-    echo 'ok   namespace ravine.secret: src/secret.blood alone'
-else
-    printf 'FAIL namespace ravine.secret: declared in %s\n' "${homes:-no file}"
-    fail=1
-fi
-plain=
-for f in "$pkg"/src/*.blood; do
-    case "$f" in
-        *_tests.blood | */fakes.blood | */presenter.blood | */secret.blood) continue ;;
-    esac
-    found=$(grep -nE '(secret_take|read_preview_key|preview_open)[[:space:]]*\(' "$f" | sed "s|^|${f#"$pkg"/}:|")
-    [ -z "$found" ] || plain="$plain$found
-"
-done
-if [ -z "$plain" ]; then
-    echo 'ok   plain bytes of a secret: named in presenter.blood, fakes.blood and secret.blood alone'
-else
-    echo 'FAIL plain bytes of a secret are named outside secret.blood:'
-    printf '%s' "$plain"
-    fail=1
-fi
+# What the compiler accepts, searched for in the sources. A rule is a name, what its text is, whether tests may hold it,
+# and the files that may. The mistakes after the rules are searched first: each must be found, by the rule it is for alone.
+perl - "$pkg" <<'EOF' || fail=1
+use strict;
+use warnings;
+use File::Find;
+
+# A name goes on over the end of a line and past a comment, and `r#` may stand before a word of it.
+my $gap = qr{(?:\s|//[^\n]*(?:\n|\z))*};
+my $dot = qr{$gap\.$gap(?:r\#)?};
+my $secret_ns = qr{\b(?:r\#)?ravine${dot}secret\b};
+my $items = qr{\b(?:fn|layer|trait|service|struct|enum|bundle|const|type)\b};
+my ($app, $fakes, $jobs, $main, $presenter, $secret) = map { "src/$_.blood" } qw(app fakes jobs main presenter secret);
+my @rules = (
+    # It alone opens and makes a `SecretBytes`. A definition is of it by its own full name too, in any namespace.
+    ['namespace ravine.secret', qr{\bnamespace\b$gap$secret_ns(?!\.)}, 0, $secret],
+    ['definition in ravine.secret', qr{$items$gap$secret_ns$dot}, 0, $secret],
+    # Its boxes take a linear value and are plain numbers: one that is forgotten is a secret that nothing wipes.
+    ['std.hot', qr{\bstd${dot}hot\b}, 1],
+    ['plain bytes of a secret', qr{\b(?:secret_take|read_preview_key|preview_open)\s*\(}, 1, $presenter, $fakes, $secret],
+    # The text of any answer, a job's among them.
+    ['raw answer', qr{\bread_into\s*\(|\bjob_result\b}, 1, $presenter, $fakes],
+    ['JobResult', qr{\bJobResult\b}, 1, $presenter, $fakes, $jobs],
+    # The C functions under the two services, and any that a file declares for itself.
+    ['C functions', qr{\b(?:PresenterSys|MacSys)\b}, 1, $presenter, $main],
+    ['extern', qr{\bextern\b}, 1, $presenter],
+    # The bytes given with an action may be a secret's. `%no_secret` has the files that may give none.
+    ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act\s*(?=\()}, 1, $presenter, $fakes, $secret],
+);
+my %no_secret = map { $_ => 1 } $app, $jobs;
+my $arguments = qr{(?<given>\((?:[^()]++|(?&given))*\))};
+my $other_none = qr{\bnone\s*(?::(?!\s*\[u8; 0\]\s*=\s*\[\])|=)};
+
+# Each place of `$text`, the file `$path`, that breaks a rule: the rule, the line and the words.
+sub broken {
+    my ($path, $text) = @_;
+    my @found;
+    for my $rule (@rules) {
+        my ($name, $what, $tests_may, @may) = @$rule;
+        next if ($tests_may && $path =~ /_tests\.blood\z/) || grep { $_ eq $path } @may;
+        while ($text =~ /$what/g) {
+            my ($from, $to) = ($-[0], $+[0]);
+            if ($name eq 'secret of an action' && $no_secret{$path} && $text !~ $other_none) {
+                pos($text) = $to;
+                my $gives_none = $text =~ /\G$arguments/gc && $+{given} =~ /,\s*mut none\s*\)\z/;
+                pos($text) = $to;
+                next if $gives_none;
+            }
+            my $words = substr($text, $from, $to - $from) =~ s/\s+/ /gr;
+            push @found, [$name, 1 + (substr($text, 0, $from) =~ tr/\n//), $words];
+        }
+    }
+    return @found;
+}
+
+my $failed = 0;
+my $peek = "SecretBytes.peek(move s: ravine.secret.SecretBytes)";
+my @mistakes = (
+    ['namespace ravine.secret', 'src/a.blood', "namespace ravine.secret\n"],
+    ['namespace ravine.secret', 'extra/a.blood', "namespace ravine.attack; namespace ravine.secret\n"],
+    ['namespace ravine.secret', 'a.blood', "namespace // of\n  ravine\n  .r#secret\n"],
+    ['namespace ravine.secret', 'src/secret_tests.blood', "namespace ravine.secret\n"],
+    ['definition in ravine.secret', 'dist/a.blood', "namespace ravine.attack\npub fn ravine.secret.$peek {}\n"],
+    ['definition in ravine.secret', 'src/a_tests.blood', "pub layer ravine.secret.Peek: Service {}\n"],
+    ['std.hot', 'src/app.blood', "match std.hot.try_box_new(move s) {}\n"],
+    ['std.hot', 'src/secret.blood', "std\n    .r#hot.try_box_new(move s)\n"],
+    ['plain bytes of a secret', 'src/app.blood', "ravine.presenter.MacShellApi.secret_take(host, mut out)\n"],
+    ['plain bytes of a secret', 'extra/a.blood', "ravine.presenter.read_preview_key (job, mut key, mut scratch)\n"],
+    ['raw answer', 'src/jobs.blood', "ravine.presenter.PresenterApi.read_into(query, mut scratch)\n"],
+    ['raw answer', 'src/reads.blood', "let query = \"{\\\"kind\\\":\\\"job_result\\\"}\"\n"],
+    ['JobResult', 'src/reads.blood', "got<ravine.presenter.JobResult>(query, mut scratch)\n"],
+    ['JobResult', 'src/app.blood', "got<Mine>(.JobResult(ravine.presenter.JobQuery { id }), mut scratch)\n"],
+    ['C functions', 'src/jobs.blood', "ravine.presenter.PresenterSys.read(p, query, mut out, mut len)\n"],
+    ['extern', 'src/fakes.blood', "pub extern service Mine { fn take(host: u64) = \"ravine_\\u{6d}ac_secret_take\" }\n"],
+    ['secret of an action', 'src/panels.blood', "ravine.presenter.act(action, mut none)\n"],
+    ['secret of an action', 'src/a.blood', "namespace ravine.presenter\npub fn send(mut s: [u8]) { act(it, mut s) }\n"],
+    ['secret of an action', 'src/app.blood', "ravine.presenter\n    .act(action, mut typed)\n"],
+    ['secret of an action', 'src/jobs.blood', "act(first, mut none); act(second(1), mut typed); act(third, mut none)\n"],
+    ['secret of an action', 'src/jobs.blood', "let none: [u8] = typed\nravine.presenter.act(action, mut none)\n"],
+    # These are none.
+    ['', 'src/app.blood', "let none: [u8; 0] = []\nravine.presenter.act(of(it), mut none)\noffer.act(s)\n"],
+    ['', 'src/jobs.blood', "namespace ravine.app\ngot<ravine.presenter.JobResult>(.JobResult(of), mut scratch)\n"],
+    ['', 'src/secret_tests.blood', "namespace ravine.secret_tests\nPresenterApi.read_into(query, mut out)\n"],
+);
+for my $mistake (@mistakes) {
+    my ($rule, $path, $text) = @$mistake;
+    my $found = join ', ', map { $_->[0] } broken($path, $text);
+    next if $found eq $rule;
+    $failed = 1;
+    printf "FAIL a mistake in %s, `%s`: found by '%s', wanted '%s'\n", $path, $text =~ s/\s+/ /gr, $found, $rule;
+}
+
+my ($root) = @ARGV;
+my %places;
+my $files = 0;
+find({ no_chdir => 1, wanted => sub {
+    my $path = $_ eq $root ? '' : substr($_, length($root) + 1);
+    # What Blood does not load: a name that starts with a dot, and what `package.blood` has as `unloaded`.
+    if ($path eq 'refusals' || $path =~ m{(?:\A|/)\.[^/]*\z}) { $File::Find::prune = 1; return }
+    return unless $path =~ /\.blood\z/ && -f $_;
+    open my $file, '<', $_ or die "$path: $!\n";
+    my $text = do { local $/; <$file> } // '';
+    $files++;
+    push @{ $places{$_->[0]} }, "$path:$_->[1]: $_->[2]" for broken($path, $text);
+} }, $root);
+if ($files == 0) { print "FAIL no source found\n"; $failed = 1 }
+for my $rule (@rules) {
+    my ($name, undef, undef, @may) = @$rule;
+    my $where = @may ? "in @may alone" : 'in no file';
+    if (my $found = $places{$name}) {
+        $failed = 1;
+        print "FAIL $name: wanted $where\n", map { "  $_\n" } @$found;
+    } else {
+        print "ok   $name: $where\n";
+    }
+}
+printf "%d mistakes searched, then %d files\n", scalar @mistakes, $files;
+exit $failed;
+EOF
 exit $fail

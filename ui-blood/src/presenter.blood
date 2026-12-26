@@ -1415,8 +1415,8 @@ pub fn engine_of(engines: [Engine], host: u32) -> Option<view Engine> {
     .None
 }
 
-/// What `Query.JobResult` answers: the job, and once it ended what it gave, as JSON, or empty. The key
-/// of a preview is read with `read_preview_key`, which leaves no copy of it.
+/// What `Query.JobResult` answers: the job, and once it ended what it gave, as JSON, or empty. It is never
+/// of a preview's key, which `read` refuses: `read_preview_key` reads that, and leaves no copy of it.
 @derive(std.Json)
 pub struct JobResult {
     @std.Json(flatten: true)
@@ -1713,15 +1713,38 @@ pub fn act(action: Action, mut secret: [u8]) -> u64 needs { PresenterApi } fails
 }
 
 /// Asks `query` and reads the answer as a `T`. `scratch` holds the text, and is the caller's to use
-/// again; the answer of a job, which may hold a key, is wiped from it first.
+/// again; the answer of a job is wiped from it first. It fails with `NOT_ALLOWED`, before a `T` is made,
+/// when that job is of a preview's key: only `read_preview_key` reads one.
 pub fn read<T: std.Json>(query: Query, mut scratch: std.bytes.Bytes) -> T needs { PresenterApi } fails { Error } {
     PresenterApi.read_into(std.json.encode(query), mut scratch)?
-    let answer = try std.json.decode_bytes<T>(scratch)
-    if query is .JobResult(_) { scratch.truncate_zeroize(0) }
+    if !(query is .JobResult(_)) { return decoded<T>(scratch)? }
+    let answer: Result<T, Error> = match try is_of_key(scratch) {
+        .Ok(false) => try decoded<T>(scratch)
+        .Ok(true) => .Err(Error { code: NOT_ALLOWED })
+        .Err(error) => .Err(error)
+    }
+    scratch.truncate_zeroize(0)
     match move answer {
         .Ok(value) => value
-        .Err(_) => fail Error { code: PROTOCOL_VIOLATION }
+        .Err(error) => fail error
     }
+}
+
+priv fn decoded<T: std.Json>(text: [u8]) -> T fails { Error } {
+    try { std.json.decode_bytes<T>(text)? } catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+}
+
+/// Whether `text`, what `Query.JobResult` answered, is of a preview's key: it was asked for, or it is what
+/// the job gave. It fails when that cannot be told.
+priv fn is_of_key(text: [u8]) -> bool fails { Error } {
+    try {
+        let job = std.json.Cursor.new(text)
+        if job.field("what")?.as_str()? == "preview_key" { return true }
+        let .Some(result) = job.opt_field("result")? else { return false }
+        // What a job gave may be a text.
+        if result.kind()? != .Object { return false }
+        result.opt_str("kind")? == .Some("key")
+    } catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
 }
 
 /// What the job that asked for a preview's key answered.

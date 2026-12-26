@@ -724,6 +724,22 @@ test "what a job answered is read from its text" {
     assert (try key_of("{\"v\":10,\"id\":4,\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"later\"}}", mut key)).err() == .Some(Error { code: PROTOCOL_VIOLATION })
 }
 
+test "a job of a preview's key is told from any other by its text" {
+    assert is_of_key("{\"v\":10,\"id\":4,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"5f1d\"}}")?
+    assert is_of_key("{\"what\":\"preview_key\",\"state\":\"queued\"}")?
+    assert is_of_key("{\"what\":\"preview\\u005fkey\",\"state\":\"ended\",\"result\":{\"kind\":\"none\"}}")?
+    assert is_of_key("{\"what\":\"local\",\"state\":\"ended\",\"result\":{\"data\":\"5f1d\",\"kind\":\"\\u006bey\"}}")?
+    assert !is_of_key("{\"what\":\"stop_engine\",\"state\":\"ended\",\"code\":0}")?
+    assert !is_of_key("{\"what\":\"stop_engine\",\"state\":\"ended\",\"result\":null}")?
+    assert !is_of_key("{\"what\":\"export_receipt\",\"state\":\"ended\",\"result\":\"# Receipt: \\\"kind\\\":\\\"key\\\"\"}")?
+    assert !is_of_key("{\"what\":\"export_receipt\",\"state\":\"ended\",\"result\":{\"kind\":\"written\",\"data\":\"/tmp/a.md\"}}")?
+    assert !is_of_key("{\"what\":\"local\",\"state\":\"ended\",\"result\":{\"recipes\":[{\"kind\":\"key\"}]}}")?
+    let unknown: Option<Error> = .Some(Error { code: PROTOCOL_VIOLATION })
+    for text in ["", "{", "[]", "{\"state\":\"ended\",\"result\":{\"kind\":\"key\"}}", "{\"what\":7}", "{\"what\":\"local\",\"result\":{\"kind\":7}}"] {
+        assert (try is_of_key(text)).err() == unknown
+    }
+}
+
 test "the fake carries out no action asked in another history than its engine is in" {
     provide { PresenterApi.Fake } {
         PresenterApi.open(CONFIG)?

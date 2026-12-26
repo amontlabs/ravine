@@ -433,10 +433,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
 
 priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outside } {
     match move effect {
-        .Act(action) => {
-            let none: [u8; 0] = []
-            let _ = ask(mut app, action, mut none)
-        }
+        .Act(action) => { let _ = ask(mut app, action) }
         .Copy(text) => copy(mut app, text)
         .CopyLine(line) => {
             let text = picked_text(app, line)
@@ -488,9 +485,10 @@ priv fn say(mut app: App, words: str) {
     app.toasts_until_ns = app.clock.now_ns.saturating_add(TOAST_NS)
 }
 
-/// Starts `action`, which comes with no secret: `secret` is empty. Whether the presenter took it.
-priv fn ask(mut app: App, action: ravine.presenter.Action, mut secret: [u8]) -> bool needs { Outside } {
-    started(mut app, action, try ravine.presenter.act(action, mut secret))
+/// Starts `action`, which comes with no secret. Whether the presenter took it.
+priv fn ask(mut app: App, action: ravine.presenter.Action) -> bool needs { Outside } {
+    let none: [u8; 0] = []
+    started(mut app, action, try ravine.presenter.act(action, mut none))
 }
 
 /// What the presenter answered to `action`. Whether it took it: when it did not, why is said.
