@@ -48,9 +48,13 @@ pub fn fetch(h: *Host, now: Now) Failure!?union(enum) { answer: presenter_engine
         },
     };
     const code = answer.as("refused") orelse return .{ .answer = answer };
-    if (code.* != .session_evicted) return .{ .code = @backingInt(code.*) };
-    h.replace(.session_evicted, now);
-    return null;
+    switch (code.*) {
+        .session_evicted => {
+            h.replace(.session_evicted, now);
+            return null;
+        },
+        else => return .{ .code = @backingInt(code.*) },
+    }
 }
 
 /// The reply of the kind `name` that `answer` is; null for any other, which goes.
@@ -80,9 +84,15 @@ fn readAsked(h: *Host, now: Now) Failure!bool {
         .code => |code| {
             settleAsked(h, &.{}, code);
             // Damage met by a read of the engine as a whole is in its own record.
-            if (code == @backingInt(api.ErrorCode.log_damaged)) try h.noteDamage(r.kept.ask.computer() orelse 0, false, r.kept.ask.crossesForks());
-            // It is also what an engine that lost the value of a secret answers: the list says so.
-            if (code == @backingInt(api.ErrorCode.not_allowed) and r.kept.ask != .secrets) h.staleKept(.secrets, null);
+            switch (code) {
+                @backingInt(api.ErrorCode.log_damaged) => try h.noteDamage(r.kept.ask.computer() orelse 0, false, r.kept.ask.crossesForks()),
+                // It is also what an engine that lost the value of a secret answers: the list says so.
+                @backingInt(api.ErrorCode.not_allowed) => switch (r.kept.ask) {
+                    .secrets => {},
+                    .checkpoints, .hosts, .ssh_info, .record_head, .receipts, .receipt, .diff, .extensions, .extension, .panels, .panel => h.staleKept(.secrets, null),
+                },
+                else => {},
+            }
             endAsking(h);
             return true;
         },
@@ -122,8 +132,16 @@ fn endAsking(h: *Host) void {
 pub fn pollEvery(h: *const Host, computer: u64) ?i64 {
     const c = h.row(computer) orelse return null;
     const view = &h.p.view;
-    if (view.host == h.index and view.computer == computer and view.scope == null and c.state != .stopped) return shown_poll_ms;
-    return if (view.poll_fleet and c.state == .running) fleet_poll_ms else null;
+    const is_stopped = switch (c.state) {
+        .stopped => true,
+        .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => false,
+    };
+    const is_running = switch (c.state) {
+        .running => true,
+        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => false,
+    };
+    if (view.host == h.index and view.computer == computer and view.scope == null and !is_stopped) return shown_poll_ms;
+    return if (view.poll_fleet and is_running) fleet_poll_ms else null;
 }
 
 /// The record to read on next: of the computer shown, then of any.
@@ -185,8 +203,10 @@ fn readRecord(h: *Host, now: Now) Failure!bool {
     }
     try x.r.take(gpa, lines);
     if (page.next_seq) |next| {
-        // The line looked at again may be the only one that fits in a page.
-        if (next <= from orelse 0) {
+        // The line looked at again may be the only one that fits in a page. Otherwise an empty
+        // continuation page makes no progress and would spin forever, starving `buildHistory`.
+        const no_line = last == null and (std.mem.count(u8, lines, "\n") == 0 or std.mem.trim(u8, lines, "\n").len == 0);
+        if (next <= from orelse 0 or no_line) {
             try recordFailed(h, x.computer, @backingInt(Code.protocol_violation));
             return true;
         }
@@ -261,7 +281,10 @@ fn recordFailed(h: *Host, computer: u64, code: i32) Failure!void {
         h.is_history_stale = true;
         h.p.bump(.record);
     }
-    if (code == @backingInt(api.ErrorCode.log_damaged)) try h.noteDamage(computer, true, false);
+    switch (code) {
+        @backingInt(api.ErrorCode.log_damaged) => try h.noteDamage(computer, true, false),
+        else => {},
+    }
 }
 
 /// Reads the lines a record's log does not hold, as far as the view asks, and how many there are.
@@ -313,10 +336,17 @@ fn readDisk(h: *Host, now: Now) Failure!bool {
         h.p.mu.lock();
         defer h.p.mu.unlock();
         held.counted_at = f.log.last_seq;
-        f.disk.fail(code == @backingInt(api.ErrorCode.not_supported_in_mvp));
+        const is_unsupported = switch (code) {
+            @backingInt(api.ErrorCode.not_supported_in_mvp) => true,
+            else => false,
+        };
+        f.disk.fail(is_unsupported);
         h.p.bump(.record);
     }
-    if (code == @backingInt(api.ErrorCode.log_damaged)) try h.noteDamage(computer, true, false);
+    switch (code) {
+        @backingInt(api.ErrorCode.log_damaged) => try h.noteDamage(computer, true, false),
+        else => {},
+    }
     return true;
 }
 
@@ -366,10 +396,15 @@ fn readOpinions(h: *Host, now: Now) Failure!bool {
     };
     write(h.read.?, .record, .opinions, &.{ .computer = @fromBackingInt(x.computer), .limit = next.limit, .after_line = next.after_line });
     const got = try h.fetch(now) orelse return true;
-    if (got == .answer) if (h.reply(got.answer, "record_opinions")) |page| {
-        try x.r.take(gpa, page.lines.slice());
-        return true;
-    };
+    switch (got) {
+        .answer => |answer| if (h.reply(answer, "record_opinions")) |page| {
+            if (x.r.take(gpa, page.lines.slice())) |_| return true else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ProtocolViolation => {},
+            }
+        },
+        .code => {},
+    }
     // There are none, or none that read: the record says all it said without them.
     x.r.deinit(gpa);
     h.opinions = null;
@@ -395,7 +430,10 @@ fn readStatus(h: *Host, now: Now) Failure!bool {
     write(h.read.?, .engine, .status, &{});
     const status = switch (try h.fetch(now) orelse return true) {
         .code => |code| {
-            if (code == @backingInt(api.ErrorCode.log_damaged)) try h.noteDamage(0, false, false);
+            switch (code) {
+                @backingInt(api.ErrorCode.log_damaged) => try h.noteDamage(0, false, false),
+                else => {},
+            }
             return true;
         },
         .answer => |answer| h.reply(answer, "engine_status") orelse return true,

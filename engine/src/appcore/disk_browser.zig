@@ -163,23 +163,29 @@ pub const Browser = struct {
 
     fn end(b: *Browser, pass: Pass) void {
         b.pass = null;
-        if (pass.reads == .gap) {
-            const gap = b.gap.?;
-            if (pass.before) |before| {
-                b.gap = .{ .after = gap.after, .before = before };
+        switch (pass.reads) {
+            .gap => {
+                const gap = b.gap.?;
+                if (pass.before) |before| {
+                    b.gap = .{ .after = gap.after, .before = before };
+                    return;
+                }
+                const top = pass.top.?;
+                b.covered = @max(b.covered orelse 0, top);
+                b.gap = if (gap.before > top) .{ .after = top -| 1, .before = gap.before } else null;
+                if (pass.wanted > 0) b.readOlder(pass.wanted);
                 return;
-            }
-            const top = pass.top.?;
-            b.covered = @max(b.covered orelse 0, top);
-            b.gap = if (gap.before > top) .{ .after = top -| 1, .before = gap.before } else null;
-            if (pass.wanted > 0) b.readOlder(pass.wanted);
-            return;
+            },
+            .older, .search => {},
         }
         if (pass.top) |top| b.covered = @max(b.covered orelse 0, top);
         b.next = pass.before;
         if (pass.before != null or b.is_full) return;
         b.reached_start = true;
-        if (pass.reads == .search) b.searched_all = true;
+        switch (pass.reads) {
+            .search => b.searched_all = true,
+            .gap, .older => {},
+        }
     }
 
     /// Ends what was being read, which failed; for good when the engine cannot read its disk so.
@@ -203,9 +209,24 @@ pub const Newest = struct {
     pub fn next(n: *Newest) ?*const Entry {
         while (n.log.len > 0 or n.extra.len > 0) {
             const order: std.math.Order = if (n.extra.len == 0) .gt else if (n.log.len == 0) .lt else n.log[n.log.len - 1].at.order(n.extra[n.extra.len - 1].at);
-            const e = if (order == .lt) &n.extra[n.extra.len - 1] else &n.log[n.log.len - 1];
-            if (order != .lt) n.log.len -= 1;
-            if (order != .gt) n.extra.len -= 1;
+            const e = switch (order) {
+                .lt => blk: {
+                    const out = &n.extra[n.extra.len - 1];
+                    n.extra.len -= 1;
+                    break :blk out;
+                },
+                .eq => blk: {
+                    const out = &n.log[n.log.len - 1];
+                    n.log.len -= 1;
+                    n.extra.len -= 1;
+                    break :blk out;
+                },
+                .gt => blk: {
+                    const out = &n.log[n.log.len - 1];
+                    n.log.len -= 1;
+                    break :blk out;
+                },
+            };
             if (e.line) |*l| if (l.row.moment != null) continue;
             if (n.of) |cut| if (!cut.holds(e)) continue;
             return e;

@@ -113,7 +113,10 @@ pub const Record = struct {
 
     fn originOf(o: ObjectMap) error{Damaged}!?record_rows.Origin {
         const v = o.get("origin") orelse return null;
-        if (v == .null) return null;
+        switch (v) {
+            .null => return null,
+            .bool, .integer, .float, .number_string, .string, .array, .object => {},
+        }
         const origin = try line_places.objectOf(v);
         if (origin.get("set_up") != null) return .set_up;
         const fork = try line_places.objectOf(origin.get("fork") orelse return error.Damaged);
@@ -329,7 +332,11 @@ const Script = struct {
     }
 
     fn of(s: *Script, w: tap.Which, comptime rest: []const u8, args: anytype) !void {
-        return s.add(w.json(), if (w == .boundary or w == .disk_tap) "fact" else "report", rest, args);
+        const is: []const u8 = switch (w) {
+            .boundary, .disk_tap => "fact",
+            .kernel_ring, .program_account => "report",
+        };
+        return s.add(w.json(), is, rest, args);
     }
 
     fn checkpoint(s: *Script, id: u64, taken: bool, again: bool) !void {

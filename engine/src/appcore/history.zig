@@ -98,10 +98,12 @@ const Event = union(enum) {
             }),
         };
         // A fork names both. A line written before forks named their parent names its checkpoint alone.
-        if (event == .computer_added) {
-            const added = event.computer_added;
-            if (added.parent_checkpoint == null and added.parent_computer != null) return null;
-            if (added.parent_checkpoint != null and added.parent_computer == null and data.contains("parent_computer")) return null;
+        switch (event) {
+            .computer_added => |added| {
+                if (added.parent_checkpoint == null and added.parent_computer != null) return null;
+                if (added.parent_checkpoint != null and added.parent_computer == null and data.contains("parent_computer")) return null;
+            },
+            .computer_dropped, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_deleted, .secret_attached, .secret_detached, .link_resolved, .port_opening, .port_state, .port_closed, .service_granted, .service_revoked, .port_granted, .port_revoked, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .files_imported, .other => {},
         }
         return event;
     }
@@ -436,7 +438,10 @@ const Walk = struct {
     /// unless a request was held on it in between.
     fn takenBack(w: *Walk, ask: *const Event.Ask) error{OutOfMemory}!?api.AskAction {
         const yes = if (w.yeses.fetchSwapRemove(ask.line)) |kv| kv.value.answer else null;
-        if (ask.status != .answered) return null;
+        switch (ask.status) {
+            .answered => {},
+            .held, .not_answered => return null,
+        }
         return switch (ask.answer orelse return null) {
             .allow_once, .allow_and_add => |answer| {
                 try w.yeses.put(w.arena, ask.line, .{ .computer = ask.computer, .answer = answer });
@@ -462,7 +467,11 @@ const Walk = struct {
                 const before = if (w.states.fetchSwapRemove(e.computer)) |kv| kv.value else null;
                 out.computer = e.computer;
                 out.category = .lifecycle;
-                out.title = if (before == .setting_up) try w.print("Setup failed for {s}", .{try w.name(e.computer)}) else try w.print("Dropped {s}", .{try w.name(e.computer)});
+                const was_setting_up = if (before) |s| switch (s) {
+                    .setting_up => true,
+                    .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => false,
+                } else false;
+                out.title = if (was_setting_up) try w.print("Setup failed for {s}", .{try w.name(e.computer)}) else try w.print("Dropped {s}", .{try w.name(e.computer)});
             },
             .computer_state => |e| {
                 const of = try w.states.getOrPut(w.arena, e.computer);
@@ -548,7 +557,11 @@ const Walk = struct {
             },
             .port_state => |e| {
                 const port = w.ports.getPtr(e.port) orelse return null;
-                if (e.state != .open or port.is_open == true) return null;
+                const is_open = switch (e.state) {
+                    .open => true,
+                    .opening, .closing => false,
+                };
+                if (!is_open or port.is_open == true) return null;
                 port.is_open = true;
                 out.computer = port.computer;
                 out.title = try w.print("Opened {s} of {s}", .{ try w.portName(port.guest, false), try w.name(port.computer) });
@@ -615,10 +628,10 @@ const Walk = struct {
                 const of = try w.name(e.computer);
                 out.title = try switch (e.outcome) {
                     .done => w.print("Copied from {s} into {s} at ~/{s}", .{ w.your_mac, of, e.spec.dest }),
-                    .failed => |why| if (why == .outcome_unknown)
-                        w.print("Copy into {s} at ~/{s} not known to be in place", .{ of, e.spec.dest })
-                    else
-                        w.print("Copy into {s} at ~/{s} placed nothing", .{ of, e.spec.dest }),
+                    .failed => |why| switch (why) {
+                        .outcome_unknown => w.print("Copy into {s} at ~/{s} not known to be in place", .{ of, e.spec.dest }),
+                        else => w.print("Copy into {s} at ~/{s} placed nothing", .{ of, e.spec.dest }),
+                    },
                 };
             },
             .other => return null,
@@ -632,7 +645,10 @@ const Walk = struct {
     /// What is said of the computer `of`, which was in state `before` and is now in state `after`; null for a
     /// step on the way, and for the state a restore ends in, which its own entry covers.
     fn stateTitle(w: *Walk, of: []const u8, before: api.ComputerState, after: api.ComputerState, cause: ?api.PauseCause) error{OutOfMemory}!?[]const u8 {
-        if (before == .restoring) return null;
+        switch (before) {
+            .restoring => return null,
+            .setting_up, .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .not_observed => {},
+        }
         switch (after) {
             .running => return switch (before) {
                 .starting => try w.print("Started {s}", .{of}),

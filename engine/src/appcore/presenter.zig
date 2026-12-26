@@ -409,12 +409,20 @@ pub const Presenter = struct {
     pub fn close(p: *Presenter, quit: Quit, timeout_ms: u32) i32 {
         p.mu.lock();
         p.is_closing = true;
+        const is_detach = switch (quit) {
+            .detach => true,
+            .stop_idle, .stop_all => false,
+        };
+        const is_stop_all = switch (quit) {
+            .stop_all => true,
+            .detach, .stop_idle => false,
+        };
         for (p.hosts.items) |h| {
-            if (h.engine == null or h.config.ssh != null or h.is_stopping or quit == .detach) h.is_quit_done = true else h.quit = quit;
+            if (h.engine == null or h.config.ssh != null or h.is_stopping or is_detach) h.is_quit_done = true else h.quit = quit;
             h.quit_from = p.last_id;
             if (h.isLive()) h.quit_history = h.state().?.history;
             // Computers are to stop: their engine is reached now, or not at all.
-            if (!h.is_quit_done and quit == .stop_all) h.is_hurried = true;
+            if (!h.is_quit_done and is_stop_all) h.is_hurried = true;
             h.kick.raise();
         }
         p.mu.unlock();
@@ -436,11 +444,22 @@ pub const Presenter = struct {
                 defer p.mu.unlock();
                 for (p.hosts.items) |h| {
                     if (h.isLive() and (h.is_calling or h.jobs.items.len > 0 or for (h.actions.under_way.items) |a| {
-                        if (a.phase == .sending) break true;
+                        switch (a.phase) {
+                            .sending => break true,
+                            .accepted, .unknown_outcome => {},
+                        }
                     } else false)) is_quiet = false;
                     // One that is not there needs no stopping, unless computers were to stop first. One that is
                     // being reached may be.
-                    if (h.phase == .disconnected and h.quit == .stop_idle) h.is_quit_done = true;
+                    const is_disconnected = switch (h.phase) {
+                        .disconnected => true,
+                        .connecting, .live, .resyncing => false,
+                    };
+                    const is_stop_idle = if (h.quit) |q| switch (q) {
+                        .stop_idle => true,
+                        .detach, .stop_all => false,
+                    } else false;
+                    if (is_disconnected and is_stop_idle) h.is_quit_done = true;
                     if (!h.is_quit_done) {
                         is_quiet = false;
                         code = if (h.isLive()) @backingInt(api.ErrorCode.operation_under_way) else @backingInt(api.ErrorCode.engine_unreachable);
@@ -557,16 +576,35 @@ pub const Presenter = struct {
     /// Does `asked`, in a frame of its own: a call is some of the window's thread's stack, and so is what
     /// reads one.
     noinline fn doAsked(p: *Presenter, arena: std.mem.Allocator, asked: *const Asked, secret: []const u8, id: *u64) error{ Damaged, OutOfMemory, OpenFailed, Closed }!i32 {
-        const adds_secret = asked.do == .call and asked.do.call == .secrets and asked.do.call.secrets == .add;
+        const do_tag = api.tagOf(Do, &asked.do);
+        const adds_secret = switch (do_tag) {
+            .call => blk: {
+                const call = api.constCaseOf(Do, "call", &asked.do);
+                break :blk switch (api.tagOf(api.MutationCall, call)) {
+                    .secrets => switch (api.tagOf(@FieldType(api.MutationCall, "secrets"), api.constCaseOf(api.MutationCall, "secrets", call))) {
+                        .add => true,
+                        .attach, .detach, .delete => false,
+                    },
+                    .computers, .network, .checkpoints, .links, .ports, .extensions => false,
+                };
+            },
+            .sequence, .attach, .preview, .preview_key, .export_receipt, .import_extension, .stop_engine, .follow_host, .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import, .verify_record, .local => false,
+        };
         if (secret.len > 0 and !adds_secret) return error.Damaged;
         if (secret.len > api.SecretValue.capacity) return @backingInt(api.ErrorCode.invalid_input);
-        if (asked.do == .follow_host) {
-            id.* = try p.follow(&asked.do.follow_host);
-            return 0;
+        switch (do_tag) {
+            .follow_host => {
+                id.* = try p.follow(api.constCaseOf(Do, "follow_host", &asked.do));
+                return 0;
+            },
+            .local => return switch (api.constCaseOf(Do, "local", &asked.do).args) {
+                .object => p.queueJob(null, null, &asked.do, id),
+                .null, .bool, .integer, .float, .number_string, .string, .array => error.Damaged,
+            },
+            .sequence => if (api.constCaseOf(Do, "sequence", &asked.do).len > steps_max) return error.Damaged,
+            .import_extension => if (api.constCaseOf(Do, "import_extension", &asked.do).manifest.len > api.ManifestBytes.capacity) return @backingInt(api.ErrorCode.manifest_refused),
+            .call, .attach, .preview, .preview_key, .export_receipt, .stop_engine, .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import, .verify_record => {},
         }
-        if (asked.do == .local) return if (asked.do.local.args == .object) p.queueJob(null, null, &asked.do, id) else error.Damaged;
-        if (asked.do == .sequence and asked.do.sequence.len > steps_max) return error.Damaged;
-        if (asked.do == .import_extension and asked.do.import_extension.manifest.len > api.ManifestBytes.capacity) return @backingInt(api.ErrorCode.manifest_refused);
 
         p.mu.lock();
         const h = if (asked.host < p.hosts.items.len) p.hosts.items[asked.host] else null;
@@ -642,9 +680,12 @@ pub const Presenter = struct {
             i -= 1;
             rest.appendAssumeCapacity(try .create(p.gpa, &steps[i], secret));
         }
-        if (asked.do == .call) {
-            defer rest.deinit(p.gpa);
-            return p.start(host, rest.pop().?, history, id);
+        switch (do_tag) {
+            .call => {
+                defer rest.deinit(p.gpa);
+                return p.start(host, rest.pop().?, history, id);
+            },
+            .sequence, .attach, .preview, .preview_key, .export_receipt, .import_extension, .stop_engine, .follow_host, .unfollow_host, .read_older, .read_again, .reconnect, .dismiss_import, .verify_record, .local => {},
         }
         const sequence = p.nextId();
         if (rest.pop()) |first| {
@@ -669,7 +710,10 @@ pub const Presenter = struct {
             id.* = a.id;
             return 0;
         }
-        if (code == @backingInt(api.ErrorCode.operation_under_way)) id.* = h.actions.on(&a.key).?.id;
+        switch (code) {
+            @backingInt(api.ErrorCode.operation_under_way) => id.* = h.actions.on(&a.key).?.id,
+            else => {},
+        }
         a.destroy(p.gpa);
         return code;
     }
@@ -719,9 +763,12 @@ pub const Presenter = struct {
         p.bump(.jobs);
         var unread: usize = 0;
         var first: ?usize = null;
-        for (p.jobs.items, 0..) |other, i| if (other.state == .ended) {
-            unread += 1;
-            if (first == null or other.ended < p.jobs.items[first.?].ended) first = i;
+        for (p.jobs.items, 0..) |other, i| switch (other.state) {
+            .ended => {
+                unread += 1;
+                if (first == null or other.ended < p.jobs.items[first.?].ended) first = i;
+            },
+            .queued, .under_way => {},
         };
         if (unread > unread_max) p.jobs.orderedRemove(first.?).destroy(p.gpa);
     }
@@ -748,7 +795,10 @@ pub const Presenter = struct {
         const job = if (p.local_jobs.items.len > 0) p.local_jobs.orderedRemove(0) else null;
         const setup = p.setUpNow();
         const had_image = p.image.len > 0;
-        if (job) |x| x.state = .under_way;
+        if (job) |x| {
+            x.state = .under_way;
+            p.bump(.jobs);
+        }
         p.mu.unlock();
         if (job) |x| {
             p.runLocal(x) catch |err| switch (err) {

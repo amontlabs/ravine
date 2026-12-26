@@ -189,7 +189,11 @@ pub fn checkRecord(h: *Host, now: Now) Failure!bool {
     };
     if (code != 0) {
         const failed = if (std.math.cast(u16, code)) |n| std.enums.fromInt(api.ErrorCode, n) orelse .invalid_input else .invalid_input;
-        if (failed == .log_damaged or !probe.is_silent or held.feed.check != null) held.feed.settleCheck(.{ .failed = failed }) else probe.is_tried = false;
+        const is_log_damaged = switch (failed) {
+            .log_damaged => true,
+            else => false,
+        };
+        if (is_log_damaged or !probe.is_silent or held.feed.check != null) held.feed.settleCheck(.{ .failed = failed }) else probe.is_tried = false;
     }
     const walks = probe.walks;
     probe.walks = false;

@@ -53,8 +53,14 @@ pub const Row = struct {
             .time_ns = l.time_ns,
             .shown = kind.shown(!l.is_fact, receipts.fromEngine(l)),
             .query = kind.queryKind(!l.is_fact),
-            .written_back = if (kind == .log_written_back) true else null,
-            .outcome = switch (if (kind == .host_reached) receipts.connectionOutcome(l) else .reached) {
+            .written_back = switch (kind) {
+                .log_written_back => true,
+                .model_call, .tool_call, .file_change, .host_reached, .gap, .disk_gap, .silence, .report, .other, .control, .event, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network, .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut, .service, .service_call, .header_set, .header_removed, .service_reconnected => null,
+            },
+            .outcome = switch (switch (kind) {
+                .host_reached => receipts.connectionOutcome(l),
+                .model_call, .tool_call, .file_change, .gap, .disk_gap, .silence, .report, .other, .control, .event, .mark, .caller, .keychain_store, .log_written_back, .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network, .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut, .service, .service_call, .header_set, .header_removed, .service_reconnected => receipts.Outcome.reached,
+            }) {
                 .reached => null,
                 .refused, .failed => |o| o,
             },
@@ -208,7 +214,10 @@ fn read(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
         error.Invalid => return .{ .none = .{ .unreadable = "RecordLine: invalid JSON" } },
     };
     const fault = faultOf(value, depth_max);
-    if (fault == .too_deep) return .{ .none = .{ .unreadable = "JSON nesting too deep" } };
+    if (fault) |f| switch (f) {
+        .too_deep => return .{ .none = .{ .unreadable = "JSON nesting too deep" } },
+        .too_large => {},
+    };
     const object = switch (value) {
         .object => |o| o,
         .null, .bool, .integer, .float, .number_string, .string, .array => return .{ .none = .{ .unreadable = "RecordLine: invalid JSON" } },
@@ -231,16 +240,27 @@ fn read(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!Read {
             .unknown => break :why "RecordLine: unknown source",
         };
         const is = std.meta.stringToEnum(enum { fact, report }, receipts.strField(object, "is") orelse "") orelse break :why "RecordLine: no is";
+        const is_fact = switch (is) {
+            .fact => true,
+            .report => false,
+        };
+        const is_inside = switch (from) {
+            .inside => true,
+            .engine, .outside, .unknown => false,
+        };
         // The recorder writes every event of the engine as a fact, and a program inside only ever reports.
-        if (from == .engine and is == .report) break :why "RecordLine: an engine event that is a report";
-        if (from == .inside and is == .fact) break :why "RecordLine: a source inside the computer that says it is a fact";
-        if ((from == .inside) != (v == version_inside)) break :why "RecordLine: a source inside the computer is written in version 2 alone";
+        switch (from) {
+            .engine => if (!is_fact) break :why "RecordLine: an engine event that is a report",
+            .inside => if (is_fact) break :why "RecordLine: a source inside the computer that says it is a fact",
+            .outside, .unknown => {},
+        }
+        if (is_inside != (v == version_inside)) break :why "RecordLine: a source inside the computer is written in version 2 alone";
         const l: Line = .{
             .raw = text,
             .seq = seq,
             .time = time,
             .time_ns = time_ns,
-            .is_fact = is == .fact,
+            .is_fact = is_fact,
             .kind = receipts.strField(object, "kind") orelse break :why "RecordLine: no kind",
             .object = object,
         };

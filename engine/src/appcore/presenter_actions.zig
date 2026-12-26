@@ -134,15 +134,26 @@ fn holdsText(items: []const api.Host, text: []const u8) bool {
 
 /// The host that `rule` lets through whole, when it does.
 fn hostLetThrough(rule: *const api.Rule) ?api.Host {
-    const is_whole = rule.host.len > 0 and rule.method.len == 0 and rule.path.len == 0 and rule.tool == .none and rule.service == 0;
-    return if (is_whole and rule.action == .allow) rule.host else null;
+    const no_tool = switch (rule.tool) {
+        .none => true,
+        .any, .equals, .versioned_prefix => false,
+    };
+    const is_allow = switch (rule.action) {
+        .allow => true,
+        .hold, .deny => false,
+    };
+    const is_whole = rule.host.len > 0 and rule.method.len == 0 and rule.path.len == 0 and no_tool and rule.service == 0;
+    return if (is_whole and is_allow) rule.host else null;
 }
 
 /// Whether `call` names something by its number. Numbers are of one history: in another, the same one is
 /// of another thing.
 pub fn namesByNumber(call: *const api.MutationCall) bool {
     return switch (Key.of(call).what) {
-        .new_computer => call.* == .checkpoints,
+        .new_computer => switch (api.tagOf(api.MutationCall, call)) {
+            .checkpoints => true,
+            .computers, .network, .secrets, .links, .ports, .extensions => false,
+        },
         .new_secret, .extension => false,
         .computer, .network_mode, .host, .attachment, .secret, .link, .new_port, .port, .port_grant, .ask_unlisted, .ask_line, .extension_on, .service, .rule => true,
     };
@@ -240,11 +251,14 @@ pub const Action = struct {
         try json.write(jw, api.MutationCall, &a.call);
         try jw.objectField("phase");
         try jw.write(@tagName(a.phase));
-        if (a.phase == .accepted) {
-            try jw.objectField("op");
-            try jw.write(a.phase.accepted.op);
-            try jw.objectField("accepted");
-            try json.write(jw, api.Accepted, &a.accepted);
+        switch (a.phase) {
+            .accepted => |acc| {
+                try jw.objectField("op");
+                try jw.write(acc.op);
+                try jw.objectField("accepted");
+                try json.write(jw, api.Accepted, &a.accepted);
+            },
+            .sending, .unknown_outcome => {},
         }
         if (a.guest_port) |port| {
             try jw.objectField("guest_port");
@@ -337,12 +351,28 @@ pub const Actions = struct {
         for (all.ended.items) |old| if (old.key.eql(&a.key)) {
             old.is_past = true;
         };
-        switch (a.call) {
-            .ports => |c| if (c == .close) for (shown.ports.constSlice()) |*row| if (row.id == c.close.port) {
-                a.guest_port = row.guest_port;
+        switch (api.tagOf(api.MutationCall, &a.call)) {
+            .ports => {
+                const PortsCall = @FieldType(api.MutationCall, "ports");
+                const c = api.constCaseOf(api.MutationCall, "ports", &a.call);
+                switch (api.tagOf(PortsCall, c)) {
+                    .close => {
+                        const close = api.constCaseOf(PortsCall, "close", c);
+                        for (shown.ports.constSlice()) |*row| if (row.id == close.port) {
+                            a.guest_port = row.guest_port;
+                        };
+                    },
+                    .open, .grant, .revoke => {},
+                }
             },
-            .network => |*c| if (c.* == .remove_rule) for (shown.rules.constSlice()) |*row| {
-                if (raw(row.computer) == a.key.computer and std.mem.eql(u8, row.rule.id.slice(), a.key.name)) a.host = hostLetThrough(&row.rule);
+            .network => {
+                const c = api.constCaseOf(api.MutationCall, "network", &a.call);
+                switch (api.tagOf(@FieldType(api.MutationCall, "network"), c)) {
+                    .remove_rule => for (shown.rules.constSlice()) |*row| {
+                        if (raw(row.computer) == a.key.computer and std.mem.eql(u8, row.rule.id.slice(), a.key.name)) a.host = hostLetThrough(&row.rule);
+                    },
+                    .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .add_rule, .ask_unlisted, .answer_ask, .dismiss_ask, .grant_service, .revoke_service => {},
+                }
             },
             .computers, .secrets, .checkpoints, .links, .extensions => {},
         }
@@ -353,10 +383,13 @@ pub const Actions = struct {
     pub fn keep(all: *Actions, gpa: std.mem.Allocator, s: Sequence) void {
         all.sequences.appendAssumeCapacity(s);
         if (all.sequences.items.len <= sequences_max) return;
-        for (all.sequences.items, 0..) |*old, i| if (old.state != .running) {
-            old.deinit(gpa);
-            _ = all.sequences.orderedRemove(i);
-            return;
+        for (all.sequences.items, 0..) |*old, i| switch (old.state) {
+            .running => {},
+            .done, .stopped => {
+                old.deinit(gpa);
+                _ = all.sequences.orderedRemove(i);
+                return;
+            },
         };
     }
 
@@ -373,9 +406,12 @@ pub const Actions = struct {
         const s = for (all.sequences.items) |*s| {
             if (s.id == of) break s;
         } else return null;
-        if (end != .done) {
-            s.stop(gpa, 0);
-            return null;
+        switch (end) {
+            .done => {},
+            .refused, .failed, .unknown => {
+                s.stop(gpa, 0);
+                return null;
+            },
         }
         if (s.rest.items.len > 0) return s;
         s.state = .done;
@@ -414,14 +450,18 @@ pub fn attachRefusal(p: *const Projection, attach: *const api.Attach) ?api.Error
     const row = for (p.computers.constSlice()) |*c| {
         if (c.id == attach.computer) break c;
     } else return .unknown_computer;
-    if (row.state == .setting_up or row.state == .dropping) return .operation_under_way;
+    switch (row.state) {
+        .setting_up, .dropping => return .operation_under_way,
+        .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .restoring, .not_observed => {},
+    }
     var attaching: usize = 0;
     // The row of an operation names no secret: one that may be of this one is waited for.
     for (p.operations.constSlice()) |*op| switch (op.kind) {
-        .attach_secret, .detach_secret => {
+        .attach_secret => {
             if (op.computer == row.id) return .operation_under_way;
-            attaching += @intFromBool(op.kind == .attach_secret);
+            attaching += 1;
         },
+        .detach_secret => if (op.computer == row.id) return .operation_under_way,
         .delete_secret => return .operation_under_way,
         else => {},
     };
@@ -439,7 +479,11 @@ pub fn attachRefusal(p: *const Projection, attach: *const api.Attach) ?api.Error
 pub fn attachSteps(arena: std.mem.Allocator, p: *const Projection, attach: *const api.Attach, allows: bool, reads: bool) error{OutOfMemory}![]const api.MutationCall {
     var out: std.ArrayList(api.MutationCall) = .empty;
     for (p.computers.constSlice()) |*c| if (c.id == attach.computer) for (p.secrets.constSlice()) |*s| if (s.id == attach.secret) {
-        if (allows and c.network_mode == .limited) for (s.hosts.constSlice()) |*host| {
+        const is_limited = switch (c.network_mode) {
+            .limited => true,
+            .closed, .open => false,
+        };
+        if (allows and is_limited) for (s.hosts.constSlice()) |*host| {
             const is_reached = for (p.rules.constSlice()) |*row| {
                 if (row.computer == c.id) if (hostLetThrough(&row.rule)) |of| if (of.eql(host)) break true;
             } else holdsText(c.hosts.constSlice(), host.slice());
@@ -458,9 +502,13 @@ pub fn attachSteps(arena: std.mem.Allocator, p: *const Projection, attach: *cons
 pub fn previewSteps(arena: std.mem.Allocator, p: *const Projection, computer: api.ComputerId, guest_port: u16) error{OutOfMemory}![]const api.MutationCall {
     var out: std.ArrayList(api.MutationCall) = .empty;
     for ([_]api.PortKind{ .forward, .preview }) |kind| {
-        const port = if (kind == .preview) 0 else guest_port;
+        const is_preview = switch (kind) {
+            .preview => true,
+            .forward, .oneshot_callback => false,
+        };
+        const port = if (is_preview) 0 else guest_port;
         for (p.ports.constSlice()) |*row| {
-            if (row.computer == computer and row.kind == kind and (kind == .preview or row.guest_port == port)) break;
+            if (row.computer == computer and row.kind == kind and (is_preview or row.guest_port == port)) break;
         } else try out.append(arena, .{ .ports = .{ .open = .{ .computer = computer, .guest_port = port, .kind = kind } } });
     }
     return out.items;

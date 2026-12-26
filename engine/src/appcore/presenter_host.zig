@@ -285,7 +285,10 @@ pub const Host = struct {
     }
 
     pub fn isLive(h: *const Host) bool {
-        return h.phase == .live;
+        return switch (h.phase) {
+            .live => true,
+            .disconnected, .connecting, .resyncing => false,
+        };
     }
 
     /// Whether what a person asks for now is carried out: the engine is there, and goes on being followed.
@@ -295,9 +298,18 @@ pub const Host = struct {
 
     /// Whether a computer is being made from the Linux image, or was asked for.
     pub fn isSettingUp(h: *const Host) bool {
-        for (h.actions.under_way.items) |a| if (a.call == .computers and a.call.computers == .setup) return true;
+        for (h.actions.under_way.items) |a| switch (api.tagOf(api.MutationCall, &a.call)) {
+            .computers => switch (api.tagOf(@FieldType(api.MutationCall, "computers"), api.constCaseOf(api.MutationCall, "computers", &a.call))) {
+                .setup => return true,
+                .import, .start, .stop, .pause, .@"resume", .drop => {},
+            },
+            .network, .secrets, .checkpoints, .links, .ports, .extensions => {},
+        };
         const p = h.state() orelse return false;
-        for (p.computers.constSlice()) |*c| if (c.state == .setting_up and c.parent_computer == null) return true;
+        for (p.computers.constSlice()) |*c| switch (c.state) {
+            .setting_up => if (c.parent_computer == null) return true,
+            .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
+        };
         return false;
     }
 
@@ -337,7 +349,7 @@ pub const Host = struct {
             const is_stopping = h.is_stopping;
             h.p.mu.unlock();
             if (is_stopping) break;
-            if (wait_ms > 0) h.kick.wait(if (h.phase == .live) to.vtable.waitFd(to.ctx) else null, wait_ms);
+            if (wait_ms > 0) h.kick.wait(if (h.isLive()) to.vtable.waitFd(to.ctx) else null, wait_ms);
         }
         to.vtable.disconnect(to.ctx);
         h.enter(.disconnected, .none, @backingInt(Code.handle_closed));
@@ -362,10 +374,10 @@ pub const Host = struct {
 
     fn tryStep(h: *Host) Failure!u31 {
         const now = try h.p.options.clock.now();
-        if (h.phase != .live) return h.connect(now);
+        if (!h.isLive()) return h.connect(now);
         try h.applyView();
         try h.follow(now);
-        if (h.phase != .live) return 0;
+        if (!h.isLive()) return 0;
         if (try h.carryOut(now)) return 0;
         for (0..lanes.all.len) |_| {
             const lane = lanes.all[h.lane];
@@ -411,7 +423,10 @@ pub const Host = struct {
         h.phase = phase;
         h.reason = reason;
         h.code = code;
-        if (phase != .live) h.refuseUnsent();
+        switch (phase) {
+            .live => {},
+            .disconnected, .connecting, .resyncing => h.refuseUnsent(),
+        }
         h.p.bump(.fleet);
     }
 
@@ -422,7 +437,10 @@ pub const Host = struct {
         var i: usize = 0;
         while (i < h.actions.under_way.items.len) {
             const a = h.actions.under_way.items[i];
-            if (a.phase == .sending) h.finish(a, .{ .refused = @backingInt(Code.handle_closed) }) else i += 1;
+            switch (a.phase) {
+                .sending => h.finish(a, .{ .refused = @backingInt(Code.handle_closed) }),
+                .accepted, .unknown_outcome => i += 1,
+            }
         }
     }
 
@@ -487,11 +505,18 @@ pub const Host = struct {
     fn follow(h: *Host, now: Now) Failure!void {
         const to = h.engine.?;
         const update = to.vtable.poll(to.ctx) catch |err| return h.lose(err, now.ms);
-        if (update != .none) {
-            if (to.vtable.view(to.ctx).history != to.vtable.history(to.ctx)) return h.replace(.history_changed, now);
-            if (raw(to.vtable.view(to.ctx).seq) < raw(h.shown.?.seq)) return;
-            // The engine may have started again meanwhile, its connection for calls gone with it.
-            try if (update == .events) h.commitEvents() else h.commitWhole(false);
+        switch (update) {
+            .none => {},
+            .events, .resynced => {
+                if (to.vtable.view(to.ctx).history != to.vtable.history(to.ctx)) return h.replace(.history_changed, now);
+                if (raw(to.vtable.view(to.ctx).seq) < raw(h.shown.?.seq)) return;
+                // The engine may have started again meanwhile, its connection for calls gone with it.
+                switch (update) {
+                    .events => try h.commitEvents(),
+                    .resynced => try h.commitWhole(false),
+                    .none => unreachable,
+                }
+            },
         }
         h.looked_ns = now.ns;
     }
@@ -572,10 +597,13 @@ pub const Host = struct {
     /// Reads into `out` what the engine of this Mac left of each import `records` tell of. Without the lock.
     fn readNotes(h: *Host, records: []const api.EventRecord, from: u64, out: *std.ArrayList(Notes)) error{OutOfMemory}!void {
         const data = h.config.data_dir orelse return;
-        for (records) |*record| if (raw(record.seq) > from and record.event == .files_imported) {
-            const line = &record.event.files_imported;
-            try out.ensureUnusedCapacity(h.p.gpa, 1);
-            out.appendAssumeCapacity(.{ .op = raw(line.op), .of = try io.import_notes.read(h.p.gpa, data, line) });
+        for (records) |*record| if (raw(record.seq) > from) switch (api.tagOf(api.Event, &record.event)) {
+            .files_imported => {
+                const line = api.constCaseOf(api.Event, "files_imported", &record.event);
+                try out.ensureUnusedCapacity(h.p.gpa, 1);
+                out.appendAssumeCapacity(.{ .op = raw(line.op), .of = try io.import_notes.read(h.p.gpa, data, line) });
+            },
+            else => {},
         };
     }
 
@@ -595,11 +623,14 @@ pub const Host = struct {
             if (of.found_existing) gpa.free(of.value_ptr.*);
             of.value_ptr.* = name;
         }
-        for (h.imports.items) |*i| if (i.state == .copying) {
-            // Its end was in events not handed over one by one.
-            for (p.operations.constSlice()) |*op| {
-                if (raw(op.id) == i.op) break;
-            } else i.state = .unseen;
+        for (h.imports.items) |*i| switch (i.state) {
+            .copying => {
+                // Its end was in events not handed over one by one.
+                for (p.operations.constSlice()) |*op| {
+                    if (raw(op.id) == i.op) break;
+                } else i.state = .unseen;
+            },
+            .ended, .unseen => {},
         };
         h.prune();
         for ([_]presenter.Topic{ .projection, .actions, .fleet }) |topic| h.p.bump(topic);
@@ -708,7 +739,10 @@ pub const Host = struct {
             .rule_removed => |*e| h.staleReach(raw(e.computer)),
             // No operation ends with it, and nothing else reads the record of a computer that does not run:
             // its last lines are in it by now.
-            .computer_state => |e| if (e.state == .stopped or e.state == .paused) h.staleRecord(raw(e.computer)),
+            .computer_state => |e| switch (e.state) {
+                .stopped, .paused => h.staleRecord(raw(e.computer)),
+                .setting_up, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+            },
             .port_granted, .port_revoked => |e| h.staleRecord(raw(e.computer)),
             .secret_added, .secret_deleted => {
                 h.staleRecord(0);
@@ -718,8 +752,11 @@ pub const Host = struct {
             .computer_dropped => h.staleRecord(0),
             .extension_row => |*e| h.staleExtensions(raw(e.computer)),
             .extension_row_removed => |*e| h.staleExtensions(raw(e.computer)),
-            .operation_started => |*e| if (e.kind == .import_files) if (e.computer) |c| {
-                try h.noteImport(.{ .computer = raw(c), .op = raw(e.op), .state = .copying });
+            .operation_started => |*e| switch (e.kind) {
+                .import_files => if (e.computer) |c| {
+                    try h.noteImport(.{ .computer = raw(c), .op = raw(e.op), .state = .copying });
+                },
+                else => {},
             },
             .files_imported => |*e| {
                 const ended = try h.p.gpa.create(api.FilesImported);
@@ -737,7 +774,13 @@ pub const Host = struct {
                         const kind = for (h.spare.?.operations.constSlice()) |*op| {
                             if (op.id == e.op) break op.kind;
                         } else for (records) |*other| {
-                            if (other.event == .operation_started and other.event.operation_started.op == e.op) break other.event.operation_started.kind;
+                            switch (api.tagOf(api.Event, &other.event)) {
+                                .operation_started => {
+                                    const started = api.constCaseOf(api.Event, "operation_started", &other.event);
+                                    if (started.op == e.op) break started.kind;
+                                },
+                                else => {},
+                            }
                         } else null;
                         try h.failed.append(h.p.gpa, .{ .op = raw(e.op), .kind = kind, .computer = if (e.computer) |c| raw(c) else null, .code = @backingInt(code), .is_waited_for = waiting != null });
                         if (waiting) |a| h.finish(a, .{ .failed = code });
@@ -762,11 +805,14 @@ pub const Host = struct {
 
     /// Puts away an import of `computer` that ended. With the lock held.
     pub fn dismissImport(h: *Host, computer: u64) void {
-        for (h.imports.items, 0..) |*i, at| if (i.computer == computer and i.state != .copying) {
-            i.deinit(h.p.gpa);
-            _ = h.imports.orderedRemove(at);
-            h.p.bump(.actions);
-            return;
+        for (h.imports.items, 0..) |*i, at| if (i.computer == computer) switch (i.state) {
+            .copying => {},
+            .ended, .unseen => {
+                i.deinit(h.p.gpa);
+                _ = h.imports.orderedRemove(at);
+                h.p.bump(.actions);
+                return;
+            },
         };
     }
 
@@ -879,14 +925,20 @@ pub const Host = struct {
             const of: ask.OfComputer = .{ .computer = @fromBackingInt(id) };
             try h.wantOne(&.{ .checkpoints = of });
             try h.wantOne(&.{ .ssh_info = of });
-            if (view.lens == .network) try h.wantOne(&.{ .hosts = of });
+            switch (view.lens) {
+                .network => try h.wantOne(&.{ .hosts = of }),
+                .traffic => try h.wantOne(&.panels),
+                .record, .diff => {},
+            }
             if (view.scope) |s| {
                 const to: api.CheckpointId = @fromBackingInt(s.to);
                 const from: ?api.CheckpointId = if (s.from > 0) @fromBackingInt(s.from) else null;
                 try h.wantOne(&.{ .receipt = .{ .computer = of.computer, .from = from, .to = to } });
-                if (view.lens == .diff and from != null) try h.wantOne(&.{ .diff = .{ .computer = of.computer, .from = from.?, .to = to } });
+                switch (view.lens) {
+                    .diff => if (from != null) try h.wantOne(&.{ .diff = .{ .computer = of.computer, .from = from.?, .to = to } }),
+                    .record, .network, .traffic => {},
+                }
             }
-            if (view.lens == .traffic) try h.wantOne(&.panels);
             for (view.visible_panels) |*panel| try h.wantOne(&.{ .panel = .{ .computer = of.computer, .extension = panel.extension, .panel = panel.panel } });
         };
         for (view.docks) |*dock| if (dock.computer() == null or h.row(dock.computer().?) != null) try h.wantOne(dock);

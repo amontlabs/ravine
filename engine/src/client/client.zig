@@ -504,17 +504,18 @@ pub const ReadClient = struct {
         return if (once_only and sent) error.OutcomeUnknown else error.EngineUnreachable;
     }
 
-    fn readWith(self: *ReadClient, writes_files: bool, encoder: anytype) Error!BorrowedAnswer {
+    fn readWith(self: *ReadClient, writes_files: bool, allows_preview_key: bool, encoder: anytype) Error!BorrowedAnswer {
         const Op = struct {
             enc: @TypeOf(encoder),
+            allows_preview_key: bool,
             fn run(op: @This(), rc: *ReadClient, sent: *bool) Error!BorrowedAnswer {
                 const body = op.enc.encode(rc.pinned, rc.conn.buf[api.header_size..]) catch |err| switch (err) {
                     error.NoSpace => return error.ProtocolViolation,
                 };
-                return readBodyOn(rc.gpa, &rc.conn, &rc.reply, body.len, sent);
+                return readBodyOn(rc.gpa, &rc.conn, &rc.reply, body.len, sent, op.allows_preview_key);
             }
         };
-        return self.retryPinned(BorrowedAnswer, writes_files, Op{ .enc = encoder });
+        return self.retryPinned(BorrowedAnswer, writes_files, Op{ .enc = encoder, .allows_preview_key = allows_preview_key });
     }
 
     fn expectReplyBorrowed(self: *ReadClient, ans: BorrowedAnswer) Error!*api.ReadReply {
@@ -547,7 +548,7 @@ pub const ReadClient = struct {
                 return api.encodeRead(history_id, e.call, out);
             }
         };
-        return self.readWith(writesFiles(c), Enc{ .call = c });
+        return self.readWith(writesFiles(c), isPreviewKeyRead(c), Enc{ .call = c });
     }
 
     /// Carries out a typed read action without materializing a 64 KiB `api.ReadCall`, borrowing
@@ -565,7 +566,7 @@ pub const ReadClient = struct {
                 return api.encodeReadAction(history_id, group, action, e.p, out);
             }
         };
-        return self.readWith(writesFilesAction(group, action, payload), Enc{ .p = payload });
+        return self.readWith(writesFilesAction(group, action, payload), comptime isPreviewKeyAction(group, action), Enc{ .p = payload });
     }
 
     /// Carries out a typed read action and returns its borrowed single reply.
@@ -590,7 +591,7 @@ pub const ReadClient = struct {
                 };
             }
         };
-        return self.expectReplyBorrowed(try self.readWith(true, Enc{ .bytes = manifest }));
+        return self.expectReplyBorrowed(try self.readWith(true, false, Enc{ .bytes = manifest }));
     }
 
     /// Carries out a typed read action, returning an owned `Answer`.
@@ -927,8 +928,10 @@ pub const Client = struct {
         errdefer conn.close();
         var attempt: u32 = 0;
         // The frame bytes in the connection's buffer hold the call (maybe a secret's value): wipe
-        // the exact bytes written however sending ends.
+        // the exact bytes written however sending ends. On any error wipe the whole buffer too so
+        // an unexpected or truncated reply holding a preview key cannot linger in `conn.buf`.
         defer std.crypto.secureZero(u8, conn.buf[api.header_size..][0..body.len]);
+        errdefer std.crypto.secureZero(u8, conn.buf);
         self.last_sends = 0;
         while (attempt <= self.reads.opts.retries) : (attempt += 1) {
             if (conn.fd < 0) self.reads.reconnect() catch |err| switch (err) {
@@ -960,10 +963,13 @@ pub const Client = struct {
             switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
                 .message => |msg| switch (msg.header.kind) {
                     .reply => {
+                        defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
+                        if (holdsPreviewKey(msg.body)) return error.ProtocolViolation;
                         // The number 0 is a refusal made before the core: the number is not
                         // taken, and the next call uses it.
                         if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
                         const r = try self.reads.ensureReply();
+                        errdefer std.crypto.secureZero(u8, std.mem.asBytes(r));
                         try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                         const reply = switch (api.tagOf(api.ReplyBody, r)) {
                             .call => api.caseOf(api.ReplyBody, "call", r),
@@ -1066,7 +1072,10 @@ pub const Answer = union(enum) {
 
     pub fn deinit(self: Answer, gpa: std.mem.Allocator) void {
         switch (self) {
-            .reply => |r| gpa.destroy(r),
+            .reply => |r| {
+                wipeReadReplyPreviewKey(r);
+                gpa.destroy(r);
+            },
             .bytes => |b| gpa.free(b),
         }
     }
@@ -1327,7 +1336,40 @@ fn holdsPreviewKey(body: []const u8) bool {
         .call, .stop_engine => return false,
     }
     const read = std.enums.fromInt(std.meta.Tag(api.ReadReply), r.int(u8) catch return false) orelse return false;
-    return std.meta.eql(read, .ports_preview_key);
+    return switch (read) {
+        .ports_preview_key => true,
+        .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+    };
+}
+
+fn wipeReadReplyPreviewKey(rr: *api.ReadReply) void {
+    switch (api.tagOf(api.ReadReply, rr)) {
+        .ports_preview_key => std.crypto.secureZero(u8, std.mem.asBytes(api.caseOf(api.ReadReply, "ports_preview_key", rr))),
+        .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
+    }
+}
+
+fn isPreviewKeyAction(
+    comptime group: std.meta.Tag(api.ReadCall),
+    comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+) bool {
+    return switch (group) {
+        .ports => switch (action) {
+            .preview_key => true,
+            .list => false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .record, .receipts, .extensions, .panels => false,
+    };
+}
+
+fn isPreviewKeyRead(c: *const api.ReadCall) bool {
+    return switch (api.tagOf(api.ReadCall, c)) {
+        .ports => switch (api.tagOf(api.PortsRead, api.constCaseOf(api.ReadCall, "ports", c))) {
+            .preview_key => true,
+            .list => false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .record, .receipts, .extensions, .panels => false,
+    };
 }
 
 fn appendChunk(
@@ -1367,6 +1409,7 @@ fn readBodyOn(
     reply_slot: *?*api.ReplyBody,
     body_len: usize,
     sent: ?*bool,
+    allows_preview_key: bool,
 ) Error!BorrowedAnswer {
     socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .read, 0, 0, &conn.nonce, body_len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
@@ -1383,7 +1426,9 @@ fn readBodyOn(
         switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .reply => {
-                    defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
+                    const has_key = holdsPreviewKey(msg.body);
+                    defer if (has_key) std.crypto.secureZero(u8, msg.body);
+                    if (has_key and !allows_preview_key) return error.ProtocolViolation;
                     if (try decodeReplyChunkSlice(msg.body)) |rc| {
                         if (try appendChunk(gpa, &out, &stream, &expected, &index, rc.stream, rc.chunk)) |done| {
                             return .{ .bytes = done };
@@ -1392,11 +1437,18 @@ fn readBodyOn(
                     }
                     if (index != 0) return error.ProtocolViolation;
                     const r = try ensureReplySlot(gpa, reply_slot);
+                    errdefer std.crypto.secureZero(u8, std.mem.asBytes(r));
                     try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                     const rr = switch (api.tagOf(api.ReplyBody, r)) {
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
                     };
+                    if (!allows_preview_key) {
+                        switch (api.tagOf(api.ReadReply, rr)) {
+                            .ports_preview_key => return error.ProtocolViolation,
+                            .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
+                        }
+                    }
                     out.deinit(gpa);
                     return .{ .reply = rr };
                 },
@@ -1433,11 +1485,15 @@ fn stopEngineOn(
         error.SendFailed => return error.EngineUnreachable,
     };
     sent.* = true;
+    errdefer std.crypto.secureZero(u8, conn.buf);
     var count: u64 = 0;
     return switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
         .message => |msg| switch (msg.header.kind) {
             .reply => {
+                defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
+                if (holdsPreviewKey(msg.body)) return error.ProtocolViolation;
                 const r = try ensureReplySlot(gpa, reply_slot);
+                errdefer std.crypto.secureZero(u8, std.mem.asBytes(r));
                 try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                 return switch (api.tagOf(api.ReplyBody, r)) {
                     .stop_engine => api.caseOf(api.ReplyBody, "stop_engine", r).*,
@@ -1786,6 +1842,7 @@ pub const Follower = struct {
         self.applied.deinit(self.gpa);
         self.gpa.destroy(self.events);
         self.gpa.destroy(self.following);
+        std.crypto.secureZero(u8, self.conn.buf);
         self.gpa.destroy(self.conn.buf);
         self.gpa.destroy(self);
     }
@@ -1820,8 +1877,11 @@ pub const Follower = struct {
             error.NoSpace => return error.ProtocolViolation,
         };
         var tmp_reply: ?*api.ReplyBody = null;
-        defer if (tmp_reply) |r| self.gpa.destroy(r);
-        const got = try readBodyOn(self.gpa, &self.conn, &tmp_reply, body.len, null);
+        defer if (tmp_reply) |r| {
+            std.crypto.secureZero(u8, std.mem.asBytes(r));
+            self.gpa.destroy(r);
+        };
+        const got = try readBodyOn(self.gpa, &self.conn, &tmp_reply, body.len, null, false);
         const snap = switch (try snapshotFromBorrowed(self.gpa, self.conn.negotiated_version, got)) {
             .ok => |p| p,
             .refused => return error.ProtocolViolation,
@@ -1840,7 +1900,11 @@ pub const Follower = struct {
         var count: u64 = 0;
         switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
-                .reply => self.owes_answer = false,
+                .reply => {
+                    defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
+                    if (holdsPreviewKey(msg.body)) return error.ProtocolViolation;
+                    self.owes_answer = false;
+                },
                 .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
@@ -1934,6 +1998,8 @@ pub const Follower = struct {
                     },
                     // Whatever it says of itself, a refusal too, it is there.
                     .reply => {
+                        defer if (holdsPreviewKey(msg.body)) std.crypto.secureZero(u8, msg.body);
+                        if (holdsPreviewKey(msg.body)) return self.lost();
                         if (!self.owes_answer) return self.lost();
                         self.owes_answer = false;
                         self.heard();
@@ -3814,12 +3880,127 @@ test "the key of a preview is left in no byte of the connection's buffer, whethe
         var slot: ?*api.ReplyBody = null;
         defer if (slot) |r| testing.allocator.destroy(r);
         const asked = try api.encodeReadAction(@fromBackingInt(1), .ports, .preview_key, &.{ .port = @fromBackingInt(3) }, buf[api.header_size..]);
-        const got = readBodyOn(testing.allocator, &conn, &slot, asked.len, null);
+        const got = readBodyOn(testing.allocator, &conn, &slot, asked.len, null, true);
         if (sent == .whole) {
             const answer = try got;
             try testing.expectEqualStrings(key, answer.reply.ports_preview_key.key.slice());
         } else try testing.expect(std.meta.isError(got));
         try testing.expect(std.mem.indexOf(u8, buf, key[0..8]) == null);
         try testing.expect(std.mem.indexOf(u8, buf, key[key.len - 8 ..]) == null);
+    }
+}
+
+test "rogue ports_preview_key replies are rejected and wiped across readBodyOn, sendReply, stopEngineOn, and Follower.resync" {
+    const gpa = testing.allocator;
+    const key = "ROGUE-PREVIEW-CANARY-9912-" ++ @as([38]u8, @splat('q'));
+    const frame = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(frame);
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    reply.* = .{ .read = .{ .ports_preview_key = .{ .key = try .init(key) } } };
+    const body = try api.encodeToBuffer(api.ReplyBody, reply, frame[api.header_size..]);
+    const raw_reply = socket.encodeRawVersioned(frame, api.version, .reply, 0, 1, &socket.no_nonce, body.len);
+
+    // 1. Unexpected ports_preview_key on non-preview_key read (record.query / engine.status) via readBodyOn:
+    // must NOT leave canary in conn.buf OR reply_slot.*.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer for (ends) |fd| sys.close(fd);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const buf = try gpa.create(socket.FrameBuf);
+        defer gpa.destroy(buf);
+        @memset(buf, 0);
+        var conn: Conn = .{ .fd = ends[0], .buf = buf };
+        var slot: ?*api.ReplyBody = null;
+        defer if (slot) |r| {
+            std.crypto.secureZero(u8, std.mem.asBytes(r));
+            gpa.destroy(r);
+        };
+        const asked = try api.encodeReadAction(@fromBackingInt(1), .engine, .status, &{}, buf[api.header_size..]);
+        const got = readBodyOn(gpa, &conn, &slot, asked.len, null, false);
+        try testing.expectError(error.ProtocolViolation, got);
+        try testing.expect(std.mem.indexOf(u8, buf, key[0..16]) == null);
+        if (slot) |r| try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(r), key[0..16]) == null);
+    }
+
+    // 2. Unexpected ports_preview_key on stopEngineOn: must wipe BOTH conn.buf and reply_slot.*.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer for (ends) |fd| sys.close(fd);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const buf = try gpa.create(socket.FrameBuf);
+        defer gpa.destroy(buf);
+        @memset(buf, 0);
+        var conn: Conn = .{ .fd = ends[0], .buf = buf };
+        var slot: ?*api.ReplyBody = null;
+        defer if (slot) |r| {
+            std.crypto.secureZero(u8, std.mem.asBytes(r));
+            gpa.destroy(r);
+        };
+        var sent = false;
+        try testing.expectError(error.ProtocolViolation, stopEngineOn(gpa, &conn, &slot, @fromBackingInt(1), false, true, &sent));
+        try testing.expect(std.mem.indexOf(u8, buf, key[0..16]) == null);
+        if (slot) |r| try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(r), key[0..16]) == null);
+    }
+
+    // 3. Unexpected ports_preview_key on Client.sendReply: must wipe BOTH conn.buf and reply_slot.*.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const c = try Client.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer c.close();
+        c.reads.conn.fd = ends[0];
+        c.session = @fromBackingInt(1);
+        c.reads.pinned = @fromBackingInt(1);
+        const call_req: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
+        const req_body = try c.encodeRequest(&call_req);
+        try testing.expectError(error.ProtocolViolation, c.sendReply(req_body, 1));
+        try testing.expect(std.mem.indexOf(u8, c.reads.conn.buf, key[0..16]) == null);
+        if (c.reads.reply) |r| try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(r), key[0..16]) == null);
+    }
+
+    // 4. Unexpected ports_preview_key during Follower.resync: freed tmp_reply must be wiped BEFORE free.
+    {
+        const WipeWatch = struct {
+            inner: std.mem.Allocator,
+            needle: []const u8,
+            leaked_on_free: bool = false,
+
+            fn allocator(self: *@This()) std.mem.Allocator {
+                return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+            }
+            fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.inner.rawAlloc(len, alignment, ra);
+            }
+            fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.inner.rawResize(memory, alignment, new_len, ra);
+            }
+            fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.inner.rawRemap(memory, alignment, new_len, ra);
+            }
+            fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (std.mem.indexOf(u8, memory, self.needle) != null) self.leaked_on_free = true;
+                self.inner.rawFree(memory, alignment, ra);
+            }
+        };
+        var watch: WipeWatch = .{ .inner = gpa, .needle = key[0..16] };
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const f = try Follower.createAt(watch.allocator(), .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer f.close();
+        f.conn.fd = ends[0];
+        try testing.expectError(error.ProtocolViolation, f.resync());
+        try testing.expect(!watch.leaked_on_free);
+        try testing.expect(std.mem.indexOf(u8, f.conn.buf, key[0..16]) == null);
     }
 }

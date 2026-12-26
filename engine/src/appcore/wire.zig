@@ -65,7 +65,10 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
         return;
     }
     switch (@typeInfo(T)) {
-        .void => if (v != .null) return error.Damaged,
+        .void => switch (v) {
+            .null => {},
+            .bool, .integer, .float, .number_string, .string, .array, .object => return error.Damaged,
+        },
         .bool => out.* = switch (v) {
             .bool => |b| b,
             .null, .integer, .float, .number_string, .string, .array, .object => return error.Damaged,
@@ -75,12 +78,13 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
             .nonexhaustive => @fromBackingInt(try json.intOf(e.tag_type, v)),
             .exhaustive => std.meta.stringToEnum(T, try textOf(v)) orelse return error.Damaged,
         },
-        .optional => |o| if (v == .null) {
-            out.* = null;
-        } else {
-            var inner: o.child = undefined;
-            try into(o.child, &inner, arena, v, fields);
-            out.* = inner;
+        .optional => |o| switch (v) {
+            .null => out.* = null,
+            .bool, .integer, .float, .number_string, .string, .array, .object => {
+                var inner: o.child = undefined;
+                try into(o.child, &inner, arena, v, fields);
+                out.* = inner;
+            },
         },
         .array => |a| {
             comptime std.debug.assert(a.child == u8);
@@ -101,19 +105,31 @@ fn into(comptime T: type, out: *T, arena: std.mem.Allocator, v: Value, fields: F
                 if (o.get(name)) |field| {
                     found += 1;
                     try into(F, &@field(out.*, name), arena, field, fields);
-                } else @field(out.*, name) = s.field_attrs[i].defaultValue(F) orelse if (@typeInfo(F) == .optional) null else if (F == api.SecretValue) .{} else return error.Damaged;
+                } else @field(out.*, name) = s.field_attrs[i].defaultValue(F) orelse switch (@typeInfo(F)) {
+                    .optional => null,
+                    else => if (F == api.SecretValue) .{} else return error.Damaged,
+                };
             }
-            if (fields == .strict and found != o.count()) return error.Damaged;
+            switch (fields) {
+                .strict => if (found != o.count()) return error.Damaged,
+                .loose => {},
+            }
         },
         .@"union" => |u| {
             const o = try line_places.objectOf(v);
             const tag = std.meta.stringToEnum(u.tag_type.?, try json.reqStr(o, "kind")) orelse return error.Damaged;
-            if (fields == .strict and o.count() != 1 + @as(usize, @intFromBool(o.contains("data")))) return error.Damaged;
+            switch (fields) {
+                .strict => if (o.count() != 1 + @as(usize, @intFromBool(o.contains("data")))) return error.Damaged,
+                .loose => {},
+            }
             switch (tag) {
                 inline else => |t| {
                     const F = @FieldType(T, @tagName(t));
                     if (F == void) {
-                        if (fields == .strict and o.contains("data")) return error.Damaged;
+                        switch (fields) {
+                            .strict => if (o.contains("data")) return error.Damaged,
+                            .loose => {},
+                        }
                         out.* = @unionInit(T, @tagName(t), {});
                         return;
                     }
@@ -141,11 +157,17 @@ fn textOf(v: Value) error{Damaged}![]const u8 {
 }
 
 fn isText(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "text_kind");
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "text_kind"),
+        else => false,
+    };
 }
 
 fn isList(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "Item");
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "Item"),
+        else => false,
+    };
 }
 
 const testing = std.testing;

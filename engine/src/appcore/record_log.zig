@@ -19,6 +19,9 @@ pub const bytes_max = 64 * 1024 * 1024;
 /// One part in so many of each is the reports' own. Past it the oldest report goes before any fact does: a
 /// kernel reports more of one boot than a host holds, and what Ravine saw itself must not make room for it.
 const report_share = 4;
+/// At most one part in so many of `bytes_limit` is kept for evicted telling lines (`let_go`), so a flood of
+/// `tells` lines (`checkpoint_moment` etc.) can neither grow heap unboundedly nor starve live `entries`.
+const let_go_share = 4;
 
 /// Where a line stands in its record: at its own number, or, for one that names none, after the line it
 /// follows, in the order read. The recorder numbers lines from 1, so 0 is the start of the record.
@@ -27,8 +30,11 @@ pub const Position = struct {
     sub: u64 = 0,
 
     pub fn order(a: Position, b: Position) std.math.Order {
-        const by_seq = std.math.order(a.seq, b.seq);
-        return if (by_seq == .eq) std.math.order(a.sub, b.sub) else by_seq;
+        return switch (std.math.order(a.seq, b.seq)) {
+            .eq => std.math.order(a.sub, b.sub),
+            .lt => .lt,
+            .gt => .gt,
+        };
     }
 };
 
@@ -72,7 +78,10 @@ pub const Entry = struct {
 
     /// Whether a program said it. One that cannot be read may be a fact, and is held as one.
     fn isReport(e: *const Entry) bool {
-        return if (e.line) |*l| l.row.query == .report else false;
+        return if (e.line) |*l| switch (l.row.query) {
+            .report => true,
+            .model_call, .tool_call, .file_change, .host_reached, .gap, .control => false,
+        } else false;
     }
 
     fn isVisibleReport(e: *const Entry) bool {
@@ -104,14 +113,20 @@ pub const Entries = struct {
     pub fn from(e: *const Entries, at: Position) usize {
         return std.sort.partitionPoint(Entry, e.list.items, at, struct {
             fn isBefore(place: Position, entry: Entry) bool {
-                return entry.at.order(place) == .lt;
+                return switch (entry.at.order(place)) {
+                    .lt => true,
+                    .eq, .gt => false,
+                };
             }
         }.isBefore);
     }
 
     pub fn holds(e: *const Entries, at: Position) bool {
         const i = e.from(at);
-        return i < e.list.items.len and e.list.items[i].at.order(at) == .eq;
+        return i < e.list.items.len and switch (e.list.items[i].at.order(at)) {
+            .eq => true,
+            .lt, .gt => false,
+        };
     }
 
     pub fn last(e: *const Entries) ?*const Entry {
@@ -140,7 +155,10 @@ pub const Entries = struct {
     pub fn put(e: *Entries, gpa: std.mem.Allocator, entry: Entry) bool {
         e.countIn(&entry);
         const i = e.from(entry.at);
-        if (i == e.list.items.len or e.list.items[i].at.order(entry.at) != .eq) {
+        if (i == e.list.items.len or switch (e.list.items[i].at.order(entry.at)) {
+            .eq => false,
+            .lt, .gt => true,
+        }) {
             e.list.insertAssumeCapacity(i, entry);
             return true;
         }
@@ -179,7 +197,14 @@ pub const RecordLog = struct {
     /// came from. A gap, and a log written back, say nothing of another line, and a computer can make any
     /// number of them.
     let_go: std.ArrayList([]const u8) = .empty,
+    /// Bytes held in `let_go`, counted together with `entries.bytes` against `bytes_limit`.
+    let_go_bytes: usize = 0,
+    bytes_limit: usize = bytes_max,
     origin_let_go: ?record_rows.Origin = null,
+
+    pub fn totalBytes(log: *const RecordLog) usize {
+        return log.entries.bytes + log.let_go_bytes;
+    }
 
     pub fn deinit(log: *RecordLog, gpa: std.mem.Allocator) void {
         log.entries.deinit(gpa);
@@ -197,7 +222,10 @@ pub const RecordLog = struct {
     pub fn end(log: *const RecordLog) ?Position {
         const held = if (log.entries.last()) |e| e.at else null;
         const read: Position = .{ .seq = log.last_seq orelse return held };
-        return if (held) |at| (if (at.order(read) == .gt) at else read) else read;
+        return if (held) |at| switch (at.order(read)) {
+            .gt => at,
+            .lt, .eq => read,
+        } else read;
     }
 
     /// Whether lines let go of may lie after line `after`, up to line `through`.
@@ -223,7 +251,13 @@ pub const RecordLog = struct {
         const x = a.entries.list.items;
         const y = b.entries.list.items;
         if (x.len != y.len or !std.meta.eql(a.leftOut(), b.leftOut()) or !std.meta.eql(a.origin(), b.origin())) return false;
-        for (x, y) |*e, *f| if (e.at.order(f.at) != .eq or !std.mem.eql(u8, e.raw(), f.raw())) return false;
+        for (x, y) |*e, *f| {
+            const same_pos = switch (e.at.order(f.at)) {
+                .eq => true,
+                .lt, .gt => false,
+            };
+            if (!same_pos or !std.mem.eql(u8, e.raw(), f.raw())) return false;
+        }
         return true;
     }
 
@@ -255,7 +289,10 @@ pub const RecordLog = struct {
     /// be passed until `settle`.
     pub fn put(log: *RecordLog, gpa: std.mem.Allocator, entry: Entry) bool {
         const held = log.entries.list.items.len;
-        const is_last = if (log.entries.last()) |l| entry.at.order(l.at) == .gt else true;
+        const is_last = if (log.entries.last()) |l| switch (entry.at.order(l.at)) {
+            .gt => true,
+            .lt, .eq => false,
+        } else true;
         if (is_last) if (entry.line) |*l| {
             const before = log.readBefore(held);
             if (before > 0 and log.entries.list.items[before - 1].line.?.row.time_ns > l.row.time_ns) log.timestamps_monotonic = false;
@@ -302,17 +339,29 @@ pub const RecordLog = struct {
         // A line let go of on the way that stands among those held may be another now.
         var change: Change = if (more.leftOut()) |out| (if (was_end != null and out.first <= was_end.?.seq) .rewritten else .added) else .none;
         for (more.entries.list.items) |entry| if (log.put(gpa, entry)) {
-            const is_new = if (was_end) |at| entry.at.order(at) == .gt else true;
-            if (!is_new) change = .rewritten else if (change == .none) change = .added;
+            const is_new = if (was_end) |at| switch (entry.at.order(at)) {
+                .gt => true,
+                .lt, .eq => false,
+            } else true;
+            if (!is_new) change = .rewritten else switch (change) {
+                .none => change = .added,
+                .added, .rewritten => {},
+            }
         };
         more.entries.handOver();
-        if (change == .rewritten) {
-            // What was let go of before says nothing of the lines there now.
-            for (log.let_go.items) |raw| gpa.free(raw);
-            log.let_go.clearRetainingCapacity();
+        switch (change) {
+            .rewritten => {
+                // What was let go of before says nothing of the lines there now.
+                for (log.let_go.items) |raw| gpa.free(raw);
+                log.let_go.clearRetainingCapacity();
+                log.let_go_bytes = 0;
+            },
+            .none, .added => {},
         }
         log.let_go.appendSliceAssumeCapacity(more.let_go.items);
+        log.let_go_bytes += more.let_go_bytes;
         more.let_go.clearRetainingCapacity();
+        more.let_go_bytes = 0;
         if (more.facts_left_out) |s| log.facts_left_out = .around(log.facts_left_out, s);
         if (more.reports_left_out) |s| log.reports_left_out = .around(log.reports_left_out, s);
         if (log.origin() == null) log.origin_let_go = more.origin_let_go;
@@ -324,9 +373,13 @@ pub const RecordLog = struct {
     /// The oldest reports go, down to their share of the bound passed, then the oldest of the rest: what is
     /// held of each is always its newest, whichever way the lines came.
     fn leaveOut(log: *RecordLog, gpa: std.mem.Allocator) void {
+        const let_go_max = log.bytes_limit / let_go_share;
+        var let_go_head: usize = 0;
+        log.dropOldestLetGo(gpa, &let_go_head, let_go_max);
+        defer if (let_go_head > 0) log.let_go.replaceRangeAssumeCapacity(0, let_go_head, &.{});
         const items = log.entries.list.items;
         var count = items.len;
-        if (count <= lines_max and log.entries.bytes <= bytes_max) return;
+        if (count <= lines_max and log.entries.bytes + log.let_go_bytes <= log.bytes_limit) return;
         var reports: usize = 0;
         var report_bytes: usize = 0;
         for (items) |*e| if (e.isReport()) {
@@ -336,13 +389,14 @@ pub const RecordLog = struct {
         // The next of each to go: every one before it is gone.
         var next_report: usize = 0;
         var next_fact: usize = 0;
-        while (count > lines_max or log.entries.bytes > bytes_max) : (count -= 1) {
+        while (count > lines_max or log.entries.bytes + log.let_go_bytes > log.bytes_limit) : (count -= 1) {
             while (next_report < items.len and !items[next_report].isReport()) next_report += 1;
             while (next_fact < items.len and items[next_fact].isReport()) next_fact += 1;
-            const past_share = if (log.entries.bytes > bytes_max) report_bytes > bytes_max / report_share else reports > lines_max / report_share;
+            const past_share = if (log.entries.bytes + log.let_go_bytes > log.bytes_limit) report_bytes > log.bytes_limit / report_share else reports > lines_max / report_share;
             const is_report = next_report < items.len and (past_share or next_fact == items.len);
             const next = if (is_report) &next_report else &next_fact;
-            log.letGo(gpa, next.*);
+            log.letGo(gpa, next.*, let_go_max);
+            log.dropOldestLetGo(gpa, &let_go_head, let_go_max);
             if (is_report) {
                 reports -= 1;
                 report_bytes -= items[next.*].raw_len;
@@ -358,8 +412,16 @@ pub const RecordLog = struct {
         log.entries.list.replaceRangeAssumeCapacity(kept, reach - kept, &.{});
     }
 
+    fn dropOldestLetGo(log: *RecordLog, gpa: std.mem.Allocator, head: *usize, let_go_max: usize) void {
+        while (head.* < log.let_go.items.len and (log.let_go_bytes > let_go_max or log.let_go.items.len - head.* > lines_max)) : (head.* += 1) {
+            const old = log.let_go.items[head.*];
+            log.let_go_bytes -= old.len;
+            gpa.free(old);
+        }
+    }
+
     /// Lets go of the line at index `i`, which stays in the list, its text no more.
-    fn letGo(log: *RecordLog, gpa: std.mem.Allocator, i: usize) void {
+    fn letGo(log: *RecordLog, gpa: std.mem.Allocator, i: usize, let_go_max: usize) void {
         const items = log.entries.list.items;
         const e = &items[i];
         log.entries.countOut(e);
@@ -378,10 +440,15 @@ pub const RecordLog = struct {
             } else std.math.maxInt(i64);
             log.facts_left_out = .around(log.facts_left_out, .{ .first = seq, .last = seq, .from_ns = @min(from, to), .to_ns = @max(from, to) });
         }
-        if (e.tells() and e.line.?.row.shown != .gap and e.line.?.row.written_back == null) {
+        const is_gap = if (e.line) |*l| switch (l.row.shown) {
+            .gap => true,
+            .fact, .report => false,
+        } else false;
+        if (e.tells() and !is_gap and e.line.?.row.written_back == null and e.text.len <= let_go_max) {
             // No line that tells names anything a particle does.
             std.debug.assert(e.name().len == 0);
             log.let_go.appendAssumeCapacity(e.text);
+            log.let_go_bytes += e.text.len;
         } else gpa.free(e.text);
     }
 
@@ -448,8 +515,15 @@ pub const RecordLog = struct {
             };
             while (next_gap < said.gaps.len and said.gaps[next_gap] < e.at.seq) next_gap += 1;
             if (next_gap < said.gaps.len and said.gaps[next_gap] == e.at.seq) try gaps.append(arena, e);
-            const is_change = l.row.query == .file_change;
-            if (!is_change and l.row.shown != .gap or !since.holds(e)) continue;
+            const is_change = switch (l.row.query) {
+                .file_change => true,
+                .model_call, .tool_call, .host_reached, .gap, .report, .control => false,
+            };
+            const is_gap = switch (l.row.shown) {
+                .gap => true,
+                .fact, .report => false,
+            };
+            if (!is_change and !is_gap or !since.holds(e)) continue;
             if (is_change) try changes.append(arena, e) else for (try receipts.parseLines(arena, e.raw())) |*gap| {
                 out.gap_count += @intFromBool(said.mayHide(gap));
             }

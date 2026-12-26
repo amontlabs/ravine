@@ -200,17 +200,17 @@ test "the aperture's window and its idle time end where they end, when a clock s
     try testing.expectEqual(1, start.count(.model));
     try testing.expectEqual(1, start.count(.file));
     try testing.expect(!start.counts.is_idle);
-    try testing.expectEqual(400 * second + 1, start.counts.next_change_ns);
+    try testing.expectEqual(401 * second, start.counts.next_change_ns);
 
     const after_model: Aperture = .of(&f, 400, 1);
     try testing.expectEqual(0, after_model.count(.model));
     try testing.expectEqual(1, after_model.count(.file));
     try after_model.expectSeqs(&.{ 3, 1 });
-    try testing.expectEqual(460 * second + 1, after_model.counts.next_change_ns);
+    try testing.expectEqual(461 * second, after_model.counts.next_change_ns);
     try testing.expect(!Aperture.of(&f, 460, 0).counts.is_idle);
     const after_idle: Aperture = .of(&f, 460, 1);
     try testing.expect(after_idle.counts.is_idle);
-    try testing.expectEqual(520 * second + 1, after_idle.counts.next_change_ns);
+    try testing.expectEqual(521 * second, after_idle.counts.next_change_ns);
     try testing.expectEqual(stratum.never, Aperture.of(&f, 640, 1).counts.next_change_ns);
 
     // A line in the window is found behind any number that a clock set back put out of it.
@@ -310,7 +310,7 @@ test "a record no line of which reads ages from when it was read first" {
     try testing.expectEqual(2, shown.count(.unreadable));
     try testing.expectEqualStrings("A line this app cannot read", shown.particles[0].summary[0..shown.particles[0].summary_len]);
     const deadline = 50 * second + stratum.window_ns + 1;
-    try testing.expectEqual(deadline, shown.counts.next_change_ns);
+    try testing.expectEqual(50 * second + stratum.window_ns + stratum.change_step_ns, shown.counts.next_change_ns);
     try expectFlags(&.{Flag.unreadable}, &columnsOf(&f.grain, 1, 50 * second, 50 * second));
     const aged: Aperture = .of(&f, 0, deadline);
     try testing.expectEqual(0, aged.count(.unreadable));
@@ -410,9 +410,12 @@ fn fill(log: *RecordLog, first: u64, last: u64) !void {
 
 fn expectReports(log: *const RecordLog, first: u64, last: u64) !void {
     var next = first;
-    for (log.entries.list.items) |*e| if (e.line.?.row.query == .report) {
-        try testing.expectEqual(next, e.at.seq);
-        next += 1;
+    for (log.entries.list.items) |*e| switch (e.line.?.row.query) {
+        .report => {
+            try testing.expectEqual(next, e.at.seq);
+            next += 1;
+        },
+        .model_call, .tool_call, .file_change, .host_reached, .gap, .control => {},
     };
     try testing.expectEqual(last + 1, next);
 }
@@ -945,7 +948,13 @@ test "opinions are read on from the last line held, and let go of when it is the
     var endless: opinion_log.Reading = try .begin(gpa, &.{}, .{});
     defer endless.deinit(gpa);
     var asks: usize = 0;
-    while (endless.ask()) |_| : (asks += 1) try endless.take(gpa, "x\n");
+    while (endless.ask()) |_| : (asks += 1) {
+        endless.take(gpa, "x\n") catch |err| {
+            try testing.expectEqual(error.ProtocolViolation, err);
+            break;
+        };
+    }
+    try testing.expectEqual(@as(?opinion_log.Reading.Ask, null), endless.ask());
     try testing.expect(asks < 200);
 
     // Its end is found to the line, however near it is asked for.
@@ -1505,4 +1514,178 @@ fn heldAndShown(allocator: std.mem.Allocator) !void {
 
 test "what is held and shown of a record, every allocation failed" {
     try testing.checkAllAllocationFailures(gpa, heldAndShown, .{});
+}
+
+test "opinion_log hostile find_end and read do not overflow u64" {
+    // 1. Always returning non-empty during find_end terminates with ProtocolViolation at maxInt(u64).
+    var r: opinion_log.Reading = try .begin(gpa, &.{}, .{});
+    defer r.deinit(gpa);
+    var probes: usize = 0;
+    var got_violation = false;
+    while (r.ask() != null and r.step == .find_end) : (probes += 1) {
+        if (probes > 200) return error.NeverEnds;
+        r.take(gpa, "x\n") catch |err| {
+            try testing.expectEqual(error.ProtocolViolation, err);
+            got_violation = true;
+            break;
+        };
+    }
+    try testing.expect(got_violation);
+    try testing.expectEqual(@as(?opinion_log.Reading.Ask, null), r.ask());
+
+    // 2. If find_end stops cleanly near maxInt(u64) and read receives full pages that would wrap u64,
+    // takeLines catches overflow cleanly with ProtocolViolation instead of panicking.
+    var r2: opinion_log.Reading = try .begin(gpa, &.{}, .{});
+    defer r2.deinit(gpa);
+    probes = 0;
+    while (r2.ask()) |ask| : (probes += 1) {
+        if (probes > 200) return error.NeverEnds;
+        if (r2.step != .find_end) break;
+        const reply: []const u8 = if (ask.after_line == std.math.maxInt(u64)) "" else "x\n";
+        try r2.take(gpa, reply);
+    }
+    var page: [4096 * 2]u8 = undefined;
+    for (0..4096) |i| {
+        page[2 * i] = 'x';
+        page[2 * i + 1] = '\n';
+    }
+    got_violation = false;
+    for (0..12) |_| {
+        if (r2.ask() == null) break;
+        r2.take(gpa, &page) catch |err| {
+            try testing.expectEqual(error.ProtocolViolation, err);
+            got_violation = true;
+            break;
+        };
+    }
+    try testing.expect(got_violation);
+    try testing.expectEqual(@as(?opinion_log.Reading.Ask, null), r2.ask());
+}
+
+test "opinion_log caps aggregate heap verdict string bytes" {
+    var state: std.heap.ArenaAllocator = .init(bulk);
+    defer state.deinit();
+    const arena = state.allocator();
+    var held: opinion_log.OpinionLog = .{};
+    defer held.deinit(bulk);
+    const pad = try arena.alloc(u8, 60 * 1024);
+    @memset(pad, 'z');
+    var page: std.ArrayList(u8) = .empty;
+    // 200 opinions * ~60 KiB = ~12 MiB of heap-allocated .other strings.
+    for (1..201) |n| {
+        const text = try std.fmt.allocPrint(
+            arena,
+            "{{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":{d},\"fact_line\":{d},\"fact_count\":3,\"fact_source\":\"disk_tap\",\"opinion\":\"{s}\"}}\n",
+            .{ n, n, pad },
+        );
+        try page.appendSlice(arena, text);
+    }
+    var r: opinion_log.Reading = try .begin(bulk, &held, .{ .page = 256, .first = 256, .end_within = 16 });
+    defer r.deinit(bulk);
+    // Drive directly past find_end into read.
+    try r.take(bulk, "");
+    try r.take(bulk, page.items);
+    _ = try held.settle(bulk, &r);
+    var total_bytes: usize = 0;
+    for (&held.opinions.values) |*of| {
+        for (of.items) |o| switch (o.verdict) {
+            .fact_unattributed, .report_unverified, .other => |s| total_bytes += s.len,
+            .fact_matched, .fact_unverified_touched, .report_matched, .report_mismatch => {},
+        };
+    }
+    try testing.expect(total_bytes <= 8 * 1024 * 1024);
+}
+
+test "record_log caps total bytes even under tells-only checkpoint_moment flood" {
+    var state: std.heap.ArenaAllocator = .init(bulk);
+    defer state.deinit();
+    const arena = state.allocator();
+    const pad: [32 * 1024]u8 = @splat('Z');
+    var f: Feed = .{ .computer = 1 };
+    defer f.deinit(bulk);
+    // Stream 2,200 telling checkpoint_moment lines (~70 MiB total > 64 MiB bytes_max).
+    var page: std.ArrayList(u8) = .empty;
+    defer page.deinit(bulk);
+    var seq: u64 = 1;
+    while (seq <= 2_200) : (seq += 1) {
+        const rest = try std.fmt.allocPrint(
+            arena,
+            ",\"control\":\"checkpoint_moment\",\"since\":1,\"count\":{{\"id\":1,\"n\":{d}}},\"pad\":\"{s}\"",
+            .{ seq, &pad },
+        );
+        try page.appendSlice(bulk, try lineFrom(arena, seq, @intCast(seq), "{\"outside\":\"disk_tap\"}", "fact", "control", rest));
+        if (seq % 100 == 0) {
+            var reading: Reading = .after(&f, 0);
+            defer reading.deinit(bulk);
+            try reading.take(bulk, page.items);
+            try f.settle(bulk, &reading);
+            page.clearRetainingCapacity();
+            _ = state.reset(.retain_capacity);
+        }
+    }
+    var let_go_bytes: usize = 0;
+    for (f.log.let_go.items) |raw| let_go_bytes += raw.len;
+    try testing.expectEqual(let_go_bytes, f.log.let_go_bytes);
+    try testing.expect(f.log.totalBytes() <= record_log.bytes_max);
+    try testing.expect(f.log.entries.list.items.len > 0);
+    try testing.expect(f.log.let_go.items.len > 0);
+
+    // Also verify strictly bounded total bytes under a tiny bytes_limit budget.
+    var tiny: RecordLog = .{ .bytes_limit = 4096 };
+    defer tiny.deinit(gpa);
+    var reader: record_rows.Reader = .{ .after = null };
+    for (1..120) |tseq| {
+        const text = try lineFrom(arena, tseq, @intCast(tseq), "{\"outside\":\"disk_tap\"}", "fact", "control", ",\"control\":\"checkpoint_moment\",\"since\":1,\"count\":{\"id\":1,\"n\":1}");
+        const raw = std.mem.trimEnd(u8, text, "\n");
+        const parsed = try reader.next(arena, raw);
+        try tiny.entries.list.ensureUnusedCapacity(gpa, 1);
+        _ = tiny.put(gpa, try Entry.of(gpa, raw, &parsed));
+        try tiny.settle(gpa);
+        try testing.expect(tiny.totalBytes() <= 4096);
+    }
+    try testing.expect(tiny.entries.list.items.len > 0);
+    try testing.expect(tiny.let_go.items.len > 0);
+    try testing.expect(tiny.let_go_bytes <= 1024);
+}
+
+test "aperture next_change_ns coalesces dense 65-line/s bursts to at most 2 wakeups/s" {
+    var state: std.heap.ArenaAllocator = .init(bulk);
+    defer state.deinit();
+    const arena = state.allocator();
+    var f: Feed = .{ .computer = 1 };
+    defer f.deinit(bulk);
+    // 10 seconds at 65 lines/sec (650 lines spaced ~15.384ms apart starting at t = 100s).
+    const base_ns: i64 = 100 * second;
+    const step_ns: i64 = @divTrunc(second, 65);
+    var page: std.ArrayList(u8) = .empty;
+    for (0..650) |i| {
+        var time_buf: [30]u8 = undefined;
+        const ts = io.json.rfc3339(&time_buf, base_ns + @as(i64, @intCast(i)) * step_ns);
+        const text = try std.fmt.allocPrint(
+            arena,
+            "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"model_call\",\"model\":\"m\"}}\n",
+            .{ i + 1, &@as([64]u8, @splat('0')), ts },
+        );
+        try page.appendSlice(arena, text);
+    }
+    var reading: Reading = .ofAll(base_ns);
+    defer reading.deinit(bulk);
+    try reading.take(bulk, page.items);
+    try f.settle(bulk, &reading);
+
+    // Walk wakeups as lines cross the 5-minute cutoff across the 10-second burst.
+    var now_ns: i64 = base_ns + stratum.window_ns;
+    var wakeups: usize = 0;
+    var counts: stratum.Counts = undefined;
+    var particles: [stratum.slots_max]stratum.Particle = undefined;
+    while (true) {
+        _ = f.live(now_ns, &counts, &particles);
+        if (counts.next_change_ns == stratum.never) break;
+        try testing.expect(counts.next_change_ns > now_ns);
+        now_ns = counts.next_change_ns;
+        wakeups += 1;
+        if (wakeups > 1_000) return error.TooManyWakeups;
+    }
+    try testing.expectEqual(@as(u64, 0), counts.total);
+    try testing.expect(wakeups <= 20);
 }

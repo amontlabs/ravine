@@ -52,7 +52,10 @@ pub const Ask = union(enum) {
 
     /// Whether damage it meets may be in the record of a computer its own was forked from.
     pub fn crossesForks(ask: *const Ask) bool {
-        return ask.* == .diff or ask.* == .receipt;
+        return switch (ask.*) {
+            .diff, .receipt => true,
+            .checkpoints, .hosts, .ssh_info, .record_head, .receipts, .secrets, .extensions, .extension, .panels, .panel => false,
+        };
     }
 
     /// Writes into `call` the read of its rows after `after`, or of its first.
@@ -116,7 +119,14 @@ pub const Reading = struct {
     waits: bool = false,
 
     pub fn begin(gpa: std.mem.Allocator, kept: *Kept) Reading {
-        return .{ .kept = kept, .out = .init(gpa), .step = if (kept.ask == .diff) .gaps else .rows };
+        return .{
+            .kept = kept,
+            .out = .init(gpa),
+            .step = switch (kept.ask) {
+                .diff => .gaps,
+                .checkpoints, .hosts, .ssh_info, .record_head, .receipts, .receipt, .secrets, .extensions, .extension, .panels, .panel => .rows,
+            },
+        };
     }
 
     pub fn deinit(r: *Reading) void {
@@ -124,7 +134,10 @@ pub const Reading = struct {
     }
 
     pub fn fill(r: *const Reading, call: *api.ReadCall) void {
-        r.kept.ask.fill(call, if (r.step == .gaps) api.diff_gaps else r.after);
+        r.kept.ask.fill(call, switch (r.step) {
+            .gaps => api.diff_gaps,
+            .rows => r.after,
+        });
     }
 
     pub const Taken = enum { more, ended, unknown };
@@ -137,7 +150,10 @@ pub const Reading = struct {
     }
 
     fn takeAnswer(r: *Reading, answer: presenter_engine.Answer) json.Error!Taken {
-        if (r.step == .gaps) return r.takeGaps(answer);
+        switch (r.step) {
+            .gaps => return r.takeGaps(answer),
+            .rows => {},
+        }
         switch (r.kept.ask) {
             .checkpoints => return r.rows(answer, "checkpoints_list"),
             .receipts => return r.rows(answer, "receipts_list"),
@@ -151,8 +167,11 @@ pub const Reading = struct {
                 return r.whole(answer, "receipts_get");
             },
             .extensions, .extension, .panels, .panel => {
-                if (answer != .text) return .unknown;
-                try r.out.writer.writeAll(answer.text);
+                const text = switch (answer) {
+                    .text => |t| t,
+                    .reply => return .unknown,
+                };
+                try r.out.writer.writeAll(text);
                 return .ended;
             },
         }
@@ -195,7 +214,10 @@ pub const Reading = struct {
         if (page.next == null) try r.out.writer.writeAll("]}");
         if (r.out.written().len > api.answer_size_max) return .unknown;
         const next = page.next orelse return .ended;
-        const position: u64 = if (@typeInfo(@TypeOf(next)) == .@"enum") @backingInt(next) else next;
+        const position: u64 = switch (@typeInfo(@TypeOf(next))) {
+            .@"enum" => @backingInt(next),
+            else => next,
+        };
         // A page that does not move past the one before would be asked for again for ever.
         if (r.after) |before| if (position <= before) return .unknown;
         r.after = position;
@@ -208,6 +230,11 @@ pub const Reading = struct {
     }
 
     fn noteFact(r: *Reading, fact: *const api.Fact) void {
-        if (fact.kind == .gap and std.mem.indexOf(u8, fact.text.slice(), "\"cause\":\"not_yet_recorded\"") != null) r.waits = true;
+        switch (fact.kind) {
+            .gap => if (std.mem.indexOf(u8, fact.text.slice(), "\"cause\":\"not_yet_recorded\"") != null) {
+                r.waits = true;
+            },
+            .model_call, .tool_call, .file_change, .host_reached => {},
+        }
     }
 };

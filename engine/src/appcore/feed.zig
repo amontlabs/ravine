@@ -115,9 +115,12 @@ pub const Feed = struct {
 
         const is_unplaced = f.log.entries.list.items.len > 0 and f.log.firstNs() == null;
         f.unplaced_ns = if (is_unplaced) f.unplaced_ns orelse reading.observed_ns else null;
-        if (change != .none) {
-            f.log_version += 1;
-            if (f.is_read) f.tellArrivals(shown);
+        switch (change) {
+            .none => {},
+            .added, .rewritten => {
+                f.log_version += 1;
+                if (f.is_read) f.tellArrivals(shown);
+            },
         }
         f.is_read = true;
     }
@@ -126,13 +129,16 @@ pub const Feed = struct {
         if (reading.is_whole) {
             if (reading.grain.eql(&f.grain)) return;
             std.mem.swap(grain.Grain, &f.grain, &reading.grain);
-        } else if (change == .rewritten) {
-            // Only the lines held say what there is now.
-            f.grain.bins.clearRetainingCapacity();
-            f.grain.gap_times.clearRetainingCapacity();
-            f.grain.width_ns = (grain.Grain{}).width_ns;
-            for (f.log.entries.list.items, 0..) |*e, i| f.grain.add(e.kind(), f.log.timeOf(i) orelse reading.observed_ns);
-        } else if (reading.grain.bins.items.len > 0) f.grain.addAll(&reading.grain) else return;
+        } else switch (change) {
+            .rewritten => {
+                // Only the lines held say what there is now.
+                f.grain.bins.clearRetainingCapacity();
+                f.grain.gap_times.clearRetainingCapacity();
+                f.grain.width_ns = (grain.Grain{}).width_ns;
+                for (f.log.entries.list.items, 0..) |*e, i| f.grain.add(e.kind(), f.log.timeOf(i) orelse reading.observed_ns);
+            },
+            .none, .added => if (reading.grain.bins.items.len > 0) f.grain.addAll(&reading.grain) else return,
+        }
         f.grain_version += 1;
     }
 
@@ -161,10 +167,16 @@ pub const Feed = struct {
         var i = items.len;
         var innermost: ?u3 = null;
         var is_denied = false;
-        while (i > 0 and if (shown) |at| items[i - 1].at.order(at) == .gt else true) {
+        while (i > 0 and if (shown) |at| switch (items[i - 1].at.order(at)) {
+            .gt => true,
+            .lt, .eq => false,
+        } else true) {
             i -= 1;
             const kind = items[i].kind();
-            is_denied = is_denied or kind == .denied;
+            is_denied = is_denied or switch (kind) {
+                .denied => true,
+                .model, .tool, .file, .host, .report, .gap, .unreadable, .control, .other => false,
+            };
             // The strata a refusal and a report are on do not pulse.
             if (kind.stratum()) |s| if (s < 3) {
                 innermost = @min(innermost orelse s, s);
@@ -182,12 +194,15 @@ pub const Feed = struct {
         const before = f.check orelse Check{ .is_unchecked = true };
         switch (answer) {
             .checked => |v| f.check = if (v.ok) null else .{ .is_unchecked = false, .bad_seq = v.first_bad_seq, .checked_lines = v.checked_lines },
-            .failed => |code| if (code == .log_damaged or code == .state_damaged) {
-                // It says nothing of the line that the last whole check found wrong.
-                f.check = .{ .is_unchecked = false, .bad_seq = before.bad_seq, .checked_lines = before.checked_lines, .failure = code };
-            } else if (before.is_unchecked) {
-                // A check that did not run takes nothing back from the last one that did.
-                f.check = .{ .is_unchecked = true, .failure = code };
+            .failed => |code| switch (code) {
+                .log_damaged, .state_damaged => {
+                    // It says nothing of the line that the last whole check found wrong.
+                    f.check = .{ .is_unchecked = false, .bad_seq = before.bad_seq, .checked_lines = before.checked_lines, .failure = code };
+                },
+                else => if (before.is_unchecked) {
+                    // A check that did not run takes nothing back from the last one that did.
+                    f.check = .{ .is_unchecked = true, .failure = code };
+                },
             },
         }
     }
@@ -284,7 +299,10 @@ pub const Reading = struct {
                 .none => {},
             }
             // One read before is on the bench already.
-            if (r.through) |at| if (entry.at.order(at) != .gt) continue;
+            if (r.through) |at| switch (entry.at.order(at)) {
+                .lt, .eq => continue,
+                .gt => {},
+            };
             r.through = entry.at;
             if (entry.line) |*l| {
                 r.placeUnread(l.row.time_ns);

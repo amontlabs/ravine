@@ -2100,13 +2100,17 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
 // so copies never add up along a chain of calls or across the cases of one function, and a
 // call fits the stack of a thread an app starts (512 KiB on macOS).
 
+fn usesSmallCase(comptime T: type, comptime F: type) bool {
+    return @sizeOf(F) <= small_case_max and !mayHold(T, SecretValue) and !mayHold(T, PreviewKeyText);
+}
+
 /// Decodes the payload of tagged union `T` for an already-read `tag`, writing in place.
 pub fn decodeUnionPayload(comptime T: type, tag: std.meta.Tag(T), r: *Reader, out: *T) DecodeError!void {
     const u = @typeInfo(T).@"union";
     const Tag = u.tag_type.?;
     inline for (u.field_names, u.field_types) |name, F| {
         if (tag == @field(Tag, name)) {
-            if (comptime @sizeOf(F) <= small_case_max and !mayHold(T, SecretValue)) return decodeSmallCase(T, name, r, out);
+            if (comptime usesSmallCase(T, F)) return decodeSmallCase(T, name, r, out);
             // Decoded in place, never through a copy: a copy of each case would take
             // its size of the caller's stack, all of them at once in a debug build.
             out.* = @unionInit(T, name, undefined);
@@ -3120,4 +3124,12 @@ test "crc32c matches CRC-32/ISCSI across all lengths and alignments" {
         ref.update(buf[0..len]);
         try testing.expectEqual(ref.final(), crc32c(buf[0..len]));
     }
+}
+
+test "PreviewKey is never decoded through decodeSmallCase stack temporary" {
+    try testing.expect(!comptime usesSmallCase(ReadReply, PreviewKey));
+    try testing.expect(!comptime usesSmallCase(PreviewKey, PreviewKeyText));
+    try testing.expect(!comptime usesSmallCase(ReplyBody, ReadReply));
+    // Events hold no secrets or preview keys and keep the small-case path.
+    try testing.expect(comptime usesSmallCase(Event, @FieldType(Event, "computer_dropped")));
 }

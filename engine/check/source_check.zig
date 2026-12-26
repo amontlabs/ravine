@@ -57,7 +57,7 @@
 //!   unreachable`), never turns a failed parse or read into 0, even in a `switch` on its failure,
 //!   never turns its safety checks off, has no `TODO`, never builds an `Input`, and never asserts
 //!   two conditions at once (`assert(a and b)`): a stop says which condition broke;
-//! - the loop, the recorder, the drivers and the client never compare tags;
+//! - the loop, the recorder, the drivers, the client and appcore never compare tags;
 //! - the command (`src/command/`) never compares tags, not even through `std.meta.eql`, has no
 //!   `else` or `_` prong in a `switch`, never stops with a bare `unreachable` or `@panic`, and
 //!   never prints with `std.debug.print` or `std.log`: what it prints goes through the writers
@@ -173,6 +173,8 @@ pub const Zone = enum {
     recorder,
     drivers,
     client,
+    /// What the app's hosts share beside the client (`src/appcore/`).
+    appcore,
     /// `ravine`, the command (`src/command/`).
     command,
     receipts,
@@ -190,8 +192,8 @@ pub fn zoneOf(path: []const u8) Zone {
     const dirs = [_]struct { []const u8, Zone }{
         .{ "core/", .core },         .{ "protocol/", .protocol }, .{ "loop/", .loop },
         .{ "recorder/", .recorder }, .{ "drivers/", .drivers },   .{ "client/", .client },
-        .{ "command/", .command },   .{ "receipts/", .receipts }, .{ "io/", .io },
-        .{ "helper/", .helper },
+        .{ "appcore/", .appcore },   .{ "command/", .command },   .{ "receipts/", .receipts },
+        .{ "io/", .io },             .{ "helper/", .helper },
     };
     for (dirs) |d| {
         if (std.mem.startsWith(u8, path, d[0])) return d[1];
@@ -228,6 +230,7 @@ pub fn applies(zone: Zone, rule: Rule) bool {
         .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call or rule == .arch_sized_int_in_wire,
         .drivers => shipped or rule == .tag_comparison,
         .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
+        .appcore => shipped or rule == .tag_comparison,
         .command => shipped or switch (rule) {
             .tag_comparison, .meta_eql, .else_prong, .underscore_prong, .bare_unreachable, .panic, .print_or_log, .session_wait_silent => true,
             else => false,
@@ -253,6 +256,7 @@ fn plantedPath(zone: Zone) []const u8 {
         .recorder => "recorder/planted.zig",
         .drivers => "drivers/planted.zig",
         .client => "client/planted.zig",
+        .appcore => "appcore/planted.zig",
         .command => "command/planted.zig",
         .receipts => "receipts/planted.zig",
         .io => "io/planted.zig",
@@ -3966,11 +3970,11 @@ pub fn main(init: std.process.Init) !void {
     const report = try run(init.gpa, init.io, args[1], args[2], args[3]);
     const missing = rulesWithoutPlant(&report);
     const z = report.zone_files;
-    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} command, {d} receipts, {d} io, {d} helper, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
-        report.src_files,      z.get(.core),    z.get(.protocol), z.get(.loop),        z.get(.recorder),
-        z.get(.drivers),       z.get(.client),  z.get(.command),  z.get(.receipts),    z.get(.io),
-        z.get(.helper),        z.get(.program), z.get(.tests),    report.src_findings, report.planted_count,
-        report.planted_missed, missing,
+    std.debug.print("source check: {d} files of src ({d} core, {d} protocol, {d} loop, {d} recorder, {d} drivers, {d} client, {d} appcore, {d} command, {d} receipts, {d} io, {d} helper, {d} program, {d} tests), {d} refused forms; {d} planted files, {d} missed; {d} rules without a planted file\n", .{
+        report.src_files,     z.get(.core),          z.get(.protocol), z.get(.loop),    z.get(.recorder),
+        z.get(.drivers),      z.get(.client),        z.get(.appcore),  z.get(.command), z.get(.receipts),
+        z.get(.io),           z.get(.helper),        z.get(.program),  z.get(.tests),   report.src_findings,
+        report.planted_count, report.planted_missed, missing,
     });
     const t = report.tests;
     std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed; {d} tests inside a container; {d} links; {d} tests behind a comment outside src\n", .{
@@ -4321,6 +4325,7 @@ test "the helper is held to its list" {
     // The helper may reach the system, and an `else` prong is the core's rule.
     try testing.expect(!found.contains(.direct_os_call) and !found.contains(.io_import) and !found.contains(.else_prong));
     try testing.expectEqual(Zone.helper, zoneOf("helper/agent.zig"));
+    try testing.expectEqual(Zone.appcore, zoneOf("appcore/presenter.zig"));
 }
 
 test "the core and the protocol reach only the listed parts of std" {
@@ -5417,7 +5422,7 @@ test "an assertion of two conditions is refused wherever the engine ships, and o
         "const std = @import(\"std\");\npub fn f(a: u32) void {\n    comptime std.debug.assert(a > 0 and a < 9);\n}\n",
     };
     for (refused) |source| {
-        for ([_]Zone{ .core, .protocol, .loop, .recorder, .drivers, .client, .command, .receipts, .io, .helper, .program }) |zone| {
+        for ([_]Zone{ .core, .protocol, .loop, .recorder, .drivers, .client, .appcore, .command, .receipts, .io, .helper, .program }) |zone| {
             try testing.expectEqual(@as(usize, 1), try countIn(zone, plantedPath(zone), source, .compound_assert));
         }
         try testing.expectEqual(@as(usize, 0), try countIn(.tests, "core_test.zig", source, .compound_assert));

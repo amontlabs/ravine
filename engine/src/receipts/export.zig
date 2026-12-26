@@ -106,7 +106,8 @@ pub fn intField(obj: std.json.ObjectMap, name: []const u8) ?u64 {
     const v = obj.get(name) orelse return null;
     return switch (v) {
         .integer => |i| std.math.cast(u64, i),
-        else => null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        .null, .bool, .float, .string, .array, .object => null,
     };
 }
 
@@ -347,7 +348,11 @@ pub fn idField(l: *const Line, name: []const u8) error{Damaged}!IdField {
     return switch (l.object.get(name) orelse return .absent) {
         .null => .none,
         .integer => |n| if (n > 0) .{ .id = @intCast(n) } else error.Damaged,
-        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
+        .number_string => |s| blk: {
+            const n = std.fmt.parseInt(u64, s, 10) catch return error.Damaged;
+            break :blk if (n > 0) .{ .id = n } else error.Damaged;
+        },
+        .bool, .float, .string, .array, .object => error.Damaged,
     };
 }
 
@@ -407,7 +412,11 @@ pub fn causalMarks(arena: std.mem.Allocator, lines: []const Line) ParseError![]C
         const parent: ?u64 = if (l.object.get("parent")) |v| switch (v) {
             .null => null,
             .integer => |n| if (n > 0) @intCast(n) else return error.Damaged,
-            .bool, .float, .number_string, .string, .array, .object => return error.Damaged,
+            .number_string => |s| blk: {
+                const n = std.fmt.parseInt(u64, s, 10) catch return error.Damaged;
+                break :blk if (n > 0) n else return error.Damaged;
+            },
+            .bool, .float, .string, .array, .object => return error.Damaged,
         } else if (out.items.len > 0) out.items[out.items.len - 1].mark.checkpoint else null;
         try out.append(arena, .{
             .mark = .{ .checkpoint = cp, .index = i, .time = l.time, .time_ns = l.time_ns },
@@ -3340,4 +3349,26 @@ test "a parent that is there and does not read is damage, never a line written b
             return err;
         };
     }
+}
+
+test "intField, idField, causalMarks, and parseLines accept u64 values >= 2^63" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const big1: u64 = 9223372036854775808; // 2^63
+    const big2: u64 = 18446744073709551615; // 2^64 - 1
+    const text =
+        \\{"v":1,"seq":9223372036854775808,"prev":"00","time":"2026-01-01T00:00:00.000000000Z","source":{"engine_event":9223372036854775808},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":9223372036854775808,"parent":null,"taken":true,"label":null}
+        \\{"v":1,"seq":18446744073709551615,"prev":"00","time":"2026-01-01T00:00:01.000000000Z","source":{"engine_event":18446744073709551615},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":18446744073709551615,"parent":9223372036854775808,"taken":true,"label":null}
+        \\
+    ;
+    const lines = try parseLines(arena.allocator(), text);
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(big1, lines[0].seq);
+    try std.testing.expectEqual(big2, lines[1].seq);
+    try std.testing.expectEqual(@as(?u64, big1), intField(lines[0].object, "checkpoint"));
+    try std.testing.expectEqual(IdField{ .id = big1 }, try idField(&lines[1], "parent"));
+    const causals = try causalMarks(arena.allocator(), lines);
+    try std.testing.expectEqual(@as(usize, 2), causals.len);
+    try std.testing.expectEqual(@as(?u64, big1), causals[1].parent);
 }

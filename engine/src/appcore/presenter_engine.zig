@@ -78,7 +78,11 @@ pub const Answer = union(enum) {
     }
 
     pub fn free(answer: Answer, gpa: std.mem.Allocator) void {
-        if (answer == .text) gpa.free(answer.text);
+        if (answer.as("ports_preview_key")) |key| std.crypto.secureZero(u8, std.mem.asBytes(key));
+        switch (answer) {
+            .text => |text| gpa.free(text),
+            .reply => {},
+        }
     }
 };
 

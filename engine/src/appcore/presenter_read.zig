@@ -70,14 +70,20 @@ pub fn answer(p: *Presenter, text: []const u8, out: []u8, len: *usize) Error!i32
     var fixed: std.Io.Writer = .fixed(out);
     if (write(p, arena, &fixed, query)) |code| {
         len.* = fixed.end;
-        if (query.* == .job_result and code == 0) forget(p, query.job_result.id);
+        switch (query.*) {
+            .job_result => |q| if (code == 0) forget(p, q.id),
+            .fleet, .projection, .actions, .record_rows, .record_inspector, .since_checkpoint, .grain_gaps, .history_rows, .diff, .network, .traffic, .aux => {},
+        }
         return code;
     } else |err| switch (err) {
         error.WriteFailed => {},
         error.Damaged, error.OutOfMemory, error.UnknownComputer, error.UnknownReceipt => |e| return e,
     }
     // What was written of it may hold a key.
-    if (query.* == .job_result) std.crypto.secureZero(u8, out);
+    switch (query.*) {
+        .job_result => std.crypto.secureZero(u8, out),
+        .fleet, .projection, .actions, .record_rows, .record_inspector, .since_checkpoint, .grain_gaps, .history_rows, .diff, .network, .traffic, .aux => {},
+    }
     var counting: std.Io.Writer.Discarding = .init(&.{});
     _ = write(p, arena, &counting.writer, query) catch |err| switch (err) {
         // It writes nowhere.
@@ -181,7 +187,10 @@ fn fleet(p: *const Presenter, jw: *json.Stringify) json.Error!void {
             try jw.endArray();
             try jw.objectField("held_asks");
             try jw.beginArray();
-            for (shown.ask_lines.constSlice()) |*ask_line| if (ask_line.status == .held) try json.write(jw, api.AskLineRow, ask_line);
+            for (shown.ask_lines.constSlice()) |*ask_line| switch (ask_line.status) {
+                .held => try json.write(jw, api.AskLineRow, ask_line),
+                .answered, .not_answered => {},
+            };
             try jw.endArray();
         }
         try jw.endObject();
@@ -196,7 +205,13 @@ fn computerRow(jw: *json.Stringify, h: *const Host, c: *const api.ComputerRow) j
     var links: usize = 0;
     for (h.shown.?.links.constSlice()) |*link| links += @intFromBool(link.computer == c.id);
     var asks: usize = 0;
-    for (h.shown.?.ask_lines.constSlice()) |*ask_line| asks += @intFromBool(ask_line.computer == c.id and ask_line.status == .held);
+    for (h.shown.?.ask_lines.constSlice()) |*ask_line| {
+        const is_held = switch (ask_line.status) {
+            .held => true,
+            .answered, .not_answered => false,
+        };
+        asks += @intFromBool(ask_line.computer == c.id and is_held);
+    }
     try jw.beginObject();
     try field(jw, "id", id);
     try textField(jw, "name", c.name.slice());
@@ -273,14 +288,20 @@ fn jobFields(jw: *json.Stringify, job: *const presenter.Job) json.Error!void {
 fn jobResult(jw: *json.Stringify, job: *const presenter.Job) json.Error!void {
     try begin(jw);
     try jobFields(jw, job);
-    if (job.state == .ended and job.result.len > 0) try (if (job.is_text) textField(jw, "result", job.result) else rawField(jw, "result", job.result));
+    switch (job.state) {
+        .ended => if (job.result.len > 0) try (if (job.is_text) textField(jw, "result", job.result) else rawField(jw, "result", job.result)),
+        .queued, .under_way => {},
+    }
     try jw.endObject();
 }
 
 /// Forgets the job `id`, when it ended.
 fn forget(p: *Presenter, id: u64) void {
     for (p.jobs.items, 0..) |job, i| if (job.id == id) {
-        if (job.state != .ended) return;
+        switch (job.state) {
+            .ended => {},
+            .queued, .under_way => return,
+        }
         _ = p.jobs.orderedRemove(i);
         job.destroy(p.gpa);
         p.bump(.jobs);
@@ -306,10 +327,24 @@ fn lists(f: *const presenter.Filter, e: *const Entry) bool {
     if (e.line) |*l| {
         if (l.row.moment != null) return false;
         if (f.kinds) |kinds| if (kinds >> @backingInt(l.row.query) & 1 == 0) return false;
-        const is_report = l.row.query == .report;
-        if (f.is == .fact and is_report or f.is == .report and !is_report) return false;
+        const is_report = switch (l.row.query) {
+            .report => true,
+            .model_call, .tool_call, .file_change, .host_reached, .gap, .control => false,
+        };
+        const matches_is = switch (f.is) {
+            .all => true,
+            .fact => !is_report,
+            .report => is_report,
+        };
+        if (!matches_is) return false;
         if (l.row.time_ns < f.since_ns orelse std.math.minInt(i64) or l.row.time_ns > f.until_ns orelse std.math.maxInt(i64)) return false;
-    } else if (f.kinds != null or f.is != .all) return false;
+    } else {
+        const is_all = switch (f.is) {
+            .all => true,
+            .fact, .report => false,
+        };
+        if (f.kinds != null or !is_all) return false;
+    }
     return f.search.len == 0 or std.ascii.findIgnoreCase(e.raw(), f.search) != null;
 }
 
@@ -397,21 +432,27 @@ fn writeName(jw: *json.Stringify, h: *const Host, computer: u64) json.Error!void
 /// How the receipt whose lines are listed is cut from those held, or why it is not.
 fn receiptWay(jw: *json.Stringify, h: *const Host, way: *const presenter.Way) json.Error!void {
     try field(jw, "receipt_status", std.meta.activeTag(way.*));
-    if (way.* == .needs_record) try field(jw, "needs_computer", way.needs_record);
+    switch (way.*) {
+        .needs_record => |computer| try field(jw, "needs_computer", computer),
+        .cut, .unknown, .not_on_the_way => {},
+    }
     try jw.objectField("segments");
     try jw.beginArray();
-    if (way.* == .cut) for (way.cut) |*cut| {
-        const of = &cut.segment;
-        try jw.beginObject();
-        try field(jw, "computer", of.computer);
-        try jw.objectField("name");
-        try writeName(jw, h, of.computer);
-        try field(jw, "after", of.after);
-        try field(jw, "through", of.through);
-        try field(jw, "is_cut", cut.log.isCut(of.after, of.through));
-        try field(jw, "forked_at", forkedAt(h, of.computer));
-        try jw.endObject();
-    };
+    switch (way.*) {
+        .cut => |cuts| for (cuts) |*cut| {
+            const of = &cut.segment;
+            try jw.beginObject();
+            try field(jw, "computer", of.computer);
+            try jw.objectField("name");
+            try writeName(jw, h, of.computer);
+            try field(jw, "after", of.after);
+            try field(jw, "through", of.through);
+            try field(jw, "is_cut", cut.log.isCut(of.after, of.through));
+            try field(jw, "forked_at", forkedAt(h, of.computer));
+            try jw.endObject();
+        },
+        .needs_record, .unknown, .not_on_the_way => {},
+    }
     try jw.endArray();
 }
 
@@ -452,7 +493,10 @@ fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify
         }
         break :whole disk;
     } else receipt: {
-        const cuts = if (way.? == .cut) way.?.cut else &.{};
+        const cuts = switch (way.?) {
+            .cut => |c| c,
+            .needs_record, .unknown, .not_on_the_way => &.{},
+        };
         const disk = if (record_log.boundsOf(cuts, q.computer)) |bounds| diskFor(f, q, bounds) else &nothing_read;
         var i = cuts.len;
         outer: while (i > 0) {
@@ -492,7 +536,10 @@ fn inspector(arena: std.mem.Allocator, jw: *json.Stringify, held: *const Held, a
     const f = &held.feed;
     const e = for ([_]*const record_log.Entries{ &f.log.entries, &f.disk.extra }) |entries| {
         const i = entries.from(at);
-        if (i < entries.list.items.len and entries.list.items[i].at.order(at) == .eq) break &entries.list.items[i];
+        if (i < entries.list.items.len) switch (entries.list.items[i].at.order(at)) {
+            .eq => break &entries.list.items[i],
+            .lt, .gt => {},
+        };
     } else return error.UnknownReceipt;
     try begin(jw);
     try line(arena, jw, e);

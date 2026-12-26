@@ -119,8 +119,9 @@ pub const Files = struct {
             at = .{ .checkpoint = receipts.intField(l.object, "checkpoint") orelse return error.Damaged, .seq = l.seq };
         }
         var others: std.ArrayList(u64) = .empty;
-        for (std.enums.values(tap.Which)) |w| if (w != .disk_tap) {
-            for (told.taps.of.getPtrConst(w).counts.items) |count| try others.append(arena, count.id);
+        for (std.enums.values(tap.Which)) |w| switch (w) {
+            .disk_tap => {},
+            .boundary, .kernel_ring, .program_account => for (told.taps.of.getPtrConst(w).counts.items) |count| try others.append(arena, count.id),
         };
         return .{
             .at = at,
@@ -133,7 +134,10 @@ pub const Files = struct {
     /// Whether what the gap `l` says is missing may be a change of a file: not when it is of a source that
     /// reports none, by the source it names or by its count.
     pub fn mayHide(files: *const Files, l: *const Line) bool {
-        if (tap.Which.of(l)) |w| return w == .disk_tap;
+        if (tap.Which.of(l)) |w| return switch (w) {
+            .disk_tap => true,
+            .boundary, .kernel_ring, .program_account => false,
+        };
         const count = objectOf(l.object.get("count") orelse return true) catch return true;
         return std.mem.indexOfScalar(u64, files.other_counts, receipts.intField(count, "id") orelse return true) == null;
     }
@@ -160,5 +164,8 @@ pub fn objectOf(v: std.json.Value) error{Damaged}!ObjectMap {
 /// The number `o` holds under `key`; null for none.
 pub fn optInt(o: ObjectMap, key: []const u8) error{Damaged}!?u64 {
     const v = o.get(key) orelse return null;
-    return if (v == .null) null else try json.reqInt(u64, o, key);
+    return switch (v) {
+        .null => null,
+        .bool, .integer, .float, .number_string, .string, .array, .object => try json.reqInt(u64, o, key),
+    };
 }

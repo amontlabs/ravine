@@ -15,6 +15,9 @@ const RecordLog = record_log.RecordLog;
 /// A line counts for five minutes, and a computer that does nothing for two is idle.
 pub const window_ns = 300 * std.time.ns_per_s;
 pub const idle_ns = 120 * std.time.ns_per_s;
+/// Quantization step for `next_change_ns`: dense bursts crossing the 5-minute cutoff expire
+/// together once per second instead of firing one wakeup per line.
+pub const change_step_ns = std.time.ns_per_s;
 /// The most particles shown.
 pub const slots_max = 12;
 /// How many of the last lines a gap stays recent among, however old it is.
@@ -60,12 +63,13 @@ pub const Particle = extern struct {
         const key = @as(u32, @truncate(e.at.seq)) +% @as(u32, @truncate(e.at.sub));
         const u, const v = place(kind, hashed(key *% 7 +% 13), hashed(key *% 13 +% 5));
         var out: Particle = .{ .seq = e.at.seq, .computer = computer, .u = u, .v = v, .kind = @backingInt(kind), .summary_len = 0, .summary = @splat(0) };
-        const text = (if (kind == .unreadable)
-            std.fmt.bufPrint(&out.summary, "{s}", .{title(kind)})
-        else if (e.name().len > 0)
-            std.fmt.bufPrint(&out.summary, "{s}" ++ separator ++ "{s}", .{ title(kind), e.name() })
-        else
-            std.fmt.bufPrint(&out.summary, "{s}" ++ separator ++ "#{d}", .{ title(kind), e.at.seq })) catch |err| switch (err) {
+        const text = (switch (kind) {
+            .unreadable => std.fmt.bufPrint(&out.summary, "{s}", .{title(kind)}),
+            .model, .tool, .file, .host, .denied, .report, .gap, .control, .other => if (e.name().len > 0)
+                std.fmt.bufPrint(&out.summary, "{s}" ++ separator ++ "{s}", .{ title(kind), e.name() })
+            else
+                std.fmt.bufPrint(&out.summary, "{s}" ++ separator ++ "#{d}", .{ title(kind), e.at.seq }),
+        }) catch |err| switch (err) {
             // `name_max` leaves room for the longest title.
             error.NoSpaceLeft => unreachable,
         };
@@ -168,6 +172,16 @@ fn endOf(time_ns: i64, window: i64) ?i64 {
     };
 }
 
+/// Rounds `at` up to the next `change_step_ns` boundary, preserving `never` and avoiding overflow.
+fn coalesceChange(at: i64) i64 {
+    if (at == never) return never;
+    const rem = @mod(at, change_step_ns);
+    if (rem == 0) return at;
+    return std.math.add(i64, at, change_step_ns - rem) catch |err| switch (err) {
+        error.Overflow => never,
+    };
+}
+
 /// What the aperture shows of `log`, the record of `computer`, at `now_ns`: its counts, and in `out` its
 /// particles, how many it answers. `unplaced_ns`: when the lines were read, if none held says when it was.
 pub fn live(log: *const RecordLog, computer: u64, now_ns: i64, unplaced_ns: ?i64, counts: *Counts, out: *[slots_max]Particle) usize {
@@ -191,11 +205,19 @@ pub fn live(log: *const RecordLog, computer: u64, now_ns: i64, unplaced_ns: ?i64
         // A clock can step back, so a line read before may be out of the window and this one in it.
         const in_window = time_ns != null and if (end) |at| now_ns < at else true;
         if (in_window) counts.next_change_ns = @min(counts.next_change_ns, end orelse never);
-        if (time_ns) |t| if (kind == .control or kind.stratum() != null) {
+        const is_control = switch (kind) {
+            .control => true,
+            .model, .tool, .file, .host, .denied, .report, .gap, .unreadable, .other => false,
+        };
+        if (time_ns) |t| if (is_control or kind.stratum() != null) {
             last_active = @max(last_active orelse t, t);
         };
         const newer = entries.len - i - 1;
-        if (kind == .gap and (in_window or newer < recent_lines)) counts.has_gap = true;
+        const is_gap = switch (kind) {
+            .gap => true,
+            .model, .tool, .file, .host, .denied, .report, .unreadable, .control, .other => false,
+        };
+        if (is_gap and (in_window or newer < recent_lines)) counts.has_gap = true;
         if (@backingInt(kind) < kinds) {
             const count = counts.count(kind);
             if (in_window) count.* += 1;
@@ -227,6 +249,7 @@ pub fn live(log: *const RecordLog, computer: u64, now_ns: i64, unplaced_ns: ?i64
         counts.is_idle = if (idle_at) |at| now_ns >= at else false;
         if (!counts.is_idle) counts.next_change_ns = @min(counts.next_change_ns, idle_at orelse never);
     } else counts.is_idle = true;
+    counts.next_change_ns = coalesceChange(counts.next_change_ns);
     return reserved + rest.len;
 }
 

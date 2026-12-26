@@ -87,6 +87,7 @@ public struct ApertureParticle: Equatable, Sendable {
 public struct StratumProfile: Equatable, Sendable {
     public static let activityWindowNs: Int64 = 300_000_000_000
     public static let idleWindowNs: Int64 = 120_000_000_000
+    public static let changeStepNs: Int64 = 1_000_000_000
     private static let slotCount = 12
 
     public static let empty = StratumProfile(log: RecordLog(), nowNs: 0)
@@ -195,13 +196,22 @@ public struct StratumProfile: Equatable, Sendable {
         } else {
             isIdle = true
         }
-        nextChangeNs = earliestExpiry
+        nextChangeNs = earliestExpiry.flatMap(Self.coalesceChange)
     }
 
     /// A timestamp at the lower end of the rolling window still belongs to it.
     private static func expiry(of time: Int64, window: Int64) -> Int64? {
         let (expiry, overflow) = time.addingReportingOverflow(window + 1)
         return overflow ? nil : expiry
+    }
+
+    /// Quantizes scheduled aperture wakeups to `changeStepNs` boundaries so dense bursts expire
+    /// together once per second instead of firing one wakeup per line.
+    private static func coalesceChange(_ at: Int64) -> Int64? {
+        let rem = ((at % changeStepNs) + changeStepNs) % changeStepNs
+        if rem == 0 { return at }
+        let (snapped, overflow) = at.addingReportingOverflow(changeStepNs - rem)
+        return overflow ? nil : snapped
     }
 
     private static func particle(_ entry: RecordEntry, kind: ApertureKind, computerId: UInt64?) -> ApertureParticle {

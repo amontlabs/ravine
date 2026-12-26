@@ -68,15 +68,15 @@ import Testing
         let start = StratumProfile(log: log, nowNs: 400 * Self.second)
         #expect(start.modelCount == 1 && start.fileCount == 1)
         #expect(!start.isIdle)
-        #expect(start.nextChangeNs == 400 * Self.second + 1)
+        #expect(start.nextChangeNs == 401 * Self.second)
 
         let afterModel = StratumProfile(log: log, nowNs: 400 * Self.second + 1)
         #expect(afterModel.modelCount == 0 && afterModel.fileCount == 1)
         #expect(afterModel.liveParticles.map(\.seq) == [3, 1])
-        #expect(afterModel.nextChangeNs == 460 * Self.second + 1)
+        #expect(afterModel.nextChangeNs == 461 * Self.second)
         #expect(!StratumProfile(log: log, nowNs: 460 * Self.second).isIdle)
         let afterIdle = StratumProfile(log: log, nowNs: 460 * Self.second + 1)
-        #expect(afterIdle.isIdle && afterIdle.nextChangeNs == 520 * Self.second + 1)
+        #expect(afterIdle.isIdle && afterIdle.nextChangeNs == 521 * Self.second)
         #expect(StratumProfile(log: log, nowNs: 640 * Self.second + 1).nextChangeNs == nil)
     }
 
@@ -338,7 +338,7 @@ import Testing
         update.finish(log: log, changed: true)
         feed.settle(log: log, changed: true, update: update, nowNs: observedAt)
         let deadline = observedAt + StratumProfile.activityWindowNs + 1
-        #expect(feed.aperture.unreadableCount == 1 && feed.aperture.nextChangeNs == deadline)
+        #expect(feed.aperture.unreadableCount == 1 && feed.aperture.nextChangeNs == observedAt + StratumProfile.activityWindowNs + StratumProfile.changeStepNs)
         #expect(feed.grain.project(columnCount: 1, t0: observedAt, t1: observedAt).unreadable == [true])
         feed.refreshClock(nowNs: deadline)
         #expect(feed.aperture.unreadableCount == 0 && feed.aperture.nextChangeNs == nil)

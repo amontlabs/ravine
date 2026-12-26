@@ -39,7 +39,10 @@ pub const Kind = enum(u8) {
                     .refused => .denied,
                     .failed => .other,
                 },
-                .control, .gap, .report => if (stored == .control or stored == .event) .control else .other,
+                .control, .gap, .report => switch (stored) {
+                    .control, .event => .control,
+                    .model_call, .tool_call, .file_change, .host_reached, .gap, .disk_gap, .silence, .report, .other, .mark, .caller, .keychain_store, .log_written_back, .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network, .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut, .service, .service_call, .header_set, .header_removed, .service_reconnected => .other,
+                },
             },
         };
     }
@@ -115,7 +118,10 @@ pub const Grain = struct {
     pub fn add(g: *Grain, kind: Kind, time_ns: i64) void {
         var bin: Bin = .{ .index = @divFloor(time_ns, g.width_ns), .flags = kind.flag(), .first = time_ns, .last = time_ns };
         if (bin.flags == 0) bin.counts[kind.stratum() orelse return] = 1;
-        if (kind == .gap) g.addGap(time_ns);
+        switch (kind) {
+            .gap => g.addGap(time_ns),
+            .model, .tool, .file, .host, .denied, .report, .unreadable, .control, .other => {},
+        }
         g.put(&bin);
     }
 

@@ -51,6 +51,7 @@ const Sim = struct {
     /// The lines of each record, one string each, numbered from 1; computer 0 is the engine's own.
     records: std.AutoArrayHashMapUnmanaged(u64, std.ArrayList([]const u8)) = .empty,
     page_lines: usize = 1_000,
+    empty_record_pages: bool = false,
     /// The records that are damaged, and the reads that meet it.
     damaged: std.ArrayList(u64) = .empty,
     /// What the next check of a record is refused with.
@@ -245,7 +246,20 @@ const Sim = struct {
             return error.HistoryChanged;
         }
         s.note("call {t}", .{c.*});
-        if (c.* == .secrets and c.secrets == .add) s.secrets_seen.append(s.arena(), s.arena().dupe(u8, c.secrets.add.value.slice()) catch @panic("no memory")) catch @panic("no memory");
+        switch (api.tagOf(api.MutationCall, c)) {
+            .secrets => {
+                const SecretsCall = @FieldType(api.MutationCall, "secrets");
+                const sec = api.constCaseOf(api.MutationCall, "secrets", c);
+                switch (api.tagOf(SecretsCall, sec)) {
+                    .add => {
+                        const added = api.constCaseOf(SecretsCall, "add", sec);
+                        s.secrets_seen.append(s.arena(), s.arena().dupe(u8, added.value.slice()) catch @panic("no memory")) catch @panic("no memory");
+                    },
+                    .attach, .detach, .delete => {},
+                }
+            },
+            .computers, .network, .checkpoints, .links, .ports, .extensions => {},
+        }
         const lost = s.call_errors.pop();
         if (lost != null and !s.carries_out_lost) return lost.?;
         if (s.refuses) |code| {
@@ -290,7 +304,10 @@ const Sim = struct {
         const op: api.OperationId = @fromBackingInt(s.next_op);
         s.next_op += 1;
         try s.emit(.{ .operation_started = .{ .op = op, .computer = computer, .kind = kind, .holds_computer = true } });
-        if (s.accepted == .unchanged) s.accepted = .{ .op = op };
+        switch (s.accepted) {
+            .unchanged => s.accepted = .{ .op = op },
+            .op, .computer, .attachment, .checkpoint, .link, .link_callback, .port, .secret, .link_denied, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => {},
+        }
         if (!s.ends_at_once) return;
         if (state) |to| try s.emit(.{ .computer_state = .{ .computer = computer, .state = to } });
         try s.emit(.{ .operation_finished = .{ .op = op, .outcome = .done, .computer = computer } });
@@ -314,17 +331,22 @@ const Sim = struct {
                 .query => |*q| {
                     const id = if (q.computer) |x| raw(x) else 0;
                     s.note("record {d} after {d}", .{ id, q.after_seq orelse 0 });
-                    const lines = if (s.records.get(id)) |of_it| of_it.items else &.{};
-                    const from: usize = @intCast(@min(q.after_seq orelse 0, lines.len));
-                    const to = @min(lines.len, from + @min(s.page_lines, q.limit.?));
                     s.reply.* = .{ .record_query = undefined };
                     const page = &s.reply.record_query;
-                    page.next_seq = if (to < lines.len) to else null;
-                    page.lines.len = 0;
-                    for (lines[from..to]) |line| {
-                        @memcpy(page.lines.bytes[page.lines.len..][0..line.len], line);
-                        page.lines.bytes[page.lines.len + line.len] = '\n';
-                        page.lines.len += @intCast(line.len + 1);
+                    if (s.empty_record_pages) {
+                        page.lines.len = 0;
+                        page.next_seq = (q.after_seq orelse 0) + 1;
+                    } else {
+                        const lines = if (s.records.get(id)) |of_it| of_it.items else &.{};
+                        const from: usize = @intCast(@min(q.after_seq orelse 0, lines.len));
+                        const to = @min(lines.len, from + @min(s.page_lines, q.limit.?));
+                        page.next_seq = if (to < lines.len) to else null;
+                        page.lines.len = 0;
+                        for (lines[from..to]) |line| {
+                            @memcpy(page.lines.bytes[page.lines.len..][0..line.len], line);
+                            page.lines.bytes[page.lines.len + line.len] = '\n';
+                            page.lines.len += @intCast(line.len + 1);
+                        }
                     }
                 },
                 .verify => |q| {
@@ -350,13 +372,19 @@ const Sim = struct {
                 },
             },
             .checkpoints => |*r| {
-                const tag: ask.Ask.Tag = if (r.* == .diff) .diff else .checkpoints;
+                const tag: ask.Ask.Tag = switch (r.*) {
+                    .diff => .diff,
+                    .list => .checkpoints,
+                };
                 for (s.read_errors.items) |x| if (x.tag == tag) {
                     s.answer("refused", x.code);
                     return .{ .reply = s.reply };
                 };
                 s.note("read {t}", .{tag});
-                if (r.* == .diff) s.answer("checkpoints_diff", .{ .rows = .{}, .next = null }) else s.answer("checkpoints_list", .{ .rows = .{}, .next = null });
+                switch (r.*) {
+                    .diff => s.answer("checkpoints_diff", .{ .rows = .{}, .next = null }),
+                    .list => s.answer("checkpoints_list", .{ .rows = .{}, .next = null }),
+                }
             },
             .network => {
                 s.note("read hosts", .{});
@@ -426,7 +454,10 @@ const Sim = struct {
         s.mu.lock();
         defer s.mu.unlock();
         std.debug.assert(app_managed_only);
-        for (s.truth.computers.constSlice()) |*c| if (c.state != .stopped) return .computer_running;
+        for (s.truth.computers.constSlice()) |*c| switch (c.state) {
+            .stopped => {},
+            .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => return .computer_running,
+        };
         s.is_stopped = true;
         s.note("stopped", .{});
         return null;
@@ -537,7 +568,10 @@ const Bench = struct {
         const last = log.entries.list.items[count - 1].at.seq;
         for (log.entries.list.items[0..count]) |*e| {
             log.entries.bytes -= e.raw_len;
-            if (e.line.?.row.tells != null) try log.let_go.append(gpa, e.text) else gpa.free(e.text);
+            if (e.line.?.row.tells != null) {
+                try log.let_go.append(gpa, e.text);
+                log.let_go_bytes += e.text.len;
+            } else gpa.free(e.text);
         }
         log.entries.list.replaceRangeAssumeCapacity(0, count, &.{});
         log.facts_left_out = .{ .first = 1, .last = last, .from_ns = 0, .to_ns = @as(i64, @intCast(last)) * second };
@@ -552,7 +586,10 @@ const Bench = struct {
     fn read(b: *const Bench, query: []const u8) ![]u8 {
         var len: usize = 0;
         const code = b.p.read(query, &.{}, &len);
-        if (code != @backingInt(Code.buffer_too_small)) return error.NotRead;
+        switch (code) {
+            @backingInt(Code.buffer_too_small) => {},
+            else => return error.NotRead,
+        }
         const out = try gpa.alloc(u8, len);
         errdefer gpa.free(out);
         try testing.expectEqual(0, b.p.read(query, out, &len));
@@ -1170,11 +1207,21 @@ const Two = struct {
         const h = two.p.hosts.items[index];
         errdefer for (h.kept.items) |kept| std.debug.print("host {d}: {t} of {?d}, is_wanted {}\n", .{ index, kept.ask, kept.ask.computer(), kept.is_wanted });
         var count: usize = 0;
-        for (h.kept.items) |kept| count += @intFromBool(kept.is_wanted and kept.ask == .checkpoints);
+        for (h.kept.items) |kept| {
+            const is_cp = switch (kept.ask) {
+                .checkpoints => true,
+                .hosts, .ssh_info, .record_head, .receipts, .receipt, .diff, .secrets, .extensions, .extension, .panels, .panel => false,
+            };
+            count += @intFromBool(kept.is_wanted and is_cp);
+        }
         try testing.expectEqual(computers.len, count);
         for (computers) |computer| {
             for (h.kept.items) |kept| {
-                if (kept.is_wanted and kept.ask == .checkpoints and kept.ask.computer() == computer) {
+                const is_cp = switch (kept.ask) {
+                    .checkpoints => true,
+                    .hosts, .ssh_info, .record_head, .receipts, .receipt, .diff, .secrets, .extensions, .extension, .panels, .panel => false,
+                };
+                if (kept.is_wanted and is_cp and kept.ask.computer() == computer) {
                     try testing.expectEqualStrings("{\"v\":10,\"rows\":[]}", kept.value);
                     break;
                 }
@@ -1644,7 +1691,10 @@ fn askLine(computer: u64, line: u8, status: api.AskLineStatus) !api.AskLineRow {
         .body_sha256 = null,
         .rule_version = 1,
         .status = status,
-        .answer = if (status == .answered) .allow_once else null,
+        .answer = switch (status) {
+            .answered => .allow_once,
+            .held, .not_answered => null,
+        },
         .copies = 1,
         .revision = line,
     };
@@ -2371,7 +2421,10 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
     try s.addLine(0, "secret_added", ",\"secret\":7,\"name\":\"KEY\"");
     try s.read_errors.append(s.arena(), .{ .tag = .diff, .code = .log_damaged });
     try s.damaged.append(s.arena(), 1);
-    const p = s.openAt(allocator, config, .{ .has_workers = false, .clock = .{ .ctx = s, .read = Sim.now } }) catch |err| return if (err == error.OutOfMemory) {} else err;
+    const p = s.openAt(allocator, config, .{ .has_workers = false, .clock = .{ .ctx = s, .read = Sim.now } }) catch |err| return switch (err) {
+        error.OutOfMemory => {},
+        else => err,
+    };
     defer _ = p.close(.detach, 0);
     const h = p.hosts.items[0];
     const texts = [_][]const u8{
@@ -2384,7 +2437,10 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
     var asked: usize = 0;
     for (0..400) |i| {
         if (h.step() > 0) s.ms += 300;
-        if (i == 4) p.show("{\"computer\":2,\"lens\":\"diff\",\"scope\":{\"from\":1,\"to\":2},\"docks\":[{\"kind\":\"secrets\"}]}") catch |err| if (err != error.OutOfMemory) return err;
+        if (i == 4) p.show("{\"computer\":2,\"lens\":\"diff\",\"scope\":{\"from\":1,\"to\":2},\"docks\":[{\"kind\":\"secrets\"}]}") catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
         if (i == 200) {
             for ([_]u64{ 1, 2 }) |id| try s.emit(.{ .files_imported = try imported(id, 100 + id) });
             try s.emit(.{ .ask_line = try askLine(2, 1, .held) });
@@ -2393,12 +2449,18 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
             var id: u64 = 0;
             var secret = "TOPSECRET".*;
             const code = p.act(texts[asked], if (asked == 2) &secret else &.{}, &id);
-            if (code != 0 and code != @backingInt(Code.out_of_memory)) return error.Refused;
+            switch (code) {
+                0, @backingInt(Code.out_of_memory) => {},
+                else => return error.Refused,
+            }
             asked += 1;
         }
     }
     const last = "{\"computer\":2}";
-    p.show(last) catch |err| if (err == error.OutOfMemory) try p.show(last) else return err;
+    p.show(last) catch |err| switch (err) {
+        error.OutOfMemory => try p.show(last),
+        else => return err,
+    };
     for (0..200) |_| if (h.step() > 0) {
         s.ms += 300;
     };
@@ -2408,7 +2470,10 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
     try testing.expectEqual(1, (try p.meta(0, 1)).lines);
     try testing.expectEqual(1, (try p.meta(0, 2)).lines);
     try testing.expect(h.history.rows.len > 0);
-    for (p.jobs.items) |job| try testing.expect(job.state == .ended);
+    for (p.jobs.items) |job| switch (job.state) {
+        .ended => {},
+        .queued, .under_way => return error.TestUnexpectedResult,
+    };
     try testing.expect(!h.is_calling);
     try testing.expectEqual(0, h.checks_asked.items.len);
     var out: [16 << 10]u8 = undefined;
@@ -2423,7 +2488,10 @@ fn followedWhole(allocator: std.mem.Allocator, config: []const u8) !void {
         var len: usize = 0;
         // One read that finds no memory changes nothing: the next one is answered.
         const code = p.read(case[0], &out, &len);
-        if (code == @backingInt(Code.out_of_memory)) try testing.expectEqual(0, p.read(case[0], &out, &len)) else try testing.expectEqual(0, code);
+        switch (code) {
+            @backingInt(Code.out_of_memory) => try testing.expectEqual(0, p.read(case[0], &out, &len)),
+            else => try testing.expectEqual(0, code),
+        }
         errdefer std.debug.print("{s}\nlacks {s}\n", .{ out[0..len], case[1] });
         try testing.expect(std.mem.indexOf(u8, out[0..len], case[1]) != null);
     }
@@ -2479,4 +2547,68 @@ test "a list whose pages hold more than an answer may is no answer, and one that
             } else try testing.expectEqual(case.want, taken);
         }
     }
+}
+
+test "empty-page record.query continuation fails with protocol_violation and does not starve buildHistory" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .running, null);
+    b.s.empty_record_pages = true;
+    try b.settle();
+    try testing.expectEqual(@as(?presenter_host.RecordReading, null), b.h.reading);
+    try testing.expectEqual(@backingInt(Code.protocol_violation), b.h.records.get(1).?.code);
+    try testing.expect(!b.h.is_history_stale);
+    try b.expectRead("{\"kind\":\"history_rows\",\"data\":{\"count\":20}}", "\"computer_names\":{\"1\":\"c1\"}");
+}
+
+test "mislabeled ports_preview_key reply on export_receipt is wiped from reply buffer" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .running, null);
+    try b.settle();
+    b.s.mislabels = true;
+    const code, const id = b.act("{\"do\":{\"kind\":\"export_receipt\",\"data\":{\"target\":{\"kind\":\"by_id\",\"data\":1},\"format\":\"jsonl\",\"include_record\":false,\"include_diffs\":false,\"dest_path\":null}}}");
+    try testing.expectEqual(0, code);
+    try b.settle();
+    try testing.expectEqual(@backingInt(Code.protocol_violation), b.job(id).code);
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(b.s.reply), "the-key") == null);
+}
+
+test "seq >= 2^63 works consistently across record_rows, record_inspector, and since_checkpoint" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .running, null);
+    const lines = b.s.records.getPtr(1).?;
+    lines.clearRetainingCapacity();
+    try lines.append(
+        b.s.arena(),
+        "{\"v\":1,\"seq\":9223372036854775808,\"prev\":\"" ++ &@as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"model_call\",\"model\":\"opus\"}",
+    );
+    try b.settle();
+    try b.expectRead("{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":10}}", "\"seq\":9223372036854775808");
+    try b.expectRead("{\"kind\":\"record_inspector\",\"data\":{\"computer\":1,\"seq\":9223372036854775808}}", "\"seq\":9223372036854775808");
+    try b.expectRead("{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}", "\"file_changes\":[]");
+}
+
+test "starting a local job bumps the jobs topic before it finishes" {
+    const Observe = struct {
+        var saw_bump: bool = false;
+        var before: u64 = 0;
+        fn run(_: std.mem.Allocator, _: []const u8, _: *const std.json.ObjectMap, progress: *const presenter.Local.Progress) error{OutOfMemory}!presenter.Local.Answer {
+            progress.p.mu.lock();
+            saw_bump = progress.p.versions.jobs > before;
+            progress.p.mu.unlock();
+            return .{ .code = 0, .text = &.{} };
+        }
+    };
+    const s: *Sim = try .create();
+    defer s.destroy();
+    const p = try s.openAt(gpa, "{\"hosts\":[{}]}", .{ .has_workers = false, .local = .{ .run = Observe.run } });
+    defer _ = p.close(.detach, 0);
+    var id: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"any\",\"args\":{}}}}", &.{}, &id));
+    Observe.saw_bump = false;
+    Observe.before = p.versions.jobs;
+    _ = p.stepLocally();
+    try testing.expect(Observe.saw_bump);
 }

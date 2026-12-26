@@ -15,6 +15,8 @@ const Value = std.json.Value;
 
 /// The verdicts held of one source at least, once it has more: as many as a host holds lines of a record.
 const held_min = record_log.lines_max;
+/// The most bytes of heap-allocated verdict strings held across all sources of one computer's opinions.
+pub const bytes_max = 8 * 1024 * 1024;
 
 /// The sources whose lines the matcher gives opinions of.
 const Source = enum { boundary, disk_tap, kernel_ring };
@@ -51,6 +53,13 @@ pub const Verdict = union(enum) {
             .null, .bool, .integer, .float, .number_string, .array => {},
         }
         return .{ .other = try std.json.Stringify.valueAlloc(gpa, v, .{}) };
+    }
+
+    fn bytes(verdict: Verdict) usize {
+        return switch (verdict) {
+            .fact_unattributed, .report_unverified, .other => |text| text.len,
+            .fact_matched, .fact_unverified_touched, .report_matched, .report_mismatch => 0,
+        };
     }
 
     fn free(verdict: Verdict, gpa: std.mem.Allocator) void {
@@ -112,6 +121,10 @@ pub fn mayBeAbout(l: *const receipts.Line) bool {
 pub const OpinionLog = struct {
     /// In the order the lines of each source were numbered.
     opinions: std.EnumArray(Source, std.ArrayList(Opinion)) = .initFill(.empty),
+    /// Heap bytes held in verdict strings per source and in aggregate.
+    source_bytes: std.EnumArray(Source, usize) = .initFill(0),
+    verdict_bytes: usize = 0,
+    verdict_bytes_max: usize = bytes_max,
     /// The lines of the file up to where it was read, those that do not read among them.
     lines: u64 = 0,
     /// The last of them as stored, none when empty: the engine leaves empty lines out. The file still goes
@@ -149,19 +162,63 @@ pub const OpinionLog = struct {
         if (line.n == 0) return;
         const held = log.opinions.getPtr(of);
         try held.ensureUnusedCapacity(gpa, 1);
-        put(held, gpa, .{ .line = line, .verdict = try .of(gpa, o.get("opinion") orelse return, is_report) });
+        log.put(of, gpa, .{ .line = line, .verdict = try .of(gpa, o.get("opinion") orelse return, is_report) });
     }
 
-    fn put(held: *std.ArrayList(Opinion), gpa: std.mem.Allocator, new: Opinion) void {
+    fn put(log: *OpinionLog, of: Source, gpa: std.mem.Allocator, new: Opinion) void {
+        const new_bytes = new.verdict.bytes();
+        if (new_bytes > log.verdict_bytes_max) {
+            new.verdict.free(gpa);
+            return;
+        }
+        const held = log.opinions.getPtr(of);
         const i = std.sort.partitionPoint(Opinion, held.items, new.line, Opinion.isBefore);
         if (i < held.items.len and std.meta.eql(held.items[i].line, new.line)) {
+            const old_bytes = held.items[i].verdict.bytes();
+            log.source_bytes.getPtr(of).* -= old_bytes;
+            log.verdict_bytes -= old_bytes;
             held.items[i].verdict.free(gpa);
             held.items[i] = new;
         } else held.insertAssumeCapacity(i, new);
+        log.source_bytes.getPtr(of).* += new_bytes;
+        log.verdict_bytes += new_bytes;
         // The oldest go once twice as many are held as are kept, so that the rest move few times.
-        if (held.items.len < 2 * held_min) return;
-        for (held.items[0..held_min]) |o| o.verdict.free(gpa);
-        held.replaceRangeAssumeCapacity(0, held_min, &.{});
+        if (held.items.len >= 2 * held_min) {
+            var freed: usize = 0;
+            for (held.items[0..held_min]) |o| {
+                freed += o.verdict.bytes();
+                o.verdict.free(gpa);
+            }
+            log.source_bytes.getPtr(of).* -= freed;
+            log.verdict_bytes -= freed;
+            held.replaceRangeAssumeCapacity(0, held_min, &.{});
+        }
+        log.trimBytes(gpa);
+    }
+
+    fn trimBytes(log: *OpinionLog, gpa: std.mem.Allocator) void {
+        while (log.verdict_bytes > log.verdict_bytes_max) {
+            var victim_source: Source = .boundary;
+            var max_bytes: usize = 0;
+            for (std.enums.values(Source)) |s| {
+                const b = log.source_bytes.get(s);
+                if (b > max_bytes) {
+                    max_bytes = b;
+                    victim_source = s;
+                }
+            }
+            if (max_bytes == 0) break;
+            const victim = log.opinions.getPtr(victim_source);
+            var freed: usize = 0;
+            var drop: usize = 0;
+            while (drop < victim.items.len and log.verdict_bytes - freed > log.verdict_bytes_max) : (drop += 1) {
+                freed += victim.items[drop].verdict.bytes();
+                victim.items[drop].verdict.free(gpa);
+            }
+            log.source_bytes.getPtr(victim_source).* -= freed;
+            log.verdict_bytes -= freed;
+            victim.replaceRangeAssumeCapacity(0, drop, &.{});
+        }
     }
 
     /// Takes in what `reading` read to its end, and leaves nothing there. Whether there was anything.
@@ -174,10 +231,13 @@ pub const OpinionLog = struct {
         }
         if (read.lines == log.lines) return false;
         for (&log.opinions.values, &read.opinions.values) |*held, *new| try held.ensureUnusedCapacity(gpa, new.items.len);
-        for (&log.opinions.values, &read.opinions.values) |*held, *new| {
-            for (new.items) |o| put(held, gpa, o);
+        for (std.enums.values(Source)) |s| {
+            const new = read.opinions.getPtr(s);
+            for (new.items) |o| log.put(s, gpa, o);
             new.clearRetainingCapacity();
+            read.source_bytes.set(s, 0);
         }
+        read.verdict_bytes = 0;
         log.lines = read.lines;
         std.mem.swap([]const u8, &log.last, &read.last);
         return true;
@@ -217,7 +277,7 @@ pub const Reading = struct {
     pub fn begin(gpa: std.mem.Allocator, held: *const OpinionLog, sizes: Sizes) error{OutOfMemory}!Reading {
         const is_first = held.last.len == 0;
         return .{
-            .log = .{ .lines = held.lines, .last = try gpa.dupe(u8, held.last) },
+            .log = .{ .lines = held.lines, .last = try gpa.dupe(u8, held.last), .verdict_bytes_max = held.verdict_bytes_max },
             .replaces = is_first,
             .step = if (is_first) .{ .find_end = .{} } else .read,
             .sizes = sizes,
@@ -248,13 +308,21 @@ pub const Reading = struct {
     }
 
     /// Takes the answer to `ask`: lines as stored, one per line.
-    pub fn take(r: *Reading, gpa: std.mem.Allocator, page: []const u8) error{OutOfMemory}!void {
+    pub fn take(r: *Reading, gpa: std.mem.Allocator, page: []const u8) error{ OutOfMemory, ProtocolViolation }!void {
         switch (r.step) {
             .ended => {},
             .find_end => |*f| {
                 const at = r.probed();
-                // There is no line after the last number, whatever the answer says.
-                if (page.len == 0 or at == std.math.maxInt(u64)) f.lacks = at else f.has = at;
+                if (page.len == 0) {
+                    f.lacks = at;
+                } else {
+                    // A peer claiming lines exist past the last u64 line number violates the protocol.
+                    if (at == std.math.maxInt(u64)) {
+                        r.step = .ended;
+                        return error.ProtocolViolation;
+                    }
+                    f.has = at;
+                }
                 const end = f.lacks orelse return;
                 // Nothing is half way between two lines that follow one another.
                 if (f.has > 0 and end - f.has > @max(r.sizes.end_within, 1)) return;
@@ -265,13 +333,13 @@ pub const Reading = struct {
         }
     }
 
-    fn takeLines(r: *Reading, gpa: std.mem.Allocator, page: []const u8) error{OutOfMemory}!void {
+    fn takeLines(r: *Reading, gpa: std.mem.Allocator, page: []const u8) error{ OutOfMemory, ProtocolViolation }!void {
         var state: std.heap.ArenaAllocator = .init(gpa);
         defer state.deinit();
         // The engine numbers an empty line and leaves it out, so lines before the last held can come first.
         var follows = r.log.last.len == 0;
         var last: []const u8 = "";
-        var count: u32 = 0;
+        var count: usize = 0;
         var new: u64 = 0;
         var lines = std.mem.tokenizeScalar(u8, page, '\n');
         while (lines.next()) |line| : (count += 1) {
@@ -284,10 +352,16 @@ pub const Reading = struct {
         }
         if (!follows) return r.startOver(gpa);
         if (new > 0) {
+            const next_lines = std.math.add(u64, r.log.lines, new) catch |err| switch (err) {
+                error.Overflow => {
+                    r.step = .ended;
+                    return error.ProtocolViolation;
+                },
+            };
             const kept = try gpa.dupe(u8, last);
             gpa.free(r.log.last);
             r.log.last = kept;
-            r.log.lines += new;
+            r.log.lines = next_lines;
         }
         if (count < r.sizes.page or new == 0) r.step = .ended;
     }
@@ -295,7 +369,9 @@ pub const Reading = struct {
     /// The file no longer holds the line read last: the end of it was taken off, and others may have been
     /// written since. What was read of it says nothing now.
     fn startOver(r: *Reading, gpa: std.mem.Allocator) void {
+        const max_bytes = r.log.verdict_bytes_max;
         r.log.deinit(gpa);
+        r.log.verdict_bytes_max = max_bytes;
         r.replaces = true;
         r.step = if (r.starts == starts_max) .ended else .{ .find_end = .{} };
         r.starts += 1;
