@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import RavineClient
+import RavineTestSupport
 import Testing
 
 @testable import RavineAppCore
@@ -566,55 +567,80 @@ func scratchFolder() throws -> URL {
                 enabled: true, categories: .all, enableValidation: true, enableStepCapture: true, outputPath: path,
                 retainInMemory: true),
             sink: lines.sink)
-        let backend = TestPresenterBackend(hostNames: [nil])
-        let bridge = try PresenterBridge(client: backend, hosts: [.local])
-        let window = WindowState(host: .local, tracer: tracer)
-        backend.stageProjection(PresenterTestWire.projection(
-            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .open)],
-            secrets: [PresenterTestWire.secretRow(id: 1, name: "github", hosts: ["api.github.com"])]
-        ), host: 0, phase: .live, notify: false)
-        bridge.sync()
-        window.reconcile(with: bridge.projection)
 
-        tracer.registerStateDumper(name: "window") { [weak window, weak bridge] in
-            guard let window, let bridge else { return nil }
-            return [
-                "overviewMode": window.overviewMode.rawValue,
-                "secrets": String(bridge.fleetSummary.secretCount),
-            ]
-        }
+        let engineFolder = try E2EFolder()
+        let engine = try EngineProcess(.mock, dataDirectory: engineFolder.data)
+        let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: engineFolder.data))])
+        var failure: (any Error)?
+        do {
+            #expect(bridge.handle is PresenterHandle, "secret-never-written-down trace check runs through real PresenterHandle")
+            try await waitUntil("real engine bridge is live") {
+                bridge.connectionState == .live && bridge.projection != nil
+            }
+            guard case .started(let setupId) = try bridge.act(.setUpComputer(name: "dev-box", networkMode: .open)) else {
+                throw E2EFailure("setUpComputer not started")
+            }
+            try await waitUntil("dev-box set up") {
+                if case .ended? = bridge.actions[setupId] { return bridge.projection?.computers.first?.state == .stopped }
+                return false
+            }
+            let computer = try #require(bridge.projection?.computers.first?.id)
+            let window = WindowState(host: .local, defaults: nil, tracer: tracer)
+            window.reconcile(with: bridge.projection)
 
-        let value = SecretBytes(copying: Array(planted.utf8))
-        _ = try bridge.act(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value), on: .local)
-        #expect(value.isWiped)
-        #expect(backend.recordedActions.last?.matchesSecret(planted.utf8) == true)
-        window.overviewMode = .history
-        window.openComputer(1, in: bridge.projection)
-        tracer.dumpSnapshot(reason: "test")
-        try await bridge.close()
-        tracer.flush()
+            tracer.registerStateDumper(name: "window") { [weak window, weak bridge] in
+                guard let window, let bridge else { return nil }
+                return [
+                    "overviewMode": window.overviewMode.rawValue,
+                    "secrets": String(bridge.fleetSummary.secretCount),
+                ]
+            }
 
-        let names = Set(tracer.capturedEvents.map(\.name))
-        for name in ["window.overviewMode", "window.activeView"] {
-            #expect(names.contains(name), "\(name) not traced: \(names.sorted())")
-        }
-        #expect(tracer.capturedEvents.allSatisfy { $0.category == "store" })
-        // The snapshot has the window's state.
-        let snapshot = lines.all.last { $0.contains(#""record":"snapshot""#) }
-        #expect(snapshot?.contains(#""overviewMode":"history""#) == true)
-        #expect(snapshot?.contains(#""secrets":"1""#) == true)
+            let value = SecretBytes(copying: Array(planted.utf8))
+            guard case .started(let addId) = try bridge.act(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value), on: .local) else {
+                throw E2EFailure("addSecret not started")
+            }
+            #expect(value.isWiped)
+            try await waitUntil("secret added in real engine") {
+                if case .ended? = bridge.actions[addId] {
+                    return bridge.projection?.secrets.contains { $0.name == "github" } == true
+                }
+                return false
+            }
+            window.reconcile(with: bridge.projection)
+            window.overviewMode = .history
+            window.openComputer(computer, in: bridge.projection)
+            tracer.dumpSnapshot(reason: "test")
+            tracer.flush()
 
-        // Nowhere the tracer writes holds the value.
-        let file = try String(contentsOfFile: path, encoding: .utf8)
-        #expect(!file.isEmpty)
-        for text in [file, lines.all.joined(), tracer.ringBuffer.prettyPrint(), tracer.dumpSnapshot(reason: "after")] {
-            #expect(!text.contains(planted))
-            #expect(!text.contains("PLANTED"))
+            let names = Set(tracer.capturedEvents.map(\.name))
+            for name in ["window.overviewMode", "window.activeView"] {
+                #expect(names.contains(name), "\(name) not traced: \(names.sorted())")
+            }
+            #expect(tracer.capturedEvents.allSatisfy { $0.category == "store" })
+            // The snapshot has the window's state.
+            let snapshot = lines.all.last { $0.contains(#""record":"snapshot""#) }
+            #expect(snapshot?.contains(#""overviewMode":"history""#) == true)
+            #expect(snapshot?.contains(#""secrets":"1""#) == true)
+
+            // Nowhere the tracer writes holds the value.
+            let file = try String(contentsOfFile: path, encoding: .utf8)
+            #expect(!file.isEmpty)
+            for text in [file, lines.all.joined(), tracer.ringBuffer.prettyPrint(), tracer.dumpSnapshot(reason: "after")] {
+                #expect(!text.contains(planted))
+                #expect(!text.contains("PLANTED"))
+            }
+            for e in tracer.capturedEvents {
+                #expect(!e.fields.values.contains { $0.contains("PLANTED") })
+            }
+            #expect(tracer.failedChecks == 0)
+        } catch {
+            failure = error
         }
-        for e in tracer.capturedEvents {
-            #expect(!e.fields.values.contains { $0.contains("PLANTED") })
-        }
-        #expect(tracer.failedChecks == 0)
+        try? await bridge.close()
+        engine.terminate()
+        try engineFolder.remove()
+        if let failure { throw failure }
     }
 
     @Test func aStoreWithoutATracerOrWithAnOffOneTracesNothing() async throws {

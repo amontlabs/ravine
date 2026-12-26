@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RavineTestSupport
 import Testing
 
 @testable import RavineAppCore
@@ -448,28 +449,54 @@ final class ExtensionsTestSim: @unchecked Sendable {
 
     /// Importing keeps the manifest and changes no computer (`importing-changes-nothing`); a
     /// manifest that asks for a tool is refused with the engine's reason and the path to it.
+    /// Exercised end-to-end against a real `ravine-e2e-engine` and real `PresenterHandle`.
     @Test func importIsInertAndAMalformedManifestIsRefusedWithItsField() async throws {
-        try await withSetup { s in
-            let h = s.h
-            let before = try #require(h.bridge.projection)
-            let result = await h.window.importExtension(manifest: try Self.geminiCLI(), via: h.bridge)
+        let folder = try E2EFolder()
+        let engine = try EngineProcess(.mock, dataDirectory: folder.data)
+        let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+        var failure: (any Error)?
+        do {
+            #expect(bridge.handle is PresenterHandle, "plan/extensions contract must run through real PresenterHandle")
+            try await waitUntil("real engine bridge is live") {
+                bridge.connectionState == .live && bridge.projection != nil
+            }
+            guard case .started(let setupId) = try bridge.act(.setUpComputer(name: "dev-box", networkMode: .limited)) else {
+                throw E2EFailure("setUpComputer not started")
+            }
+            try await waitUntil("dev-box set up") {
+                if case .ended? = bridge.actions[setupId] { return bridge.projection?.computers.first?.state == .stopped }
+                return false
+            }
+            let computer = try #require(bridge.projection?.computers.first { $0.name == "dev-box" }?.id)
+            let window = WindowState(host: .local, defaults: nil)
+            window.reconcile(with: bridge.projection)
+            try bridge.show(PresenterView(computer: computer, docks: [.extensions], pollsFleet: true))
+            try await waitUntil("shipped extensions loaded from real engine") {
+                (try? bridge.kept(.extensions).value?.extensions.contains { $0.id == "anthropic" }) == true
+            }
+
+            let before = try #require(bridge.projection)
+            let result = await window.importExtension(manifest: try Self.geminiCLI(), via: bridge)
             guard case .imported(let id, let digest) = result else {
                 Issue.record("not imported: \(result)")
                 return
             }
-            h.sync()
             #expect(id == "gemini-cli" && digest.count == 64)
-            let after = try #require(h.bridge.projection)
+            try await waitUntil("imported extension listed by real engine") {
+                (try? bridge.kept(.extensions).value?.extensions.contains { $0.id == "gemini-cli" }) == true
+            }
+            let after = try #require(bridge.projection)
             #expect(after.seq == before.seq, "no event")
             #expect(after.computers == before.computers && after.rules == before.rules && after.extensions.isEmpty)
-            let listed = ExtensionCatalog.rows(list: extensionList(h), projection: h.bridge.projection, computer: s.computer)
+            let listed = ExtensionCatalog.rows(
+                list: try? bridge.kept(.extensions).value, projection: bridge.projection, computer: computer)
             let row = try #require(listed.first { $0.id == "gemini-cli" })
             #expect(row.origin == .imported && row.status == .notInstalled && row.offers == [.install, .remove])
 
             var tools = try JSONSerialization.jsonObject(with: Self.geminiCLI()) as? [String: Any] ?? [:]
             tools["id"] = "asks-for-a-tool"
             tools["tools"] = ["shell"]
-            let refused = await h.window.importExtension(manifest: try Self.manifest(tools), via: h.bridge)
+            let refused = await window.importExtension(manifest: try Self.manifest(tools), via: bridge)
             guard case .refused(let refusal) = refused else {
                 Issue.record("not refused: \(refused)")
                 return
@@ -477,7 +504,8 @@ final class ExtensionsTestSim: @unchecked Sendable {
             #expect(refusal.code == .manifestRefused && refusal.reason == "unknownTool" && refusal.field == "tools[0]")
             #expect(ExtensionsPanel.refusalText(refusal).hasSuffix(
                 " (unknownTool at tools[0]): this Ravine gives an extension no tools: leave the list empty."))
-            let notJSON = await h.window.importExtension(manifest: Data("{".utf8), via: h.bridge)
+
+            let notJSON = await window.importExtension(manifest: Data("{".utf8), via: bridge)
             guard case .refused(let broken) = notJSON else {
                 Issue.record("not refused: \(notJSON)")
                 return
@@ -485,16 +513,23 @@ final class ExtensionsTestSim: @unchecked Sendable {
             #expect(broken.reason == "notJson" && broken.field.isEmpty)
             #expect(ExtensionsPanel.refusalText(broken) == "Refused: the manifest, line 1 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many.")
             #expect(ExtensionsPanel.refusalText(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")) == "Refused: notJson")
-            // A shipped id is refused, not replaced.
+
+            // A shipped id is refused by the real engine, not replaced.
             tools["id"] = "anthropic"
             tools["tools"] = []
-            guard case .refused(let shipped) = await h.window.importExtension(manifest: try Self.manifest(tools), via: h.bridge) else {
+            guard case .refused(let shipped) = await window.importExtension(manifest: try Self.manifest(tools), via: bridge) else {
                 Issue.record("a shipped id was imported")
                 return
             }
             #expect(shipped.code == .shippedWithRavine)
-            #expect(h.bridge.projection?.seq == before.seq, "no refusal changed anything")
+            #expect(bridge.projection?.seq == before.seq, "no refusal changed anything")
+        } catch {
+            failure = error
         }
+        try? await bridge.close()
+        engine.terminate()
+        try folder.remove()
+        if let failure { throw failure }
     }
 
     /// A rule of an extension is shown whole: eight values, the last of which lets a model that runs in

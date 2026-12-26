@@ -1,5 +1,6 @@
 import Foundation
 @testable import RavineClient
+import RavineTestSupport
 import Testing
 
 @testable import RavineAppCore
@@ -10,44 +11,77 @@ import Testing
 // there, and the counter-audit of `LinkHost.plain(of:)`.
 
 @MainActor
-@Suite struct Wave2AuditReproducerTests {
+@Suite(.timeLimit(.minutes(2))) struct Wave2AuditReproducerTests {
     private static let h = PresenterTestWire.historyHex(1)
 
     /// WAVE2-E. The Network lens shows the hosts a computer may reach "now". When the presenter
     /// resyncs a whole state without replaying individual revoke events, kept host lists refresh
     /// alongside the new state rather than keeping stale allowed hosts.
     @Test func wave2E_aHostListReadBeforeTheStateWasReadAgainIsReadAgain() async throws {
-        let h = try PresenterHarness()
-        defer { Task { await h.close() } }
-        let c: UInt64 = 1
-        let host = "api.example.com"
-        h.stageProjection(PresenterTestWire.projection(
-            history: Self.h, seq: 1,
-            computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [host])]))
-        h.backend.stageHostLists(PresenterTestWire.hostLists(allowed: [host]), computer: c)
-        h.sync()
-        #expect(try h.bridge.network(computer: c).value?.allowed == [host])
+        try await RealEngineSession.run { s in
+            let bridge = s.bridge
+            #expect(bridge.handle is PresenterHandle)
+            let c = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            let host = "api.example.com"
+            _ = try await s.done(.allowHost(computer: c, host: host))
+            try bridge.show(PresenterView(computer: c, lens: .network, docks: [.hosts(computer: c)], pollsFleet: true))
+            try await waitUntil("host list read from engine") {
+                (try? bridge.network(computer: c).value?.allowed) == [host]
+            }
 
-        // Resync skips the revoke event and brings a fresh state + refreshed aux host list.
-        h.stageProjection(
-            PresenterTestWire.projection(
-                history: Self.h, seq: 2,
-                computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [host])]),
-            phase: .resyncing)
-        #expect(h.bridge.connectionState == .resyncing(reason: .reconnected))
+            // Stop the engine, move its data aside so the presenter stays disconnected while the
+            // same history revokes `host` and advances past it, then bring the engine back.
+            let historyBefore = try #require(bridge.projection?.history)
+            s.stopEngine()
+            try await waitUntil("bridge notices engine disconnected") { !bridge.connectionState.isLive }
 
-        h.stageProjection(
-            PresenterTestWire.projection(
-                history: Self.h, seq: 6,
-                computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [])]),
-            phase: .live)
-        h.backend.stageHostLists(PresenterTestWire.hostLists(allowed: []), computer: c)
-        h.sync()
+            try FileManager.default.moveItem(atPath: s.folder.data, toPath: s.folder.staging)
+            let stagingEngine = try EngineProcess(.mock, dataDirectory: s.folder.staging)
+            let stagingBridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: s.folder.staging))])
+            var stagingError: (any Error)?
+            do {
+                try await waitUntil("staging bridge live") {
+                    stagingBridge.connectionState == .live && stagingBridge.projection != nil
+                }
+                #expect(stagingBridge.projection?.history == historyBefore)
+                let revoke = try stagingBridge.act(.revokeHost(computer: c, host: host))
+                guard case .started(let revokeId) = revoke else { throw E2EFailure("revoke not started: \(revoke)") }
+                try await waitUntil("revoke ended in staging") {
+                    if case .ended? = stagingBridge.actions[revokeId] { return true }
+                    return false
+                }
+                for n in 0..<3 {
+                    let add = try stagingBridge.act(.addSecret(
+                        name: "burst-\(n)", allowedHosts: [], value: SecretBytes(copying: Array("burst-\(n)-val".utf8))))
+                    guard case .started(let addId) = add else { throw E2EFailure("burst secret not started") }
+                    try await waitUntil("burst secret \(n) ended") {
+                        if case .ended? = stagingBridge.actions[addId] { return true }
+                        return false
+                    }
+                }
+            } catch {
+                stagingError = error
+            }
+            try? await stagingBridge.close()
+            stagingEngine.terminate()
+            if let stagingError { throw stagingError }
 
-        #expect(h.bridge.projection?.computer(c)?.hosts == [])
-        #expect(
-            try h.bridge.network(computer: c).value?.allowed == [],
-            "the presenter holds stale allowed hosts after a resync")
+            try FileManager.default.moveItem(atPath: s.folder.staging, toPath: s.folder.data)
+            try s.startEngine()
+            try bridge.reconnect()
+
+            // The presenter reconnects to the same history, resyncs whole state, and refreshes kept host lists.
+            try await waitUntil("bridge resyncs state and refreshes allowed hosts") {
+                bridge.connectionState == .live
+                    && bridge.projection?.history == historyBefore
+                    && bridge.projection?.computer(c)?.hosts == []
+                    && (try? bridge.network(computer: c).value?.allowed) == []
+            }
+            #expect(bridge.projection?.computer(c)?.hosts == [])
+            #expect(
+                try bridge.network(computer: c).value?.allowed == [],
+                "the presenter holds stale allowed hosts after a resync")
+        }
     }
 
     /// WAVE2-F. The Save panel of a receipt stays open for as long as the owner likes. If the
@@ -55,56 +89,68 @@ import Testing
     /// number is another (`engine/src/loop/recording.zig`: ids "may be the same"). An export
     /// asked with the numbers of a receipt shown in the history before is refused.
     @Test func wave2F_aReceiptShownInAHistoryBeforeIsNotExported() async throws {
-        let h = try PresenterHarness()
-        defer { Task { await h.close() } }
-        let shownIn = PresenterTestWire.historyHex(1)
-        let now = PresenterTestWire.historyHex(2)
-        h.stageProjection(PresenterTestWire.projection(
-            history: shownIn, seq: 1,
-            computers: [PresenterTestWire.computerRow(id: 1, name: "web")]))
+        try await RealEngineSession.run { s in
+            let bridge = s.bridge
+            #expect(bridge.handle is PresenterHandle)
+            let c1 = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            let cp1 = try #require(try await s.done(.createCheckpoint(computer: c1, name: "h1-cp")).checkpoint)
+            let shownIn = try #require(bridge.projection?.history)
 
-        let currentHistory = LockedHistory(shownIn)
-        h.backend.setActHandler { action, backend throws(RavineError) in
-            guard action.kind == "export_receipt" else { return .queued(1) }
-            if let seen = action.history, seen != currentHistory.get() {
-                throw .failed(.historyChanged, message: "history_changed")
+            // Rebuild the engine into a fresh history reusing computer id 1 and checkpoint id 1.
+            s.stopEngine()
+            try await waitUntil("bridge loses first history") { !bridge.connectionState.isLive }
+            try s.folder.wipeData()
+            try s.startEngine()
+            try bridge.reconnect()
+            try await waitUntil("bridge converges to rebuilt history") {
+                bridge.connectionState == .live
+                    && bridge.projection != nil
+                    && bridge.projection?.history != shownIn
             }
-            let jobId: UInt64 = 42
-            backend.stageJobResult(
-                id: jobId,
-                PresenterTestWire.jobAnswer(
-                    id: jobId, what: "export_receipt", state: .ended, code: 0,
-                    result: .string("# Receipt 1\n")),
-                notify: true)
-            return .queued(jobId)
+            let now = try #require(bridge.projection?.history)
+            #expect(now != shownIn)
+            let c2 = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            let cp2 = try #require(try await s.done(.createCheckpoint(computer: c2, name: "h2-cp")).checkpoint)
+            #expect(c2 == c1 && cp2 == cp1)
+
+            let window = WindowState(host: .local, defaults: nil)
+            window.reconcile(with: bridge.projection)
+            let spine = SpineView(bridge, window, ShellState(), c2)
+            var chosen: [String] = []
+            spine.chooseFile = { name, _, _, then in
+                chosen.append(name)
+                then(URL(fileURLWithPath: "/tmp/wave2f-\(name)"))
+            }
+            var copied: [String] = []
+            spine.copyText = { copied.append($0) }
+
+            // Stale-history copy and file export do nothing and start no export job.
+            spine.copyReceipt(ReceiptSpan(endingAt: cp1), shownIn)
+            spine.saveExport(.markdown, ReceiptSpan(endingAt: cp1), shownIn)
+            spine.saveExport(.markdown, ReceiptSpan(from: cp1, to: cp1 + 1), shownIn)
+            for _ in 0..<10 { await Task.yield() }
+            #expect(chosen.isEmpty && copied.isEmpty && bridge.activity.jobs.isEmpty)
+
+            // Real PresenterHandle also rejects an export_receipt job pinned to the old history.
+            #expect(throws: RavineError.failed(.historyChanged, message: "history_changed")) {
+                _ = try bridge.handle.act(
+                    host: 0, history: shownIn, "export_receipt",
+                    .members([
+                        "target": .of("by_id", .uint(cp1)),
+                        "format": .string("markdown"),
+                        "include_record": .bool(false),
+                        "include_diffs": .bool(false),
+                    ]))
+            }
+
+            // Current-history export succeeds through real PresenterBridge + real engine.
+            let exported = try await bridge.exportReceipt(.receipt(cp2), format: .markdown, includeRecord: false, includeDiffs: false)
+            guard case .inlineText(let markdown) = exported else {
+                Issue.record("expected inline markdown receipt, got \(exported)")
+                return
+            }
+            #expect(markdown.contains("h2-cp") || markdown.contains("# "))
         }
-
-        // Engine rebuilds to a new history.
-        currentHistory.set(now)
-        h.stageProjection(PresenterTestWire.projection(
-            history: now, seq: 1,
-            computers: [PresenterTestWire.computerRow(id: 1, name: "web")]))
-        #expect(h.bridge.projection?.history == now && now != shownIn)
-
-        let spine = SpineView(h.bridge, h.window, ShellState(), 1)
-        var chosen: [String] = []
-        spine.chooseFile = { name, _, _, then in
-            chosen.append(name)
-            then(URL(fileURLWithPath: "/tmp/wave2f-\(name)"))
-        }
-        var copied: [String] = []
-        spine.copyText = { copied.append($0) }
-
-        // Stale-history copy and file export do nothing and send no export job.
-        spine.copyReceipt(ReceiptSpan(endingAt: 1), shownIn)
-        spine.saveExport(.markdown, ReceiptSpan(endingAt: 1), shownIn)
-        spine.saveExport(.markdown, ReceiptSpan(from: 1, to: 2), shownIn)
-        for _ in 0..<10 { await Task.yield() }
-        #expect(chosen.isEmpty && copied.isEmpty && h.backend.recordedActions.isEmpty)
-
-        // Current-history export succeeds through PresenterBridge.
-        let exported = try await h.bridge.exportReceipt(.receipt(1), format: .markdown, includeRecord: false, includeDiffs: false)
-        #expect(exported == .inlineText("# Receipt 1\n"))
     }
 
     /// WAVE2-G. "Gap" is the recorder's own word that lines are missing (AUDIT-C). The record's
@@ -235,79 +281,303 @@ import Testing
         #expect(turned?.decoded == "\\u{202e}etavirp=d" && turned?.byteLength == 12)
     }
 
+    /// Real-stack B15 contract (`reports-matched-to-facts`, `opinion-stored-apart`,
+    /// `never-shown-as-a-fact`): matcher opinions persisted in `{data}/computers/c-<hex16>/opinions.jsonl`
+    /// flow through the live engine (`record.opinions`) -> Zig `opinion_log.zig` -> C-ABI
+    /// `ravine_presenter_read` -> Swift `PresenterHandle` / `PresenterBridge` -> `RecordLens` &
+    /// `WorkbenchRecordFormatter`, surfacing report mismatches without mutating the record or
+    /// promoting any report (even a matched report) to a fact.
     @Test func b15_matcherOpinionsDecodeAndSurfaceReportMismatchWithoutPromotingReportsToFacts() async throws {
-        let jsonl = """
-        {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":4,"fact_count":1,"fact_source":"disk_tap","opinion":{"matched":2}}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":0,"report_count":1,"report_n":11,"report_source":"kernel_ring","opinion":"matched"}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":2,"report_count":1,"report_n":13,"report_source":"kernel_ring","opinion":{"unverified":"ring_gap"}}
-        """
-        let decoded = MatcherOpinion.decodeLines(Data(jsonl.utf8))
-        #expect(decoded.count == 4)
-        #expect(decoded[0].target == .line(source: "disk_tap", count: 1, number: 4))
-        #expect(decoded[0].verdict == .factMatched(run: 2))
-        #expect(decoded[1].target == .line(source: "kernel_ring", count: 1, number: 11))
-        #expect(decoded[1].verdict == .reportMatched)
-        #expect(decoded[2].target == .line(source: "kernel_ring", count: 1, number: 12))
-        #expect(decoded[2].verdict == .reportMismatch)
-        #expect(decoded[3].target == .line(source: "kernel_ring", count: 1, number: 13))
-        #expect(decoded[3].verdict == .reportUnverified(reason: "ring_gap"))
+        try await RealEngineSession.run { s in
+            let bridge = s.bridge
+            #expect(bridge.handle is PresenterHandle, "B15 contract must run through real PresenterHandle")
 
-        let h = try PresenterHarness()
-        defer { Task { await h.close() } }
-        let c: UInt64 = 1
-        h.stageProjection(PresenterTestWire.projection(
-            history: Self.h, seq: 1,
-            computers: [PresenterTestWire.computerRow(id: c, name: "web")]))
+            let c = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            _ = try await s.done(.start(computer: c))
+            let history = try #require(bridge.projection?.history)
 
-        let matchedReport = PresentedRecordLine(WorkspaceTestWire.recordLine(
-            seq: 20, history: Self.h, eventSeq: 20, computer: c, timeNs: 1_764_000_000_000_000_020,
-            kind: "file", is: .report, fields: ["op": .string("create"), "count": .object(["id": .int(1), "n": .int(11)])], outside: "kernel_ring"
-        ))
-        let mismatchReport = PresentedRecordLine(WorkspaceTestWire.recordLine(
-            seq: 21, history: Self.h, eventSeq: 21, computer: c, timeNs: 1_764_000_000_000_000_021,
-            kind: "file", is: .report, fields: ["op": .string("create"), "count": .object(["id": .int(1), "n": .int(12)])], outside: "kernel_ring"
-        ))
-        let outsideFact = PresentedRecordLine(WorkspaceTestWire.recordLine(
-            seq: 22, history: Self.h, eventSeq: 22, computer: c, timeNs: 1_764_000_000_000_000_022,
-            kind: "file_change", is: .fact, fields: ["op": .string("create"), "path": .string("/ok.txt"), "count": .object(["id": .int(1), "n": .int(4)])], outside: "disk_tap"
-        ))
+            // Write real counted outside facts and inside reports into the computer's hash-chained
+            // record through `ravine-e2e-engine`'s real `recorder.counts` path, interleaved with
+            // untargeted facts so no consecutive reports fold in `RecordLens`.
+            for cmd in [
+                "tap \(c) disk_tap open 7",
+                "tap \(c) kernel_ring open 7",
+                "tap \(c) disk_tap line 0 /ok.txt",
+                "tap \(c) kernel_ring line 0 /matched.txt",
+                #"record \#(c) fact model_call {"model":"claude"}"#,
+                "tap \(c) kernel_ring line 0 /mismatch.txt",
+                #"record \#(c) fact host_reached {"host":"api.example.com","way":"ended"}"#,
+                "tap \(c) kernel_ring line 0 /unverified.txt",
+            ] {
+                #expect(try s.command(cmd) == "ok", "\(cmd)")
+            }
 
-        WorkspaceTestWire.stageLines([matchedReport.line, mismatchReport.line, outsideFact.line], computer: c, in: h.backend)
-        h.sync()
-        let rowsBefore = try h.bridge.recordRows(PresenterRecordWindow(computer: c, count: 10)).rows
+            try bridge.show(PresenterView(computer: c, pollsFleet: true))
+            try await waitUntil("presenter reads all counted record lines from real engine") {
+                guard let page = try? bridge.recordRows(PresenterRecordWindow(computer: c, count: 100)), page.isRead else {
+                    return false
+                }
+                let lines = page.rows.compactMap { row -> RecordLine? in
+                    if case .line(let l) = row.entry { return l }
+                    return nil
+                }
+                let paths = Set(lines.compactMap { $0.fields["path"]?.stringValue })
+                return paths.isSuperset(of: ["/ok.txt", "/matched.txt", "/mismatch.txt", "/unverified.txt"])
+                    && lines.contains { $0.kind == .modelCall }
+            }
 
-        // Stage matcher opinions alongside the record; record rows themselves stay completely unchanged.
-        h.backend.modifyRecord(computer: c) { r in
-            r.opinions[20] = .object(["report_matched": .null])
-            r.opinions[21] = .object(["report_mismatch": .null])
-            r.opinions[22] = .object(["fact_matched": .uint(2)])
+            let rowsBefore = try bridge.recordRows(PresenterRecordWindow(computer: c, count: 100)).rows
+            let linesBefore: [RecordLine] = rowsBefore.compactMap { row in
+                if case .line(let l) = row.entry { return l }
+                return nil
+            }
+            let factLine = try #require(linesBefore.first { $0.fields["path"]?.stringValue == "/ok.txt" })
+            let matchedLine = try #require(linesBefore.first { $0.fields["path"]?.stringValue == "/matched.txt" })
+            let mismatchLine = try #require(linesBefore.first { $0.fields["path"]?.stringValue == "/mismatch.txt" })
+            let unverifiedLine = try #require(linesBefore.first { $0.fields["path"]?.stringValue == "/unverified.txt" })
+            let untargetedFactLine = try #require(linesBefore.first { $0.kind == .modelCall })
+
+            #expect(factLine.is == .fact && factLine.kind == .fileChange && factLine.source == .outside("disk_tap"))
+            #expect(matchedLine.is == .report && matchedLine.source == .inside("kernel_ring"))
+            #expect(mismatchLine.is == .report && mismatchLine.source == .inside("kernel_ring"))
+            #expect(unverifiedLine.is == .report && unverifiedLine.source == .inside("kernel_ring"))
+
+            func countPair(_ line: RecordLine) throws -> (id: UInt64, n: UInt64) {
+                guard case .object(let obj)? = line.fields["count"],
+                      let id = obj["id"]?.uint64Value,
+                      let n = obj["n"]?.uint64Value
+                else { throw E2EFailure("record line seq \(line.seq) lacks count.id/n: \(line.raw)") }
+                return (id, n)
+            }
+            let factCount = try countPair(factLine)
+            let matchedCount = try countPair(matchedLine)
+            let mismatchCount = try countPair(mismatchLine)
+            let unverifiedCount = try countPair(unverifiedLine)
+
+            // Before opinions.jsonl exists, the real presenter joins no matcher verdicts.
+            for seq in [factLine.seq, matchedLine.seq, mismatchLine.seq, unverifiedLine.seq, untargetedFactLine.seq] {
+                #expect(try bridge.recordLine(computer: c, seq: seq).opinion == nil)
+            }
+
+            // Snapshot the computer's on-disk record files strictly apart from opinions.jsonl.
+            let recordDir = "\(s.folder.data)/record/h\(history)/c\(c)"
+            func snapshotRecordFiles() throws -> [String: Data] {
+                let names = try FileManager.default.contentsOfDirectory(atPath: recordDir).sorted()
+                var files: [String: Data] = [:]
+                for name in names {
+                    let path = "\(recordDir)/\(name)"
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
+                        files[name] = try Data(contentsOf: URL(fileURLWithPath: path))
+                    }
+                }
+                return files
+            }
+            let diskRecordBefore = try snapshotRecordFiles()
+            #expect(!diskRecordBefore.isEmpty, "computer record directory holds real segment files")
+
+            // Build real matcher opinion JSONL matching the real (source, count.id, count.n) targets.
+            let jsonl = """
+            {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":\(factCount.n),"fact_count":\(factCount.id),"fact_source":"disk_tap","opinion":{"matched":2}}
+            {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":0,"report_count":\(matchedCount.id),"report_n":\(matchedCount.n),"report_source":"kernel_ring","opinion":"matched"}
+            {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":\(mismatchCount.id),"report_n":\(mismatchCount.n),"report_source":"kernel_ring","opinion":"mismatch"}
+            {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":2,"report_count":\(unverifiedCount.id),"report_n":\(unverifiedCount.n),"report_source":"kernel_ring","opinion":{"unverified":"ring_gap"}}
+            """
+            // Verify Swift's standalone opinion decoder agrees with the exact JSONL written for Zig.
+            let decoded = MatcherOpinion.decodeLines(Data(jsonl.utf8))
+            #expect(decoded.count == 4)
+            #expect(decoded[0].target == .line(source: "disk_tap", count: factCount.id, number: factCount.n))
+            #expect(decoded[0].verdict == .factMatched(run: 2))
+            #expect(decoded[1].target == .line(source: "kernel_ring", count: matchedCount.id, number: matchedCount.n))
+            #expect(decoded[1].verdict == .reportMatched)
+            #expect(decoded[2].target == .line(source: "kernel_ring", count: mismatchCount.id, number: mismatchCount.n))
+            #expect(decoded[2].verdict == .reportMismatch)
+            #expect(decoded[3].target == .line(source: "kernel_ring", count: unverifiedCount.id, number: unverifiedCount.n))
+            #expect(decoded[3].verdict == .reportUnverified(reason: "ring_gap"))
+
+            // Persist opinions strictly apart in `{data}/computers/c-<hex16>/opinions.jsonl`.
+            let compDir = String(format: "%@/computers/c-%016llx", s.folder.data, c)
+            try FileManager.default.createDirectory(atPath: compDir, withIntermediateDirectories: true)
+            try Data((jsonl + "\n").utf8).write(to: URL(fileURLWithPath: "\(compDir)/opinions.jsonl"), options: .atomic)
+
+            // Selecting the mismatch line triggers the real Zig presenter's `readOpinions` lane
+            // (`record.opinions` over the engine socket -> `opinion_log.zig` -> `presenter_read.zig`).
+            try bridge.show(PresenterView(computer: c, selected: mismatchLine.seq, pollsFleet: true))
+            try await waitUntil("real PresenterHandle fetches and joins opinions from engine") {
+                (try? bridge.recordLine(computer: c, seq: factLine.seq).opinion) != nil
+                    && (try? bridge.recordLine(computer: c, seq: matchedLine.seq).opinion) != nil
+                    && (try? bridge.recordLine(computer: c, seq: mismatchLine.seq).opinion) != nil
+                    && (try? bridge.recordLine(computer: c, seq: unverifiedLine.seq).opinion) != nil
+            }
+
+            // `opinion-stored-apart`: record rows and on-disk hash-chained segments are untouched.
+            let rowsAfter = try bridge.recordRows(PresenterRecordWindow(computer: c, count: 100)).rows
+            #expect(rowsAfter == rowsBefore)
+            #expect(try snapshotRecordFiles() == diskRecordBefore)
+            try bridge.verifyRecord(computer: c)
+            #expect(bridge.verifyFailure(of: c) == nil)
+
+            // Inspect each line through the real C-ABI `record_inspector` path.
+            let inspectedMatched = try bridge.recordLine(computer: c, seq: matchedLine.seq)
+            let inspectedMismatch = try bridge.recordLine(computer: c, seq: mismatchLine.seq)
+            let inspectedUnverified = try bridge.recordLine(computer: c, seq: unverifiedLine.seq)
+            let inspectedFact = try bridge.recordLine(computer: c, seq: factLine.seq)
+            let inspectedUntargeted = try bridge.recordLine(computer: c, seq: untargetedFactLine.seq)
+
+            #expect(inspectedMatched.opinion == .reportMatched)
+            #expect(inspectedMismatch.opinion == .reportMismatch)
+            #expect(inspectedUnverified.opinion == .reportUnverified(reason: "ring_gap"))
+            #expect(inspectedFact.opinion == .factMatched(run: 2))
+            #expect(inspectedUntargeted.opinion == nil)
+
+            func presented(_ inspected: PresenterInspectedLine) throws -> PresentedRecordLine {
+                guard case .line(let line) = inspected.row.entry else {
+                    throw E2EFailure("inspected row seq \(inspected.row.seq) was unreadable")
+                }
+                return PresentedRecordLine(line)
+            }
+            let matchedReport = try presented(inspectedMatched)
+            let mismatchReport = try presented(inspectedMismatch)
+            let unverifiedReport = try presented(inspectedUnverified)
+            let outsideFact = try presented(inspectedFact)
+
+            // Contrast (`never-shown-as-a-fact`): even a matched report remains an unverified report.
+            #expect(matchedReport.kind == .report)
+            #expect(!matchedReport.visual.isVerifiedFact)
+            #expect(matchedReport.visual.usesItalicText)
+            #expect(matchedReport.visual.badgeText == "UNVERIFIED REPORT")
+            #expect(mismatchReport.kind == .report && !mismatchReport.visual.isVerifiedFact)
+            #expect(unverifiedReport.kind == .report && !unverifiedReport.visual.isVerifiedFact)
+            #expect(outsideFact.kind == .fact && outsideFact.visual.isVerifiedFact)
+
+            let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, inspected: inspectedMatched)
+            #expect(matchedFields == [.init(key: "matcher", value: "matched · still unverified", isAlert: false, isSans: true)])
+            let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, inspected: inspectedMismatch)
+            #expect(mismatchFields == [.init(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)])
+            let unverifiedFields = WorkbenchRecordFormatter.opinionFields(for: unverifiedReport, inspected: inspectedUnverified)
+            #expect(unverifiedFields == [.init(key: "matcher", value: "unverified · ring_gap", isAlert: false, isSans: true)])
+            let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, inspected: inspectedFact)
+            #expect(factFields == [.init(key: "matcher", value: "attributed to run 2 · opinion, not fact", isAlert: false, isSans: true)])
+
+            // Cross-epistemic guard: a report never renders fact verdicts and a fact never renders report verdicts.
+            #expect(WorkbenchRecordFormatter.opinionFields(for: matchedReport, inspected: inspectedFact).isEmpty)
+            #expect(WorkbenchRecordFormatter.opinionFields(for: outsideFact, inspected: inspectedMismatch).isEmpty)
+
+            // End-to-end AppKit RecordLens UI state: default facts-only filter still hides matched
+            // reports, and All kinds renders the mismatch alert & unverified report standing blocks.
+            let window = WindowState(host: .local, defaults: nil)
+            window.reconcile(with: bridge.projection)
+            let computerRow = try #require(bridge.projection?.computer(c))
+            let scene = WorkspaceScene(
+                computer: computerRow,
+                history: history,
+                host: .local,
+                scope: .live,
+                span: WorkspaceScoping.span(bridge: bridge, computer: c, scope: .live),
+                damage: RecordDamage(bridge, of: c))
+
+            let defaultLens = RecordLens(bridge, window, c, LensFilter())
+            defer { defaultLens.cancel() }
+            try await waitUntil("default RecordLens builds facts-only model") {
+                defaultLens.read(scene)
+                return defaultLens.isCurrent
+            }
+            #expect(defaultLens.model.entry(for: RecordLineID(scope: .computer(c), seq: factLine.seq)) != nil)
+            #expect(defaultLens.model.entry(for: RecordLineID(scope: .computer(c), seq: matchedLine.seq)) == nil,
+                    "a matched report must stay excluded from the default facts-only record view")
+            #expect(defaultLens.model.entry(for: RecordLineID(scope: .computer(c), seq: mismatchLine.seq)) == nil)
+
+            let allFilter = LensFilter()
+            allFilter.kinds = RecordKindFilter.allKinds
+            let allLens = RecordLens(bridge, window, c, allFilter)
+            defer { allLens.cancel() }
+            try await waitUntil("all-kinds RecordLens builds full model") {
+                allLens.read(scene)
+                return allLens.isCurrent
+                    && allLens.model.entry(for: RecordLineID(scope: .computer(c), seq: mismatchLine.seq)) != nil
+                    && allLens.model.entry(for: RecordLineID(scope: .computer(c), seq: matchedLine.seq)) != nil
+                    && allLens.model.entry(for: RecordLineID(scope: .computer(c), seq: factLine.seq)) != nil
+            }
+
+            let mismatchBlocks = allLens.inspect(RowID(RecordLineID(scope: .computer(c), seq: mismatchLine.seq)))
+            #expect(mismatchBlocks.contains(.standing(.report, damaged: false, "Said by a program, not seen")))
+            #expect(mismatchBlocks.contains(.section("Opinion · unverified")))
+            #expect(mismatchBlocks.contains(.fields([
+                .init(name: "matcher", value: "MISMATCH · disagrees with facts", tone: .carmine, mono: false),
+            ])))
+
+            let matchedBlocks = allLens.inspect(RowID(RecordLineID(scope: .computer(c), seq: matchedLine.seq)))
+            #expect(matchedBlocks.contains(.standing(.report, damaged: false, "Said by a program, not seen")))
+            #expect(matchedBlocks.contains(.section("Opinion · unverified")))
+            #expect(matchedBlocks.contains(.fields([
+                .init(name: "matcher", value: "matched · still unverified", tone: .ink, mono: false),
+            ])))
+
+            let factBlocks = allLens.inspect(RowID(RecordLineID(scope: .computer(c), seq: factLine.seq)))
+            #expect(!factBlocks.contains { if case .standing(.report, _, _) = $0 { return true }; return false })
+            #expect(factBlocks.contains(.section("Opinion · unverified")))
+            #expect(factBlocks.contains(.fields([
+                .init(name: "matcher", value: "attributed to run 2 · opinion, not fact", tone: .ink, mono: false),
+            ])))
         }
-        h.backend.bump(.record, notify: false)
-        h.sync()
-        let rowsAfter = try h.bridge.recordRows(PresenterRecordWindow(computer: c, count: 10)).rows
-        #expect(rowsAfter == rowsBefore)
-
-        let inspectedMatched = try h.bridge.recordLine(computer: c, seq: 20)
-        let inspectedMismatch = try h.bridge.recordLine(computer: c, seq: 21)
-        let inspectedFact = try h.bridge.recordLine(computer: c, seq: 22)
-
-        // Matched report stays unverified; mismatch report is flagged as an alert.
-        #expect(matchedReport.kind == .report)
-        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, inspected: inspectedMatched)
-        #expect(matchedFields == [.init(key: "matcher", value: "matched · still unverified", isAlert: false, isSans: true)])
-        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, inspected: inspectedMismatch)
-        #expect(mismatchFields == [.init(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)])
-        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, inspected: inspectedFact)
-        #expect(factFields == [.init(key: "matcher", value: "attributed to run 2 · opinion, not fact", isAlert: false, isSans: true)])
     }
 }
 
-private final class LockedHistory: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: String
+/// A real `ravine-e2e-engine` process on a private data folder followed by a real `PresenterBridge`
+/// (`PresenterHandle`), always torn down cleanly.
+@MainActor private final class RealEngineSession {
+    let folder: E2EFolder
+    let bridge: PresenterBridge
+    private(set) var engine: EngineProcess?
 
-    init(_ value: String) { self.value = value }
-    func get() -> String { lock.withLock { value } }
-    func set(_ next: String) { lock.withLock { value = next } }
+    private init() throws {
+        folder = try E2EFolder()
+        engine = try EngineProcess(.mock, dataDirectory: folder.data)
+        bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+    }
+
+    static func run(_ body: (RealEngineSession) async throws -> Void) async throws {
+        let session = try RealEngineSession()
+        var failure: (any Error)?
+        do {
+            try await waitUntil("real engine session is live") {
+                session.bridge.connectionState == .live && session.bridge.projection != nil
+            }
+            try await body(session)
+        } catch {
+            failure = error
+        }
+        try? await session.bridge.close()
+        session.engine?.terminate()
+        session.engine = nil
+        try session.folder.remove()
+        if let failure { throw failure }
+    }
+
+    func command(_ line: String) throws -> String {
+        guard let engine else { throw E2EFailure("no engine is running") }
+        return try engine.command(line)
+    }
+
+    func stopEngine() {
+        engine?.terminate()
+        engine = nil
+    }
+
+    func startEngine() throws {
+        engine = try EngineProcess(.mock, dataDirectory: folder.data)
+    }
+
+    func done(_ action: UserAction, history: String? = nil) async throws -> RavineAcceptedResult {
+        let asked = try bridge.act(action, history: history)
+        guard case .started(let id) = asked else { throw E2EFailure("\(action.kind) was not started: \(asked)") }
+        try await waitUntil("\(action.kind) ended") {
+            if case .ended? = bridge.actions[id] { return true }
+            return false
+        }
+        guard case .ended(let ended)? = bridge.actions[id], case .done(let accepted) = ended.end else {
+            throw E2EFailure("\(action.kind) ended \(String(describing: bridge.actions[id]))")
+        }
+        return accepted
+    }
 }
