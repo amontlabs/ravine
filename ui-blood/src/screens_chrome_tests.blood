@@ -234,11 +234,13 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             page.settle()
         }
         .Panels(e) => {
+            let cursor_to: Option<u64> = if e is .Cursor(at) { .Some(at) } else { .None }
             if e is .Local(local) { page.locals.push(local) }
             let msgs = e.msgs(page.s, page.panels())
             let sent = !msgs.is_empty()
             take(mut page, move msgs)
             page.panel.apply(page.catalog, move e, sent)
+            if cursor_to is .Some(at) { page.panel.scroll_jump_to(page.jump, at) }
             page.settle()
         }
     }
@@ -2767,4 +2769,88 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
     let srvb = open(srv)
     assert mark_value(srvb, card("servers").child("ssh").child("key").child("action")) == ravine.copy.ONBOARDING_SSH_TITLE
     assert mark_value(srvb, card("servers").child("cli").child("key").child("action")) == ravine.copy.ONBOARDING_CLI_TITLE
+}
+
+test "HIGH 1: Jump to resolves multi-host #A #B receipts by causal ancestry from Overview and Workspace" {
+    let clk = ravine.presenter.Clock { now_ns: 10_000_000_000, utc_offset_s: 0 }
+    // Host 0 has unrelated #9 -> #11 while Host 1 has #10 -> #11.
+    // Searching "#10 #11" from BOTH Overview AND Workspace(0, 7) must resolve Host 1's valid receipt!
+    let multi_cps: Vec<ravine.app.JumpCheckpoint> = [
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 9, created_at_ns: 1_000_000_000, trigger: .Asked, label: .Some("local-base") } },
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 11, created_at_ns: 3_000_000_000, trigger: .Asked, label: .Some("local-tip"), parent: .Some(9) } },
+        ravine.app.JumpCheckpoint { host: 1, computer: 3, computer_name: "docs-site", row: ravine.presenter.CheckpointRow { id: 10, created_at_ns: 2_000_000_000, trigger: .Asked, label: .Some("remote-base") } },
+        ravine.app.JumpCheckpoint { host: 1, computer: 3, computer_name: "docs-site", row: ravine.presenter.CheckpointRow { id: 11, created_at_ns: 6_000_000_000, trigger: .Asked, label: .Some("remote-tip"), parent: .Some(10) } },
+    ]
+    let ov = fake()
+    ov.s.search = "#10 #11"
+    let ov_items = ravine.app.jump_items_from(ov.s, ov.fleet, ov.engines, multi_cps, false, clk)
+    assert !ov_items.is_empty() && ov_items[0].section == .Receipt && !ov_items[0].is_disabled
+    assert ov_items[0].go == .Receipt { host: 1, computer: 3, from: 10, to: 11 }
+
+    let ws = in_computer()
+    ws.s.search = "#10 #11"
+    let ws_items = ravine.app.jump_items_from(ws.s, ws.fleet, ws.engines, multi_cps, false, clk)
+    assert !ws_items.is_empty() && ws_items[0].section == .Receipt && !ws_items[0].is_disabled
+    assert ws_items[0].go == .Receipt { host: 1, computer: 3, from: 10, to: 11 }
+
+    // When NO host has a causal path from #8 to #11, fall back to the off-path explanation.
+    ws.s.search = "#8 #11"
+    let bad_items = ravine.app.jump_items_from(ws.s, ws.fleet, ws.engines, multi_cps, false, clk)
+    assert !bad_items.is_empty() && bad_items[0].section == .Receipt && bad_items[0].is_disabled && bad_items[0].detail.contains("not on the way")
+    // Unknown higher checkpoint id (#99 > #11 normalizes to #11 -> #99) reports "no checkpoint #99".
+    ws.s.search = "#99 #11"
+    let missing_items = ravine.app.jump_items_from(ws.s, ws.fleet, ws.engines, multi_cps, false, clk)
+    assert !missing_items.is_empty() && missing_items[0].section == .Receipt && missing_items[0].is_disabled && missing_items[0].detail == "no checkpoint #99"
+}
+
+test "LOW 5: Jump to defaults search cursor to best-scoring enabled non-Actions match" {
+    let clk = ravine.presenter.Clock { now_ns: 10_000_000_000, utc_offset_s: 0 }
+    let cps: Vec<ravine.app.JumpCheckpoint> = [
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 3, created_at_ns: 7_000_000_000, trigger: .Asked, label: .Some("routes") } },
+    ]
+    // Typing a computer's exact name ("latest") defaults selection + Enter to that computer
+    // instead of "Receipt of the latest checkpoint" in GO TO.
+    let named = in_computer()
+    named.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer {
+        id: 9, name: "latest", state: .Running, network_mode: .Limited
+    })
+    let _ = ravine.state.reduce(mut named.s, .Toggle(.JumpTo))
+    let _ = ravine.state.reduce(mut named.s, .Search("latest"))
+    named.jump = ravine.app.jump_items_from(named.s, named.fleet, named.engines, cps, false, clk)
+    assert named.jump.len() >= 2 && named.jump[0].section == .GoTo && named.jump[0].title == "Receipt of the latest checkpoint"
+    let nb = open(named)
+    nb.play(mut named, [.Key { key: .Enter }])
+    assert named.s.place == .Workspace { host: 0, computer: 9 } && named.s.overlay is .None
+}
+
+test "MEDIUM 3: Jump to keyboard-scrolls overflowing rows into the visible viewport" {
+    let clk = ravine.presenter.Clock { now_ns: 10_000_000_000, utc_offset_s: 0 }
+    let over = in_computer()
+    let _ = ravine.state.reduce(mut over.s, .Toggle(.JumpTo))
+    let many: Vec<ravine.app.JumpCheckpoint> = [
+        ravine.app.JumpCheckpoint {
+            host: 0, computer: 7, computer_name: "api-refactor"
+            row: ravine.presenter.CheckpointRow { id: i + 1, created_at_ns: (i.to_i64() + 1) * 1_000_000_000, trigger: .Asked, label: .Some("step-${i + 1}") }
+        }
+        for i in 0..18u64
+    ]
+    over.s.search = "step"
+    over.jump = ravine.app.jump_items_from(over.s, over.fleet, over.engines, many, false, clk)
+    assert over.jump.len() == 18
+    let ob = open(over)
+    let items_id = card("jump").child("items")
+    let vp = rect(ob, items_id)
+    let last_ix = over.jump.len() - 1
+    let last_before = rect(ob, items_id.child("item").index(last_ix))
+    assert last_before.y + last_before.h > vp.y + vp.h
+    for _ in 0..last_ix { ob.play(mut over, [.Key { key: .Down }]) }
+    assert over.panel.cursor == last_ix
+    let last_after = rect(ob, items_id.child("item").index(last_ix))
+    assert last_after.y >= vp.y - 0.5 && last_after.y + last_after.h <= vp.y + vp.h + 0.5
+    assert over.panel.jump_scroll > 0.0 && findings(ob) == "" && unreadable(ob, .Dark) == ""
+    for _ in 0..last_ix { ob.play(mut over, [.Key { key: .Up }]) }
+    assert over.panel.cursor == 0 && over.panel.jump_scroll == 0.0
+    let first_after = rect(ob, items_id.child("item").index(0))
+    let sec_after = rect(ob, items_id.child("sec").index(0))
+    assert sec_after.y >= vp.y - 0.5 && first_after.y + first_after.h <= vp.y + vp.h + 0.5
 }

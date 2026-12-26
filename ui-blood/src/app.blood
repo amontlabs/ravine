@@ -364,6 +364,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             app.dock.apply(move event, sent)
         }
         .Panels(event) => {
+            let cursor_to: Option<u64> = if event is .Cursor(at) { .Some(at) } else { .None }
             let msgs = event.msgs(app.s, app.panels_data())
             let sent = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
@@ -373,6 +374,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 app.detail = detail_of(app.extensions, wanted)
             }
             app.panel.apply(app.catalog, move event, sent)
+            if cursor_to is .Some(at) { app.panel.scroll_jump_to(app.jump, at) }
         }
         .Escape => {
             // What Overview holds open goes before anything the window does.
@@ -599,7 +601,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         tell(mut app, .Fleet(move hosts))
         follow_previews(mut app)
     }
-    if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX) != 0 {
+    if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_ACTIONS) != 0 {
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
@@ -873,7 +875,12 @@ priv fn settle(mut app: App) needs { Outside } {
     if !app.s.deck_open { app.deck_had_focus = false }
     if app.s.overlay != .Some(.JumpTo) { app.searched = .None } else if app.searched != .Some(app.s.search.clone()) {
         app.searched = .Some(app.s.search.clone())
+        app.panel.cursor = 0
+        app.panel.cursor_moved = false
+        app.panel.jump_scroll = 0.0
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
+        let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
+        app.panel.scroll_jump_to(app.jump, picked)
     }
     let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face))
     app.look = ravine.parts.Look {

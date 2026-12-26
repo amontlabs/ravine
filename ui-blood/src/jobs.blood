@@ -465,7 +465,7 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
         .Recipes => if move answered<RecipeList>(code, result) is .Some(list) {
             if list.error is .Some(_) {
                 app.recipes_error = "Recipes could not be read."
-                app.pending_announcements.push(app.recipes_error.clone())
+                if app.s.overlay == .Some(.NewComputer) { app.pending_announcements.push(app.recipes_error.clone()) }
             } else {
                 let selected_name: Option<str> = if app.panel.recipe is .Some(i) && i < app.recipes.len() {
                     .Some(app.recipes[i].name.clone())
@@ -487,7 +487,7 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
             }
         } else {
             app.recipes_error = "Recipes could not be read."
-            app.pending_announcements.push(app.recipes_error.clone())
+            if app.s.overlay == .Some(.NewComputer) { app.pending_announcements.push(app.recipes_error.clone()) }
         }
         .Check => finish_check(mut app, answered<ServerCheck>(code, result))
         .Install { entry } => {
@@ -561,13 +561,13 @@ priv fn finish_check(mut app: App, found: Option<ServerCheck>) {
     app.links.is_installed = is_installed
     app.links.adding = .Checked
     app.links.says = says.clone()
-    app.pending_announcements.push(says)
+    if app.s.overlay == .Some(.Servers) { app.pending_announcements.push(says) }
 }
 
 priv fn fail_server(mut app: App, says: str) {
     app.links.adding = .Failed
     app.links.says = says.clone()
-    app.pending_announcements.push(says.clone())
+    if app.s.overlay == .Some(.Servers) { app.pending_announcements.push(says.clone()) }
 }
 
 /// Why a server is not taken in the list, from the tag `ravine_hosts_change` answers.

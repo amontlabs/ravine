@@ -1198,3 +1198,81 @@ test "live Jump to loads checkpoints across computers, opens #A #B receipts, tak
         assert lines_err.len() == 1 && lines_err[0] == ravine.presenter.Announced { text: ravine.copy.HOSTS_SECRET_LINES, polite: true }
     }
 }
+
+test "MEDIUM 2: Jump to refreshes Take checkpoint on TOPIC_ACTIONS alone" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        assert w.app.jump.any({ it => it.title == "Take checkpoint" && !it.is_disabled })
+
+        ravine.presenter.PresenterApi.FakeControl.set_computer_busy(true)
+        send(mut r, mut w, .Woken)
+        assert w.app.jump.any({ it => it.title == "Take checkpoint" && it.is_disabled })
+
+        ravine.presenter.PresenterApi.FakeControl.set_computer_busy(false)
+        send(mut r, mut w, .Woken)
+        assert w.app.jump.any({ it => it.title == "Take checkpoint" && !it.is_disabled })
+
+        // MEDIUM 3 live check: overflowing JumpTo list updates panel.jump_scroll on .Panels(.Cursor(at))
+        // and resets on search/close.
+        let extra: Vec<ravine.panels.JumpItem> = [
+            ravine.panels.JumpItem { title: "#${i + 1} · step", detail: "api-refactor", section: .Checkpoints, go: .Receipt { host: 0, computer: 7, from: 0, to: i + 1 } }
+            for i in 0..18u64
+        ]
+        w.app.jump = move extra
+        send(mut r, mut w, .Panels(.Cursor(17)))
+        assert w.app.panel.cursor == 17 && w.app.panel.jump_scroll > 0.0
+        send(mut r, mut w, .Panels(.Cursor(0)))
+        assert w.app.panel.cursor == 0 && w.app.panel.jump_scroll == 0.0
+        send(mut r, mut w, .Panels(.Cursor(17)))
+        assert w.app.panel.jump_scroll > 0.0
+        send(mut r, mut w, .State(.Escape))
+        assert w.app.panel.jump_scroll == 0.0 && !w.app.panel.cursor_moved
+    }
+}
+
+test "LOW 4: closed overlays suppress background recipes_list and server_check VoiceOver announcements" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.PresenterApi.FakeControl.set_recipes_result(.Some("{\"v\":10,\"recipes\":[],\"earlier_ravine\":[],\"error\":\"disk error\"}"))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // Startup ran recipes_list with NewComputer closed: error is recorded, NO VoiceOver announcement fired.
+        assert w.app.s.overlay is .None && !w.app.recipes_error.is_empty()
+        assert ravine.presenter.MacShellApi.FakeControl.announcements().is_empty()
+
+        // Opening NewComputer re-fetches recipes_list while NewComputer is open: announces politely.
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.MacShellApi.FakeControl.announcements().any({ a => a.polite && a.text == "Recipes could not be read." })
+        send(mut r, mut w, .State(.Escape))
+
+        // Start a server check while Servers is open, close Servers before it completes: NO announcement.
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .Panels(.Show(.Adding)))
+        send(mut r, mut w, .Panels(.Text { field: .Target, text: "me@example.com" }))
+        ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(true)
+        send(mut r, mut w, .Panels(.Local(.CheckServer)))
+        send(mut r, mut w, .State(.Escape))
+        assert w.app.s.overlay is .None
+        ravine.presenter.MacShellApi.FakeControl.clear_announcements()
+        ravine.presenter.PresenterApi.FakeControl.release_local_jobs()
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.MacShellApi.FakeControl.announcements().is_empty()
+
+        // Run a server check while Servers stays open: announces politely.
+        ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(false)
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .Panels(.Show(.Adding)))
+        send(mut r, mut w, .Panels(.Text { field: .Target, text: "me@example.com" }))
+        ravine.presenter.MacShellApi.FakeControl.clear_announcements()
+        send(mut r, mut w, .Panels(.Local(.CheckServer)))
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.MacShellApi.FakeControl.announcements().any({ a => a.polite && a.text == "The check could not run." })
+    }
+}

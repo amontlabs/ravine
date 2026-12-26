@@ -147,6 +147,10 @@ priv struct FakePresenter {
     priv preview_sequences: Vec<SequenceRow> = []
     priv preview_key_override: Option<str> = .None
     priv hold_preview_key: bool = false
+    /// When true, adds an in-flight `.Computer` action on host 0 computer 7 (for `TOPIC_ACTIONS` tests).
+    priv computer_busy: bool = false
+    /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
+    priv hold_local_jobs: bool = false
     /// The jobs asked for and not read yet.
     priv jobs: Vec<FakeJob> = []
     priv last_id: u64 = 0
@@ -416,7 +420,7 @@ priv fn with_ports(projection: str, ports_json: str) -> str {
 /// What the fake answers to `q`, a job's result apart.
 priv fn fake_answer(
     q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
-    preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>,
+    preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
 ) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
@@ -440,6 +444,14 @@ priv fn fake_answer(
             if of.host > 1 { fail Error { code: INVALID_ARGUMENT } }
             let of_mac = of.host == 0
             let text = if of_mac && rebuilds == 0 { ACTIONS_MAC } else { ACTIONS_NONE }
+            if of_mac && computer_busy {
+                let busy = "{\"id\":99,\"key\":{\"what\":\"computer\",\"computer\":7,\"id\":0,\"name\":\"\"},\"call\":{\"kind\":\"computers\",\"data\":{\"kind\":\"pause\",\"data\":{\"computer\":7}}},\"phase\":\"sending\"}"
+                text = if text.contains("\"under_way\":[]") {
+                    std.text.replace(text, "\"under_way\":[]", "\"under_way\":[$busy]")
+                } else {
+                    std.text.replace(text, "\"under_way\":[", "\"under_way\":[$busy,")
+                }
+            }
             if of_mac && !sequences.is_empty() {
                 text = std.text.replace(text, "\"sequences\":[]", "\"sequences\":${std.json.encode(sequences)}")
             }
@@ -509,6 +521,12 @@ pub service PresenterApi.FakeControl {
     fn hold_preview_key(hold: bool)
     /// Marks all held `PreviewKey` jobs as `Ended` and raises `TOPIC_JOBS`.
     fn release_preview_key()
+    /// Toggles an in-flight `.Computer` action on host 0 computer 7 and raises only `TOPIC_ACTIONS`.
+    fn set_computer_busy(busy: bool)
+    /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
+    fn hold_local_jobs(hold: bool)
+    /// Marks all held `Local` jobs as `Ended` and raises `TOPIC_JOBS`.
+    fn release_local_jobs()
     /// Rebuilds host 0's engine (advancing history) while keeping presenter-wide jobs intact.
     fn rebuild_keeping_jobs()
     /// Whether job `id` is still stored unread in the fake presenter.
@@ -571,6 +589,21 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         state.with_mutex { s =>
             for job in mut s.jobs {
                 if job.what == .PreviewKey && job.state != .Ended { job.state = .Ended }
+            }
+            s.moved(TOPIC_JOBS)
+        }
+    }
+    fn set_computer_busy(busy: bool) {
+        state.with_mutex { s =>
+            s.computer_busy = busy
+            s.moved(TOPIC_ACTIONS)
+        }
+    }
+    fn hold_local_jobs(hold: bool) { state.with_mutex { s => s.hold_local_jobs = hold } }
+    fn release_local_jobs() {
+        state.with_mutex { s =>
+            for job in mut s.jobs {
+                if job.what == .Local && job.state != .Ended { job.state = .Ended }
             }
             s.moved(TOPIC_JOBS)
         }
@@ -657,7 +690,8 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
                     s.moved(TOPIC_ACTIONS)
                 }
             } else if job is .Some(what) {
-                let job_state: JobState = if what == .PreviewKey && s.hold_preview_key { .UnderWay } else { .Ended }
+                let held_job = (what == .PreviewKey && s.hold_preview_key) || (what == .Local && s.hold_local_jobs)
+                let job_state: JobState = if held_job { .UnderWay } else { .Ended }
                 s.jobs.push(FakeJob { id: s.last_id, what, answer: answer.clone(), state: job_state, host: asked.host })
                 s.moved(TOPIC_JOBS)
             } else {
@@ -696,16 +730,16 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences) = state.with_mutex { s =>
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy) = state.with_mutex { s =>
             (
                 Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
                 [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
                 s.shown.contains("\"poll_fleet\":true"),
                 s.preview_ports.clone(), s.keep_ports_on_rebuild,
-                [seq for seq in s.preview_sequences],
+                [seq for seq in s.preview_sequences], s.computer_busy,
             )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?

@@ -1441,7 +1441,8 @@ test "VoiceOver hygiene: cut_text exposes full untruncated label, field caption 
     assert (on_node.flags & ui.CHECKED) != 0 && (on_node.flags & ui.SELECTED) != 0
     assert (off_node.flags & ui.CHECKED) == 0 && (off_node.flags & ui.SELECTABLE) != 0
 
-    // 4. optical_segments_keys sets CHECKED on active tab and hides shortcut keycap decoratively ("Record", not "Record 1").
+    // 4. optical_segments_keys sets CHECKED on active tab, hides shortcut keycap decoratively ("Record", not "Record 1"),
+    //    and gives inactive tabs pointer hover_bg while active tab keeps hover_bg: None.
     let rec_slot = box.child("lenses").child("names").index(0)
     let diff_slot = box.child("lenses").child("names").index(1)
     let .Some(rec_btn) = w.a11y.node(rec_slot.child("segment")) else { assert false; return }
@@ -1450,6 +1451,10 @@ test "VoiceOver hygiene: cut_text exposes full untruncated label, field caption 
     assert (diff_btn.flags & ui.CHECKED) == 0
     assert spoken(w, rec_slot.child("segment")).0 == "Record"
     assert w.a11y.node(rec_slot.child("shown")) is .None && w.a11y.node(rec_slot.child("shown").child("shortcut")) is .None
+    let .Some(rec_row) = w.slab.shown.find(rec_slot.child("segment")) else { assert false; return }
+    let .Some(diff_row) = w.slab.shown.find(diff_slot.child("segment")) else { assert false; return }
+    assert w.slab.shown.style[rec_row].hover_bg is .None
+    assert w.slab.shown.style[diff_row].hover_bg is .Some(_)
 
     // 5. optical_button_described, optical_key_flags, flat_button_described attach target/flags to inner Role.Button.
     let revoke_action = box.child("revoke_btn").child("action")

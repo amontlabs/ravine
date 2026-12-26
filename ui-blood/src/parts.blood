@@ -1856,7 +1856,11 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
     let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
     let (off, held) = (v.style(style), v.style(on_ink))
     let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
-    let unseen_btn = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius, pad: ui.Insets.zero(), font: unseen_font() })
+    let unseen_btn_on = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius, pad: ui.Insets.zero(), font: unseen_font() })
+    let unseen_btn_off = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(film(look.palette.e3, look.palette.e4))
+        pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), radius, pad: ui.Insets.zero(), font: unseen_font()
+    })
     let txt_on = ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let txt_off = ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let cap_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: key_font })
@@ -1876,7 +1880,7 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
                         v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
                         v.describe(flags, if is_alert { "damaged" } else { "" })
                     } else {
-                        v.button_box("segment", names[i], .Fill, .Fill, unseen_btn, send(i))
+                        v.button_box("segment", names[i], .Fill, .Fill, if i == on { unseen_btn_on } else { unseen_btn_off }, send(i))
                         v.describe(flags, if is_alert { "damaged" } else { "" })
                         let shown_pad = if is_alert { ui.Insets { right: SEGMENT_DOT } } else { ui.Insets.zero() }
                         v.row("shown", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: shown_pad }) { mut v =>

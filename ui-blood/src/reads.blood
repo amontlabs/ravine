@@ -803,51 +803,42 @@ priv fn named_receipt(
 ) -> Option<ravine.panels.JumpItem> {
     let (from, to) = parse_receipt_span(needle)?
     let span_text = "#$from → #$to"
-    let active_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let active_host: Option<u32> = match s.place { .Workspace { host, .. } => .Some(host), .Overview => .None }
     let active_computer: Option<u64> = match s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
-    let owner: Option<(u32, u64, str)> = .None
-    // Prefer the active computer, then computers on the active host, then any followed computer.
-    if active_computer is .Some(cid) {
-        for cp in checkpoints {
-            if cp.host == active_host && cp.computer == cid && cp.row.id == to {
-                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
-                break
-            }
-        }
-    }
-    if owner is .None {
-        for cp in checkpoints {
-            if cp.host == active_host && cp.row.id == to {
-                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
-                break
-            }
-        }
-    }
-    if owner is .None {
-        for cp in checkpoints {
-            if cp.row.id == to {
-                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
-                break
-            }
-        }
-    }
-    let .Some((host, computer, cname)) = owner else {
-        let why = if reading_cps { "reading checkpoints…" } else { "no checkpoint #$to" }
-        return .Some(ravine.panels.JumpItem {
-            title: span_text, detail: why.clone(), spoken: "$why", section: .Receipt, is_disabled: true, go: .Disabled
-        })
-    }
-    let chain = jump_chain(host, computer, engines, checkpoints)
-    if ravine.parts.is_proven_off_path(chain, from, to) {
-        let why = "#$from is not on the way to #$to"
-        return .Some(ravine.panels.JumpItem {
-            title: span_text, detail: why.clone(), spoken: "$why", section: .Receipt, is_disabled: true, go: .Disabled
-        })
-    }
+    let off_path = false
     let _ = fleet
+    // Across priority tiers (active computer -> active host -> any followed host), prefer the first
+    // owner of `to` where `from` is not proven off-path; only report off-path if NO candidate matches.
+    for tier in 0u8..3u8 {
+        if tier == 0 && (active_host is .None || active_computer is .None) { continue }
+        if tier == 1 && active_host is .None { continue }
+        for cp in checkpoints {
+            if cp.row.id != to { continue }
+            let in_tier = match tier {
+                0 => active_host == .Some(cp.host) && active_computer == .Some(cp.computer)
+                1 => active_host == .Some(cp.host) && active_computer != .Some(cp.computer)
+                _ => active_host != .Some(cp.host)
+            }
+            if !in_tier { continue }
+            let chain = jump_chain(cp.host, cp.computer, engines, checkpoints)
+            if !ravine.parts.is_proven_off_path(chain, from, to) {
+                return .Some(ravine.panels.JumpItem {
+                    title: span_text, detail: cp.computer_name.clone(), spoken: "Receipt #$from to #$to, ${cp.computer_name}"
+                    section: .Receipt, go: .Receipt { host: cp.host, computer: cp.computer, from, to }
+                })
+            }
+            off_path = true
+        }
+    }
+    let why = if off_path {
+        "#$from is not on the way to #$to"
+    } else if reading_cps {
+        "reading checkpoints…"
+    } else {
+        "no checkpoint #$to"
+    }
     .Some(ravine.panels.JumpItem {
-        title: span_text, detail: cname.clone(), spoken: "Receipt #$from to #$to, $cname"
-        section: .Receipt, go: .Receipt { host, computer, from, to }
+        title: span_text, detail: why.clone(), spoken: "$why", section: .Receipt, is_disabled: true, go: .Disabled
     })
 }
 
@@ -1074,10 +1065,12 @@ pub fn jump_items_from(
         }
         let cap = if section == .Checkpoints { std.num.min(scored.len(), MAX_SEARCH_CHECKPOINTS) } else { scored.len() }
         for k in 0..cap {
-            let src = offered[scored[k].0].item
+            let (idx, score) = scored[k]
+            let src = offered[idx].item
             out.push(ravine.panels.JumpItem {
                 title: src.title.clone(), detail: src.detail.clone(), go: src.go, section: src.section
                 shortcut: src.shortcut.clone(), spoken: src.spoken.clone(), computer: src.computer, is_disabled: src.is_disabled
+                score
             })
         }
     }

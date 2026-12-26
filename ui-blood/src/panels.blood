@@ -54,6 +54,8 @@ pub struct JumpItem {
     pub spoken: str = ""
     pub computer: Option<JumpComputer> = .None
     pub is_disabled: bool = false
+    /// Search relevance score set during filtering (0 at rest), used to pick the best non-Action default row.
+    pub score: i64 = 0
 }
 
 /// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs
@@ -100,6 +102,10 @@ priv struct Said { page: Servers, uninstalling: Option<u32> }
 pub struct Drafts {
     /// The row of Jump to that Return opens.
     pub cursor: u64 = 0
+    /// Whether the person has manually stepped Jump to's cursor with Up/Down since the search text changed.
+    pub cursor_moved: bool = false
+    /// Vertical scroll offset of Jump to's list, updated by Up/Down keyboard stepping and wheel input.
+    pub jump_scroll: f32 = 0.0
     /// The row of Switcher highlighted by Up/Down, or None until keyboard navigation starts.
     pub switcher_cursor: Option<u64> = .None
     /// The computer to set up: its name, host, network mode, optional recipe index, and optional copy-in.
@@ -197,6 +203,7 @@ pub enum Event {
     Text { field: Field, text: str }
     Tick(Tick)
     Cursor(u64)
+    JumpScroll { dy: f32, most: f32 }
     SwitcherCursor(u64)
     /// Go where the row of Jump to at this place goes.
     Go(u64)
@@ -272,7 +279,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
                 .Install(_) | .Enable(_) | .Disable(_) | .Remove(_) => [.Act(action)]
             }
         }
-        .Text { .. } | .Tick(_) | .Cursor(_) | .SwitcherCursor(_) | .Server(_) | .Mode(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
+        .Text { .. } | .Tick(_) | .Cursor(_) | .JumpScroll { .. } | .SwitcherCursor(_) | .Server(_) | .Mode(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
     }
 }
 
@@ -363,10 +370,20 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
         .Tick(.IncludeIgnored) => d.include_ignored = !d.include_ignored
         .Tick(.IncludeEnv) => d.include_env = !d.include_env
         .Tick(.HttpsRemotes) => d.https_remotes = !d.https_remotes
-        .Cursor(at) => d.cursor = at
+        .Cursor(at) => {
+            d.cursor = at
+            d.cursor_moved = true
+        }
+        .JumpScroll { dy, most } => if std.f32.is_finite(dy) {
+            d.jump_scroll = std.num.clamp<f32>(d.jump_scroll + dy, 0.0, std.num.max<f32>(most, 0.0))
+        }
         .SwitcherCursor(at) => d.switcher_cursor = .Some(at)
-        // What is typed in Jump to lists other things: Return opens the first of them.
-        .State(.Search(_)) | .Go(_) => d.cursor = 0
+        // What is typed in Jump to lists other things: Return opens the best match of them.
+        .State(.Search(_)) | .Go(_) => {
+            d.cursor = 0
+            d.cursor_moved = false
+            d.jump_scroll = 0.0
+        }
         .Server(host) => {
             if d.server != host {
                 d.server = host
@@ -397,6 +414,11 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
 /// nothing ticked that sends more than the person chose, the page of a server that is gone is the list, and
 /// what a page says of its server is put in words once, not in each frame.
 pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.presenter.Fleet, uninstalling: Option<u32>) {
+    if s.overlay != .Some(.JumpTo) {
+        d.cursor = 0
+        d.cursor_moved = false
+        d.jump_scroll = 0.0
+    }
     if s.overlay != .Some(.Switcher) { d.switcher_cursor = .None }
     if s.overlay != .Some(.Import) {
         d.include_ignored = false
@@ -523,10 +545,37 @@ priv fn keys() -> ui.Box { ui.Box { gap: 8.0, justify: .End } }
 
 priv fn key_state(is_ready: bool) -> ravine.parts.ButtonState { if is_ready { .Ready } else { .Disabled } }
 
-/// The active enabled row for Jump to: `raw` when in bounds and enabled, else the first enabled row.
-priv fn jump_cursor(items: [JumpItem], raw: u64) -> u64 {
-    if raw < items.len() && !items[raw].is_disabled { return raw }
-    for i in 0..items.len() { if !items[i].is_disabled { return i } }
+/// The active enabled row for Jump to: once the person steps with Up/Down (or when not searching),
+/// uses `d.cursor` if in bounds and enabled; otherwise while searching picks an enabled `.Receipt`
+/// first, then the highest-scoring enabled non-`.Actions` row, then the highest-scoring enabled row.
+pub fn jump_cursor(items: [JumpItem], search: str, d: Drafts) -> u64 {
+    if items.is_empty() { return 0 }
+    if d.cursor_moved || search.trim().is_empty() {
+        if d.cursor < items.len() && !items[d.cursor].is_disabled { return d.cursor }
+        for i in 0..items.len() { if !items[i].is_disabled { return i } }
+        return 0
+    }
+    if !items[0].is_disabled && items[0].section == .Receipt { return 0 }
+    let best_non_action: Option<(u64, i64)> = .None
+    let best_any: Option<(u64, i64)> = .None
+    for i in 0..items.len() {
+        if items[i].is_disabled { continue }
+        let sc = items[i].score
+        if items[i].section != .Actions {
+            if best_non_action is .Some((_, bsc)) {
+                if sc > bsc { best_non_action = .Some((i, sc)) }
+            } else {
+                best_non_action = .Some((i, sc))
+            }
+        }
+        if best_any is .Some((_, bsc)) {
+            if sc > bsc { best_any = .Some((i, sc)) }
+        } else {
+            best_any = .Some((i, sc))
+        }
+    }
+    if best_non_action is .Some((i, _)) { return i }
+    if best_any is .Some((i, _)) { return i }
     0
 }
 
@@ -547,17 +596,22 @@ priv fn jump_prev(items: [JumpItem], cur: u64) -> u64 {
     cur
 }
 
-/// Snapped scroll height (ending on a whole row, never cutting row text or ending on a section heading)
-/// and how many rows fall below `JUMP_LIST_MAX`.
-priv fn jump_viewport(items: [JumpItem]) -> (f32, u64) {
-    if items.is_empty() { return (ROW, 0) }
+/// Layout metrics for Jump to's list: snapped viewport height `list_h`, total content height `total_h`,
+/// total direct children (section headings + rows) `children`, and how many rows fall below `JUMP_LIST_MAX`.
+priv fn jump_metrics(items: [JumpItem]) -> (f32, f32, u64, u64) {
+    if items.is_empty() { return (0.0, 0.0, 0, 0) }
     let total: f32 = 0.0
     let last_fit: f32 = 0.0
     let visible: u64 = 0
+    let children: u64 = 0
     let fits_all = true
     for i in 0..items.len() {
-        if i == 0 || items[i - 1].section != items[i].section { total += JUMP_SECTION_H }
+        if i == 0 || items[i - 1].section != items[i].section {
+            total += JUMP_SECTION_H
+            children += 1
+        }
         total += ROW
+        children += 1
         if fits_all && total <= JUMP_LIST_MAX {
             last_fit = total
             visible += 1
@@ -565,7 +619,43 @@ priv fn jump_viewport(items: [JumpItem]) -> (f32, u64) {
             fits_all = false
         }
     }
-    if fits_all { (total, 0) } else { (if last_fit > 0.0 { last_fit } else { JUMP_LIST_MAX }, items.len() - visible) }
+    let list_h = if fits_all { total } else if last_fit > 0.0 { last_fit } else { JUMP_LIST_MAX }
+    let hidden = if fits_all { 0 } else { items.len() - visible }
+    (list_h, total, children, hidden)
+}
+
+/// Scrolls `d.jump_scroll` so `items[at]` (including its section heading when stepping up to the first
+/// item of a section) stays inside the visible `[jump_scroll, jump_scroll + list_h]` window.
+pub fn Drafts.scroll_jump_to(mut d: Drafts, items: [JumpItem], at: u64) {
+    let (list_h, total_h, _, hidden) = jump_metrics(items)
+    if hidden == 0 || at >= items.len() {
+        d.jump_scroll = 0.0
+        return
+    }
+    let max_scroll = ui.nonneg_f32(total_h - list_h)
+    let cur = std.num.clamp<f32>(if std.f32.is_finite(d.jump_scroll) { d.jump_scroll } else { 0.0 }, 0.0, max_scroll)
+    let y: f32 = 0.0
+    let row_top: f32 = 0.0
+    let section_start = false
+    for i in 0..=at {
+        let starts = i == 0 || items[i - 1].section != items[i].section
+        if starts { y += JUMP_SECTION_H }
+        if i == at {
+            row_top = y
+            section_start = starts
+        }
+        y += ROW
+    }
+    let row_bottom = row_top + ROW
+    let top_want = if section_start { ui.nonneg_f32(row_top - JUMP_SECTION_H) } else { row_top }
+    let next = if row_bottom > cur + list_h {
+        row_bottom - list_h
+    } else if top_want < cur {
+        top_want
+    } else {
+        cur
+    }
+    d.jump_scroll = std.num.clamp<f32>(next, 0.0, max_scroll)
 }
 
 priv fn jump_badge_width<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) -> f32 {
@@ -573,10 +663,10 @@ priv fn jump_badge_width<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts
 }
 
 /// The palette: what is typed lists what matches across Go to, Computers, Checkpoints and Actions (plus
-/// `#A #B` receipts), the arrows skip disabled rows, and Return opens the row they stand on.
+/// `#A #B` receipts), the arrows skip disabled rows and keep the selected row in view, and Return opens it.
 priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let cursor = jump_cursor(data.jump, data.drafts.cursor)
+    let cursor = jump_cursor(data.jump, s.search, data.drafts)
     let search_style = v.style(ui.Style {
         pad: ui.Insets.xy(10.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
         border: .Some(p.line_on_e0)
@@ -594,9 +684,15 @@ priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsD
     v.key(.Up, ui.Mods {}, send(.Cursor(jump_prev(data.jump, cursor))))
     v.key(.Enter, ui.Mods {}, send(.Go(cursor)))
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    if data.jump.is_empty() { v.text("none", "Nothing matches.", quiet) }
-    let (list_h, hidden) = jump_viewport(data.jump)
-    v.scroll("items", ui.Box { max_h: list_h }) { mut v =>
+    if data.jump.is_empty() {
+        v.text("none", "Nothing matches.", quiet)
+        return
+    }
+    let (list_h, total_h, children, hidden) = jump_metrics(data.jump)
+    let max_scroll = ui.nonneg_f32(total_h - list_h)
+    let scroll_y = std.num.clamp<f32>(data.drafts.jump_scroll, 0.0, max_scroll)
+    let list_at = ui.ListAt { first: 0, end: children, anchor: 0, top: 0.0 - scroll_y, sticky: .None, count: children }
+    v.list("items", ui.Box { h: .Fixed(list_h) }, list_at) { mut v =>
         let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
         let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
@@ -644,6 +740,10 @@ priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsD
             }
         }
     }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(send(.JumpScroll { dy, most: max_scroll }))
+        _ => .Pass
+    } }
     if hidden > 0 {
         ravine.parts.rule(mut v, "more_sep", p.line_on_e2)
         let micro = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.text_face)
