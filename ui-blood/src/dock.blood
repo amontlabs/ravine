@@ -254,22 +254,31 @@ pub fn stored_words(host: str) -> str { std.text.replace(ravine.copy.ONBOARDING_
 @derive(Copy, Eq)
 priv enum PortInput { Single(u16), Range { first: u16, last: u16 } }
 
+/// The port `s` is, spaces around it aside, when it is in 1024..=65535.
 priv fn parse_port(s: str) -> Option<u16> {
-    let port = (try std.num.parse_u64(s.trim())).ok() ?? 0
+    let port = (try std.num.parse_u64(std.text.trim_view(s))).ok() ?? 0
     if port >= 1024 && port <= 65535 { .Some(port.to_u16()) } else { .None }
+}
+
+/// The bytes of `s` that hold its first `-` or `–`: where they start, and where what follows does.
+priv fn range_mark(s: str) -> Option<(u64, u64)> {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == 0x2d { return .Some((i, i + 1)) }
+        if b[i] == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && b[i + 2] == 0x93 { return .Some((i, i + 3)) }
+    }
+    .None
 }
 
 /// Matches `engine/src/appcore/presenter_actions.zig:62` (`@as(u64, x.first) << 16 | x.last`).
 priv fn port_grant_key(first: u16, last: u16) -> u64 { (first.to_u64() << 16) | last.to_u64() }
 
-/// The port or inclusive range (`5170-5180` / `5170–5180`) typed, when each end is in 1024..=65535.
+/// The port or inclusive range (`5170-5180` / `5170–5180`) typed, when each end is in 1024..=65535. Each frame asks,
+/// so it reads the draft where it is and allocates nothing.
 priv fn typed_port_input(d: Drafts) -> Option<PortInput> {
-    let text = d.port.trim()
-    if text.is_empty() { return .None }
-    if parse_port(text) is .Some(port) { return .Some(.Single(port)) }
-    let parts = if text.contains("–") { text.split("–") } else if text.contains("-") { text.split("-") } else { return .None }
-    if parts.len() != 2 { return .None }
-    let (first, last) = (parse_port(parts[0])?, parse_port(parts[1])?)
+    if parse_port(d.port) is .Some(port) { return .Some(.Single(port)) }
+    let (end, start) = range_mark(d.port)?
+    let (first, last) = (parse_port(d.port[0..end])?, parse_port(d.port[start..d.port.len()])?)
     if first <= last { .Some(.Range { first, last }) } else { .None }
 }
 

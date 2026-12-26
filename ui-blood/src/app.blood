@@ -488,10 +488,14 @@ priv fn say(mut app: App, words: str) {
     app.toasts_until_ns = app.clock.now_ns.saturating_add(TOAST_NS)
 }
 
-/// Starts `action`, with the value of the secret it adds. Whether the presenter took it: when it did not, why is
-/// said. `secret` is wiped in every case.
+/// Starts `action`, which comes with no secret: `secret` is empty. Whether the presenter took it.
 priv fn ask(mut app: App, action: ravine.presenter.Action, mut secret: [u8]) -> bool needs { Outside } {
-    match try ravine.presenter.act(action, mut secret) {
+    started(mut app, action, try ravine.presenter.act(action, mut secret))
+}
+
+/// What the presenter answered to `action`. Whether it took it: when it did not, why is said.
+priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64, ravine.presenter.Error>) -> bool needs { Outside } {
+    match sent {
         .Ok(id) => {
             follow_up(mut app, action, id)
             true
@@ -509,16 +513,18 @@ priv fn ask(mut app: App, action: ravine.presenter.Action, mut secret: [u8]) -> 
 priv fn add_secret(mut app: App, move msgs: Vec<ravine.state.Msg>) needs { Outside } {
     for msg in msgs {
         let .Act(action) = msg else { continue }
-        let value: [u8; 4096] = [0; 4096]
-        let len = ravine.presenter.MacShellApi.secret_take(app.window, mut value)
-        if len == 0 {
+        let .Some(value) = ravine.secret.SecretBytes.take_from_mac(app.window) else {
             say(mut app, "A secret's value is 1 to 4096 bytes long. Type it again.")
             return
         }
         // The state is asked as of any action: it starts none in a history its host has left.
         let held = ravine.state.reduce(mut app.s, .Act(action.clone()))
-        let is_taken = !held.is_empty() && ask(mut app, action, mut value[0..len])
-        std.mem.volatile_zero(mut value)
+        let is_taken = if held.is_empty() {
+            ravine.secret.SecretBytes.wipe(move value)
+            false
+        } else {
+            started(mut app, action, try ravine.secret.SecretBytes.send_secret(move value, action))
+        }
         if is_taken {
             app.dock.secret_added()
             tell(mut app, .Form(.None))

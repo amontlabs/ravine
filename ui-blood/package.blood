@@ -8,6 +8,8 @@ Package {
     caps: [.Fs]
     // `live_tests.blood` runs the engine `app/.zig-out` holds, on a folder of its own.
     test_caps: [.Fs, .Env, .Process, .Clock]
+    // What `blood check` must refuse: `refusals/check.sh` checks each one alone.
+    unloaded: ["refusals/*.blood"]
     // `mac/` and the engine's client library, which `README.md` says how to stage in `lib/`.
     ffi: Ffi {
         symbols: ["ravine_presenter_*", "ravine_mac_*"]

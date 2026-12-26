@@ -40,11 +40,16 @@ cd ui-blood
 blood check .
 blood lint src/
 blood test src/state_tests.blood
+sh refusals/check.sh
 ```
 
 Each `src/*_tests.blood` is a suite, and several can run at once. `src/live_tests.blood` starts the
 `ravine-engine` of `app/.zig-out` on a folder of its own under `/tmp`, with its secrets in memory, and
 opens windows that are not shown.
+
+`refusals/check.sh` holds what `blood check` must refuse of a secret's bytes, one mistake in each file of
+`refusals/`: to drop them, use them twice, print them or read them outside `src/secret.blood`. It takes the
+compiler as its argument, from `BLOOD` or from your `PATH`.
 
 `mac/shim_tests.m` judges `mac/` alone. Its first lines say how to build and run it.
 

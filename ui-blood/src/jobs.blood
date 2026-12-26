@@ -657,11 +657,8 @@ priv fn sweep_previews(mut app: App) needs { Outside } {
 
 /// Opens the window of the preview `of` with the key that job `job` answered, which is in no other memory.
 priv fn open_preview(mut app: App, of: PreviewAsk, job: u64) needs { Outside } {
-    let key: [u8; 64] = [0; 64]
-    let answer = try ravine.presenter.read_preview_key(job, mut key, mut app.scratch)
-    let len: u64 = match answer {
-        .Ok(.Key(n)) => n
-        .Ok(.Open) => 0
+    let key = match try ravine.secret.SecretBytes.from_preview_key(job, mut app.scratch) {
+        .Ok(.Key(held)) => held
         .Ok(.Waiting) => {
             app.links.waited.push(Waited { id: job, what: .PreviewKey { of } })
             return
@@ -670,8 +667,12 @@ priv fn open_preview(mut app: App, of: PreviewAsk, job: u64) needs { Outside } {
         .Err(error) => return say(mut app, refusal(error.code))
     }
     let preview = preview_of(app, of)
-    let is_open = if preview is .Some(found) { ravine.presenter.MacShellApi.preview_open(found, mut key[0..len]) } else { false }
-    std.mem.volatile_zero(mut key)
+    let is_open = if preview is .Some(found) {
+        ravine.secret.SecretBytes.open_preview(move key, found)
+    } else {
+        ravine.secret.SecretBytes.wipe(move key)
+        false
+    }
     if !is_open { return say(mut app, "The preview could not be opened.") }
     if preview is .Some(found) {
         app.links.open_previews.retain { other => other.id != found.id }
