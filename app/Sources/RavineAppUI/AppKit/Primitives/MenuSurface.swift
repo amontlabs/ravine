@@ -30,6 +30,8 @@ class AnchoredSurface: Pane {
         content.addSubview(self, positioned: .above, relativeTo: nil)
         leash = anchor.attachLeash { [weak self] in self?.close() }
         layoutSubtreeIfNeeded()
+        // Tab stays in what lies on top.
+        KeyViewLoop.refresh(in: window)
         if let field = focus as? OpticalField { field.focus() } else { window.makeFirstResponder(focus ?? self) }
         return true
     }
@@ -38,6 +40,7 @@ class AnchoredSurface: Pane {
         guard isOpen else { return }
         isOpen = false
         leash?.removeFromSuperview()
+        let window = window
         if let window, (window.firstResponder as? NSView)?.isDescendant(of: self) == true {
             let back = previous as? NSView
             if back?.window !== window || back?.isHiddenOrHasHiddenAncestor != false || !window.makeFirstResponder(back) {
@@ -45,6 +48,7 @@ class AnchoredSurface: Pane {
             }
         }
         removeFromSuperview()
+        KeyViewLoop.refresh(in: window)
         onClose?()
     }
 

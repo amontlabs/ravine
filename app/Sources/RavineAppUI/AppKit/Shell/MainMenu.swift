@@ -217,7 +217,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
                     app.showWindow()
                 },
                 item("Reconnect Now", "r", isOn: { [model] in !model.bridge.connectionState(on: model.host).isLive }) { [model] in
-                    try? model.bridge.reconnect(model.host)
+                    model.fleet.reconnect(model.host)
                 },
             ]
     }

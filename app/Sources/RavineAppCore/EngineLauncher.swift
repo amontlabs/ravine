@@ -372,7 +372,8 @@ public final class EngineLauncher: Sendable {
 
     /// Probes `ravine-engine`'s local socket; if no engine listens yet and auto-start is enabled,
     /// launches the bundled `ravine-engine` detached and polls until its socket accepts clients.
-    public func ensureStarted() throws(RavineError) {
+    /// `onLaunched` is called once an engine that was launched, now or by an earlier call, is waited for.
+    public func ensureStarted(onLaunched: () -> Void = {}) throws(RavineError) {
         do throws(RavineError) {
             try probeEngine(config.dataDirectory)
             noteAnswer()
@@ -383,15 +384,20 @@ public final class EngineLauncher: Sendable {
             guard let plan = resolvePlan(config) else { throw initialError }
 
             let childToWaitOn = try claimOrReuseLaunch(plan: plan, fallbackError: initialError)
+            onLaunched()
             try waitForEngineReady(child: childToWaitOn, initialError: initialError)
         }
     }
 
-    /// Runs `ensureStarted()` off Swift's cooperative pool on `launcherIO`.
-    public func ensureStartedAsync() async throws(RavineError) {
+    /// A start waits here until its engine answers, for `startupTimeout` at most. It is not on `launcherIO`, where a
+    /// quit that comes meanwhile asks whether that engine takes clients yet.
+    private static let launches = DispatchQueue(label: "dev.ravine.launcher-starts", qos: .utility, attributes: .concurrent)
+
+    /// Runs `ensureStarted()` off Swift's cooperative pool.
+    public func ensureStartedAsync(onLaunched: @escaping @Sendable () -> Void = {}) async throws(RavineError) {
         let outcome: Result<Void, RavineError> = await withCheckedContinuation { continuation in
-            Self.launcherIO.async { [self] in
-                continuation.resume(returning: Result { () throws(RavineError) in try ensureStarted() })
+            Self.launches.async { [self] in
+                continuation.resume(returning: Result { () throws(RavineError) in try ensureStarted(onLaunched: onLaunched) })
             }
         }
         try outcome.get()
@@ -472,6 +478,29 @@ public final class EngineLauncher: Sendable {
                 throw .stillStarting
             }
             Thread.sleep(forTimeInterval: sleepSeconds)
+        }
+    }
+}
+
+/// How a fleet has this Mac's engine started.
+public struct LocalEngineStarter: Sendable {
+    /// Returns once the engine answers, and calls `onLaunched` when it waits for one that was launched.
+    let start: @Sendable (_ onLaunched: @escaping @Sendable () -> Void) async throws(RavineError) -> Void
+    /// How long after a try the next one is made while no engine answers.
+    let retryAfter: Duration
+
+    public init(
+        retryAfter: Duration = .seconds(5),
+        start: @escaping @Sendable (_ onLaunched: @escaping @Sendable () -> Void) async throws(RavineError) -> Void
+    ) {
+        self.start = start
+        self.retryAfter = retryAfter
+    }
+
+    /// Starts it with `launcher`, as often as that one may launch.
+    public init(_ launcher: EngineLauncher) {
+        self.init(retryAfter: launcher.config.restartCooldown) { onLaunched throws(RavineError) in
+            try await launcher.ensureStartedAsync(onLaunched: onLaunched)
         }
     }
 }

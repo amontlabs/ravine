@@ -93,9 +93,7 @@ enum SpineBench {
         }
         let meta = try? bridge.feedMeta(computer: computer, on: host)
         if let meta, meta.lines > 0,
-           let page = try? bridge.recordRows(
-               PresenterRecordWindow(computer: computer, count: UInt32(min(meta.lines, 10_000))),
-               on: host)
+           let page = try? bridge.recordPage(WorkspaceScoping.wholeWindow(of: computer), on: host).page
         {
             let lines = page.rows.reversed().compactMap { row -> RecordLine? in
                 if case .line(let line) = row.entry { return line }

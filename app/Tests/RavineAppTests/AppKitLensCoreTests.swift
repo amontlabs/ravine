@@ -369,6 +369,44 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         #expect(counts.last == 0)
     }
 
+    /// On its way to the newest row the list goes where the person takes it, and stays there.
+    @Test func aScrollOnTheWayToTheNewestIsThePersons() throws {
+        let table = RowTable(label: "Record")
+        let stage = Stage(table)
+        defer { stage.close() }
+        table.show(page(1...100))
+        stage.layout()
+        let center = NotificationCenter.default, wheel = try #require(CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -40, wheel2: 0, wheel3: 0).flatMap(NSEvent.init(cgEvent:)))
+        /// Where the list is once the way there is over, which `during` came in the middle of.
+        func place(during: () -> Void) -> CGFloat {
+            scroll(table, to: 1_400)
+            var over: (@MainActor () -> Void)?
+            table.isInFront = { true }
+            table.glide = { over = $2 }
+            table.scrollToNewest(animated: true)
+            during()
+            over?()
+            return table.contentView.bounds.minY
+        }
+        #expect(place {} == 0)
+        #expect(place {
+            center.post(name: NSScrollView.willStartLiveScrollNotification, object: table)
+            scroll(table, to: 840)
+            center.post(name: NSScrollView.didEndLiveScrollNotification, object: table)
+        } == 840)
+        #expect(place {
+            table.scrollWheel(with: wheel)
+            scroll(table, to: 840)
+        } == 840)
+        #expect(place { table.move(.oldest) } == 100 * RowView.height - table.contentView.bounds.height)
+        #expect(place { table.select(RowID(60)) } != 0)
+
+        // Rows that arrive on the way are newer still: it goes to them.
+        #expect(place { table.show(page(1...105)) } == 0)
+        #expect(topSeq(table) == 105 && table.newAbove == 0)
+    }
+
     @Test func theSelectionFollowsItsRowAndIsDroppedWithIt() {
         let table = RowTable(label: "Record")
         let stage = Stage(table)

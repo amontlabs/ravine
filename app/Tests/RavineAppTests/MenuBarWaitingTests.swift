@@ -206,6 +206,86 @@ private final class MenuBarFleetFixture {
         await f.cleanUp()
     }
 
+    /// The panel closes while the window reads the records of a server, and the window after it: nothing reads
+    /// them on, whichever server is shown next.
+    @Test func nothingReadsTheRecordsOnceThePanelAndTheWindowClosed() async throws {
+        let f = try MenuBarFleetFixture()
+        f.stageProjection(PresenterTestWire.projection(computers: [PresenterTestWire.computerRow(id: 1, name: "web")]), on: .local)
+        f.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(2)), on: devbox)
+        f.fleet.select(host: devbox)
+        f.fleet.sync()
+        let reads = ShellModel(fleet: f.fleet, shell: ShellState())
+        let ofTheWindow = followRecords(
+            bridge: { reads.bridge }, host: { reads.host }, isShown: { true })
+        try await waitUntil("the window reads", timeout: .seconds(2)) { f.bridge.view.pollsFleet }
+        let deck = hosted(f.fleet)
+        for _ in 0..<20 { await Task.yield() }
+        deck.close()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(f.bridge.view.pollsFleet, "the window still reads")
+
+        for task in ofTheWindow { task.cancel() }
+        try await waitUntil("nothing reads", timeout: .seconds(2)) { !f.bridge.view.pollsFleet }
+        for host in [HostID.local, devbox] {
+            f.fleet.select(host: host)
+            try f.fleet.window(for: host).syncView(to: f.bridge, host: host)
+            #expect(f.bridge.shownHost == host && !f.bridge.view.pollsFleet, "\(host)")
+        }
+        await f.cleanUp()
+    }
+
+    /// The panel is about this Mac whatever server the window shows: its links keep their answers, and a row says
+    /// what its computer or link is at, and why the last thing asked of it was not done.
+    @Test func thePanelIsAboutThisMacWhileAServerIsShown() async throws {
+        let f = try MenuBarFleetFixture()
+        let web = PresenterTestWire.computerRow(id: 1, name: "web", state: .running, networkMode: .limited)
+        f.stageProjection(PresenterTestWire.projection(computers: [web], links: [PresenterTestWire.linkRow(id: 7, computer: 1)]), on: .local)
+        f.stageProjection(PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(2), computers: [PresenterTestWire.computerRow(id: 1, name: "far", state: .running)],
+            links: [PresenterTestWire.linkRow(id: 7, computer: 1)]), on: devbox)
+        f.fleet.select(host: devbox)
+        f.fleet.sync()
+        #expect(f.bridge.shownHost == devbox)
+        let asked = MenuBarWaiting(fleet: f.fleet)
+        #expect(asked.links.map(\.id) == [7] && asked.badge == "2")
+        #expect(asked.places == [.init(host: devbox, text: "devbox: 1 link")])
+
+        let deck = hosted(f.fleet)
+        #expect(await deck.settle { deck.button("Deny") != nil && deck.button("Open in browser") != nil && deck.button("Pause web") != nil })
+        #expect(deck.button("Deny")?.isEnabled == true)
+        #expect(deck.press("Deny"))
+        let sent = f.backend.recordedActions.last
+        #expect(sent?.host == f.harness.hostIndex(of: .local) && sent?.history == PresenterTestWire.historyHex(1))
+        #expect(sent?.data.flatMap(UserAction.init(engineCall:))?.kind == .denyLink)
+
+        func stage(underWay: [JSONValue] = [], ended: [JSONValue] = [], on host: HostID) {
+            f.backend.stageActions(.members([
+                "v": .int(10), "under_way": .array(underWay), "ended": .array(ended), "sequences": .array([]), "imports": .array([]),
+                "failed": .array([]), "jobs": .array([]),
+            ]), host: f.harness.hostIndex(of: host))
+            f.fleet.sync()
+        }
+        func action(_ id: UInt64, _ of: UserAction, end code: Int64? = nil) -> JSONValue {
+            .members(["id": .uint(id), "call": of.engineCall, "phase": .string("sending")].merging(
+                code.map { ["end": .string("refused"), "code": .int($0), "is_past": .bool(false)] } ?? [:]) { $1 })
+        }
+        // What the server shown is at says nothing of this Mac, which numbers its own alike.
+        stage(underWay: [action(1, .denyLink(link: 7)), action(2, .pause(computer: 1))], on: devbox)
+        await deck.settle(for: 5)
+        #expect(deck.button("Deny")?.isEnabled == true && deck.button("Pause web") != nil)
+
+        stage(underWay: [action(3, .denyLink(link: 7)), action(4, .pause(computer: 1))], on: .local)
+        #expect(await deck.settle { deck.button("Deny")?.isEnabled == false && deck.button("Pause web") == nil })
+
+        let why = Int64(RavineErrorCode.operationUnderWay.rawCode)
+        stage(ended: [action(3, .denyLink(link: 7), end: why), action(4, .pause(computer: 1), end: why)], on: .local)
+        #expect(await deck.settle { deck.button("Deny")?.isEnabled == true && deck.button("Pause web") != nil })
+        let link = try #require(f.bridge.lastProblem(.link(7), on: .local)), computer = try #require(f.bridge.lastProblem(.computer(1), on: .local))
+        #expect(deck.reads(link) && deck.reads(computer))
+        deck.close()
+        await f.cleanUp()
+    }
+
     /// The longest link a program may ask to open, whose host is not plain, is written whole: what is
     /// under it, its answers among them, stays on a small screen.
     @Test func theLongestLinkLeavesItsAnswersOnScreen() async throws {

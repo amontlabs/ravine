@@ -213,9 +213,7 @@ final class ForkForm: FollowingPane {
     private func send() {
         guard canFork else { return }
         let name = wanted
-        let submission: Submission = (try? bridge.act(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: name), on: host, history: history)) ?? .notStarted(.notConnected)
-        mine.record(submission)
+        mine.record(bridge.send(.fork(computer: computer.id, checkpoint: checkpoint, name: name), on: host, history: history))
         made?.cancel()
         made = followValue { [bridge, host, mine] in bridge.sent(mine, on: host)?.isDone == true } _: { [weak self] _, isDone in
             if isDone { self?.onForked?(name) }

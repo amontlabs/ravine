@@ -60,40 +60,14 @@ final class ApertureClock {
 enum FleetFollow {
     static let pollSeconds: Double = 4
     static let clock = ApertureClock()
-    private static var activeFollowers: [ObjectIdentifier: Set<UUID>] = [:]
 
-    /// Keeps `pollsFleet` enabled on `bridge` while `isShown` holds and `host` is live, until
-    /// cancelled. Multiple concurrent callers (e.g. main window + menu bar deck) share
-    /// reference-counted polling without switching `bridge.shownHost`.
-    static func follow(
-        bridge: PresenterBridge,
-        window: WindowState,
-        host: HostID? = nil,
-        while isShown: @MainActor () -> Bool
-    ) async {
-        let token = UUID()
-        let bridgeKey = ObjectIdentifier(bridge)
-        let target = host ?? window.host
-        func syncPolling(_ wanted: Bool) {
-            if wanted {
-                activeFollowers[bridgeKey, default: []].insert(token)
-            } else {
-                activeFollowers[bridgeKey]?.remove(token)
-                if activeFollowers[bridgeKey]?.isEmpty == true {
-                    activeFollowers.removeValue(forKey: bridgeKey)
-                }
-            }
-            let shouldPoll = !(activeFollowers[bridgeKey]?.isEmpty ?? true)
-            if window.pollsFleet != shouldPoll { window.pollsFleet = shouldPoll }
-            var view = bridge.view
-            if view.pollsFleet != shouldPoll, let shown = bridge.shownHost {
-                view.pollsFleet = shouldPoll
-                try? bridge.show(view, on: shown)
-            }
-        }
-        defer { syncPolling(false) }
-        while !Task.isCancelled && bridge.connectionState(on: target).isLive {
-            syncPolling(isShown())
+    /// Has the records of every running computer read on `bridge` while `isShown` holds and `host` is live, until
+    /// cancelled. Each caller asks for itself: they are read for as long as one does.
+    static func follow(bridge: PresenterBridge, host: HostID, while isShown: @MainActor () -> Bool) async {
+        let reader = UUID()
+        defer { bridge.readRecords(false, for: reader) }
+        while !Task.isCancelled && bridge.connectionState(on: host).isLive {
+            bridge.readRecords(isShown(), for: reader)
             do { try await Task.sleep(for: .seconds(pollSeconds)) } catch { return }
         }
     }

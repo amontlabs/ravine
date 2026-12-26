@@ -91,6 +91,16 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
     var onNearOldest: (() -> Void)?
     /// Where the list reads the time.
     var now: () -> ContinuousClock.Instant = { .now }
+    /// Whether the person sees the list move.
+    lazy var isInFront: () -> Bool = { [weak self] in self?.window?.isVisible == true && NSApp.isActive }
+    /// Moves the view to a place over a moment, then says it is over.
+    var glide: (_ view: NSClipView, _ place: NSPoint, _ over: @escaping @MainActor () -> Void) -> Void = { view, place, over in
+        NSAnimationContext.runAnimationGroup({ animation in
+            animation.duration = DesignTokens.Motion.selectSeconds
+            animation.allowsImplicitAnimation = true
+            view.animator().setBoundsOrigin(place)
+        }, completionHandler: { MainActor.assumeIsolated(over) })
+    }
     var pasteboard = NSPasteboard.general
 
     let table = RowTableView()
@@ -104,6 +114,9 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
 
     private var held: (any RowPage)?
     private var isSyncing = false
+    /// Counts the ways to the newest row, and what the person did to go elsewhere. Only the last of them ends where
+    /// it was going.
+    private var glides = 0
     private var nearOldestArmed = true
     /// Since when the rows in view stand where they are. Rows that arrive move them, and a click
     /// in the moment after would land on a row it was not aimed at (`RowStanding`).
@@ -196,20 +209,20 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
     func select(_ id: RowID?, reveal: Bool = true) {
         selection = id
         syncing { syncSelection() }
-        if reveal, table.selectedRow >= 0 { table.scrollRowToVisible(table.selectedRow) }
+        guard reveal, table.selectedRow >= 0 else { return }
+        glides += 1
+        table.scrollRowToVisible(table.selectedRow)
     }
 
     func scrollToNewest(animated: Bool = false) {
         newAbove = 0
         let origin = NSPoint(x: contentView.bounds.minX, y: -contentInsets.top)
-        guard animated, window?.isVisible == true, NSApp.isActive else { return scroll(toY: origin.y) }
-        NSAnimationContext.runAnimationGroup({ animation in
-            animation.duration = DesignTokens.Motion.selectSeconds
-            animation.allowsImplicitAnimation = true
-            contentView.animator().setBoundsOrigin(origin)
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated { self?.scroll(toY: origin.y) }
-        })
+        glides += 1
+        guard animated, isInFront() else { return scroll(toY: origin.y) }
+        let mine = glides
+        glide(contentView, origin) { [weak self] in
+            if let self, glides == mine { scroll(toY: origin.y) }
+        }
     }
 
     private func apply(_ next: any RowPage) {
@@ -352,7 +365,14 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
         if window == nil, isLiveScrolling { liveScrollEnded() }
     }
 
+    /// A mouse wheel that clicks starts no live scroll.
+    override func scrollWheel(with event: NSEvent) {
+        glides += 1
+        super.scrollWheel(with: event)
+    }
+
     @objc private func liveScrollStarted() {
+        glides += 1
         isLiveScrolling = true
         // No row is lit while the rows fly by: it would redraw two rows on every frame.
         table.hover(-1)
@@ -419,6 +439,7 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
         guard let row = selectable(from: target, forward: forward) ?? selectable(from: target, forward: !forward),
             row != current
         else { return }
+        glides += 1
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         // On the way to the newest, the headings right above the row come into view with it.
         if !forward || step == .newest {

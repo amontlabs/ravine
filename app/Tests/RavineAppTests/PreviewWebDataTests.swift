@@ -57,13 +57,14 @@ private final class PreviewWebDataFixture {
 
     func stage(
         _ computers: [JSONValue] = [],
+        ports: [JSONValue] = [],
         history: String,
         on host: HostID = .local,
         phase: PresenterHost.Phase = .live
     ) {
         let idx = hostIndices[host] ?? 0
         backend.stageProjection(
-            PresenterTestWire.projection(history: history, computers: computers),
+            PresenterTestWire.projection(history: history, computers: computers, ports: ports),
             host: idx, phase: phase, notify: false)
         fleet.sync()
     }
@@ -106,6 +107,62 @@ private final class PreviewWebDataFixture {
 
     private func id(_ history: String, _ computer: UInt64) -> UUID {
         PortPreview.dataStoreID(history: history, computer: computer)
+    }
+
+    /// A window that notes what it may load and whether it was closed.
+    @MainActor private final class NotedWindow: PreviewWindow {
+        let proxy: UInt64
+        private(set) var allowed: Set<PortPreview.Address>
+        private(set) var isClosed = false
+
+        init(_ target: PortPreview.Target) { (proxy, allowed) = (target.proxy, target.addresses) }
+
+        func start() {}
+        func allow(_ addresses: Set<PortPreview.Address>) { allowed = addresses }
+        func load(_ url: URL, title: String) {}
+        func bringForward() {}
+        func closeWindow() { isClosed = true }
+    }
+
+    /// The window of a preview stays open when the app goes on to show another server. It loads what its
+    /// computer has open there, and closes with its proxy.
+    @Test(arguments: [PortState.closing, nil]) func aPreviewFollowsItsServerWhileAnotherIsShown(_ proxyEnds: PortState?) async throws {
+        let f = try PreviewWebDataFixture()
+        let web = PresenterTestWire.computerRow(id: 1, name: "web", state: .running)
+        func port(_ id: UInt64, _ guest: UInt16, _ kind: PortKind = .forward, _ state: PortState = .open) -> JSONValue {
+            PresenterTestWire.portRow(id: id, computer: 1, guestPort: guest, hostPort: 41_000 + UInt16(id), kind: kind, state: state)
+        }
+        f.stage([web], history: localHistory)
+        f.stage([web], ports: [port(1, 0, .preview), port(2, 3000)], history: remoteHistory, on: devbox)
+        f.fleet.select(host: devbox)
+        f.fleet.sync()
+        let shown = try #require(f.bridge.projection)
+        #expect(f.bridge.shownHost == devbox && shown.history == remoteHistory)
+        let target = try #require(PortPreview.target(computer: 1, guestPort: 3000, in: shown))
+        var made: [NotedWindow] = []
+        let windows = PreviewWindows(webData: .init(list: { _ in }, remove: { _, _ in })) { target, _, _, _ in
+            made.append(NotedWindow(target))
+            return made.last!
+        }
+        windows.show(target, key: nil, computerName: "web", bridge: f.bridge, host: devbox)
+        let window = try #require(made.first)
+
+        f.fleet.select(host: .local)
+        f.fleet.sync()
+        windows.sync(fleet: f.fleet)
+        #expect(f.bridge.shownHost == .local && !window.isClosed)
+        #expect(window.allowed.map(\.guestPort) == [3000])
+
+        let before = PreviewKeep(host: devbox, bridge: f.bridge)
+        f.stage([web], ports: [port(1, 0, .preview), port(3, 5173)], history: remoteHistory, on: devbox)
+        #expect(PreviewKeep(host: devbox, bridge: f.bridge) != before, "what tells the app to look again")
+        windows.sync(fleet: f.fleet)
+        #expect(!window.isClosed && window.allowed.map(\.guestPort) == [5173])
+
+        f.stage([web], ports: proxyEnds.map { [port(1, 0, .preview, $0)] } ?? [], history: remoteHistory, on: devbox)
+        windows.sync(fleet: f.fleet)
+        #expect(window.isClosed)
+        await f.cleanUp()
     }
 
     @Test func aServerThatHasNotAnsweredLosesNoWebData() async throws {

@@ -368,6 +368,8 @@ final class BoundarySeen: BoundarySection {
     private var hosts: [BoundarySeenHost] = []
     private var latestLineNs: Int64?
     private var showsAll = false { didSet { needsUpdateConstraints = true } }
+    /// The host pointed at that the list was opened for, or that needed no opening.
+    private var revealed: String?
 
     override init(_ source: BoundarySource) {
         super.init(source)
@@ -412,8 +414,12 @@ final class BoundarySeen: BoundarySection {
         // An old record is read as of its last line, so what it saw last is still told as new.
         let now = abs(clock - latest) < 3_600_000_000_000 ? max(clock, latest) : latest
         let pointedAt = source.shell.highlightedBoundaryHost(for: computer.id)
-        if let pointedAt, !showsAll, let index = hosts.firstIndex(where: { $0.host == pointedAt }), index >= Self.shown {
-            showsAll = true
+        // Once for each host pointed at: the person may close the list again.
+        if pointedAt == nil {
+            revealed = nil
+        } else if pointedAt != revealed, let place = hosts.firstIndex(where: { $0.host == pointedAt }) {
+            revealed = pointedAt
+            if place >= Self.shown { showsAll = true }
         }
         let visible = showsAll ? hosts : Array(hosts.prefix(Self.shown))
         lines.sync(visible, make: { _ in SeenLine() }, update: { line, seen in

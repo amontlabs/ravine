@@ -805,19 +805,32 @@ struct QuitPolicyTests {
 struct QuitBridgeCloseTests {
     @Test func stopsRunningAndPausedComputersThenStopsManagedEngine() async throws {
         let h = try PresenterHarness()
-        h.stageProjection(PresenterTestWire.projection(
-            computers: [
-                PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed),
-                PresenterTestWire.computerRow(id: 2, name: "fork", state: .paused, networkMode: .closed),
+        func stage(_ seq: UInt64, _ main: ComputerState, _ fork: ComputerState) {
+            h.stageProjection(PresenterTestWire.projection(seq: seq, computers: [
+                PresenterTestWire.computerRow(id: 1, name: "main", state: main, networkMode: .closed),
+                PresenterTestWire.computerRow(id: 2, name: "fork", state: fork, networkMode: .closed),
             ]))
+        }
+        stage(1, .running, .paused)
         let fleet = FleetStore(bridge: h.bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
+        func stops() -> [UInt64] {
+            h.backend.recordedActions.compactMap { action in
+                guard case .stop(let id)? = action.data.flatMap(UserAction.init(engineCall:)) else { return nil }
+                return id
+            }
+        }
 
-        let outcome = await QuitWork.stopComputers(fleet: fleet, within: .seconds(20))
-        #expect(outcome == .allStopped)
-        #expect(h.bridge.isClosed)
-        #expect(h.backend.closeCalls.last?.quitMode == .stopAll)
-        #expect(h.backend.closeCalls.last?.timeoutMs == 20_000)
-        await fleet.stopRemoteHosts()
+        async let stopping = QuitWork.stopComputers(fleet: fleet, within: .seconds(20))
+        try await waitUntil("both are asked") { stops() == [1, 2] }
+        #expect(!h.bridge.isClosed)
+        stage(2, .stopped, .stopped)
+        #expect(await stopping == .allStopped)
+        #expect(!h.bridge.isClosed && h.backend.closeCalls.isEmpty)
+
+        var hasWaited = false
+        await QuitWork.stopEngine(fleet: fleet) { hasWaited = true }
+        #expect(h.bridge.isClosed && hasWaited)
+        #expect(h.backend.closeCalls.map(\.quitMode) == [.stopIdle])
     }
 
     @Test func unmanagedEngineRefusesAppManagedStop() async throws {
@@ -862,41 +875,23 @@ struct QuitBridgeCloseTests {
         }
     }
 
-    @Test func surfacesStopFailureInsteadOfSilentlyQuittingAndReopensBridgeWhenStayingOpen() async throws {
-        let firstBackend = TestPresenterBackend(hostNames: [nil])
-        firstBackend.stageProjection(PresenterTestWire.projection(
+    /// A computer that would not stop is named with the reason, and the app goes on with the connections it has.
+    @Test func surfacesStopFailureAndKeepsTheConnectionsWhenStayingOpen() async throws {
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(
             computers: [PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed)]))
-        firstBackend.setCloseError(.failed(.driverFailed, message: "driver_failed"))
-        let firstBridge = try PresenterBridge(client: firstBackend, hosts: [.local])
-        firstBridge.sync()
-
-        let secondBackend = TestPresenterBackend(hostNames: [nil])
-        secondBackend.stageProjection(PresenterTestWire.projection(
-            computers: [PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed)]))
-
-        let fleet = FleetStore(
-            bridge: firstBridge,
-            registry: nil,
-            cliLinkReader: EngineLauncherTests.noCliLink,
-            bridgeFactory: { _ throws(RavineError) in
-                let fresh = try PresenterBridge(client: secondBackend, hosts: [.local])
-                fresh.sync()
-                return fresh
-            })
+        h.backend.setActHandler { _, _ throws(RavineError) in throw .failed(.driverFailed, message: "driver_failed") }
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
 
         let outcome = await QuitWork.stopComputers(fleet: fleet, within: .seconds(10))
         if case .failed(let reason) = outcome {
-            #expect(!reason.isEmpty)
+            #expect(reason.contains("main") && reason.contains(RavineErrorCode.driverFailed.userMessage))
         } else {
             Issue.record("expected .failed when stop fails, got \(outcome)")
         }
-        #expect(fleet.bridge.isClosed)
-
-        try fleet.reopenBridge()
-        #expect(!fleet.bridge.isClosed)
-        #expect(fleet.bridge.connectionState.isLive)
+        #expect(fleet.bridge === h.bridge && !h.bridge.isClosed && h.bridge.connectionState.isLive)
+        #expect(h.backend.closeCalls.isEmpty)
         await QuitWork.leaveEngine(fleet: fleet)
-        #expect(fleet.bridge.isClosed)
-        #expect(secondBackend.closeCalls.last?.quitMode == .detach)
+        #expect(h.bridge.isClosed && h.backend.closeCalls.map(\.quitMode) == [.detach])
     }
 }

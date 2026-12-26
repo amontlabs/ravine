@@ -42,6 +42,40 @@ import Testing
         return (before, now, c)
     }
 
+    /// What was offered with no history named computers nobody can place: it is refused like one of the history
+    /// before. A check and a dismissal of that history are, too, and the reason of any other refusal is kept.
+    @Test func nothingIsAskedOfAnotherHistoryOrOfNone() async throws {
+        let h = try PresenterHarness()
+        let (before, now, c) = try rebuilt(h)
+        h.backend.setActHandler(nil)
+        h.backend.clearRecordedActions()
+        for kind in [UserAction.Kind.stop, .drop] {
+            #expect(DestructiveConfirmation(kind: kind, computer: c, history: nil).send(in: h.bridge) == .notStarted(.otherHistory))
+        }
+        for history in [before, nil] {
+            #expect(h.bridge.send(.pause(computer: c), window: h.window, history: history) == .notStarted(.otherHistory))
+        }
+        #expect(h.window.toasts.items.last?.message == UserText.otherHistory)
+        #expect(throws: RavineError.failed(.historyChanged, message: "dismiss_import")) { try h.bridge.dismissImport(computer: c, history: before) }
+        #expect(h.backend.recordedActions.isEmpty)
+        do throws(RavineError) {
+            try h.bridge.verifyRecord(computer: c, history: before)
+            Issue.record("a record of the history before was checked")
+        } catch { #expect(error.code == .historyChanged) }
+        #expect(h.backend.verifiedRecords.isEmpty)
+
+        try h.bridge.dismissImport(computer: c, history: now)
+        try h.bridge.verifyRecord(computer: c, history: now)
+        #expect(h.backend.recordedActions.filter { $0.kind == "dismiss_import" }.map(\.history) == [now])
+        #expect(h.backend.verifiedRecords.map(\.computer) == [c])
+
+        h.backend.setActHandler { _, _ throws(RavineError) in throw .failed(.tableFull, message: "") }
+        let refused = DestructiveConfirmation(kind: .stop, computer: c, history: now).send(in: h.bridge)
+        #expect(refused == .notStarted(.refused(.failed(.tableFull, message: ""))))
+        #expect(NotStarted.refused(.failed(.tableFull, message: "")).text != UserText.otherHistory)
+        await h.close()
+    }
+
     @Test func anActionThatNamesANumberIsSentOnlyInTheHistoryItWasAskedIn() async throws {
         let h = try PresenterHarness()
         let (before, now, c) = try rebuilt(h)
@@ -113,7 +147,10 @@ import Testing
         var liveReads: [String] = []
         for case let url as URL in files where url.pathExtension == "swift" {
             let text = try String(contentsOf: url, encoding: .utf8)
-            for call in ["bridge.act(", "fleet.submit(", "bridge.attach(", "bridge.preview("] {
+            for call in [
+                "bridge.act(", "bridge.send(", "bridge.sendAttach(", "fleet.submit(", "bridge.attach(", "bridge.preview(",
+                "bridge.verifyRecord(", "bridge.verifyEngineRecord(", "bridge.dismissImport(",
+            ] {
                 var from = text.startIndex
                 while let r = text.range(of: call, range: from..<text.endIndex) {
                     calls += 1

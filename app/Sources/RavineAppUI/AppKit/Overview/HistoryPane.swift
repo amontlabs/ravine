@@ -425,7 +425,7 @@ final class HistoryPane: Pane, NSTableViewDataSource, NSTableViewDelegate {
             return result
         } catch {
             windowState.pushToast(.error, host.placed(error.userMessage))
-            return .notStarted(.notConnected)
+            return .notStarted(.refused(error))
         }
     }
 

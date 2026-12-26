@@ -38,10 +38,17 @@ final class ShellModel {
 /// A part of the window over the model.
 class ModelPane: FollowingPane {
     let model: ShellModel
+    /// Called after each `update()`: what the pane shows may be another set of controls.
+    var onUpdate: (() -> Void)?
 
     init(_ model: ShellModel, background: Paint? = nil) {
         self.model = model
         super.init(background: background)
+    }
+
+    override func updateConstraints() {
+        super.updateConstraints()
+        onUpdate?()
     }
 }
 
@@ -50,7 +57,6 @@ class ModelPane: FollowingPane {
 @MainActor
 func followRecords(
     bridge: @escaping @MainActor () -> PresenterBridge,
-    window: @escaping @MainActor () -> WindowState,
     host: @escaping @MainActor () -> HostID = { .local },
     isShown: @escaping @MainActor () -> Bool
 ) -> [Task<Void, Never>] {
@@ -69,7 +75,7 @@ func followRecords(
             return Read(bridge: ObjectIdentifier(current), host: h, isLive: current.connectionState(on: h).isLive)
         } _: { read in
             let current = bridge()
-            await FleetFollow.follow(bridge: current, window: window(), host: read.host, while: isShown)
+            await FleetFollow.follow(bridge: current, host: read.host, while: isShown)
         },
         followTask {
             let current = bridge()

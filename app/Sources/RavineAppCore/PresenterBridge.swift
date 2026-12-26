@@ -40,11 +40,28 @@ public final class PresenterBridge {
     /// that one is read again.
     public private(set) var readError: RavineError?
     public private(set) var isClosed = false
+    /// Why this Mac's engine does not answer yet, as the last try to start it said. The presenter knows only
+    /// that nobody answers.
+    public internal(set) var localStartError: RavineError?
 
     /// How many times each of these moved on: what is read of them on demand is another since.
     public private(set) var recordVersion: UInt64 = 0
+    /// `recordVersion` without the times it moved on for a view this app showed, which changes no record.
+    public private(set) var recordContentVersion: UInt64 = 0
     public private(set) var historyVersion: UInt64 = 0
     public private(set) var auxVersion: UInt64 = 0
+    /// How many times the state, and the actions, of any host moved on: what is read of a host that is not
+    /// shown is another since.
+    private var stateVersion: UInt64 = 0
+    private var actionsVersion: UInt64 = 0
+    /// How many views were shown: the presenter moves the records on once for each.
+    @ObservationIgnored private var viewsShown: UInt64 = 0
+    @ObservationIgnored private let recordPages = RecordPages()
+    /// Who wants the records of every running computer read on (`readRecords`).
+    @ObservationIgnored private var recordReaders: Set<UUID> = []
+    /// What was last read of the hosts that are not shown, each with the count it was read at.
+    @ObservationIgnored private var statesElsewhere: [UInt32: (version: UInt64, state: RavineProjection?)] = [:]
+    @ObservationIgnored private var actionsElsewhere: [UInt32: (version: UInt64, states: ActionStates)] = [:]
 
     @ObservationIgnored let handle: any PresenterClient
     /// The number the presenter gave each host followed, and how it is reached. One followed again has another.
@@ -121,6 +138,13 @@ public final class PresenterBridge {
             }
         }
         _ = try handle.act(host: before.number, "unfollow_host")
+        forget(before.number)
+    }
+
+    /// Keeps nothing that was read of a host while it was not shown: its number is never given again.
+    private func forget(_ number: UInt32) {
+        statesElsewhere[number] = nil
+        actionsElsewhere[number] = nil
     }
 
     /// Lets go of a host, and of all that was read of it. A window that showed it shows the first of the
@@ -130,6 +154,7 @@ public final class PresenterBridge {
         guard let before = followed[id] else { return }
         _ = try handle.act(host: before.number, "unfollow_host")
         followed[id] = nil
+        forget(before.number)
         guard before.number == shown else { return }
         // The presenter keeps what it last read of a host it let go of.
         clearShown()
@@ -177,10 +202,20 @@ public final class PresenterBridge {
         guard !isClosed else { return }
         let dirty = versions.dirty
         if dirty.contains(.fleet) { take(.fleet, \.fleet) { (h) throws(RavineError) in try h.fleet() } }
-        if dirty.contains(.projection) { readState() }
+        if dirty.contains(.projection) {
+            stateVersion &+= 1
+            readState()
+        }
         // The answer to one holds the other.
-        if !dirty.isDisjoint(with: [.actions, .jobs]) { readActions() }
-        if dirty.contains(.record) { moveOn(.record, \.recordVersion, versions.record) }
+        if !dirty.isDisjoint(with: [.actions, .jobs]) {
+            actionsVersion &+= 1
+            readActions()
+        }
+        if dirty.contains(.record) {
+            let content = versions.record &- viewsShown
+            if content != recordContentVersion { recordContentVersion = content }
+            moveOn(.record, \.recordVersion, versions.record)
+        }
         if dirty.contains(.history) { moveOn(.history, \.historyVersion, versions.history) }
         if dirty.contains(.aux) { moveOn(.aux, \.auxVersion, versions.aux) }
         if dirty.contains(.jobs) { settleJobs(closed: false) }
@@ -215,7 +250,34 @@ public final class PresenterBridge {
 
     /// The connection state of `host`, or of the host shown.
     public func connectionState(on host: HostID? = nil) -> ConnectionState {
-        (host ?? shownHost).flatMap { self.host($0)?.connectionState } ?? .disconnected(lastError: nil)
+        guard let host = host ?? shownHost, let said = self.host(host)?.connectionState else { return .disconnected(lastError: nil) }
+        guard host == .local, let localStartError, case .disconnected(let error) = said, error == nil || error?.code == .engineUnreachable
+        else { return said }
+        return .disconnected(lastError: localStartError)
+    }
+
+    /// The state of `host`, whether it is shown or not; nil before the first.
+    public func projection(of host: HostID) -> RavineProjection? {
+        guard let number = followed[host]?.number else { return nil }
+        guard number != shown else { return projection }
+        let version = stateVersion, kept = statesElsewhere[number]
+        if let kept, kept.version == version { return kept.state }
+        // Where it cannot be read, what was read before stands.
+        let state: RavineProjection?
+        do throws(RavineError) { state = try handle.projection(host: number) } catch { state = kept?.state }
+        statesElsewhere[number] = (version, state)
+        return state
+    }
+
+    /// The actions of `host`, whether it is shown or not.
+    public func actions(of host: HostID) -> ActionStates {
+        guard let number = followed[host]?.number else { return ActionStates() }
+        guard number != shown else { return actions }
+        let version = actionsVersion, kept = actionsElsewhere[number]
+        if let kept, kept.version == version { return kept.states }
+        let states = (try? handle.actions(host: number)).map(ActionStates.init) ?? kept?.states ?? ActionStates()
+        actionsElsewhere[number] = (version, states)
+        return states
     }
 
     /// The connection state of the host shown.
@@ -271,12 +333,26 @@ public final class PresenterBridge {
         try checkOpen()
         var next = next
         next.host = try number(host)
+        next.pollsFleet = next.pollsFleet || !recordReaders.isEmpty
         if next != view { try apply(next) }
+    }
+
+    /// Has the records of every running computer read on while `reader` wants them, whatever is shown. They are
+    /// read until no reader does.
+    public func readRecords(_ isWanted: Bool, for reader: UUID) {
+        if isWanted { recordReaders.insert(reader) } else { recordReaders.remove(reader) }
+        var next = view
+        next.pollsFleet = !recordReaders.isEmpty
+        // A bridge that is closed reads nothing, and one that fails says so on the next view.
+        if !isClosed, next != view { try? apply(next) }
     }
 
     private func apply(_ next: PresenterView) throws(RavineError) {
         try beforeShow?()
         try handle.show(next)
+        viewsShown &+= 1
+        // Its pages are the largest thing read: they go with the computer shown.
+        if next.host != view.host || next.computer != view.computer { recordPages.forget() }
         view = next
         guard next.host != shown else { return }
         shown = next.host
@@ -305,23 +381,29 @@ public final class PresenterBridge {
     }
 
     /// Puts away a copy that ended.
-    public func dismissImport(computer: UInt64, on host: HostID? = nil) throws(RavineError) {
+    ///
+    /// `history` is the one the computer was shown in: another numbers its computers alike.
+    public func dismissImport(computer: UInt64, on host: HostID? = nil, history: String? = nil) throws(RavineError) {
         try checkOpen()
-        _ = try handle.act(host: number(host), "dismiss_import", .members(["computer": .uint(computer)]))
+        let number = try number(host)
+        guard history == nil || history == self.history(number) else { throw .failed(.historyChanged, message: "dismiss_import") }
+        _ = try handle.act(host: number, history: history, "dismiss_import", .members(["computer": .uint(computer)]))
     }
 
     /// Retries an automatic integrity check of `computer`'s record (`nil` or `0` for the engine's own).
     /// Only for retrying a failed or unrun automatic check (`mac-app-design-v4`), never a manual button.
-    public func verifyRecord(computer: UInt64?, on host: HostID? = nil) throws(RavineError) {
+    ///
+    /// It is held to `history`, or to that of the state shown.
+    public func verifyRecord(computer: UInt64?, on host: HostID? = nil, history: String? = nil) throws(RavineError) {
         try checkOpen()
         let num = try number(host)
-        guard let seen = history(num) else { throw .failed(.engineUnreachable, message: "verify_record") }
+        guard let seen = history ?? self.history(num) else { throw .failed(.engineUnreachable, message: "verify_record") }
         try handle.verifyRecord(host: num, history: seen, computer: computer ?? 0)
     }
 
     /// Retries an automatic integrity check of the engine's own record.
-    public func verifyEngineRecord(on host: HostID? = nil) throws(RavineError) {
-        try verifyRecord(computer: nil, on: host)
+    public func verifyEngineRecord(on host: HostID? = nil, history: String? = nil) throws(RavineError) {
+        try verifyRecord(computer: nil, on: host, history: history)
     }
 
     /// The copies of the host shown, by computer.
@@ -358,16 +440,7 @@ public final class PresenterBridge {
 
     /// Fork ancestors of `computer`, nearest first, stepping through the host's projection.
     public func forkAncestors(of computer: UInt64, on host: HostID? = nil) -> [UInt64] {
-        let p: RavineProjection?
-        if host == nil || host == shownHost {
-            p = projection
-        } else if let num = try? number(host) {
-            _ = fleet
-            p = try? handle.projection(host: num)
-        } else {
-            p = nil
-        }
-        guard let p else { return [] }
+        guard let p = (host ?? shownHost).flatMap({ projection(of: $0) }) else { return [] }
         var out: [UInt64] = []
         var seen: Set<UInt64> = [computer]
         var at = computer
@@ -409,16 +482,8 @@ public final class PresenterBridge {
         guard let list = try? kept(.secrets, on: host).value else { return [] }
         let missing = Set(list.filter { $0.valueMissing == true }.map(\.id))
         guard !missing.isEmpty else { return [] }
-        let shownSecrets: [SecretRow]
-        if host == nil || host == shownHost {
-            shownSecrets = projection?.secrets ?? []
-        } else if let num = try? number(host) {
-            _ = fleet
-            shownSecrets = (try? handle.projection(host: num)?.secrets) ?? []
-        } else {
-            shownSecrets = []
-        }
-        return shownSecrets.filter { missing.contains($0.id) }
+        let secrets = (host ?? shownHost).flatMap { projection(of: $0) }?.secrets ?? []
+        return secrets.filter { missing.contains($0.id) }
     }
 
     /// Why a read failed, for the person. The engine shows no text while it lacks the value of a secret, so
@@ -431,14 +496,15 @@ public final class PresenterBridge {
 
     /// What the person reads of `ended`: nil for `done`. A sign-in refused for its port names the port, while
     /// the state shown holds the link.
-    public func text(of ended: ActionEnded) -> String? {
+    public func text(of ended: ActionEnded, on host: HostID? = nil) -> String? {
         let code: RavineErrorCode? = switch ended.end {
         case .refused(let error): error.code
         case .failed(let code): code
         case .done, .unknown: nil
         }
         if ended.kind == .approveLink, code == .portBusy, case .link(let id) = ended.key {
-            return UserText.signInPortBusy(projection?.links.first { $0.id == id }?.callbackPort)
+            let links = (host ?? shownHost).flatMap { projection(of: $0) }?.links
+            return UserText.signInPortBusy(links?.first { $0.id == id }?.callbackPort)
         }
         return ended.text
     }
@@ -446,18 +512,16 @@ public final class PresenterBridge {
     /// Why an action on `key` would send nothing on `host` (or the shown host) now.
     public func blocked(_ key: ActionKey, on host: HostID? = nil) -> NotStarted? {
         guard connectionState(on: host).isLive else { return .notConnected }
-        let resolved = host ?? shownHost
-        if resolved == shownHost {
-            guard projection != nil else { return .notConnected }
-            if let existing = actions[key] { return .alreadyUnderWay(existing.id) }
-        }
-        return nil
+        guard let resolved = host ?? shownHost, projection(of: resolved) != nil else { return .notConnected }
+        return actions(of: resolved)[key].map { .alreadyUnderWay($0.id) }
     }
 
-    /// Whether computer `id` on the shown host is held by an in-flight action, operation, or transitional state.
-    public func computerIsHeld(_ id: UInt64) -> Bool {
-        if actions[.computer(id)] != nil { return true }
-        guard let computer = projection?.computer(id) else { return false }
+    /// Whether computer `id` on `host` (or the shown host) is held by an in-flight action, operation, or
+    /// transitional state.
+    public func computerIsHeld(_ id: UInt64, on host: HostID? = nil) -> Bool {
+        guard let host = host ?? shownHost else { return false }
+        if actions(of: host)[.computer(id)] != nil { return true }
+        guard let computer = projection(of: host)?.computer(id) else { return false }
         return computer.op != nil || computer.state.isTransitional
     }
 
@@ -635,6 +699,16 @@ public final class PresenterBridge {
     public func recordRows(_ window: PresenterRecordWindow, on host: HostID? = nil) throws(RavineError) -> PresenterRecordPage {
         _ = recordVersion
         return try handle.recordRows(host: number(host), window)
+    }
+
+    /// The page `recordRows` gives, read again only when what it holds changed.
+    public func recordPage(_ window: PresenterRecordWindow, on host: HostID? = nil) throws(RavineError) -> RecordPageRead {
+        let version = recordContentVersion, number = try number(host)
+        return try recordPages.page(.init(host: number, history: history(number), window: window), at: version) { (w) throws(RavineError) in
+            try handle.recordRows(host: number, w)
+        } logs: { computers in
+            computers.map { (try? handle.feedMeta(host: number, computer: $0).logVersion) ?? 0 }
+        }
     }
 
     /// One line, and what the matcher says of it.

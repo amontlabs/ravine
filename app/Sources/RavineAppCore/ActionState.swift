@@ -227,6 +227,8 @@ public enum NotStarted: Equatable, Sendable {
     case secretValueInUse(ActionID)
     /// The engine would refuse the attach in the state shown: nothing of it was sent.
     case attachRefused(AttachRefusal)
+    /// The app could not hand it over, for this reason.
+    case refused(RavineError)
 }
 
 /// What `submit` did.

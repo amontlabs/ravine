@@ -127,9 +127,7 @@ final class WorkspaceView: FollowingPane {
 
         let status = bridge.importsByComputer[computer]
         if let status {
-            let line = importLine ?? ImportLineView { [bridge, host, computer] in
-                try? bridge.dismissImport(computer: computer, on: host)
-            }
+            let line = importLine ?? ImportLineView { [weak self] in self?.dismissImport() }
             if importLine == nil { addSubview(line, positioned: .below, relativeTo: spine) }
             importLine = line
             line.show(status)
@@ -177,6 +175,13 @@ final class WorkspaceView: FollowingPane {
     }
 
     /// The state is not read yet, or the computer was dropped: nothing of it can be seen or have the keyboard.
+    /// Hides how the copy shown went. It is the one of the computer drawn, in the history it was drawn in.
+    private func dismissImport() {
+        bridge.ask(on: host, window: windowState) { () throws(RavineError) in
+            try bridge.dismissImport(computer: computer, on: host, history: history)
+        }
+    }
+
     private func showGone() {
         while spine.closePopovers() {}
         for view in [spine, bar, lensView, over, importLine] as [NSView?] { view?.setShown(false) }

@@ -1142,6 +1142,63 @@ private final class Desk {
         await desk.close()
     }
 
+    /// A record is read once for all that shows it, however far the person moves along its lines. Each step tells
+    /// the presenter the line looked at, which moves its records on and changes none of them.
+    @Test func movingAlongTheLinesReadsNoRecordAgain() async throws {
+        let desk = try await Desk()
+        let id = try await desk.computer { c in (1_000..<1_300).map { Desk.host($0, c, "h\($0).example") } }
+        desk.selectLens(.record, of: id)
+        try desk.select("h1299.example")
+        desk.window.makeFirstResponder(desk.table.table)
+        try await desk.shows("the line picked") { desk.bridge.view.selected == 1_299 }
+        for _ in 0..<5 { desk.h.sync(); desk.draw(); await Task.yield() }
+        let read = desk.backend.recordReads.count, seen = desk.backend.shownViews.count
+        for step in 1...10 {
+            try desk.key(125, "\u{F701}")
+            desk.h.sync()
+            desk.draw()
+            await Task.yield()
+            #expect(desk.bridge.view.selected == 1_299 - UInt64(step))
+        }
+        #expect(desk.backend.shownViews.count == seen + 10)
+        #expect(desk.backend.recordReads.count - read == 0, "pages read in 10 steps")
+        await desk.close()
+    }
+
+    /// Another computer at work moves the records on too: the lines of this one are not read again for it. Its own
+    /// are, and so are older ones that come from the disk, which its log knows nothing of.
+    @Test func aRecordIsReadAgainOnlyForWhatChangedInIt() async throws {
+        let desk = try await Desk()
+        let other = desk.addComputer("other")
+        func host(_ seq: UInt64, _ c: UInt64) -> RecordLine { Desk.host(seq, c, "h\(seq).example") }
+        let id = try await desk.computer { c in (1_000..<1_100).map { host($0, c) } }
+        desk.selectLens(.record, of: id)
+        try await desk.shows("the rows") { desk.place("h1099.example") != nil }
+        func pages(during act: () -> Void) async -> Int {
+            for _ in 0..<5 { desk.h.sync(); desk.draw(); await Task.yield() }
+            let before = desk.backend.recordReads.count
+            act()
+            for _ in 0..<5 { desk.h.sync(); desk.draw(); await Task.yield() }
+            return desk.backend.recordReads[before...].count { $0.computer == id && $0.count > 0 }
+        }
+        for seq in 1...5 as ClosedRange<UInt64> {
+            #expect(await pages { desk.write([host(seq, other)], of: other) } == 0, "a line of another computer")
+        }
+        #expect(await pages { desk.write((1_000...1_100).map { host($0, id) }, of: id) } > 0)
+        try await desk.shows("its new line") { desk.place("h1100.example") != nil }
+
+        let log = try desk.bridge.feedMeta(computer: id).logVersion
+        #expect(await pages {
+            desk.backend.modifyRecord(computer: id) { record in
+                record.rows += (900..<1_000).reversed().map { WorkspaceTestWire.presenterRow(from: host($0, id), rowComputer: id) }
+            }
+            desk.backend.bump(.record, notify: false)
+        } > 0)
+        #expect(try desk.bridge.feedMeta(computer: id).logVersion == log)
+        try await desk.shows("older lines") { desk.place("h900.example") != nil }
+        await desk.close()
+    }
+
     // MARK: The lenses
 
     @Test func digitsAndTabsShowALensAndEachKeepsItsPick() async throws {

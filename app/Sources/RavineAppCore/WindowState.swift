@@ -100,8 +100,6 @@ public final class WindowState {
     public var activeDocks: [PresenterAsk] = []
     /// Currently visible extension panels kept folded by the presenter.
     public var visiblePanels: [PresenterView.Panel] = []
-    /// Whether Overview / Switcher is polling records and checkpoints across the fleet.
-    public var pollsFleet: Bool = false
 
     // -----------------------------------------------------------------------------------------
     // Internals
@@ -141,6 +139,8 @@ public final class WindowState {
             return
         }
         if currentHistory != projection.history {
+            // What was said before the first state is about no computer of another history.
+            if currentHistory != nil, !toasts.items.isEmpty { toasts = ToastQueue() }
             currentHistory = projection.history
             scopeByComputer = [:]
             lensByComputer = [:]
@@ -152,7 +152,6 @@ public final class WindowState {
             visiblePanels = []
             if extensionImport != .importing { extensionImport = .idle }
             pauseTold = [:]
-            if !toasts.items.isEmpty { toasts = ToastQueue() }
             peerTabOrder = savedPeerTabOrder(projection.history)
         }
         let present = Set(projection.computers.map(\.id))
@@ -459,8 +458,7 @@ public final class WindowState {
         record: PresenterRecordFilter? = nil,
         selected: RecordSelectionUpdate = .unchanged,
         docks: [PresenterAsk]? = nil,
-        visiblePanels: [PresenterView.Panel]? = nil,
-        pollsFleet: Bool? = nil
+        visiblePanels: [PresenterView.Panel]? = nil
     ) -> PresenterView {
         let computer = activeComputerId
         let lens: PresenterView.Lens = computer.map { PresenterView.Lens(lens(of: $0)) } ?? .record
@@ -480,8 +478,7 @@ public final class WindowState {
             record: record ?? recordFilter,
             selected: computer == nil ? nil : resolvedSelected,
             docks: docks ?? activeDocks,
-            visiblePanels: visiblePanels ?? self.visiblePanels,
-            pollsFleet: pollsFleet ?? self.pollsFleet)
+            visiblePanels: visiblePanels ?? self.visiblePanels)
     }
 
     /// Updates any supplied view parameters and pushes the resulting `PresenterView` into `bridge`.
@@ -491,8 +488,7 @@ public final class WindowState {
         record: PresenterRecordFilter? = nil,
         selected: RecordSelectionUpdate = .unchanged,
         docks: [PresenterAsk]? = nil,
-        visiblePanels: [PresenterView.Panel]? = nil,
-        pollsFleet: Bool? = nil
+        visiblePanels: [PresenterView.Panel]? = nil
     ) throws(RavineError) {
         if let record { recordFilter = record }
         switch selected {
@@ -502,7 +498,6 @@ public final class WindowState {
         }
         if let docks { activeDocks = docks }
         if let visiblePanels { self.visiblePanels = visiblePanels }
-        if let pollsFleet { self.pollsFleet = pollsFleet }
         try bridge.show(presenterView(), on: host ?? self.host)
     }
 

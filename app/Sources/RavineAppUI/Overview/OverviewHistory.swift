@@ -105,14 +105,9 @@ struct LinkAnswer: Equatable {
 
     @MainActor
     init(bridge: PresenterBridge, link: UInt64, on host: HostID? = nil) {
-        let resolved = host ?? bridge.shownHost
-        if resolved == bridge.shownHost {
-            underWay = bridge.actions[.link(link)]?.kind
-            problem = bridge.lastProblem(.link(link), on: resolved)
-        } else {
-            underWay = nil
-            problem = nil
-        }
+        let target = host ?? bridge.shownHost ?? .local
+        underWay = bridge.actions(of: target)[.link(link)]?.kind
+        problem = bridge.lastProblem(.link(link), on: target)
     }
 
     func isDisabled(live: Bool) -> Bool { underWay != nil || !live }

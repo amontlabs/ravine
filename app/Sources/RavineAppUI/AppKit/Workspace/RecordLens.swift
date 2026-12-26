@@ -32,13 +32,10 @@ final class RecordLens: WorkspaceLens {
         let unreadable: [PresentedUnreadableLine]
     }
     private struct MergeKey: Equatable {
-        let window: WorkspaceWindow
-        let recordVersion: UInt64
-        let spanCount: Int
+        let span: SpanLinesKey
         let spanUnreadable: Int
-        let filter: PresenterRecordFilter
-        let pageCount: Int
-        let pageHeld: Int
+        /// Nil while the span alone is listed.
+        let page: UInt64?
     }
     private struct UnreadableKey: Equatable {
         let lines: [PresentedUnreadableLine], damage: RecordDamage
@@ -94,16 +91,9 @@ final class RecordLens: WorkspaceLens {
             span = (scene.span.window, scene.history)
             if !unfolded.isEmpty { unfolded = [] }
         }
-        let scopeWire: PresenterView.Scope? = if case .receipt(let s) = scene.scope { PresenterView.Scope(s) } else { nil }
-        let recordFilter = filter.presenterFilter
-        let page = try? bridge.recordRows(
-            PresenterRecordWindow(
-                computer: computer,
-                scope: scopeWire,
-                filter: recordFilter,
-                first: 0,
-                count: WorkspaceMetrics.maxSpanRows),
-            on: host)
+        let listed = try? bridge.recordPage(
+            WorkspaceScoping.wholeWindow(of: computer, scope: scene.scope, filter: filter.presenterFilter), on: host)
+        let page = listed?.page
 
         let nextDisk = page?.disk ?? scene.span.disk
         if disk != nextDisk { disk = nextDisk }
@@ -122,14 +112,14 @@ final class RecordLens: WorkspaceLens {
             }
         }
 
-        let held = held(scene, page: page, filter: recordFilter)
+        let held = held(scene, listed)
         let key = RecorderKey(
             count: held.lines.count,
             firstSeq: held.lines.first?.seq,
             lastSeq: held.lines.last?.seq,
             shown: held.lines.count,
             versions: WorkspaceScoping.recordVersions(bridge: bridge, computer: computer, window: scene.span.window, on: host),
-            extraVersion: bridge.recordVersion,
+            extraVersion: listed?.generation ?? 0,
             history: scene.history,
             window: scene.span.window,
             pill: .all,
@@ -166,10 +156,7 @@ final class RecordLens: WorkspaceLens {
             [lines]
         } else {
             ([computer] + key.window.ancestors.map(\.computer)).compactMap { cid in
-                guard let whole = try? bridge.recordRows(
-                    PresenterRecordWindow(computer: cid, first: 0, count: WorkspaceMetrics.maxSpanRows),
-                    on: host)
-                else { return nil }
+                guard let whole = try? bridge.recordPage(WorkspaceScoping.wholeWindow(of: cid), on: host).page else { return nil }
                 return WorkspaceScoping.decodeRows(whole.rows, defaultComputer: cid).lines
             }
         }
@@ -185,19 +172,15 @@ final class RecordLens: WorkspaceLens {
         })
     }
 
-    private func held(_ scene: WorkspaceScene, page: PresenterRecordPage?, filter: PresenterRecordFilter) -> Held {
+    private func held(_ scene: WorkspaceScene, _ read: RecordPageRead?) -> Held {
         let span = scene.span
-        let usePage = page != nil && (scene.scope.isLive || page?.receiptStatus == .cut)
+        let listed = scene.scope.isLive || read?.page.receiptStatus == .cut ? read : nil
         let key = MergeKey(
-            window: span.window,
-            recordVersion: bridge.recordVersion,
-            spanCount: span.receiptLines.count,
+            span: SpanLinesKey(bridge: bridge, computerId: computer, span: span, on: host),
             spanUnreadable: span.unreadable.count,
-            filter: filter,
-            pageCount: usePage ? (page?.rows.count ?? 0) : 0,
-            pageHeld: usePage ? (page?.held ?? 0) : 0)
+            page: listed?.generation)
         return merged.value(for: key) {
-            guard usePage, let page, !page.rows.isEmpty else {
+            guard let page = listed?.page, !page.rows.isEmpty else {
                 return Held(lines: span.receiptLines, unreadable: span.unreadable)
             }
             let decoded = WorkspaceScoping.decodeRows(page.rows, defaultComputer: computer)

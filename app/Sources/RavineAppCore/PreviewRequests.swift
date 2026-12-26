@@ -199,6 +199,8 @@ public final class PreviewRequests {
             window.pushToast(.warning, UserText.notConnectedForAction)
         case .otherHistory:
             window.pushToast(.warning, UserText.otherHistory)
+        case .refused(let error):
+            window.previewFailed(error)
         case .alreadyUnderWay, .secretValueInUse, .attachRefused:
             break
         }

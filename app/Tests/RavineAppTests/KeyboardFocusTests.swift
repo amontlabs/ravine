@@ -314,7 +314,6 @@ import Testing
         let cardContent = Pane()
         cardContent.pin(Stack.column([card1, card2]))
         let card = try #require(AnchoredCard.open(cardContent, from: modal2, id: "test.card", label: "Popover", focus: card1))
-        KeyViewLoop.refresh(in: window)
 
         #expect(window.initialFirstResponder === card1.input)
         #expect(card1.input.nextKeyView === card2)
@@ -322,7 +321,6 @@ import Testing
         #expect(modal1.input.nextKeyView == nil && bgField.input.nextKeyView == nil)
 
         card.close()
-        KeyViewLoop.refresh(in: window)
         #expect(window.initialFirstResponder === modal1.input)
         #expect(modal1.input.nextKeyView === modal2)
         #expect(modal2.nextKeyView === modal1.input)
@@ -367,18 +365,12 @@ import Testing
                     && views.contains { ($0 as? Pressable)?.accessibilityLabel() == "Cancel" }
                     && views.contains { $0.accessibilityIdentifier() == RavineAccessibilityID.hostSidebarManage }
             }
-            window.layoutIfNeeded()
-            KeyViewLoop.refresh(in: window)
-
-            let start = try #require(window.initialFirstResponder)
             var loop: [NSView] = []
-            var cursor: NSView? = start
-            repeat {
-                guard let current = cursor else { break }
-                loop.append(current)
-                cursor = current.nextKeyView
-            } while cursor != nil && cursor !== start && loop.count < 200
-            #expect(cursor === start, "key view loop must close cleanly back to initialFirstResponder")
+            try await waitUntil("Tab goes through what is there", timeout: .seconds(3)) {
+                window.layoutIfNeeded()
+                loop = Self.loop(of: window)
+                return loop.count == KeyViewLoop.keyViews(in: window).count
+            }
 
             let root = try #require(controller.root)
             let topBarIndex = try #require(loop.firstIndex { $0 === root.topBar.overview })
@@ -398,6 +390,68 @@ import Testing
         }
         windowToClose?.close()
         await harness.cleanUp()
+    }
+
+    /// What Tab goes through in `window`, from the first; nothing where the way does not come back to it.
+    private static func loop(of window: NSWindow) -> [NSView] {
+        guard let start = window.initialFirstResponder else { return [] }
+        var loop = [start], cursor = start.nextKeyView
+        while let view = cursor, view !== start, loop.count < 500 {
+            loop.append(view)
+            cursor = view.nextKeyView
+        }
+        return cursor === start ? loop : []
+    }
+
+    /// A card the spine opens, and a question that comes and goes over the stage, are in the way of Tab as they
+    /// come, and out of it as they go.
+    @Test func aCardOfTheSpineAndAQuestionAreReachedByTabAsTheyCome() async throws {
+        let h = try PresenterHarness()
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, defaults: nil, cliLinkReader: FleetHarness.noCliLink)
+        let shell = ShellState(), model = ShellModel(fleet: fleet, shell: shell)
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "web", lastCheckpoint: 2),
+        ]))
+        h.backend.modifyRecord(computer: 1) { _ in }
+        h.backend.stageCheckpoints([PresenterTestWire.checkpointRow(id: 2)], computer: 1)
+        fleet.sync()
+        model.window.openComputer(1, in: h.bridge.projection)
+        try model.window.syncView(to: h.bridge, host: .local)
+        let controller = MainWindowController(model, slots: .app(model) { nil }, window: NSWindow(), autosaveName: nil)
+        let window = try #require(controller.window)
+        window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1400, height: 800), display: false)
+        controller.fill(window)
+        func isReached(_ what: String, _ condition: ([NSView]) -> Bool) async throws {
+            try await waitUntil(what, timeout: .seconds(3)) {
+                window.layoutIfNeeded()
+                return condition(Self.loop(of: window))
+            }
+        }
+        func answers(_ loop: [NSView]) -> [String] { loop.compactMap { ($0 as? Pressable)?.accessibilityLabel() } }
+        try await isReached("the spine") { loop in
+            (controller.root?.stage as? WorkspaceView).map { spine in loop.contains { $0 === spine.spine.more } } == true
+        }
+        // What the window does as it opens is behind it: nothing but the change itself has the way found again.
+        for _ in 0..<10 { try await Task.sleep(for: .milliseconds(5)) }
+        let spine = try #require(controller.root?.stage as? WorkspaceView).spine
+        let row = try #require(h.bridge.projection?.computer(1))
+
+        spine.openFork(row, at: 2, h.bridge.projection?.history, under: spine.more)
+        let card = try #require(window.contentView?.subviews.compactMap { $0 as? AnchoredCard }.last)
+        let inside = Self.loop(of: window)
+        #expect(inside.count > 1 && inside.allSatisfy { $0.isDescendant(of: card) }, "Tab stays in the card at once")
+        #expect(inside.contains { $0 === window.firstResponder || ($0 as? NSTextField)?.currentEditor() != nil })
+        card.close()
+        #expect(Self.loop(of: window).contains { $0 === spine.more }, "and goes through the window again once it closed")
+
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: 1, history: h.bridge.projection?.history))
+        try await isReached("the question") { answers($0).contains("Cancel") && answers($0).contains("Stop") }
+        let cancel = try #require(Self.loop(of: window).compactMap { $0 as? Pressable }.first { $0.accessibilityLabel() == "Cancel" })
+        cancel.onPress?()
+        try await isReached("the question is gone") { !$0.isEmpty && !answers($0).contains("Cancel") }
+        #expect(shell.pendingConfirmation == nil && Self.loop(of: window).allSatisfy { !$0.isHiddenOrHasHiddenAncestor })
+        window.close()
+        await h.close()
     }
 
     @Test func keyViewLoopWiresButtonsEvenDuringLeftMouseDown() {

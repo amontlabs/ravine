@@ -40,11 +40,23 @@ final class TimelineCanvas: DrawnView {
         }
     }
 
+    /// What the lanes name: another history numbers its computers and checkpoints alike.
+    private struct Ground: Equatable {
+        struct Lane: Equatable { let computer: UInt64?, checkpoints: [UInt64] }
+        let history: String?, lanes: [Lane]
+
+        init(_ model: OverviewWorkbenchModel, history: String?) {
+            self.history = history
+            lanes = model.lanes.map { Lane(computer: $0.computerId, checkpoints: $0.checkpoints.map(\.id)) }
+        }
+    }
+
     private struct SweepDrag {
         let startPlace: CGPoint
         let startHit: Hit?
-        /// Checkpoints visible when the drag began; a change gives up the drag so it never opens a stale span.
-        let checkpointsByLane: [[UInt64]]
+        /// What the lanes named when the press began: once they name others, the press is given up, so it never
+        /// opens what it was not on.
+        let ground: Ground
         var currentPlace: CGPoint
         var moved = false
         var startNode: TimelineNodeKey?
@@ -68,6 +80,7 @@ final class TimelineCanvas: DrawnView {
     var crosshair: TimelineCrosshair? { didSet { if crosshair != oldValue { placeOverlays() } } }
 
     private(set) var model = OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange(t0Ns: 0, t1Ns: OverviewTimeRange.hourNs))
+    private var history: String?
     private var grain: (UInt64) -> GrainSource = { _ in .empty }
     private var palette: Palette?
 
@@ -115,13 +128,16 @@ final class TimelineCanvas: DrawnView {
         NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(max(1, model.lanes.count)) * TimelineLayout.laneHeight)
     }
 
-    /// Shows `model`. `grain` gives each computer's grain projection and gap times, whose version is in its lane.
-    func apply(_ model: OverviewWorkbenchModel, grain: @escaping (UInt64) -> GrainSource) {
+    /// Shows `model`, whose computers and checkpoints are numbered in `history`. `grain` gives each computer's
+    /// grain projection and gap times, whose version is in its lane.
+    func apply(_ model: OverviewWorkbenchModel, history: String? = nil, grain: @escaping (UInt64) -> GrainSource) {
         let isTaller = model.lanes.count != self.model.lanes.count
         self.model = model
+        self.history = history
         self.grain = grain
-        if let drag = sweepDrag, drag.checkpointsByLane != model.lanes.map({ $0.checkpoints.map(\.id) }) {
+        if let drag = sweepDrag, drag.ground != Ground(model, history: history) {
             sweepDrag = nil
+            pressed = nil
         }
         if isTaller { invalidateIntrinsicContentSize() }
         // The lanes may have moved under a pointer that has not.
@@ -131,7 +147,8 @@ final class TimelineCanvas: DrawnView {
 
     /// Shows `model`, projecting each computer's grain and gap times through `bridge`.
     func apply(_ model: OverviewWorkbenchModel, bridge: PresenterBridge, on host: HostID? = nil) {
-        apply(model) { .presenter(bridge, computer: $0, on: host) }
+        let history = (host ?? bridge.shownHost).flatMap { bridge.projection(of: $0) }?.history
+        apply(model, history: history) { .presenter(bridge, computer: $0, on: host) }
     }
 
     // MARK: Lanes
@@ -324,7 +341,7 @@ final class TimelineCanvas: DrawnView {
         sweepDrag = SweepDrag(
             startPlace: place,
             startHit: startHit,
-            checkpointsByLane: model.lanes.map { $0.checkpoints.map(\.id) },
+            ground: Ground(model, history: history),
             currentPlace: place
         )
     }
@@ -352,8 +369,8 @@ final class TimelineCanvas: DrawnView {
         placeOverlays()
     }
 
-    /// A press counts where it is let go on what it went down on; a horizontal drag across two causally
-    /// related checkpoints opens their receipt span.
+    /// A press counts where it is let go on what it went down on, also when the hand moved a little; a horizontal
+    /// drag across two causally related checkpoints opens their receipt span.
     override func mouseUp(with event: NSEvent) {
         let place = convert(event.locationInWindow, from: nil), end = hit(at: place)
         let drag = sweepDrag
@@ -363,8 +380,8 @@ final class TimelineCanvas: DrawnView {
             point(at: bounds.contains(place) ? place : nil)
             if let resolved = drag.span {
                 onSweepReceipt?(resolved.computer, resolved.span)
+                return
             }
-            return
         }
         guard let pressed, pressed == end, bounds.contains(place), ClickSeries.takesEvent(by: clicks) else { return }
         guard let end else { return onClear?() ?? () }

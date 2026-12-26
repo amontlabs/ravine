@@ -20,8 +20,12 @@ struct ShellSlots {
 /// Everything in the window: the top bar, the strips, then the servers beside the stage with its dock,
 /// and over them the notices and what floats.
 final class RootView: ModelPane {
-    /// What the stage shows, by what makes it another one.
-    private enum Stage: Equatable { case waiting(HostID), overview(HostID), computer(HostID, UInt64) }
+    /// What the stage shows, by what makes it another one: what it shows reads the bridge it was made on.
+    private struct Stage: Equatable {
+        enum Shown: Equatable { case waiting(HostID), overview(HostID), computer(HostID, UInt64) }
+        let bridge: ObjectIdentifier, shown: Shown
+    }
+    private struct Overlay: Equatable { let bridge: ObjectIdentifier, shown: ShellOverlay }
     private struct Dock: Equatable { let stage: Stage, host: DockHost, content: DockContent }
 
     let topBar: TopBar
@@ -36,6 +40,9 @@ final class RootView: ModelPane {
     private let sidebar: HostSidebar
     private let place = StagePlace()
     private var shownStage: Stage?
+    /// The bridge the overlay was made on.
+    private var overlayBridge: ObjectIdentifier?
+    private var keyLoopRefresh: Task<Void, Never>?
 
     init(_ model: ShellModel, slots: ShellSlots) {
         self.slots = slots
@@ -62,6 +69,27 @@ final class RootView: ModelPane {
             AppKitTracer.shared.noteBackdropClick()
             model.shell.close()
         }
+        for part in [topBar, health, confirm, waiting, sidebar] as [ModelPane] {
+            part.onUpdate = { [weak self] in self?.refreshKeyLoopSoon() }
+        }
+    }
+
+    isolated deinit { keyLoopRefresh?.cancel() }
+
+    override func layout() {
+        super.layout()
+        refreshKeyLoopSoon()
+    }
+
+    /// Orders what Tab reaches once the layout under way is done, one time however many parts of the
+    /// window changed in it. It only links views, so it brings no other layout.
+    private func refreshKeyLoopSoon() {
+        guard keyLoopRefresh == nil else { return }
+        keyLoopRefresh = Task { [weak self] in
+            guard let self else { return }
+            keyLoopRefresh = nil
+            KeyViewLoop.refresh(in: window)
+        }
     }
 
     override func update() { sidebar.isHidden = model.fleet.remoteHosts.isEmpty }
@@ -78,19 +106,22 @@ final class RootView: ModelPane {
         [
             followValue { [weak self] in self?.wantedStage } _: { [weak self] _, _ in self?.showStage() },
             followValue { [weak self] in self?.wantedDock } _: { [weak self] _, _ in self?.showDock() },
-            followValue { [model] in model.shell.overlay } _: { [weak self] _, _ in self?.showOverlay() },
+            followValue { [weak self] in self?.wantedOverlay } _: { [weak self] _, _ in self?.showOverlay() },
         ] + followRecords(
             bridge: { [model] in model.bridge },
-            window: { [model] in model.window },
             host: { [model] in model.host },
             isShown: { FleetFollow.isVisible })
     }
 
     private var wantedStage: Stage {
-        guard let state = model.bridge.projection, model.bridge.shownHost == model.host else { return .waiting(model.host) }
-        guard let id = model.window.activeComputerId, state.computer(id) != nil else { return .overview(model.host) }
-        return .computer(model.host, id)
+        let bridge = model.bridge
+        func stage(_ shown: Stage.Shown) -> Stage { Stage(bridge: ObjectIdentifier(bridge), shown: shown) }
+        guard let state = bridge.projection, bridge.shownHost == model.host else { return stage(.waiting(model.host)) }
+        guard let id = model.window.activeComputerId, state.computer(id) != nil else { return stage(.overview(model.host)) }
+        return stage(.computer(model.host, id))
     }
+
+    private var wantedOverlay: Overlay { Overlay(bridge: ObjectIdentifier(model.bridge), shown: model.shell.overlay) }
 
     private var wantedDock: Dock? {
         guard let host = model.window.dockHost(in: model.bridge.projection),
@@ -104,7 +135,7 @@ final class RootView: ModelPane {
         guard wanted != shownStage else { return }
         shownStage = wanted
         stage?.leaveShell()
-        let view = switch wanted {
+        let view = switch wanted.shown {
         case .waiting: EngineWaitPane(model)
         case .overview: slots.overview()
         case .computer(_, let id): slots.workspace(id)
@@ -147,8 +178,9 @@ final class RootView: ModelPane {
     }
 
     func showOverlay() {
-        let wanted = model.shell.overlay
-        guard wanted != overlay.shown else { return }
+        let next = wantedOverlay, wanted = next.shown
+        guard wanted != overlay.shown || (wanted != .none && next.bridge != overlayBridge) else { return }
+        overlayBridge = next.bridge
         let panel: OverlayPanel? = switch wanted {
         case .none: nil
         case .switcher: Switcher.panel(model, at: topBar.switcher.convert(topBar.switcher.bounds, to: overlay).minX)
@@ -336,7 +368,7 @@ private final class EngineWaitPane: ModelPane {
 
     init(_ model: ShellModel) {
         super.init(model)
-        retry.onPress = { try? model.bridge.reconnect(model.host) }
+        retry.onPress = { model.fleet.reconnect(model.host) }
         for label in [title, detail] { label.alignment = .center }
         let column = Stack.column([BrandMarkView(side: 44), spinner, title, detail, retry], spacing: 12, fills: false)
         column.alignment = .centerX

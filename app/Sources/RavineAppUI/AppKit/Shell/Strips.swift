@@ -11,7 +11,8 @@ struct HealthRow: Hashable, Identifiable {
     enum Tone: Hashable { case neutral, attention, bad }
     /// One that names a computer names the history it was shown in too: another numbers its computers alike.
     enum Act: Hashable {
-        case working, reconnect, checkEngineRecord, checkRecord(UInt64)
+        case working, reconnect
+        case checkEngineRecord(history: String?), checkRecord(UInt64, history: String?)
         case show(line: UInt64, of: UInt64, history: String?)
         case resume(UInt64, history: String?)
     }
@@ -60,17 +61,17 @@ struct HealthRow: Hashable, Identifiable {
             rows.append(row)
         }
         if let pin = bridge.engineIntegrityFailure(on: host) {
-            damage(HealthStrip.engineVerifyText(pin), pin, check: .checkEngineRecord)
+            damage(HealthStrip.engineVerifyText(pin), pin, check: .checkEngineRecord(history: history))
         }
         guard let id = window.activeComputerId else { return rows }
         if let pin = bridge.verifyFailure(of: id, on: host) {
-            damage(HealthStrip.verifyText(pin), pin, of: id, check: .checkRecord(id))
+            damage(HealthStrip.verifyText(pin), pin, of: id, check: .checkRecord(id, history: history))
         }
         if let (ancestor, pin) = bridge.damagedAncestor(of: id, on: host) {
             let name = bridge.computerName(ancestor, on: host) ?? "computer #\(ancestor)"
             damage(
                 HealthStrip.ancestorVerifyText(name: name, pin: pin), pin, of: bridge.projection?.computer(ancestor)?.id,
-                check: .checkRecord(ancestor))
+                check: .checkRecord(ancestor, history: history))
         }
         if let computer = bridge.projection?.computer(id), computer.state == .paused, let cause = computer.pauseCause {
             rows.append(HealthRow(
@@ -83,16 +84,18 @@ struct HealthRow: Hashable, Identifiable {
     @MainActor func perform(_ model: ShellModel) {
         let bridge = model.bridge, window = model.window, host = model.host
         switch act {
-        case .reconnect: try? bridge.reconnect(host)
-        case .checkEngineRecord: try? bridge.verifyEngineRecord(on: host)
-        case .checkRecord(let id): try? bridge.verifyRecord(computer: id, on: host)
+        case .reconnect: model.fleet.reconnect(host)
+        case .checkEngineRecord(let history):
+            bridge.ask(on: host, window: window) { () throws(RavineError) in try bridge.verifyEngineRecord(on: host, history: history) }
+        case .checkRecord(let id, let history):
+            bridge.ask(on: host, window: window) { () throws(RavineError) in try bridge.verifyRecord(computer: id, on: host, history: history) }
         case .show(let line, let id, let history):
             guard bridge.projection?.history == history else { return }
             if window.activeComputerId != id { window.openComputer(id, in: bridge.projection) }
             model.shell.requestRecordNavigation(computer: id, action: .jump(line))
             window.selectLens(.record, computer: id, in: bridge.projection)
             try? window.syncView(to: bridge, host: host)
-        case .resume(let id, let history): _ = try? bridge.act(.resume(computer: id), on: host, history: history)
+        case .resume(let id, let history): bridge.send(.resume(computer: id), on: host, window: window, history: history)
         case .working, nil: break
         }
     }
@@ -185,7 +188,7 @@ final class ConfirmStrip: ModelPane {
     static func confirm(_ model: ShellModel) -> Bool {
         guard let asked = model.shell.pendingConfirmation, asked.holds(in: model.bridge, on: model.host) else { return false }
         model.shell.cancelConfirmation()
-        asked.send(in: model.bridge, on: model.host)
+        asked.send(in: model.bridge, on: model.host, window: model.window)
         return true
     }
 
@@ -335,7 +338,7 @@ private final class HeldWaitingRow: WaitingRow {
 
     override func update() {
         guard case .held(let row) = item else { return }
-        let bridge = model.bridge, hostID = model.host
+        let bridge = model.bridge, hostID = model.host, window = model.window
         let computer = bridge.projection?.computer(row.computer), live = bridge.connectionState(on: hostID).isLive
         // A call to a service on this Mac names its port and the label you gave it, and no host.
         let service = computer?.services.first { $0.port == row.service }.map { " (\($0.name))" } ?? ""
@@ -374,16 +377,16 @@ private final class HeldWaitingRow: WaitingRow {
         var offers: [Offer] = []
         if row.mayBeSetAside {
             offers.append(Offer(id: "dismiss", title: DesignCopy.Asks.dismiss, why: DesignCopy.Asks.dismissWhy, isEnabled: live) {
-                _ = try? bridge.act(
+                bridge.send(
                     .dismissAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line),
-                    on: hostID, history: history)
+                    on: hostID, window: window, history: history)
             })
         }
         offers += AskAnswers.offered(for: row).map { action, why in
             Offer(id: action.rawValue, title: action.title, why: why, isEnabled: live && row.awaitsAnswer) {
-                _ = try? bridge.act(
+                bridge.send(
                     .answerAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line, action: action, revision: revision),
-                    on: hostID, history: history)
+                    on: hostID, window: window, history: history)
             }
         }
         answers.sync(offers, make: { offer -> OpticalButton in
@@ -458,8 +461,9 @@ private final class LinkWaitingRow: WaitingRow {
         setAccessibilityLabel("Link from \(name.text)")
 
         let answer = LinkAnswer(bridge: bridge, link: link.id, on: hostID), history = bridge.projection?.history
-        deny.onPress = { _ = try? bridge.act(.denyLink(link: link.id), on: hostID, history: history) }
-        open.onPress = { _ = try? bridge.act(.approveLink(link: link.id), on: hostID, history: history) }
+        let toasts = model.window
+        deny.onPress = { bridge.send(.denyLink(link: link.id), on: hostID, window: toasts, history: history) }
+        open.onPress = { bridge.send(.approveLink(link: link.id), on: hostID, window: toasts, history: history) }
         open.tip = plain == nil ? "Read the whole link first" : "Open in browser"
         for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: bridge.connectionState(on: hostID).isLive) }
         open.setShown(!hostID.isRemote)

@@ -87,16 +87,10 @@ final class PreviewWindows: PreviewShowing {
             self?.open[key] = nil
             // A proxy nobody previews through is closed: no program of the Mac keeps a way into
             // the computer's ports and rules.
-            guard let bridge, !bridge.isClosed else { return }
-            if bridge.shownHost == host {
-                guard let p = bridge.projection, p.history == key.history,
-                      let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
-                else { return }
-                _ = try? bridge.act(.closePort(port: row.id), on: host, history: key.history)
-            } else {
-                guard bridge.host(host)?.history == key.history else { return }
-                _ = try? bridge.act(.closePort(port: target.proxy), on: host, history: key.history)
-            }
+            guard let bridge, !bridge.isClosed, let p = bridge.projection(of: host), p.history == key.history,
+                  let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
+            else { return }
+            _ = try? bridge.act(.closePort(port: row.id), on: host, history: key.history)
         }
         open[key] = window
         window.start()
@@ -110,34 +104,15 @@ final class PreviewWindows: PreviewShowing {
         let currentBridgeId = ObjectIdentifier(bridge)
         let knownHosts = Set(fleet.hosts)
         for (key, controller) in open {
-            guard key.bridgeId == currentBridgeId, knownHosts.contains(key.host) else {
+            guard key.bridgeId == currentBridgeId, knownHosts.contains(key.host),
+                  let p = bridge.projection(of: key.host), p.history == key.history,
+                  let proxy = p.previewPort(of: key.computer), proxy.state == .open, proxy.id == controller.proxy
+            else {
                 controller.closeWindow()
                 open[key] = nil
                 continue
             }
-            if bridge.shownHost == key.host {
-                guard let p = bridge.projection else {
-                    controller.closeWindow()
-                    open[key] = nil
-                    continue
-                }
-                let proxy = key.history == p.history ? p.previewPort(of: key.computer) : nil
-                if proxy == nil || proxy?.state != .open || proxy?.id != controller.proxy {
-                    controller.closeWindow()
-                    open[key] = nil
-                } else {
-                    controller.allow(PortPreview.addresses(computer: key.computer, in: p))
-                }
-            } else {
-                guard let hostState = bridge.host(key.host),
-                      hostState.history == key.history,
-                      hostState.computers?.contains(where: { $0.id == key.computer }) == true
-                else {
-                    controller.closeWindow()
-                    open[key] = nil
-                    continue
-                }
-            }
+            controller.allow(PortPreview.addresses(computer: key.computer, in: p))
         }
         if fleet.registryError != nil { listWasUnreadable = true }
         sweep(fleet: fleet)
@@ -657,7 +632,7 @@ struct PreviewKeep: Equatable {
     @MainActor
     init(host: HostID, bridge: PresenterBridge) {
         self.host = host
-        if bridge.shownHost == host, let p = bridge.projection {
+        if let p = bridge.projection(of: host) {
             history = p.history
             computers = p.computers.map(\.id)
             ports = p.ports.filter { $0.kind == .preview || $0.kind == .forward }

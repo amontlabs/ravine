@@ -76,7 +76,7 @@ final class SpineView: Pane {
         let scope: ComputerScope
         let chain: [UInt64]
         let names: [String]
-        let recordVersion: UInt64
+        let recordContentVersion: UInt64
         let auxVersion: UInt64
         let damage: [VerifyPin?]
         let damagedAncestorComputer: UInt64?
@@ -195,7 +195,7 @@ final class SpineView: Pane {
             scope: scope,
             chain: chain,
             names: chain.map { bridge.computerName($0, on: host) ?? "" },
-            recordVersion: bridge.recordVersion,
+            recordContentVersion: bridge.recordContentVersion,
             auxVersion: bridge.auxVersion,
             damage: chain.map { bridge.verifyFailure(of: $0, on: host) },
             damagedAncestorComputer: ancestorDamage?.computer,
@@ -631,10 +631,7 @@ extension OpticalSpineModel {
             return (firstNs, lastNs)
         }
         guard let lines = meta?.lines, lines > 0 else { return (nil, lastNs) }
-        if let page = try? bridge.recordRows(
-            PresenterRecordWindow(computer: computer, first: 0, count: UInt32(min(lines, 10_000))),
-            on: host)
-        {
+        if let page = try? bridge.recordPage(WorkspaceScoping.wholeWindow(of: computer), on: host).page {
             let firstNs = page.rows.reversed().lazy.compactMap { row -> Int64? in
                 if case .line(let line) = row.entry { return line.timeNs }
                 return nil

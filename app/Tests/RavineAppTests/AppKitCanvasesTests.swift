@@ -759,7 +759,9 @@ import Testing
             show(model)
         }
 
-        func show(_ model: OverviewWorkbenchModel) { canvas.apply(model) { [grains] in grains[$0] ?? .empty } }
+        func show(_ model: OverviewWorkbenchModel, history: String? = nil) {
+            canvas.apply(model, history: history) { [grains] in grains[$0] ?? .empty }
+        }
         func x(_ seconds: Int64) -> CGFloat { canvas.model.range.x(for: seconds * second, width: canvas.bounds.width) }
         func move(to place: CGPoint) { canvas.mouseMoved(with: mouse(.mouseMoved, at: place, of: canvas)) }
 
@@ -1001,6 +1003,61 @@ import Testing
         #expect(lanes.sweepWash == nil && lanes.sweepCaliper == nil && lanes.canvas.activeSweep == nil)
         lanes.sweepUp(pt(60))
         #expect(lanes.swept.count == 1)
+    }
+
+    /// A hand moves a few points while it clicks: a press let go on what it went down on is a click, as long as
+    /// what it crossed is no receipt.
+    @Test func aPressThatMovesAFewPointsIsStillAClick() {
+        let lanes = Lanes()
+        func click(_ place: CGPoint) {
+            let end = CGPoint(x: place.x + 5, y: place.y)
+            lanes.sweepDown(place)
+            lanes.sweepMove(end)
+            lanes.sweepUp(end)
+        }
+        click(CGPoint(x: lanes.x(100), y: 38))
+        #expect(lanes.picked.map(\.checkpoint) == [1] && lanes.opened.isEmpty)
+        click(CGPoint(x: lanes.x(170), y: 48 + 15))
+        #expect(lanes.opened == [2])
+        // Let go elsewhere, it is none.
+        lanes.sweepDown(CGPoint(x: lanes.x(170), y: 48 + 15))
+        lanes.sweepMove(CGPoint(x: lanes.x(180), y: 15))
+        lanes.sweepUp(CGPoint(x: lanes.x(180), y: 96 + 15))
+        #expect(lanes.opened == [2] && lanes.picked.count == 1 && lanes.swept.isEmpty)
+    }
+
+    /// What was under a press may be another's once the lanes changed: it opens nothing.
+    @Test func aPressTheLanesChangedUnderDoesNothing() {
+        func model(_ ids: [UInt64], checkpoints: [UInt64] = [1]) -> OverviewWorkbenchModel {
+            .init(lanes: ids.map { id in
+                Lanes.lane(id, "c\(id)", checkpoints: checkpoints.map { Self.checkpoint($0, at: Int64(100 * $0) * Self.second) })
+            }, range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second))
+        }
+        let before = model([1, 2])
+        let others: [(String, OverviewWorkbenchModel, String)] = [
+            ("another order of the computers, with checkpoints numbered alike", model([2, 1]), "a"),
+            ("a checkpoint more", model([1, 2], checkpoints: [1, 2]), "a"),
+            ("another history, whose numbers are alike", before, "b"),
+        ]
+        for (what, after, history) in others {
+            for moves in [false, true] {
+                let lanes = Lanes(.dark, before)
+                lanes.show(before, history: "a")
+                let place = CGPoint(x: lanes.x(100), y: 38)
+                lanes.sweepDown(place)
+                if moves { lanes.sweepMove(CGPoint(x: place.x + 5, y: place.y)) }
+                lanes.show(after, history: history)
+                lanes.sweepUp(place)
+                #expect(lanes.picked.isEmpty && lanes.opened.isEmpty && lanes.swept.isEmpty, "\(what), moved: \(moves)")
+            }
+        }
+        // The same lanes drawn again leave it as it was.
+        let lanes = Lanes(.dark, before)
+        lanes.show(before, history: "a")
+        lanes.sweepDown(CGPoint(x: lanes.x(100), y: 38))
+        lanes.show(before, history: "a")
+        lanes.sweepUp(CGPoint(x: lanes.x(100), y: 38))
+        #expect(lanes.picked.count == 1)
     }
 
     /// Every lane in view holds an image wherever the timeline is scrolled, and in a window made taller,

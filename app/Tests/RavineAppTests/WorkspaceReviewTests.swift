@@ -408,6 +408,32 @@ enum WorkspaceTestWire {
         #expect(WorkspaceScoping.span(bridge: h.bridge, computer: 1, scope: .receipt(ReceiptSpan(from: 1, to: 4))).isCut)
     }
 
+    /// Why a record could not be read comes with its computer: another reason is said as it comes, though the
+    /// record has not moved on.
+    @Test func whyARecordCannotBeReadIsTheLatestReason() async throws {
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(computers: [PresenterTestWire.computerRow(id: 1, name: "web")]))
+        let cache = WorkspaceSpanCache()
+        func reason(_ code: RavineErrorCode) -> RavineErrorCode? {
+            h.backend.modifyHost(0) { host in
+                host.records = [:]
+                host.computers = host.computers?.map { c in
+                    PresenterComputer(
+                        id: c.id, name: c.name, state: c.state, networkMode: c.networkMode, pauseCause: c.pauseCause,
+                        askRevision: c.askRevision, recordCode: code.rawCode)
+                }
+            }
+            h.backend.bump(.fleet, notify: false)
+            h.bridge.sync()
+            return cache.resolve(bridge: h.bridge, computerId: 1, scope: .live).recordError?.code
+        }
+        let versions = h.bridge.recordVersion
+        #expect(reason(.driverFailed) == .driverFailed)
+        #expect(reason(.tableFull) == .tableFull)
+        #expect(h.bridge.recordVersion == versions)
+        await h.close()
+    }
+
     /// A record cut to its bounds that holds no readable line (empty or unreadable-only) still says
     /// lines may be missing, while an unresolved receipt or a whole empty record does not.
     @Test func aRecordCutToNoLineStillSaysItIsCut() async throws {

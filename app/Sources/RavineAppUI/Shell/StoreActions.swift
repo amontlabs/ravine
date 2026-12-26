@@ -49,6 +49,7 @@ extension NotStarted {
         case .alreadyUnderWay: nil
         case .secretValueInUse: UserText.secretValueInUse
         case .attachRefused(let why): why.text
+        case .refused(let error): error.userMessage
         }
     }
 }
@@ -197,8 +198,9 @@ extension PresenterBridge {
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey, on host: HostID? = nil) -> String? {
         let target = host ?? shownHost ?? .local
+        let actions = actions(of: target)
         guard actions[key] == nil else { return nil }
-        return actions.lastEnd(key).flatMap { self.text(of: $0) }.map(target.placed)
+        return actions.lastEnd(key).flatMap { self.text(of: $0, on: target) }.map(target.placed)
     }
 
     /// The action under way on `key` when it is of `kind`: the one a button of that kind shows
@@ -210,11 +212,12 @@ extension PresenterBridge {
 
     /// What holds `computer` right now, in words: the engine's operation (including one started
     /// by another client), an action this app sent, or the computer's own state.
-    func computerBusyTitle(_ computer: ComputerRow) -> String {
-        if let op = computer.op, let kind = projection?.operation(op)?.kind {
+    func computerBusyTitle(_ computer: ComputerRow, on host: HostID? = nil) -> String {
+        let target = host ?? shownHost ?? .local
+        if let op = computer.op, let kind = projection(of: target)?.operation(op)?.kind {
             return kind.workspaceBusyTitle
         }
-        if let action = actions[.computer(computer.id)] {
+        if let action = actions(of: target)[.computer(computer.id)] {
             return action.isUnknown ? "Outcome unknown" : action.kind.progressText
         }
         return computer.state.title(computer.pauseCause)
@@ -245,50 +248,27 @@ struct DestructiveConfirmation: Equatable, Identifiable {
         }
     }
 
-    /// Sends the action confirmed, in the history it was asked in: in another, nothing is sent.
+    /// Sends the action confirmed, in the history it was asked in: in another, or in none, nothing is sent. Why
+    /// it was not is said in `window`.
     @MainActor @discardableResult
-    func send(in bridge: PresenterBridge, on host: HostID? = nil) -> Submission {
+    func send(in bridge: PresenterBridge, on host: HostID? = nil, window: WindowState? = nil) -> Submission {
         guard let action else { return .notStarted(.otherHistory) }
-        let resolved = host ?? bridge.shownHost
-        guard bridge.connectionState(on: resolved).isLive else { return .notStarted(.notConnected) }
-        let currentHistory = (resolved == bridge.shownHost ? bridge.projection?.history : nil)
-            ?? resolved.flatMap { bridge.host($0)?.history }
-        guard let currentHistory else { return .notStarted(.notConnected) }
-        guard history == nil || currentHistory == history else { return .notStarted(.otherHistory) }
-        do {
-            return try bridge.act(action, on: host, history: history)
-        } catch {
-            if error.code == .historyChanged { return .notStarted(.otherHistory) }
+        guard bridge.connectionState(on: host).isLive else {
+            window?.pushToast(.warning, UserText.notConnectedForAction)
             return .notStarted(.notConnected)
         }
+        return bridge.send(action, on: host, window: window, history: history)
     }
 
     /// Whether it may still be confirmed: the engine is connected, the history it was asked in
     /// is shown, the computer is there and not held, and its state still offers the action.
     @MainActor
     func holds(in bridge: PresenterBridge, on host: HostID? = nil) -> Bool {
-        let resolved = host ?? bridge.shownHost
-        guard action != nil, bridge.connectionState(on: resolved).isLive else { return false }
-        if resolved == bridge.shownHost {
-            guard bridge.projection?.history == history,
-                  let row = bridge.projection?.computer(computer),
-                  !bridge.computerIsHeld(computer)
-            else { return false }
-            switch kind {
-            case .stop: return row.state.canStop
-            default: return true
-            }
-        }
-        guard let resolved,
-              let hostState = bridge.host(resolved),
-              hostState.history == history,
-              let row = hostState.computers?.first(where: { $0.id == computer }),
-              !row.state.isTransitional
+        guard action != nil, let host = host ?? bridge.shownHost, bridge.connectionState(on: host).isLive,
+              let state = bridge.projection(of: host), state.history == history,
+              let row = state.computer(computer), !bridge.computerIsHeld(computer, on: host)
         else { return false }
-        switch kind {
-        case .stop: return row.state.canStop
-        default: return true
-        }
+        return kind == .stop ? row.state.canStop : true
     }
 }
 

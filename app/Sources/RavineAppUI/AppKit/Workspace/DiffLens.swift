@@ -418,7 +418,7 @@ private final class DiffHead: Pane {
     private var kept = LastValueCache<SinceKey, DiffSince?>()
     private var pages = ListPages<RowsKey>()
 
-    private struct SinceKey: Equatable { let recordVersion: UInt64, logVersion: UInt64, history: String?, isStale: Bool }
+    private struct SinceKey: Equatable { let recordContentVersion: UInt64, logVersion: UInt64, history: String?, isStale: Bool }
     private struct RowsKey: Equatable { let since: SinceKey, search: String, damage: RecordDamage }
 
     init(_ bridge: PresenterBridge, _ computer: UInt64, host: HostID) {
@@ -454,7 +454,7 @@ private final class DiffHead: Pane {
 
         let logVersion = (try? bridge.feedMeta(computer: computer, on: host).logVersion) ?? 0
         let key = SinceKey(
-            recordVersion: bridge.recordVersion,
+            recordContentVersion: bridge.recordContentVersion,
             logVersion: logVersion,
             history: scene.history,
             isStale: scene.span.staleError != nil)

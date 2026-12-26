@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RavineClient
+import Synchronization
 import Testing
 
 @testable import RavineAppCore
@@ -57,7 +58,9 @@ private final class Shell {
         required init?(coder: NSCoder) { nil }
     }
 
-    init(computers: [String] = [], remotes: [String: RemotePlatform?] = [:]) async throws {
+    init(
+        computers: [String] = [], remotes: [String: RemotePlatform?] = [:], bridgeFactory: FleetStore.BridgeFactory? = nil
+    ) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-shell-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         registry = HostRegistry(dataDirectory: folder.path)
@@ -76,7 +79,8 @@ private final class Shell {
             registry: registry,
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             defaults: nil,
-            cliLinkReader: FleetHarness.noCliLink)
+            cliLinkReader: FleetHarness.noCliLink,
+            bridgeFactory: bridgeFactory)
         model = ShellModel(fleet: fleet, shell: ShellState())
         final class Late { weak var shell: Shell? }
         let late = Late()
@@ -293,6 +297,28 @@ private final class Shell {
         try await s.shows("the second") { s.root.overlay.shown == .panel(.hosts) }
         #expect(s.views(Shell.Part.self, in: s.root.overlay).map(\.name) == ["hosts"])
         #expect(s.root.overlay.subviews.count == 1)
+        await s.close()
+    }
+
+    /// Other connections take the place of those that closed: what was made on the ones before is made again.
+    @Test func theStageAndThePanelAreMadeAgainOnNewConnections() async throws {
+        let next = TestPresenterBackend()
+        next.stageProjection(PresenterTestWire.projection(), host: 0, phase: .live, notify: false)
+        let s = try await Shell(bridgeFactory: { _ throws(RavineError) in
+            let bridge = try PresenterBridge(client: next)
+            bridge.sync()
+            return bridge
+        })
+        s.shell.open(.hosts)
+        s.shell.openDock(.secrets(returnToBoundary: false), for: .overview)
+        try await s.shows("the panel and the dock") { s.root.overlay.shown == .panel(.hosts) && s.root.dock != nil }
+        func parts() -> [NSView] { s.views(Shell.Part.self) }
+        let before = parts()
+        #expect(before.count == 3)
+        try await s.bridge.close()
+        try s.fleet.reopenBridge()
+        try await s.shows("others") { parts().count == 3 && Set(parts().map(ObjectIdentifier.init)).isDisjoint(with: before.map(ObjectIdentifier.init)) }
+        #expect(s.root.overlay.shown == .panel(.hosts) && s.shell.overlay == .panel(.hosts))
         await s.close()
     }
 
@@ -529,6 +555,113 @@ private final class Shell {
         s.disconnectLocal()
         try await s.shows("the lost connection") { s.button("Reconnect now") != nil && HealthRow.rows(s.model).count > 1 }
         #expect(HealthRow.rows(s.model).first?.act == .reconnect)
+        await s.close()
+    }
+
+    /// Every "Reconnect now" about this Mac also starts its engine, which may have ended.
+    @Test func everyReconnectNowStartsThisMacsEngine() async throws {
+        let s = try await Shell(computers: ["api"])
+        let tries = Mutex(0)
+        s.fleet.localEngineStarter = LocalEngineStarter(retryAfter: .seconds(600)) { _ throws(RavineError) in
+            tries.withLock { $0 += 1 }
+            throw .failed(.engineUnreachable, message: "down")
+        }
+        func isTriedAgain(_ what: String, _ press: () throws -> Void) async throws {
+            try await s.shows("no try under way") { !s.fleet.isStartingLocalEngine }
+            let before = tries.withLock { $0 }
+            try press()
+            try await s.shows("a try after \(what)") { tries.withLock { $0 } == before + 1 }
+        }
+        try await isTriedAgain("the engine was lost") { s.disconnectLocal() }
+        try await s.shows("the strip") { s.button("Reconnect now", in: s.views(HealthStrip.self)[0]) != nil }
+        try await isTriedAgain("the strip") { try #require(s.button("Reconnect now", in: s.views(HealthStrip.self)[0])).onPress?() }
+
+        let menu = MainMenu(s.model, app: MainMenu.App(
+            showWindow: {}, quit: { _ in }, showSettings: {}, windowWidth: { 1260 }, isWindowShown: { true }))
+        try await isTriedAgain("the menu") { #expect(menu.menu.performKeyEquivalent(with: s.key(15, "r", .command))) }
+
+        let deck = Deck(s.model, showWindow: {}, quit: {}), hosted = HostedView(deck, width: 340, fills: false)
+        try await s.shows("the deck") {
+            hosted.draw()
+            return hosted.button("Reconnect now") != nil
+        }
+        try await isTriedAgain("the deck") { #expect(hosted.press("Reconnect now")) }
+        hosted.close()
+
+        let jump = JumpToPanel(s.model)
+        let jumping = HostedView(jump, width: 560)
+        try await s.shows("Jump to") {
+            jumping.draw()
+            return jump.items.contains { $0.id == "reconnect" }
+        }
+        try await isTriedAgain("Jump to") { try #require(jump.items.first { $0.id == "reconnect" }).run() }
+        jumping.close()
+
+        s.backend.modifyHost(0) { ($0.projection, $0.history, $0.computers) = (nil, nil, nil) }
+        s.backend.bump([.fleet, .projection], notify: false)
+        s.fleet.sync()
+        try await s.shows("the stage that waits") { s.root.stage.map { s.button("Reconnect now", in: $0) != nil } == true }
+        try await isTriedAgain("the stage that waits") { try #require(s.button("Reconnect now", in: s.root.stage)).onPress?() }
+        await s.close()
+    }
+
+    /// An answer or an order that was not taken is said, wherever it was given: the state it was given on has moved
+    /// on, or the app could not hand it over.
+    @Test(arguments: [RavineErrorCode.historyChanged, .tableFull])
+    func anAnswerThatWasNotTakenIsSaid(_ code: RavineErrorCode) async throws {
+        let s = try await Shell(computers: ["api", "web"])
+        let api = s.id("api")
+        _ = s.requestLink(api)
+        _ = s.holdRequest(api, host: "registry.npmjs.org", path: "/left-pad")
+        s.setComputerState(api, state: .paused, pauseCause: .diskFull)
+        s.openComputer(api)
+        s.backend.setActHandler { _, _ throws(RavineError) in throw .failed(code, message: "") }
+        let said = code == .historyChanged ? UserText.otherHistory : code.userMessage
+        func isSaid(_ what: String, _ act: () throws -> Void) rethrows {
+            for toast in s.windowState.toasts.items { s.windowState.dismissToast(toast.id) }
+            try act()
+            #expect(s.windowState.toasts.items.map(\.message) == [said], "\(what)")
+        }
+        let strip = try #require(s.views(WaitingStrip.self).first), health = try #require(s.views(HealthStrip.self).first)
+        func answer(_ id: String) -> Pressable? { s.views(Pressable.self, in: strip).first { $0.accessibilityIdentifier() == id } }
+        try await s.shows("what waits") {
+            s.button("Deny", in: strip) != nil && answer("ask.1.deny") != nil && s.button("Resume", in: health) != nil
+        }
+        try isSaid("a link opened") { try #require(s.button("Open in browser", in: strip)).onPress?() }
+        let link = try #require(s.views(Pressable.self, in: strip).first { $0.accessibilityLabel() == "Deny" && $0.accessibilityIdentifier() != "ask.1.deny" })
+        isSaid("a link denied") { link.onPress?() }
+        try isSaid("a request denied") { try #require(answer("ask.1.deny")).onPress?() }
+        try isSaid("a request allowed") { try #require(answer("ask.1.allow_once")).onPress?() }
+        try isSaid("a resume") { try #require(s.button("Resume", in: health)).onPress?() }
+
+        // What is on screen is what Jump to offers to stop.
+        func stop() -> DestructiveConfirmation { .init(kind: .stop, computer: api, history: s.bridge.projection?.history) }
+        s.shell.askConfirmation(stop())
+        isSaid("a stop confirmed in the strip") { #expect(ConfirmStrip.confirm(s.model)) }
+
+        let jump = JumpToPanel(s.model), jumping = HostedView(jump, width: 560)
+        jump.field.text = "stop"
+        jump.field.onChange?("stop")
+        try await s.shows("Jump to") {
+            jumping.draw()
+            return jump.items.contains { $0.confirm == stop() }
+        }
+        let row = try #require(jump.items.first { $0.confirm == stop() })
+        for _ in jump.items where jump.picked != row.id { jump.move(1) }
+        jump.submit()
+        #expect(jump.asking != nil)
+        isSaid("a stop confirmed in Jump to") { jump.submit() }
+        jumping.close()
+
+        let deck = HostedView(Deck(s.model, showWindow: {}, quit: {}), width: 340, fills: false)
+        #expect(await deck.settle { deck.button("Pause web") != nil && deck.button("Open in browser") != nil })
+        isSaid("a link opened in the menu bar") { #expect(deck.press("Open in browser")) }
+        isSaid("a link denied in the menu bar") { #expect(deck.press("Deny")) }
+        isSaid("a pause in the menu bar") { #expect(deck.press("Pause web")) }
+        #expect(deck.press("Stop web"))
+        #expect(await deck.settle { deck.button("Stop") != nil })
+        isSaid("a stop confirmed in the menu bar") { #expect(deck.press("Stop")) }
+        deck.close()
         await s.close()
     }
 

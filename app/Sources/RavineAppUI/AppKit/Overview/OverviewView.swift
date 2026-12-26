@@ -94,7 +94,6 @@ final class OverviewView: FollowingPane {
     override func follow() -> [Task<Void, Never>] {
         followRecords(
             bridge: { [bridge] in bridge },
-            window: { [windowState] in windowState },
             host: { [host] in host },
             isShown: { [weak self] in self?.window?.occlusionState.contains(.visible) == true })
     }
@@ -516,7 +515,7 @@ final class OverviewCard: Pane {
             return result
         } catch {
             windowState.pushToast(.error, host.placed(error.userMessage))
-            return .notStarted(.notConnected)
+            return .notStarted(.refused(error))
         }
     }
 

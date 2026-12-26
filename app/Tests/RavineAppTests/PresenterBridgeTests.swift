@@ -160,9 +160,11 @@ import Testing
         #expect(Set(reads.all) == [.fleet])
 
         reads.all = []
-        let before = bridge.recordVersion
+        let before = bridge.recordVersion, content = bridge.recordContentVersion
         try bridge.show(PresenterView(computer: 1, lens: .network))
         try await waitUntil("the view moved the record on") { bridge.recordVersion > before }
+        // By one, which is what a view shown counts for: nothing any record holds is another.
+        #expect(bridge.recordVersion == before + 1 && bridge.recordContentVersion == content)
         #expect(reads.all.filter { $0 != .fleet } == [.record])
         #expect(bridge.view.computer == 1 && bridge.shownHost == .local)
 
@@ -942,7 +944,8 @@ import Testing
         #expect(w.scope(of: 1) == .receipt(ReceiptSpan(from: 2, to: 5)))
 
         let filter = PresenterRecordFilter(shows: .reports, search: "needle")
-        try w.syncView(to: h.bridge, record: filter, selected: .line(42), docks: [.secrets], visiblePanels: [.init(extension: "ext", panel: "p")], pollsFleet: true)
+        h.bridge.readRecords(true, for: UUID())
+        try w.syncView(to: h.bridge, record: filter, selected: .line(42), docks: [.secrets], visiblePanels: [.init(extension: "ext", panel: "p")])
         #expect(h.bridge.view.computer == 1 && h.bridge.view.lens == .diff)
         #expect(h.bridge.view.scope == PresenterView.Scope(from: 2, to: 5))
         #expect(h.bridge.view.record == filter && h.bridge.view.selected == 42)
@@ -1006,6 +1009,24 @@ import Testing
         #expect(w2.peerTabOrder == [2, 1])
 
         await h.close()
+    }
+
+    /// What was said before the engine first answered is still to be read; what was said of an engine rebuilt since
+    /// is about computers that are gone.
+    @Test func whatIsSaidBeforeTheFirstStateStays() async throws {
+        func state(_ history: UInt64) throws -> RavineProjection {
+            try RavineJSON.decode(RavineProjection.self, from: PresenterTestWire.projection(
+                history: PresenterTestWire.historyHex(history), computers: [PresenterTestWire.computerRow(id: 1, name: "web")]).json())
+        }
+        let window = WindowState(host: .local, defaults: nil)
+        window.pushToast(.error, "The recipe failed.")
+        window.reconcile(with: nil)
+        window.reconcile(with: try state(1))
+        #expect(window.toasts.items.map(\.message) == ["The recipe failed."])
+        window.reconcile(with: try state(1))
+        #expect(window.toasts.items.count == 1)
+        window.reconcile(with: try state(2))
+        #expect(window.toasts.items.isEmpty)
     }
 
     /// Covers Wave 0B judge fixes: camelCase baseImageStatus decoding, history reset of non-paused toasts/docks/panels/selection,
@@ -1188,7 +1209,8 @@ import Testing
             let window = WindowState(host: .local)
             window.reconcile(with: bridge.projection)
             #expect(window.openReceipt(for: main, from: cp1, to: cp2, in: bridge.projection))
-            try window.syncView(to: bridge, pollsFleet: true)
+            bridge.readRecords(true, for: UUID())
+            try window.syncView(to: bridge)
 
             try await waitUntil("sinceCheckpoint and grainGaps reflect recorded lines") {
                 (try? bridge.sinceCheckpoint(computer: main).fileChangeLines.count) == 1

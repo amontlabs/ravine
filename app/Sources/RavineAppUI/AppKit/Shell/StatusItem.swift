@@ -140,7 +140,7 @@ final class Deck: ModelPane {
         super.init(model, background: .e2)
         setGroup(RavineAccessibilityID.menuBarDeck, label: "Ravine")
         new.onPress = { [weak self] in self?.open { $0.shell.open(.newComputer) } }
-        reconnect.onPress = { try? model.bridge.reconnect(.local) }
+        reconnect.onPress = { model.fleet.reconnect(.local) }
         let foot = Stack.bar(
             [OpticalButton("Overview", style: .subtle) { [weak self] in self?.showOverview(on: .local) }],
             [OpticalButton("Open Ravine", style: .subtle) { showWindow() }, OpticalButton("Quit Ravine", style: .subtle, onPress: quit)], spacing: 4)
@@ -223,7 +223,6 @@ final class Deck: ModelPane {
     override func follow() -> [Task<Void, Never>] {
         followRecords(
             bridge: { [model] in model.bridge },
-            window: { [fleet = model.fleet] in fleet.window(for: .local) },
             host: { .local },
             isShown: { true })
     }
@@ -276,10 +275,10 @@ private final class DeckLink: ModelPane {
 
     override func update() {
         let bridge = model.bridge
-        let history = bridge.host(.local)?.history ?? (bridge.shownHost == .local ? bridge.projection?.history : nil)
+        let history = bridge.projection(of: .local)?.history, window = model.fleet.window(for: .local)
         let answer = LinkAnswer(bridge: bridge, link: link.id, on: .local)
-        deny.onPress = { [link] in _ = try? bridge.act(.denyLink(link: link.id), on: .local, history: history) }
-        open.onPress = { [link] in _ = try? bridge.act(.approveLink(link: link.id), on: .local, history: history) }
+        deny.onPress = { [link] in bridge.send(.denyLink(link: link.id), on: .local, window: window, history: history) }
+        open.onPress = { [link] in bridge.send(.approveLink(link: link.id), on: .local, window: window, history: history) }
         for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: bridge.connectionState(on: .local).isLive) }
         problem.say(answer.problem)
     }
@@ -330,8 +329,7 @@ private final class DeckComputer: ModelPane {
         guard let shown else { return }
         let bridge = model.bridge, computer = shown.computer
         let asked = confirming.flatMap { $0.holds(in: bridge, on: .local) ? $0 : nil }
-        let isLocalShown = bridge.shownHost == .local
-        let isBusy = isLocalShown ? bridge.computerIsHeld(computer.id) : computer.state.isTransitional
+        let isBusy = bridge.computerIsHeld(computer.id, on: .local)
         let acts = !isBusy && asked == nil && bridge.connectionState(on: .local).isLive
         aperture.apply(ShellAperture.model(computer, waiting: shown.held + shown.links, in: bridge, on: .local))
         name.text = computer.name
@@ -339,7 +337,7 @@ private final class DeckComputer: ModelPane {
             Alert(id: alert.text, tone: alert.tone)
         }, make: { OpticalBadge($0.id, $0.tone) }, update: { $0.tone = $1.tone })
         busy.isHidden = !isBusy
-        busy.toolTip = isLocalShown ? bridge.projection?.computer(computer.id).map(bridge.computerBusyTitle) : computer.stateWord
+        busy.toolTip = bridge.projection(of: .local)?.computer(computer.id).map { bridge.computerBusyTitle($0, on: .local) }
         for (button, action, symbol) in [(run, computer.runs, computer.state == .running ? "pause" : "play"), (stop, computer.stops, "stop")] {
             button.setShown(acts && action != nil)
             guard let action else { continue }
@@ -352,20 +350,20 @@ private final class DeckComputer: ModelPane {
         answers.setShown(asked != nil)
         if let asked {
             confirm.title = asked.kind.title
-            confirm.onPress = { [weak self] in
+            confirm.onPress = { [weak self, window = model.fleet.window(for: .local)] in
                 self?.confirming = nil
-                if asked.holds(in: bridge, on: .local) { asked.send(in: bridge, on: .local) }
+                if asked.holds(in: bridge, on: .local) { asked.send(in: bridge, on: .local, window: window) }
             }
         }
         // The window, which shows these too, may be closed.
-        let problem = isLocalShown ? bridge.lastProblem(.computer(computer.id), on: .local) : nil
+        let problem = bridge.lastProblem(.computer(computer.id), on: .local)
         says.say(asked?.kind.consequence ?? problem ?? (computer.pauseCause == nil ? nil : computer.stateWord))
         says.paint = asked == nil && problem == nil ? .ink2 : .carmine
     }
 
     private func act(_ action: UserAction, on computer: UInt64, _ history: String?) {
         guard action.kind.isDestructive else {
-            _ = try? model.bridge.act(action, on: .local, history: history)
+            model.bridge.send(action, on: .local, window: model.fleet.window(for: .local), history: history)
             return
         }
         confirming = DestructiveConfirmation(kind: action.kind, computer: computer, history: history)

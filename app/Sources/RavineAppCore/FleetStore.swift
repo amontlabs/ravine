@@ -372,6 +372,12 @@ public final class FleetStore {
     /// `EngineLauncher.noteEngineAnswered()`).
     @ObservationIgnored public var onLocalLive: (@MainActor () -> Void)?
 
+    /// Starts this Mac's engine where none answers; nil for a fleet that starts none.
+    @ObservationIgnored public var localEngineStarter: LocalEngineStarter?
+    /// The try to start this Mac's engine under way, and the wait for the next one. At most one of them is.
+    @ObservationIgnored private var localEngineTry: Task<Void, Never>?
+    @ObservationIgnored private var localEngineWait: Task<Void, Never>?
+
     private typealias SshIncludeOp = @Sendable () -> Result<LocalSshIncludeState, RavineError>
     private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
@@ -866,8 +872,8 @@ public final class FleetStore {
         guard isKnownHost(host) else { return .offline(lastSeenNs: nil) }
         let seen = lastSeenNs[host] ?? entry(for: host)?.lastSeenNs
         if presenterErrors[host] != nil { return .offline(lastSeenNs: seen) }
-        guard let h = bridge.host(host) else { return .connecting }
-        let connState = h.connectionState
+        guard bridge.host(host) != nil else { return .connecting }
+        let connState = bridge.connectionState(on: host)
         if case .disconnected(let error) = connState {
             if case .updateFailed(let from, let to, let needs, let why) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
                 return .updateFailed(from: from, to: to, needs: needs, why: why)
@@ -1166,6 +1172,60 @@ public final class FleetStore {
         observeBridge()
     }
 
+    /// Whether a try to start this Mac's engine is under way.
+    var isStartingLocalEngine: Bool { localEngineTry != nil }
+
+    /// Connects to `host` again now, without waiting for the next try. This Mac's engine is started first
+    /// where none runs: nothing else would answer.
+    public func reconnect(_ host: HostID) {
+        guard !bridge.isClosed else { return }
+        try? bridge.reconnect(host)
+        guard host == .local else { return }
+        localEngineWait?.cancel()
+        localEngineWait = nil
+        startLocalEngine()
+    }
+
+    /// Has this Mac's engine started where none answers, and connects to it. While it stays away, another try
+    /// follows each time `retryAfter` is over: one that ended, or was slow to answer, is not given up on.
+    private func startLocalEngine() {
+        guard let starter = localEngineStarter, localEngineTry == nil, localEngineWait == nil, !bridge.isClosed else { return }
+        let launched: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.localEngineIsLaunched() }
+        }
+        localEngineTry = Task { @MainActor [weak self] in
+            var failure: RavineError?
+            do throws(RavineError) { try await starter.start(launched) } catch { failure = error }
+            guard let self, !Task.isCancelled else { return }
+            localEngineTry = nil
+            guard !bridge.isClosed, !isLocalLive else { return }
+            bridge.localStartError = failure
+            if failure == nil { try? bridge.reconnect(.local) }
+            localEngineWait = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: starter.retryAfter) } catch { return }
+                guard let self else { return }
+                localEngineWait = nil
+                if !isLocalLive { startLocalEngine() }
+            }
+        }
+    }
+
+    /// An engine was launched and is waited for: it is starting, whatever the presenter finds until it answers.
+    private func localEngineIsLaunched() {
+        if isStartingLocalEngine, !bridge.isClosed, !isLocalLive { bridge.localStartError = .stillStarting }
+    }
+
+    private var isLocalLive: Bool { bridge.host(.local)?.phase == .live }
+
+    /// Starts this Mac's engine no more, as while the app quits.
+    public func stopStartingLocalEngine() {
+        localEngineStarter = nil
+        localEngineTry?.cancel()
+        localEngineTry = nil
+        localEngineWait?.cancel()
+        localEngineWait = nil
+    }
+
     /// Has `bridge` follow `entry` by its current `presenterConfig`. Where it cannot, `presenterErrors`
     /// records why.
     private func followInBridge(_ entry: HostEntry) {
@@ -1320,8 +1380,15 @@ public final class FleetStore {
             slept[host] = nil
         }
 
-        if host == .local, isLive, !obs.wasLive {
-            onLocalLive?()
+        if host == .local {
+            if isLive, !obs.wasLive {
+                onLocalLive?()
+                bridge.localStartError = nil
+                localEngineWait?.cancel()
+                localEngineWait = nil
+            } else if h.phase == .disconnected {
+                startLocalEngine()
+            }
         }
 
         let updating = if case .remote(let name) = host { updateTasks[name] != nil } else { false }
@@ -2395,11 +2462,12 @@ public final class FleetStore {
         }
     }
 
-    /// Stops remote-host background tasks (SSH syncs, update checks, version probes), records
+    /// Stops starting this Mac's engine and the remote-host background tasks (SSH syncs, update checks, version probes), records
     /// `lastSeenNs` for every live server, and waits for the changes queued for `hosts.json`, for
     /// the adds and removals already asked for, and for a change of this Mac's setup under way.
     /// Closing `bridge` itself is left to `QuitWork`.
     public func stopRemoteHosts() async {
+        stopStartingLocalEngine()
         started = false
         remoteHostsStopped = true
         for (name, task) in syncTasks {
@@ -2612,7 +2680,7 @@ public final class FleetStore {
             return .submitted(host, try bridge.act(action, on: host, history: history))
         } catch {
             window(for: host).pushToast(.error, host.placed(error.userMessage))
-            return .submitted(host, .notStarted(.notConnected))
+            return .submitted(host, .notStarted(.refused(error)))
         }
     }
 }

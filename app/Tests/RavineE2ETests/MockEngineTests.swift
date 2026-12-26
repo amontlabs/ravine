@@ -709,7 +709,8 @@ extension RavineE2ETests {
                 let main = try await env.setUp("e2e-main")
                 let cp1 = try await env.checkpoint(main, label: "before-crash")
                 window.openComputer(main, in: bridge.projection)
-                try window.syncView(to: bridge, docks: [.checkpoints(computer: main)], pollsFleet: true)
+                bridge.readRecords(true, for: UUID())
+                try window.syncView(to: bridge, docks: [.checkpoints(computer: main)])
                 #expect(window.activeView == .computer(main))
                 let history = try env.projection.history
 
@@ -806,7 +807,8 @@ extension RavineE2ETests {
                     }
                     let oldHistory = try #require(bridge.projection?.history)
                     window.openComputer(main, in: bridge.projection)
-                    try window.syncView(to: bridge, docks: [.recordHead(computer: main)], pollsFleet: true)
+                    bridge.readRecords(true, for: UUID())
+                    try window.syncView(to: bridge, docks: [.recordHead(computer: main)])
                     try await env.waitUntil("the second bridge to load recordHead") {
                         fleet.sync()
                         return (try? bridge.kept(.recordHead(computer: main)).value) != nil

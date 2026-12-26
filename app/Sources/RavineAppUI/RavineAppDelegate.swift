@@ -19,7 +19,18 @@ struct QuitSurface {
         alert.addButton(withTitle: "Quit and Keep Running")
         return alert.runModal() == .alertSecondButtonReturn
     }
-    var showsProgress = true
+    /// Says that the app stays open without its connections, and why.
+    var saysNotConnected: (_ reason: String) -> Void = { reason in
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Ravine couldn't connect again."
+        alert.informativeText = reason + "\n\nQuit Ravine and open it again."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+    /// Shows how far stopping the computers is, with its two ways out; nil for the app's own panel.
+    var showProgress: ((_ model: QuitProgressModel, _ cancel: @escaping @MainActor () -> Void, _ keepRunning: @escaping @MainActor () -> Void) -> Void)?
 }
 
 /// Owns the fleet for the life of the process: it connects once the app has launched (starting
@@ -40,7 +51,6 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         quit: { [weak self] in self?.requestQuit(override: $0) },
         showSettings: { [weak self] in self?.settings.show() }))
     private var statusItem: StatusItem?
-    private var engineStartTask: Task<Void, Never>?
     private var termination = TerminationPhase.running
     private var quitOverride: QuitBehavior?
     private var quitTask: Task<Void, Never>?
@@ -62,11 +72,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         do {
             self.fleet = try FleetStore(dataDirectory: data, defaults: .standard, tracer: AppTracer.shared)
         } catch {
-            fatalError("Failed to open Ravine presenter: \(error)")
+            Self.saysItCannotOpen(error)
+            exit(EXIT_FAILURE)
         }
         self.quitSurface = QuitSurface()
         super.init()
-        self.fleet.onLocalLive = { launcher.noteEngineAnswered() }
+        startsEngine(with: launcher)
     }
 
     init(launcher: EngineLauncher, fleet: FleetStore, quitSurface: QuitSurface) {
@@ -74,7 +85,31 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         self.fleet = fleet
         self.quitSurface = quitSurface
         super.init()
-        self.fleet.onLocalLive = { launcher.noteEngineAnswered() }
+        startsEngine(with: launcher)
+    }
+
+    /// Says why the app cannot open. There is no app to go on with, so it ends once this is read.
+    private static func saysItCannotOpen(_ error: RavineError) {
+        // Before the app runs it has no menus and no Dock icon, and could not come forward.
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate()
+        openingAlert(error).runModal()
+    }
+
+    static func openingAlert(_ error: RavineError) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Ravine couldn't open."
+        alert.informativeText = error.userMessage
+        alert.addButton(withTitle: "Quit")
+        return alert
+    }
+
+    /// The bundled engine is started wherever this Mac's does not answer: at launch, once it ended while the app is
+    /// open, and when the person reconnects.
+    private func startsEngine(with launcher: EngineLauncher) {
+        fleet.localEngineStarter = LocalEngineStarter(launcher)
+        fleet.onLocalLive = { launcher.noteEngineAnswered() }
     }
 
     /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`). AppKit
@@ -121,12 +156,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { _ = fleet.rereadRegistry() }
         }
         fleet.start()
-        let launcher = engineLauncher, fleet = fleet
-        engineStartTask = Task { @MainActor in
-            if (try? await launcher.ensureStartedAsync()) != nil, !fleet.bridge.isClosed {
-                try? fleet.bridge.reconnect(.local)
-            }
-        }
+        fleet.reconnect(.local)
     }
 
     /// The menu bar item keeps Ravine in reach after its window closes.
@@ -163,40 +193,13 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
 
         let plan = QuitPlan.decide(
             isLive: fleet.bridge.connectionState(on: .local).isLive,
-            projection: localProjection(),
+            projection: fleet.bridge.projection(of: .local),
             savedBehavior: QuitBehavior.load(),
             override: overrideChoice,
             making: fleet.recipeRuns.compactMap(\.making)
         )
         carryOut(plan)
         return .terminateLater
-    }
-
-    /// This Mac's projection for quit planning: directly from `bridge.projection` when This Mac is
-    /// shown, or reconstructed from `bridge.host(.local)` while the window shows a remote server.
-    private func localProjection() -> RavineProjection? {
-        let bridge = fleet.bridge
-        if bridge.shownHost == .local { return bridge.projection }
-        guard let local = bridge.host(.local), let history = local.history, let computers = local.computers else { return nil }
-        let json = JSONValue.members([
-            "v": .int(10),
-            "history": .string(history),
-            "seq": .uint(0),
-            "computers": .array(computers.map { c in
-                .members([
-                    "id": .uint(c.id), "name": .string(c.name), "state": .string(c.state.rawValue),
-                    "network_mode": .string(c.networkMode.rawValue), "hosts": .array([]), "read_hosts": .array([]),
-                    "ask_unlisted": .bool(false), "ask_revision": .uint(c.askRevision), "services": .array([]),
-                    "pause_cause": c.pauseCause.map { .string($0.rawValue) },
-                ])
-            }),
-            "secrets": .array([]), "attachments": .array([]), "links": .array([]), "ports": .array([]),
-            "listeners": .array([]), "port_grants": .array([]), "operations": .array([]),
-            "rules": .array([]), "ask_lines": .array([]), "extensions": .array([]),
-        ])
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(RavineProjection.self, from: json.json())
     }
 
     private func carryOut(_ plan: QuitPlan) {
@@ -285,14 +288,17 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private func beginStoppingComputersAndQuit() {
         guard termination.enterStoppingComputers() else { return }
         let model = QuitProgressModel(status: "Stopping computers…")
-        if quitSurface.showsProgress { showQuitProgressPanel(model: model) }
+        let cancel: @MainActor () -> Void = { [weak self] in self?.cancelStopping() }
+        let keepRunning: @MainActor () -> Void = { [weak self] in self?.keepRunningInstead() }
+        if let show = quitSurface.showProgress { show(model, cancel, keepRunning) } else { showQuitProgressPanel(model, cancel, keepRunning) }
         quitTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let outcome = await QuitWork.stopComputers(fleet: self.fleet, within: Self.computerStopLimit)
+            let outcome = await QuitWork.stopComputers(fleet: self.fleet, within: Self.computerStopLimit) { model.status = $0 }
+            guard !Task.isCancelled else { return }
             self.dismissQuitProgressPanel()
             switch outcome {
             case .allStopped:
-                self.finishAfterAllComputersStopped()
+                self.finishStoppingEngineAndQuit()
             case .cancelled:
                 break
             case .failed(let reason):
@@ -303,34 +309,9 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
                     _ = self.termination.enterQuittingApp()
                     self.finishQuittingAppOnly()
                 } else {
-                    try? self.fleet.reopenBridge()
-                    self.cancelQuitOnce()
+                    self.stayOpen()
                 }
             }
-        }
-    }
-
-    /// Finishes quitting after `QuitWork.stopComputers` already closed the presenter with `.stopAll`.
-    private func finishAfterAllComputersStopped() {
-        guard termination.enterStoppingEngine() else {
-            finishQuittingAppOnly()
-            return
-        }
-        let fleet = fleet
-        let launcher = engineLauncher
-        engineStartTask?.cancel()
-        launcher.suppressAutoStart()
-        quitTask = Task { @MainActor [weak self] in
-            async let remoteHosts: Void = fleet.stopRemoteHosts()
-            async let engineExit: Bool = launcher.waitForEngineExit(timeout: Self.engineExitLimit)
-            await remoteHosts
-            _ = await engineExit
-            self?.replyOnce()
-        }
-        quitTimeoutTask?.cancel()
-        quitTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.stopLimit + Self.engineExitLimit + .milliseconds(500))
-            self?.replyOnce()
         }
     }
 
@@ -341,7 +322,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         }
         let fleet = fleet
         let launcher = engineLauncher
-        engineStartTask?.cancel()
+        fleet.stopStartingLocalEngine()
         // Prevent any reconnect loop from respawning `ravine-engine` once it exits.
         launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
@@ -369,7 +350,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     ) {
         let fleet = fleet
         let launcher = engineLauncher
-        engineStartTask?.cancel()
+        fleet.stopStartingLocalEngine()
         launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
             await work(fleet, launcher)
@@ -382,23 +363,33 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showQuitProgressPanel(model: QuitProgressModel) {
+    /// The person changed their mind while the computers stop: no other is asked to stop, and the app stays open
+    /// on the connection it has. Those that were asked already do stop.
+    private func cancelStopping() {
+        cleanupQuitWork()
+        cancelQuitOnce()
+    }
+
+    /// The person waits no longer for the computers to stop: the app quits, and what still runs goes on.
+    private func keepRunningInstead() {
+        cleanupQuitWork()
+        _ = termination.enterQuittingApp()
+        finishQuittingAppOnly()
+    }
+
+    /// The person stays after a stop that failed: on the connections the app has, or on new ones if it has none left.
+    private func stayOpen() {
+        var failure: RavineError?
+        do throws(RavineError) { try fleet.reopenBridge() } catch { failure = error }
+        cancelQuitOnce()
+        if let failure { quitSurface.saysNotConnected(failure.userMessage) }
+    }
+
+    private func showQuitProgressPanel(
+        _ model: QuitProgressModel, _ cancel: @escaping @MainActor () -> Void, _ keepRunning: @escaping @MainActor () -> Void
+    ) {
         dismissQuitProgressPanel()
-        let view = QuitStopPane(
-            model,
-            onCancel: { [weak self] in
-                guard let self else { return }
-                self.cleanupQuitWork()
-                try? self.fleet.reopenBridge()
-                self.cancelQuitOnce()
-            },
-            onKeepRunning: { [weak self] in
-                guard let self else { return }
-                self.cleanupQuitWork()
-                _ = self.termination.enterQuittingApp()
-                self.finishQuittingAppOnly()
-            }
-        )
+        let view = QuitStopPane(model, onCancel: cancel, onKeepRunning: keepRunning)
         let panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: view.fittingSize),
             styleMask: [.titled, .fullSizeContentView],

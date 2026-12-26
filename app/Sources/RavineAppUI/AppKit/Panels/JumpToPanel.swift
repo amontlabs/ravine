@@ -231,7 +231,7 @@ final class JumpToPanel: PanelPane {
         }
         add("panel-new", "New computer", .actions, shortcut: "⌘N", closes: false) { shell.open(.newComputer) }
         if !bridge.connectionState(on: host).isLive {
-            add("reconnect", "Reconnect now", .actions, shortcut: "⌘R") { try? bridge.reconnect(host) }
+            add("reconnect", "Reconnect now", .actions, shortcut: "⌘R") { fleet.reconnect(host) }
         }
         return out
     }
@@ -319,7 +319,7 @@ final class JumpToPanel: PanelPane {
         chosen.confirming = nil
         guard asking.holds(in: model.bridge, on: model.host) else { return }
         model.shell.close(.jumpTo)
-        asking.send(in: model.bridge, on: model.host)
+        asking.send(in: model.bridge, on: model.host, window: model.window)
     }
 
     /// Whether a confirmation was open: it closes first, and the keyboard goes back to the field.

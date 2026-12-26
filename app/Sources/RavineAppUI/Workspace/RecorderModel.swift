@@ -159,7 +159,8 @@ struct RecorderKey: Hashable, Sendable {
     let shown: Int
     /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line read again with other content at the same number counts as a change without the main actor reading every line.
     let versions: [UInt64]
-    /// Changes whenever older lines or search matches arrive from disk.
+    /// Changes with what the page of lines the filter leaves holds, which older lines and search matches from
+    /// the disk are part of.
     let extraVersion: UInt64
     /// The engine's history the lines are of: another gives other lines the same numbers. A connection
     /// that drops and comes back changes none of them.

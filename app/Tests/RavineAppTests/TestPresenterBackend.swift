@@ -562,11 +562,16 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
         var sinceCheckpointError: RavineError?
         var grainGaps: [Int64] = []
         var grainGapsError: RavineError?
+        /// Nil for one worked out from `rows`.
         var feedMeta: PresenterFeedMeta?
+        /// Moves on each time `rows` or `receiptPages` hold something else, as the log version of a record does.
+        fileprivate(set) var logVersion: UInt64 = 1
         var grainColumns: [PresenterGrainColumn]?
         var stratum: (counts: PresenterStratumCounts, particles: [PresenterParticle])?
         var receiptApertures: [ReceiptScopeKey: (counts: PresenterStratumCounts, slots: [PresenterReceiptSlot])] = [:]
     }
+
+    struct RecordRead: Equatable { let computer: UInt64, count: UInt64 }
 
     struct HostData: Sendable {
         var index: UInt32
@@ -609,6 +614,7 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
     // Observations
     private var recordedActionsStorage: [RecordedAction] = []
     private var shownViewsStorage: [JSONValue] = []
+    private var recordReadsStorage: [RecordRead] = []
     private var verifiedRecordsStorage: [(host: UInt32, computer: UInt64)] = []
     private var closeCallsStorage: [(quitMode: PresenterQuitMode, timeoutMs: UInt32)] = []
 
@@ -633,6 +639,8 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
 
     var isClosed: Bool { lock.withLock { closed } }
     var recordedActions: [RecordedAction] { lock.withLock { recordedActionsStorage } }
+    /// Every page of a record read, with how many lines were asked for: none for one read for what is said of it alone.
+    var recordReads: [RecordRead] { lock.withLock { recordReadsStorage } }
     var shownViews: [JSONValue] { lock.withLock { shownViewsStorage } }
     var lastShownView: JSONValue? { lock.withLock { shownViewsStorage.last } }
     var verifiedRecords: [(host: UInt32, computer: UInt64)] { lock.withLock { verifiedRecordsStorage } }
@@ -669,7 +677,9 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
     func modifyRecord(host: UInt32 = 0, computer: UInt64, _ body: (inout RecordData) -> Void) {
         modifyHost(host) { h in
             var record = h.records[computer] ?? RecordData()
+            let before = record
             body(&record)
+            if record.rows != before.rows || record.receiptPages != before.receiptPages { record.logVersion += 1 }
             h.records[computer] = record
         }
     }
@@ -1045,7 +1055,7 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
             }
             if let meta = record.feedMeta { return meta }
             return PresenterFeedMeta(
-                logVersion: 1, grainVersion: 1,
+                logVersion: record.logVersion, grainVersion: 1,
                 lastSeq: record.rows.compactMap { $0["seq"]?.uint64Value }.max(),
                 lines: record.rows.count, mayLackLines: record.mayLackLines)
         }
@@ -1119,6 +1129,7 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
                 let computer = data?["computer"]?.uint64Value ?? 0
                 let from = data?["from"]?.uint64Value ?? 0
                 let to = data?["to"]?.uint64Value ?? 0
+                recordReadsStorage.append(RecordRead(computer: computer, count: data?["count"]?.uint64Value ?? 0))
                 if to == 0, from != 0 { throw .failed(.unknownReceipt, message: "unknown_receipt") }
                 guard let record = h.records[computer] else {
                     throw .failed(.unknownComputer, message: "unknown_computer")

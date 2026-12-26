@@ -770,6 +770,28 @@ private final class DocksSim: @unchecked Sendable {
         await f.close()
     }
 
+    /// A host pointed at past the cap opens the list once: "Show fewer" closes it though that host is still the
+    /// one pointed at, and another one opens it again.
+    @Test func aHostPointedAtOpensTheSeenHostsOnce() async throws {
+        let f = try DockFixture(), shell = ShellState()
+        let c = f.sim.addComputer("dev-box", mode: .limited, state: .running)
+        shell.highlightBoundaryHost("h14.example", for: c)
+        let s = f.boundary(c, shell: shell)
+        defer { s.close() }
+        // The hosts are read after the dock opened.
+        f.h.backend.stageHostLists(PresenterTestWire.hostLists(seen: (1...15).map { String(format: "h%02d.example", $0) }), computer: c)
+        f.sync()
+        try await s.shows("the host pointed at") { s.reads("h14.example") && s.button("Show fewer") != nil }
+
+        try s.press("Show fewer")
+        f.sync()
+        try await s.shows("the first ten") { !s.reads("h14.example") && s.button("5 more") != nil }
+
+        shell.highlightBoundaryHost("h12.example", for: c)
+        try await s.shows("the other host pointed at") { s.reads("h12.example") && s.button("Show fewer") != nil }
+        await f.close()
+    }
+
     @Test func theModeAskedIsAGhostUntilItIsInForce() async throws {
         let f = try DockFixture()
         let c = f.sim.addComputer("dev-box", mode: .closed)

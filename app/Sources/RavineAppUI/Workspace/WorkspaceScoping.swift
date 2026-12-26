@@ -8,8 +8,8 @@ enum WorkspaceMetrics {
     static let recordLimitText = "the newest 10,000 lines, up to 64 MiB, with older reports left out before facts"
 }
 
-/// Memoizes one shared `WorkspaceSpan` per `(computerId, host, scope, versions, receiptShown)` so
-/// `WorkspaceView`, `WorkspaceLensCountCache`, and the active lens share a single read from `PresenterBridge`.
+/// Memoizes one shared `WorkspaceSpan` for as long as what it is worked out from stays the same, so
+/// `WorkspaceView`, `WorkspaceLensCountCache`, and the active lens share it.
 @MainActor
 final class WorkspaceSpanCache {
     struct Key: Equatable {
@@ -18,9 +18,19 @@ final class WorkspaceSpanCache {
         let scope: ComputerScope
         let history: String?
         let isConnected: Bool
-        let recordVersion: UInt64
+        /// The lines of the span, and those of the whole record where a receipt is not cut from it.
+        let page: Page, whole: Page?
+        /// Why the record of the computer could not be read, which its host says apart from the record.
+        let recordCode: Int32?
+        /// Moves on with the gaps counted.
+        let grainVersion: UInt64?
         let auxVersion: UInt64
         let receiptShown: Bool
+    }
+
+    /// What was read of a page: which content it has, or why there is none.
+    enum Page: Equatable {
+        case read(UInt64), failed(RavineError)
     }
 
     private let cache = LastValueCache<Key, WorkspaceSpan>()
@@ -34,13 +44,23 @@ final class WorkspaceSpanCache {
     ) -> Key {
         let target = host ?? bridge.shownHost ?? .local
         let history = (target == bridge.shownHost ? bridge.projection?.history : nil) ?? bridge.host(target)?.history
+        func page(_ scope: ComputerScope) -> (Page, PresenterRecordPage?) {
+            do throws(RavineError) {
+                let read = try bridge.recordPage(WorkspaceScoping.wholeWindow(of: computerId, scope: scope), on: target)
+                return (.read(read.generation), read.page)
+            } catch { return (.failed(error), nil) }
+        }
+        let (lines, said) = page(scope)
         return Key(
             computerId: computerId,
             host: target,
             scope: scope,
             history: history,
             isConnected: bridge.connectionState(on: target).isLive,
-            recordVersion: bridge.recordVersion,
+            page: lines,
+            whole: scope.isLive || said?.receiptStatus == .cut ? nil : page(.live).0,
+            recordCode: bridge.host(target)?.computers?.first { $0.id == computerId }?.recordCode,
+            grainVersion: try? bridge.feedMeta(computer: computerId, on: target).grainVersion,
             auxVersion: bridge.auxVersion,
             receiptShown: receiptShown)
     }
@@ -63,15 +83,13 @@ final class WorkspaceSpanCache {
 @MainActor
 final class WorkspaceLensCountCache {
     private struct Key: Equatable {
-        let computerId: UInt64
         let host: HostID
-        let window: WorkspaceWindow
-        let recordVersion: UInt64
-        let auxVersion: UInt64
+        let lines: SpanLinesKey
         let unreadableCount: Int
         let includeReports: Bool
         let diffRowCount: Int?
-        let compared: ReceiptSpan?
+        /// The receipt whose files are counted from its lines.
+        let compared: WorkspaceSpanCache.Key?
     }
 
     private var cachedKey: Key?
@@ -97,15 +115,14 @@ final class WorkspaceLensCountCache {
         }
         let compared = scope.isLive && diffRowCount == nil ? pair.map { ReceiptSpan(from: $0.from, to: $0.to) } : nil
         let key = Key(
-            computerId: computerId,
             host: target,
-            window: span.window,
-            recordVersion: bridge.recordVersion,
-            auxVersion: bridge.auxVersion,
+            lines: SpanLinesKey(bridge: bridge, computerId: computerId, span: span, on: target),
             unreadableCount: span.unreadable.count,
             includeReports: includeReports,
             diffRowCount: diffRowCount,
-            compared: compared)
+            compared: compared.map {
+                WorkspaceSpanCache.makeKey(bridge: bridge, computerId: computerId, scope: .receipt($0), on: target, receiptShown: false)
+            })
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
@@ -345,7 +362,13 @@ enum WorkspaceScoping {
         return lines.filter(window.contains)
     }
 
-    /// Reads the span of `computer` under `scope` directly from `PresenterBridge.recordRows`.
+    /// Every line held of `computer`, or of a receipt of it.
+    static func wholeWindow(of computer: UInt64, scope: ComputerScope = .live, filter: PresenterRecordFilter = .init()) -> PresenterRecordWindow {
+        let receipt: PresenterView.Scope? = if case .receipt(let span) = scope { PresenterView.Scope(span) } else { nil }
+        return PresenterRecordWindow(computer: computer, scope: receipt, filter: filter, count: WorkspaceMetrics.maxSpanRows)
+    }
+
+    /// Reads the span of `computer` under `scope` from the pages of `PresenterBridge.recordPage`.
     static func span(
         bridge: PresenterBridge,
         computer: UInt64,
@@ -355,18 +378,10 @@ enum WorkspaceScoping {
     ) -> WorkspaceSpan {
         let target = host ?? bridge.shownHost ?? .local
         let isConnected = bridge.connectionState(on: target).isLive
-        let scopeWire: PresenterView.Scope? = if case .receipt(let s) = scope { PresenterView.Scope(s) } else { nil }
 
         let pageResult: Result<PresenterRecordPage, RavineError>
         do throws(RavineError) {
-            pageResult = .success(try bridge.recordRows(
-                PresenterRecordWindow(
-                    computer: computer,
-                    scope: scopeWire,
-                    filter: PresenterRecordFilter(),
-                    first: 0,
-                    count: WorkspaceMetrics.maxSpanRows),
-                on: target))
+            pageResult = .success(try bridge.recordPage(wholeWindow(of: computer, scope: scope), on: target).page)
         } catch {
             pageResult = .failure(error)
         }
@@ -472,14 +487,7 @@ enum WorkspaceScoping {
                     computers: [computer] + ancestors,
                     on: target)
                 if window.isResolved,
-                   let wholePage = try? bridge.recordRows(
-                       PresenterRecordWindow(
-                           computer: computer,
-                           scope: nil,
-                           filter: PresenterRecordFilter(),
-                           first: 0,
-                           count: WorkspaceMetrics.maxSpanRows),
-                       on: target)
+                   let wholePage = try? bridge.recordPage(wholeWindow(of: computer), on: target).page
                 {
                     let decoded = decodeRows(wholePage.rows, defaultComputer: computer)
                     let sliced = slice(decoded.lines, window: window)

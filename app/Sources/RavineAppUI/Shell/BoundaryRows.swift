@@ -199,28 +199,20 @@ extension PresenterBridge {
         steps.lazy.compactMap { self.lastProblem($0.key, on: host) }.first
     }
 
-    /// Sends `action` held to `history` (returning `.notStarted` without sending when `history`
-    /// no longer matches the host's current history, and pushing a warning toast into `window`).
+    /// Sends `action` held to `history`, the one it was offered in. Why nothing was sent is said in `window`.
     @discardableResult
     func send(_ action: UserAction, on host: HostID? = nil, window: WindowState? = nil, history: String?) -> Submission {
         let target = host ?? shownHost ?? .local
-        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
-        if let history, let currentHistory, history != currentHistory {
+        guard isNow(history, on: target, for: [action]) else {
             action.discard()
-            window?.pushToast(.warning, UserText.otherHistory)
-            return .notStarted(.otherHistory)
+            return .notStarted(noted(.otherHistory, on: target, in: window))
         }
         do throws(RavineError) {
             let result = try act(action, on: host, history: history)
-            noteNotStarted(result, window: window)
+            if case .notStarted(let why) = result { noted(why, on: target, in: window) }
             return result
         } catch {
-            if error.code == .historyChanged {
-                window?.pushToast(.warning, UserText.otherHistory)
-                return .notStarted(.otherHistory)
-            }
-            window?.pushToast(.error, target.placed(error.userMessage))
-            return .notStarted(.notConnected)
+            return .notStarted(noted(.refused(error), on: target, in: window))
         }
     }
 
@@ -228,23 +220,16 @@ extension PresenterBridge {
     @discardableResult
     func send(inOrder steps: [UserAction], on host: HostID? = nil, window: WindowState? = nil, history: String?) -> SequenceSubmission {
         let target = host ?? shownHost ?? .local
-        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
-        if let history, let currentHistory, history != currentHistory {
+        guard isNow(history, on: target, for: steps) else {
             for step in steps { step.discard() }
-            window?.pushToast(.warning, UserText.otherHistory)
-            return .notStarted(.otherHistory)
+            return .notStarted(noted(.otherHistory, on: target, in: window))
         }
         do throws(RavineError) {
             let result = try act(inOrder: steps, on: host, history: history)
-            noteNotStarted(result, window: window)
+            if case .notStarted(let why) = result { noted(why, on: target, in: window) }
             return result
         } catch {
-            if error.code == .historyChanged {
-                window?.pushToast(.warning, UserText.otherHistory)
-                return .notStarted(.otherHistory)
-            }
-            window?.pushToast(.error, target.placed(error.userMessage))
-            return .notStarted(.notConnected)
+            return .notStarted(noted(.refused(error), on: target, in: window))
         }
     }
 
@@ -256,10 +241,8 @@ extension PresenterBridge {
         on host: HostID? = nil, window: WindowState? = nil, history: String?
     ) -> SequenceSubmission {
         let target = host ?? shownHost ?? .local
-        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
-        if let history, let currentHistory, history != currentHistory {
-            window?.pushToast(.warning, UserText.otherHistory)
-            return .notStarted(.otherHistory)
+        guard isNow(history, on: target, for: [.attachSecret(secret: secret, computer: computer, envVar: envVar)]) else {
+            return .notStarted(noted(.otherHistory, on: target, in: window))
         }
         if target == shownHost, let projection,
            let refusal = AttachNeeds.refusal(secret: secret, computer: computer, envVar: envVar, in: projection)
@@ -270,34 +253,42 @@ extension PresenterBridge {
             let result = try attach(
                 secret: secret, computer: computer, envVar: envVar, allow: allow, read: read,
                 on: host, history: history)
-            noteNotStarted(result, window: window)
+            if case .notStarted(let why) = result { noted(why, on: target, in: window) }
             return result
         } catch {
-            if error.code == .historyChanged {
-                window?.pushToast(.warning, UserText.otherHistory)
-                return .notStarted(.otherHistory)
+            return .notStarted(noted(.refused(error), on: target, in: window))
+        }
+    }
+
+    /// Asks for what is no action, as a check of a record. Why it was not taken is said in `window`.
+    func ask(on host: HostID, window: WindowState, _ ask: () throws(RavineError) -> Void) {
+        do throws(RavineError) { try ask() } catch {
+            switch error.code {
+            case .historyChanged: noted(.otherHistory, on: host, in: window)
+            case .engineUnreachable, .handleClosed: noted(.notConnected, on: host, in: window)
+            default: noted(.refused(error), on: host, in: window)
             }
-            window?.pushToast(.error, target.placed(error.userMessage))
-            return .notStarted(.notConnected)
         }
     }
 
-    private func noteNotStarted(_ result: Submission, window: WindowState?) {
-        guard case .notStarted(let why) = result else { return }
-        switch why {
-        case .otherHistory: window?.pushToast(.warning, UserText.otherHistory)
-        case .notConnected: window?.pushToast(.warning, UserText.notConnectedForAction)
-        case .alreadyUnderWay, .secretValueInUse, .attachRefused: break
-        }
+    /// Whether `actions`, offered in `history`, name now what they named then. One offered with no state shown
+    /// can name nothing by its number.
+    private func isNow(_ history: String?, on host: HostID, for actions: [UserAction]) -> Bool {
+        guard let current = projection(of: host)?.history ?? self.host(host)?.history else { return true }
+        guard let history else { return !actions.contains(where: \.namesByNumber) }
+        return history == current
     }
 
-    private func noteNotStarted(_ result: SequenceSubmission, window: WindowState?) {
-        guard case .notStarted(let why) = result else { return }
+    /// Says in `window` why nothing was sent. What the control or form pressed says itself is not said again.
+    @discardableResult
+    private func noted(_ why: NotStarted, on host: HostID, in window: WindowState?) -> NotStarted {
         switch why {
         case .otherHistory: window?.pushToast(.warning, UserText.otherHistory)
         case .notConnected: window?.pushToast(.warning, UserText.notConnectedForAction)
+        case .refused(let error): window?.pushToast(.error, host.placed(error.userMessage))
         case .alreadyUnderWay, .secretValueInUse, .attachRefused: break
         }
+        return why
     }
 }
 
