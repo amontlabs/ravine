@@ -97,16 +97,20 @@ pub fn scrubFolder(block: *ext4.Block, index: bool, tokens: []const []const u8, 
     if (any.tok == null and any.pem == null) return false;
     if (index) if (meta_csum.indexOf(block)) |x| {
         try refuseOver(block, x.used, tokens);
-        var changed = erase(block[x.used..x.end], tokens);
+        var whole = block.*;
         if (x.end + 8 <= block_size) {
-            try refuseCross(block, x.used, x.end, tokens);
             try refuseOver(block[x.end..], 8, tokens);
-            if (erase(block[x.end + 8 ..], tokens)) changed = true;
-        } else {
-            try refuseCross(block, x.used, x.end, tokens);
-            if (erase(block[x.end..], tokens)) changed = true;
+            const f1 = files.scrubWindow(&whole, x.used, x.end, tokens, &.{});
+            const f2 = files.scrubWindow(&whole, x.end + 8, block_size, tokens, &.{});
+            if (!std.mem.eql(u8, whole[0..x.used], block[0..x.used])) return error.Overwritten;
+            if (!std.mem.eql(u8, whole[x.end..][0..8], block[x.end..][0..8])) return error.Overwritten;
+            block.* = whole;
+            return f1.changed or f2.changed;
         }
-        return changed;
+        const f1 = files.scrubWindow(&whole, x.used, block_size, tokens, &.{});
+        if (!std.mem.eql(u8, whole[0..x.used], block[0..x.used])) return error.Overwritten;
+        block.* = whole;
+        return f1.changed;
     };
     var changed = false;
     var at: usize = 0;

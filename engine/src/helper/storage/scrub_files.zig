@@ -852,6 +852,7 @@ pub const Fs = struct {
                     if (data_from <= at) data_from = try self.s.nextData(self.h, at) orelse std.math.maxInt(u64);
                     if (data_from >= at + block_size) {
                         try dead.flush(self, tokens, true);
+                        dead.clearPrev();
                         continue;
                     }
                 }
@@ -880,6 +881,7 @@ pub const Fs = struct {
                 }
             }
             try dead.flush(self, tokens, true);
+            dead.clearPrev();
         }
         try groups.scrubAside(self, stream, tokens, clean);
     }
@@ -914,28 +916,35 @@ pub const Fs = struct {
     fn keepPrimarySuper(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
         var block: Block = undefined;
         try self.reader.get(b, &block);
-        var changed = names.erase(block[0..1024], tokens);
-        try names.refuseCross(&block, 0, 1024, tokens);
-        try names.refuseOver(block[1024..], 1024, tokens);
-        if (names.erase(block[2048..], tokens)) changed = true;
-        if (changed) try self.s.pwrite(self.h, &block, b * block_size);
+        const any = scanFirst(&block, 0, block_size, tokens);
+        if (any.tok != null or any.pem != null) {
+            try names.refuseOver(block[1024..], 1024, tokens);
+            var whole = block;
+            const f1 = scrubWindow(&whole, 0, 1024, tokens, &.{});
+            const f2 = scrubWindow(&whole, 2048, block_size, tokens, &.{});
+            if (!std.mem.eql(u8, whole[1024..2048], block[1024..2048])) return error.Overwritten;
+            if (f1.changed or f2.changed) try self.s.pwrite(self.h, &whole, b * block_size);
+        }
         self.kept.set(@intCast(b));
     }
 
     fn keepJournalSuper(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
-        var block: Block = undefined;
-        try self.reader.get(b, &block);
-        try names.refuseOver(&block, 1024, tokens);
-        if (names.erase(block[1024..], tokens)) try self.s.pwrite(self.h, &block, b * block_size);
-        self.kept.set(@intCast(b));
+        try self.keepBitmap(b, 1024, tokens);
     }
 
     fn keepBitmap(self: *Fs, b: u64, active_bytes: usize, tokens: []const []const u8) Error!void {
         var block: Block = undefined;
         try self.reader.get(b, &block);
-        try names.refuseOver(&block, active_bytes, tokens);
-        if (active_bytes < block_size and names.erase(block[active_bytes..], tokens)) {
-            try self.s.pwrite(self.h, &block, b * block_size);
+        const any = scanFirst(&block, 0, block_size, tokens);
+        if (any.tok != null or any.pem != null) {
+            try names.refuseOver(&block, active_bytes, tokens);
+            if (active_bytes < block_size) {
+                var whole = block;
+                if (scrubWindow(&whole, active_bytes, block_size, tokens, &.{}).changed) {
+                    if (!std.mem.eql(u8, whole[0..active_bytes], block[0..active_bytes])) return error.Overwritten;
+                    try self.s.pwrite(self.h, &whole, b * block_size);
+                }
+            }
         }
         self.kept.set(@intCast(b));
     }
@@ -1011,9 +1020,10 @@ pub const Fs = struct {
         while (i < per) {
             var end = i + 1;
             if (live.isSet(i)) {
-                try dead.flush(self, tokens, true);
                 const ino = first + @as(u32, @intCast(i));
                 self.where.ino = ino;
+                try dead.checkCross(raw[i * size ..][0..size], tokens);
+                try dead.flush(self, tokens, true);
                 const res = try self.scrubInode(raw[i * size ..][0..size], holds, tokens);
                 if (res.changed) {
                     var disk_blk: Block = undefined;
@@ -1027,10 +1037,17 @@ pub const Fs = struct {
                 }
                 if (res.slack_from) |extra| {
                     try dead.append(self, gi, itable, @as(u64, k) * block_size + i * size + extra, raw[i * size + extra .. (i + 1) * size], tokens);
+                    dead.setPrev(raw[i * size ..][0..size], true);
+                } else {
+                    dead.setPrev(raw[i * size ..][0..size], false);
                 }
             } else {
                 while (end < per and !live.isSet(end)) end += 1;
+                if (!dead.prev_joined_dead) {
+                    try dead.checkCross(raw[i * size .. end * size], tokens);
+                }
                 try dead.append(self, gi, itable, @as(u64, k) * block_size + i * size, raw[i * size .. end * size], tokens);
+                dead.setPrev(raw[i * size .. end * size], true);
             }
             i = end;
         }
@@ -1264,6 +1281,9 @@ const DeadInodes = struct {
     gi: usize,
     itable: u64,
     base: u64,
+    prev_tail: [pem.marker_max]u8,
+    prev_len: usize,
+    prev_joined_dead: bool,
 
     fn reset(d: *DeadInodes) void {
         d.n = 0;
@@ -1271,6 +1291,31 @@ const DeadInodes = struct {
         d.gi = 0;
         d.itable = 0;
         d.base = 0;
+        d.prev_len = 0;
+        d.prev_joined_dead = false;
+    }
+
+    fn clearPrev(d: *DeadInodes) void {
+        d.prev_len = 0;
+        d.prev_joined_dead = false;
+    }
+
+    fn setPrev(d: *DeadInodes, slice: []const u8, joined_dead: bool) void {
+        const take = @min(slice.len, d.prev_tail.len);
+        @memcpy(d.prev_tail[0..take], slice[slice.len - take ..]);
+        d.prev_len = take;
+        d.prev_joined_dead = joined_dead;
+    }
+
+    fn checkCross(d: *const DeadInodes, next: []const u8, tokens: []const []const u8) error{LoginInFields}!void {
+        if (d.prev_len == 0 or next.len == 0) return;
+        const head = @min(next.len, token_forms.token_span_max);
+        var seam: [pem.marker_max + token_forms.token_span_max]u8 = undefined;
+        @memcpy(seam[0..d.prev_len], d.prev_tail[0..d.prev_len]);
+        @memcpy(seam[d.prev_len..][0..head], next[0..head]);
+        names.refuseCross(seam[0 .. d.prev_len + head], 0, d.prev_len, tokens) catch |err| switch (err) {
+            error.Overwritten => return error.LoginInFields,
+        };
     }
 
     fn append(d: *DeadInodes, fs: *Fs, gi: usize, itable: u64, off: u64, slice: []const u8, tokens: []const []const u8) Error!void {

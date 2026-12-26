@@ -614,3 +614,71 @@ test "MEDIUM-1: refuseOver rejects headerless END PRIVATE KEY and long prefixes,
         try image.expectSealed(out);
     }
 }
+
+test "HIGH-A: token or PEM straddling into dx_tail or primary superblock 1024..2048 refuses with error.Overwritten" {
+    // Case 1: token starting in x.used..x.end (unused HTree entries) and straddling into 8-byte dx_tail.
+    // Previously `erase(x.used..x.end)` starred `76..88` before `refuseCross` ran, leaving `88..92` unrefused!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        image.writeInodeExtents(d, 13, 0x41ED, 2 * block_size, 2, &.{ .{ 40, 1 }, .{ 42, 1 } }, 1);
+        image.setBlockUsed(d, 42, true);
+        const inode = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
+        const node = blockOf(d, 42);
+        @memset(node, 0);
+        std.mem.writeInt(u16, node[4..6], block_size, .little);
+        std.mem.writeInt(u16, node[8..10], 10, .little); // limit = 10 -> x.end = 88, dx_tail = 88..96
+        std.mem.writeInt(u16, node[10..12], 2, .little); // count = 2 -> x.used = 24
+        std.mem.writeInt(u32, node[12..16], 1, .little);
+        // Straddle x.end = 88: "ghp_01234567" in 76..88 (unused entries) and "89ab" in 88..92 (dx_tail.dt_reserved)!
+        @memcpy(node[76..92], "ghp_0123456789ab");
+        image.sealAll(d);
+        try expectRefused(error.Overwritten, d);
+    }
+    // Case 2: PEM base64 lines inside primary superblock (1024..2048) with -----END PRIVATE KEY----- in 2048..4096 padding.
+    {
+        const d = try gpa.alloc(u8, 64 * block_size);
+        defer gpa.free(d);
+        try image.format(d, false);
+        try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "app");
+        try image.makeFile(d, 14, 41, 40, "keep.txt", "kept");
+        const b0 = blockOf(d, 0);
+        const body = "\n" ++
+            "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5QUJDREVGR0hJSktM";
+        // Place two 64-byte base64 lines ending right at byte 2048 (strictly inside 1024..2048),
+        // followed by "\n-----END RSA PRIVATE KEY-----\n" starting at byte 2048 (in 2048..4096 padding).
+        @memcpy(b0[2048 - body.len .. 2048], body);
+        const end_line = "\n-----END RSA PRIVATE KEY-----\n";
+        @memcpy(b0[2048..][0..end_line.len], end_line);
+        try expectRefused(error.Overwritten, d);
+    }
+}
+
+test "MEDIUM-A: token straddling dead->live or live(no-slack)->dead inode boundary refuses with error.LoginInFields" {
+    // Case 1: dead inode 15 -> live inode 16 straddling byte 256 boundary.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        // Make inode 16 a live directory with mode 0x4141 ("AA", valid S_IFDIR | 0o501), uid "BC", size "DEFG" (valid).
+        image.writeInode(d, 16, 0x4141, 0x47464544, 1, 0, 0, 1);
+        std.mem.writeInt(u16, image.inodeBytes(d, 16)[2..4], 0x4342, .little); // uid = "BC"
+        image.setInodeUsed(d, 16, true);
+        // Dead inode 15 ends with "ghp_0123" (8 bytes, < 12) right before inode 16's "AABCDEFG" (total 16 bytes >= 12!).
+        @memcpy(image.inodeBytes(d, 15)[image.inode_size - 8 ..], "ghp_0123");
+        image.sealAll(d);
+        try expectRefused(error.LoginInFields, d);
+    }
+    // Case 2: live inode 14 with in-inode xattrs (slack_from == null) -> dead inode 15 straddling byte 256 boundary.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        // Add a valid in-inode xattr to live inode 14 whose value sits at the very end of inode 14 and ends with "gh".
+        addAttribute(image.inodeBytes(d, 14)[160..], 4, 4, "a", "xxgh", .none);
+        // Dead inode 15 starts with "p_0123456789abcdefghij" right at offset 0.
+        @memcpy(image.inodeBytes(d, 15)[0..22], "p_0123456789abcdefghij");
+        image.sealAll(d);
+        try expectRefused(error.LoginInFields, d);
+    }
+}

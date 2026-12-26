@@ -1215,36 +1215,50 @@ chmod 644 /etc/profile.d/ravine.sh
 # Ubuntu's bash reads ~/.bashrc (not BASH_ENV) for non-interactive remote SSH commands, and
 # Debian's default ~/.bashrc returns early when non-interactive. Prepend /etc/profile.d/ravine.sh
 # before that guard so `ssh <computer> '<cmd>'` sees live attached secret placeholders too.
-rc_stage=$(mktemp -d)
-chmod 700 "$rc_stage"
 for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
-  rc_dir=$(dirname "$rc")
-  if [ ! -L "$rc_dir" ] && [ ! -L "$rc" ] && [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
-    rc_tmp="${rc_stage}/bashrc"
-    {
-      printf '[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n'
-      cat "$rc"
-    } > "$rc_tmp"
-    python3 -c '
-import os, stat, sys
-src, dst = sys.argv[1], sys.argv[2]
-with open(src, "rb") as f:
-    data = f.read()
-fd = os.open(dst, os.O_WRONLY | os.O_NOFOLLOW)
+  python3 -c '
+import errno, os, stat, sys
+dst = sys.argv[1]
+parent = os.path.dirname(dst)
+base = os.path.basename(dst)
+try:
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError as e:
+    if e.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+        sys.exit(0)
+    raise
+try:
+    try:
+        fd = os.open(base, os.O_RDWR | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            sys.exit(0)
+        raise
+finally:
+    os.close(dir_fd)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise RuntimeError("refusing unsafe rc target: " + dst)
+        sys.exit(0)
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if b"/etc/profile.d/ravine.sh" in data:
+        sys.exit(0)
+    out = b"[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n" + data
+    os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
-    view = memoryview(data)
+    view = memoryview(out)
     while view:
         view = view[os.write(fd, view):]
 finally:
     os.close(fd)
-' "$rc_tmp" "$rc"
-  fi
+' "$rc"
 done
-rm -rf "$rc_stage"
 
 systemctl daemon-reload
 systemctl enable ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service > /dev/null 2>&1

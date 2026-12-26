@@ -1941,3 +1941,162 @@ test "CRITICAL-2b: token in WAL 24-byte frame header or straddling uncommitted t
         try testing.expect(std.mem.indexOf(u8, wal.out.items, "ghp_01234567") == null);
     }
 }
+
+test "CRITICAL-A: SQLite freeblock 4B headers, overflow next-ptr, trailing row bytes, multi-column PEM after huge TEXT, and usable straddles are scrubbed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tok = "ghp_0123456789abcdefghijABCDEFGHIJ012345"; // 40 bytes
+
+    // Case 1: 10 contiguous 4-byte freeblock headers on a B-tree leaf page spelling a token.
+    // Freeblock chain in leaf page 3: offsets 500, 504, ..., 536 -> next ptrs (0x01f8..0x0218) are non-ASCII,
+    // OR place 4-byte freeblock at offset 0x6768? Wait: on a 4096-byte page, offsets 100..4092 have u16 big-endian
+    // bytes [0x01..0x0f, ...], while `size` (bytes 2..4 of each freeblock) is ANY u16!
+    // Even simpler: a 4-byte freeblock header at offset 0x0400 (1024) with next=0, size="gh" (0x6768) followed
+    // immediately at offset 1028 (gap bytes!) by "p_0123456789abcdefghijABCDEFGHIJ012345"!
+    // Previously `gaps` skipped 1024..1028 ("gh") and only scanned 1028.. ("p_0123...") -> missed!
+    {
+        const row = try record(a, &.{ .nothing, .{ .text = "benign" } });
+        const db = try (try Db.make(a, .{}, &.{row}, "")).bytes();
+        const leaf = db[2 * 4096 ..][0..4096]; // page 3
+        const fb: usize = 512;
+        put16(leaf, 1, fb); // first freeblock = 512
+        put16(leaf, fb, 0); // next = 0
+        @memcpy(leaf[fb + 2 ..][0..2], tok[0..2]); // size field = "gh" (0x6768)
+        @memcpy(leaf[fb + 4 ..][0 .. tok.len - 2], tok[2..]); // right after 4B freeblock header!
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+
+    // Case 2: trailing undeclared row bytes straddling from the last declared TEXT column ("gh")
+    // into trailing `cell.size - body_end` ("p_0123456789...").
+    {
+        const base_row = try record(a, &.{.{ .text = tok[0..2] }});
+        const row_with_trail = try join(a, &.{ base_row, tok[2..] });
+        const db = try (try Db.make(a, .{}, &.{row_with_trail}, "")).bytes();
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+
+    // Case 3: multi-column PEM key AFTER a huge (> 2 * Text.look = 42 KiB) TEXT column,
+    // split across BEGIN / base64 / END columns so no single column triggers pem.erase on its own.
+    {
+        const huge = try a.alloc(u8, 42 * 1024);
+        @memset(huge, 'a');
+        const row = try record(a, &.{
+            .{ .text = huge },
+            .{ .text = "-----BEGIN RSA PRIVATE KEY-----\n" },
+            .{ .text = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" },
+            .{ .text = "-----END RSA PRIVATE KEY-----\n" },
+        });
+        const db = try (try Db.make(a, .{}, &.{row}, "")).bytes();
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "TUlJRXBRSUJBQUtD") == null);
+    }
+
+    // Case 4: overflow page 4-byte `next` pointer (`0x00000067` = page 103 = 'g') straddling into
+    // byte 4 of the overflow page ("hp_0123456789...")!
+    {
+        // Build a 110-page DB with a long row overflowing onto page 103's predecessor whose `next` = 103 ('g').
+        const payload = try a.alloc(u8, 9000);
+        @memset(payload, 'x');
+        // After local (489) + first overflow page (4092), second overflow starts at payload offset 4581.
+        // Put "hp_0123456789..." right at the start of the first overflow page (byte 4 of that page)!
+        // First overflow page starts at row offset `local = db.local(row.len)` -> inside `payload` at `local - header_len`.
+        const row = try record(a, &.{.{ .text = payload }});
+        const db_helper: Db = .{ .a = a, .shape = .{}, .usable = 4096 };
+        const local = db_helper.local(row.len);
+        @memcpy(row[local..][0 .. tok.len - 1], tok[1..]); // "hp_0123456789..." right at byte 4 of overflow page 1!
+        var made = try Db.make(a, .{}, &.{row}, "");
+        // Grow past page 103 ('g' = 0x67) so page 103 is a fresh valid page in the DB.
+        while (made.pages.items.len < 105) try made.grow();
+        const db = try made.bytes();
+        put32(db, 28, @intCast(made.pages.items.len));
+        put32(db, 92, get32(db, 24));
+        // Find overflow page 1 from leaf page 3's single cell, and rewrite its `next` pointer to 103 ('g').
+        const leaf = db[2 * 4096 ..][0..4096];
+        const cell_at: usize = get16(leaf, 8);
+        var p = cell_at;
+        _ = try readVarint(leaf, &p); // size
+        _ = try readVarint(leaf, &p); // rowid
+        const ov1 = get32(leaf, p + local);
+        const ov1_bytes = db[(ov1 - 1) * 4096 ..][0..4096];
+        // Redirect ov1's `next` to page 103 ('g' = 0x67) and copy ov2's contents there so DB stays valid.
+        const old_ov2 = get32(ov1_bytes, 0);
+        const target: u32 = 103;
+        try testing.expect(ov1 != target);
+        if (old_ov2 != target) {
+            @memcpy(db[(target - 1) * 4096 ..][0..4096], db[(old_ov2 - 1) * 4096 ..][0..4096]);
+            put32(ov1_bytes, 0, target);
+        }
+        // Verify byte 3..43 of ov1_bytes literally reads "ghp_0123456789..."
+        try testing.expectEqualStrings(tok, ov1_bytes[3..][0..tok.len]);
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+
+    // Case 5: cell/gap bytes straddling `v.usable` into `s.extension` (`keep = 48`, `usable = 4048`).
+    {
+        const row = try record(a, &.{.{ .text = "benign" }});
+        const db = try (try Db.make(a, .{ .keep = 48 }, &.{row}, "")).bytes();
+        const leaf = db[2 * 4096 ..][0..4096];
+        // Cell 0 ends right at `usable = 4048`; patch its last 2 bytes ("gn") -> "gh" and put "p_0123..." at 4048..
+        @memcpy(leaf[4046..4048], tok[0..2]);
+        @memcpy(leaf[4048..][0 .. tok.len - 2], tok[2..]);
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+}
+
+test "CRITICAL-B: rollback journal 0..28 header (held=0 and invalid) and pem.look trailer straddle are scrubbed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const was = try (try Db.make(a, .{}, &.{try record(a, &.{ .nothing, .{ .text = "before" } })}, "")).bytes();
+    const is = try (try Db.make(a, .{}, &.{try record(a, &.{ .nothing, .{ .text = "after" } })}, "")).bytes();
+
+    // Case 1: valid rollback journal header with j.held == 0 holding a 12-byte token in bytes 8..20.
+    {
+        const db = try a.dupe(u8, is);
+        const j = try a.alloc(u8, 4096);
+        @memset(j, 0);
+        @memcpy(j[0..8], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+        @memcpy(j[8..20], "ghp_01234567"); // page_count + nonce + db_size = 12 bytes
+        put32(j, 20, 512); // sector = 512
+        put32(j, 24, 4096); // page = 4096
+        try forkJournal(db, j);
+        try testing.expect(std.mem.indexOf(u8, j, "01234567") == null);
+    }
+
+    // Case 2: invalid rollback journal header (s.journal == null because sector=3 is invalid) holding token in 0..28.
+    {
+        const db = try a.dupe(u8, is);
+        const j = try a.alloc(u8, 4096);
+        @memset(j, 0);
+        @memcpy(j[0..8], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+        @memcpy(j[8..20], "ghp_01234567");
+        put32(j, 20, 3); // invalid sector -> Journal.open returns null!
+        put32(j, 24, 4096);
+        try forkJournal(db, j);
+        try testing.expect(std.mem.indexOf(u8, j, "01234567") == null);
+    }
+
+    // Case 3: PEM key starting > 80 bytes before `name` in stale space and ending inside master-journal trailer `name..f.size`.
+    {
+        const db = try a.dupe(u8, is);
+        const base_j = try journalOf(a, 4096, was, is, 0);
+        // Append 1000 bytes of stale space containing PEM header + base64 lines, then master-journal trailer ending the PEM key.
+        var stale_pad: std.ArrayList(u8) = .empty;
+        try stale_pad.appendSlice(a, "-----BEGIN RSA PRIVATE KEY-----\n");
+        for (0..12) |_| try stale_pad.appendSlice(a, "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n");
+        const j_with_stale = try join(a, &.{ base_j, stale_pad.items });
+        // Place a 64-char base64 continuation line starting right at `name`: first 4 bytes at
+        // `name..name+4` ("QUJD", unrestricted by Journal.nameAt) and remaining 60 bytes + "\n"
+        // inside `name+4..` (with NO -----BEGIN and NO -----END inside `name..f.size`!).
+        const secret_tail = "REVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5QUJDREVGR0hJSktM\nTUlJRXBRSUJBQUtD";
+        const j = try withMasterName(a, 4096, j_with_stale, secret_tail);
+        @memcpy(j[j_with_stale.len..][0..4], "QUJD");
+        try forkJournal(db, j);
+        try testing.expect(std.mem.indexOf(u8, j, "REVGR0hJSktM") == null);
+    }
+}

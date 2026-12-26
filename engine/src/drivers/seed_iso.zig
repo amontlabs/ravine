@@ -943,44 +943,60 @@ test "LOW-1: ravine-fork-identity deletes real user timers without following int
     try testing.expectEqual(@as(u8, 0), check.code);
 }
 
-test "LOW-1: guest-setup bashrc update stages outside user home and refuses symlinks" {
+test "LOW-1: guest-setup bashrc update uses single O_RDWR|O_NOFOLLOW fd and refuses symlinks and hardlinks" {
     const fixture = @import("import/fixture_test.zig");
     const a = testing.allocator;
-    const start_mark = "rc_stage=$(mktemp -d)\n";
-    const end_mark = "rm -rf \"$rc_stage\"\n";
+    const start_mark = "for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do\n";
+    const end_mark = "\ndone\n";
     const start_at = std.mem.indexOf(u8, guest_setup_sh, start_mark) orelse return error.TestUnexpectedResult;
     const end_at = (std.mem.indexOfPos(u8, guest_setup_sh, start_at, end_mark) orelse return error.TestUnexpectedResult) + end_mark.len;
     const snippet = guest_setup_sh[start_at..end_at];
     const dir = try @import("helper_daemon").lock.TestDir.make();
     defer dir.remove();
-    // Rewrite the three rc paths into the sandbox directory.
+    // Rewrite the rc paths into the sandbox directory (including a hardlink target and a missing file).
     var script: std.ArrayList(u8) = .empty;
     defer script.deinit(a);
     try script.print(a, "set -euo pipefail\nR={s}\n", .{dir.path()});
-    const replaced = try std.mem.replaceOwned(u8, a, snippet, "for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc;", "for rc in \"$R/home/ravine/.bashrc\" \"$R/etc/skel/.bashrc\" \"$R/root/.bashrc\";");
+    const replaced = try std.mem.replaceOwned(u8, a, snippet, "for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc;", "for rc in \"$R/home/ravine/.bashrc\" \"$R/etc/skel/.bashrc\" \"$R/root/.bashrc\" \"$R/hardlink/.bashrc\" \"$R/missing/.bashrc\";");
     defer a.free(replaced);
     try script.appendSlice(a, replaced);
     const setup =
-        \\cd "$1" && mkdir -p home/ravine etc/skel root etc/victim || exit 1
+        \\cd "$1" && mkdir -p home/ravine etc/skel root hardlink etc/victim || exit 1
         \\printf 'orig-ravine\n' > home/ravine/.bashrc
         \\printf 'orig-victim\n' > etc/victim/target
         \\ln -s "$1/etc/victim/target" home/ravine/.bashrc.ravine
         \\ln -s "$1/etc/victim/target" etc/skel/.bashrc
+        \\ln etc/victim/target hardlink/.bashrc
         \\printf 'orig-root\n' > root/.bashrc
     ;
     const made = try fixture.run(a, &.{ "bash", "-c", setup, "bash", dir.path() }, "", null);
     defer a.free(made.out);
     try testing.expectEqual(@as(u8, 0), made.code);
-    const r = try fixture.run(a, &.{ "bash", "-s" }, script.items, null);
-    defer a.free(r.out);
-    try testing.expectEqual(@as(u8, 0), r.code);
+    // Run twice to verify idempotency (line prepended only once).
+    for (0..2) |_| {
+        const r = try fixture.run(a, &.{ "bash", "-s" }, script.items, null);
+        defer a.free(r.out);
+        try testing.expectEqual(@as(u8, 0), r.code);
+    }
     const verify =
-        \\grep -q '/etc/profile.d/ravine.sh' "$1/home/ravine/.bashrc" &&
+        \\test "$(grep -c '/etc/profile.d/ravine.sh' "$1/home/ravine/.bashrc")" -eq 1 &&
         \\grep -q 'orig-ravine' "$1/home/ravine/.bashrc" &&
-        \\grep -q '/etc/profile.d/ravine.sh' "$1/root/.bashrc" &&
+        \\test "$(grep -c '/etc/profile.d/ravine.sh' "$1/root/.bashrc")" -eq 1 &&
         \\test "$(cat "$1/etc/victim/target")" = "orig-victim"
     ;
     const check = try fixture.run(a, &.{ "bash", "-c", verify, "bash", dir.path() }, "", null);
     defer a.free(check.out);
     try testing.expectEqual(@as(u8, 0), check.code);
+}
+
+test "LOW-A: guest-setup bashrc update uses single O_RDWR|O_NOFOLLOW fd with no shell grep/cat TOCTOU" {
+    const start_mark = "for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc;";
+    const end_mark = "\ndone\n";
+    const start_at = std.mem.indexOf(u8, guest_setup_sh, start_mark) orelse return error.TestUnexpectedResult;
+    const end_at = (std.mem.indexOfPos(u8, guest_setup_sh, start_at, end_mark) orelse return error.TestUnexpectedResult) + end_mark.len;
+    const snippet = guest_setup_sh[start_at..end_at];
+    // Must not shell out to grep/cat on "$rc" before python opens it; must use single O_RDWR | O_NOFOLLOW fd.
+    try testing.expect(std.mem.indexOf(u8, snippet, "grep -q") == null);
+    try testing.expect(std.mem.indexOf(u8, snippet, "cat \"$rc\"") == null);
+    try testing.expect(std.mem.indexOf(u8, snippet, "os.O_RDWR | os.O_NOFOLLOW") != null);
 }
