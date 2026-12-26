@@ -7516,3 +7516,42 @@ test "an engine that starts removes no folder that may be a computer's, or that 
         try testing.expectEqual(@as(usize, 0), Said.lines());
     }
 }
+
+test "L1: preview key bytes are zeroized on closePort, overwrite, and releaseWatched" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 500 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    runsAgain(&b, 1);
+
+    const key1 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const key2 = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f";
+    const key3 = "13579bdf02468ace13579bdf02468ace13579bdf02468ace13579bdf02468ace";
+    comptime std.debug.assert(key1.len == 64);
+    comptime std.debug.assert(key2.len == 64);
+    comptime std.debug.assert(key3.len == 64);
+
+    f.preview_key = key1;
+    try testing.expectEqual(ok, try openPreview(&b, 7, 1));
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key1) != null);
+
+    // closePort must wipe key1 from watched slot memory.
+    try testing.expectEqual(ok, try closePreview(&b, 7, 82));
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key1) == null);
+
+    // Overwriting preview in keepPreview must wipe previous key2.
+    f.preview_key = key2;
+    try testing.expectEqual(ok, try openPreview(&b, 8, 1));
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key2) != null);
+    f.preview_key = key3;
+    try testing.expectEqual(ok, try openPreview(&b, 9, 1));
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key2) == null);
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key3) != null);
+
+    // Replacing watched generation calls releaseWatched and must wipe key3.
+    runsAgain(&b, 2);
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key3) == null);
+}

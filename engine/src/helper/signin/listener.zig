@@ -814,6 +814,14 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
     return fd;
 }
 
+fn openWildcardProbe(v6: bool) BindError!Fd {
+    const fd = c.socket(if (v6) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return bindFailure(c.errno(fd), v6);
+    errdefer _ = c.close(fd);
+    if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.BindFailed;
+    return fd;
+}
+
 /// Fails with `InUse` when another socket of the Mac is bound to every address at `port`, in
 /// IPv4 or IPv6. A socket bound to 127.0.0.1 or ::1 with `SO_REUSEADDR` binds over such a
 /// listener on macOS and takes its loopback clients; a probe on the wildcard address, with the
@@ -821,10 +829,9 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
 /// reason than a Mac with no IPv6 fails with `BindFailed`: it could not tell.
 pub fn wildcardFree(port: u16) error{ InUse, BindFailed }!void {
     for ([_]bool{ false, true }) |v6| {
-        const fd = c.socket(if (v6) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
-        if (fd < 0) switch (bindFailure(c.errno(fd), v6)) {
+        const fd = openWildcardProbe(v6) catch |err| switch (err) {
             error.NoIpv6 => continue,
-            else => return error.BindFailed,
+            error.InUse, error.BindFailed => return error.BindFailed,
         };
         defer _ = c.close(fd);
         const one: c_int = 1;
@@ -902,6 +909,19 @@ const response_410 = bare("410 Gone", "This sign-in already ended\n");
 /// in place of what answers at this address once the port is another program's.
 fn bare(comptime status: []const u8, comptime text: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, text.len, text });
+}
+
+test "L3: wildcard probe sockets have FD_CLOEXEC set" {
+    for ([_]bool{ false, true }) |v6| {
+        const fd = openWildcardProbe(v6) catch |err| switch (err) {
+            error.NoIpv6 => continue,
+            else => return err,
+        };
+        defer _ = c.close(fd);
+        const flags = c.fcntl(fd, c.F.GETFD);
+        try std.testing.expect(flags >= 0);
+        try std.testing.expect((flags & c.FD_CLOEXEC) != 0);
+    }
 }
 
 test {

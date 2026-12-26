@@ -143,11 +143,11 @@ const Printer = struct {
     fn put(self: *Printer, bytes: []const u8) void {
         var left = bytes;
         while (left.len > 0 and self.ready()) {
-            quiet.enter(self.out);
+            const guard = quiet.enter(self.out);
             // No more than a pipe that is ready takes at once.
             const wrote = c.write(self.out, left.ptr, @min(left.len, 512));
             const failure = c.errno(wrote);
-            quiet.leave();
+            quiet.leave(guard);
             if (wrote >= 0) {
                 left = left[@intCast(wrote)..];
             } else switch (failure) {
@@ -209,33 +209,75 @@ fn blockPipeSignal() void {
 
 /// A Mac gives the signal of a write with no reader to the whole process, unless the open file is
 /// set to give none. This process's standard error may be open in others too: it is so only while
-/// one of the printers writes.
+/// a printer writes to that descriptor. Tracks each active descriptor independently so concurrent
+/// printers writing to distinct descriptors all get `F_SETNOSIGPIPE` set and restored cleanly.
 const Quiet = struct {
     lock: sys.Mutex = .{},
-    writers: usize = 0,
-    out: Fd = -1,
-    was: c_int = 0,
+    slots: [slots_max]Slot = @splat(.{}),
 
+    const slots_max = 16;
     const set_no_sigpipe = 73;
     const get_no_sigpipe = 74;
 
-    fn enter(self: *Quiet, out: Fd) void {
-        if (!sys.is_darwin) return;
+    const Slot = struct {
+        fd: Fd = -1,
+        writers: usize = 0,
+        was: c_int = 0,
+    };
+
+    const Guard = struct {
+        fd: Fd = -1,
+        untracked: bool = false,
+        was: c_int = 0,
+    };
+
+    fn enter(self: *Quiet, out: Fd) Guard {
+        if (!sys.is_darwin) return .{};
         self.lock.lock();
         defer self.lock.unlock();
-        self.writers += 1;
-        if (self.writers > 1) return;
-        self.out = out;
-        self.was = c.fcntl(out, get_no_sigpipe);
+        var free: ?*Slot = null;
+        for (&self.slots) |*slot| {
+            if (slot.writers > 0 and slot.fd == out) {
+                slot.writers += 1;
+                return .{ .fd = out };
+            }
+            if (slot.writers == 0 and free == null) free = slot;
+        }
+        const was = c.fcntl(out, get_no_sigpipe);
         _ = c.fcntl(out, set_no_sigpipe, @as(c_int, 1));
+        if (free) |slot| {
+            slot.* = .{ .fd = out, .writers = 1, .was = was };
+            return .{ .fd = out };
+        }
+        return .{ .fd = out, .untracked = true, .was = was };
     }
 
-    fn leave(self: *Quiet) void {
+    fn leave(self: *Quiet, guard: Guard) void {
         if (!sys.is_darwin) return;
         self.lock.lock();
         defer self.lock.unlock();
-        self.writers -= 1;
-        if (self.writers == 0 and self.was == 0) _ = c.fcntl(self.out, set_no_sigpipe, @as(c_int, 0));
+        if (!guard.untracked) {
+            for (&self.slots) |*slot| {
+                if (slot.writers > 0 and slot.fd == guard.fd) {
+                    slot.writers -= 1;
+                    if (slot.writers == 0) {
+                        if (slot.was == 0) _ = c.fcntl(slot.fd, set_no_sigpipe, @as(c_int, 0));
+                        slot.* = .{};
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        // Fallback path when all slots were full at enter: if a slot now tracks this fd, transfer
+        // our original `was == 0` restoration responsibility to it; otherwise restore immediately.
+        for (&self.slots) |*slot| {
+            if (slot.writers > 0 and slot.fd == guard.fd) {
+                if (guard.was == 0) slot.was = 0;
+                return;
+            }
+        }
+        if (guard.was == 0) _ = c.fcntl(guard.fd, set_no_sigpipe, @as(c_int, 0));
     }
 };
 
@@ -424,4 +466,77 @@ test "an output whose reader went away ends nothing of this process" {
     // What this process does with the signal elsewhere is as it was.
     try testing.expectEqual(@as(isize, -1), c.write(ends[1], "x", 1));
     try testing.expectEqual(@as(u32, 1), Pipe.signals.load(.monotonic));
+}
+
+test "M2: Quiet enables F_SETNOSIGPIPE independently for each concurrent fd and restores both" {
+    if (!sys.is_darwin) return;
+    const Pipe = struct {
+        var signals: std.atomic.Value(u32) = .init(0);
+        fn taken(_: std.posix.SIG) callconv(.c) void {
+            _ = signals.fetchAdd(1, .monotonic);
+        }
+    };
+    Pipe.signals.store(0, .monotonic);
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = Pipe.taken }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old);
+    defer std.posix.sigaction(.PIPE, &old, null);
+
+    const p1 = try sys.pipe();
+    defer sys.close(p1[0]);
+    defer sys.close(p1[1]);
+    const p2 = try sys.pipe();
+    defer sys.close(p2[1]);
+    sys.close(p2[0]); // broken pipe on p2[1]
+
+    try testing.expectEqual(@as(c_int, 0), c.fcntl(p1[1], Quiet.get_no_sigpipe));
+    try testing.expectEqual(@as(c_int, 0), c.fcntl(p2[1], Quiet.get_no_sigpipe));
+
+    var q: Quiet = .{};
+    const g1 = q.enter(p1[1]);
+    const g2 = q.enter(p2[1]);
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p1[1], Quiet.get_no_sigpipe));
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p2[1], Quiet.get_no_sigpipe));
+
+    const wrote = c.write(p2[1], "x", 1);
+    try testing.expectEqual(@as(isize, -1), wrote);
+    try testing.expectEqual(c.E.PIPE, c.errno(wrote));
+    try testing.expectEqual(@as(u32, 0), Pipe.signals.load(.monotonic));
+
+    // Re-entrant enter on p1 keeps F_SETNOSIGPIPE enabled until both leave.
+    const g1b = q.enter(p1[1]);
+    q.leave(g1);
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p1[1], Quiet.get_no_sigpipe));
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p2[1], Quiet.get_no_sigpipe));
+    q.leave(g1b);
+    try testing.expectEqual(@as(c_int, 0), c.fcntl(p1[1], Quiet.get_no_sigpipe));
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p2[1], Quiet.get_no_sigpipe));
+    q.leave(g2);
+    try testing.expectEqual(@as(c_int, 0), c.fcntl(p2[1], Quiet.get_no_sigpipe));
+
+    // Pre-existing F_SETNOSIGPIPE=1 is preserved on leave.
+    try testing.expectEqual(@as(c_int, 0), c.fcntl(p1[1], Quiet.set_no_sigpipe, @as(c_int, 1)));
+    defer _ = c.fcntl(p1[1], Quiet.set_no_sigpipe, @as(c_int, 0));
+    const gp = q.enter(p1[1]);
+    q.leave(gp);
+    try testing.expectEqual(@as(c_int, 1), c.fcntl(p1[1], Quiet.get_no_sigpipe));
+
+    // Overflow past slots_max still sets F_SETNOSIGPIPE and restores cleanly via fallback.
+    var pipes: [Quiet.slots_max + 2][2]Fd = undefined;
+    var opened: usize = 0;
+    defer for (pipes[0..opened]) |pair| {
+        sys.close(pair[0]);
+        sys.close(pair[1]);
+    };
+    var guards: [Quiet.slots_max + 2]Quiet.Guard = undefined;
+    for (0..pipes.len) |i| {
+        pipes[i] = try sys.pipe();
+        opened += 1;
+        guards[i] = q.enter(pipes[i][1]);
+        try testing.expectEqual(@as(c_int, 1), c.fcntl(pipes[i][1], Quiet.get_no_sigpipe));
+    }
+    try testing.expect(guards[Quiet.slots_max].untracked);
+    for (0..pipes.len) |i| {
+        q.leave(guards[i]);
+        try testing.expectEqual(@as(c_int, 0), c.fcntl(pipes[i][1], Quiet.get_no_sigpipe));
+    }
 }

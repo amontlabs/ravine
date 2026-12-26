@@ -2720,10 +2720,11 @@ pub const HelperDriver = struct {
     /// shut down; kills it once that time passed, which cuts the computer's power, and says so. A
     /// helper that holds its lock after that is watched again.
     fn stopHelper(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Stop {
-        const w = self.unwatch(id);
+        var w = self.unwatch(id);
+        defer if (w) |*old| wipePreview(old);
         switch (self.life(id)) {
             .gone => {
-                if (w) |old| self.forget(old);
+                if (w) |*old| self.forget(old);
                 // A helper that ended by itself may have left its job loaded, or something
                 // running in its scope.
                 self.bootout(id);
@@ -2735,18 +2736,18 @@ pub const HelperDriver = struct {
             .ok, .err, .status, .keyed, .absent, .lost => {},
         }
         if (try self.waitGone(id, self.config.stop_timeout_ms)) {
-            if (w) |old| self.forget(old);
+            if (w) |*old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
         if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             self.tellPowerCut(id);
-            if (w) |old| self.forget(old);
+            if (w) |*old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
-        if (w) |old| self.watchAgain(&old);
+        if (w) |*old| self.watchAgain(old);
         return .still_running;
     }
 
@@ -2775,12 +2776,10 @@ pub const HelperDriver = struct {
 
     /// Lets go of what a helper that is gone left: its lifeline, and its process, collected once it
     /// ended.
-    fn forget(self: *HelperDriver, w: Watched) void {
+    fn forget(self: *HelperDriver, w: *Watched) void {
+        wipePreview(w);
         if (w.lifeline) |fd| sys.close(fd);
-        if (w.process) |held| {
-            var process = held;
-            process.close();
-        }
+        if (w.process) |*held| held.close();
         if (w.pid) |p| self.collectLater(p);
     }
 
@@ -3637,9 +3636,13 @@ pub const HelperDriver = struct {
     fn askPreview(self: *HelperDriver, client: *control.Client, e: *const core.effects.OpenPort) Stopping!Asked {
         const id = @backingInt(e.computer);
         const port_id = @backingInt(e.port);
-        const keyed = try self.ask(client, id, .{ .open_keyed_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        var keyed = try self.ask(client, id, .{ .open_keyed_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        defer switch (keyed) {
+            .keyed => |*key| std.crypto.secureZero(u8, key),
+            .ok, .err, .status, .absent, .lost => {},
+        };
         switch (keyed) {
-            .keyed => |key| return if (self.keepPreview(e, key)) .ok else .lost,
+            .keyed => |*key| return if (self.keepPreview(e, key)) .ok else .lost,
             .err => |code| switch (code) {
                 .bad_command => {},
                 .refused, .frame_too_long, .failed => return keyed,
@@ -3655,14 +3658,22 @@ pub const HelperDriver = struct {
         };
     }
 
+    fn wipePreview(w: *Watched) void {
+        if (w.preview) |*p| {
+            if (p.key) |*k| std.crypto.secureZero(u8, k);
+            w.preview = null;
+        }
+    }
+
     /// Notes the preview `e` opened and its key, null for one without. False when the helper that
     /// opened it is no longer the one watched.
-    fn keepPreview(self: *HelperDriver, e: *const core.effects.OpenPort, key: ?PreviewKeyText) bool {
+    fn keepPreview(self: *HelperDriver, e: *const core.effects.OpenPort, key: ?*const PreviewKeyText) bool {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(@backingInt(e.computer)) orelse return false;
         if (w.generation != e.helper_gen) return false;
-        w.preview = .{ .port = @backingInt(e.port), .key = key };
+        wipePreview(w);
+        w.preview = .{ .port = @backingInt(e.port), .key = if (key) |k| k.* else null };
         return true;
     }
 
@@ -3689,8 +3700,8 @@ pub const HelperDriver = struct {
                 self.watch_mutex.lock();
                 defer self.watch_mutex.unlock();
                 const w = self.watchedOf(id) orelse return outcome;
-                if (w.preview) |p| if (p.port == port) {
-                    w.preview = null;
+                if (w.preview) |*p| if (p.port == port) {
+                    wipePreview(w);
                 };
             },
             .failed, .gave_up => {},
@@ -4558,6 +4569,7 @@ pub const HelperDriver = struct {
             w.silent_from_ns = old.silent_from_ns;
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
+            wipePreview(w);
             w.preview = old.preview;
             for (&w.finished, &old.finished) |*now, *was| now.port = was.port;
             if (w.process == null) {
@@ -4588,6 +4600,7 @@ pub const HelperDriver = struct {
         dropClaim(w);
         self.dropAdopted(w);
         const held = w.*;
+        wipePreview(w);
         w.* = .{};
         return held;
     }
@@ -5083,6 +5096,7 @@ pub const HelperDriver = struct {
         if (w.lifeline) |fd| sys.close(fd);
         if (w.process) |*held| held.close();
         if (w.pid) |p| self.collectLater(p);
+        wipePreview(w);
         w.* = .{};
     }
 };

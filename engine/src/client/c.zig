@@ -910,6 +910,24 @@ fn handOut(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
     return ok();
 }
 
+/// Hands a small sensitive value (`api.PreviewKey`) to the caller as JSON via a fixed stack
+/// buffer wiped with `std.crypto.secureZero` before return, avoiding intermediate heap copies
+/// from `std.Io.Writer.Allocating` reallocations.
+fn handOutSensitive(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
+    // Each byte of a key is written as six at most, as `\u0000` is.
+    var stack_buf: [64 + 6 * api.PreviewKeyText.capacity]u8 = undefined;
+    defer std.crypto.secureZero(u8, &stack_buf);
+    var w: std.Io.Writer = .fixed(&stack_buf);
+    var jw: json.Stringify = .{ .writer = &w };
+    json.writeVersioned(&jw, T, v) catch |err| switch (err) {
+        error.WriteFailed => return fromError(error.ProtocolViolation),
+    };
+    o.* = newBuf(w.buffered()) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return ok();
+}
+
 /// Transfers ownership of an exact `g.gpa` slice to the caller without copying.
 fn handOutOwned(o: *RavineBuf, owned: []u8) RavineStatus {
     o.* = adoptOwnedBuf(owned) catch |err| switch (err) {
@@ -1715,29 +1733,12 @@ pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*Ravine
     const call = Call.begin(h, &st) orelse return st;
     defer call.end();
     const r = call.client.readActionReplyBorrowed(.ports, .preview_key, &.{ .port = idOf(api.PortId, port) }) catch |err| return fromError(err);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(r));
     return switch (client_mod.replyAs(.ports_preview_key, r)) {
-        .answer => |key| handOutKey(o, key),
+        .answer => |answer| handOutSensitive(o, api.PreviewKey, answer),
         .refused => |code| refused(code),
         .other => fromError(error.ProtocolViolation),
     };
-}
-
-/// Hands `key` to the caller as JSON and wipes it. The buffer handed out is then the only copy: the JSON
-/// is written on the stack, wiped too, since memory that grows leaves what it held behind.
-fn handOutKey(o: *RavineBuf, key: *api.PreviewKey) RavineStatus {
-    defer std.crypto.secureZero(u8, std.mem.asBytes(key));
-    // Each byte of a key is written as six at most, as `\u0000` is.
-    var text: [64 + 6 * api.PreviewKeyText.capacity]u8 = undefined;
-    defer std.crypto.secureZero(u8, &text);
-    var w: std.Io.Writer = .fixed(&text);
-    var jw: json.Stringify = .{ .writer = &w };
-    json.writeVersioned(&jw, api.PreviewKey, key) catch |err| switch (err) {
-        error.WriteFailed => return fromError(error.ProtocolViolation),
-    };
-    o.* = newBuf(w.buffered()) catch |err| switch (err) {
-        error.OutOfMemory => return noMemory(),
-    };
-    return ok();
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
@@ -3731,4 +3732,80 @@ test "uninitialized read returns NOT_INITIALIZED, inspect checks out before id, 
     try testing.expectEqualStrings("/a/b", trimTrailingSlashes("/a/b///"));
     try testing.expectEqualStrings("", joinPrefix("/"));
     try testing.expectEqualStrings("/a/b", joinPrefix("/a/b"));
+}
+
+test "L1: ravine_buf_free zeroizes buffer bytes before freeing and preview key serialization makes a single allocation" {
+    const Spy = struct {
+        canary: []const u8,
+        allocs: usize = 0,
+        resizes: usize = 0,
+        remaps: usize = 0,
+        frees: usize = 0,
+        unwiped_frees: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return testing.allocator.rawResize(memory, alignment, len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remaps += 1;
+            return testing.allocator.rawRemap(memory, alignment, len, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (std.mem.indexOf(u8, memory, self.canary) != null) self.unwiped_frees += 1;
+            testing.allocator.rawFree(memory, alignment, ra);
+        }
+    };
+
+    const canary = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    var spy: Spy = .{ .canary = canary };
+    useAllocator(spy.allocator());
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
+    defer {
+        _ = ravine_client_deinit();
+        useAllocator(null);
+    }
+
+    var buf = try newBuf(canary);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+
+    var lbuf = try looseBuf(spy.allocator(), canary);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&lbuf).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+
+    // Formatting a PreviewKey via handOutSensitive uses a fixed wiped stack buffer and makes
+    // exactly one heap allocation (no Allocating reallocations/remaps).
+    const pk: api.PreviewKey = .{ .key = try api.PreviewKeyText.init(canary) };
+    // Prime g.buffers table capacity so only the output buffer itself allocates.
+    var prime = try newBuf("x");
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&prime).code);
+    spy.allocs = 0;
+    spy.resizes = 0;
+    spy.remaps = 0;
+    spy.frees = 0;
+    var out: RavineBuf = empty_buf;
+    defer if (out.ptr != null) {
+        _ = ravine_buf_free(&out);
+    };
+    try testing.expectEqual(@as(i32, 0), handOutSensitive(&out, api.PreviewKey, &pk).code);
+    try testing.expectEqual(@as(usize, 1), spy.allocs);
+    try testing.expectEqual(@as(usize, 0), spy.resizes);
+    try testing.expectEqual(@as(usize, 0), spy.remaps);
+    try testing.expectEqual(@as(usize, 0), spy.frees);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], canary) != null);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&out).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
 }
