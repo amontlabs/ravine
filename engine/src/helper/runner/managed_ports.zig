@@ -79,6 +79,13 @@ const half_open_ms = 300_000;
 /// What a preview's plain request waits for the guest's reply head: a dev server may compile
 /// first.
 const reply_head_ms = 300_000;
+/// Maximum `1xx` interim response heads accepted for a single HTTP exchange.
+const interim_heads_max: u8 = 8;
+/// How long `handshakeWebSocket` still waits for the guest's reply once the client ended its
+/// writing (which on TCP looks identical to `close()` until something is written back): short
+/// enough to reclaim a closed client's bridge promptly, long enough for a half-closed client
+/// awaiting a `200`/`502` reply.
+const ws_mac_ended_grace_ms = 250;
 const chunk = 64 * 1024;
 
 const is_darwin = sys.is_darwin;
@@ -791,6 +798,7 @@ const Forward = struct {
         const length = bodyLengthOrRespond(b.mac, head) orelse return .done;
         sendClosingHead(guest, head) catch return .done;
         up.setBody(b.mac, guest, early, length);
+        up.head_request = std.mem.startsWith(u8, head, "HEAD ");
         return .exchange;
     }
 
@@ -805,6 +813,7 @@ const Forward = struct {
         sendAll(guest, head) catch return;
         var up: Lane = undefined;
         up.setBody(b.mac, guest, early, length);
+        up.head_request = std.mem.startsWith(u8, head, "HEAD ");
         finishExchange(&up, f.ports.head_timeout_ms, policy);
     }
 
@@ -831,7 +840,7 @@ const Forward = struct {
     /// Node's own server, asked to close, ends its socket as soon as its handler ends the reply: a
     /// handler that does so before it read the body gets no more of it, through a forward or not.
     fn finishExchange(up: *Lane, head_ms: u32, policy: ReplyPolicy) void {
-        var head: ReplyHead = .{ .policy = policy };
+        var head: ReplyHead = .{ .policy = policy, .head_request = up.head_request };
         finishExchangeWith(up, head_ms, &head);
     }
 
@@ -840,6 +849,7 @@ const Forward = struct {
         const guest = up.to;
         for ([_]Fd{ mac, guest }) |fd| io.socket.setNonBlocking(fd) catch return;
         var down: Lane = .{ .from = guest, .to = mac, .head = head };
+        const head_deadline = nowMs() + up.reply_head_ms;
         if (head.len > 0) {
             head.consume(&down, false);
             down.write();
@@ -852,11 +862,23 @@ const Forward = struct {
                 if (down.head != null) return;
                 if (down.rejected or up.refused() or !up.live()) break;
             }
+            const now = nowMs();
+            if (down.head != null and now >= head_deadline) return;
             const body_owed = up.over == null and (down.head != null or !down.live());
             // The client is owed no more time to go on with its body than it had for its head.
             // Both sides are there and the reply goes on: a stream of events may say nothing for hours.
             const both_open = down.head == null and down.over == null and !up.refused();
-            const wait: i32 = if (body_owed) @intCast(head_ms) else if (up.client_ended) @intCast(up.send_ms) else if (down.head != null) reply_head_ms else if (both_open) -1 else @intCast(up.half_open_ms);
+            const head_left: i32 = @intCast(@min(head_deadline -| now, std.math.maxInt(i32)));
+            const wait: i32 = if (body_owed)
+                @min(@as(i32, @intCast(head_ms)), if (down.head != null) head_left else std.math.maxInt(i32))
+            else if (up.client_ended)
+                @min(@as(i32, @intCast(up.send_ms)), if (down.head != null) head_left else std.math.maxInt(i32))
+            else if (down.head != null)
+                head_left
+            else if (both_open)
+                -1
+            else
+                @intCast(up.half_open_ms);
             if (turn(up, &down, wait)) continue;
             if (down.head != null) return;
             break;
@@ -885,17 +907,34 @@ const Forward = struct {
         var buf: [head_max]u8 = undefined;
         var have: usize = 0;
         var sent_interim = false;
-        const deadline = nowMs() + reply_head_ms;
+        var interim_count: u8 = 0;
+        var watch_mac = true;
+        var mac_ended = false;
+        var deadline = nowMs() + reply_head_ms;
         while (true) {
             const now = nowMs();
             if (now >= deadline) {
-                if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                if (!sent_interim and !mac_ended) respond(mac, 0, "502 Bad Gateway");
                 return false;
             }
-            if (!(io.socket.pollReadable(guest, @intCast(deadline - now)) catch false)) {
-                if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+            var fds = [_]io.socket.PollFd{
+                .{ .fd = guest, .events = io.socket.poll_in, .revents = 0 },
+                .{ .fd = if (watch_mac) mac else -1, .events = poll_ended, .revents = 0 },
+            };
+            const left = deadline - now;
+            const wait_ms: i32 = @intCast(@min(if (watch_mac) @min(left, watch_ms) else left, std.math.maxInt(i32)));
+            const ready = io.socket.pollMany(&fds, wait_ms) catch {
+                if (!sent_interim and !mac_ended) respond(mac, 0, "502 Bad Gateway");
                 return false;
+            };
+            if (fds[1].revents != 0) {
+                watch_mac = false;
+                if (io.socket.bytesWaiting(mac) == 0) {
+                    mac_ended = true;
+                    deadline = @min(deadline, nowMs() + ws_mac_ended_grace_ms);
+                }
             }
+            if (ready == 0 or fds[0].revents == 0) continue;
             const rc = c.recv(guest, buf[have..].ptr, buf.len - have, 0);
             if (rc < 0) switch (c.errno(rc)) {
                 .INTR => continue,
@@ -927,6 +966,11 @@ const Forward = struct {
                     return false;
                 };
                 if (valid.interim) {
+                    if (interim_count >= interim_heads_max) {
+                        if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                        return false;
+                    }
+                    interim_count += 1;
                     sendAll(mac, reply_head) catch return false;
                     sent_interim = true;
                     std.mem.copyForwards(u8, buf[0..after.len], after);
@@ -937,7 +981,7 @@ const Forward = struct {
                 // and drop any early bytes pipelined after the upgrade request.
                 var fallback_up: Lane = undefined;
                 fallback_up.setBody(mac, guest, "", 0);
-                var rh: ReplyHead = .{ .policy = policy, .sent_interim = sent_interim, .len = have };
+                var rh: ReplyHead = .{ .policy = policy, .sent_interim = sent_interim, .interim_count = interim_count, .len = have };
                 @memcpy(rh.buf[0..have], buf[0..have]);
                 finishExchangeWith(&fallback_up, head_ms, &rh);
                 return false;
@@ -1452,7 +1496,11 @@ fn parseRefreshTarget(value: []const u8) RefreshTarget {
     return .{ .url = rest };
 }
 
-/// Validates every `<uri>` entry of an RFC 8288 `Link` header value against `previewTargetAllowed`.
+/// Validates every `<uri>` entry and RFC 8288 §3 `link-param` of a `Link` header value against
+/// `previewTargetAllowed`. Enforces strict `token [ "=" ( token / quoted-string ) ]` parameter
+/// grammar (preventing mid-token quote desync), rejects RFC 8187/2231 `imagesrcset*`/`anchor*`
+/// forms and backslash escapes inside URL-bearing parameters, validates `anchor`, and validates
+/// every candidate URL in `imagesrcset` per WHATWG HTML §4.8.4.2.1.
 fn validateLinkHeader(value: []const u8, computer: u64, open: []const PortPair) bool {
     var i: usize = 0;
     var count: usize = 0;
@@ -1477,33 +1525,115 @@ fn validateLinkHeader(value: []const u8, computer: u64, open: []const PortPair) 
             if (value[i] != ';') return false;
             i += 1;
             while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
-            // Parameter name and optional `=value` (with quoted-string handling).
-            var in_quotes = false;
-            while (i < value.len) {
-                const ch = value[i];
-                if (in_quotes) {
-                    if (ch == '\\') {
-                        if (i + 1 >= value.len) return false;
-                        i += 2;
-                        continue;
+            // Strict RFC 8288 §3 `link-param`: token BWS [ "=" BWS ( token / quoted-string ) ]
+            const name_start = i;
+            while (i < value.len and http.isHttpTchar(value[i])) i += 1;
+            if (i == name_start) return false;
+            const param_name = value[name_start..i];
+            while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+
+            var param_val: ?[]const u8 = null;
+            var has_backslash = false;
+            if (i < value.len and value[i] == '=') {
+                i += 1;
+                while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+                if (i == value.len) return false;
+                if (value[i] == '"') {
+                    // `quoted-string`: starts immediately at `"`, handles `\"`/`\\` escapes.
+                    i += 1;
+                    const val_start = i;
+                    while (i < value.len and value[i] != '"') {
+                        if (value[i] == '\\') {
+                            has_backslash = true;
+                            if (i + 1 >= value.len or http.isHttpControl(value[i + 1], true)) return false;
+                            i += 2;
+                            continue;
+                        }
+                        if (http.isHttpControl(value[i], true)) return false;
+                        i += 1;
                     }
-                    if (ch == '"') in_quotes = false;
+                    if (i >= value.len or value[i] != '"') return false;
+                    param_val = value[val_start..i];
                     i += 1;
                 } else {
-                    if (ch == '"') {
-                        in_quotes = true;
-                        i += 1;
-                    } else if (ch == ';' or ch == ',') {
-                        break;
-                    } else if (ch == '<' or ch == '>') {
-                        return false;
-                    } else {
-                        i += 1;
-                    }
+                    // `token`: 1+ tchar bytes only (excludes `"`, `,`, `;`, `<`, `>`, `\`, space).
+                    const val_start = i;
+                    while (i < value.len and http.isHttpTchar(value[i])) i += 1;
+                    if (i == val_start) return false;
+                    param_val = value[val_start..i];
+                }
+                while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+            }
+            if (i < value.len and value[i] != ';' and value[i] != ',') return false;
+
+            // Reject RFC 8187/2231 extended forms for URL-bearing parameters.
+            if (std.ascii.startsWithIgnoreCase(param_name, "imagesrcset*") or
+                std.ascii.startsWithIgnoreCase(param_name, "anchor*"))
+            {
+                return false;
+            }
+            if (std.ascii.eqlIgnoreCase(param_name, "anchor")) {
+                const val = param_val orelse return false;
+                if (has_backslash) return false;
+                if (!previewTargetAllowed(val, computer, open)) return false;
+            } else if (std.ascii.eqlIgnoreCase(param_name, "imagesrcset")) {
+                const val = param_val orelse return false;
+                if (has_backslash) return false;
+                if (!validateImageSrcset(val, computer, open)) return false;
+            }
+        }
+    }
+}
+
+/// Validates every candidate URL in a `Link` `imagesrcset` parameter following WHATWG HTML
+/// §4.8.4.2.1 ("Parsing a srcset attribute"), failing closed on empty sets, unbalanced/nested
+/// descriptor parentheses, or any disallowed candidate URL.
+fn validateImageSrcset(srcset: []const u8, computer: u64, open: []const PortPair) bool {
+    var i: usize = 0;
+    var candidates: usize = 0;
+    while (true) {
+        while (i < srcset.len and (srcset[i] == ' ' or srcset[i] == '\t' or srcset[i] == ',')) i += 1;
+        if (i == srcset.len) return candidates > 0;
+        const url_start = i;
+        while (i < srcset.len and srcset[i] != ' ' and srcset[i] != '\t') i += 1;
+        var url = srcset[url_start..i];
+        if (url.len == 0) return false;
+        if (url[url.len - 1] == ',') {
+            // Descriptorless candidate terminated by trailing comma(s).
+            while (url.len > 0 and url[url.len - 1] == ',') url = url[0 .. url.len - 1];
+            if (url.len == 0) return false;
+            if (!previewTargetAllowed(url, computer, open)) return false;
+            candidates += 1;
+            continue;
+        }
+        if (!previewTargetAllowed(url, computer, open)) return false;
+        candidates += 1;
+        // Advance past optional descriptors until the next `,`, honoring `(...)` grouping.
+        var in_parens = false;
+        while (i < srcset.len) {
+            const ch = srcset[i];
+            if (in_parens) {
+                if (ch == ')') {
+                    in_parens = false;
+                } else if (ch == '(') {
+                    return false;
+                }
+                i += 1;
+            } else {
+                if (ch == ',') {
+                    i += 1;
+                    break;
+                } else if (ch == '(') {
+                    in_parens = true;
+                    i += 1;
+                } else if (ch == ')') {
+                    return false;
+                } else {
+                    i += 1;
                 }
             }
-            if (in_quotes) return false;
         }
+        if (in_parens) return false;
     }
 }
 
@@ -2352,11 +2482,17 @@ const Lane = struct {
     rejected: bool = false,
     /// When the bytes that wait came, or `to` last took some: a write has its whole time from there.
     since: u64 = 0,
+    /// Set when the request method is `HEAD`, whose response never carries a wire body
+    /// (RFC 9112 §6.3 Rule 1) even when `Content-Length > 0`.
+    head_request: bool = false,
     /// How long `to` may take nothing of what waits, and how long a program may say nothing once its
     /// client ended. Tests only: other than `send_timeout_ms`.
     send_ms: u32 = send_timeout_ms,
     /// How long nothing may come once a side ended. Tests only: other than `half_open_ms`.
     half_open_ms: u32 = half_open_ms,
+    /// Total time allowed for the guest's reply head (across all `1xx` heads and partial reads).
+    /// Tests only: other than `reply_head_ms`.
+    reply_head_ms: u32 = reply_head_ms,
 
     const Over = enum {
         /// The `left` bytes all came.
@@ -2515,8 +2651,12 @@ const ReplyHead = struct {
     buf: [head_max]u8 = undefined,
     len: usize = 0,
     policy: ReplyPolicy = .{},
+    /// True when answering a `HEAD` request (response has no wire body per RFC 9112 §6.3).
+    head_request: bool = false,
     /// True once at least one byte of a validated `1xx` interim reply has been written to `mac`.
     sent_interim: bool = false,
+    /// Count of `1xx` interim heads accepted so far on this exchange.
+    interim_count: u8 = 0,
 
     /// Reads more of the head from `l`'s guest and consumes any complete heads.
     fn read(h: *ReplyHead, l: *Lane) void {
@@ -2536,7 +2676,9 @@ const ReplyHead = struct {
             const head = h.buf[0 .. at + 4];
             const valid = validateReplyHead(head, h.policy) orelse return h.reject(l);
             if (valid.interim) {
+                if (h.interim_count >= interim_heads_max) return h.reject(l);
                 if (l.end + head.len > l.buf.len) return h.reject(l);
+                h.interim_count += 1;
                 l.put(head);
                 std.mem.copyForwards(u8, h.buf[0 .. h.len - head.len], h.buf[head.len..h.len]);
                 h.len -= head.len;
@@ -2545,8 +2687,8 @@ const ReplyHead = struct {
             const made = closingReply(l.buf[l.end..], head) orelse return h.reject(l);
             l.end += made.len;
             var rest = h.buf[head.len..h.len];
-            // 204/304 responses carry no message body on the wire (RFC 9112 §6.3).
-            if (valid.status == 204 or valid.status == 304) {
+            // Responses to HEAD and 204/304 responses carry no message body on the wire (RFC 9112 §6.3).
+            if (h.head_request or valid.status == 204 or valid.status == 304) {
                 rest = "";
                 l.left = 0;
                 l.over = .whole;
@@ -4244,6 +4386,8 @@ const Ends = struct {
     send_ms: u32 = send_timeout_ms,
     /// How long an exchange one side of which ended may stay quiet.
     half_open_ms: u32 = half_open_ms,
+    /// Total time allowed for the guest's reply head.
+    reply_head_ms: u32 = reply_head_ms,
 
     /// As `make`, the client on TCP as a real one is: what its own side holds comes before its end.
     fn makeTcp() anyerror!Ends {
@@ -4273,6 +4417,7 @@ const Ends = struct {
         up.setBody(e.mac, e.guest, early, body_len);
         up.send_ms = e.send_ms;
         up.half_open_ms = e.half_open_ms;
+        up.reply_head_ms = e.reply_head_ms;
         Forward.finishExchange(&up, head_ms, .{});
         sys.close(e.mac);
         sys.close(e.guest);
@@ -5653,4 +5798,271 @@ test "preview security H-2 unit: parseWebSocketUpgrade and validateWebSocketRepl
     for (bad_101s) |reply| {
         try testing.expect(!validateWebSocketReplyWithOpen(reply, key, true, 7, &open));
     }
+}
+
+test "preview security red-team 1: Link imagesrcset and anchor parameters are validated" {
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+    const blocked = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://127.0.0.1:9222/json 1x\"\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png 1x, http://127.0.0.1:9222/json 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png (a,b) 1x, http://169.254.169.254/latest 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://127.0.0.1:9222/json,\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png (unclosed, http://127.0.0.1/x 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http:\\/\\/127.0.0.1/x 1x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset*=utf-8''http%3A%2F%2F127.0.0.1%2Fx\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset*0=\"http://127.0.0.1/x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; imagesrcset=\"\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http://127.0.0.1:9222/json\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http:\\/\\/127.0.0.1/\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor*=utf-8''http%3A%2F%2F127.0.0.1%2F\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor\r\n\r\n",
+    };
+    for (blocked) |head| {
+        errdefer std.debug.print("expected blocked: {s}\n", .{head});
+        try testing.expectEqual(@as(?ValidReply, null), validateReplyHeadWithOpen(head, true, 7, &open));
+    }
+
+    const allowed = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/a-1x.png 1x, /a-2x.png 2x\"\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://3000.c7.localhost:20000/a.png 480w, https://example.com/b.png 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"/base\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http://3000.c7.localhost:20000/base\"\r\n\r\n",
+    };
+    for (allowed) |head| {
+        errdefer std.debug.print("expected allowed: {s}\n", .{head});
+        try testing.expect(validateReplyHeadWithOpen(head, true, 7, &open) != null);
+    }
+}
+
+test "preview security red-team 2: Link mid-token quote desync and malformed link-param rejected" {
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+    const blocked = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=a\", <http://127.0.0.1:9222/json>; rel=preload; y=\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=a\"b\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=\"a\"b\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=foo bar\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; =val\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; bad name=val\r\n\r\n",
+    };
+    for (blocked) |head| {
+        errdefer std.debug.print("expected blocked: {s}\n", .{head});
+        try testing.expectEqual(@as(?ValidReply, null), validateReplyHeadWithOpen(head, true, 7, &open));
+    }
+    try testing.expect(validateReplyHeadWithOpen(
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; rel=preload; as=style; crossorigin; title=\"a, <b, \\\"c\\\"\"\r\n\r\n",
+        true,
+        7,
+        &open,
+    ) != null);
+}
+
+test "preview security red-team 3: HEAD response with Content-Length is bodyless and drops trailing bytes" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+    var req_buf: [512]u8 = undefined;
+    var out: [4096]u8 = undefined;
+
+    // 1. Hostile guest appends trailing bytes to a HEAD response with Content-Length > 0:
+    // trailing bytes must NEVER be forwarded (both CONNECT and direct HTTP proxy).
+    for ([_]bool{ true, false }) |via_connect| {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\nSMUGGLED-TRAILING-BYTES!",
+            .keep_open_ms = 200,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = if (via_connect) blk: {
+            const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nHEAD /file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward });
+            const raw = try exchange(proxy, req, &out);
+            try testing.expect(std.mem.startsWith(u8, raw, established));
+            break :blk raw[established.len..];
+        } else blk: {
+            const req = try std.fmt.bufPrint(&req_buf, "HEAD http://{d}.c7.localhost:{d}/file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward });
+            break :blk try exchange(proxy, req, &out);
+        };
+        try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n", got);
+    }
+
+    // 2. Compliant guest answers HEAD with Content-Length: 10000 and keeps socket open:
+    // exchange finishes immediately instead of hanging for 10000 bytes.
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n",
+            .keep_open_ms = 2500,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const started = nowMs();
+        const req = try std.fmt.bufPrint(&req_buf, "HEAD /file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward });
+        const got = try exchange(forward, req, &out);
+        const elapsed = nowMs() - started;
+        try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n", got);
+        try testing.expect(elapsed < 1000);
+    }
+}
+
+test "preview security red-team 4: excessive 1xx interim heads are rejected" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+    var out: [4096]u8 = undefined;
+
+    // 9x 100 Continue in one burst exceeds interim_heads_max (8) -> 502 Bad Gateway.
+    const one_100 = "HTTP/1.1 100 Continue\r\n\r\n";
+    const nine_100 = one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = nine_100 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 502 "));
+    }
+
+    // Positive contrast: 8x 100 Continue followed by 200 OK succeeds.
+    const eight_100 = one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = eight_100 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.indexOf(u8, got, "HTTP/1.1 200 OK\r\n") != null);
+    }
+
+    // Slowloris reply head drip: 1 byte every 40ms with total reply_head_ms = 250ms must terminate
+    // at the absolute head_deadline rather than resetting reply_head_ms on every byte.
+    {
+        var e = try Ends.make();
+        e.reply_head_ms = 250;
+        defer sys.close(e.client);
+        const Drip = struct {
+            fn run(fd: Fd) void {
+                defer sys.close(fd);
+                const partial = "HTTP/1.1 200 OK\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                for (partial) |ch| {
+                    sendAll(fd, &.{ch}) catch return;
+                    sys.sleepMs(40);
+                }
+            }
+        };
+        const started = nowMs();
+        const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 0, 5000 });
+        const server = try std.Thread.spawn(.{}, Drip.run, .{e.server});
+        relay.join();
+        const elapsed = nowMs() - started;
+        server.join();
+        try testing.expect(elapsed >= 200 and elapsed < 1000);
+    }
+}
+
+test "preview security red-team 5: handshakeWebSocket exits promptly when mac client disconnects" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const SlowGuest = struct {
+        listener: Fd,
+        ended_ms: std.atomic.Value(u64) = .init(0),
+        fn run(s: *@This()) void {
+            if (!(io.socket.pollReadable(s.listener, 5000) catch false)) return;
+            const conn = (io.socket.acceptNext(s.listener) catch return) orelse return;
+            defer sys.close(conn);
+            setBlocking(conn);
+            var buf: [1024]u8 = undefined;
+            var got: usize = 0;
+            while (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null and got < buf.len) {
+                if (!(io.socket.pollReadable(conn, 2000) catch false)) return;
+                const n = io.socket.recvSome(conn, buf[got..]) catch return;
+                const r = n orelse return;
+                if (r == 0) return;
+                got += r;
+            }
+            // Never answer; wait up to 2.5s for the proxy to close the guest socket after mac left.
+            const started = nowMs();
+            if (io.socket.pollReadable(conn, 2500) catch false) {
+                var tmp: [16]u8 = undefined;
+                const n = c.recv(conn, &tmp, tmp.len, 0);
+                if (n <= 0) s.ended_ms.store(nowMs() - started + 1, .release);
+            }
+        }
+    };
+    var slow: SlowGuest = .{ .listener = listener };
+    const t = try std.Thread.spawn(.{}, SlowGuest.run, .{&slow});
+    var joined = false;
+    defer if (!joined) t.join();
+
+    var req_buf: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    {
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const connect = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward });
+        try sendAll(fd, connect);
+        try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(fd, &out)));
+        const ws_req = try std.fmt.bufPrint(&req_buf, "GET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .{ guest_port, forward });
+        try sendAll(fd, ws_req);
+        sys.sleepMs(50);
+    }
+    // Client closed; proxy must abort handshakeWebSocket and close guest promptly (< 1000 ms).
+    t.join();
+    joined = true;
+    const ended = slow.ended_ms.load(.acquire);
+    try testing.expect(ended > 0 and ended < 1000);
 }
