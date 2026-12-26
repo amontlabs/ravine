@@ -282,10 +282,94 @@ pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Butt
     button(mut v, key, label, tone, state, 0u8, move msg, look)
 }
 
-/// One of a few things to pick from, as a button: the one picked is the solid one, and VoiceOver reads which is.
+/// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
+/// unselected options sit recessed, and VoiceOver reads which is picked.
 pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, move msg: Msg, look: Look) {
     let flags = if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
-    button(mut v, key, label, if is_picked { .Primary } else { .Raised }, state, flags, move msg, look)
+    let radius = ravine.theme.RADIUS_CONTROL
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    let width = control_width(mut v, label, font)
+    let p = look.palette
+    let is_dark = look.appearance.is_dark()
+    if is_picked && state is .Ready {
+        let (bg, border, hover_bg, pressed_bg) = if is_dark {
+            (p.e4, p.line2_on_e4, ui.Color.over_srgb(p.e4, p.ink, 0.05), p.e3)
+        } else {
+            (p.e3, p.line2_on_e3, p.e2, p.e4)
+        }
+        v.button_box(key, label, .Fixed(width), .Fixed(CONTROL_HEIGHT), v.style(ui.Style {
+            bg: .Some(bg), hover_bg: .Some(hover_bg), pressed_bg: .Some(pressed_bg)
+            border_w: 1.0, border: .Some(border)
+            color: .Some(p.ink), radius, font
+        }), move msg)
+        v.describe(flags, "")
+        return
+    }
+    let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if !(state is .InFlight) { plate_recess(mut v, at, radius, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(film(p.e0, p.e2))
+            pressed_bg: .Some(ui.Color.clear())
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            hover_border: .Some(p.line2_on_e2)
+            color: .Some(if state is .Ready { p.ink2 } else { p.ink3 })
+            hover_color: .Some(p.ink)
+            radius, font
+        }), move msg)
+        match state {
+            .Ready => v.describe(flags, "")
+            .Disabled => v.describe(ui.DISABLED | flags, "")
+            .InFlight => {
+                v.describe(ui.DISABLED | flags, "In progress")
+                ghost_knob(mut v, "sent", at, radius, look)
+            }
+        }
+    }
+}
+
+/// A compact 24pt close key (`×`) for docks, inspector and modals. VoiceOver reads `label`.
+pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, look: Look) {
+    let p = look.palette
+    let size: f32 = 24.0
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
+            pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: unseen_font()
+        }), move msg)
+        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.text_box("glyph", "×", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(p.ink2), font: ui.Font.aligned(ravine.theme.FONT_SIZE_BODY, look.label_face, .Center)
+            }))
+        }
+    }
+}
+
+/// Ravine's 18pt brand mark (`R1` overhang `r` enclosing its Clay core). Decorative; VoiceOver skips it.
+pub fn brand_mark_18<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
+    let size = ravine.geometry.APERTURE_SIZES_TITLEBAR
+    let s = size / ravine.geometry.BRAND_MARK_VIEW_BOX
+    let p = look.palette
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.decorative()
+        paint(mut v, ui.PaintRect {
+            at: ui.Rect.new(30.0 * s, 29.2 * s, 22.4 * s, 24.4 * s), fill: p.clay, radius: 1.5
+        })
+        v.canvas_static("hood", ui.Size { w: size, h: size }) { mut c =>
+            let hood = ui.canvas.StrokeStyle { width: 11.6 * s, ink: p.ink }
+            c.line(ui.canvas.Pt.new(17.0 * s, 53.4 * s), ui.canvas.Pt.new(17.0 * s, 30.0 * s), hood)
+            c.quad_bezier(
+                ui.canvas.Pt.new(17.0 * s, 30.4 * s),
+                ui.canvas.Pt.new(17.0 * s, 16.2 * s),
+                ui.canvas.Pt.new(32.6 * s, 16.2 * s),
+                hood,
+            )
+            c.line(ui.canvas.Pt.new(32.2 * s, 16.2 * s), ui.canvas.Pt.new(52.2 * s, 16.2 * s), hood)
+        }
+    }
 }
 
 /// The font of a label that only VoiceOver reads, on a control whose words are drawn over it. It takes no
@@ -374,9 +458,9 @@ pub fn optical_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg
             hover_bg: .Some(film(look.palette.e0, look.palette.e2))
             pressed_bg: .Some(ui.Color.clear())
             border_w: 1.0
-            border: .Some(ui.Color.clear())
+            border: .Some(look.palette.line2)
             hover_border: .Some(look.palette.line2_on_e2)
-            color: .Some(look.palette.ink2)
+            color: .Some(look.palette.ink)
             radius, font
         }), move msg)
     }
@@ -1064,7 +1148,8 @@ priv fn Span.between(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<Sp
 /// marks for each of `ravine.copy.STRATA`, and Clay calipers around a receipt. From `damage` on, the record no
 /// longer holds. A drag trims the receipt or sweeps a new one, and `send` hears of it as it goes. The arrow keys
 /// trim it too, Return holds it and Escape lets it go. `label` names the bench for VoiceOver.
-pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, columns: [ravine.presenter.GrainColumn], checkpoints: [Checkpoint], receipt: Receipt, damage: Option<f32>, look: Look, send: |Caliper| -> Msg) {
+/// `scale` optionally holds `(from_ns, to_ns, utc_offset_s)` for the clock scale strip at the foot.
+pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, columns: [ravine.presenter.GrainColumn], checkpoints: [Checkpoint], receipt: Receipt, damage: Option<f32>, scale: Option<(i64, i64, i64)>, look: Look, send: |Caliper| -> Msg) {
     let height = ravine.geometry.GRAIN_BENCH_HEIGHT
     let floor = ravine.geometry.GRAIN_BENCH_SCALE_TOP
     let rail = ravine.geometry.GRAIN_BENCH_RAIL_BASELINE
@@ -1094,6 +1179,42 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             }
         }
         if jaws is .Some((a, b)) { paint_calipers(mut v, a, b, floor, look) }
+        if !checkpoints.is_empty() && width >= 80.0 {
+            let cp_font = ui.Font.sized(9.0, look.mono_face)
+            let cp_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: cp_font })
+            v.row("cp_labels", ui.Box { h: .Fixed(12.0), align: .Start }) { mut v =>
+                v.decorative()
+                let cursor: f32 = 0.0
+                for i in 0..checkpoints.len() {
+                    let c = checkpoints[i]
+                    let x = bench_x(c.at, width)
+                    let tag = "#${c.number}"
+                    let tw = std.f32.ceil(v.measure_text(tag, cp_font)) + 2.0
+                    let lx = if x + 4.0 + tw <= width - 2.0 { x + 4.0 } else { x - 4.0 - tw }
+                    if lx >= cursor + 2.0 && lx + tw <= width - 2.0 {
+                        v.row_ix(i, ui.Box { w: .Fixed(lx - cursor + tw), h: .Fixed(12.0), pad: ui.Insets { left: lx - cursor } }) { mut v =>
+                            v.text_box("tag", tag, .Fixed(tw), .Fixed(12.0), cp_ink)
+                        }
+                        cursor = lx + tw
+                    }
+                }
+            }
+        }
+        if scale is .Some((from_ns, to_ns, offset_s)) && to_ns > from_ns && width >= 180.0 {
+            let scale_font = ui.Font.sized(8.5, look.mono_face)
+            let scale_left = v.style(ui.Style { color: .Some(look.palette.ink2), font: scale_font })
+            let scale_mid = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.aligned(8.5, look.mono_face, .Center) })
+            let scale_right = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.aligned(8.5, look.mono_face, .Right) })
+            let mid_ns = from_ns + (to_ns - from_ns) / 2
+            v.col("scale_wrap", ui.Box { h: .Fill, pad: ui.Insets { top: floor - 1.0, left: start, right: ravine.geometry.GRAIN_BENCH_PAD_RIGHT } }) { mut v =>
+                v.decorative()
+                v.row("scale", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v =>
+                    v.text_box("start", clock(from_ns, offset_s), .Fill, .Fixed(11.0), scale_left)
+                    v.text_box("mid", clock(mid_ns, offset_s), .Fill, .Fixed(11.0), scale_mid)
+                    v.text_box("end", clock(to_ns, offset_s), .Fill, .Fixed(11.0), scale_right)
+                }
+            }
+        }
         if shown is .Some(span) {
             action_area(mut v, label, if span.from == 0 { "Up to #${span.to}" } else { "#${span.from} → #${span.to}" }, send(.Hold { span }))
         } else {
@@ -1153,7 +1274,8 @@ priv fn paint_column<Msg>(mut v: ui.View<Msg>, column: ravine.presenter.GrainCol
         let count = column.counts[stratum]
         if count > 0 {
             let height: f32 = if count == 1 { 2.0 } else if count <= 3 { 3.0 } else { 4.0 }
-            fill(mut v, x, top + stratum.to_f32() * pitch - height / 2.0, 1.0, height, ink)
+            let bar_w: f32 = if count == 1 { 1.5 } else { 2.0 }
+            fill(mut v, x, top + stratum.to_f32() * pitch - height / 2.0, bar_w, height, ink)
         }
     }
     // What a program said and nobody checked is dotted, never a bar.
@@ -1440,6 +1562,40 @@ pub fn overview_ridge<Msg>(
             }
         }
         if has_forks { draw_forks(mut v, width, lanes, hover, look) }
+        let has_cp = lanes.any { lane => !lane.checkpoints.is_empty() }
+        if has_cp && width >= 80.0 {
+            let cp_font = ui.Font.sized(9.0, look.mono_face)
+            let cp_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: cp_font })
+            v.col("cp_labels", ui.Box.fill()) { mut v =>
+                v.decorative()
+                for i in 0..lanes.len() {
+                    let cps = lanes[i].checkpoints
+                    v.row_ix(i, ui.Box { h: .Fixed(pitch), align: .End, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+                        let cursor: f32 = 0.0
+                        for k in 0..cps.len() {
+                            let c = cps[k]
+                            if c.is_inherited { continue }
+                            let x = std.f32.round(ui.clamp01(c.at) * width)
+                            let tag = "#${c.number}"
+                            let tw = std.f32.ceil(v.measure_text(tag, cp_font)) + 2.0
+                            let has_fork_here = false
+                            for j in 0..lanes.len() {
+                                if fork_of(lanes, j) is .Some(fk) && fk.parent == i && (fk.at * width - x).abs() <= 10.0 {
+                                    has_fork_here = true
+                                }
+                            }
+                            let lx = if !has_fork_here && x + 4.0 + tw <= width - 2.0 { x + 4.0 } else { x - 4.0 - tw }
+                            if lx >= cursor + 2.0 && lx + tw <= width - 2.0 {
+                                v.row_ix(k, ui.Box { w: .Fixed(lx - cursor + tw), h: .Fixed(12.0), pad: ui.Insets { left: lx - cursor } }) { mut v =>
+                                    v.text_box("tag", tag, .Fixed(tw), .Fixed(12.0), cp_ink)
+                                }
+                                cursor = lx + tw
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if hover is .Some(_) || selected is .Some(_) {
             v.stack("crosshair", ui.Box.fill()) { mut v =>
                 v.decorative()
@@ -1607,6 +1763,31 @@ pub fn fits<Msg>(mut v: ui.View<Msg>, text: str, width: f32, style: ui.StyleId) 
     v.measure_text(text, font) <= ui.nonneg_f32(width)
 }
 
+/// How many bytes of `text` fit in `width` without an ellipsis, breaking cleanly after `?`, `&`, or `/`
+/// near the end of line 1 when wrapping URLs. Allocates nothing.
+pub fn fit_prefix<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let room = ui.nonneg_f32(width)
+    if v.measure_text(text, font) <= room { return text.len() }
+    let (low, high) = (0u64, text.len())
+    loop {
+        if high <= low { break }
+        let half = ui.snap_utf8_cluster(text, 0, text.len(), low + (high - low) / 2)
+        let middle = if half > low { half } else { ui.snap_utf8_cluster(text, 0, text.len(), high - 1) }
+        if middle <= low { break }
+        let shown: view str = text[0..middle]
+        if v.measure_text(shown, font) <= room { low = middle } else { high = middle }
+    }
+    if low == 0 || low >= text.len() { return low }
+    let floor = low * 3 / 5
+    let i = low
+    while i > floor {
+        let ch = text.byte(i - 1)
+        if ch == '?' || ch == '&' || ch == '/' { return i }
+        i -= 1
+    }
+    low
+}
+
 /// How many bytes of `text` fit in `width` with an ellipsis after them: all of them when the whole fits. The
 /// widest start is found by halving, since text only grows wider with each letter, and each cut falls where
 /// one letter ends, never inside an accent or an emoji.
@@ -1696,8 +1877,16 @@ pub fn flat_style(held: Held, look: Look) -> ui.Style {
 /// The whole of the open stack as a row to pick, which lights under the pointer and stays lit while held.
 /// VoiceOver reads `label`, then `value`.
 pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, move msg: Msg, look: Look) {
+    let p = look.palette
+    let is_dark = look.appearance.is_dark()
+    let sel_bg = if is_dark { p.e3 } else { p.e4 }
+    let sel_border = if is_dark { p.line2_on_e3 } else { p.line2_on_e4 }
+    let hover_bg = if is_dark { p.e2 } else { p.e4 }
     v.button_box("pick", label, .Fill, .Fill, v.style(ui.Style {
-        bg: .Some(if held != .Off { look.palette.e2 } else { ui.Color.clear() }), hover_bg: .Some(look.palette.e2)
+        bg: .Some(if held != .Off { sel_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if held != .Off { sel_bg } else { hover_bg })
+        border_w: 1.0
+        border: .Some(if held != .Off { sel_border } else { ui.Color.clear() })
         pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR)
     }), move msg)
     let flags = match held { .Off => ui.SELECTABLE, .On => ui.SELECTABLE | ui.SELECTED, .Open => ui.SELECTABLE | ui.EXPANDED }
@@ -1731,9 +1920,31 @@ pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look:
         v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
         let recess = v.style(ui.Style {
             pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
-            border: .Some(p.line_on_e0), color: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+            border: .Some(p.line_on_e0)
+            color: .Some(if value.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+            font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         })
         v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+    }
+}
+
+/// Distinct caption, placeholder and current value for `field_with`.
+@derive(Copy)
+pub struct FieldText { pub caption: view str, pub placeholder: view str, pub value: view str }
+
+/// Same as `field`, with distinct `placeholder` text shown in muted ink while `value` is empty.
+@inline
+pub fn field_with<Msg>(mut v: ui.View<Msg>, key: str, text: FieldText, look: Look, send: |move str| -> Msg) {
+    let p = look.palette
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("caption", text.caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+        let recess = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+            border: .Some(p.line_on_e0)
+            color: .Some(if text.value.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+            font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        })
+        v.field("field", text.placeholder, text.value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move next => send(move next) }
     }
 }
 

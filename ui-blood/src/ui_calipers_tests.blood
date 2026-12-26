@@ -464,7 +464,7 @@ test "Exp 8b-1: HoverLayoutShift (tol_pt: 0.0) across Overview, Workspace lenses
         assert shifts == ""
         total_controls += n
     }
-    assert total_controls == 227u64
+    assert total_controls == 239u64
 }
 
 test "Exp 8b-2: TestText.default_fractional() (7.375pt / 16.25pt) passes strict lint_layout + lint_contrast across all screens" {

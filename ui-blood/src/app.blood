@@ -263,13 +263,48 @@ pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
     }
 }
 
-/// When something shown is another with nothing told, on the window's own clock: a line at the foot of the window
-/// goes, an aperture lets go of a line, or the axis of Overview falls a minute behind.
+/// Minimum cadence for background aperture aging refreshes so expiring 5-minute lines coalesce cleanly
+/// instead of spinning Metal at 1 kHz.
+priv const AGING_FLOOR_NS: i64 = 2_000_000_000
+/// Minimum cadence for toast expiry checks so an overdue toast never spins at 1 ms.
+priv const TOAST_FLOOR_NS: i64 = 50_000_000
+
+/// Whether any followed live computer is actively advancing timeline time.
+priv fn has_active_computer(fleet: ravine.presenter.Fleet) -> bool {
+    for host in fleet.hosts {
+        if !host.is_followed || host.phase != .Live { continue }
+        for c in host.computers {
+            if c.state is .Running | .SettingUp | .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// When something shown is another with nothing told, on the window's own clock: a hover preview opens or
+/// closes, a toast expires, an aperture lets go of aging lines (coalesced to `AGING_FLOOR_NS`), or the
+/// axis of Overview falls a minute behind while a computer is active. Returns `std.u64.MAX` when idle.
 pub fn App.due_ns(app: App) -> u64 {
-    let next = std.num.min(app.toasts_until_ns, if app.s.place == .Overview { app.lanes.next_change_ns } else { app.shown.next_change_ns })
-    next = std.num.min(next, app.clock.now_ns.saturating_add(MINUTE))
-    let due = app.host_ns.saturating_add(std.num.max<i64>(next.saturating_sub(app.clock.now_ns), 1_000_000).to_u64())
-    if app.s.place == .Overview && app.overview.preview_due_ns() is .Some(preview) { std.num.min(due, preview) } else { due }
+    let due = std.u64.MAX
+    if app.toasts_until_ns < std.i64.MAX {
+        let delta = std.num.max<i64>(app.toasts_until_ns.saturating_sub(app.clock.now_ns), TOAST_FLOOR_NS)
+        due = std.num.min(due, app.host_ns.saturating_add(delta.to_u64()))
+    }
+    let aging = if app.s.place == .Overview { app.lanes.next_change_ns } else { app.shown.next_change_ns }
+    if aging < std.i64.MAX {
+        let delta = std.num.max<i64>(aging.saturating_sub(app.clock.now_ns), AGING_FLOOR_NS)
+        due = std.num.min(due, app.host_ns.saturating_add(delta.to_u64()))
+    }
+    if app.s.place == .Overview && !app.lanes.lanes.is_empty() && has_active_computer(app.fleet) {
+        let axis_due = app.lanes.to_ns.saturating_add(MINUTE)
+        let delta = std.num.max<i64>(axis_due.saturating_sub(app.clock.now_ns), AGING_FLOOR_NS)
+        due = std.num.min(due, app.host_ns.saturating_add(delta.to_u64()))
+    }
+    if app.s.place == .Overview && app.overview.preview_due_ns() is .Some(preview) {
+        due = std.num.min(due, preview)
+    }
+    due
 }
 
 // What the window is told
@@ -314,7 +349,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             for told in move msgs { tell(mut app, move told) }
             if moved && jump_seq is .Some(seq) { app.scroll_to_line = .Some(ravine.state.LineSelection.at(seq)) }
             if is_filter { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
-            if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, naming) }
+            if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) }
             if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
                 app.focus = ravine.overview.history_row_id(stage(), app.entries, app.engines, row)
             }
@@ -346,18 +381,23 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             while ravine.presenter.MacShellApi.poll_event() is .Some(event) { tell_mac(mut app, event) }
         }
         .Due => {
-            if app.toasts_until_ns <= app.clock.now_ns {
+            let toast_went = app.toasts_until_ns <= app.clock.now_ns
+            if toast_went {
                 app.toasts.clear()
                 app.toasts_until_ns = std.i64.MAX
             }
             if app.s.place == .Overview {
                 let ticked = app.overview.tick(app.host_ns)
-                if !ticked || app.lanes.next_change_ns <= app.clock.now_ns || app.clock.now_ns.saturating_sub(app.lanes.to_ns) >= MINUTE { look_at_lanes(mut app) }
+                let lanes_due = app.lanes.next_change_ns <= app.clock.now_ns
+                    || (!app.lanes.lanes.is_empty() && has_active_computer(app.fleet) && app.clock.now_ns.saturating_sub(app.lanes.to_ns) >= MINUTE)
+                if lanes_due || (!ticked && !toast_went) { look_at_lanes(mut app) }
                 if app.overview.preview_target() is .Some((host, computer)) {
                     app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
                     app.overview_chamber_for = .Some((host, computer))
                 }
-            } else { read_shown(mut app, READ_CHAMBER | READ_PAST) }
+            } else if !toast_went || app.shown.next_change_ns <= app.clock.now_ns {
+                read_shown(mut app, READ_CHAMBER | READ_PAST)
+            }
         }
         .DeckFocus(has_focus) => {
             // A click anywhere else puts the deck away, once it had the keyboard to lose.

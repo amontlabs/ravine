@@ -128,21 +128,71 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
     return YES;
 }
 
-// One newline at the end of what is pasted ends the copied line and is not part of the secret. Text of
-// several lines is left out whole: AppKit would put spaces where nobody can see them.
-- (BOOL)textView:(NSTextView *)editor shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)text {
-    NSUInteger at = [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location;
-    if (!text || at == NSNotFound) return YES;
-    NSString *line = [text substringToIndex:at], *rest = [text substringFromIndex:at];
+// Strips a single trailing line ending (`\n`, `\r`, or `\r\n`). Rejects multi-line text so neither
+// paste nor programmatic/VoiceOver AX value writes can inject hidden newlines or spaces.
+static NSString *sanitize_secret_value(NSString *value, BOOL *rejected, BOOL *created) {
+    *rejected = NO;
+    *created = NO;
+    if (!value) return @"";
+    NSUInteger at = [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location;
+    if (at == NSNotFound) return value;
+    NSString *line = [value substringToIndex:at];
+    NSString *rest = [value substringFromIndex:at];
     if ([@[@"\n", @"\r", @"\r\n"] containsObject:rest]) {
-        [editor insertText:line replacementRange:range];
-    } else {
-        rv_push(RAVINE_MAC_SECRET_LINES, 0);
-        NSBeep();
+        wipe_text(rest);
+        *created = YES;
+        return line;
     }
     wipe_text(line);
     wipe_text(rest);
+    *rejected = YES;
+    return nil;
+}
+
+// One newline at the end of what is pasted ends the copied line and is not part of the secret. Text of
+// several lines is left out whole: AppKit would put spaces where nobody can see them.
+- (BOOL)textView:(NSTextView *)editor shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)text {
+    if (!text) return YES;
+    BOOL rejected = NO, created = NO;
+    NSString *clean = sanitize_secret_value(text, &rejected, &created);
+    if (!rejected && !created) return YES;
+    if (rejected) {
+        rv_push(RAVINE_MAC_SECRET_LINES, 0);
+        NSBeep();
+    } else {
+        [editor insertText:clean replacementRange:range];
+        wipe_text(clean);
+    }
     return NO;
+}
+
+- (void)setStringValue:(NSString *)stringValue {
+    BOOL rejected = NO, created = NO;
+    NSString *clean = sanitize_secret_value(stringValue, &rejected, &created);
+    (void)created;
+    if (rejected) {
+        rv_push(RAVINE_MAC_SECRET_LINES, 0);
+        NSBeep();
+        return;
+    }
+    // NSSecureTextFieldCell retains `clean` directly; `wipe` overwrites it when taken or hidden.
+    [super setStringValue:clean];
+}
+
+- (void)setAccessibilityValue:(id)accessibilityValue {
+    if ([accessibilityValue isKindOfClass:NSString.class]) {
+        BOOL rejected = NO, created = NO;
+        NSString *clean = sanitize_secret_value((NSString *)accessibilityValue, &rejected, &created);
+        (void)created;
+        if (rejected) {
+            rv_push(RAVINE_MAC_SECRET_LINES, 0);
+            NSBeep();
+            return;
+        }
+        [super setStringValue:clean];
+        return;
+    }
+    [super setAccessibilityValue:accessibilityValue];
 }
 @end
 

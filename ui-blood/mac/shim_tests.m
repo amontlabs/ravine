@@ -744,6 +744,22 @@ static void test_secret(void) {
     [editor doCommandBySelector:@selector(insertTab:)];
     CHECK(!field.currentEditor && next_is(RAVINE_MAC_SECRET_FOCUS, 0) && next_is(RAVINE_MAC_SECRET_KEY, 9));
 
+    // Programmatic and AX value writes strip a single trailing line ending and reject multi-line values.
+    field.stringValue = @"prog-secret\r\n";
+    CHECK(next_is(RAVINE_MAC_NONE, 0));
+    CHECK(ravine_mac_secret_take(g_host, out, sizeof out, &len) == 1 && len == 11 && memcmp(out, "prog-secret", 11) == 0);
+    memset_s(out, sizeof out, 0, sizeof out);
+    field.stringValue = @"bad\nmulti";
+    CHECK(next_is(RAVINE_MAC_SECRET_LINES, 0));
+    CHECK(ravine_mac_secret_take(g_host, out, sizeof out, &len) == 0 && len == 0);
+    [field setAccessibilityValue:@"ax-secret\n"];
+    CHECK(next_is(RAVINE_MAC_NONE, 0));
+    CHECK(ravine_mac_secret_take(g_host, out, sizeof out, &len) == 1 && len == 9 && memcmp(out, "ax-secret", 9) == 0);
+    memset_s(out, sizeof out, 0, sizeof out);
+    [field setAccessibilityValue:@"ax\nmulti"];
+    CHECK(next_is(RAVINE_MAC_SECRET_LINES, 0));
+    CHECK(ravine_mac_secret_take(g_host, out, sizeof out, &len) == 0 && len == 0);
+
     ravine_mac_secret_hide(g_host);
     CHECK(!field_of(g_host) && field.stringValue.length == 0);
     ravine_mac_secret_hide(g_host);

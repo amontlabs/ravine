@@ -114,7 +114,7 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
             ravine.parts.aperture_stratum_32(mut v, "spine", ravine.geometry.APERTURE_SIZES_SPINE_CAP, page.aperture, look)
             ravine.parts.aperture_chamber_96(mut v, "chamber", "atlas, Running", page.aperture, PARTICLES, page.overflow, page.line, look) { did => .Chamber { did } }
         }
-        ravine.parts.grain_bench(mut v, "bench", "Record of atlas", WIDTH, page.columns, page.checkpoints, page.receipt, page.damage, look) { caliper =>
+        ravine.parts.grain_bench(mut v, "bench", "Record of atlas", WIDTH, page.columns, page.checkpoints, page.receipt, page.damage, .None, look) { caliper =>
             .Trim { caliper }
         }
         ravine.parts.overview_ridge(mut v, "overview", "Computers", WIDTH, page.lanes, page.place, page.picked, page.sweep, look) { did =>

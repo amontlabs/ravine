@@ -435,7 +435,7 @@ priv const LENS_KINDS: [ravine.presenter.Lens; 4] = [.Record, .Diff, .Network, .
 /// The styles of the rows, made once a frame for all of them.
 @derive(Copy)
 priv struct Inks {
-    number: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, bad: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId
+    number: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, bad: ui.StyleId, bad_left: ui.StyleId, added: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId
     /// What a program says and nobody checked.
     report: ui.StyleId
 }
@@ -450,6 +450,8 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
         soft: v.style(ui.Style { color: .Some(look.palette.ink2), font: mono })
         right: v.style(ui.Style { color: .Some(look.palette.ink2), font: right })
         bad: v.style(ui.Style { color: .Some(look.palette.bad), font: right })
+        bad_left: v.style(ui.Style { color: .Some(look.palette.bad), font: mono })
+        added: v.style(ui.Style { color: .Some(look.palette.emerald), font: mono })
         word: v.style(ui.Style { color: .Some(look.palette.ink), font: sans })
         quiet: v.style(ui.Style { color: .Some(look.palette.ink3), font: sans })
         report: v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(small, look.italic_face) })
@@ -588,7 +590,11 @@ pub fn draw_spine<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
         ravine.parts.plate_well(mut v, ui.Rect.new(0.0, 0.0, data.width, SPINE), 0.0, look)
         draw_left_cap(mut v, s, data, left, look, send)
         let receipt = ravine.parts.Receipt { held: receipt_of(s, data.bench, data.window.answer.receipt_status), preview: data.screen.preview }
-        ravine.parts.grain_bench(mut v, "bench", "Record over time", ui.nonneg_f32(data.width - left - now - cap), data.columns, data.bench.checkpoints, receipt, data.bench.damage, look) { caliper =>
+        let scale: Option<(i64, i64, i64)> = if !data.bench.stretches.is_empty() {
+            let own = data.bench.stretches.len() - 1
+            .Some((data.bench.stretches[0].from_ns, data.bench.stretches[own].to_ns, data.utc_offset_s))
+        } else { .None }
+        ravine.parts.grain_bench(mut v, "bench", "Record over time", ui.nonneg_f32(data.width - left - now - cap), data.columns, data.bench.checkpoints, receipt, data.bench.damage, scale, look) { caliper =>
             send(.Trim(caliper))
         }
         v.row("now", ui.Box { w: .Fixed(now), align: .Center, justify: .Center }) { mut v =>
@@ -1063,7 +1069,8 @@ priv fn rows_of(s: ravine.state.State, data: WorkspaceData) -> (u64, str) {
             if data.diff.value is .Some(diff) {
                 for change in diff.rows { if contains_ci(change.path, s.filter.search) { file_n += 1 } }
             }
-            let total = since_n + gap_n + file_n
+            let disk_head_n: u64 = if data.diff.value is .Some(_) && (gap_n > 0 || file_n > 0) { 1 } else { 0 }
+            let total = since_n + disk_head_n + gap_n + file_n
             let empty = if data.diff.value is .Some(_) {
                 if has_search(s.filter.search) { "No files match" } else { "No changes on disk" }
             } else if data.diff.code == 0 {
@@ -1157,7 +1164,7 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.st
     let said: view str = if is_break { words.spoken_failed } else if whole == .Damaged { words.spoken_damaged } else { words.spoken }
     draw_row(mut v, key, words.summary, said, i, rail, whole, picked(rows, id), send(pick(rows, id)), send(.App(.CopySelection)), send(.OpenInspector), look) { mut v =>
         v.text_box("seq", ravine.parts.grouped(line.seq), .Fixed(56.0), .Fixed(LINE), inks.number)
-        v.text_box("time", if line.row is .Some(row) { ravine.parts.clock(row.time_ns, data.utc_offset_s) } else { "" }, .Fixed(64.0), .Fixed(LINE), inks.soft)
+        v.text_box("time", if line.row is .Some(row) { ravine.parts.clock(row.time_ns, data.utc_offset_s) } else { "—" }, .Fixed(64.0), .Fixed(LINE), inks.soft)
         v.text_box("kind", words.kind, .Fixed(48.0), .Fixed(LINE), inks.word)
         let left = width - 242.0
         if tag_of(rail) is .Some((tag, tone)) { left -= draw_tag(mut v, "tag", tag, tone, look) }
@@ -1213,11 +1220,23 @@ priv fn diff_to_checkpoint(s: ravine.state.State, data: WorkspaceData) -> Option
     }
 }
 
-/// Live `"Since #N"` recorded file changes & inline disk gaps, then real/fallback disk gaps for the diff span,
-/// then each snapshot file that changed and whose path holds `search`. Snapshot `DiffRow`s never paint carmine;
+/// The checkpoint span label for the Diff disk-comparison header (SSO, zero heap allocs).
+priv fn diff_span_label(s: ravine.state.State, data: WorkspaceData) -> str {
+    let span: Option<ravine.parts.Span> = match s.span {
+        .Receipt { from, to } => .Some(ravine.parts.Span { from: if from == 0 { data.bench.before(to) ?? 0 } else { from }, to })
+        .Live => last_receipt(data.row, data.bench)
+    }
+    let .Some(pair) = span else { return "" }
+    if pair.from > 0 { "#${pair.from} → #${pair.to}" } else { "start → #${pair.to}" }
+}
+
+/// Live `"Since #N"` recorded file changes & inline disk gaps, then `"Disk at #A → #B"` header,
+/// then real/fallback disk gaps for the diff span, then each snapshot file that changed and whose path holds `search`.
+/// Snapshot `DiffRow`s compare disk state (not record lines) so they draw no epistemic rail and never paint carmine;
 /// record-derived rows scope carmine strictly by `data.bench.is_damaged(computer, seq)`.
 priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, search: str, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let i: u64 = 0
+    let has_since = s.span == .Live && data.since is .Some(_)
     // 1. Live "Since #N" section (recorded file changes & inline file gaps since last checkpoint).
     if s.span == .Live && data.since is .Some(since) {
         if i >= at.first && i < at.end {
@@ -1227,7 +1246,11 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
                 let gap_w: f32 = if since.may_lack_lines {
                     std.f32.ceil(v.measure_text(ravine.copy.EPISTEMIC_BADGES_GAP, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) + 22.0
                 } else { 0.0 }
-                ravine.parts.cut_text(mut v, "heading", since.heading, ui.nonneg_f32(left - gap_w), inks.word)
+                let head_w = std.num.min<f32>(
+                    std.f32.ceil(v.measure_text(since.heading, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face))) + 2.0,
+                    ui.nonneg_f32(left - gap_w),
+                )
+                ravine.parts.cut_text(mut v, "heading", since.heading, head_w, inks.word)
                 if since.may_lack_lines { ravine.parts.optical_badge(mut v, "tag", ravine.copy.EPISTEMIC_BADGES_GAP, .Waiting, look) }
                 v.space()
                 v.text_box("count", since.count_words, .Fixed(count_w), .Fixed(LINE), inks.right)
@@ -1251,7 +1274,23 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             i += 1
         }
     }
-    // 2. Real RecordLine disk gaps for the diff span (or fallback summary Fact gaps when none are read).
+    // 2. Snapshot disk-diff section header ("Disk at #A → #B" / "Δ size").
+    let has_gaps = !data.diff_gaps.is_empty() || (data.diff.value is .Some(d) && !d.gaps.is_empty())
+    let has_files = data.diff.value is .Some(d) && d.rows.any({ r => contains_ci(r.path, search) })
+    if data.diff.value is .Some(_) && (has_gaps || has_files) {
+        if i >= at.first && i < at.end {
+            v.row("disk_head", ui.Box { h: .Fixed(ROW), align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+                if has_since { ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, width, 1.0), look) }
+                v.text("label", "Disk at", inks.quiet)
+                let span_text = diff_span_label(s, data)
+                if !span_text.is_empty() { v.text("span", span_text, inks.soft) }
+                v.space()
+                v.text_box("delta", "Δ size", .Fixed(110.0), .Fixed(LINE), inks.number)
+            }
+        }
+        i += 1
+    }
+    // 3. Real RecordLine disk gaps for the diff span (or fallback summary Fact gaps when none are read).
     if !data.diff_gaps.is_empty() {
         for k in 0..data.diff_gaps.len() {
             if i >= at.first && i < at.end { draw_diff_gap(mut v, data, data.diff_gaps[k], 3_000_000 + k, i, width, inks, look, send) }
@@ -1274,12 +1313,12 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             i += 1
         }
     }
-    // 3. Snapshot diff rows (filesystem comparison: never carmine).
+    // 4. Snapshot diff rows (filesystem comparison: no epistemic rail, never carmine).
     let .Some(diff) = data.diff.value else { return }
     for row_idx in 0..diff.rows.len() {
         let change = diff.rows[row_idx]
         if !contains_ci(change.path, search) { continue }
-        if i >= at.first && i < at.end { draw_change(mut v, data, change, row_idx, rows, i, width, inks, look, send) }
+        if i >= at.first && i < at.end { draw_change(mut v, data, change, row_idx, rows, width, inks, look, send) }
         i += 1
     }
 }
@@ -1313,17 +1352,30 @@ priv fn draw_diff_gap<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, gap: DiffGa
 /// What is said of a row that stands for more than one line: whether the record it was read from still holds.
 priv fn said_of(whole: Holds) -> str { if whole == .Damaged { "record damaged" } else { "" } }
 
-priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravine.presenter.DiffRow, row_idx: u64, rows: ravine.state.Rows, i: u64, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravine.presenter.DiffRow, row_idx: u64, rows: ravine.state.Rows, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_picked = match data.screen.selected_diff {
         .Some(sel) => sel == change.path
         .None => rows.selected == .Some(ravine.state.LineSelection.at(row_idx))
     }
     let held: ravine.parts.Held = if is_picked { .On } else { .Off }
-    // Snapshot diff rows compare files on disk, not record lines: never paint carmine.
-    draw_row(mut v, 4_000_000 + row_idx, change.path, "", i, .Fact, .Whole, held, send(.PickDiff(row_idx)), send(.App(.CopySelection)), send(.OpenInspector), look) { mut v =>
-        v.text("kind", match change.kind { .Added => "A", .Changed => "M", .Removed => "D" }, if change.kind == .Removed { inks.bad } else { inks.soft })
-        ravine.parts.cut_text(mut v, "path", change.path, width - 180.0, inks.mono)
-        v.text_box("delta", delta_words(change), .Fixed(110.0), .Fixed(LINE), inks.right)
+    // Snapshot diff rows compare files on disk, not record lines: no epistemic rail, never carmine.
+    v.stack_ix(4_000_000 + row_idx, ui.Box { h: .Fixed(ROW) }) { mut v =>
+        ravine.parts.pick_area(mut v, change.path, "", held, send(.PickDiff(row_idx)), look)
+        if held == .On {
+            v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true }, send(.App(.CopySelection)))
+            v.on_key(.Enter, ui.Mods {}, send(.OpenInspector))
+        }
+        v.row("cells", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+            v.decorative()
+            let (letter, kind_ink) = match change.kind {
+                .Added => ("A", inks.added)
+                .Changed => ("M", inks.soft)
+                .Removed => ("D", inks.bad_left)
+            }
+            v.text_box("kind", letter, .Fixed(14.0), .Fixed(LINE), kind_ink)
+            ravine.parts.cut_text(mut v, "path", change.path, ui.nonneg_f32(width - 166.0), inks.mono)
+            v.text_box("delta", delta_words(change), .Fixed(110.0), .Fixed(LINE), inks.right)
+        }
     }
 }
 
@@ -1420,32 +1472,42 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
     v.col("inspector", ui.Box { w: .Fixed(INSPECTOR), h: .Fill, pad, gap: 8.0 }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, 1.0, ui.nonneg_f32(data.frame.h - LENSBAR)), look)
         let .Some(picked) = selected else {
+            draw_inspector_head(mut v, "Inspector", look, send)
             v.text("none", "Nothing picked", inks.quiet)
             return
         }
         match s.lens {
-            .Record => if data.inspected is .Some(inspected) { draw_inspected(mut v, data, inspected, inks, look, send) } else { v.text("reading", "Reading the line", inks.quiet) }
-            .Diff => if data.diff.value is .Some(diff) {
-                let shown = false
-                for idx in 0..diff.rows.len() {
-                    let change = diff.rows[idx]
-                    let matches = match data.screen.selected_diff {
-                        .Some(sel) => sel == change.path
-                        .None => idx == picked.seq
-                    }
-                    if !matches { continue }
-                    shown = true
-                    draw_field(mut v, 0, "path", change.path, inks)
-                    draw_field(mut v, 1, "change", match change.kind { .Added => "added", .Changed => "changed", .Removed => "removed" }, inks)
-                    draw_field(mut v, 2, "before", if change.size_before is .Some(n) { size_words(n) } else { "—" }, inks)
-                    draw_field(mut v, 3, "after", if change.size_after is .Some(n) { size_words(n) } else { "—" }, inks)
-                    break
-                }
-                if !shown { v.text("none", "Nothing picked", inks.quiet) }
+            .Record => if data.inspected is .Some(inspected) {
+                draw_inspected(mut v, data, inspected, inks, look, send)
             } else {
-                v.text("none", "Nothing picked", inks.quiet)
+                draw_inspector_head(mut v, "Inspector", look, send)
+                v.text("reading", "Reading the line", inks.quiet)
+            }
+            .Diff => {
+                draw_inspector_head(mut v, "Inspector", look, send)
+                if data.diff.value is .Some(diff) {
+                    let shown = false
+                    for idx in 0..diff.rows.len() {
+                        let change = diff.rows[idx]
+                        let matches = match data.screen.selected_diff {
+                            .Some(sel) => sel == change.path
+                            .None => idx == picked.seq
+                        }
+                        if !matches { continue }
+                        shown = true
+                        draw_field(mut v, 0, "path", change.path, inks)
+                        draw_field(mut v, 1, "change", match change.kind { .Added => "added", .Changed => "changed", .Removed => "removed" }, inks)
+                        draw_field(mut v, 2, "before", if change.size_before is .Some(n) { size_words(n) } else { "—" }, inks)
+                        draw_field(mut v, 3, "after", if change.size_after is .Some(n) { size_words(n) } else { "—" }, inks)
+                        break
+                    }
+                    if !shown { v.text("none", "Nothing picked", inks.quiet) }
+                } else {
+                    v.text("none", "Nothing picked", inks.quiet)
+                }
             }
             .Network => {
+                draw_inspector_head(mut v, "Inspector", look, send)
                 let shown = false
                 for idx in 0..data.hosts.len() {
                     let total = data.hosts[idx]
@@ -1466,6 +1528,7 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
                 if !shown { v.text("none", "Nothing picked", inks.quiet) }
             }
             .Traffic => {
+                draw_inspector_head(mut v, "Inspector", look, send)
                 let shown = false
                 for exchange in data.exchanges {
                     if exchange.seq != picked.seq { continue }
@@ -1483,6 +1546,14 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
     }
 }
 
+priv fn draw_inspector_head<Msg>(mut v: ui.View<Msg>, label: str, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    v.row("head", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+        ravine.parts.small_caps_label(mut v, "title", label, look)
+        v.space()
+        ravine.parts.close_button(mut v, "close", "Close inspector", send(.App(.ToggleInspector)), look)
+    }
+}
+
 priv fn draw_field<Msg>(mut v: ui.View<Msg>, i: u64, name: str, value: str, inks: Inks) {
     v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
         v.text_box("name", name, .Fixed(86.0), .Hug, inks.quiet)
@@ -1494,9 +1565,10 @@ priv fn draw_field<Msg>(mut v: ui.View<Msg>, i: u64, name: str, value: str, inks
 /// which the Mac's own text view shows in the slot at the foot.
 priv fn draw_inspected<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, inspected: Inspected, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let rail = rail_of(inspected.line)
-    v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+    v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
         v.text("kind", inspected.words.kind, inks.word)
         v.text_box("seq", "#${ravine.parts.grouped(inspected.line.seq)}", .Fill, .Hug, inks.number)
+        ravine.parts.close_button(mut v, "close", "Close inspector", send(.App(.ToggleInspector)), look)
     }
     match rail {
         .Fact => {}

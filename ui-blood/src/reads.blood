@@ -154,13 +154,15 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
         let whole: Option<ravine.presenter.HistoryRows> = if is_filtered {
             got<ravine.presenter.HistoryRows>(ravine.overview.Screen {}.history_query(host.index), mut scratch)
         } else { .None }
-        for computer in host.computers {
+        let _ = ravine.overview.visit_host_computers(host, engine) { idx =>
+            let computer = host.computers[idx]
             let .Some(of) = engine else {
                 lives.push(Life { host: host.index, id: computer.id, from_ns: now - MINUTE, to_ns: now, parent: .None, fork_cp: .None, forked_ns: .None })
-                continue
+                return true
             }
             let rows: [ravine.presenter.HistoryRow] = if whole is .Some(history) { history.rows } else { of.history.rows }
             lives.push(life_of(host.index, computer, of.projection, rows, now, mut scratch))
+            true
         }
     }
     if lives.is_empty() { return Lanes { from_ns: now - MINUTE, to_ns: now } }
@@ -170,7 +172,9 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
     let columns: Vec<ravine.presenter.GrainColumn> = Vec.filled(LANE_COLUMNS, ravine.presenter.GrainColumn {})
     let at: u64 = 0
     for host in fleet.hosts {
-        for computer in host.computers {
+        let engine = ravine.presenter.engine_of(engines, host.index)
+        let _ = ravine.overview.visit_host_computers(host, engine) { idx =>
+            let computer = host.computers[idx]
             let life = lives[at]
             at += 1
             let none: [ravine.presenter.ApertureParticle; 0] = []
@@ -204,6 +208,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                 fork: if above is .Some(lane) { .Some(ravine.parts.Fork { parent: lane, at: share(life.forked_ns ?? life.from_ns, out.from_ns, now) }) } else { .None }
                 checkpoints, gap_ats
             })
+            true
         }
     }
     out

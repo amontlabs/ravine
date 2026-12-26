@@ -487,27 +487,39 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
 pub fn draw_boundary_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let .Some(c) = data.computer else { return }
     let pin = ravine.state.Pin.of(s, data.host)
-    v.scroll("boundary", frame(mut v, look)) { mut v =>
-        let inks = inks_of(mut v, look)
-        draw_hosts(mut v, s, data, c, pin, inks, look, send)
-        ravine.parts.rule(mut v, "ports-edge", look.palette.line)
-        draw_ports(mut v, s, data, c, pin, inks, look, send)
-        ravine.parts.rule(mut v, "services-edge", look.palette.line)
-        draw_services(mut v, data, c, pin, inks, look, send)
-        ravine.parts.rule(mut v, "secrets-edge", look.palette.line)
-        draw_attached(mut v, s, data, c, pin, inks, look, send)
-        ravine.parts.rule(mut v, "extensions-edge", look.palette.line)
-        draw_extensions(mut v, data, c, pin, inks, look, send)
+    v.col("boundary", frame(mut v, look)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            ravine.parts.small_caps_label(mut v, "title", "Boundary", look)
+            let name_ink = ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.label_face)
+            ravine.parts.cut_text(mut v, "name", c.name, ui.nonneg_f32(INNER - 108.0), name_ink)
+            v.spacer("room", .Fill, .Fixed(0.0))
+            ravine.parts.close_button(mut v, "close", "Close boundary", send(.State(.ToggleBoundary)), look)
+        }
+        ravine.parts.rule(mut v, "head-edge", look.palette.line)
+        v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+            let inks = inks_of(mut v, look)
+            draw_hosts(mut v, s, data, c, pin, inks, look, send)
+            ravine.parts.rule(mut v, "ports-edge", look.palette.line)
+            draw_ports(mut v, s, data, c, pin, inks, look, send)
+            ravine.parts.rule(mut v, "services-edge", look.palette.line)
+            draw_services(mut v, data, c, pin, inks, look, send)
+            ravine.parts.rule(mut v, "secrets-edge", look.palette.line)
+            draw_attached(mut v, s, data, c, pin, inks, look, send)
+            ravine.parts.rule(mut v, "extensions-edge", look.palette.line)
+            draw_extensions(mut v, data, c, pin, inks, look, send)
+        }
     }
     if s.popover is .None && s.overlay is .None { draw_boundary_tooltip(mut v, data, c, look) }
 }
 
 /// What a control of the boundary dock does, floated at its bottom right while pointed at.
 priv fn draw_boundary_tooltip<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, look: ravine.parts.Look) {
-    let root = v.scope_id().child("boundary")
+    let boundary = v.scope_id().child("boundary")
+    let root = boundary.child("body")
     let hosts = root.child("hosts")
     let mode = hosts.child("mode")
-    let words = if v.hover_within(mode.child("Closed")) { "Reaches no host" }
+    let words = if v.hover_within(boundary.child("head").child("close")) { "Close boundary (B)" }
+        else if v.hover_within(mode.child("Closed")) { "Reaches no host" }
         else if v.hover_within(mode.child("Limited")) { "Only listed hosts allowed" }
         else if v.hover_within(mode.child("Open")) { "Reaches every host" }
         else if v.hover_within(hosts.child("head").child("key")) { "Allow an outgoing host" }
@@ -539,7 +551,7 @@ priv fn badge_width<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look
 
 priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.state.Pin, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     v.col("hosts", part()) { mut v =>
-        heading(mut v, ravine.copy.HOSTS_TITLE, ravine.copy.HOSTS_ALLOW_HOST, .Ready, look, send(.State(.Form(.Some(.AllowHost)))))
+        ravine.parts.small_caps_label(mut v, "mode_title", "Network mode", look)
         let is_changing = data.actions.is_under_way(.NetworkMode, c.id, 0)
         let asked: Option<ravine.presenter.NetworkMode> = mode_asked(data.actions, c.id)
         v.row("mode", ui.Box { gap: 6.0 }) { mut v =>
@@ -548,6 +560,7 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                 ravine.parts.optical_choice(mut v, label, label, c.network_mode == mode, state, send(.Ask { pin, ask: .Mode(mode) }), look)
             }
         }
+        heading(mut v, ravine.copy.HOSTS_TITLE, ravine.copy.HOSTS_ALLOW_HOST, .Ready, look, send(.State(.Form(.Some(.AllowHost)))))
         if c.network_mode == .Limited {
             let asks = setting(c.ask_unlisted, data.actions.is_under_way(.AskUnlisted, c.id, 0))
             ravine.parts.optical_toggle(mut v, "asks", ravine.copy.ASKS_TOGGLE, ravine.copy.PROGRESS_ASK_UNLISTED, INNER, asks, send(.Ask { pin, ask: .AskUnlisted(!c.ask_unlisted) }), look)
@@ -944,21 +957,28 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
     let is_adding = s.dock_form == .Some(.AddSecret)
     let is_sending = data.actions.under_way.any { a => a.key.what == .NewSecret }
     v.col("secrets", frame(mut v, look)) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 6.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             ravine.parts.small_caps_label(mut v, "title", ravine.copy.ONBOARDING_ROW_SECRETS, look)
+            v.text("count", ravine.parts.grouped(data.secrets.len()), ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
             v.spacer("room", .Fill, .Fixed(0.0))
             if is_adding {
                 ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Form(.None))), look)
             } else {
                 ravine.parts.optical_button(mut v, "add", "Add secret", .Raised, .Ready, send(.State(.Form(.Some(.AddSecret)))), look)
             }
+            ravine.parts.close_button(mut v, "close", "Close secrets", send(.State(.ToggleSecrets)), look)
         }
         if is_adding {
             v.col("form", ui.Box { gap: FORM_GAP, pad: ui.Insets { left: PAD, right: PAD, bottom: PAD } }) { mut v =>
                 ravine.parts.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.secret_name, look) { move text => send(.Text { field: .SecretName, text }) }
                 ravine.parts.field(mut v, "hosts", ravine.copy.HOSTS_TITLE, data.drafts.secret_hosts, look) { move text => send(.Text { field: .SecretHosts, text }) }
                 v.col("value", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text_box("caption", "Value", .Fill, .Fixed(CAPTION), ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+                    v.row("caption_row", ui.Box { h: .Fixed(CAPTION), align: .Center }) { mut v =>
+                        let micro = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face)
+                        v.text("caption", "Value", micro)
+                        v.spacer("room", .Fill, .Fixed(0.0))
+                        v.text("never", "NEVER SHOWN", micro)
+                    }
                     // The well the Mac's field stands in: the field itself draws no surface.
                     v.row("well", ui.Box { h: .Fixed(FIELD), pad: ui.Insets.xy(SLOT_INSET, 0.0) }) { mut v =>
                         ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INNER, FIELD), ravine.theme.RADIUS_CONTROL, look)
@@ -1019,6 +1039,7 @@ priv fn draw_secrets_tooltip<Msg>(mut v: ui.View<Msg>, data: DockData, look: rav
     let head = root.child("head")
     let words = if v.hover_within(head.child("add")) { "Store a new secret" }
         else if v.hover_within(head.child("cancel")) { "Close form" }
+        else if v.hover_within(head.child("close")) { "Close secrets (⌘5)" }
         else { secret_tooltip(mut v, root.child("list"), data) }
     if !words.is_empty() {
         ravine.parts.floating_tooltip(mut v, "dock_tip", words, ui.Insets.all(10.0), .End, .End, look)

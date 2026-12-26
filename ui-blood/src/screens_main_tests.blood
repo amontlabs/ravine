@@ -784,7 +784,7 @@ test "a fork takes the place of the name, and is made once it has one" {
     let w = open(app)
     press(mut w, mut app, "Fork from #12…")
     assert app.state.popover is .None && says(w, "New computer name")
-    let field: Option<ui.Id> = if app.overview.naming is .Some(naming) { ravine.overview.naming_field(stage(), app.fleet, naming) } else { .None }
+    let field: Option<ui.Id> = if app.overview.naming is .Some(naming) { ravine.overview.naming_field(stage(), app.fleet, app.hosts, naming) } else { .None }
     assert field is .Some(id) && w.rect_of(id) is .Some(_)
     press(mut w, mut app, "Fork")
     assert asked(app).is_empty() && app.overview.naming is .Some(_)
@@ -1858,7 +1858,7 @@ test "the hosts and the calls read from a record that no longer holds say so, wh
     let diff = App.at(.Dark, .Diff)
     diff.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
     let dw = open(diff)
-    assert rail_marks(dw, "src/app/server/routes.py")[0].fill != diff.look.palette.bad && value_of(dw, "src/app/server/routes.py") == ""
+    assert rail_marks(dw, "src/app/server/routes.py").is_empty() && value_of(dw, "src/app/server/routes.py") == ""
     // A host whose every line came before the break is still whole.
     let early = App.at(.Dark, .Network)
     early.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1204, at_ns: T0 + 55 * MINUTE }))
@@ -2100,7 +2100,7 @@ test "diff snapshot rows never paint carmine when damage exists elsewhere in the
     let app = App.at(.Dark, .Diff)
     app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
     let w = open(app)
-    assert rail_marks(w, "src/app/server/routes.py")[0].fill != app.look.palette.bad
+    assert rail_marks(w, "src/app/server/routes.py").is_empty()
     assert value_of(w, "src/app/server/routes.py") == ""
 }
 
@@ -2180,8 +2180,8 @@ test "diff lens scopes carmine strictly at bad_seq on Since #N rows and inline g
     assert rail_marks(w, "5 lines missing")[0].fill == bad
     // Excluded non-disk count gap ("4 lines missing") is NOT rendered!
     assert !draws(w, "4 lines missing")
-    // Snapshot DiffRow stays whole (never carmine).
-    assert rail_marks(w, "src/app/server/routes.py")[0].fill != bad
+    // Snapshot DiffRow draws no epistemic rail and never paints carmine.
+    assert rail_marks(w, "src/app/server/routes.py").is_empty()
 
     // Zero layout/contrast findings across all 4 appearances at 960/1280/1440 widths and 0 warm-frame allocs!
     let shell = ui.FakeShell {}
@@ -2617,4 +2617,84 @@ test "Receipt Cmd+Shift+C / Cmd+Shift+E shortcuts, Workspace Up/Down/Enter navig
     // Stepping onto checkpoint row with Restore (#11 at seq 30, 4th entry in latest-first order) and pressing Enter opens its workspace receipt.
     play(mut ow, mut ov, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Enter }])
     assert ov.state.place == .Workspace { host: 0, computer: 1 } && ov.state.span == .Receipt { from: 0, to: 11 }
+}
+
+test "HIGH #3, #4 & #5: parent-first fork grouping, Diff section header & RECORD GAP alignment, Light-mode row selection contrast, and Inspector close button" {
+    // HIGH #3: Parent-first fork grouping places forked computer directly beneath its parent above unrelated computers, cycle-safe and zero-alloc.
+    let host = ravine.presenter.FleetHost {
+        index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some("h1")
+        computers: [
+            ravine.presenter.FleetComputer { id: 1, name: "api", state: .Running, network_mode: .Limited },
+            ravine.presenter.FleetComputer { id: 2, name: "web", state: .Running, network_mode: .Limited },
+            ravine.presenter.FleetComputer { id: 3, name: "api-fork", state: .Running, network_mode: .Limited },
+        ]
+    }
+    let base = App.new(.Dark)
+    let eng = base.hosts[0].clone()
+    eng.host = 0
+    eng.projection.computers = [
+        row(1, "api", .Running),
+        row(2, "web", .Running),
+        ravine.presenter.ComputerRow { parent_computer: .Some(1), parent_checkpoint: .Some(2), ..row(3, "api-fork", .Running) },
+    ]
+    let order: Vec<u64> = []
+    let _ = ravine.overview.visit_host_computers(host, .Some(eng)) { idx => order.push(host.computers[idx].id); true }
+    assert order == [1, 3, 2]
+    // Cycle safety: mutual parent cycle still visits every computer exactly once without hanging.
+    let cyc_eng = eng.clone()
+    cyc_eng.projection.computers[0].parent_computer = .Some(3)
+    let cyc_order: Vec<u64> = []
+    let _ = ravine.overview.visit_host_computers(host, .Some(cyc_eng)) { idx => cyc_order.push(host.computers[idx].id); true }
+    assert cyc_order.len() == 3 && cyc_order.contains(1) && cyc_order.contains(2) && cyc_order.contains(3)
+
+    // HIGH #4: Diff shows `Disk at #A → #B` header, keeps `RECORD GAP` right beside `since.heading`, and omits epistemic rail on snapshot DiffRows.
+    let diff = App.at(.Dark, .Diff)
+    diff.since = ravine.workspace.Since.of(ravine.presenter.SinceCheckpoint {
+        checkpoint: .Some(12)
+        file_changes: [line(40, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/live.py\"")]
+        file_gaps: [], file_gap_count: 1, unreadable_count: 0, is_cut: false, other_counts: []
+    }, 0)
+    let dw = open(diff)
+    assert draws(dw, "Disk at") && draws(dw, "Δ size")
+    let rows_id = node(["page", "body", "stage", "workspace", "lens", "rows", "Diff", "rows"])
+    let head_r = dw.rect_of(rows_id.child("since_head").child("heading")) ?? ui.Rect.zero()
+    let tag_r = dw.rect_of(rows_id.child("since_head").child("tag")) ?? ui.Rect.zero()
+    assert head_r.w > 0.0 && tag_r.w > 0.0 && (tag_r.x - head_r.right()) <= 16.0
+    assert rail_marks(dw, "src/app/server/routes.py").is_empty()
+
+    // HIGH #5: Light-mode selected row uses distinct `e4` fill + `line2_on_e4` border (never near-invisible `e2` on `e1`), passing contrast in all 4 appearances.
+    for appearance in APPEARANCES {
+        let ws = App.at(appearance, .Record)
+        ws.told(.Select(.Some(ravine.state.LineSelection.at(1204))))
+        let w = open(ws)
+        assert findings(w, ws.look) == ""
+        let pick_id = node(["page", "body", "stage", "workspace", "lens", "rows", "Record", "rows"]).index(ws.window.count - 1).child("pick")
+        let bg: Option<ui.Color> = .None
+        let border: Option<ui.Color> = .None
+        for i in 0..w.slab.v.decl.id.len() {
+            if w.slab.v.decl.id[i] == pick_id {
+                let st = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
+                bg = st.bg
+                border = st.border
+            }
+        }
+        let p = appearance.palette()
+        if appearance.is_dark() {
+            assert bg == .Some(p.e3) && border == .Some(p.line2_on_e3)
+        } else {
+            assert bg == .Some(p.e4) && border == .Some(p.line2_on_e4) && bg != .Some(p.e2)
+        }
+    }
+
+    // Inspector close button closes the inspector cleanly.
+    let insp = App.at(.Dark, .Record)
+    insp.told(.Select(.Some(ravine.state.LineSelection.at(1204))))
+    insp.told(.ToggleInspector)
+    let iw = open(insp)
+    assert insp.state.shows_inspector()
+    let close_r = iw.rect_of(node(["page", "body", "stage", "workspace", "lens", "inspector", "head", "close"])) ?? ui.Rect.zero()
+    assert close_r.w > 0.0
+    play(mut iw, mut insp, click(close_r))
+    assert !insp.state.shows_inspector()
 }

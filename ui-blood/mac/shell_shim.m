@@ -212,27 +212,32 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
 // crest is the strongest, and the ones below it grow stronger toward the rail. Given the color it
 // stands on in `second_ink`, it blends its ink over that in sRGB, as Core Graphics does, and draws the
 // result as opaque as the fill. Without one it is a translucent ink, which Blood blends in linear light.
-static const char MATERIALS[] =
-    "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n"
-    "static float clip_of(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {\n"
-    "  if ((q.flags & 32u) == 0u) return clip_reject(q.clip, pt) ? 0.0f : 1.0f;\n"
-    "  uint slot = q.flags >> 16u;\n"
-    "  return slot < 16384u ? clip_coverage(clips[slot], pt, aa) : 0.0f;\n"
+#define RV_MAT_COMMON \
+    "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n" \
+    "static float clip_of(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {\n" \
+    "  if ((q.flags & 32u) == 0u) return clip_reject(q.clip, pt) ? 0.0f : 1.0f;\n" \
+    "  uint slot = q.flags >> 16u;\n" \
+    "  return slot < 16384u ? clip_coverage(clips[slot], pt, aa) : 0.0f;\n" \
     "}\n"
-    "struct Slab { float2 p, h; float r, aa, d, cov, clip; };\n"
-    "static Slab slab_of(float4 pos, device const QuadInst &q, constant FrameUniforms &u,\n"
-    "                    device const ClipRect *clips, float2 target_px) {\n"
-    "  float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;\n"
-    "  Slab s; s.aa = 0.5f / max(u.scale, 1.0f); s.clip = clip_of(q, clips, pt, s.aa);\n"
-    "  s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = max(float(q.radii.x), 0.0f);\n"
-    "  s.d = sdf_rrect(s.p, s.h, s.r, false);\n"
-    "  s.cov = s.r > 0.01f ? cover(s.d, s.aa) : float(all(pt >= q.rect.xy) && all(pt < end));\n"
-    "  return s;\n"
+
+#define RV_MAT_SLAB \
+    "struct Slab { float2 p, h; float r, aa, d, cov, clip; };\n" \
+    "static Slab slab_of(float4 pos, device const QuadInst &q, constant FrameUniforms &u,\n" \
+    "                    device const ClipRect *clips, float2 target_px) {\n" \
+    "  float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;\n" \
+    "  Slab s; s.aa = 0.5f / max(u.scale, 1.0f); s.clip = clip_of(q, clips, pt, s.aa);\n" \
+    "  s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = max(float(q.radii.x), 0.0f);\n" \
+    "  s.d = sdf_rrect(s.p, s.h, s.r, false);\n" \
+    "  s.cov = s.r > 0.01f ? cover(s.d, s.aa) : float(all(pt >= q.rect.xy) && all(pt < end));\n" \
+    "  return s;\n" \
+    "}\n" \
+    "static QuadFOut ringed(Slab s, float4 c, float4 ink) {\n" \
+    "  float4 k = ink * clamp(s.cov - cover(s.d + 1, s.aa), 0.0f, 1.0f);\n" \
+    "  return quad_over((k + c * max(s.cov - k.a, 0.0f)) * s.clip);\n" \
     "}\n"
-    "static QuadFOut ringed(Slab s, float4 c, float4 ink) {\n"
-    "  float4 k = ink * clamp(s.cov - cover(s.d + 1, s.aa), 0.0f, 1.0f);\n"
-    "  return quad_over((k + c * max(s.cov - k.a, 0.0f)) * s.clip);\n"
-    "}\n"
+
+static const char MAT_RAISED[] =
+    RV_MAT_COMMON RV_MAT_SLAB
     "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
@@ -241,7 +246,10 @@ static const char MATERIALS[] =
     "  float lip = cover(-sdf_rrect(s.p - float2(0, 1), s.h, s.r, false), s.aa) * float(q.border.x);\n"
     "  float4 c = float4(q.fill);\n"
     "  return ringed(s, float4(c.rgb * (1 - lip) + lip * c.a, c.a), float4(q.second_ink));\n"
-    "}\n"
+    "}\n";
+
+static const char MAT_RECESS[] =
+    RV_MAT_COMMON RV_MAT_SLAB
     "fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
@@ -250,7 +258,10 @@ static const char MATERIALS[] =
     "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, s.r <= 0.01f)) * float(q.border.x);\n"
     "  float4 c = float4(q.fill);\n"
     "  return ringed(s, float4(c.rgb * (1 - dim), c.a), float4(q.second_ink));\n"
-    "}\n"
+    "}\n";
+
+static const char MAT_RIDGE[] =
+    RV_MAT_COMMON
     "static float3 rv_lin_to_srgb(float3 c) {\n"
     "  c = clamp(c, 0.0f, 1.0f);\n"
     "  return select(1.055f * pow(c, 1 / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
@@ -283,9 +294,13 @@ static const char MATERIALS[] =
 
 uint32_t ravine_mac_register_materials(uint64_t host) {
     @autoreleasepool {
-        static const char *const names[] = {"rv_raised", "rv_recess", "rv_ridge"};
+        static const struct { const char *src; size_t len; const char *name; } mats[3] = {
+            {MAT_RAISED, sizeof(MAT_RAISED) - 1, "rv_raised"},
+            {MAT_RECESS, sizeof(MAT_RECESS) - 1, "rv_recess"},
+            {MAT_RIDGE, sizeof(MAT_RIDGE) - 1, "rv_ridge"},
+        };
         for (uint32_t i = 0; i < 3; i++) {
-            if (!blood_mac_register_material(host, i + 1, MATERIALS, sizeof(MATERIALS) - 1, names[i], strlen(names[i]))) return 0;
+            if (!blood_mac_register_material(host, i + 1, mats[i].src, mats[i].len, mats[i].name, strlen(mats[i].name))) return 0;
         }
         return 1;
     }

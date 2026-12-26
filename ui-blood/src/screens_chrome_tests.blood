@@ -387,6 +387,10 @@ test "a warm frame of the chrome allocates nothing on the heap" {
 
 test "the titlebar is forty points tall, starts past the window's buttons, and shows no connection" {
     let page = in_computer()
+    // Peer computer 8 is damaged in `fake()`, so titlebar surfaces it via `waiting` until cleared.
+    assert is_drawn(open(page), bar("waiting"))
+    page.fleet.hosts[0].computers[1].check = .None
+    page.fleet.hosts[0].computers[1].damaged_above = .None
     let b = open(page)
     let top = rect(b, ui.key("window").child("page").child("top"))
     assert top.y == 0.0 && top.h == 40.0
@@ -612,7 +616,7 @@ priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("comp
 test "the deck answers asks under the same guard, Deny first, from rows of its own" {
     let page = deck()
     let b = open(page)
-    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 100.0
+    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 132.0
     let ask = ui.key("deck").child("ask").index((7 << 32) | 6)
     let keys = ask.child("line").child("keys")
     assert b.rows[1].y == rect(b, ask).y && rect(b, keys.child("deny")).w > 0.0 && rect(b, keys.child("deny")).x < rect(b, keys.child("allow")).x
@@ -672,7 +676,7 @@ test "the quit question keeps running, stops or cancels, and says why a stop fai
     page.s.active = 2
     let _ = ravine.state.reduce(mut page.s, .Quit)
     let b = open(page)
-    assert spoken(b, quit_card().child("title")) == "Quit Ravine?" && spoken(b, quit_card().child("active").child("count")) == "2 active"
+    assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, quit_card().child("active").child("count")) == "2 active"
     assert !is_drawn(b, quit_card().child("failure"))
     assert rect(b, quit_card()).w == 440.0 && rect(b, quit_card()).x == (WIDTH - 440.0) / 2.0
     b.play(mut page, click(rect(b, quit_card().child("keys").child("keep"))))
@@ -753,7 +757,7 @@ priv fn network(move call: ravine.presenter.NetworkCall) -> ravine.state.Effect 
 
 priv fn dock(name: str) -> ui.Id { ui.key("window").child("page").child("body").child("dock").child(name) }
 
-priv fn part(name: str) -> ui.Id { dock("boundary").child(name) }
+priv fn part(name: str) -> ui.Id { dock("boundary").child("body").child(name) }
 
 /// Types `text` in the field captioned under `at`.
 priv fn typing(at: ui.Id, text: str) -> Vec<ui.Input> { [.Focus { id: at.child("field") }, .Commit { text: text.clone() }] }
@@ -830,7 +834,7 @@ test "the mode asked for stands dashed beside the one the engine holds, and no m
     let b = open(page)
     let mode = part("hosts").child("mode")
     assert is_drawn(b, mode.child("Open").child("sent")) && !is_drawn(b, mode.child("Closed").child("sent"))
-    assert fills(b, ravine.theme.DARK.inv)
+    assert fills(b, ravine.theme.DARK.e4)
     for label in ["Closed", "Limited", "Open"] { b.play(mut page, click(rect(b, mode.child(label)))) }
     assert page.effects.is_empty()
 
@@ -1251,7 +1255,7 @@ test "a server is removed from this Mac or uninstalled, and Servers cannot be le
     let b = open(page)
     let servers = card("servers")
     b.play(mut page, click(rect(b, servers.child("server").index(1))))
-    assert page.panel.servers == .Detail(1) && spoken(b, servers.child("title")) == "build-box"
+    assert page.panel.servers == .Detail(1) && spoken(b, servers.child("head").child("title")) == "build-box"
     b.play(mut page, click(rect(b, servers.child("keys").child("grow"))))
     b.play(mut page, click(rect(b, servers.child("keys").child("update"))))
     b.play(mut page, click(rect(b, servers.child("keys").child("remove"))))
@@ -1287,7 +1291,7 @@ test "an extension is installed once what it changes was read, and removed, in t
     b.play(mut page, click(rect(b, extensions.child("head").child("import"))))
     assert page.locals == [ravine.panels.Local.ImportExtension]
     b.play(mut page, click(rect(b, extensions.child("list").child("extension").index(1))))
-    assert page.panel.inspected == .Some("my-tools") && spoken(b, extensions.child("title")) == "My tools"
+    assert page.panel.inspected == .Some("my-tools") && spoken(b, extensions.child("head").child("title")) == "My tools"
     assert spoken(b, extensions.child("loading")) == ravine.copy.EXTENSIONS_LOADING
     b.play(mut page, click(rect(b, extensions.child("keys").child("change"))))
     assert page.effects.is_empty()
@@ -1831,12 +1835,13 @@ test "an extension that is on is under outside control: its knob is Clay, and no
     let page = boundary()
     let b = open(page)
     let clay = ravine.theme.DARK.clay
-    let marks = [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay]
-    assert marks.len() == 1
+    let dock_box = rect(b, dock("boundary"))
+    let dock_clay = [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay && (b.w.rect_of(b.w.slab.v.decl.id[p.node.to_u64()]) ?? ui.Rect.zero()).x >= dock_box.x]
+    assert dock_clay.len() == 1
     page.extensions[0].is_enabled = false
     page.engines[0].projection.computers[0].read_hosts.push("api.github.com")
     b.show(page)
-    assert [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay].is_empty()
+    assert [p.mark for p in b.w.slab.v.decl.paints if p.mark.fill == clay && (b.w.rect_of(b.w.slab.v.decl.id[p.node.to_u64()]) ?? ui.Rect.zero()).x >= dock_box.x].is_empty()
 }
 
 test "two services asked for on one port have a row each" {
@@ -1855,7 +1860,7 @@ test "the page of a server that is gone is the list, and a check under way is no
     page.panel.servers = .Detail(7)
     let b = open(page)
     let servers = card("servers")
-    assert spoken(b, servers.child("title")) == ravine.copy.ONBOARDING_HOSTS_TITLE && is_drawn(b, servers.child("keys").child("add"))
+    assert spoken(b, servers.child("head").child("title")) == ravine.copy.ONBOARDING_HOSTS_TITLE && is_drawn(b, servers.child("keys").child("add"))
     page.settle()
     assert page.panel.servers == .List
     page.panel.servers = .Adding
@@ -2512,4 +2517,65 @@ test "Switcher supports Up/Down/Enter keyboard navigation and resets cursor on c
     assert page.panel.switcher_cursor == .Some(1)
     b.play(mut page, [.Key { key: .Down }, .Key { key: .Enter }])
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None && page.panel.switcher_cursor is .None
+}
+
+test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable Open in browser, empty field uses muted ink3, and close buttons dismiss docks/modals" {
+    // HIGH #1: 52-char OAuth sign-in URL wraps across 2 full-width lines in Deck with visible clickable Open in browser.
+    let page = deck()
+    page.engines[0].projection.links[0].url = "https://github.com/login/device?user_code=ABCD-1234"
+    let b = open(page)
+    let link = ui.key("deck").child("link").index(5)
+    assert is_drawn(b, link.child("detail")) && is_drawn(b, link.child("detail2"))
+    let allow = link.child("line").child("keys").child("allow")
+    assert is_drawn(b, allow) && rect(b, allow).w > 40.0
+    assert (rect(b, link.child("who").child("what")).x - rect(b, link.child("who").child("name")).right()) <= 16.0
+    assert b.rows[0].y == 40.0 && b.rows[1].y == 132.0
+    for appearance in APPEARANCES {
+        let p = dressed(deck(), appearance)
+        p.engines[0].projection.links[0].url = "https://github.com/login/device?user_code=ABCD-1234"
+        let db = open(p)
+        assert findings(db) == "" && unreadable(db, appearance) == ""
+    }
+
+    // HIGH #2: Empty `parts.field` placeholder uses muted ink3 (distinct from typed primary ink) and passes contrast across all 4 appearances.
+    for appearance in APPEARANCES {
+        let jmp = dressed(floating(fake(), .JumpTo), appearance)
+        let jb = open(jmp)
+        assert findings(jb) == "" && unreadable(jb, appearance) == ""
+        let search_field = card("jump").child("search").child("field")
+        let d = jb.w.slab.v.decl
+        let empty_color: Option<ui.Color> = .None
+        for i in 0..d.id.len() {
+            if d.id[i] == search_field { empty_color = d.styles[d.style[i].to_u64()].color }
+        }
+        assert empty_color == .Some(appearance.palette().ink3) && empty_color != .Some(appearance.palette().ink)
+        jmp.s.search = "api"
+        jb.show(jmp)
+        let typed_color: Option<ui.Color> = .None
+        for i in 0..jb.w.slab.v.decl.id.len() {
+            if jb.w.slab.v.decl.id[i] == search_field { typed_color = jb.w.slab.v.decl.styles[jb.w.slab.v.decl.style[i].to_u64()].color }
+        }
+        assert typed_color == .Some(appearance.palette().ink)
+    }
+
+    // MEDIUM: New computer modes ordered Closed | Limited | Open and close buttons work on docks and modals.
+    let np = floating(fake(), .NewComputer)
+    let nb = open(np)
+    let modes = card("new").child("body").child("modes")
+    assert rect(nb, modes.child("Closed")).x < rect(nb, modes.child("Limited")).x
+    assert rect(nb, modes.child("Limited")).x < rect(nb, modes.child("Open")).x
+    nb.play(mut np, click(rect(nb, card("new").child("head").child("close"))))
+    assert np.s.overlay is .None
+
+    let bd = boundary()
+    let bdb = open(bd)
+    assert is_drawn(bdb, dock("boundary").child("head").child("title"))
+    bdb.play(mut bd, click(rect(bdb, dock("boundary").child("head").child("close"))))
+    assert bd.s.dock is .None
+
+    let sd = with_form(secrets_dock(), .AddSecret)
+    let sdb = open(sd)
+    assert is_drawn(sdb, dock("secrets").child("form").child("value").child("caption_row").child("never"))
+    sdb.play(mut sd, click(rect(sdb, dock("secrets").child("head").child("close"))))
+    assert sd.s.dock is .None
 }

@@ -1098,3 +1098,34 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         assert ravine.presenter.PresenterApi.FakeControl.acts().len() == acts_before
     }
 }
+
+test "due_ns coalesces aging deadlines to >=2s instead of 1ms spin and returns u64.MAX when idle" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // Past-due aging deadline on Overview never drops to a 1ms busy-spin floor; bounded by >= 2s.
+        w.app.lanes.next_change_ns = w.app.clock.now_ns - 500_000_000
+        let aging_due = w.app.due_ns()
+        assert aging_due >= w.app.host_ns.saturating_add(2_000_000_000)
+
+        // Quiet Workspace with no active toast and no pending aging schedules NO due timer (u64.MAX).
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        w.app.shown.next_change_ns = std.i64.MAX
+        assert w.app.due_ns() == std.u64.MAX
+
+        // Quiet Overview with all computers stopped schedules NO due timer (u64.MAX).
+        send(mut r, mut w, .State(.Open(.Overview)))
+        for h in mut w.app.fleet.hosts {
+            for c in mut h.computers { c.state = .Stopped }
+        }
+        w.app.lanes.next_change_ns = std.i64.MAX
+        assert w.app.due_ns() == std.u64.MAX
+
+        // Active hover preview keeps exact sub-second deadline even when everything else is idle.
+        let past = ui.WindowHost.now_ns()
+        give(mut r, mut w, .Overview(.ApertureEnter { host: 0, computer: 7, y: 180.0, at_ns: past }))
+        assert w.app.due_ns() <= past.saturating_add(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000)
+    }
+}
