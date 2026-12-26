@@ -17,14 +17,19 @@
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_checks, g_failed;
@@ -35,6 +40,18 @@ enum { SANITIZED = __has_feature(address_sanitizer) };
 
 static uint64_t g_host;
 static NSWindow *window(void) { return (__bridge NSWindow *)blood_mac_nswindow(g_host); }
+
+// How much later than it is the shim takes the time to be, or the one time it is for as long as that is not 0. This
+// program's own clock_gettime_nsec_np is linked before the system's, so hours can pass for a recipe while a test goes on.
+static _Atomic uint64_t g_ahead_ms, g_held_ns;
+uint64_t clock_gettime_nsec_np(clockid_t clock) {
+    static uint64_t (*real)(clockid_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ real = (uint64_t (*)(clockid_t))dlsym(RTLD_NEXT, "clock_gettime_nsec_np"); });
+    if (clock != CLOCK_UPTIME_RAW) return real(clock);
+    uint64_t held = g_held_ns;
+    return held ?: real(clock) + g_ahead_ms * 1000000;
+}
 
 // Runs Blood's own event loop until `done` holds, for `seconds` at most.
 static bool wait_up_to(double seconds, bool (^done)(void)) {
@@ -824,8 +841,28 @@ static void test_pane(void) {
 }
 
 static NSStatusItem *status_item(void) {
-    for (NSWindow *it in NSApp.windows) if ([it.className isEqualToString:@"NSStatusBarWindow"]) return [it valueForKey:@"statusItem"];
+    for (NSWindow *it in NSApp.windows) {
+        NSStatusItem *of = [it.className isEqualToString:@"NSStatusBarWindow"] ? [it valueForKey:@"statusItem"] : nil;
+        if (of) return of;
+    }
     return nil;
+}
+
+// Has the menu bar item do what it does, for the event that `type` in `in` is.
+static void press_item(NSEventType type, NSWindow *in) {
+    NSPoint at = NSMakePoint(NSWidth(in.frame) / 2, NSHeight(in.frame) / 2);
+    NSEvent *event = type == NSEventTypeKeyDown
+        ? [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:in.windowNumber context:nil
+              characters:@" " charactersIgnoringModifiers:@" " isARepeat:NO keyCode:49]
+        : [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:0 windowNumber:in.windowNumber context:nil
+              eventNumber:0 clickCount:1 pressure:1];
+    [NSApp postEvent:event atStart:YES];
+    CHECK([NSApp nextEventMatchingMask:NSEventMaskFromType(type) untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES] != nil);
+    CHECK(NSApp.currentEvent.window == in);
+    drain();
+    NSStatusBarButton *button = status_item().button;
+    ((void (*)(id, SEL, id))[button.target methodForSelector:button.action])(button.target, button.action, button);
+    CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
 }
 
 // The deck's window, as Blood opens it: hidden until it is placed.
@@ -927,19 +964,6 @@ static bool has_closed(uint64_t host) {
     }
     return closed;
 }
-
-@interface ReplicaStatusView : NSView
-@property (nonatomic, weak) NSStatusBarButton *button;
-@end
-
-@implementation ReplicaStatusView
-- (void)mouseDown:(NSEvent *)event {
-    (void)event;
-    if (self.button.target && self.button.action) {
-        ((void (*)(id, SEL, id))[self.button.target methodForSelector:self.button.action])(self.button.target, self.button.action, self.button);
-    }
-}
-@end
 
 // Two monitors watch for a click outside the deck for as long as it is on screen, and none does once it is not,
 // however it goes. Blood is not asked for events while the deck is shown, so that no click of a person is heard.
@@ -1045,20 +1069,12 @@ static void test_deck_outside_click(void) {
         CHECK(targetScreen != nil);
         NSRect vis = targetScreen.visibleFrame;
         NSRect replicaRect = NSMakeRect(NSMinX(vis) + 220, NSMaxY(vis) - 24, 32, 24);
-        NSWindow *replica = [[NSWindow alloc] initWithContentRect:replicaRect styleMask:NSWindowStyleMaskBorderless
+        NSWindow *replica = [[item.class alloc] initWithContentRect:replicaRect styleMask:NSWindowStyleMaskBorderless
             backing:NSBackingStoreBuffered defer:NO];
         replica.releasedWhenClosed = NO;
         replica.alphaValue = 0;
-        ReplicaStatusView *view = [[ReplicaStatusView alloc] initWithFrame:NSMakeRect(0, 0, 32, 24)];
-        view.button = status_item().button;
-        replica.contentView = view;
         [replica orderFrontRegardless];
-        drain();
-        [NSApp postEvent:click(NSEventTypeLeftMouseDown, replica, NSMakePoint(16, 12)) atStart:YES];
-        NSEvent *posted = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES];
-        CHECK(posted && NSApp.currentEvent.window == replica);
-        [NSApp sendEvent:posted];
-        CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
+        press_item(NSEventTypeLeftMouseDown, replica);
 
         host = open_deck();
         deck = (__bridge NSWindow *)blood_mac_nswindow(host);
@@ -1093,15 +1109,7 @@ static void test_deck_outside_click(void) {
         settings.releasedWhenClosed = NO;
         settings.alphaValue = 0;
         [settings orderFrontRegardless];
-        NSEvent *press = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
-            windowNumber:settings.windowNumber context:nil characters:@" " charactersIgnoringModifiers:@" " isARepeat:NO keyCode:49];
-        [NSApp postEvent:press atStart:YES];
-        CHECK([NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES] != nil);
-        CHECK(NSApp.currentEvent.window == settings);
-        drain();
-        NSStatusBarButton *button = status_item().button;
-        ((void (*)(id, SEL, id))[button.target methodForSelector:button.action])(button.target, button.action, button);
-        CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
+        press_item(NSEventTypeKeyDown, settings);
         host = open_deck();
         deck = (__bridge NSWindow *)blood_mac_nswindow(host);
         CHECK(ravine_mac_configure_deck(host) == 1);
@@ -1113,19 +1121,39 @@ static void test_deck_outside_click(void) {
         [settings close];
     }
 
+    // A window with no title bar that is not the item's, such as a menu's or a popover's: a key pressed in it does not put
+    // the deck under it, and a click on it puts the deck away, where one on the item's own window does not.
+    @autoreleasepool {
+        NSRect vis = (item.screen ?: NSScreen.mainScreen).visibleFrame;
+        NSWindow *bare = [[NSWindow alloc] initWithContentRect:NSMakeRect(NSMinX(vis) + 200, NSMidY(vis), 300, 120)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        bare.releasedWhenClosed = NO;
+        bare.alphaValue = 0;
+        [bare orderFrontRegardless];
+        for (int turn = 0; turn < 2; turn++) {
+            press_item(turn == 0 ? NSEventTypeKeyDown : NSEventTypeLeftMouseDown, bare);
+            host = open_deck();
+            deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+            CHECK(ravine_mac_configure_deck(host) == 1);
+            CHECK(fabs(NSMaxY(deck.frame) - (NSMinY(bare.frame) - 4)) > 1);
+            [deck orderFrontRegardless];
+            CHECK(own_click(NSEventTypeLeftMouseDown, item, NSMakePoint(5, 5)) && deck.visible);
+            click_elsewhere(middle_of(item.frame));
+            CHECK(deck.visible && g_monitors.count == 2);
+            if (turn == 0) CHECK(own_click(NSEventTypeLeftMouseDown, bare, NSMakePoint(5, 5)));
+            else click_elsewhere(middle_of(bare.frame));
+            CHECK(!deck.visible && g_monitors.count == 0);
+            blood_ui_close(host);
+        }
+        [bare close];
+    }
+
     // Empty-frame guard: a click event from a zero-rect window must not place the deck at y = -4.
     @autoreleasepool {
-        NSWindow *emptyWin = [[NSWindow alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless
+        NSWindow *emptyWin = [[item.class alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless
             backing:NSBackingStoreBuffered defer:NO];
         emptyWin.releasedWhenClosed = NO;
-        ReplicaStatusView *view = [[ReplicaStatusView alloc] initWithFrame:NSZeroRect];
-        view.button = status_item().button;
-        emptyWin.contentView = view;
-        drain();
-        [NSApp postEvent:click(NSEventTypeLeftMouseDown, emptyWin, NSZeroPoint) atStart:YES];
-        NSEvent *posted = [NSApp nextEventMatchingMask:NSEventMaskLeftMouseDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES];
-        if (posted) [NSApp sendEvent:posted];
-        drain();
+        press_item(NSEventTypeLeftMouseDown, emptyWin);
         host = open_deck();
         deck = (__bridge NSWindow *)blood_mac_nswindow(host);
         CHECK(ravine_mac_configure_deck(host) == 1);
@@ -1456,7 +1484,7 @@ static void test_recipe_ends(void) {
     double took = 0;
 
     setenv("RAVINE_RECIPE_TIMEOUT_MS", "200", 1);
-    took = ran_recipe(folder, @"echo working\nexec sleep 8\n", &ok);
+    took = ran_recipe(folder, @"exec sleep 8\n", &ok);
     CHECK(took >= 0.2 && !ok);
     CHECK([recipe_said() isEqualToString:@"ravine had not finished after 0.2 seconds, and was stopped."]);
     // The next one has the usual limit: a busy Mac may take longer than this one to start a program.
@@ -1465,10 +1493,6 @@ static void test_recipe_ends(void) {
     setenv("RAVINE_RECIPE_TIMEOUT_MS", "200", 1);
 
     took = ran_recipe(folder, @"trap '' TERM\ni=0\nwhile [ $i -lt 80 ]; do sleep 0.1; i=$((i + 1)); done\n", &ok);
-    CHECK(took >= 0.2 && !ok && [recipe_said() hasSuffix:@"was stopped."]);
-
-    // One that hangs with a program of its own: that one is left, and nothing waits for it.
-    took = ran_recipe(folder, @"sleep 8\nexit 0\n", &ok);
     CHECK(took >= 0.2 && !ok && [recipe_said() hasSuffix:@"was stopped."]);
 
     // A limit that is none is not taken for one.
@@ -1489,6 +1513,164 @@ static void test_recipe_ends(void) {
 
     unsetenv("RAVINE_CLI_BIN");
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// Starts `body` as the `ravine` that sets up from a recipe, in `folder`, and returns once it made the file `begun` there
+// and what it said until then is read. Its limit is the usual one when `limit_ms` is NULL.
+static bool begun_recipe(NSString *folder, const char *limit_ms, NSString *body) {
+    NSString *script = [folder stringByAppendingPathComponent:@"ravine.sh"], *begun = [folder stringByAppendingPathComponent:@"begun"];
+    for (NSString *one in @[@"begun", @"go"]) [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:one] error:nil];
+    NSString *text = [NSString stringWithFormat:@"#!/bin/sh\ncd '%@'\n%@", folder, body];
+    CHECK([text writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil] && chmod(script.UTF8String, 0700) == 0);
+    setenv("RAVINE_CLI_BIN", script.UTF8String, 1);
+    if (limit_ms) setenv("RAVINE_RECIPE_TIMEOUT_MS", limit_ms, 1);
+    else unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    drain();
+    bool is_there = start_recipe_c("/ignored/path", "/tmp/d", "dev", "srv1", "box", "isolated") == 1
+        && wait_for(^bool { return [NSFileManager.defaultManager fileExistsAtPath:begun]; });
+    wait_up_to(0.2, ^bool { return false; });
+    return is_there;
+}
+
+// Whether the recipe under way ends within `seconds`, and in `ok` whether it was done.
+static bool recipe_ends(double seconds, bool *ok) {
+    __block uint64_t arg = 99;
+    bool ended = wait_up_to(seconds, ^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; });
+    *ok = arg == 1;
+    return ended;
+}
+
+// A `ravine` that hangs with a program of its own, which NSTask has in one process group with it: both end. Where neither
+// listens, or that program alone does not, it is killed all the same, and does not go on by itself.
+static void test_recipe_group(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSArray<NSString *> *traps in @[@[@"", @""], @[@"trap '' TERM", @"trap '' TERM"], @[@"", @"trap '' TERM"]]) {
+        bool ok = false;
+        // The time of the shim goes by only once the program is there.
+        g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CHECK(begun_recipe(folder, "400", [NSString stringWithFormat:
+            @"%@\n(%@; exec sh -c 'echo $$ > pid; touch begun; sleep 30') &\nwait\nsleep 30\n", traps[0], traps[1].length > 0 ? traps[1] : @":"]));
+        pid_t left = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:@"pid"] encoding:NSUTF8StringEncoding error:nil].intValue;
+        CHECK(left > 1 && kill(left, 0) == 0 && getpgid(left) != getpgrp() && getpgid(left) != left);
+        g_held_ns = 0;
+        CHECK(recipe_ends(4, &ok) && !ok && [recipe_said() isEqualToString:@"ravine had not finished after 0.4 seconds, and was stopped."]);
+        bool is_gone = left > 1 && wait_up_to(1, ^bool { return kill(left, 0) != 0; });
+        CHECK(is_gone);
+        if (left > 1 && !is_gone) kill(-getpgid(left), SIGKILL);
+    }
+    unsetenv("RAVINE_CLI_BIN");
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// The usual limit is past what `ravine` itself allows a setup on a server, two steps of 80 minutes, and what the recipe
+// said until then is told with it.
+static void test_recipe_limit(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    enum { MINUTE_MS = 60 * 1000 };
+    bool ok = false;
+
+    CHECK(begun_recipe(folder, NULL, @"touch begun\ni=0\nwhile [ $i -lt 120 ]; do echo 'Building the disk'; sleep 0.05; i=$((i + 1)); done\n"));
+    bool has_ended = false;
+    for (int minutes = 11; minutes < 170 && !has_ended; minutes += 53) { // 11, 64, 117
+        g_ahead_ms = (uint64_t)minutes * MINUTE_MS;
+        has_ended = recipe_ends(0.2, &ok);
+        if (has_ended) printf("  stopped after %d minutes: %s\n", minutes, recipe_said().UTF8String);
+        CHECK(!has_ended);
+    }
+    if (!has_ended) {
+        g_ahead_ms = 160 * MINUTE_MS + 1000;
+        CHECK(!recipe_ends(0.2, &ok));
+        g_ahead_ms = 170 * MINUTE_MS;
+        CHECK(recipe_ends(3, &ok) && !ok);
+        NSString *said = recipe_said();
+        CHECK([said hasPrefix:@"ravine had not finished after 170 minutes, and was stopped. It last said:\nBuilding the disk\n"]);
+        CHECK([said hasSuffix:@"\nBuilding the disk"]);
+    }
+    g_ahead_ms = 0;
+
+    // More than there is room for: what is left out is the oldest of it, never its end, and never part of a character.
+    CHECK(begun_recipe(folder, NULL, @"i=0\nwhile [ $i -lt 300 ]; do printf 'éééééééé'; i=$((i + 1)); done\nprintf ' the last of it'\ntouch begun\n"
+                                "while [ ! -e go ]; do sleep 0.02; echo; done\n"));
+    g_ahead_ms = 171 * MINUTE_MS;
+    CHECK(recipe_ends(3, &ok) && !ok);
+    g_ahead_ms = 0;
+    NSString *said = recipe_said();
+    NSUInteger bytes = [said lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    CHECK([said hasPrefix:@"ravine had not finished after 170 minutes, and was stopped. It last said:\né"] && [said hasSuffix:@"é the last of it"]);
+    CHECK(bytes > 4000 && bytes <= 4096);
+
+    // One that ends just as its time is up was not stopped: how it ended is what is told.
+    for (int turn = 0; turn < 6; turn++) {
+        bool fails = turn % 2 == 1;
+        CHECK(begun_recipe(folder, NULL, [NSString stringWithFormat:@"echo 'recipe failed: no disk'\ntouch begun\nwhile [ ! -e go ]; do sleep 0.02; done\nexit %d\n", fails]));
+        g_ahead_ms = 171 * MINUTE_MS;
+        CHECK([NSFileManager.defaultManager createFileAtPath:[folder stringByAppendingPathComponent:@"go"] contents:nil attributes:nil]);
+        CHECK(recipe_ends(3, &ok) && ok == !fails);
+        CHECK([recipe_said() isEqualToString:fails ? @"recipe failed: no disk" : @""]);
+        g_ahead_ms = 0;
+    }
+
+    unsetenv("RAVINE_CLI_BIN");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// How a recipe that this process starts ends, with no window to run: 1 when it was done, 0 when it failed.
+static uint64_t recipe_alone(void) {
+    uint64_t arg = 99;
+    if (start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") != 1) return arg;
+    for (int i = 0; i < 1000 && ravine_mac_poll_event(&arg) != RAVINE_MAC_RECIPE_DONE; i++) usleep(5000);
+    return arg;
+}
+
+// The other half of test_recipe_starved, in a process of its own: sets up with `ravine` and `room` descriptors left to
+// open, then with as many as before. Exits 0 when the first could not be started, 1 when it was done, and else 2.
+static int starve(int room, const char *ravine) {
+    enum { MOST = 256 };
+    int filler[MOST], n = 0;
+    setenv("RAVINE_CLI_BIN", "/usr/bin/true", 1);
+    if (recipe_alone() != 1) return 2; // what the first of all opens, and leaves open, is open
+    struct rlimit few = { .rlim_cur = MOST, .rlim_max = MOST };
+    if (setrlimit(RLIMIT_NOFILE, &few) != 0) return 2;
+    while (n < MOST && (filler[n] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) n++;
+    if (n < room) return 2;
+    for (int i = 0; i < room; i++) close(filler[--n]);
+    setenv("RAVINE_CLI_BIN", ravine, 1);
+    uint64_t was_done = recipe_alone();
+    setenv("RAVINE_CLI_BIN", "/usr/bin/true", 1);
+    NSString *said = recipe_said();
+    while (n > 0) close(filler[--n]);
+    if (was_done > 1 || (was_done == 0) != (said.length > 0) || recipe_alone() != 1) return 2;
+    return was_done == 0 && [said isEqualToString:@"The ravine command could not be started."] ? 0 : 1;
+}
+
+// A Ravine that has no descriptor left to open starts no recipe, says so, and goes on. Each pipe of a run takes two: with
+// 1 left it has neither, with 3 only the first. The recipe goes on for longer than its output is waited for once it ended.
+static void test_recipe_starved(void) {
+    enum { ROOMS = 13, PIPES = 4 };
+    NSString *script = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([@"#!/bin/sh\nsleep 0.6\n" writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil] && chmod(script.UTF8String, 0700) == 0);
+    NSMutableArray<NSTask *> *all = [NSMutableArray new];
+    for (int room = 0; room < ROOMS; room++) {
+        NSTask *starved = [NSTask new];
+        starved.executableURL = NSBundle.mainBundle.executableURL;
+        starved.arguments = @[@"--starve", @(room).stringValue, script];
+        starved.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        starved.standardError = NSFileHandle.fileHandleWithNullDevice;
+        CHECK([starved launchAndReturnError:nil]);
+        [all addObject:starved];
+    }
+    for (int room = 0; room < ROOMS; room++) {
+        NSTask *starved = all[(NSUInteger)room];
+        [starved waitUntilExit];
+        bool has_crashed = starved.terminationReason != NSTaskTerminationReasonExit;
+        bool is_right = !has_crashed && (starved.terminationStatus == 0 || (room >= PIPES && starved.terminationStatus == 1));
+        if (!is_right) printf("  with %d left: %s %d\n", room, has_crashed ? "signal" : "exit", starved.terminationStatus);
+        CHECK(is_right);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:script error:nil];
 }
 
 // What a `ravine` that says much says last is why it failed: that is what is kept, as text, whatever is cut.
@@ -1813,6 +1995,7 @@ static void test_preview_reopened(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
+        if (argc == 4 && !strcmp(argv[1], "--starve")) return starve(atoi(argv[2]), argv[3]);
         if (argc < 2) return printf("usage: shim_tests <folder of fonts> [materials.png]\n"), 2;
         // Windows are ordered in and out for the checks, and never drawn over what the person does.
         method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)),
@@ -1847,6 +2030,9 @@ int main(int argc, char **argv) {
         RUN(test_mac_answers());
         RUN(test_recipe());
         RUN(test_recipe_ends());
+        RUN(test_recipe_group());
+        RUN(test_recipe_limit());
+        RUN(test_recipe_starved());
         RUN(test_recipe_says_why());
         RUN(test_leaves_nothing());
         RUN(test_signal());

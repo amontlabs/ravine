@@ -379,10 +379,9 @@ static void watch_clicks(void);
     (void)sender;
     NSWindow *clicked_win = NSApp.currentEvent.window;
     NSWindow *item = g_status.button.window;
-    // Pressed from the keyboard, it comes with an event of whatever window has the keyboard: only one with no title
-    // bar can be the item's own window on a display.
-    bool is_item_window = clicked_win && clicked_win != g_main && clicked_win != g_deck
-        && !(clicked_win.styleMask & NSWindowStyleMaskTitled) && !NSIsEmptyRect(clicked_win.frame);
+    // Pressed from the keyboard, it comes with an event of whatever window has the keyboard: only one of the item's own
+    // class is its window on a display.
+    bool is_item_window = item && [clicked_win isKindOfClass:item.class] && !NSIsEmptyRect(clicked_win.frame);
     if (is_item_window) {
         g_status_click_window = clicked_win;
     } else {
@@ -943,8 +942,12 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
 
 enum {
     RECIPE_ERROR_CAP = 4096,
-    RECIPE_TIMEOUT_MS = 600 * 1000,
-    // How long `ravine` has to end once asked to, before it is killed: a build has a helper of its own to end first.
+    // Policy, for the owner to tune. `ravine` allows each of the two steps of a setup on a server 80 minutes (`build_ms`
+    // in engine/src/command/calls.zig), and says why it gave up on one: this is 10 minutes past both, so that only one
+    // that hangs is stopped here.
+    RECIPE_TIMEOUT_MS = (2 * 80 + 10) * 60 * 1000,
+    // How long `ravine` and what it started have to end once asked to, before they are killed: a build has a helper of
+    // its own to end first.
     RECIPE_STOP_MS = 10 * 1000,
     // How long its output is still read once it has ended, when a program it started has it open.
     RECIPE_DRAIN_MS = 250,
@@ -987,10 +990,10 @@ static void tail_add(Tail *tail, const uint8_t *bytes, size_t len) {
     tail->len = kept + len;
 }
 
-// `tail` as text, with no space around it: a character cut at either end is left out, and `?` is each other byte that
-// is none.
-static NSData *tail_text(Tail *tail) {
-    size_t end = trim_utf8_tail(tail->bytes, tail->len), start = 0;
+// The last `most` bytes of `tail` as text, with no space around it: a character cut at either end is left out, and `?` is
+// each other byte that is none.
+static NSData *tail_text(Tail *tail, size_t most) {
+    size_t end = trim_utf8_tail(tail->bytes, tail->len), start = end > most ? end - most : 0;
     while (start < end && (is_ascii_space(tail->bytes[start]) || (tail->bytes[start] & 0xC0) == 0x80)) start++;
     while (end > start && is_ascii_space(tail->bytes[end - 1])) end--;
     for (size_t at = start; at < end;) {
@@ -1012,14 +1015,45 @@ static int recipe_limit_ms(void) {
     return [scanner scanInt:&limit] && scanner.atEnd && limit > 0 ? limit : RECIPE_TIMEOUT_MS;
 }
 
+// What is said of a recipe that was stopped after `limit_ms`: that, and the end of what it printed, RECIPE_ERROR_CAP bytes
+// at most.
+static NSData *timed_out_text(int limit_ms, Tail *tail) {
+    enum { MINUTE_MS = 60 * 1000 };
+    int minutes = limit_ms / MINUTE_MS;
+    NSString *limit = limit_ms % MINUTE_MS != 0 ? [NSString stringWithFormat:@"%g seconds", limit_ms / 1000.0]
+        : minutes == 1 ? @"1 minute" : [NSString stringWithFormat:@"%d minutes", minutes];
+    NSString *stopped = [NSString stringWithFormat:@"ravine had not finished after %@, and was stopped.", limit];
+    NSMutableData *text = [[stopped stringByAppendingString:@" It last said:\n"] dataUsingEncoding:NSUTF8StringEncoding].mutableCopy;
+    NSData *said = tail_text(tail, RECIPE_ERROR_CAP - text.length);
+    if (said.length == 0) return [stopped dataUsingEncoding:NSUTF8StringEncoding];
+    [text appendData:said];
+    return text;
+}
+
 typedef enum { RECIPE_ENDED, RECIPE_TIMED_OUT, RECIPE_NOT_STARTED } RecipeEnd;
+
+// Whether the child `pid` has ended, which it may have before NSTask hears of it.
+static bool has_exited(pid_t pid) {
+    siginfo_t info = { 0 };
+    int answer = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    return answer == 0 ? info.si_pid == pid : errno == ECHILD;
+}
 
 // Runs `task` until it ends, or until `limit_ms` have passed and it was stopped, with the end of what it prints in
 // `tail`. A program that `task` leaves behind may hold its output open for ever, so its own end is waited for beside
-// that of the output, on a pipe that the terminationHandler writes to.
+// that of the output, on a pipe that the terminationHandler writes to. NSTask has it lead a process group of its own:
+// when it is stopped, so is what it started and left in that group.
 static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **error) {
     NSPipe *output NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
     NSPipe *ended NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
+    // With no descriptor left to open there is no pipe, and the descriptor of none is 0, this program's standard input.
+    if (!output || !ended) {
+        [output.fileHandleForReading closeAndReturnError:nil];
+        [output.fileHandleForWriting closeAndReturnError:nil];
+        [ended.fileHandleForReading closeAndReturnError:nil];
+        [ended.fileHandleForWriting closeAndReturnError:nil];
+        return RECIPE_NOT_STARTED;
+    }
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     task.standardOutput = output;
     task.standardError = output;
@@ -1035,10 +1069,11 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         return RECIPE_NOT_STARTED;
     }
 
+    pid_t pid = task.processIdentifier;
     int stop_ms = limit_ms < RECIPE_STOP_MS ? limit_ms : RECIPE_STOP_MS;
-    uint64_t deadline = awake_ms() + (uint64_t)limit_ms;
+    uint64_t deadline = awake_ms() + (uint64_t)limit_ms, kill_at = 0;
     enum { RUNNING, ASKED_TO_END, KILLED } stage = RUNNING;
-    bool has_ended = false;
+    bool has_ended = false, is_ending = false;
     struct pollfd on[2] = {
         { .fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN },
         { .fd = ended.fileHandleForReading.fileDescriptor, .events = POLLIN },
@@ -1047,10 +1082,18 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         uint64_t now = awake_ms();
         if (now >= deadline) {
             if (has_ended || stage == KILLED) break;
+            // One that ends as its time runs out is not stopped. Its end is heard of a moment after it, and its output
+            // closes a moment before.
+            if (stage == RUNNING && !is_ending) {
+                bool is_gone = has_exited(pid);
+                is_ending = is_gone || on[0].fd < 0;
+                deadline = now + (uint64_t)(is_gone ? stop_ms : RECIPE_DRAIN_MS);
+                if (is_ending) continue;
+            }
             if (stage == RUNNING) [task terminate];
-            else if (task.running) kill(task.processIdentifier, SIGKILL);
+            else kill(-pid, SIGKILL);
             stage++;
-            deadline = now + (uint64_t)stop_ms;
+            deadline = kill_at = now + (uint64_t)stop_ms;
             continue;
         }
         if (poll(on, 2, (int)(deadline - now)) <= 0) continue;
@@ -1067,7 +1110,16 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         }
     }
     [output.fileHandleForReading closeAndReturnError:nil];
-    return stage == RUNNING ? RECIPE_ENDED : RECIPE_TIMED_OUT;
+    if (stage == RUNNING) return RECIPE_ENDED;
+    // What it started was asked to end when it was, and has as long to.
+    while (kill(-pid, 0) == 0) {
+        if (awake_ms() >= kill_at) {
+            kill(-pid, SIGKILL);
+            break;
+        }
+        usleep(20 * 1000);
+    }
+    return RECIPE_TIMED_OUT;
 }
 
 uint32_t ravine_mac_run_recipe(
@@ -1123,11 +1175,11 @@ uint32_t ravine_mac_run_recipe(
                 if (!ok) {
                     NSString *text = nil;
                     if (end == RECIPE_TIMED_OUT) {
-                        text = [NSString stringWithFormat:@"ravine had not finished after %g seconds, and was stopped.", limit_ms / 1000.0];
+                        why = timed_out_text(limit_ms, &tail);
                     } else if (end == RECIPE_NOT_STARTED) {
                         text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
                     } else {
-                        why = tail_text(&tail);
+                        why = tail_text(&tail, RECIPE_ERROR_CAP);
                         if (why.length == 0) text = [NSString stringWithFormat:@"ravine exited with %d", task.terminationStatus];
                     }
                     if (text) why = [text dataUsingEncoding:NSUTF8StringEncoding];
