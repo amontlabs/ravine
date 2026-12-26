@@ -42,6 +42,7 @@ const Sim = struct {
     /// What the next calls end with in place of being carried out, and whether they are all the same.
     call_errors: std.ArrayList(presenter_engine.Error) = .empty,
     carries_out_lost: bool = false,
+    drop_after_call: bool = false,
     refuses: ?api.ErrorCode = null,
     fails_status: bool = false,
     /// Operations end with their call, or when the test says.
@@ -274,6 +275,10 @@ const Sim = struct {
             .computers, .network, .checkpoints, .links, .ports, .extensions => {},
         }
         const lost = s.call_errors.pop();
+        if (s.drop_after_call) {
+            s.drop_after_call = false;
+            s.is_up = false;
+        }
         if (lost != null and !s.carries_out_lost) return lost.?;
         if (s.refuses) |code| {
             s.refuses = null;
@@ -2730,4 +2735,462 @@ test "record_rows refuses filter.search longer than RecordSearchText.capacity as
     var len: usize = 0;
     try testing.expectError(error.Damaged, presenter_read.answer(b.p, bad_q, &.{}, &len));
     try testing.expectEqual(@backingInt(Code.invalid_argument), b.p.read(bad_q, &.{}, &len));
+}
+
+/// Allocator wrapper that records when a watched secret buffer is freed and checks it holds no plaintext key.
+const FreeWatchAllocator = struct {
+    backing: std.mem.Allocator,
+    mu: sys.Mutex = .{},
+    watched_ptr: ?[*]const u8 = null,
+    watched_len: usize = 0,
+    freed: bool = false,
+    saw_plaintext_on_free: bool = false,
+
+    fn allocator(w: *FreeWatchAllocator) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = freeOne } };
+    }
+
+    fn watch(w: *FreeWatchAllocator, slice: []const u8) void {
+        w.mu.lock();
+        defer w.mu.unlock();
+        w.watched_ptr = slice.ptr;
+        w.watched_len = slice.len;
+        w.freed = false;
+        w.saw_plaintext_on_free = false;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *FreeWatchAllocator = @ptrCast(@alignCast(ctx));
+        return w.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const w: *FreeWatchAllocator = @ptrCast(@alignCast(ctx));
+        return w.backing.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const w: *FreeWatchAllocator = @ptrCast(@alignCast(ctx));
+        return w.backing.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn freeOne(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const w: *FreeWatchAllocator = @ptrCast(@alignCast(ctx));
+        {
+            w.mu.lock();
+            defer w.mu.unlock();
+            if (w.watched_ptr) |ptr| if (memory.ptr == ptr and memory.len == w.watched_len) {
+                w.freed = true;
+                if (std.mem.indexOf(u8, memory, "the-key") != null) w.saw_plaintext_on_free = true;
+                w.watched_ptr = null;
+                w.watched_len = 0;
+            };
+        }
+        w.backing.rawFree(memory, alignment, ra);
+    }
+};
+
+/// Connector serving independent simulated engines for a two-host presenter test.
+const TwoSims = struct {
+    sims: [2]*Sim,
+
+    fn make(ctx: ?*anyopaque, _: std.mem.Allocator, config: *const presenter_host.Config) error{OutOfMemory}!?presenter_engine.Engine {
+        const pair: *TwoSims = @ptrCast(@alignCast(ctx.?));
+        const idx: usize = if (config.name) |name| (if (std.mem.eql(u8, name, "h1")) 1 else 0) else 0;
+        return .{ .ctx = pair.sims[idx], .vtable = &Sim.vtable };
+    }
+};
+
+fn readPresenterJson(p: *Presenter, query: []const u8) ![]u8 {
+    var len: usize = 0;
+    const probe = p.read(query, &.{}, &len);
+    switch (probe) {
+        @backingInt(Code.buffer_too_small) => {},
+        else => return error.NotRead,
+    }
+    const out = try gpa.alloc(u8, len);
+    errdefer gpa.free(out);
+    try testing.expectEqual(0, p.read(query, out, &len));
+    try testing.expectEqual(out.len, len);
+    return out;
+}
+
+fn findJob(p: *Presenter, id: u64) ?*presenter.Job {
+    for (p.jobs.items) |j| if (j.id == id) return j;
+    return null;
+}
+
+test "ended preview_key job is wiped on H1->H2 rebuild and never served under H2" {
+    var watch: FreeWatchAllocator = .{ .backing = gpa };
+    const alloc = watch.allocator();
+    const s0: *Sim = try .create();
+    defer s0.destroy();
+    const s1: *Sim = try .create();
+    defer s1.destroy();
+    var pair: TwoSims = .{ .sims = .{ s0, s1 } };
+    const p = try Presenter.open(alloc, "{\"hosts\":[{\"name\":\"h0\"},{\"name\":\"h1\"}]}", .{
+        .has_workers = false,
+        .clock = .{ .ctx = s0, .read = Sim.now },
+        .connector = .{ .ctx = &pair, .make = TwoSims.make },
+    });
+    defer _ = p.close(.detach, 0);
+
+    const h0 = p.hosts.items[0];
+    const h1 = p.hosts.items[1];
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    for (0..2_000) |_| if (h1.step() > 0) break;
+    try testing.expectEqual(1, @backingInt(h0.shown.?.history));
+    try testing.expectEqual(1, @backingInt(h1.shown.?.history));
+
+    var id0: u64 = 0;
+    var id1: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"host\":0," ++ first_history ++ key_of_port, &.{}, &id0));
+    try testing.expectEqual(0, p.act("{\"host\":1," ++ first_history ++ key_of_port, &.{}, &id1));
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    for (0..2_000) |_| if (h1.step() > 0) break;
+
+    const job0 = findJob(p, id0).?;
+    const job1 = findJob(p, id1).?;
+    try testing.expectEqual(.ended, job0.state);
+    try testing.expectEqual(0, job0.code);
+    try testing.expect(std.mem.indexOf(u8, job0.result, "the-key") != null);
+    try testing.expectEqual(.ended, job1.state);
+    try testing.expectEqual(0, job1.code);
+
+    // Watch the H1 preview key allocation of host 0 before host 0 rebuilds H1 -> H2.
+    watch.watch(job0.result);
+    const jobs_before = p.versions.jobs;
+    s0.rebuild();
+    // Even on the first step that notices history_changed (before H2 connects), the H1 key is wiped.
+    _ = h0.step();
+    try testing.expectEqual(.resyncing, h0.phase);
+    try testing.expectEqual(.history_changed, h0.reason);
+    try testing.expectEqual(0, job0.result.len);
+    try testing.expectEqual(@backingInt(Code.history_changed), job0.code);
+    try testing.expect(watch.freed);
+    try testing.expect(!watch.saw_plaintext_on_free);
+    try testing.expect(p.versions.jobs > jobs_before);
+
+    // Finish reconnecting host 0 onto H2; id0 stays wiped with history_changed.
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    try testing.expectEqual(2, @backingInt(h0.shown.?.history));
+    try testing.expectEqual(0, job0.result.len);
+    try testing.expectEqual(@backingInt(Code.history_changed), job0.code);
+
+    // actionsOf and job_result must report history_changed and zero plaintext key bytes for id0.
+    var code_buf: [32]u8 = undefined;
+    const expected_code = try std.fmt.bufPrint(&code_buf, "\"code\":{d}", .{@backingInt(Code.history_changed)});
+    const actions0 = try readPresenterJson(p, "{\"kind\":\"actions\",\"data\":{\"host\":0}}");
+    defer gpa.free(actions0);
+    try testing.expect(std.mem.indexOf(u8, actions0, expected_code) != null);
+
+    var q_buf: [64]u8 = undefined;
+    const q0 = try std.fmt.bufPrint(&q_buf, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id0});
+    const res0 = try readPresenterJson(p, q0);
+    defer gpa.free(res0);
+    try testing.expect(std.mem.indexOf(u8, res0, expected_code) != null);
+    try testing.expect(std.mem.indexOf(u8, res0, "the-key") == null);
+    try testing.expect(std.mem.indexOf(u8, res0, "\"result\"") == null);
+
+    // Host 1 was not rebuilt: its H1 preview key stays valid and readable.
+    const q1 = try std.fmt.bufPrint(&q_buf, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id1});
+    const res1 = try readPresenterJson(p, q1);
+    defer gpa.free(res1);
+    try testing.expect(std.mem.indexOf(u8, res1, "\"code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, res1, "\"data\":\"the-key\"") != null);
+
+    // A fresh preview_key job requested on host 0 under H2 succeeds normally, and forgetHistory also wipes
+    // when a host rebuilds while disconnected (connecting directly onto H3 without replace(.history_changed)).
+    var id_h2: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"host\":0,\"history\":\"00000000000000000000000000000002\"," ++ key_of_port, &.{}, &id_h2));
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    const job_h2 = findJob(p, id_h2).?;
+    try testing.expectEqual(0, job_h2.code);
+    watch.watch(job_h2.result);
+    s0.is_up = false;
+    _ = h0.step();
+    try testing.expectEqual(.disconnected, h0.phase);
+    // Still same history on temporary disconnect: key stays readable until history actually changes.
+    try testing.expect(!watch.freed);
+    s0.rebuild();
+    s0.is_up = true;
+    s0.ms += 10_000;
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    try testing.expectEqual(3, @backingInt(h0.shown.?.history));
+    try testing.expectEqual(0, job_h2.result.len);
+    try testing.expectEqual(@backingInt(Code.history_changed), job_h2.code);
+    try testing.expect(watch.freed);
+    try testing.expect(!watch.saw_plaintext_on_free);
+
+    // In-flight preview_key job finishing via endJob after host history moved H3 -> H4 wipes immediately.
+    var id_race: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"host\":0,\"history\":\"00000000000000000000000000000003\"," ++ key_of_port, &.{}, &id_race));
+    p.mu.lock();
+    const job_race = h0.jobs.orderedRemove(0);
+    job_race.state = .under_way;
+    p.mu.unlock();
+    s0.rebuild();
+    for (0..2_000) |_| if (h0.step() > 0) break;
+    try testing.expectEqual(4, @backingInt(h0.shown.?.history));
+    const late_key = try alloc.dupe(u8, "{\"v\":10,\"kind\":\"key\",\"data\":\"the-key\"}");
+    watch.watch(late_key);
+    p.endJob(job_race, 0, late_key, false);
+    try testing.expectEqual(0, job_race.result.len);
+    try testing.expectEqual(@backingInt(Code.history_changed), job_race.code);
+    try testing.expect(watch.freed);
+    try testing.expect(!watch.saw_plaintext_on_free);
+}
+
+test "ended preview_key job is wiped on unfollow_host and in-flight endJob wipes on stopping" {
+    var watch: FreeWatchAllocator = .{ .backing = gpa };
+    const alloc = watch.allocator();
+    const s0: *Sim = try .create();
+    defer s0.destroy();
+    const s1: *Sim = try .create();
+    defer s1.destroy();
+    try s0.addComputer(1, .stopped, null);
+    try s1.addComputer(1, .stopped, null);
+    var pair: TwoSims = .{ .sims = .{ s0, s1 } };
+    const p = try Presenter.open(alloc, "{\"hosts\":[{\"name\":\"h0\"},{\"name\":\"h1\"}]}", .{
+        .has_workers = true,
+        .connector = .{ .ctx = &pair, .make = TwoSims.make },
+    });
+    defer _ = p.close(.detach, 0);
+
+    const h0 = p.hosts.items[0];
+    const h1 = p.hosts.items[1];
+    for (0..5_000) |_| {
+        p.mu.lock();
+        const ready = h0.isLive() and h1.isLive() and h0.records.count() > 0 and h1.records.count() > 0;
+        p.mu.unlock();
+        if (ready) break;
+        sys.sleepMs(1);
+    } else return error.NeverLive;
+
+    var id0: u64 = 0;
+    var id1: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"host\":0," ++ first_history ++ key_of_port, &.{}, &id0));
+    try testing.expectEqual(0, p.act("{\"host\":1," ++ first_history ++ key_of_port, &.{}, &id1));
+    for (0..5_000) |_| {
+        p.mu.lock();
+        const j0 = findJob(p, id0);
+        const j1 = findJob(p, id1);
+        const done = j0 != null and j1 != null and j0.?.state == .ended and j1.?.state == .ended;
+        p.mu.unlock();
+        if (done) break;
+        sys.sleepMs(1);
+    } else return error.NeverEnded;
+
+    var jobs_before: u64 = 0;
+    {
+        p.mu.lock();
+        defer p.mu.unlock();
+        const j0 = findJob(p, id0).?;
+        try testing.expectEqual(0, j0.code);
+        try testing.expect(std.mem.indexOf(u8, j0.result, "the-key") != null);
+        watch.watch(j0.result);
+        jobs_before = p.versions.jobs;
+    }
+
+    var ignored: u64 = 0;
+    try testing.expectEqual(0, p.act("{\"host\":0,\"do\":{\"kind\":\"unfollow_host\"}}", &.{}, &ignored));
+    for (0..5_000) |_| {
+        p.mu.lock();
+        const torn_down = h0.records.count() == 0 and h0.phase == .disconnected;
+        p.mu.unlock();
+        if (torn_down) break;
+        sys.sleepMs(1);
+    } else return error.NeverTornDown;
+
+    {
+        p.mu.lock();
+        defer p.mu.unlock();
+        const j0 = findJob(p, id0).?;
+        try testing.expectEqual(0, j0.result.len);
+        try testing.expectEqual(@backingInt(Code.handle_closed), j0.code);
+        try testing.expect(watch.freed);
+        try testing.expect(!watch.saw_plaintext_on_free);
+        try testing.expect(p.versions.jobs > jobs_before);
+    }
+
+    var code_buf: [32]u8 = undefined;
+    const expected_code = try std.fmt.bufPrint(&code_buf, "\"code\":{d}", .{@backingInt(Code.handle_closed)});
+    var q_buf: [64]u8 = undefined;
+    const q0 = try std.fmt.bufPrint(&q_buf, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id0});
+    const res0 = try readPresenterJson(p, q0);
+    defer gpa.free(res0);
+    try testing.expect(std.mem.indexOf(u8, res0, expected_code) != null);
+    try testing.expect(std.mem.indexOf(u8, res0, "the-key") == null);
+    try testing.expect(std.mem.indexOf(u8, res0, "\"result\"") == null);
+
+    // Host 1 remains followed: its preview key is untouched and readable.
+    const q1 = try std.fmt.bufPrint(&q_buf, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id1});
+    const res1 = try readPresenterJson(p, q1);
+    defer gpa.free(res1);
+    try testing.expect(std.mem.indexOf(u8, res1, "\"code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, res1, "\"data\":\"the-key\"") != null);
+
+    // In-flight preview_key finishing via endJob after unfollow_host set is_stopping must wipe immediately.
+    const s_race: *Sim = try .create();
+    defer s_race.destroy();
+    const p_race = try s_race.openAt(alloc, "{\"hosts\":[{}]}", .{ .has_workers = false, .clock = .{ .ctx = s_race, .read = Sim.now } });
+    defer _ = p_race.close(.detach, 0);
+    const h_race = p_race.hosts.items[0];
+    for (0..2_000) |_| if (h_race.step() > 0) break;
+    var id_race: u64 = 0;
+    try testing.expectEqual(0, p_race.act("{" ++ first_history ++ key_of_port, &.{}, &id_race));
+    p_race.mu.lock();
+    const job_race = h_race.jobs.orderedRemove(0);
+    job_race.state = .under_way;
+    p_race.mu.unlock();
+    try testing.expectEqual(0, p_race.act("{\"do\":{\"kind\":\"unfollow_host\"}}", &.{}, &ignored));
+    const late_key = try alloc.dupe(u8, "{\"v\":10,\"kind\":\"key\",\"data\":\"the-key\"}");
+    watch.watch(late_key);
+    p_race.endJob(job_race, 0, late_key, false);
+    try testing.expectEqual(0, job_race.result.len);
+    try testing.expectEqual(@backingInt(Code.handle_closed), job_race.code);
+    try testing.expect(watch.freed);
+    try testing.expect(!watch.saw_plaintext_on_free);
+}
+
+test "unfollow_host drains accepted and unknown_outcome actions and settles running sequences" {
+    // Part A: action reaches .accepted inside a 2-step Sequence, then unfollow_host exits Host.work.
+    {
+        const s: *Sim = try .create();
+        defer s.destroy();
+        try s.addComputer(1, .stopped, null);
+        s.ends_at_once = false;
+        const p = try s.open(gpa, true);
+        defer _ = p.close(.detach, 0);
+        const h = p.hosts.items[0];
+
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const ready = h.isLive() and h.records.count() == 2;
+            p.mu.unlock();
+            if (ready) break;
+            sys.sleepMs(1);
+        } else return error.NeverLive;
+
+        var seq_id: u64 = 0;
+        try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"sequence\",\"data\":[" ++ start_one ++ "," ++ set_closed ++ "]}}", &.{}, &seq_id));
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const is_accepted = h.actions.under_way.items.len == 1 and switch (h.actions.under_way.items[0].phase) {
+                .accepted => true,
+                .sending, .unknown_outcome => false,
+            };
+            p.mu.unlock();
+            if (is_accepted) break;
+            sys.sleepMs(1);
+        } else return error.NeverAccepted;
+
+        p.mu.lock();
+        const actions_before = p.versions.actions;
+        p.mu.unlock();
+
+        var ignored: u64 = 0;
+        try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"unfollow_host\"}}", &.{}, &ignored));
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const exited = h.records.count() == 0 and h.phase == .disconnected;
+            p.mu.unlock();
+            if (exited) break;
+            sys.sleepMs(1);
+        } else return error.NeverExited;
+
+        {
+            p.mu.lock();
+            defer p.mu.unlock();
+            try testing.expectEqual(0, h.actions.under_way.items.len);
+            try testing.expectEqual(1, h.actions.ended.items.len);
+            try testing.expectEqual(.unknown, h.actions.ended.items[0].end.?);
+            try testing.expectEqual(1, h.actions.sequences.items.len);
+            try testing.expectEqual(seq_id, h.actions.sequences.items[0].id);
+            try testing.expectEqual(.stopped, h.actions.sequences.items[0].state);
+            try testing.expectEqual(0, h.actions.sequences.items[0].rest.items.len);
+            try testing.expect(p.versions.actions > actions_before);
+        }
+
+        const out = try readPresenterJson(p, "{\"kind\":\"actions\",\"data\":{\"host\":0}}");
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"under_way\":[]") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"end\":\"unknown\"") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"state\":\"stopped\"") != null);
+    }
+
+    // Part B: action reaches .unknown_outcome while disconnected, then unfollow_host exits Host.work.
+    {
+        const s: *Sim = try .create();
+        defer s.destroy();
+        try s.addComputer(1, .stopped, null);
+        const p = try s.open(gpa, true);
+        defer _ = p.close(.detach, 0);
+        const h = p.hosts.items[0];
+
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const ready = h.isLive() and h.records.count() == 2;
+            p.mu.unlock();
+            if (ready) break;
+            sys.sleepMs(1);
+        } else return error.NeverLive;
+
+        s.mu.lock();
+        try s.call_errors.append(s.arena(), error.OutcomeUnknown);
+        s.drop_after_call = true;
+        s.mu.unlock();
+
+        var act_id: u64 = 0;
+        try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"call\",\"data\":" ++ set_closed ++ "}}", &.{}, &act_id));
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const is_unknown = h.phase == .disconnected and h.actions.under_way.items.len == 1 and switch (h.actions.under_way.items[0].phase) {
+                .unknown_outcome => true,
+                .sending, .accepted => false,
+            };
+            p.mu.unlock();
+            if (is_unknown) break;
+            sys.sleepMs(1);
+        } else return error.NeverUnknownOutcome;
+
+        var ignored: u64 = 0;
+        try testing.expectEqual(0, p.act("{\"do\":{\"kind\":\"unfollow_host\"}}", &.{}, &ignored));
+        for (0..5_000) |_| {
+            p.mu.lock();
+            const exited = h.records.count() == 0;
+            p.mu.unlock();
+            if (exited) break;
+            sys.sleepMs(1);
+        } else return error.NeverExited;
+
+        p.mu.lock();
+        defer p.mu.unlock();
+        try testing.expectEqual(0, h.actions.under_way.items.len);
+        try testing.expectEqual(1, h.actions.ended.items.len);
+        try testing.expectEqual(act_id, h.actions.ended.items[0].id);
+        try testing.expectEqual(.unknown, h.actions.ended.items[0].end.?);
+    }
+}
+
+test "unfollow_host prevents Host.step and carryOut from sending queued actions or jobs" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+
+    const act_id = try b.call(set_closed);
+    const job_code, const job_id = b.act("{" ++ first_history ++ key_of_port);
+    try testing.expectEqual(0, job_code);
+    try testing.expectEqual(0, b.act("{\"do\":{\"kind\":\"unfollow_host\"}}")[0]);
+
+    // Neither step() nor carryOut() may dispatch queued actions/jobs after is_stopping is set.
+    try testing.expect(!try b.h.carryOut(.{ .ms = b.s.ms, .ns = b.s.ms * std.time.ns_per_ms }));
+    _ = b.h.step();
+    try testing.expectEqual(0, b.s.count("call"));
+    try testing.expectEqual(0, b.s.count("preview key"));
+    try testing.expectEqual(1, b.h.actions.under_way.items.len);
+    try testing.expectEqual(act_id, b.h.actions.under_way.items[0].id);
+    try testing.expectEqual(.sending, b.h.actions.under_way.items[0].phase);
+    try testing.expectEqual(.queued, b.job(job_id).state);
 }

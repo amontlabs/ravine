@@ -131,6 +131,8 @@ pub const Options = struct {
 pub const Job = struct {
     id: u64,
     host: ?u32,
+    /// The host history the job was queued in; null for a local job.
+    history: ?api.HistoryId = null,
     what: What,
     state: enum { queued, under_way, ended } = .queued,
     progress: ?Progress = null,
@@ -172,6 +174,13 @@ pub const Job = struct {
             else => unreachable,
         }
         return job;
+    }
+
+    pub fn isPreviewKey(job: *const Job) bool {
+        return switch (job.what) {
+            .preview_key => true,
+            .export_receipt, .import_extension, .stop_engine, .local => false,
+        };
     }
 
     pub fn destroy(job: *Job, gpa: std.mem.Allocator) void {
@@ -635,6 +644,7 @@ pub const Presenter = struct {
                     .unfollow_host => {
                         host.is_stopping = true;
                         host.engine.?.vtable.cancel(host.engine.?.ctx);
+                        p.wipeEndedPreviewKeysForHost(host.index, .handle_closed);
                     },
                     .read_older => |x| host.older_lines +|= x.lines,
                     .read_again => {
@@ -734,6 +744,7 @@ pub const Presenter = struct {
             job.destroy(p.gpa);
             return refusal;
         }
+        if (h) |host| job.history = host.state().?.history;
         try p.jobs.ensureUnusedCapacity(p.gpa, 1);
         try (if (h) |host| &host.jobs else &p.local_jobs).append(p.gpa, job);
         job.id = p.nextId();
@@ -754,11 +765,36 @@ pub const Presenter = struct {
     /// The same, with the lock held. `job` may be gone after: of those that ended and nobody read, the first
     /// that did goes when there are too many.
     fn settleJob(p: *Presenter, job: *Job, code: i32, result: []u8, is_text: bool) void {
+        var final_code = code;
+        var final_result = result;
+        var final_is_text = is_text;
+        if (job.isPreviewKey()) if (job.host) |host_index| {
+            const h = p.hosts.items[host_index];
+            const is_history_changed = switch (h.reason) {
+                .history_changed => true,
+                .none, .reconnected, .outcome_unknown, .session_evicted => false,
+            };
+            const stale_code: ?Code = if (p.is_closing or h.is_stopping)
+                .handle_closed
+            else if (is_history_changed)
+                .history_changed
+            else if (job.history) |pinned| blk: {
+                const shown = h.state() orelse break :blk .history_changed;
+                break :blk if (shown.history != pinned) .history_changed else null;
+            } else null;
+            if (stale_code) |replacement| if (final_code == 0 or final_result.len > 0) {
+                std.crypto.secureZero(u8, final_result);
+                p.gpa.free(final_result);
+                final_result = &.{};
+                final_is_text = false;
+                final_code = @backingInt(replacement);
+            };
+        };
         p.jobs_ended += 1;
         job.state = .ended;
-        job.code = code;
-        job.result = result;
-        job.is_text = is_text;
+        job.code = final_code;
+        job.result = final_result;
+        job.is_text = final_is_text;
         job.ended = p.jobs_ended;
         p.bump(.jobs);
         var unread: usize = 0;
@@ -777,6 +813,28 @@ pub const Presenter = struct {
     pub fn refuseJobs(p: *Presenter, queue: *std.ArrayList(*Job), code: Code) void {
         for (queue.items) |job| p.settleJob(job, @backingInt(code), &.{}, false);
         queue.clearRetainingCapacity();
+    }
+
+    /// Wipes the plaintext result of every unread ended preview-key job of `host` and rewrites its code to
+    /// `code`, so a key from an earlier history or a host followed no more never stays in memory or is handed
+    /// out. With the lock held.
+    pub fn wipeEndedPreviewKeysForHost(p: *Presenter, host: u32, code: Code) void {
+        var wiped = false;
+        for (p.jobs.items) |job| {
+            if (job.host != host or !job.isPreviewKey()) continue;
+            switch (job.state) {
+                .ended => {},
+                .queued, .under_way => continue,
+            }
+            if (job.code != 0 and job.result.len == 0) continue;
+            std.crypto.secureZero(u8, job.result);
+            p.gpa.free(job.result);
+            job.result = &.{};
+            job.is_text = false;
+            job.code = @backingInt(code);
+            wiped = true;
+        }
+        if (wiped) p.bump(.jobs);
     }
 
     fn workLocally(p: *Presenter) void {

@@ -83,6 +83,10 @@ pub fn carryOut(h: *Host, now: Now) Failure!bool {
     const to = h.engine.?;
     const call = h.call.?;
     h.p.mu.lock();
+    if (h.is_stopping) {
+        h.p.mu.unlock();
+        return false;
+    }
     const a = for (h.actions.under_way.items) |a| {
         switch (a.phase) {
             .sending => break a,
@@ -140,7 +144,9 @@ pub fn carryOut(h: *Host, now: Now) Failure!bool {
     }
     while (h.actions.next(h.conn, h.shown.?)) |x| h.finish(x[0], x[1]);
     h.p.bump(.actions);
+    const is_stopping = h.is_stopping;
     h.p.mu.unlock();
+    if (is_stopping) return true;
     // Only the state of a connection made after this one says what became of a call whose outcome is not
     // known, or surely holds one accepted at no event known.
     switch (answer) {
@@ -240,6 +246,7 @@ fn doJob(h: *Host, job: *presenter.Job, now: Now) Failure!void {
     // The job is the window's once it ended.
     const computer = readBy(h, &job.what);
     h.p.endJob(job, if (result.len < out.written().len) @backingInt(Code.out_of_memory) else code, result, is_text);
+    if (h.isStopping()) return;
     if (replacedFor(code)) |reason| h.replace(reason, now);
     switch (code) {
         @backingInt(api.ErrorCode.log_damaged) => try h.noteDamage(computer orelse 0, false, computer != null),
