@@ -349,7 +349,7 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var registry: ?hosts.Registry = hosts.Registry.load(gpa, data) catch |err| switch (err) {
+    var registry: ?hosts.Registry = hosts.Registry.read(gpa, data) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Damaged, error.ReadFailed, error.NameTooLong => null,
     };
@@ -741,4 +741,15 @@ test "writeConf excludes computer.server aliases that collide with any registere
     defer gpa.free(conf);
     try testing.expect(std.mem.indexOf(u8, conf, "\nHost db.devbox\n") != null);
     try testing.expect(std.mem.indexOf(u8, conf, "Host api.devbox") == null);
+
+    // Partial hosts.json with one invalid entry still excludes aliases shadowing valid servers.
+    try sys.writeFileAtomic(data, hosts.file_name,
+        \\{"v":1,"hosts":[{"name":"Bad Name","ssh_target":"h","added_at_ns":1},{"name":"devbox","ssh_target":"me@10.0.0.2","added_at_ns":2},{"name":"prod","ssh_target":"me@API.DEVBOX","added_at_ns":3}]}
+    );
+    const partial = try writeConf(gpa, data, &.{ "devbox", "prod" }, "/usr/local/bin/ravine", null);
+    try testing.expectEqual(Written{ .entries = 1, .unread = 0, .skipped = 1 }, partial);
+    const partial_conf = try readAll(ssh_dir, conf_name);
+    defer gpa.free(partial_conf);
+    try testing.expect(std.mem.indexOf(u8, partial_conf, "\nHost db.devbox\n") != null);
+    try testing.expect(std.mem.indexOf(u8, partial_conf, "Host api.devbox") == null);
 }

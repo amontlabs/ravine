@@ -286,6 +286,7 @@ fn adoptOwnedBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
 /// Frees `mem`, a buffer handed out, wiped first: it may hold the key of a preview. Not through
 /// `Allocator.free`, which fills the memory with a pattern of its own before it lets go of it.
 fn wipeAndFree(gpa: std.mem.Allocator, mem: []u8) void {
+    if (mem.len == 0) return;
     std.crypto.secureZero(u8, mem);
     gpa.rawFree(mem, .of(u8), @returnAddress());
 }
@@ -3808,4 +3809,28 @@ test "L1: ravine_buf_free zeroizes buffer bytes before freeing and preview key s
     try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], canary) != null);
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&out).code);
     try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+}
+
+test "wipeAndFree and adoptOwnedBuf handle zero-length slices safely during shutdown" {
+    const empty = try testing.allocator.alloc(u8, 0);
+    wipeAndFree(testing.allocator, empty);
+
+    useAllocator(testing.allocator);
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
+    defer {
+        _ = ravine_client_deinit();
+        useAllocator(null);
+    }
+
+    g.mutex.lock();
+    g.shutting_down = true;
+    g.mutex.unlock();
+    defer {
+        g.mutex.lock();
+        g.shutting_down = false;
+        g.mutex.unlock();
+    }
+
+    const owned_empty = try g.gpa.alloc(u8, 0);
+    try testing.expectError(error.OutOfMemory, adoptOwnedBuf(owned_empty));
 }
