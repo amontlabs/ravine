@@ -94,6 +94,10 @@ export const SCOPES = Object.freeze({
     ],
     toolchain: () => ['platform'],
   },
+  'blood-linux-shim-tests': {
+    paths: ['ui-blood/linux', 'engine/include/ravine_client.h', ...CI_INPUTS],
+    toolchain: () => ['platform', 'os', 'cc', 'zig'],
+  },
   'ci-checks-tests': {
     paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', 'ui-blood/PIN', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],

@@ -4,15 +4,15 @@
 #   check.sh          every part, in parallel waves with content-addressed caching
 #   check.sh PART     one part: all, parallel, fast-gate, deps, typecheck, tests, build,
 #                     engine, engine-tests, engine-sims, app, blood-pin, blood-check,
-#                     blood-refusals, blood-shim-tests, blood-tests, blood-app-bundle,
-#                     plan, commits, links or acceptance
+#                     blood-refusals, blood-shim-tests, blood-linux-shim-tests, blood-tests,
+#                     blood-app-bundle, plan, commits, links or acceptance
 #
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
 # Set RAVINE_SIM_THREADS=<n> to override the per-simulator worker thread cap.
 # Set BLOOD_TEST_SHARD=k/n to run shard k of n in blood-tests (1 <= k <= n).
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
-# The engine, app and blood-{shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
+# The engine, app and blood-{shim-tests,linux-shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
 # on PATH, and elsewhere it says it is skipped.
 # The blood-pin part runs in all/fast-gate without `blood` or network. The other blood-* parts run
@@ -1825,6 +1825,132 @@ blood_shim_tests_run() {
 
 blood_shim_tests() { step blood-shim-tests blood_shim_tests_run; }
 
+# blood_linux_shim_tests_run (macOS & Linux): compiles and executes ui-blood/linux/ C11 + WGSL
+# shim tests in 4 native configurations (plain, -O2, ASan+UBSan, -DRAVINE_LINUX_WITH_CLIENT=1)
+# and cross-compiles + links static Linux musl ELFs for both x86_64-linux-musl and
+# aarch64-linux-musl with zero warnings.
+blood_linux_shim_tests_run() {
+  local cc=${CC:-cc} zig=${ZIG:-zig} key_before=""
+  if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "blood-linux-shim-tests: C compiler '$cc' is not installed" >&2
+    return 1
+  fi
+  zig_present "$zig" || return 1
+  if cache_get blood-linux-shim-tests; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+
+  (
+    local work work_q linux_dir="$ROOT/ui-blood/linux" total_checks=0
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-linux-shim-tests.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    local linux_sources=(
+      linux_shim_tests.c
+      shell_shim_linux.c
+      recipe_linux.c
+      secret_linux.c
+      text_pane_linux.c
+      preview_linux.c
+    )
+
+    run_native_pass() {
+      local label=$1 subdir=$2 sanitize=$3 bin log rc summary count
+      shift 3
+      mkdir -p "$work/$subdir"
+      bin="$work/$subdir/linux_shim_tests"
+      log="$work/$subdir/run.log"
+      echo "blood-linux-shim-tests [$label]: compiling..."
+      (cd "$linux_dir" && "$cc" -std=c11 -Wall -Wextra -Werror "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") || {
+        echo "blood-linux-shim-tests [$label]: compilation failed" >&2
+        return 1
+      }
+      echo "blood-linux-shim-tests [$label]: running..."
+      rc=0
+      if [ "$sanitize" -eq 1 ]; then
+        (cd "$linux_dir" && \
+          ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+          "$bin") >"$log" 2>&1 || rc=$?
+      else
+        (cd "$linux_dir" && "$bin") >"$log" 2>&1 || rc=$?
+      fi
+      cat "$log"
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-linux-shim-tests [$label]: failed (rc=$rc)" >&2
+        return 1
+      fi
+      summary=$(grep -E '^[1-9][0-9]* checks, 0 failed$' "$log" | tail -n 1 || true)
+      if [ -z "$summary" ] || grep -qE '^  FAILED |^FAIL ' "$log"; then
+        echo "blood-linux-shim-tests [$label]: missing clean pass summary or recorded failure" >&2
+        return 1
+      fi
+      count=${summary%% checks, 0 failed}
+      total_checks=$((total_checks + count))
+      echo "blood-linux-shim-tests [$label]: $summary"
+    }
+
+    run_musl_cross() {
+      local target=$1 subdir=$2 want_machine=$3 bin log rc size
+      mkdir -p "$work/$subdir"
+      bin="$work/$subdir/linux_shim_tests"
+      log="$work/$subdir/build.log"
+      echo "blood-linux-shim-tests [$target]: cross-compiling static ELF..."
+      rc=0
+      (cd "$linux_dir" && "$zig" cc -target "$target" -static -std=c11 -Wall -Wextra -Werror "${linux_sources[@]}" -lpthread -lm -o "$bin") >"$log" 2>&1 || rc=$?
+      if [ -s "$log" ]; then
+        cat "$log"
+      fi
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-linux-shim-tests [$target]: cross-compile failed (rc=$rc)" >&2
+        return 1
+      fi
+      if grep -qi 'warning:' "$log"; then
+        echo "blood-linux-shim-tests [$target]: compiler emitted warnings" >&2
+        return 1
+      fi
+      if [ ! -s "$bin" ]; then
+        echo "blood-linux-shim-tests [$target]: missing or empty ELF binary" >&2
+        return 1
+      fi
+      if ! perl -e '
+        my ($path, $want) = @ARGV;
+        open my $fh, "<:raw", $path or exit 1;
+        my $hdr = "";
+        read($fh, $hdr, 20) == 20 or exit 1;
+        substr($hdr, 0, 4) eq "\x7fELF" or exit 1;
+        my $ei_class = unpack("C", substr($hdr, 4, 1));
+        my $ei_data = unpack("C", substr($hdr, 5, 1));
+        my $machine = unpack("v", substr($hdr, 18, 2));
+        exit(($ei_class == 2 && $ei_data == 1 && $machine == $want) ? 0 : 1);
+      ' "$bin" "$want_machine"; then
+        echo "blood-linux-shim-tests [$target]: invalid 64-bit little-endian ELF header (expected e_machine=$want_machine)" >&2
+        return 1
+      fi
+      size=$(wc -c <"$bin" | tr -d ' ')
+      echo "blood-linux-shim-tests [$target]: static ELF ok (${size} bytes, e_machine=${want_machine}, 0 warnings)"
+    }
+
+    run_native_pass "native plain" plain 0 || exit 1
+    run_native_pass "native -O2" o2 0 -O2 || exit 1
+    run_native_pass "native asan+ubsan" asan 1 \
+      -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
+    run_native_pass "native with-client" client 0 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
+    run_musl_cross x86_64-linux-musl musl-x86_64 62 || exit 1
+    run_musl_cross aarch64-linux-musl musl-aarch64 183 || exit 1
+
+    local verdict="blood-linux-shim-tests: 4 native passes (${total_checks} checks, 0 failed) + 2 musl static ELFs ok"
+    echo "$verdict"
+    cache_put blood-linux-shim-tests "$verdict" "$total_checks" "$key_before"
+  )
+}
+
+blood_linux_shim_tests() { step blood-linux-shim-tests blood_linux_shim_tests_run; }
+
 # blood_test_verdict SUITE LOG: extracts positive passing test count from `blood test` output,
 # failing closed on `^blood trap:`, `0 passed`, `passed=0`, non-zero failures/refusals, or missing count.
 blood_test_verdict() {
@@ -2429,7 +2555,7 @@ fast_gate() { run_parallel_waves fast; }
 run_parallel_all() { run_parallel_waves all; }
 
 usage() {
-  echo "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|blood-pin|blood-check|blood-refusals|blood-shim-tests|blood-tests|blood-app-bundle|plan|commits|links|acceptance]" >&2
+  echo "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|blood-pin|blood-check|blood-refusals|blood-shim-tests|blood-linux-shim-tests|blood-tests|blood-app-bundle|plan|commits|links|acceptance]" >&2
 }
 
 part=${1:-all}
@@ -2447,9 +2573,10 @@ case "$part" in
   blood-check) blood_check ;;
   blood-refusals) blood_refusals ;;
   blood-shim-tests) blood_shim_tests ;;
+  blood-linux-shim-tests) blood_linux_shim_tests ;;
   blood-tests) blood_tests ;;
   blood-app-bundle) blood_app_bundle ;;
   deps | typecheck | tests | build | engine | app | plan | commits | links | acceptance) "$part" ;;
-  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, blood-pin, blood-check, blood-refusals, blood-shim-tests, blood-tests, blood-app-bundle, plan, commits, links or acceptance)" ;;
+  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, blood-pin, blood-check, blood-refusals, blood-shim-tests, blood-linux-shim-tests, blood-tests, blood-app-bundle, plan, commits, links or acceptance)" ;;
 esac
 finish

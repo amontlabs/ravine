@@ -141,6 +141,12 @@ const APP_TC = {
   python3: 'Python 3.12.0',
   node: 'v26.13.1',
 };
+const BLOOD_LINUX_TC = {
+  platform: 'Darwin arm64',
+  os: '25.0.0',
+  cc: 'Apple clang version 21.0.0',
+  zig: '0.17.1',
+};
 const LINKS_TC = { platform: 'Darwin arm64', lychee: 'lychee 0.24.2' };
 
 test('1-byte mutation, untracked file, rename, mode bit, and deletion invalidate scope keys while gitignored files do not', () => {
@@ -1460,6 +1466,7 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
       websiteBuild: computeScopeKey({ root: repo, scope: 'website-build', env, toolchain: NODE_TC }).key,
       websiteTypecheck: computeScopeKey({ root: repo, scope: 'website-typecheck', env, toolchain: NODE_TC }).key,
       ciChecks: computeScopeKey({ root: repo, scope: 'ci-checks-tests', env, toolchain: NODE_TC }).key,
+      bloodLinuxShim: computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key,
       links: computeScopeKey({ root: repo, scope: 'links', env, toolchain: LINKS_TC }).key,
     });
 
@@ -1471,13 +1478,13 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v1\n');
     const kSwift1 = snapshot();
     assert.notEqual(kSwift1.app, k0.app, 'app must invalidate when tools/ci/lib/swift-tests.sh is created');
-    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks']) {
+    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'bloodLinuxShim']) {
       assert.equal(kSwift1[s], k0[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh creation`);
     }
     writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v2\n');
     const kSwift2 = snapshot();
     assert.notEqual(kSwift2.app, kSwift1.app, 'app must invalidate on tools/ci/lib/swift-tests.sh edit');
-    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'bloodLinuxShim', 'links']) {
       assert.equal(kSwift2[s], kSwift1[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh edit`);
     }
 
@@ -1489,7 +1496,7 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     const kRouter2 = snapshot();
     assert.notEqual(kRouter2.ciChecks, kRouter1.ciChecks);
     assert.notEqual(kRouter2.websiteTypecheck, kRouter1.websiteTypecheck);
-    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'bloodLinuxShim', 'links']) {
       assert.equal(kRouter2[s], kRouter1[s], `${s} must NOT invalidate on tools/ci/ci-router.mjs edit`);
     }
 
@@ -1497,7 +1504,7 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     const kVerify2 = snapshot();
     assert.notEqual(kVerify2.ciChecks, kRouter2.ciChecks);
     assert.notEqual(kVerify2.websiteTypecheck, kRouter2.websiteTypecheck);
-    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'bloodLinuxShim', 'links']) {
       assert.equal(kVerify2[s], kRouter2[s], `${s} must NOT invalidate on tools/ci/verify-checks.mjs edit`);
     }
 
@@ -1522,16 +1529,89 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     writeFileSync(join(repo, 'ui-blood/PIN'), 'BLOOD_TOOLCHAIN_VERSION=0.0.23\n');
     const kPin2 = snapshot();
     assert.notEqual(kPin2.ciChecks, kPin1.ciChecks, 'ci-checks-tests must invalidate on ui-blood/PIN edit');
-    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'links']) {
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'bloodLinuxShim', 'links']) {
       assert.equal(kPin2[s], kPin1[s], `${s} must NOT invalidate on ui-blood/PIN edit`);
     }
 
-    // 4. Editing core tools/ci/common.sh invalidates all check.sh-driven scopes.
+    // 5. Creating and editing ui-blood/linux/ invalidates ONLY blood-linux-shim-tests without busting unrelated scopes.
+    mkdirSync(join(repo, 'ui-blood/linux'), { recursive: true });
+    writeFileSync(join(repo, 'ui-blood/linux/shell_shim_linux.c'), '/* v1 */\n');
+    writeFileSync(join(repo, 'ui-blood/linux/materials.wgsl'), '// wgsl v1\n');
+    const kLinux1 = snapshot();
+    assert.notEqual(kLinux1.bloodLinuxShim, kPin2.bloodLinuxShim, 'blood-linux-shim-tests must invalidate when ui-blood/linux/ files are created');
+    writeFileSync(join(repo, 'ui-blood/linux/materials.wgsl'), '// wgsl v2\n');
+    const kLinux2 = snapshot();
+    assert.notEqual(kLinux2.bloodLinuxShim, kLinux1.bloodLinuxShim, 'blood-linux-shim-tests must invalidate on ui-blood/linux/materials.wgsl edit');
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'links']) {
+      assert.equal(kLinux2[s], kLinux1[s], `${s} must NOT invalidate on ui-blood/linux/ edit`);
+    }
+
+    // 6. Editing core tools/ci/common.sh invalidates all check.sh-driven scopes.
     writeFileSync(join(repo, 'tools/ci/common.sh'), '# common v2\n');
     const kCommon2 = snapshot();
     for (const s of Object.keys(kCommon2)) {
-      assert.notEqual(kCommon2[s], kVmForCi[s], `${s} must invalidate on tools/ci/common.sh edit`);
+      assert.notEqual(kCommon2[s], kLinux2[s], `${s} must invalidate on tools/ci/common.sh edit`);
     }
+  });
+});
+
+test('blood-linux-shim-tests scope tracks ui-blood/linux/*, engine/include/ravine_client.h, cc, and zig, and round-trips verdicts', () => {
+  makeTempRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    mkdirSync(join(repo, 'ui-blood/linux'), { recursive: true });
+    mkdirSync(join(repo, 'ui-blood/src'), { recursive: true });
+    writeFileSync(join(repo, 'ui-blood/linux/ravine_linux.h'), '/* h v1 */\n');
+    writeFileSync(join(repo, 'ui-blood/linux/shell_shim_linux.c'), '/* c v1 */\n');
+    writeFileSync(join(repo, 'ui-blood/linux/materials.wgsl'), '// wgsl v1\n');
+    writeFileSync(join(repo, 'ui-blood/src/app.blood'), '// app v1\n');
+
+    const k0 = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
+
+    // Editing ui-blood/src/app.blood does NOT invalidate blood-linux-shim-tests.
+    writeFileSync(join(repo, 'ui-blood/src/app.blood'), '// app v2\n');
+    assert.equal(computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key, k0);
+
+    // 1-byte mutation in ui-blood/linux/shell_shim_linux.c, materials.wgsl, ravine_linux.h, or engine/include/ravine_client.h invalidates key.
+    writeFileSync(join(repo, 'ui-blood/linux/shell_shim_linux.c'), '/* c v2 */\n');
+    const kC = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
+    assert.notEqual(kC, k0);
+
+    writeFileSync(join(repo, 'ui-blood/linux/materials.wgsl'), '// wgsl v2\n');
+    const kWgsl = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
+    assert.notEqual(kWgsl, kC);
+
+    writeFileSync(join(repo, 'ui-blood/linux/ravine_linux.h'), '/* h v2 */\n');
+    const kHdr = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
+    assert.notEqual(kHdr, kWgsl);
+
+    writeFileSync(join(repo, 'engine/include/ravine_client.h'), '// header v2\n');
+    const kClientHdr = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
+    assert.notEqual(kClientHdr, kHdr);
+
+    // Toolchain version changes (cc, zig) invalidate blood-linux-shim-tests.
+    assert.notEqual(
+      computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: { ...BLOOD_LINUX_TC, cc: 'clang 22.0.0' } }).key,
+      kClientHdr,
+    );
+    assert.notEqual(
+      computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: { ...BLOOD_LINUX_TC, zig: '0.17.2' } }).key,
+      kClientHdr,
+    );
+
+    // Verdict put/get round-trip succeeds cleanly.
+    const put = putCachedVerdict({
+      root: repo,
+      scope: 'blood-linux-shim-tests',
+      verdict: 'blood-linux-shim-tests: 4 native passes (1200 checks, 0 failed) + 2 musl static ELFs ok',
+      testCount: 1200,
+      cacheDir,
+      env,
+      toolchain: BLOOD_LINUX_TC,
+    });
+    assert.equal(put.written, true);
+    const hit = getCachedVerdict({ root: repo, scope: 'blood-linux-shim-tests', cacheDir, env, toolchain: BLOOD_LINUX_TC });
+    assert.equal(hit.hit, true);
+    assert.equal(hit.receipt?.testCount, 1200);
   });
 });
 

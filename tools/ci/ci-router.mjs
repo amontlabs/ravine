@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Path-aware CI job router for `.github/workflows/ci.yml`.
 //
-// Determines which CI jobs (`fast`, `engine-tests`, `engine-sims`, `app-macos`, `blood-macos`)
+// Determines which CI jobs (`fast`, `engine-tests`, `engine-sims`, `app-macos`, `blood-macos`, `blood-linux`)
 // must run for a given GitHub Actions event and commit range, failing closed whenever git history
 // is missing, unreachable, or invalid.
 //
@@ -104,6 +104,17 @@ export const BLOOD_MACOS_EXACT = Object.freeze([
   '.nvmrc',
 ]);
 
+export const BLOOD_LINUX_PREFIXES = Object.freeze([
+  'ui-blood/linux/',
+  'tools/ci/',
+]);
+
+export const BLOOD_LINUX_EXACT = Object.freeze([
+  'engine/include/ravine_client.h',
+  '.github/workflows/ci.yml',
+  '.nvmrc',
+]);
+
 const ENGINE_BUILD_ZIG_PATTERN = /^engine\/build\.zig[^/]*$/;
 const ZERO_SHA_PATTERN = /^0+$/;
 
@@ -114,6 +125,7 @@ const ZERO_SHA_PATTERN = /^0+$/;
  *   run_engine_sims: boolean,
  *   run_app_macos: boolean,
  *   run_blood_macos: boolean,
+ *   run_blood_linux: boolean,
  * }} JobSelection
  */
 
@@ -194,9 +206,18 @@ export function matchesBloodMacos(path) {
 }
 
 /**
+ * @param {string} path
+ * @returns {boolean}
+ */
+export function matchesBloodLinux(path) {
+  if (BLOOD_LINUX_EXACT.includes(path)) return true;
+  return BLOOD_LINUX_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+/**
  * Returns the conservative fail-closed job selection when diffing cannot proceed safely.
  * On `push` without `forceAll`, macOS jobs stay skipped (local merge gate already ran macOS);
- * on `pull_request`, `schedule`, `workflow_dispatch`, or any unknown event, all 5 jobs run.
+ * on `pull_request`, `schedule`, `workflow_dispatch`, or any unknown event, all 6 jobs run.
  * @param {string} event
  * @param {boolean} [forceAll]
  * @returns {JobSelection}
@@ -209,6 +230,7 @@ export function failClosedSelection(event, forceAll = false) {
     run_engine_sims: true,
     run_app_macos: runMacos,
     run_blood_macos: runMacos,
+    run_blood_linux: true,
   };
 }
 
@@ -230,6 +252,7 @@ export function classifyChangedFiles(files, event, opts = {}) {
       run_engine_sims: true,
       run_app_macos: true,
       run_blood_macos: true,
+      run_blood_linux: true,
     };
   }
 
@@ -246,6 +269,7 @@ export function classifyChangedFiles(files, event, opts = {}) {
     run_engine_sims: normalizedFiles.some(matchesEngineSims),
     run_app_macos: allowMacos && normalizedFiles.some(matchesAppMacos),
     run_blood_macos: allowMacos && normalizedFiles.some(matchesBloodMacos),
+    run_blood_linux: normalizedFiles.some(matchesBloodLinux),
   };
 }
 
@@ -380,6 +404,7 @@ export function decideCiJobs(options) {
       run_engine_sims: true,
       run_app_macos: true,
       run_blood_macos: true,
+      run_blood_linux: true,
       event,
       reason: 'schedule',
       fallback: false,
@@ -455,6 +480,7 @@ export function formatGithubOutput(selection) {
     `run_engine_sims=${selection.run_engine_sims ? 'true' : 'false'}`,
     `run_app_macos=${selection.run_app_macos ? 'true' : 'false'}`,
     `run_blood_macos=${selection.run_blood_macos ? 'true' : 'false'}`,
+    `run_blood_linux=${selection.run_blood_linux ? 'true' : 'false'}`,
   ].join('\n') + '\n';
 }
 
