@@ -187,17 +187,117 @@ struct BoundaryRuleRow: Equatable, Identifiable {
     }
 }
 
-extension RavineStore {
-    /// Whether one of `steps` is under way, or waits for the one before it.
-    func isUnderWay(anyOf steps: [UserAction]) -> Bool {
-        func matches(_ kind: UserAction.Kind, _ key: ActionKey) -> Bool { steps.contains { $0.kind == kind && $0.key == key } }
+extension PresenterBridge {
+    /// Whether one of `steps` is under way, or `sequence` is still running through them.
+    func isUnderWay(anyOf steps: [UserAction], sequence: SequenceSubmission? = nil) -> Bool {
+        if case .started(let id) = sequence, self.sequence(id)?.state == .running { return true }
         return steps.contains { actions[$0.key]?.kind == $0.kind }
-            || sequences.values.contains { $0.isBusy && zip($0.kinds, $0.keys).contains(where: matches) }
     }
 
     /// Why the last of `steps` that was not done was not, while none is under way.
-    func lastProblem(of steps: [UserAction]) -> String? {
-        steps.lazy.compactMap { self.lastProblem($0.key) }.first
+    func lastProblem(of steps: [UserAction], on host: HostID? = nil) -> String? {
+        steps.lazy.compactMap { self.lastProblem($0.key, on: host) }.first
+    }
+
+    /// Sends `action` held to `history` (returning `.notStarted` without sending when `history`
+    /// no longer matches the host's current history, and pushing a warning toast into `window`).
+    @discardableResult
+    func send(_ action: UserAction, on host: HostID? = nil, window: WindowState? = nil, history: String?) -> Submission {
+        let target = host ?? shownHost ?? .local
+        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
+        if let history, let currentHistory, history != currentHistory {
+            action.discard()
+            window?.pushToast(.warning, UserText.otherHistory)
+            return .notStarted(.otherHistory)
+        }
+        do throws(RavineError) {
+            let result = try act(action, on: host, history: history)
+            noteNotStarted(result, window: window)
+            return result
+        } catch {
+            if error.code == .historyChanged {
+                window?.pushToast(.warning, UserText.otherHistory)
+                return .notStarted(.otherHistory)
+            }
+            window?.pushToast(.error, target.placed(error.userMessage))
+            return .notStarted(.notConnected)
+        }
+    }
+
+    /// Sends `steps` in order, held to `history`.
+    @discardableResult
+    func send(inOrder steps: [UserAction], on host: HostID? = nil, window: WindowState? = nil, history: String?) -> SequenceSubmission {
+        let target = host ?? shownHost ?? .local
+        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
+        if let history, let currentHistory, history != currentHistory {
+            for step in steps { step.discard() }
+            window?.pushToast(.warning, UserText.otherHistory)
+            return .notStarted(.otherHistory)
+        }
+        do throws(RavineError) {
+            let result = try act(inOrder: steps, on: host, history: history)
+            noteNotStarted(result, window: window)
+            return result
+        } catch {
+            if error.code == .historyChanged {
+                window?.pushToast(.warning, UserText.otherHistory)
+                return .notStarted(.otherHistory)
+            }
+            window?.pushToast(.error, target.placed(error.userMessage))
+            return .notStarted(.notConnected)
+        }
+    }
+
+    /// Attaches `secret` to `computer` under `envVar`, checking client-side preconditions before
+    /// sending any host-allow or host-read steps.
+    @discardableResult
+    func sendAttach(
+        secret: UInt64, computer: UInt64, envVar: String, allow: Bool, read: Bool,
+        on host: HostID? = nil, window: WindowState? = nil, history: String?
+    ) -> SequenceSubmission {
+        let target = host ?? shownHost ?? .local
+        let currentHistory = (target == shownHost ? projection?.history : nil) ?? self.host(target)?.history
+        if let history, let currentHistory, history != currentHistory {
+            window?.pushToast(.warning, UserText.otherHistory)
+            return .notStarted(.otherHistory)
+        }
+        if target == shownHost, let projection,
+           let refusal = AttachNeeds.refusal(secret: secret, computer: computer, envVar: envVar, in: projection)
+        {
+            return .notStarted(.attachRefused(refusal))
+        }
+        do throws(RavineError) {
+            let result = try attach(
+                secret: secret, computer: computer, envVar: envVar, allow: allow, read: read,
+                on: host, history: history)
+            noteNotStarted(result, window: window)
+            return result
+        } catch {
+            if error.code == .historyChanged {
+                window?.pushToast(.warning, UserText.otherHistory)
+                return .notStarted(.otherHistory)
+            }
+            window?.pushToast(.error, target.placed(error.userMessage))
+            return .notStarted(.notConnected)
+        }
+    }
+
+    private func noteNotStarted(_ result: Submission, window: WindowState?) {
+        guard case .notStarted(let why) = result else { return }
+        switch why {
+        case .otherHistory: window?.pushToast(.warning, UserText.otherHistory)
+        case .notConnected: window?.pushToast(.warning, UserText.notConnectedForAction)
+        case .alreadyUnderWay, .secretValueInUse, .attachRefused: break
+        }
+    }
+
+    private func noteNotStarted(_ result: SequenceSubmission, window: WindowState?) {
+        guard case .notStarted(let why) = result else { return }
+        switch why {
+        case .otherHistory: window?.pushToast(.warning, UserText.otherHistory)
+        case .notConnected: window?.pushToast(.warning, UserText.notConnectedForAction)
+        case .alreadyUnderWay, .secretValueInUse, .attachRefused: break
+        }
     }
 }
 

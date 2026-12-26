@@ -577,17 +577,46 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
     }
 
+    /// Link previews (Force Touch / long press) are disabled so WebKit never previews or prefetches
+    /// a link outside the preview window's navigation policy.
+    @Test func theWebViewDisablesLinkPreviews() throws {
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]))
+        defer { proxy.stop() }
+        let history = Self.history()
+        let (controller, _) = try window(proxy: proxy, port: 49_152, history: history, compile: PreviewWindowController.webKitCompile)
+        defer { controller.closeWindow() }
+        let view = try #require(controller.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+        #expect(view.allowsLinkPreview == false)
+    }
+
     /// WebKit holds the service workers of a computer's preview to the content rules of the one opened before,
-    /// also once that one is closed: opened again, its worker still reaches nothing of the Mac's loopback.
+    /// also while a worker keeps beating after that window closes and when the preview is opened again:
+    /// neither `127.0.0.1` nor `localhost` reaches anything of the Mac's loopback.
     @Test func aServiceWorkerOfAPreviewOpenedAgainReachesNothingOfTheMac() async throws {
         let port = UInt16(49_152)
         let mac = try LoopbackStub(page: "went around the proxy")
         let proxy = try LoopbackStub(
             proxy: Self.rules([3000: port]), page: "<!doctype html><body>p</body>",
             worker: """
-            self.onmessage = (e) => e.waitUntil(
-              fetch("http://127.0.0.1:\(mac.port)/", { mode: "no-cors" })
-                .then(() => "reached", () => "blocked").then((said) => e.ports[0].postMessage(said)));
+            const targets = ["http://127.0.0.1:\(mac.port)/", "http://localhost:\(mac.port)/"];
+            const probe = () => Promise.all(
+              targets.map((url) => fetch(url, { mode: "no-cors" }).then(() => "reached", () => "blocked"))
+            );
+            self.onmessage = (e) => {
+              if (e.data === "beat") {
+                e.waitUntil(new Promise((done) => {
+                  let ticks = 0;
+                  const id = setInterval(() => {
+                    probe();
+                    ticks += 1;
+                    if (ticks >= 10) { clearInterval(id); done(); }
+                  }, 40);
+                }));
+                e.ports[0].postMessage("beating");
+                return;
+              }
+              e.waitUntil(probe().then((results) => e.ports[0].postMessage(results.join(","))));
+            };
             """)
         defer { mac.stop(); proxy.stop() }
         let history = Self.history()
@@ -596,6 +625,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
             try await until("the page of opening \(opening)") { window.showsPage }
             let view = try #require(window.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+            #expect(view.allowsLinkPreview == false, "opening \(opening)")
             let said = try await view.callAsyncJavaScript(
                 """
                 const made = await navigator.serviceWorker.register("/worker.js");
@@ -606,8 +636,26 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                   worker.postMessage("go", [line.port2]);
                 });
                 """, arguments: [:], in: nil, contentWorld: .page) as? String
-            #expect(said == "blocked", "opening \(opening)")
-            window.closeWindow()
+            #expect(said == "blocked,blocked", "opening \(opening)")
+            if opening == 1 {
+                let beating = try await view.callAsyncJavaScript(
+                    """
+                    const made = await navigator.serviceWorker.ready;
+                    const worker = made.active || made.waiting || made.installing;
+                    return await new Promise((done) => {
+                      const line = new MessageChannel();
+                      line.port1.onmessage = (e) => done(e.data);
+                      worker.postMessage("beat", [line.port2]);
+                    });
+                    """, arguments: [:], in: nil, contentWorld: .page) as? String
+                #expect(beating == "beating")
+                window.closeWindow()
+                // Let the closed window's service worker beat against 127.0.0.1 and localhost.
+                try await Task.sleep(for: .milliseconds(300))
+            } else {
+                window.closeWindow()
+                try await Task.sleep(for: .milliseconds(150))
+            }
         }
         #expect(mac.connections == 0, "a service worker went around the proxy")
         await cleanUp(try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile).0, history: history)
@@ -677,6 +725,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                 url: try #require(URL(string: "http://3000.c7.localhost:\(port)\(path)")), proxy: 1, proxyPort: proxyPort,
                 addresses: [.init(guestPort: 3000, hostPort: port)]),
             key: nil, title: "dev-box", onClose: {})
+        controller.window.animationBehavior = .none
         controller.start()
         return controller
     }
@@ -727,6 +776,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             contentRect: NSRect(x: screen.minX + 20, y: screen.minY + 20, width: 1120, height: 800),
             styleMask: [.borderless], backing: .buffered, defer: false)
         main.isReleasedWhenClosed = false
+        main.animationBehavior = .none
         main.alphaValue = 0
         main.orderFrontRegardless()
         let previous = RavineMainWindow.current
@@ -759,6 +809,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             RavineMainWindow.current = previous
             window.close()
         }
+        window.animationBehavior = .none
         window.alphaValue = 0
         for screen in NSScreen.screens {
             let visible = screen.visibleFrame
@@ -766,6 +817,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                 contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360), styleMask: [.borderless],
                 backing: .buffered, defer: false)
             main.isReleasedWhenClosed = false
+            main.animationBehavior = .none
             main.alphaValue = 0
             main.orderFrontRegardless()
             defer { main.close() }

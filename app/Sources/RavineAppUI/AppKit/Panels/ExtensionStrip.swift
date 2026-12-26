@@ -6,15 +6,21 @@ import RavineClient
 /// from the computer's record, the same values `ravine panels show` prints. A panel read before shows at
 /// once and is folded again as the record grows. With no panel to show, the strip takes no room.
 final class ExtensionStrip: FollowingPane {
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState?
     private let computer: UInt64
+    private let explicitHost: HostID?
     private let cards = Stack.column(spacing: 12)
-    /// The panels the engine folds again as the record grows: only those on screen.
-    private var folded: Set<PanelKey> = []
+    /// The panels the presenter folds again as the record grows: only those on screen.
+    private var syncedPanels: [PresenterView.Panel] = []
 
-    init(store: RavineStore, computer: UInt64) {
-        self.store = store
+    private var host: HostID { explicitHost ?? windowState?.host ?? bridge.shownHost ?? .local }
+
+    init(bridge: PresenterBridge, window: WindowState? = nil, computer: UInt64, host: HostID? = nil) {
+        self.bridge = bridge
+        self.windowState = window
         self.computer = computer
+        self.explicitHost = host
         super.init(background: .e1)
         let box = Pane()
         box.pin(cards, x: 14, y: 8)
@@ -23,54 +29,72 @@ final class ExtensionStrip: FollowingPane {
         setGroup("ravine.workspace.panels", label: "Panels")
     }
 
-    isolated deinit { fold([]) }
+    isolated deinit {
+        syncPanels([])
+        PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
+    }
 
     /// The Traffic panels of the extensions whose rules are on this computer, as the engine lists them.
-    var keys: [PanelKey] { ExtensionStrip.keys(store.trafficPanels.value, projection: store.projection, computer: computer) }
+    var keys: [PanelKey] {
+        let list = try? bridge.traffic(on: host).value
+        return ExtensionStrip.keys(list, projection: bridge.projection, computer: computer)
+    }
 
     override func update() {
-        let listed = store.trafficPanels.value?.panels ?? [], names = ExtensionStrip.names(store.extensionList.value), keys = keys
+        let host = host
+        let listed = (try? bridge.traffic(on: host).value?.panels) ?? []
+        let extList = try? bridge.kept(.extensions, on: host).value
+        let names = ExtensionStrip.names(extList), keys = keys
         isHidden = keys.isEmpty
-        cards.show(keys.map { [store] key in
+        cards.show(keys.map { [bridge, windowState] key in
             let title = listed.first { $0.extension == key.extension && $0.panel == key.panel }?.title ?? key.panel
             // The name of the extension that brings it, or its id when the list does not name it.
-            let badge = names[key.extension] ?? key.extension, blocks = Self.blocks(
-                store.panelViews[key], title: title, badge: badge, readText: store.readText
-            ) { Task { await store.loadPanel(key) } }
+            let badge = names[key.extension] ?? key.extension
+            let state = try? bridge.kept(.panel(computer: key.computer, extension: key.extension, panel: key.panel), on: host)
+            let blocks = Self.blocks(
+                state, title: title, badge: badge, readText: { bridge.readText($0, on: host) }
+            ) {
+                windowState?.tryAgain()
+                try? bridge.readAgain(host)
+            }
             return .group("\(key.extension)/\(key.panel)", blocks, x: 0, y: 0)
         })
         // What it says takes more or less room of the rows under it.
         superview?.needsLayout = true
     }
 
-    override func mounted(_ isMounted: Bool) { if !isMounted { fold([]) } }
+    override func mounted(_ isMounted: Bool) {
+        if !isMounted {
+            syncPanels([])
+            PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
+        } else {
+            PresenterDockAsks.set([.panels, .extensions], owner: self, bridge: bridge, window: windowState, host: host)
+            syncPanels(keys)
+        }
+    }
 
-    private func fold(_ keys: Set<PanelKey>) {
-        for key in keys.subtracting(folded) { store.panelShown(key) }
-        for key in folded.subtracting(keys) { store.panelHidden(key) }
-        folded = keys
+    private func syncPanels(_ keys: [PanelKey]) {
+        let panels = keys.map { PresenterView.Panel(extension: $0.extension, panel: $0.panel) }
+        guard panels != syncedPanels else { return }
+        syncedPanels = panels
+        guard !bridge.isClosed, bridge.hosts.contains(host) else { return }
+        if let windowState {
+            if windowState.visiblePanels != panels || (bridge.shownHost == host && bridge.view.visiblePanels != panels) {
+                try? windowState.syncView(to: bridge, host: host, visiblePanels: panels)
+            }
+        } else if bridge.shownHost == host || bridge.shownHost == nil {
+            var view = bridge.view
+            if view.visiblePanels != panels {
+                view.visiblePanels = panels
+                try? bridge.show(view, on: host)
+            }
+        }
     }
 
     override func follow() -> [Task<Void, Never>] {
-        struct Reads: Equatable {
-            let keys: [PanelKey]
-            let reload: WorkspaceReload<String>
-        }
-        return [
-            // The list is read again when the extensions held change, and on every connection, state read
-            // again or history changed.
-            followTask { [store, computer] in WorkspaceReload(id: store.projection?.extensions(of: computer), store: store) } _: { [store] asked in
-                if asked.isLive { await store.loadTrafficPanels() }
-            },
-            followValue { [weak self] in self.map { Reads(keys: $0.keys, reload: WorkspaceReload(id: "panels", store: $0.store)) } } _: {
-                [weak self] before, reads in
-                guard let self, let reads else { return }
-                // A panel no longer listed, or of an extension no longer enabled here, is let go.
-                if store.trafficPanels.value != nil { store.keepPanels(of: computer, Set(reads.keys)) }
-                fold(Set(reads.keys))
-                guard store.connectionState.isLive else { return }
-                let again = before??.reload != reads.reload, known = Set(before??.keys ?? [])
-                for key in reads.keys where again || !known.contains(key) { Task { [store] in await store.loadPanel(key) } }
+        [
+            followValue { [weak self] in self?.keys ?? [] } _: { [weak self] _, keys in
+                self?.syncPanels(keys)
             },
         ]
     }

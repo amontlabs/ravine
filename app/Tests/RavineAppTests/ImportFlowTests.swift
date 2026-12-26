@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import RavineClient
 import Testing
@@ -95,150 +96,253 @@ import Testing
     }
 
     // -----------------------------------------------------------------------------------------
-    // The store, against FakeEngine
+    // PresenterBridge + CopyInPhase + ImportPanel
     // -----------------------------------------------------------------------------------------
 
-    func runningComputer(_ h: Harness) async throws -> UInt64 {
-        try await h.start()
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .limited))
-        try await h.converge("set up")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
-        await h.store.submitAnswered(.start(computer: c))
-        try await h.converge("started")
-        return c
+    private static let history = PresenterTestWire.historyHex(1)
+
+    private static func importEventJSON(
+        computer: UInt64, op: UInt64, spec: ImportSpec, outcome: OperationOutcome, summary: ImportSummary?
+    ) -> JSONValue {
+        let outcomeJSON: JSONValue = switch outcome {
+        case .done: .members(["kind": .string("done")])
+        case .failed(let code): .members(["kind": .string("failed"), "data": .string(code.engineName ?? "driver_failed")])
+        }
+        let summaryJSON: JSONValue? = summary.map { s in
+            .members([
+                "files": .uint(UInt64(s.files)), "dirs": .uint(UInt64(s.dirs)), "links": .uint(UInt64(s.links)),
+                "bytes": .uint(s.bytes), "skipped_ignored": .uint(UInt64(s.skippedIgnored)),
+                "skipped_env": .uint(UInt64(s.skippedEnv)), "skipped_links_outside": .uint(UInt64(s.skippedLinksOutside)),
+                "skipped_special": .uint(UInt64(s.skippedSpecial)), "skipped_unreadable": .uint(UInt64(s.skippedUnreadable)),
+                "repositories": .uint(UInt64(s.repositories)), "ssh_remotes": .uint(UInt64(s.sshRemotes)),
+                "remotes_rewritten": .uint(UInt64(s.remotesRewritten)), "credentials_removed": .uint(UInt64(s.credentialsRemoved)),
+                "attempts": .uint(UInt64(s.attempts)),
+            ])
+        }
+        return .members([
+            "computer": .uint(computer), "op": .uint(op),
+            "spec": .members([
+                "source": .string(spec.source), "dest": .string(spec.dest),
+                "include_ignored": .bool(spec.includeIgnored), "include_env": .bool(spec.includeEnv),
+                "https_remotes": .bool(spec.httpsRemotes),
+            ]),
+            "outcome": outcomeJSON,
+            "summary": summaryJSON,
+        ])
+    }
+
+    private func stageImports(_ h: PresenterHarness, imports: [JSONValue]) {
+        h.backend.stageActions(.members([
+            "v": .int(10), "under_way": .array([]), "ended": .array([]), "sequences": .array([]),
+            "imports": .array(imports), "failed": .array([]), "jobs": .array([]),
+        ]))
+        h.sync()
     }
 
     /// An import is copying while its operation holds the computer, then ends with what its
     /// event told; its line can be put away, and History says what was copied where.
     @Test func anImportCopiesThenEndsWithItsEvent() async throws {
-        let h = Harness()
-        let c = try await runningComputer(h)
-        h.engine.autoFinish = false
+        let h = try PresenterHarness()
+        let c: UInt64 = 1, op: UInt64 = 9
         let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api", includeEnv: true)
-        await h.store.submitAnswered(.importFiles(computer: c, spec: spec))
-        try await h.converge("import started")
-        guard case .copying(let op)? = h.store.importsByComputer[c] else {
-            Issue.record("no import under way: \(String(describing: h.store.importsByComputer[c]))")
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .limited, op: op)],
+            operations: [PresenterTestWire.operationRow(id: op, computer: c, kind: .importFiles)]))
+        _ = h.bridge.send(.importFiles(computer: c, spec: spec), window: h.window, history: Self.history)
+        #expect(h.backend.recordedActions.last?.data.flatMap(UserAction.init(engineCall:))?.engineCall
+            == UserAction.importFiles(computer: c, spec: spec).engineCall)
+
+        stageImports(h, imports: [.members(["computer": .uint(c), "op": .uint(op), "state": .string("copying")])])
+        guard case .copying(let copyingOp)? = h.bridge.importsByComputer[c] else {
+            Issue.record("no import under way: \(String(describing: h.bridge.importsByComputer[c]))")
+            await h.close()
             return
         }
-        #expect(CopyInPhase.of(computer: c, in: h.store.projection, imports: h.store.importsByComputer) == .copying)
-        #expect(h.store.computerIsHeld(c))
-        h.engine.finish(op)
-        try await h.converge("import ended")
-        let e = try #require(h.store.importsByComputer[c]?.ended)
+        #expect(copyingOp == op)
+        #expect(CopyInPhase.of(computer: c, in: h.bridge.projection, imports: h.bridge.importsByComputer) == .copying)
+        #expect(h.bridge.computerIsHeld(c))
+
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .limited)]))
+        stageImports(h, imports: [.members([
+            "computer": .uint(c), "op": .uint(op), "state": .string("ended"),
+            "event": Self.importEventJSON(computer: c, op: op, spec: spec, outcome: .done, summary: Self.summary),
+        ])])
+        let e = try #require(h.bridge.importsByComputer[c]?.ended)
         #expect(e.spec == spec && e.outcome == .done && e.op == op)
-        #expect(e.summary == h.engine.importSummary)
-        #expect(h.store.historyEntries.contains { $0.title == "Copied from your Mac into dev-box at ~/shop-api" })
-        h.store.dismissImport(computer: c)
-        #expect(h.store.importsByComputer[c] == nil)
-        h.checkConverged()
+        #expect(e.summary == Self.summary)
+        try h.bridge.dismissImport(computer: c)
+        #expect(h.backend.recordedActions.last?.kind == "dismiss_import")
+        stageImports(h, imports: [])
+        #expect(h.bridge.importsByComputer[c] == nil)
+        await h.close()
     }
 
     /// A failed import keeps its summary when its walk ran and has none when it did not.
     @Test func aFailedImportEndsWithItsCode() async throws {
-        let h = Harness()
-        let c = try await runningComputer(h)
-        for (code, walked) in [(RavineErrorCode.destinationExists, true), (.sourceUnreadable, false), (.outcomeUnknown, true)] {
-            h.engine.autoOutcome = .failed(code)
-            await h.store.submitAnswered(.importFiles(computer: c, spec: ImportSpec(source: "/Users/ana/app", dest: "app")))
-            try await h.converge("import failed")
-            let e = try #require(h.store.importsByComputer[c]?.ended)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let spec = ImportSpec(source: "/Users/ana/app", dest: "app")
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .limited)]))
+        for (i, pair) in [(RavineErrorCode.destinationExists, true), (.sourceUnreadable, false), (.outcomeUnknown, true)].enumerated() {
+            let (code, walked) = pair
+            let op = UInt64(10 + i)
+            stageImports(h, imports: [.members([
+                "computer": .uint(c), "op": .uint(op), "state": .string("ended"),
+                "event": Self.importEventJSON(computer: c, op: op, spec: spec, outcome: .failed(code), summary: walked ? Self.summary : nil),
+            ])])
+            let e = try #require(h.bridge.importsByComputer[c]?.ended)
             #expect(e.outcome == .failed(code))
             #expect((e.summary != nil) == walked, "\(code)")
-            let line = code == .outcomeUnknown ? "Copy into dev-box at ~/app not known to be in place" : "Copy into dev-box at ~/app placed nothing"
-            #expect(h.store.historyEntries.contains { $0.title == line }, "\(code)")
-            #expect(h.store.projection?.computer(c)?.state == .running, "a failed import leaves the computer as it was")
+            #expect(h.bridge.projection?.computer(c)?.state == .running, "a failed import leaves the computer as it was")
         }
-        // Refused at once on a computer that does not run: nothing starts.
-        h.engine.autoOutcome = .done
-        await h.store.submitAnswered(.stop(computer: c))
-        try await h.converge("stopped")
-        h.store.dismissImport(computer: c)
-        await h.store.submitAnswered(.importFiles(computer: c, spec: ImportSpec(source: "/Users/ana/app", dest: "app")))
-        try await h.converge("refused")
-        #expect(h.store.importsByComputer[c] == nil)
-        h.checkConverged()
+        // Stopped computer with dismissed import shows no import line.
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 3,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .stopped, networkMode: .limited)]))
+        stageImports(h, imports: [])
+        #expect(h.bridge.importsByComputer[c] == nil)
+        await h.close()
     }
 
     /// A setup with a copy-in runs as a setup, a start and an import, each the follow-up of the
     /// one before; the panel's phase follows them and ends with the import's event.
     @Test func aSetupWithACopyInGoesThroughItsThreeSteps() async throws {
-        let h = Harness()
-        try await h.start()
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
         let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api")
-        await h.store.submitAnswered(.setUpComputerWithCopyIn(name: "shop", networkMode: .limited, copyIn: spec))
-        try await h.converge("setting up")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "shop" }?.id)
-        func phase() -> CopyInPhase { CopyInPhase.of(computer: c, in: h.store.projection, imports: h.store.importsByComputer) }
-        #expect(phase() == .settingUp)
-        #expect(phase().progressText == DesignCopy.Progress.setUp && phase().step == 1)
-        var seen: [CopyInPhase] = []
-        for _ in 0..<3 {
-            let op = try #require(h.engine.runningOps.first)
-            h.engine.finish(op)
-            try await h.converge("next step")
-            seen.append(phase())
-        }
-        #expect(seen.count == 3)
-        #expect(seen[0] == .starting && seen[0].step == 2 && seen[0].progressText == DesignCopy.Progress.start)
-        #expect(seen[1] == .copying && seen[1].step == 3 && seen[1].progressText == DesignCopy.Progress.importFiles)
-        guard case .ended(let e) = seen[2] else {
-            Issue.record("the copy-in did not end: \(seen[2])")
+        func phase() -> CopyInPhase { CopyInPhase.of(computer: c, in: h.bridge.projection, imports: h.bridge.importsByComputer) }
+
+        // Step 1: setting up
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .settingUp, networkMode: .limited, op: 1)],
+            operations: [PresenterTestWire.operationRow(id: 1, computer: c, kind: .setup)]))
+        #expect(phase() == .settingUp && phase().progressText == DesignCopy.Progress.setUp && phase().step == 1)
+
+        // Step 2: starting
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .starting, networkMode: .limited, op: 2)],
+            operations: [PresenterTestWire.operationRow(id: 2, computer: c, kind: .start)]))
+        #expect(phase() == .starting && phase().step == 2 && phase().progressText == DesignCopy.Progress.start)
+
+        // Step 3: copying
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 3,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .running, networkMode: .limited, op: 3)],
+            operations: [PresenterTestWire.operationRow(id: 3, computer: c, kind: .importFiles)]))
+        stageImports(h, imports: [.members(["computer": .uint(c), "op": .uint(3), "state": .string("copying")])])
+        #expect(phase() == .copying && phase().step == 3 && phase().progressText == DesignCopy.Progress.importFiles)
+
+        // Ended
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history, seq: 4,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .running, networkMode: .limited)]))
+        stageImports(h, imports: [.members([
+            "computer": .uint(c), "op": .uint(3), "state": .string("ended"),
+            "event": Self.importEventJSON(computer: c, op: 3, spec: spec, outcome: .done, summary: Self.summary),
+        ])])
+        guard case .ended(let e) = phase() else {
+            Issue.record("the copy-in did not end: \(phase())")
+            await h.close()
             return
         }
-        #expect(e.outcome == .done && e.spec == spec && seen[2].progressText == nil)
-        #expect(h.engine.locked { h.engine.startedKinds }.suffix(3) == [.setup, .start, .importFiles])
-        h.checkConverged()
+        #expect(e.outcome == .done && e.spec == spec && phase().progressText == nil)
+        await h.close()
     }
 
     /// A start that fails ends the copy-in with its own event: nothing was copied.
     @Test func aCopyInWhoseStartFailsEndsWithoutACopy() async throws {
-        let h = Harness()
-        try await h.start()
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
         let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api")
-        await h.store.submitAnswered(.setUpComputerWithCopyIn(name: "shop", networkMode: .open, copyIn: spec))
-        try await h.converge("setting up")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "shop" }?.id)
-        h.engine.finish(try #require(h.engine.runningOps.first))
-        try await h.converge("starting")
-        h.engine.finish(try #require(h.engine.runningOps.first), outcome: .failed(.driverFailed))
-        try await h.converge("start failed")
-        let phase = CopyInPhase.of(computer: c, in: h.store.projection, imports: h.store.importsByComputer)
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .stopped, networkMode: .open)]))
+        stageImports(h, imports: [.members([
+            "computer": .uint(c), "op": .uint(2), "state": .string("ended"),
+            "event": Self.importEventJSON(computer: c, op: 2, spec: spec, outcome: .failed(.driverFailed), summary: nil),
+        ])])
+        let phase = CopyInPhase.of(computer: c, in: h.bridge.projection, imports: h.bridge.importsByComputer)
         guard case .ended(let e) = phase else {
             Issue.record("the copy-in did not end: \(phase)")
+            await h.close()
             return
         }
         #expect(e.outcome == .failed(.driverFailed) && e.summary == nil)
-        #expect(h.engine.runningOps.isEmpty, "no import starts after a failed start")
         let report = ImportReport(e)
         #expect(ImportWording.failure(report.outcome, spec: report.spec) == "The copy into ~/shop-api failed: nothing was placed.")
-        h.checkConverged()
+        await h.close()
     }
 
     /// A copy-in whose operation vanished without its end told (a resync skipped it) leaves the
     /// chain as over with an unknown result, not as the setup step for ever.
     @Test func aCopyInWhoseEndWasMissedIsOverWithItsResultUnknown() async throws {
-        let h = Harness()
-        try await h.start()
-        let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api")
-        await h.store.submitAnswered(.setUpComputerWithCopyIn(name: "shop", networkMode: .limited, copyIn: spec))
-        try await h.converge("setting up")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "shop" }?.id)
-        func phase() -> CopyInPhase { CopyInPhase.of(computer: c, in: h.store.projection, imports: h.store.importsByComputer) }
-        for _ in 0..<2 {
-            h.engine.finish(try #require(h.engine.runningOps.first))
-            try await h.converge("next step")
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "shop", state: .running, networkMode: .limited)]))
+        stageImports(h, imports: [.members(["computer": .uint(c), "op": .uint(3), "state": .string("unseen")])])
+        let phase = CopyInPhase.of(computer: c, in: h.bridge.projection, imports: h.bridge.importsByComputer)
+        #expect(h.bridge.importsByComputer[c] == .unseen)
+        #expect(phase == .unseen && phase.isOver && phase.progressText == nil)
+        try h.bridge.dismissImport(computer: c)
+        #expect(h.backend.recordedActions.last?.kind == "dismiss_import")
+        stageImports(h, imports: [])
+        #expect(h.bridge.importsByComputer[c] == nil)
+        await h.close()
+    }
+
+    /// Polish #6: clicking Choose or Remove while the destination field holds keyboard focus
+    /// updates/clears the destination field immediately and blurs it when cleared.
+    @Test func importPanelSyncsDestinationWhenChooseOrRemoveRunsWhileFocused() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev", state: .running, networkMode: .limited)]))
+        let computer = try #require(h.bridge.projection?.computer(c))
+        let panel = ImportPanel(bridge: h.bridge, window: h.window, computer: computer, history: Self.history) {}
+        let hosted = HostedView(panel, width: ImportPanel.width, height: 320, fills: false)
+        defer { hosted.close() }
+
+        panel.form.chooser = { "/Users/ana/code/shop-api" }
+        #expect(panel.form.choose.accessibilityPerformPress())
+        hosted.draw()
+        #expect(panel.dest.text == "shop-api" && panel.dest.isEnabled)
+
+        // Focus `dest` and clear what was typed, keeping focus inside `dest` (as when clicking an OpticalButton).
+        let editor = try #require(hosted.edit(panel.dest.input))
+        editor.string = ""
+        panel.form.choice.setDest("")
+        #expect(panel.dest.isEditing)
+
+        // Choose another item while `dest` still has focus: both `dest.text` and its active editor sync.
+        panel.form.chooser = { "/Users/ana/notes.md" }
+        #expect(panel.form.choose.accessibilityPerformPress())
+        hosted.draw()
+        #expect(panel.form.choice.dest == "notes.md")
+        #expect(panel.dest.text == "notes.md")
+        if let active = panel.dest.input.currentEditor() as? NSTextView {
+            #expect(active.string == "notes.md")
         }
-        #expect(phase() == .copying)
-        h.engine.dropsImportEnds = true
-        h.engine.finish(try #require(h.engine.runningOps.first))
-        try await h.converge("import gone")
-        #expect(h.store.importsByComputer[c] == .unseen)
-        #expect(phase() == .unseen && phase().isOver && phase().progressText == nil)
-        h.store.dismissImport(computer: c)
-        #expect(h.store.importsByComputer[c] == nil)
-        h.checkConverged()
+
+        // Remove while `dest` still holds focus: `dest` blurs, clears, and disables cleanly.
+        _ = hosted.edit(panel.dest.input)
+        #expect(panel.dest.isEditing)
+        #expect(panel.form.remove.accessibilityPerformPress())
+        hosted.draw()
+        #expect(panel.form.choice.source == nil)
+        #expect(panel.dest.text.isEmpty)
+        #expect(!panel.dest.isEditing)
+        #expect(!panel.dest.isEnabled)
+        await h.close()
     }
 
     /// The panel closes for an import that is under way, ended or unseen by the time it hears.

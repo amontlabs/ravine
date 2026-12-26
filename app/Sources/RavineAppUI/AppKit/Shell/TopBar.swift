@@ -69,13 +69,13 @@ final class TopBar: ModelPane, NSPopoverDelegate {
         ssh.onPress = { [weak self] in self?.copyOrSetUpSsh() }
         newComputer.onPress = { model.shell.toggle(.newComputer) }
         jumpTo.onPress = { model.shell.toggle(.jumpTo) }
-        secrets.onPress = { model.shell.toggleSecrets(for: model.shell.currentDockHost(for: model.store)) }
+        secrets.onPress = { model.shell.toggleSecrets(for: model.shell.currentDockHost(for: model.window)) }
     }
 
     // MARK: What it shows
 
     private var computer: FleetComputerSummary? {
-        model.store.fleetSummary.computers.first { $0.id == model.store.activeComputerId }
+        model.bridge.fleetSummary.computers.first { $0.id == model.window.activeComputerId }
     }
 
     private var isNarrow: Bool { bounds.width < DesignTokens.Layout.narrowBreakpoint }
@@ -87,7 +87,7 @@ final class TopBar: ModelPane, NSPopoverDelegate {
     }
 
     override func update() {
-        let store = model.store, shell = model.shell, computer = computer
+        let bridge = model.bridge, window = model.window, shell = model.shell, computer = computer
         into.isHidden = computer == nil
         switcher.setShown(computer != nil)
         newComputer.setShown(computer == nil)
@@ -95,22 +95,22 @@ final class TopBar: ModelPane, NSPopoverDelegate {
         jumpTo.isOn = shell.panel == .jumpTo
         jumpTo.title = isNarrow ? "" : "Jump to"
         jumpKeys.isHidden = isNarrow
-        secrets.isOn = shell.dock(for: shell.currentDockHost(for: store))?.isSecrets == true
-        secrets.setAccessibilityValue("\(store.fleetSummary.secretCount)")
-        showRecorder(store)
-        showWaiting(store, computer)
+        secrets.isOn = shell.dock(for: shell.currentDockHost(for: window))?.isSecrets == true
+        secrets.setAccessibilityValue("\(bridge.fleetSummary.secretCount)")
+        showRecorder(bridge)
+        showWaiting(bridge, computer)
         showSsh(computer)
         guard let computer else { return }
-        aperture.apply(ShellAperture.model(computer, waiting: nil, in: store))
+        aperture.apply(ShellAperture.model(computer, waiting: nil, in: bridge, on: model.host))
         switcher.title = computer.name
         switcher.isOn = shell.showsSwitcher
         switcher.setAccessibilityValue(computer.name)
         switcher.toolTip = "\(computer.name) · \(computer.stateWord) · \(computer.networkMode.rawValue) · Switch computer"
     }
 
-    private func showRecorder(_ store: RavineStore) {
-        let fleet = store.fleetSummary
-        recorder.isHidden = !(store.connectionState.isLive && fleet.recorderState == .behind && !fleet.computers.isEmpty)
+    private func showRecorder(_ bridge: PresenterBridge) {
+        let fleet = bridge.fleetSummary
+        recorder.isHidden = !(bridge.connectionState(on: model.host).isLive && fleet.recorderState == .behind && !fleet.computers.isEmpty)
         var words = "Recorder behind"
         if bounds.width >= DesignTokens.Layout.extraNarrowBreakpoint, let lag = fleet.recorderLag, lag > 0 {
             words += " · \(WorkbenchFormat.number(lag)) event\(lag == 1 ? "" : "s")"
@@ -119,8 +119,8 @@ final class TopBar: ModelPane, NSPopoverDelegate {
         recorder.toolTip = "\(words): newest events not yet written"
     }
 
-    private func showWaiting(_ store: RavineStore, _ computer: FleetComputerSummary?) {
-        let others = computer.map { Switcher.othersWaiting(in: store, excluding: $0.id) } ?? 0
+    private func showWaiting(_ bridge: PresenterBridge, _ computer: FleetComputerSummary?) {
+        let others = computer.map { Switcher.othersWaiting(in: bridge, excluding: $0.id, on: model.host) } ?? 0
         waiting.setShown(others > 0)
         waiting.title = isNarrow ? "\(others)" : "\(others) waiting"
         let spoken = others == 1 ? "1 other computer needs you" : "\(others) other computers need you"
@@ -133,10 +133,12 @@ final class TopBar: ModelPane, NSPopoverDelegate {
     /// The command that reaches the computer: what a click copies, and what it is once SSH is set up,
     /// while it is not.
     private var command: (whole: String, once: String, needsSetup: Bool)? {
-        guard let computer, let alias = computer.sshAlias, SshInfo.validAlias(alias) else { return nil }
+        guard let computer else { return nil }
         let ref = FleetComputerRef(host: model.host, computer: computer.id)
-        let once = model.fleet.sshCommandOnceEnabled(ref) ?? "ssh \(model.host.qualifiedName(alias))"
-        return (model.fleet.sshCommand(ref) ?? once, once, !model.fleet.localSshInclude.isEnabled)
+        guard let whole = model.fleet.sshCommand(ref),
+              let once = model.fleet.sshCommandOnceEnabled(ref)
+        else { return nil }
+        return (whole, once, !model.fleet.localSshInclude.isEnabled)
     }
 
     private func showSsh(_ computer: FleetComputerSummary?) {
@@ -180,21 +182,22 @@ final class TopBar: ModelPane, NSPopoverDelegate {
     override func mounted(_ isMounted: Bool) { if !isMounted { sshSetup?.close() } }
 
     override func follow() -> [Task<Void, Never>] {
-        struct Read: Equatable { let store: ObjectIdentifier, computer: UInt64?, isLive: Bool }
+        struct Read: Equatable { let bridge: ObjectIdentifier, host: HostID, computer: UInt64?, isLive: Bool }
         return [followValue { [model] in
-            Read(store: ObjectIdentifier(model.store), computer: model.store.activeComputerId, isLive: model.store.connectionState.isLive)
-        } _: { [weak self] _, now in
+            Read(
+                bridge: ObjectIdentifier(model.bridge), host: model.host, computer: model.window.activeComputerId,
+                isLive: model.bridge.connectionState(on: model.host).isLive)
+        } _: { [weak self] _, _ in
             guard let self else { return }
             isCopied = false
             sshSetup?.close()
-            guard let id = now.computer, now.isLive, computer?.sshAlias == nil else { return }
-            Task { [store = model.store] in await store.loadSshInfo(computer: id) }
         }]
     }
 
     private func showOverview() {
         model.shell.close()
-        model.store.showOverview()
+        model.window.showOverview()
+        try? model.window.syncView(to: model.bridge, host: model.host)
     }
 
     // MARK: Places and the drag

@@ -11,9 +11,11 @@ import RavineClient
 
 /// Every secret the engine holds and what each is attached to, in the dock at the right of the window.
 final class SecretsDock: Pane {
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState?
     private let shell: ShellState
     private let host: DockHost
+    private let explicitServer: HostID?
     private let isReadableByRoot: @MainActor () -> Bool
 
     private let back: OpticalButton
@@ -31,22 +33,27 @@ final class SecretsDock: Pane {
     /// The add form or one delete's confirmation, never both.
     private var mode = SecretsInlineMode.none { didSet { if mode != oldValue { needsUpdateConstraints = true } } }
     private var history = DockLast<String?>()
-    private var reads = DockLast<WorkspaceReload<Bool>>()
+
+    private var server: HostID { explicitServer ?? windowState?.host ?? bridge.shownHost ?? .local }
 
     /// `returnsToBoundary` puts a way back to the boundary dock it was opened from. `isReadableByRoot` is
     /// whether root of the server the secrets are on can read them.
     init(
-        store: RavineStore, shell: ShellState, host: DockHost, returnsToBoundary: Bool = false,
+        bridge: PresenterBridge, window: WindowState? = nil, shell: ShellState, host: DockHost,
+        server: HostID? = nil, returnsToBoundary: Bool = false,
         isReadableByRoot: @escaping @MainActor () -> Bool = { false }
     ) {
-        self.store = store
+        self.bridge = bridge
+        self.windowState = window
         self.shell = shell
         self.host = host
+        self.explicitServer = server
         self.isReadableByRoot = isReadableByRoot
+        let resolvedServer = server ?? window?.host ?? bridge.shownHost ?? .local
         back = OpticalButton("Boundary", symbol: "chevron.left", style: .subtle, compact: true, tip: "Back to Boundary") {
             shell.returnFromSecrets(for: host)
         }
-        form = AddSecretForm(store)
+        form = AddSecretForm(bridge, server: resolvedServer, window: window)
         readingRow = Stack.row([Spinner(size: 11), reading])
         super.init(background: .e2)
         setGroup(RavineAccessibilityID.dockSecrets, label: "Secrets")
@@ -70,13 +77,26 @@ final class SecretsDock: Pane {
             body: Stack.column([readingRow, none, lines, ghosts], spacing: 6))
     }
 
+    convenience init(
+        _ model: ShellModel, host: DockHost, returnsToBoundary: Bool = false,
+        isReadableByRoot: @escaping @MainActor () -> Bool = { false }
+    ) {
+        self.init(
+            bridge: model.bridge, window: model.window, shell: model.shell, host: host,
+            server: model.host, returnsToBoundary: returnsToBoundary, isReadableByRoot: isReadableByRoot)
+    }
+
+    isolated deinit {
+        PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: server)
+    }
+
     private struct Secret: Identifiable {
         let row: SecretRow
         var id: UInt64 { row.id }
     }
 
     override func update() {
-        let state = store.projection, now = state?.history, secrets = state?.secrets ?? []
+        let server = server, state = bridge.projection, now = state?.history, secrets = state?.secrets ?? []
         // A confirmation or a form of another history is about a secret that may no longer be the same.
         if history.isNew(now) {
             mode.historyChanged()
@@ -91,33 +111,31 @@ final class SecretsDock: Pane {
         add.isEnabled = state != nil
         add.isOn = mode.isAdding
         disclosureBar.isHidden = !isReadableByRoot()
-        disclosure.text = "Root on \(store.host.displayName) can read these secrets."
+        disclosure.text = "Root on \(server.displayName) can read these secrets."
 
         form.setShown(mode.isAdding)
         if mode.isAdding { form.show(now) }
 
         readingRow.isHidden = state != nil
-        reading.text = store.connectionState.userMessage
-        lines.sync(secrets.map(Secret.init), make: { SecretLine($0.row, store: store) }, update: { line, item in
+        reading.text = bridge.connectionState(on: server).userMessage
+        lines.sync(secrets.map(Secret.init), make: { SecretLine($0.row, bridge: bridge, server: server, window: windowState) }, update: { line, item in
             line.onEdit = { [weak self] in self?.needsUpdateConstraints = true }
             line.show(item.row, now, isConfirming: mode.confirmingDelete == item.id) { [weak self] in
                 self?.toggleDelete(item.id)
             }
         })
-        ghosts.ghosts = store.actions.underWay.compactMap { action in
+        ghosts.ghosts = bridge.actions.underWay.compactMap { action in
             SecretDockPendingRow(
-                action: action, secretName: { id in secrets.first { $0.id == id }?.name }, computerName: store.computerName
+                action: action, secretName: { id in secrets.first { $0.id == id }?.name },
+                computerName: { id in bridge.computerName(id, on: server) }
             ).map { .init(progress: $0.progress, subject: $0.subject) }
         }
         none.isHidden = state == nil || !secrets.isEmpty || !ghosts.ghosts.isEmpty || mode.isAdding
 
-        // The secrets are read on each connection, and the templates of the form while it is open.
-        let reload = WorkspaceReload(id: mode.isAdding, store: store)
-        if window != nil, reads.isNew(reload), reload.isLive {
-            Task { [store] in
-                await store.loadSecrets()
-                if reload.id { await store.loadExtensions() }
-            }
+        if window != nil {
+            let asks: [PresenterAsk] = mode.isAdding ? [.secrets, .extensions] : [.secrets]
+            PresenterDockAsks.set(asks, owner: self, bridge: bridge, window: windowState, host: server)
+            KeyViewLoop.refresh(in: window)
         }
     }
 
@@ -125,7 +143,7 @@ final class SecretsDock: Pane {
 
     private func toggleAdd() {
         guard !mode.isAdding else { return closeAdd() }
-        guard store.projection != nil else { return }
+        guard bridge.projection != nil else { return }
         mode = .adding
         AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")
         update()
@@ -168,9 +186,12 @@ final class SecretsDock: Pane {
         needsUpdateConstraints = true
         if window == nil {
             shell.clearInlineDockEscape(for: host)
+            PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: server)
             form.clear()
         } else {
             shell.registerInlineDockEscape(for: host) { [weak self] in self?.escape() ?? false }
+            let asks: [PresenterAsk] = mode.isAdding ? [.secrets, .extensions] : [.secrets]
+            PresenterDockAsks.set(asks, owner: self, bridge: bridge, window: windowState, host: server)
         }
     }
 }
@@ -183,7 +204,9 @@ private final class AddSecretForm: Pane {
     var onCancel: (@MainActor () -> Void)?
 
     let name = OpticalField("github", id: RavineAccessibilityID.panelSecretsNameField, label: "Name", face: .mono)
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let server: HostID
+    private let windowState: WindowState?
     private let hosts = OpticalField("api.github.com", id: RavineAccessibilityID.panelSecretsHostsField, face: .mono)
     private let pills = DockPills()
     private let value = SecretField(placeholder: "Paste the value", identifier: RavineAccessibilityID.panelSecretsValueField)
@@ -198,8 +221,10 @@ private final class AddSecretForm: Pane {
     /// The template that filled the form, if one did. It never holds a value.
     private var preset: SecretPresetOption?
 
-    init(_ store: RavineStore) {
-        self.store = store
+    init(_ bridge: PresenterBridge, server: HostID, window: WindowState?) {
+        self.bridge = bridge
+        self.server = server
+        self.windowState = window
         super.init(background: .e1)
         hint.isSelectable = true
         let never = OpticalBadge("NEVER SHOWN", tip: "Never shown again"), box = SecretBox(value)
@@ -249,8 +274,8 @@ private final class AddSecretForm: Pane {
     }
 
     /// The secret the form sent is in the engine's state.
-    var isDone: Bool { store.sent(sent)?.isDone == true }
-    private var isSending: Bool { store.sent(sent)?.isBusy == true }
+    var isDone: Bool { bridge.sent(sent, on: server)?.isDone == true }
+    private var isSending: Bool { bridge.sent(sent, on: server)?.isBusy == true }
     private var typedName: String { name.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func edited() {
@@ -264,7 +289,7 @@ private final class AddSecretForm: Pane {
         hosts.text = ""
     }
 
-    /// Empties the form. A secret already sent stays under way in the store, and the form no longer
+    /// Empties the form. A secret already sent stays under way in the presenter, and the form no longer
     /// follows it.
     func clear() {
         (sent, preset) = (nil, nil)
@@ -273,9 +298,9 @@ private final class AddSecretForm: Pane {
     }
 
     func show(_ history: String?) {
-        let isSending = isSending, isLive = store.connectionState.isLive, own = store.sent(sent)
+        let isSending = isSending, isLive = bridge.connectionState(on: server).isLive, own = bridge.sent(sent, on: server)
         // Busy too while an add of the same name is under way, sent from a form closed since.
-        let isBusy = isSending || store.actions[.newSecret(name: typedName)] != nil
+        let isBusy = isSending || bridge.actions[.newSecret(name: typedName)] != nil
         (name.isEnabled, hosts.isEnabled, value.isEnabled) = (!isSending, !isSending, !isSending)
         showPresets(!isSending)
         severalLines.isHidden = !value.refusesLines
@@ -288,26 +313,26 @@ private final class AddSecretForm: Pane {
         value.onSubmit = send
         // What the add sent says comes first: its outcome may be unknown, which being told to connect
         // again would contradict.
-        said.text = own?.text ?? (isLive ? "" : store.connectionState.userMessage)
+        said.text = own?.text ?? (isLive ? "" : bridge.connectionState(on: server).userMessage)
         said.paint = own?.text == nil ? .ink2 : .carmine
     }
 
     /// `history` is the one the form was drawn in. Every check that can fail is made before the value
-    /// leaves its field, the store's own among them: a value is taken only to be sent.
+    /// leaves its field, the presenter's own among them: a value is taken only to be sent.
     private func send(_ history: String?) {
         takeHosts()
         let name = typedName
-        guard let history, store.projection?.history == history, store.blocked(.newSecret(name: name)) == nil, !isSending,
+        guard let history, bridge.projection?.history == history, bridge.blocked(.newSecret(name: name), on: server) == nil, !isSending,
               !name.isEmpty, !pills.hosts.isEmpty, !value.isEmpty, let bytes = value.takeSecretBytesAndClear()
         else { return onEdit?() ?? () }
         for field in [self.name, hosts] { field.blur() }
-        sent.record(store.submit(.addSecret(name: name, allowedHosts: pills.hosts, value: bytes), history: history))
+        sent.record(bridge.send(.addSecret(name: name, allowedHosts: pills.hosts, value: bytes), on: server, window: windowState, history: history))
         onEdit?()
     }
 
     /// A template fills the name and the hosts. What was pasted as the value stays the person's.
     private func showPresets(_ isEnabled: Bool) {
-        let list = store.extensionList
+        let list = (try? bridge.kept(.extensions, on: server)) ?? LoadState()
         presets.isEnabled = isEnabled
         presets.show(ExtensionPresets.secretOptions(list.value).map { option in
             .init(
@@ -354,7 +379,9 @@ private final class SecretBox: Pane {
 private final class SecretLine: Pane {
     var onEdit: (@MainActor () -> Void)? { didSet { attach.onEdit = onEdit } }
 
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let server: HostID
+    private let windowState: WindowState?
     private let name = OpticalLabel("", face: .mono, size: Plex.Size.small + 0.5, weight: .semibold, cut: .byTruncatingMiddle)
     private let placeholder = OpticalLabel("", .ink2, face: .mono, size: Plex.Size.small - 1, cut: .byTruncatingMiddle)
     private let copy: Pressable
@@ -370,15 +397,17 @@ private final class SecretLine: Pane {
     private let confirm: Pane
     private let copying = Moment()
 
-    init(_ secret: SecretRow, store: RavineStore) {
-        self.store = store
+    init(_ secret: SecretRow, bridge: PresenterBridge, server: HostID, window: WindowState?) {
+        self.bridge = bridge
+        self.server = server
+        self.windowState = window
         let written = String(format: "ravine-secret-%016llx", secret.id)
         placeholder.text = written
         copy = Pressable(label: "Copy placeholder, \(written)", id: nil, tip: "Copy placeholder", plate: .recessed)
         copy.pin(Stack.filled([placeholder, Glyph("doc.on.doc", size: 10)], spacing: 5), x: 7)
         copy.fix(width: 158, height: Metrics.compactHeight)
         sentTo = Stack.led(by: Glyph("shield"), height: 20, [hosts])
-        attach = AttachForm(store, picks: "Computer", label: "Attach to computer")
+        attach = AttachForm(bridge, host: server, window: window, picks: "Computer", label: "Attach to computer")
         confirm = Pane(Stack.filled([question, cancel, delete]), on: .flat(.carmineWash))
         super.init()
         let head = Stack.filled([Glyph("key.horizontal"), name, copy, trash])
@@ -395,8 +424,9 @@ private final class SecretLine: Pane {
     }
 
     func show(_ secret: SecretRow, _ history: String?, isConfirming: Bool, onToggleDelete: @escaping @MainActor () -> Void) {
-        let store = store, isLive = store.connectionState.isLive, isDeleting = store.actions[.secret(secret.id)] != nil
-        let rows = store.projection?.attachments.filter { $0.secret == secret.id } ?? []
+        let bridge = bridge, server = server, window = windowState
+        let isLive = bridge.connectionState(on: server).isLive, isDeleting = bridge.actions[.secret(secret.id)] != nil
+        let rows = bridge.projection?.attachments.filter { $0.secret == secret.id } ?? []
         name.text = secret.name
         trash.isOn = isConfirming
         trash.isBusy = isDeleting
@@ -405,22 +435,22 @@ private final class SecretLine: Pane {
         trash.onPress = onToggleDelete
         hosts.hosts = secret.hosts
         sentTo.setGroup(nil, label: "Sent only to \(secret.hosts.joined(separator: ", "))")
-        let isLost = store.secretsWithoutValue.contains(secret)
+        let isLost = bridge.secretsWithoutValue(on: server).contains(secret)
         lost.say(isLost ? UserText.secretValueLost([secret.name]) : nil)
 
         attachments.isHidden = rows.isEmpty
         attachments.sync(rows.map(Attached.init), make: { _ in AttachmentLine() }, update: { line, item in
             let computer = item.row.computer, key = ActionKey.attachment(secret: secret.id, computer: computer)
-            let named = store.projection?.computer(computer)?.name
-                ?? store.fleetSummary.computers.first { $0.id == computer }?.name ?? "Computer \(computer)"
-            line.show(named, item.row.envVar, isBusy: store.actions[key] != nil, isLive: isLive, problem: store.lastProblem(key)) {
-                store.submit(.detachSecret(secret: secret.id, computer: computer), history: history)
+            let named = bridge.computerName(computer, on: server) ?? "Computer \(computer)"
+            line.show(named, item.row.envVar, isBusy: bridge.actions[key] != nil, isLive: isLive, problem: bridge.lastProblem(key, on: server)) {
+                bridge.send(.detachSecret(secret: secret.id, computer: computer), on: server, window: window, history: history)
             }
         })
 
-        let attached = Set(rows.map(\.computer)), free = store.peerComputers.filter { !attached.contains($0.id) }
+        let peers = window?.peerComputers(in: bridge.projection) ?? bridge.projection?.computers ?? []
+        let attached = Set(rows.map(\.computer)), free = peers.filter { !attached.contains($0.id) }
         // One attach of a secret at a time, whoever sent it.
-        let isAttaching = store.actions.underWay.contains { action in
+        let isAttaching = bridge.actions.underWay.contains { action in
             guard action.kind == .attachSecret, case .attachment(let id, _) = action.key else { return false }
             return id == secret.id
         }
@@ -429,8 +459,8 @@ private final class SecretLine: Pane {
             history: history, hint: hint(for: secret, rows), isBusy: isAttaching, isOffered: !free.isEmpty && !isConfirming
         ) { id in free.first { $0.id == id }.map { (secret, $0) } }
         // The form says why its own attach was not done; one sent before it was drawn is said here.
-        notice.text = store.lastProblem(.secret(secret.id)) ?? (attach.problem != nil ? nil : free.lazy.compactMap {
-            store.lastProblem(.attachment(secret: secret.id, computer: $0.id))
+        notice.text = bridge.lastProblem(.secret(secret.id), on: server) ?? (attach.problem != nil ? nil : free.lazy.compactMap {
+            bridge.lastProblem(.attachment(secret: secret.id, computer: $0.id), on: server)
         }.first)
 
         confirm.setShown(isConfirming)
@@ -439,7 +469,7 @@ private final class SecretLine: Pane {
         cancel.onPress = onToggleDelete
         delete.isBusy = isDeleting
         delete.isEnabled = isLive || isDeleting
-        delete.onPress = { store.submit(.deleteSecret(secret: secret.id), history: history) }
+        delete.onPress = { bridge.send(.deleteSecret(secret: secret.id), on: server, window: window, history: history) }
     }
 
     /// The variable the secret is most often read under, else that of the template it is named after, else
@@ -447,7 +477,8 @@ private final class SecretLine: Pane {
     private func hint(for secret: SecretRow, _ rows: [AttachmentRow]) -> String {
         let counts = Dictionary(grouping: rows, by: \.envVar).mapValues(\.count)
         let most = counts.max { ($0.value, $1.key) < ($1.value, $0.key) }?.key
-        return most ?? ExtensionPresets.envVar(forSecretNamed: secret.name, in: store.extensionList.value)
+        let extList = try? bridge.kept(.extensions, on: server).value
+        return most ?? ExtensionPresets.envVar(forSecretNamed: secret.name, in: extList)
             ?? SecretsDock.envVar(named: secret.name)
     }
 

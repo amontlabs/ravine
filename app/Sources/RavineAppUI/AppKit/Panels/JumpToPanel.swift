@@ -55,20 +55,26 @@ final class JumpToPanel: PanelPane {
         field.onSubmit = { [weak self] in self?.submit() }
     }
 
+    isolated deinit {
+        PresenterDockAsks.clear(owner: self, bridge: model.bridge, window: model.window, host: model.host)
+    }
+
+    private func syncCheckpoints() {
+        let asks = model.bridge.fleetSummary.computers.map { PresenterAsk.checkpoints(computer: $0.id) }
+        PresenterDockAsks.set(asks, owner: self, bridge: model.bridge, window: model.window, host: model.host)
+    }
+
     override func mounted(_ isMounted: Bool) {
         let shell = model.shell
-        guard isMounted else { return shell.clearInlineOverlayEscape(for: .panel(.jumpTo)) }
+        guard isMounted else {
+            shell.clearInlineOverlayEscape(for: .panel(.jumpTo))
+            PresenterDockAsks.clear(owner: self, bridge: model.bridge, window: model.window, host: model.host)
+            return
+        }
         shell.registerInlineOverlayEscape(for: .panel(.jumpTo)) { [weak self] in self?.cancelConfirmation() ?? false }
         model.fleet.refreshLocalSshInclude()
         model.fleet.refreshCliLinkState()
-        // Checkpoints not read yet, or not read the last time, are asked for as the list opens.
-        let store = model.store
-        guard store.connectionState.isLive else { return }
-        for computer in store.fleetSummary.computers {
-            let state = store.checkpointsByComputer[computer.id]
-            guard state == nil || state?.error != nil, state?.isLoading != true else { continue }
-            Task { await store.loadCheckpoints(computer: computer.id) }
-        }
+        syncCheckpoints()
     }
 
     // MARK: What it shows
@@ -78,14 +84,17 @@ final class JumpToPanel: PanelPane {
 
     /// The destructive action picked, while it still holds.
     var asking: DestructiveConfirmation? {
-        guard let confirming = chosen.confirming, model.store.activeComputerId == confirming.computer, confirming.holds(in: model.store) else { return nil }
+        guard let confirming = chosen.confirming, model.window.activeComputerId == confirming.computer,
+              confirming.holds(in: model.bridge, on: model.host)
+        else { return nil }
         return confirming
     }
 
     override func update() {
-        let store = model.store, needle = JumpToPalette.needle(chosen.query)
+        let bridge = model.bridge, host = model.host, needle = JumpToPalette.needle(chosen.query)
+        if window != nil { syncCheckpoints() }
         // An action names a computer of the history the list is written in.
-        let history = store.projection?.history
+        let history = bridge.projection?.history
         items = JumpToPalette.matching(
             needle, in: offered(searching: !needle.isEmpty, history: history), receipt: needle.isEmpty ? nil : receipt(needle))
         if let asking {
@@ -99,7 +108,7 @@ final class JumpToPanel: PanelPane {
         for (item, head) in zip(items, heads) {
             if head { blocks.append(PanelBlock("section.\(item.section.rawValue)") { JumpToPanel.heading(item.section.rawValue) }) }
             blocks.append(PanelBlock("row.\(item.id)", make: { JumpToRow() }, update: { [weak self] row in
-                row.show(item, isPicked: item.id == picked && !item.isDisabled, in: store)
+                row.show(item, isPicked: item.id == picked && !item.isDisabled, in: bridge, on: host)
                 row.onPress = { self?.pick(item) }
                 row.onHover = { [weak row] in
                     if let self, let place = row?.pointer, self.pointer.moved(to: place), !item.isDisabled { self.chosen.cursor = item.id }
@@ -107,7 +116,7 @@ final class JumpToPanel: PanelPane {
             }))
         }
         if items.isEmpty {
-            let reads = JumpToPalette.checkpointReads(in: store)
+            let reads = JumpToPalette.checkpointReads(in: bridge, on: host)
             let said = JumpToPalette.nothingMatches(reading: reads.reading, failed: reads.failed)
             blocks = [.group("empty", [.text(said, .ink3, size: Plex.Size.body)], x: 9, y: 12)]
         }
@@ -122,7 +131,7 @@ final class JumpToPanel: PanelPane {
     }
 
     private func confirmation(_ asking: DestructiveConfirmation) -> [PanelBlock] {
-        let name = model.store.computerName(asking.computer) ?? "computer #\(asking.computer)"
+        let name = model.bridge.computerName(asking.computer, on: model.host) ?? "computer #\(asking.computer)"
         return [.group("confirm", [
             .text("\(asking.kind.title) \(name)?", .ink, size: Plex.Size.body, weight: .semibold),
             asking.kind.consequence.map { .text($0) },
@@ -136,7 +145,7 @@ final class JumpToPanel: PanelPane {
     // MARK: What it offers: places to go first, actions that change something last
 
     private func offered(searching: Bool, history: String?) -> [JumpItem] {
-        let store = model.store, shell = model.shell, fleet = model.fleet
+        let bridge = model.bridge, win = model.window, host = model.host, shell = model.shell, fleet = model.fleet
         var out: [JumpItem] = []
         func add(
             _ id: String, _ title: String, _ section: JumpItem.Section = .goTo, computer: FleetComputerSummary? = nil,
@@ -148,28 +157,39 @@ final class JumpToPanel: PanelPane {
             })
         }
 
-        if let id = store.activeComputerId {
+        if let id = win.activeComputerId {
             typealias Keys = DesignCopy.Shortcut
-            add("overview", "Overview") { store.showOverview() }
+            add("overview", "Overview") {
+                win.showOverview()
+                try? win.syncView(to: bridge, host: host)
+            }
             let lenses: [(ComputerLens, String)] = [
                 (.record, Keys.recordLens), (.diff, Keys.diffLens), (.network, Keys.networkLens), (.traffic, Keys.trafficLens),
             ]
             for (lens, key) in lenses {
-                add("lens-\(lens.rawValue)", lens.title, detail: store.lens(of: id) == lens ? "shown" : nil, shortcut: key) {
-                    store.selectLens(lens, computer: id)
+                add("lens-\(lens.rawValue)", lens.title, detail: win.lens(of: id) == lens ? "shown" : nil, shortcut: key) {
+                    win.selectLens(lens, computer: id)
+                    try? win.syncView(to: bridge, host: host)
                 }
             }
-            if !store.scope(of: id).isLive {
-                add("toggle-receipt", "Back to Live", shortcut: Keys.toggleReceipt) { store.returnToLive(computer: id) }
-            } else if let head = WorkspaceScoping.sortedCheckpoints(store: store, computer: id).last?.id {
+            if !win.scope(of: id).isLive {
+                add("toggle-receipt", "Back to Live", shortcut: Keys.toggleReceipt) {
+                    win.returnToLive(computer: id)
+                    try? win.syncView(to: bridge, host: host)
+                }
+            } else if let head = ((try? bridge.kept(.checkpoints(computer: id), on: host).value) ?? [])
+                .sorted(by: { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }).last?.id
+            {
                 add("toggle-receipt", "Receipt of the latest checkpoint", shortcut: Keys.toggleReceipt) {
-                    _ = store.openReceipt(computer: id, span: ReceiptSpan(endingAt: head))
+                    if win.openReceipt(computer: id, span: ReceiptSpan(endingAt: head)) {
+                        try? win.syncView(to: bridge, host: host)
+                    }
                 }
             }
             add("dock-boundary", "Boundary", shortcut: Keys.boundary) { shell.openBoundary(for: id) }
         }
-        let host = shell.currentDockHost(for: store)
-        add("dock-secrets", "Secrets", shortcut: DesignCopy.Shortcut.secrets) { shell.showSecrets(for: host) }
+        let dockHost = shell.currentDockHost(for: win)
+        add("dock-secrets", "Secrets", shortcut: DesignCopy.Shortcut.secrets) { shell.showSecrets(for: dockHost) }
         add("panel-extensions", DesignCopy.Extensions.open, closes: false) { shell.open(.extensions) }
         for spec in JumpToPalette.serverGoToSpecs(fleet: fleet) {
             add(spec.id, spec.title, detail: spec.detail, closes: false) {
@@ -178,17 +198,20 @@ final class JumpToPanel: PanelPane {
             }
         }
 
-        let computers = store.fleetSummary.computers
+        let computers = bridge.fleetSummary.computers
         for computer in computers {
             add(
                 "computer-\(computer.id)", computer.name, .computers, computer: computer,
                 detail: "\(computer.stateWord) · \(computer.networkMode.rawValue)"
-            ) { store.openComputer(computer.id) }
+            ) {
+                win.openComputer(computer.id)
+                try? win.syncView(to: bridge, host: host)
+            }
         }
 
         // The newest checkpoints of every computer: six at rest, all of them while searching.
         var checkpoints = computers.flatMap { computer in
-            (store.checkpointsByComputer[computer.id]?.value ?? []).map { (computer: computer, row: $0) }
+            ((try? bridge.kept(.checkpoints(computer: computer.id), on: host).value) ?? []).map { (computer: computer, row: $0) }
         }
         checkpoints.sort { ($0.row.createdAtNs, $0.row.id) > ($1.row.createdAtNs, $1.row.id) }
         for (computer, row) in checkpoints.prefix(searching ? checkpoints.count : 6) {
@@ -196,22 +219,26 @@ final class JumpToPanel: PanelPane {
             add(
                 "checkpoint-\(computer.id)-\(row.id)", "#\(row.id)\(named)", .checkpoints,
                 detail: JumpToPalette.checkpointDetail(row, of: computer.name)
-            ) { _ = store.openReceipt(computer: computer.id, span: ReceiptSpan(endingAt: row.id)) }
+            ) {
+                if win.openReceipt(computer: computer.id, span: ReceiptSpan(endingAt: row.id)) {
+                    try? win.syncView(to: bridge, host: host)
+                }
+            }
         }
 
-        if let id = store.activeComputerId, let computer = store.projection?.computer(id) {
+        if let id = win.activeComputerId, let computer = bridge.projection?.computer(id) {
             out += actions(on: computer, history: history)
         }
         add("panel-new", "New computer", .actions, shortcut: "⌘N", closes: false) { shell.open(.newComputer) }
-        if !store.connectionState.isLive {
-            add("reconnect", "Reconnect now", .actions, shortcut: "⌘R") { store.reconnectNow() }
+        if !bridge.connectionState(on: host).isLive {
+            add("reconnect", "Reconnect now", .actions, shortcut: "⌘R") { try? bridge.reconnect(host) }
         }
         return out
     }
 
     private func actions(on computer: ComputerRow, history: String?) -> [JumpItem] {
-        let store = model.store, shell = model.shell, id = computer.id
-        let live = store.connectionState.isLive, held = store.computerIsHeld(id)
+        let bridge = model.bridge, win = model.window, host = model.host, shell = model.shell, id = computer.id
+        let live = bridge.connectionState(on: host).isLive, held = bridge.computerIsHeld(id)
         func item(_ title: String, _ action: UserAction, shortcut: String? = nil, searchOnly: Bool = true, disabled: Bool = false) -> JumpItem {
             JumpItem(
                 id: "action-\(action.kind.rawValue)-\(id)", title: title, section: .actions, detail: computer.name, shortcut: shortcut,
@@ -219,7 +246,7 @@ final class JumpToPanel: PanelPane {
                 confirm: action.kind.isDestructive ? DestructiveConfirmation(kind: action.kind, computer: id, history: history) : nil
             ) {
                 shell.close(.jumpTo)
-                store.submit(action, history: history)
+                bridge.send(action, on: host, window: win, history: history)
             }
         }
         var out = [item(
@@ -238,15 +265,17 @@ final class JumpToPanel: PanelPane {
 
     /// The receipt two checkpoints typed as `#12 #15` name, or why there is none.
     private func receipt(_ needle: String) -> JumpItem? {
-        let store = model.store, shell = model.shell
-        switch JumpToPalette.namedReceipt(needle, in: store) {
+        let bridge = model.bridge, win = model.window, host = model.host, shell = model.shell
+        switch JumpToPalette.namedReceipt(needle, in: bridge, window: win, on: host) {
         case nil: return nil
         case .unmade(let span, let why)?:
             return JumpItem(id: "receipt-span-none", title: span.spanText, section: .receipt, detail: why, isDisabled: true) {}
         case .receipt(let owner, let span)?:
             return JumpItem(id: "receipt-span-\(owner.id)-\(span.spanText)", title: span.spanText, section: .receipt, detail: owner.name) {
                 shell.close(.jumpTo)
-                _ = store.openReceipt(computer: owner.id, span: span)
+                if win.openReceipt(computer: owner.id, span: span) {
+                    try? win.syncView(to: bridge, host: host)
+                }
             }
         }
     }
@@ -288,9 +317,9 @@ final class JumpToPanel: PanelPane {
 
     private func confirm(_ asking: DestructiveConfirmation) {
         chosen.confirming = nil
-        guard asking.holds(in: model.store) else { return }
+        guard asking.holds(in: model.bridge, on: model.host) else { return }
         model.shell.close(.jumpTo)
-        asking.send(in: model.store)
+        asking.send(in: model.bridge, on: model.host)
     }
 
     /// Whether a confirmation was open: it closes first, and the keyboard goes back to the field.
@@ -323,14 +352,14 @@ final class JumpToRow: RowButton {
     /// The field holds the keyboard, and moves the cursor along the rows.
     override var acceptsFirstResponder: Bool { false }
 
-    func show(_ item: JumpItem, isPicked: Bool, in store: RavineStore) {
+    func show(_ item: JumpItem, isPicked: Bool, in bridge: PresenterBridge, on host: HostID? = nil) {
         self.item = item
         title.text = item.title
         detail.say(item.detail)
         keys.say(item.shortcut)
-        marks.show(item.computer, in: store)
+        marks.show(item.computer, in: bridge, on: host)
         aperture.isHidden = item.computer == nil
-        if let computer = item.computer { aperture.apply(ShellAperture.model(computer, waiting: nil, in: store)) }
+        if let computer = item.computer { aperture.apply(ShellAperture.model(computer, waiting: nil, in: bridge, on: host)) }
         isEnabled = !item.isDisabled
         isOn = isPicked
         setAccessibilityLabel([item.title, item.detail].compactMap { $0 }.joined(separator: ", "))

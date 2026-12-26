@@ -171,6 +171,21 @@ final class FleetSim: @unchecked Sendable {
         }
     }
 
+    func setComputer(_ computer: SimComputer, on host: HostID, notify: Bool = true) {
+        lock.withLock {
+            guard let idx = indexByHost[host], var sim = hostsByIndex[idx] else { return }
+            if let existing = sim.computers.firstIndex(where: { $0.id == computer.id }) {
+                sim.computers[existing] = computer
+            } else {
+                sim.computers.append(computer)
+            }
+            sim.nextComputerId = max(sim.nextComputerId, computer.id + 1)
+            sim.seq += 1
+            hostsByIndex[idx] = sim
+            stageLocked(sim, notify: notify)
+        }
+    }
+
     func holdRequest(_ computerId: UInt64, on host: HostID, targetHost: String, path: String = "/", notify: Bool = true) {
         lock.withLock {
             guard let idx = indexByHost[host], var sim = hostsByIndex[idx] else { return }
@@ -197,8 +212,24 @@ final class FleetSim: @unchecked Sendable {
                 let name = recorded.data?["name"]?.stringValue
                 let host: HostID = name.map { .remote($0) } ?? .local
                 if let name { followCounts[name, default: 0] += 1 }
-                var sim = HostSim(host: host, index: idx, history: PresenterTestWire.historyHex(UInt64(idx + 1)))
-                if let name, initialOfflineHosts.contains(name) {
+                let previous = indexByHost[host].flatMap { hostsByIndex[$0] }
+                var sim = HostSim(host: host, index: idx, history: previous?.history ?? PresenterTestWire.historyHex(UInt64(idx + 1)))
+                if let previous {
+                    sim.seq = previous.seq
+                    sim.nextComputerId = previous.nextComputerId
+                    sim.nextCheckpointId = previous.nextCheckpointId
+                    sim.nextPortId = previous.nextPortId
+                    sim.nextActionId = previous.nextActionId
+                    sim.phase = previous.phase
+                    sim.code = previous.code
+                    sim.computers = previous.computers
+                    sim.askLines = previous.askLines
+                    sim.links = previous.links
+                    sim.ports = previous.ports
+                    sim.rules = previous.rules
+                    sim.endedActions = previous.endedActions
+                    sim.historyRows = previous.historyRows
+                } else if let name, initialOfflineHosts.contains(name) {
                     sim.phase = .disconnected
                     sim.code = RavineErrorCode.engineUnreachable.rawCode
                 }
@@ -247,110 +278,101 @@ final class FleetSim: @unchecked Sendable {
     }
 
     private func applyCall(_ recorded: TestPresenterBackend.RecordedAction) throws(RavineError) -> PresenterActed {
-        try lock.withLock { () throws(RavineError) in
-            guard var sim = hostsByIndex[recorded.host] else {
-                throw .failed(.invalidArgument, message: "unknown host")
-            }
-            guard sim.phase == .live else {
-                throw .failed(.engineUnreachable, message: "engine_unreachable")
-            }
-            if let seen = recorded.history, seen != sim.history {
-                throw .failed(.historyChanged, message: "history_changed")
-            }
-            let actionId = sim.nextActionId
-            sim.nextActionId += 1
-            guard let call = recorded.data else {
-                hostsByIndex[recorded.host] = sim
-                return .queued(actionId)
-            }
-            if let failCode = sim.nextFailCode {
-                sim.nextFailCode = nil
-                sim.endedActions.append(.members([
-                    "id": .uint(actionId),
-                    "call": call,
-                    "phase": .string("accepted"),
-                    "end": .string("failed"),
-                    "code": .int(Int64(failCode.rawCode)),
-                    "is_past": .bool(false),
-                ]))
-                hostsByIndex[recorded.host] = sim
-                stageLocked(sim, notify: true)
-                return .queued(actionId)
-            }
-            executeCallLocked(call, on: &sim)
+        lock.lock()
+        defer { lock.unlock() }
+        guard var sim = hostsByIndex[recorded.host] else {
+            throw .failed(.invalidArgument, message: "unknown host")
+        }
+        guard sim.phase == .live else {
+            throw .failed(.engineUnreachable, message: "engine_unreachable")
+        }
+        if let seen = recorded.history, seen != sim.history {
+            throw .failed(.historyChanged, message: "history_changed")
+        }
+        let actionId = sim.nextActionId
+        sim.nextActionId += 1
+        guard let call = recorded.data else {
+            hostsByIndex[recorded.host] = sim
+            return .queued(actionId)
+        }
+        if let failCode = sim.nextFailCode {
+            sim.nextFailCode = nil
             sim.endedActions.append(.members([
                 "id": .uint(actionId),
                 "call": call,
                 "phase": .string("accepted"),
-                "end": .string("done"),
+                "end": .string("failed"),
+                "code": .int(Int64(failCode.rawCode)),
                 "is_past": .bool(false),
             ]))
-            sim.seq += 1
             hostsByIndex[recorded.host] = sim
             stageLocked(sim, notify: true)
             return .queued(actionId)
         }
+        executeCallLocked(call, on: &sim)
+        sim.endedActions.append(.members([
+            "id": .uint(actionId),
+            "call": call,
+            "phase": .string("accepted"),
+            "end": .string("done"),
+            "is_past": .bool(false),
+        ]))
+        sim.seq += 1
+        hostsByIndex[recorded.host] = sim
+        stageLocked(sim, notify: true)
+        return .queued(actionId)
     }
 
     private func executeCallLocked(_ call: JSONValue, on sim: inout HostSim) {
         let place = sim.host == .local ? "this Mac" : sim.host.displayName
-        if let comp = call["computers"] {
-            if let setup = comp["setup"] {
-                let id = sim.nextComputerId
-                sim.nextComputerId += 1
-                let name = setup["name"]?.stringValue ?? "c\(id)"
-                let mode = setup["network_mode"]?.stringValue.flatMap(NetworkMode.init(rawValue:)) ?? .limited
-                sim.computers.append(SimComputer(id: id, name: name, state: .stopped, networkMode: mode))
-            } else if let start = comp["start"], let id = start["computer"]?.uint64Value {
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
-            } else if let stop = comp["stop"], let id = stop["computer"]?.uint64Value {
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .stopped }
-            } else if let pause = comp["pause"], let id = pause["computer"]?.uint64Value {
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .paused }
-            } else if let resume = comp["resume"], let id = resume["computer"]?.uint64Value {
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
-            } else if let fork = comp["fork"], let sourceId = fork["computer"]?.uint64Value, let cp = fork["checkpoint"]?.uint64Value {
-                let id = sim.nextComputerId
-                sim.nextComputerId += 1
-                let name = fork["name"]?.stringValue ?? "fork-\(id)"
-                let mode = sim.computers.first(where: { $0.id == sourceId })?.networkMode ?? .limited
-                sim.computers.append(SimComputer(
-                    id: id, name: name, state: .stopped, networkMode: mode == .closed ? .closed : .limited,
-                    lastCheckpoint: cp, parentComputer: sourceId, parentCheckpoint: cp))
-            }
-        } else if let cps = call["checkpoints"], let create = cps["create"], let id = create["computer"]?.uint64Value {
+        switch UserAction(engineCall: call) {
+        case .setUpComputer(let name, let mode), .setUpComputerWithCopyIn(let name, let mode, _):
+            let id = sim.nextComputerId
+            sim.nextComputerId += 1
+            sim.computers.append(SimComputer(id: id, name: name, state: .stopped, networkMode: mode))
+        case .start(let id):
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
+        case .stop(let id):
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .stopped }
+        case .pause(let id):
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .paused }
+        case .resume(let id):
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
+        case .fork(let sourceId, let cp, let name):
+            let id = sim.nextComputerId
+            sim.nextComputerId += 1
+            let mode = sim.computers.first(where: { $0.id == sourceId })?.networkMode ?? .limited
+            sim.computers.append(SimComputer(
+                id: id, name: name, state: .stopped, networkMode: mode == .closed ? .closed : .limited,
+                lastCheckpoint: cp, parentComputer: sourceId, parentCheckpoint: cp))
+        case .createCheckpoint(let id, _):
             let cp = sim.nextCheckpointId
             sim.nextCheckpointId += 1
             if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].lastCheckpoint = cp }
-        } else if let services = call["services"] {
-            if let grant = services["grant"], let id = grant["computer"]?.uint64Value,
-               let port = grant["port"]?.uint64Value.flatMap(UInt16.init(exactly:)),
-               let name = grant["name"]?.stringValue
-            {
-                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) {
-                    sim.computers[i].services.append(ServiceGrant(port: port, name: name, grant: 1))
-                }
-                sim.historyRows.append(PresenterTestWire.historyRow(
-                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
-                    title: "Let \(compName) reach port \(port) on \(place), as \(name)"))
-            } else if let addRule = services["add_rule"], let id = addRule["computer"]?.uint64Value {
-                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
-                let port = addRule["rule"]?["service"]?.uint64Value ?? 0
-                sim.historyRows.append(PresenterTestWire.historyRow(
-                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
-                    title: "Added a rule that allows all calls of port \(port) on \(place) for \(compName)"))
-            } else if let revoke = services["revoke"], let id = revoke["computer"]?.uint64Value,
-                      let port = revoke["port"]?.uint64Value.flatMap(UInt16.init(exactly:))
-            {
-                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
-                if let i = sim.computers.firstIndex(where: { $0.id == id }) {
-                    sim.computers[i].services.removeAll { $0.port == port }
-                }
-                sim.historyRows.append(PresenterTestWire.historyRow(
-                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
-                    title: "Took back port \(port) of \(place) from \(compName)"))
+        case .grantService(let id, let port, let name):
+            let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) {
+                sim.computers[i].services.append(ServiceGrant(port: port, name: name, grant: 1))
             }
+            sim.historyRows.append(PresenterTestWire.historyRow(
+                seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                title: "Let \(compName) reach port \(port) on \(place), as \(name)"))
+        case .addServiceRule(let id, let rule):
+            let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+            let port = rule.service
+            sim.historyRows.append(PresenterTestWire.historyRow(
+                seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                title: "Added a rule that allows all calls of port \(port) on \(place) for \(compName)"))
+        case .revokeService(let id, let port):
+            let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) {
+                sim.computers[i].services.removeAll { $0.port == port }
+            }
+            sim.historyRows.append(PresenterTestWire.historyRow(
+                seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                title: "Took back port \(port) of \(place) from \(compName)"))
+        default:
+            break
         }
     }
 
@@ -1406,7 +1428,7 @@ private final class HoldingCloseClient: PresenterClient, @unchecked Sendable {
         await h.cleanUp()
     }
 
-    static func sshInfoJSON(_ name: String, by command: String? = nil) -> JSONValue {
+    nonisolated static func sshInfoJSON(_ name: String, by command: String? = nil) -> JSONValue {
         .members([
             "ssh_alias": .string(name),
             "user": .string("agent"),
@@ -3251,7 +3273,8 @@ private final class HoldingCloseClient: PresenterClient, @unchecked Sendable {
             try await waitUntil("installer entered background thread") {
                 gate.lock.withLock { gate.didEnter }
             }
-            #expect(gate.lock.withLock { gate.didEnter })
+            let didEnter = gate.lock.withLock { gate.didEnter }
+            #expect(didEnter)
             guard case .sending = fleet.addServerStage else {
                 Issue.record("expected .sending while installer is blocked, got \(fleet.addServerStage)")
                 gate.releaseOnce()

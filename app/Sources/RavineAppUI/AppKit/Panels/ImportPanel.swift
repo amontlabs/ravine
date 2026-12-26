@@ -111,15 +111,22 @@ final class ImportPanel: FollowingPane {
     let dest = OpticalField("", id: RavineAccessibilityID.panelImportDestField, label: DesignCopy.Imports.to, face: .mono)
     let submit = OpticalButton(DesignCopy.Imports.submit, style: .primary, id: RavineAccessibilityID.panelImportSubmit)
     private let problem = OpticalLabel("", .carmine, size: Plex.Size.caption, lines: 0)
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let host: HostID
+    private let windowState: WindowState?
     private let computer: ComputerRow
     /// The history the computer was shown in when the panel opened: the import is sent in it or not at all.
     private let history: String?
     private let onClose: @MainActor () -> Void
     private var mine: Submission? { didSet { needsUpdateConstraints = true } }
 
-    init(store: RavineStore, computer: ComputerRow, history: String?, onClose: @escaping @MainActor () -> Void) {
-        self.store = store
+    init(
+        bridge: PresenterBridge, computer: ComputerRow, history: String?,
+        host: HostID? = nil, window: WindowState? = nil, onClose: @escaping @MainActor () -> Void
+    ) {
+        self.bridge = bridge
+        self.host = host ?? window?.host ?? bridge.shownHost ?? .local
+        self.windowState = window
         self.computer = computer
         self.history = history
         self.onClose = onClose
@@ -132,10 +139,15 @@ final class ImportPanel: FollowingPane {
         pin(column, x: 12, y: 12)
         fix(width: Self.width)
         setGroup(RavineAccessibilityID.panelImport)
-        form.onChange = { [weak self] _ in
+        form.onChange = { [weak self] choice in
             guard let self else { return }
+            // `choose` and `remove` are `OpticalButton`s (acceptsFirstResponder == false), so `dest`
+            // can still hold keyboard focus when `choice` changes. Sync `dest` immediately and resign
+            // focus before disabling when the source is cleared.
+            if choice.source == nil { dest.blur() }
+            syncDest(choice.dest)
             // What was refused was the choice before.
-            if store.sent(mine)?.isBusy != true { mine = nil }
+            if bridge.sent(mine, on: self.host)?.isBusy != true { mine = nil }
             needsUpdateConstraints = true
         }
         dest.onChange = { [weak self] in self?.form.choice.setDest($0) }
@@ -143,18 +155,39 @@ final class ImportPanel: FollowingPane {
         submit.onPress = { [weak self] in self?.send() }
     }
 
-    private var isSameHistory: Bool { store.projection?.history == history }
+    convenience init(
+        bridge: PresenterBridge, window: WindowState, computer: ComputerRow, history: String?,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        self.init(bridge: bridge, computer: computer, history: history, host: window.host, window: window, onClose: onClose)
+    }
+
+    convenience init(
+        bridge: PresenterBridge, host: HostID, computer: ComputerRow, history: String?,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        self.init(bridge: bridge, computer: computer, history: history, host: host, window: nil, onClose: onClose)
+    }
+
+    private func syncDest(_ text: String) {
+        if dest.text != text { dest.text = text }
+        if let editor = dest.input.currentEditor() as? NSTextView, editor.string != text {
+            editor.string = text
+        }
+    }
+
+    private var isSameHistory: Bool { bridge.projection?.history == history }
 
     /// The computer may stop, or go, while the panel is open.
     private var canImport: Bool {
-        guard isSameHistory, form.choice.spec != nil, let computer = store.projection?.computer(computer.id) else { return false }
-        return SpineImportOffer.isOpen(for: computer, in: store) && store.sent(mine)?.isBusy != true
+        guard isSameHistory, form.choice.spec != nil, let computer = bridge.projection?.computer(computer.id) else { return false }
+        return SpineImportOffer.isOpen(for: computer, in: bridge, on: host) && bridge.sent(mine, on: host)?.isBusy != true
     }
 
     override func update() {
-        let choice = form.choice, sent = store.sent(mine)
-        if !dest.isEditing { dest.text = choice.dest }
+        let choice = form.choice, sent = bridge.sent(mine, on: host)
         dest.isEnabled = choice.source != nil
+        syncDest(choice.dest)
         problem.say(isSameHistory
             ? choice.destProblem.map(ImportWording.destProblem) ?? (sent?.isBusy == true ? nil : sent?.text) : UserText.otherHistory)
         submit.isBusy = sent?.isBusy == true
@@ -163,15 +196,15 @@ final class ImportPanel: FollowingPane {
 
     /// Under way or already ended: the computer's import line shows the rest.
     override func follow() -> [Task<Void, Never>] {
-        [followValue { [store, computer] in store.importsByComputer[computer.id] } _: { [weak self] _, status in
-            guard let self, importPanelCloses(status: status, sent: self.store.sent(self.mine) != nil) else { return }
+        [followValue { [bridge, computer] in bridge.importsByComputer[computer.id] } _: { [weak self] _, status in
+            guard let self, importPanelCloses(status: status, sent: self.bridge.sent(self.mine, on: self.host) != nil) else { return }
             self.onClose()
         }]
     }
 
     private func send() {
         guard canImport, let spec = form.choice.spec else { return }
-        mine.record(store.submit(.importFiles(computer: computer.id, spec: spec), history: history))
+        mine.record(bridge.send(.importFiles(computer: computer.id, spec: spec), on: host, window: windowState, history: history))
     }
 
     override var acceptsFirstResponder: Bool { true }

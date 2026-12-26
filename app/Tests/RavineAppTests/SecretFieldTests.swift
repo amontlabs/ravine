@@ -11,43 +11,50 @@ import Testing
 @Suite(.serialized) @MainActor struct SecretFieldTests {
     /// A secret whose value the engine lost is named on its own row, and wherever a read is refused for it.
     @Test func aSecretWithoutItsValueIsNamed() async throws {
-        let h = Harness()
-        try await h.start()
-        h.engine.autoFinish = true
-        for name in ["github", "stripe"] {
-            let value = SecretBytes(copying: Array("example-value".utf8))
-            await h.store.submitAnswered(.addSecret(name: name, allowedHosts: ["api.example"], value: value))
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let github: UInt64 = 1, stripe: UInt64 = 2
+        let history = PresenterTestWire.historyHex(1)
+
+        func stage(secrets: [(UInt64, String, Bool)], hostsCode: RavineErrorCode? = nil) {
+            h.stageProjection(PresenterTestWire.projection(
+                history: history,
+                computers: [PresenterTestWire.computerRow(id: c, name: "dev", state: .stopped, networkMode: .limited)],
+                secrets: secrets.map { PresenterTestWire.secretRow(id: $0.0, name: $0.1, hosts: ["api.example"]) }),
+                sync: false)
+            h.backend.stageSecrets(secrets.map {
+                PresenterTestWire.secretSummary(id: $0.0, name: $0.1, allowedHosts: ["api.example"], valueMissing: $0.2)
+            })
+            if let hostsCode {
+                h.backend.stageAux(.hosts(computer: c), isShown: true, code: hostsCode)
+            }
+            h.sync()
         }
-        await h.store.submitAnswered(.setUpComputer(name: "dev", networkMode: .limited))
-        try await h.converge("set up")
-        let c = try #require(h.store.projection?.computers.first?.id)
-        let ids = try #require(h.store.projection?.secrets.map(\.id))
+
+        stage(secrets: [(github, "github", false), (stripe, "stripe", false)])
         let refused = RavineError.failed(.notAllowed, message: "")
-        #expect(h.store.readText(refused) == refused.readMessage)
+        #expect(h.bridge.readText(refused) == refused.readMessage)
 
-        h.engine.locked { h.engine.secretsWithoutValue = [ids[0]] }
-        h.engine.failNextRead["hosts:\(c)"] = refused
-        await h.store.loadHosts(computer: c)
-        try await h.eventually("the engine asked which secret it is") { !h.store.secretsWithoutValue.isEmpty }
+        stage(secrets: [(github, "github", true), (stripe, "stripe", false)], hostsCode: .notAllowed)
+        #expect(!h.bridge.secretsWithoutValue().isEmpty)
         let one = "Ravine no longer has the value of github. Delete it and add it again."
-        #expect(h.store.hostsByComputer[c]?.error.map(h.store.readText) == one)
+        let hostState = try h.bridge.kept(.hosts(computer: c))
+        #expect(hostState.error.map { h.bridge.readText($0) } == one)
         let other = RavineError.failed(.logDamaged, message: "")
-        #expect(h.store.readText(other) == other.userMessage)
+        #expect(h.bridge.readText(other) == other.userMessage)
 
-        let hosted = HostedView(SecretsDock(store: h.store, shell: ShellState(), host: .overview), width: 360, height: 700)
+        let hosted = HostedView(SecretsDock(bridge: h.bridge, window: h.window, shell: ShellState(), host: .overview), width: 360, height: 700)
         let named = await hosted.settle { hosted.reads(one) }
         #expect(named)
         #expect(!hosted.reads("the value of stripe"))
         hosted.close()
 
-        h.engine.locked { h.engine.secretsWithoutValue = Set(ids) }
-        await h.store.loadSecrets()
-        #expect(h.store.readText(refused) == "Ravine no longer has the value of github and stripe. Delete them and add them again.")
+        stage(secrets: [(github, "github", true), (stripe, "stripe", true)])
+        #expect(h.bridge.readText(refused) == "Ravine no longer has the value of github and stripe. Delete them and add them again.")
         // One deleted is not named any more.
-        await h.store.submitAnswered(.deleteSecret(secret: ids[1]))
-        try await h.converge("deleted")
-        #expect(h.store.readText(refused) == one)
-        await h.stop()
+        stage(secrets: [(github, "github", true)])
+        #expect(h.bridge.readText(refused) == one)
+        await h.close()
     }
 
     /// Pastes `texts` one after the other and gives the value the field then holds.

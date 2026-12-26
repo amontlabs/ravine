@@ -21,7 +21,7 @@ import Testing
             dirOnPath: true),
         hosts: [HostEntry] = [],
         localVersion: String = "0.2.0"
-    ) async throws -> (fleet: FleetStore, cleanup: () -> Void) {
+    ) async throws -> (fleet: FleetStore, cleanup: () async -> Void) {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-onb-ui-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let registry = HostRegistry(dataDirectory: root.path)
@@ -48,13 +48,15 @@ import Testing
         }
         let box = Box(ssh: initialSsh, cli: cliState)
 
-        let localEngine = FakeEngine()
+        let initialHosts: [HostID] = [.local] + hosts.map(\.id)
+        let sim = FleetSim(initialHosts: initialHosts)
+        let hostConfigs: [(id: HostID, config: PresenterHostConfig)] =
+            [(.local, .local(dataDirectory: dataDir))] + hosts.map { ($0.id, $0.presenterConfig) }
+        let bridge = try PresenterBridge(client: sim.backend, hosts: hostConfigs)
+        bridge.sync()
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                FakeRemoteTransport(endpoint: entry.endpoint, engine: FakeEngine(), platform: entry.cachedPlatform ?? .linux)
-            },
             dataDirectory: dataDir,
             sshIncludeReader: { box.ssh },
             sshIncludeInstaller: {
@@ -92,8 +94,13 @@ import Testing
             },
             ravineProgramPath: "/Applications/Ravine.app/Contents/Helpers/ravine",
             localVersion: localVersion)
+        fleet.sync()
         await fleet.firstLocalSetupRead.value
-        return (fleet, { try? FileManager.default.removeItem(at: root) })
+        return (fleet, {
+            await fleet.stopRemoteHosts()
+            try? await fleet.bridge.close()
+            try? FileManager.default.removeItem(at: root)
+        })
     }
 
     /// Terminal does not look in `~/.local/bin` on its own, so a link there comes with what to do. Homebrew's
@@ -107,7 +114,7 @@ import Testing
             #expect(linked)
             #expect(hosted.reads("If Terminal does not find ravine, add ~/.local/bin to your PATH.") == isSaid, "\(path)")
             hosted.close()
-            setup.cleanup()
+            await setup.cleanup()
         }
     }
 
@@ -115,7 +122,6 @@ import Testing
     /// host and makes its panel anew, so what was said is kept by the shell, for the panel that shows.
     @Test func whatAnUninstallSaidOutlivesTheWindowOfItsServer() async throws {
         let setup = try await makeFleet(hosts: [HostEntry(name: "devbox", sshTarget: "me@devbox")])
-        defer { setup.cleanup() }
         let fleet = setup.fleet
         fleet.select(host: .remote("devbox"))
         let shell = ShellState()
@@ -143,6 +149,7 @@ import Testing
         shell.serverRemoved("devbox", feedback: "late")
         shell.openServers(.list)
         #expect(shell.serversFeedback == nil)
+        await setup.cleanup()
     }
 
     @Test func shellStateRoutesAndResetsServersPanel() {
@@ -236,7 +243,6 @@ import Testing
         let setupOff = try await makeFleet(
             sshEnabled: false,
             cliState: LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", dirOnPath: true))
-        defer { setupOff.cleanup() }
 
         let specsOff = JumpToPalette.serverGoToSpecs(fleet: setupOff.fleet)
         #expect(specsOff.map(\.title) == [
@@ -256,6 +262,7 @@ import Testing
             DesignCopy.Onboarding.addHost,
             DesignCopy.Onboarding.thisMac,
         ])
+        await setupOff.cleanup()
     }
 
     /// A server that needs a change says what is missing, and gives a command only when it does all of
@@ -291,7 +298,6 @@ import Testing
     @Test func theServersPanelAndTheSidebarShowEveryPageAndState() async throws {
         let host = HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux")
         let setup = try await makeFleet(sshEnabled: false, hosts: [host])
-        defer { setup.cleanup() }
         let shell = ShellState(), model = ShellModel(fleet: setup.fleet, shell: shell)
 
         let sidebar = HostedView(HostSidebar(model), width: HostSidebar.width, height: 420)
@@ -312,7 +318,7 @@ import Testing
         panel.close()
 
         /// The page of this Mac with SSH read through a link to a config of the person's own.
-        func thisMac(sshEnabled: Bool, _ cli: LocalCliLinkState) async throws -> (hosted: HostedView, cleanup: () -> Void) {
+        func thisMac(sshEnabled: Bool, _ cli: LocalCliLinkState) async throws -> (hosted: HostedView, cleanup: () async -> Void) {
             let made = try await makeFleet(sshEnabled: sshEnabled, sshSymlink: true, cliState: cli)
             let hosted = HostedView(ThisMacView(ShellModel(fleet: made.fleet, shell: ShellState())), width: 500, height: 460)
             return (hosted, made.cleanup)
@@ -321,14 +327,14 @@ import Testing
         #expect(await inWay.hosted.settle { inWay.hosted.reads("/usr/local/bin/ravine already exists. Left untouched.") })
         #expect(inWay.hosted.reads(DesignCopy.Onboarding.sshManualWhy) && inWay.hosted.button(DesignCopy.Onboarding.enableSsh) == nil)
         inWay.hosted.close()
-        inWay.cleanup()
+        await inWay.cleanup()
         let linked = try await thisMac(sshEnabled: true, LocalCliLinkState(
             status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: "/Applications/Ravine.app/Contents/Helpers/ravine", dirOnPath: true))
         #expect(await linked.hosted.settle { linked.hosted.reads("Linked at /opt/homebrew/bin/ravine") })
         #expect(linked.hosted.reads("Edit it directly to remove") && linked.hosted.button(DesignCopy.Onboarding.sshTurnOff) == nil)
         #expect(linked.hosted.seen.contains { $0.accessibilityIdentifier() == RavineAccessibilityID.panelHostsRemoveCli })
         linked.hosted.close()
-        linked.cleanup()
+        await linked.cleanup()
 
         // H5: draft inputs persist on FleetStore across navigating away from Add server.
         setup.fleet.addServerTarget = "me@gpu-box"
@@ -345,6 +351,7 @@ import Testing
         #expect(setup.fleet.addServerTarget.isEmpty)
         #expect(setup.fleet.addServerName.isEmpty)
         #expect(!setup.fleet.addServerShowOptions)
+        await setup.cleanup()
     }
 
     @Test func everyServerAccessibilityIdIsInAllStaticAndDocumentedInReadme() throws {

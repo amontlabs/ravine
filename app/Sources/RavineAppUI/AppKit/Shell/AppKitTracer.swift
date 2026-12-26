@@ -410,7 +410,9 @@ final class AppKitTracer {
 
     private var shownDock: String { root?.dock.map { "\($0.host.traceName):\($0.content.traceName)" } ?? "none" }
     private var wantedDock: String {
-        guard let host = model?.store.visibleDockHost, let content = model?.shell.dock(for: host) else { return "none" }
+        guard let model, let host = model.window.dockHost(in: model.bridge.projection),
+              let content = model.shell.dock(for: host)
+        else { return "none" }
         return "\(host.traceName):\(content.traceName)"
     }
 
@@ -419,7 +421,7 @@ final class AppKitTracer {
         var state = [
             "mountedPanels": root.overlay.shown.traceName, "panel": model.shell.overlay.traceName,
             "mountedDocks": shownDock, "openDocks": wantedDock,
-            "activeComputer": model.store.activeComputerId.map(String.init) ?? "none",
+            "activeComputer": model.window.activeComputerId.map(String.init) ?? "none",
         ]
         // From the top left of the window. The name goes in the value: a field named after the Secrets
         // button would be redacted.

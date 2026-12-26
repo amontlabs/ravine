@@ -168,27 +168,34 @@ enum JumpToPalette {
         case unmade(ReceiptSpan, why: String)
     }
 
-    static func namedReceipt(_ query: String, in store: RavineStore) -> NamedReceipt? {
+    static func namedReceipt(_ query: String, in bridge: PresenterBridge, window: WindowState, on host: HostID? = nil) -> NamedReceipt? {
         guard let parsed = parseReceiptSpan(query), let first = parsed.from else { return nil }
         let from = min(first, parsed.to)
         let to = max(first, parsed.to)
         let span = ReceiptSpan(from: from, to: to)
+        let targetHost = host ?? window.host
         func holds(_ computer: FleetComputerSummary) -> Bool {
-            store.checkpointsByComputer[computer.id]?.value?.contains { $0.id == to } == true
+            (try? bridge.kept(.checkpoints(computer: computer.id), on: targetHost).value)?.contains { $0.id == to } == true
         }
-        let computers = store.fleetSummary.computers
-        guard let owner = computers.first(where: { $0.id == store.activeComputerId && holds($0) }) ?? computers.first(where: holds)
-        else { return .unmade(span, why: noOwner(of: to, in: store)) }
+        let computers = (bridge.host(targetHost)?.summary ?? bridge.fleetSummary).computers
+        guard let owner = computers.first(where: { $0.id == window.activeComputerId && holds($0) }) ?? computers.first(where: holds)
+        else { return .unmade(span, why: noOwner(of: to, in: bridge, on: targetHost)) }
         // What the app cannot tell is for the engine, which says so when there is no such receipt.
-        guard ReceiptWay(store: store, computer: owner.id).isOnTheWay(from, to: to) != false else {
+        func readComputer(_ id: UInt64) -> ReceiptWay.Computer {
+            let row = bridge.projection?.computer(id)
+            let checkpoints = (try? bridge.kept(.checkpoints(computer: id), on: targetHost).value) ?? []
+            return ReceiptWay.Computer(id: id, forkedAt: row?.parentCheckpoint, checkpoints: checkpoints, at: row?.lastCheckpoint)
+        }
+        let way = ReceiptWay(readComputer(owner.id), ancestors: bridge.forkAncestors(of: owner.id, on: targetHost).map(readComputer))
+        guard way.isOnTheWay(from, to: to) != false else {
             return .unmade(span, why: "#\(from) is not on the way to #\(to)")
         }
         return .receipt(owner, span)
     }
 
     /// Why no computer is found for checkpoint `to`.
-    static func noOwner(of to: UInt64, in store: RavineStore) -> String {
-        let reads = checkpointReads(in: store)
+    static func noOwner(of to: UInt64, in bridge: PresenterBridge, on host: HostID? = nil) -> String {
+        let reads = checkpointReads(in: bridge, on: host)
         if reads.reading > 0 { return "reading checkpoints…" }
         return reads.failed > 0 ? "checkpoints could not be read" : "no checkpoint #\(to)"
     }
@@ -205,18 +212,21 @@ enum JumpToPalette {
         return ([lead] + parts).joined(separator: " ")
     }
 
-    static func checkpointReads(in store: RavineStore) -> (reading: Int, failed: Int) {
+    static func checkpointReads(in bridge: PresenterBridge, on host: HostID? = nil) -> (reading: Int, failed: Int) {
+        let targetHost = host ?? bridge.shownHost
+        let computers = targetHost.flatMap { bridge.host($0)?.summary.computers } ?? bridge.fleetSummary.computers
+        let isConnected = bridge.connectionState(on: targetHost).isConnected
         var reading = 0
         var failed = 0
-        for computer in store.peerComputers {
-            let state = store.checkpointsByComputer[computer.id]
+        for computer in computers {
+            let state = try? bridge.kept(.checkpoints(computer: computer.id), on: targetHost)
             if state?.isLoading == true {
                 reading += 1
             } else if state?.error != nil || state?.unsupportedReason != nil {
                 failed += 1
             } else if state?.value == nil {
                 // Not asked for yet: it is as the palette opens, while there is an engine to ask.
-                if store.connectionState.isConnected { reading += 1 } else { failed += 1 }
+                if isConnected { reading += 1 } else { failed += 1 }
             }
         }
         return (reading, failed)

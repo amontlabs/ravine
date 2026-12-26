@@ -208,42 +208,66 @@ struct OverviewWorkbenchModel: Equatable {
     /// forks sorted by start time) and appends any in-flight setup/fork ghost lanes.
     @MainActor
     static func build(
-        store: RavineStore, nowNs: Int64,
+        bridge: PresenterBridge,
+        window: WindowState,
+        nowNs: Int64,
+        host: HostID? = nil,
         restoreArcCache: OverviewRestoreArcCache = OverviewRestoreArcCache()
     ) -> OverviewWorkbenchModel {
-        guard let projection = store.projection else {
+        let resolvedHost = host ?? bridge.shownHost ?? window.host
+        guard let projection = bridge.projection else {
             return OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange.fit(earliestNs: nil, latestNs: nil, nowNs: nowNs))
         }
 
         let byId = Dictionary(projection.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let summaryById = Dictionary(store.fleetSummary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let orderedRows = store.peerComputers
+        let summary = bridge.host(resolvedHost)?.summary ?? bridge.fleetSummary
+        let summaryById = Dictionary(summary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let orderedRows = window.peerComputers(in: projection)
         let presentIds = Set(orderedRows.map(\.id))
         restoreArcCache.keep(only: presentIds)
 
         // Gather checkpoints & timestamps per computer first so we can sort tree siblings by start time.
         var checkpointsByComputer: [UInt64: [CheckpointRow]] = [:]
         var allCheckpointsById: [UInt64: CheckpointRow] = [:]
-        let held = store.heldRequests
+        let held = bridge.heldRequests(on: resolvedHost)
+        var metaByComputer: [UInt64: PresenterFeedMeta] = [:]
         var startByComputer: [UInt64: Int64] = [:]
         var endByComputer: [UInt64: Int64] = [:]
 
         for row in orderedRows {
-            let feed = store.feed(row.id)
-            _ = feed.logVersion
-            _ = feed.grainVersion
-            let cps = (store.checkpointsByComputer[row.id]?.value ?? [])
+            let meta = try? bridge.feedMeta(computer: row.id, on: resolvedHost)
+            if let meta { metaByComputer[row.id] = meta }
+            let cps = ((try? bridge.kept(.checkpoints(computer: row.id), on: resolvedHost).value) ?? [])
                 .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
             checkpointsByComputer[row.id] = cps
             for cp in cps { allCheckpointsById[cp.id] = cp }
 
-            let firstLineNs = feed.log.lines.first?.timeNs
-            let lastLineNs = feed.log.lines.last?.timeNs
+            var firstLineNs = meta?.firstNs
+            var lastLineNs: Int64?
+            if let meta, meta.lines > 0 || meta.lastSeq != nil {
+                if let newest = try? bridge.recordRows(PresenterRecordWindow(computer: row.id, count: 1), on: resolvedHost).rows.first,
+                   case .line(let line) = newest.entry
+                {
+                    lastLineNs = line.timeNs
+                }
+                if firstLineNs == nil {
+                    if meta.lines <= 1 {
+                        firstLineNs = lastLineNs
+                    } else if let oldest = try? bridge.recordRows(
+                        PresenterRecordWindow(computer: row.id, first: UInt32(meta.lines - 1), count: 1),
+                        on: resolvedHost
+                    ).rows.first,
+                        case .line(let line) = oldest.entry
+                    {
+                        firstLineNs = line.timeNs
+                    }
+                }
+            }
             let firstCpNs = cps.first?.createdAtNs
             let lastCpNs = cps.last?.createdAtNs
 
             // What the app lets go of a long record does not move the start of its computer.
-            let candidatesStart = [feed.grain.firstNs, firstLineNs, firstCpNs].compactMap { $0 }
+            let candidatesStart = [firstLineNs, firstCpNs].compactMap { $0 }
             let startNs = candidatesStart.min() ?? (nowNs - 5 * OverviewTimeRange.minuteNs)
             startByComputer[row.id] = startNs
 
@@ -293,7 +317,7 @@ struct OverviewWorkbenchModel: Equatable {
 
         for id in walkedIds {
             guard let row = byId[id] else { continue }
-            let feed = store.feed(id)
+            let meta = metaByComputer[id]
             let cps = checkpointsByComputer[id] ?? []
             let parentLane = ForkSource.lane(
                 parentComputer: row.parentComputer,
@@ -312,7 +336,8 @@ struct OverviewWorkbenchModel: Equatable {
             }
             let endNs = max(startNs, endByComputer[id] ?? nowNs)
 
-            let arcs = restoreArcCache.arcs(for: id, feed: feed, allCheckpointsById: allCheckpointsById)
+            let arcs = restoreArcCache.arcs(
+                for: id, in: bridge, on: resolvedHost, meta: meta, allCheckpointsById: allCheckpointsById)
 
             earliestNs = earliestNs.map { min($0, startNs) } ?? startNs
             latestNs = latestNs.map { max($0, endNs) } ?? endNs
@@ -337,16 +362,22 @@ struct OverviewWorkbenchModel: Equatable {
                 heldRequestCount: held[id, default: 0],
                 checkpoints: ownCps,
                 restoreArcs: arcs,
-                grainVersion: feed.grainVersion
+                grainVersion: meta?.grainVersion ?? 0
             ))
         }
 
         // Append ghost lanes for in-flight setups and forks whose computer has not landed yet.
-        for action in store.actions.underWay {
+        for action in bridge.actions.underWay {
             guard let intent = action.intent else { continue }
             let acceptedComputer: UInt64? = switch action.phase {
-            case .waitingOp(_, let accepted, _), .waitingState(let accepted, _): accepted.computer
-            case .sending, .unknownOutcome: nil
+            case .waitingOp(let op, let accepted, _):
+                accepted.computer
+                    ?? projection.operation(op)?.computer
+                    ?? projection.computers.first(where: { $0.op == op })?.id
+            case .waitingState(let accepted, _):
+                accepted.computer
+            case .sending, .unknownOutcome:
+                nil
             }
             if let cid = acceptedComputer, presentIds.contains(cid) { continue }
             switch intent {
@@ -368,7 +399,7 @@ struct OverviewWorkbenchModel: Equatable {
                     grainVersion: 0
                 ))
             case .forkComputer(let source, let cpId, let name):
-                let sourceName = store.computerName(source) ?? "#\(source)"
+                let sourceName = bridge.computerName(source, on: resolvedHost) ?? "#\(source)"
                 lanes.append(Lane(
                     id: "g-fork-\(action.id.value)",
                     computerId: nil,
@@ -458,7 +489,7 @@ struct OverviewWorkbenchModel: Equatable {
     }
 }
 
-/// The restores each computer's record holds, read from its lines once per `logVersion`, so
+/// The restores each computer's record holds, read from its control lines once per `logVersion`, so
 /// `OverviewWorkbenchModel.build` decodes no line on unrelated updates.
 @MainActor
 final class OverviewRestoreArcCache {
@@ -467,15 +498,24 @@ final class OverviewRestoreArcCache {
         let checkpoint: UInt64
     }
 
-    private var cache: [UInt64: (feed: ComputerFeed, logVersion: UInt64, restores: [Restore])] = [:]
+    private struct CacheKey: Equatable {
+        let bridge: ObjectIdentifier
+        let host: HostID?
+        let logVersion: UInt64
+        let lines: Int
+    }
+
+    private var cache: [UInt64: (key: CacheKey, restores: [Restore])] = [:]
 
     /// The restores of `computerId`, each to its checkpoint; one to a checkpoint not known is left out.
     func arcs(
         for computerId: UInt64,
-        feed: ComputerFeed,
+        in bridge: PresenterBridge,
+        on host: HostID? = nil,
+        meta: PresenterFeedMeta? = nil,
         allCheckpointsById: [UInt64: CheckpointRow]
     ) -> [OverviewWorkbenchModel.RestoreArc] {
-        restores(of: computerId, feed: feed).compactMap { restore in
+        restores(of: computerId, in: bridge, on: host, meta: meta).compactMap { restore in
             allCheckpointsById[restore.checkpoint].map {
                 .init(restoreNs: restore.timeNs, targetCheckpointId: $0.id, targetNs: $0.createdAtNs)
             }
@@ -489,17 +529,36 @@ final class OverviewRestoreArcCache {
         }
     }
 
-    private func restores(of computerId: UInt64, feed: ComputerFeed) -> [Restore] {
-        if let hit = cache[computerId], hit.feed === feed, hit.logVersion == feed.logVersion { return hit.restores }
-        let restores = feed.log.lines.compactMap { line -> Restore? in
-            guard case .engineEvent = line.source,
+    private func restores(
+        of computerId: UInt64,
+        in bridge: PresenterBridge,
+        on host: HostID?,
+        meta: PresenterFeedMeta?
+    ) -> [Restore] {
+        guard let resolvedMeta = meta ?? (try? bridge.feedMeta(computer: computerId, on: host)) else { return [] }
+        let key = CacheKey(
+            bridge: ObjectIdentifier(bridge), host: host,
+            logVersion: resolvedMeta.logVersion, lines: resolvedMeta.lines)
+        if let hit = cache[computerId], hit.key == key { return hit.restores }
+        guard let page = try? bridge.recordRows(
+            PresenterRecordWindow(
+                computer: computerId,
+                filter: PresenterRecordFilter(kinds: [.control], shows: .facts),
+                count: 10_000),
+            on: host)
+        else {
+            return []
+        }
+        let restores = page.rows.reversed().compactMap { row -> Restore? in
+            guard case .line(let line) = row.entry,
+                  case .engineEvent = line.source,
                   line.kind == .event(.computerCheckpoint),
                   case .computerCheckpoint(let event) = try? line.engineEvent(),
                   !event.taken
             else { return nil }
             return Restore(timeNs: line.timeNs, checkpoint: event.checkpoint)
         }
-        cache[computerId] = (feed, feed.logVersion, restores)
+        cache[computerId] = (key, restores)
         return restores
     }
 }

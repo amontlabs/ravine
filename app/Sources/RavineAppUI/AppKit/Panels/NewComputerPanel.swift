@@ -103,23 +103,32 @@ final class NewComputerPanel: PanelPane {
 
     /// The server picked, or the one the window shows once that one is taken off the list.
     var host: HostID { NewComputerPanel.shownHost(picked: draft.host, in: model.fleet) }
-    /// The store of `host`: the set-up is sent to its engine, and its state is shown.
-    var store: RavineStore { model.fleet.store(for: host) ?? model.store }
+    var bridge: PresenterBridge { model.bridge }
+    private var targetWindow: WindowState { model.fleet.window(for: host) }
+    private var isShownHost: Bool { bridge.shownHost == host }
+    private var hostHistory: String? { (isShownHost ? bridge.projection?.history : nil) ?? bridge.host(host)?.history }
     private var trimmedName: String { draft.name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var sendingOwn: Bool { store.sent(draft.mine)?.isBusy == true }
+    private var sendingOwn: Bool { isShownHost && bridge.sent(draft.mine, on: host)?.isBusy == true }
     private var pickedRecipe: RecipeEntry? { draft.source.recipeName.flatMap { name in recipes.first { $0.name == name } } }
     private var copyInProblem: String? { copyIn.choice.destProblem.map(ImportWording.destProblem) }
 
     /// What was sent, while the server and the history it was sent to are those shown: in another the same
     /// numbers and names are of other computers.
     private var asked: Draft.Asked? {
-        draft.asked.flatMap { $0.host == host && store.projection?.history == $0.history ? $0 : nil }
+        draft.asked.flatMap { $0.host == host && hostHistory == $0.history ? $0 : nil }
     }
 
     /// The computer a recipe run made, once the server's state shows it.
     private var recipeMade: UInt64? {
         guard asked != nil, case .made(let name) = run.phase else { return nil }
-        return store.projection?.computers.first { $0.name == name }?.id
+        if isShownHost, let id = bridge.projection?.computers.first(where: { $0.name == name })?.id { return id }
+        return bridge.host(host)?.computers?.first(where: { $0.name == name })?.id
+    }
+
+    /// A non-shown server's computer appearing in `bridge.fleet` after a blank setup sent to it.
+    private var remoteBlankMade: UInt64? {
+        guard !isShownHost, let asked, case .started? = draft.mine else { return nil }
+        return bridge.host(host)?.computers?.first(where: { $0.name == asked.name })?.id
     }
 
     /// A recipe run under way, or done with its computer not shown by the server yet.
@@ -128,25 +137,29 @@ final class NewComputerPanel: PanelPane {
         return run.isRunning
     }
 
-    var isBusy: Bool { sendingOwn || draft.chain != nil || store.actions[.newComputer(name: trimmedName)] != nil || recipeBusy }
+    var isBusy: Bool {
+        sendingOwn || draft.chain != nil || (isShownHost && bridge.actions[.newComputer(name: trimmedName)] != nil) || recipeBusy
+    }
     private var isTaken: Bool { NewComputerPanel.isTaken(sending: sendingOwn, copyingIn: draft.chain != nil, fromRecipe: recipeBusy) }
 
     /// Where the set-up's copy-in is, once the set-up made its computer.
     private var chainPhase: CopyInPhase? {
-        asked == nil ? nil : draft.chain.map { CopyInPhase.of(computer: $0, in: store.projection, imports: store.importsByComputer) }
+        guard asked != nil, isShownHost else { return nil }
+        return draft.chain.map { CopyInPhase.of(computer: $0, in: bridge.projection, imports: bridge.importsByComputer) }
     }
 
     /// The one-time set-up of the base Linux image, while this dialog waits on it.
     private var baseImage: BaseImageStatus? {
-        guard isBusy, let status = store.baseImageStatus, status.isActive else { return nil }
+        guard isBusy, host == .local, let status = bridge.fleet.baseImageStatus, status.isActive else { return nil }
         return status
     }
 
     override func update() {
-        let store = store, host = host, busy = isBusy, taken = isTaken, recipe = pickedRecipe, sent = store.sent(draft.mine)
-        let choices = model.fleet.newComputerHosts, base = baseImage, live = store.connectionState.isLive
+        let bridge = bridge, host = host, busy = isBusy, taken = isTaken, recipe = pickedRecipe
+        let sent = isShownHost ? bridge.sent(draft.mine, on: host) : nil
+        let choices = model.fleet.newComputerHosts, base = baseImage, live = bridge.connectionState(on: host).isLive
         // The set-up is sent to the server and in the history the form was written for.
-        let history = store.projection?.history
+        let history = hostHistory
 
         var blocks: [PanelBlock] = []
         func section(_ title: String) { blocks.append(.section(title, isFirst: blocks.isEmpty)) }
@@ -209,7 +222,7 @@ final class NewComputerPanel: PanelPane {
         } else if let text = sent?.text {
             says = [.text(text, sent?.isBusy == true ? .ink2 : .carmine)]
         } else if !live, !busy {
-            says = [.text(store.connectionState.userMessage)]
+            says = [.text(bridge.connectionState(on: host).userMessage)]
         }
         said.show(says)
         saidBox.setShown(!says.isEmpty)
@@ -259,14 +272,24 @@ final class NewComputerPanel: PanelPane {
 
     override func follow() -> [Task<Void, Never>] {
         [
-            followValue { [weak self] in self.map { $0.store.sent($0.draft.mine)?.isDone == true } ?? false } _: { [weak self] _, done in
+            followValue { [weak self] in self.map { $0.isShownHost && $0.bridge.sent($0.draft.mine, on: $0.host)?.isDone == true } ?? false } _: { [weak self] _, done in
                 if done { self?.openMade() }
+            },
+            followValue { [weak self] in self?.remoteBlankMade } _: { [weak self] _, made in
+                guard let self, let made else { return }
+                let host = self.host
+                self.close()
+                self.model.fleet.open(FleetComputerRef(host: host, computer: made))
             },
             followValue { [weak self] in self?.chainPhase } _: { [weak self] _, phase in
                 if phase?.isOver == true { self?.openChainComputer() }
             },
             // Dropped before its copy ended: nothing is left to open.
-            followValue { [weak self] in self.flatMap { panel in panel.draft.chain.map { panel.store.projection?.computer($0) == nil } } ?? false } _: {
+            followValue { [weak self] in
+                self.flatMap { panel in
+                    panel.isShownHost ? panel.draft.chain.map { panel.bridge.projection?.computer($0) == nil } : nil
+                } ?? false
+            } _: {
                 [weak self] _, gone in if gone { self?.close() }
             },
             followValue { [weak self] in self?.recipeMade } _: { [weak self] _, made in
@@ -293,7 +316,7 @@ final class NewComputerPanel: PanelPane {
     }
 
     private func send(to pinned: HostID, history: String?) {
-        let name = trimmedName, store = store
+        let name = trimmedName, bridge = bridge, win = targetWindow
         guard host == pinned, !isBusy, !name.isEmpty, copyInProblem == nil else { return }
         draft.asked = Draft.Asked(host: pinned, name: name, history: history)
         if let recipe = pickedRecipe {
@@ -301,21 +324,21 @@ final class NewComputerPanel: PanelPane {
             model.fleet.makeFromRecipe(run, computer: name, mode: draft.mode, recipe: recipe.name, host: host, service: service)
         } else if copyIn.choice.source != nil {
             guard NewComputerPanel.takesCopyIn(on: host), let spec = copyIn.choice.spec else { return }
-            draft.mine.record(store.submit(.setUpComputerWithCopyIn(name: name, networkMode: draft.mode, copyIn: spec), history: history))
+            draft.mine.record(bridge.send(.setUpComputerWithCopyIn(name: name, networkMode: draft.mode, copyIn: spec), on: host, window: win, history: history))
         } else {
-            draft.mine.record(store.submit(.setUpComputer(name: name, networkMode: draft.mode), history: history))
+            draft.mine.record(bridge.send(.setUpComputer(name: name, networkMode: draft.mode), on: host, window: win, history: history))
         }
     }
 
     /// The set-up is done. With a copy-in, the dialog stays through the start and the copy.
     private func openMade() {
-        let store = store, host = host
-        guard let asked, case .started(let id)? = draft.mine, case .ended(let ended)? = store.actions[id], case .done(let accepted) = ended.end
+        let bridge = bridge, host = host
+        guard let asked, case .started(let id)? = draft.mine, case .ended(let ended)? = bridge.actions[id], case .done(let accepted) = ended.end
         else { return }
-        let made = NewComputerPanel.computerToOpen(after: accepted, name: asked.name, askedIn: asked.history, store: store)
+        let made = NewComputerPanel.computerToOpen(after: accepted, name: asked.name, askedIn: asked.history, bridge: bridge, on: host)
         if copyIn.choice.source != nil, let made {
             draft.chain = made
-            if CopyInPhase.of(computer: made, in: store.projection, imports: store.importsByComputer).isOver { openChainComputer() }
+            if CopyInPhase.of(computer: made, in: bridge.projection, imports: bridge.importsByComputer).isOver { openChainComputer() }
             return
         }
         close()
@@ -325,9 +348,9 @@ final class NewComputerPanel: PanelPane {
     /// The copy-in ended, placed or not: the computer opens, and its screen shows the result.
     private func openChainComputer() {
         guard asked != nil, let made = draft.chain else { return }
-        let store = store, host = host
+        let bridge = bridge, host = host
         close()
-        if store.projection?.computer(made) != nil { model.fleet.open(FleetComputerRef(host: host, computer: made)) }
+        if bridge.projection?.computer(made) != nil { model.fleet.open(FleetComputerRef(host: host, computer: made)) }
     }
 }
 
@@ -363,7 +386,7 @@ extension NewComputerPanel {
     /// dialog names the server it sets up on, never another.
     static func shownHost(picked: HostID, in fleet: FleetStore?) -> HostID {
         guard let fleet else { return picked }
-        return fleet.store(for: picked) != nil ? picked : fleet.selectedHost
+        return fleet.hosts.contains(picked) ? picked : fleet.selectedHost
     }
 
     /// Whether a file or folder of this Mac can be copied in on `host`: the engine reads the path on
@@ -378,10 +401,16 @@ extension NewComputerPanel {
     /// the engine said it made, or, when its answer named none, the one of that name. None in
     /// another history, where the same number names another computer.
     static func computerToOpen(
-        after accepted: RavineAcceptedResult, name: String, askedIn history: String?, store: RavineStore
+        after accepted: RavineAcceptedResult, name: String, askedIn history: String?, bridge: PresenterBridge, on host: HostID? = nil
     ) -> UInt64? {
-        guard let p = store.projection, p.history == history else { return nil }
-        if let made = accepted.computer { return p.computer(made) != nil ? made : nil }
-        return p.computers.first { $0.name == name }?.id
+        let target = host ?? bridge.shownHost
+        if target == bridge.shownHost, let p = bridge.projection {
+            guard p.history == history else { return nil }
+            if let made = accepted.computer { return p.computer(made) != nil ? made : nil }
+            return p.computers.first { $0.name == name }?.id
+        }
+        guard let target, let h = bridge.host(target), h.history == history, let computers = h.computers else { return nil }
+        if let made = accepted.computer { return computers.contains(where: { $0.id == made }) ? made : nil }
+        return computers.first { $0.name == name }?.id
     }
 }

@@ -25,6 +25,7 @@ private final class KeyWindow: NSWindow {
             contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height), styleMask: [.borderless],
             backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
         window.appearance = NSAppearance(named: appearance)
         window.contentView = content
         window.orderFrontRegardless()

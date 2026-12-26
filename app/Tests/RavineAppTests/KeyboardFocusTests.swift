@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 
+@testable import RavineAppCore
 @testable import RavineAppUI
 
 /// Where keyboard focus is shown: only while the person moves with the keyboard, and a mouse
@@ -215,5 +216,206 @@ import Testing
         #expect(ringed())
         tracker.note(type: .leftMouseDown, keyCode: nil)
         #expect(!ringed())
+    }
+
+    // MARK: - KeyViewLoop (Polish #8)
+
+    private func makeTestWindow(_ content: NSView) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 960, height: 640),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        content.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+        window.contentView = content
+        window.layoutIfNeeded()
+        return window
+    }
+
+    @Test func keyViewLoopWiresVisibleEnabledControlsInClosedOrderAndSkipsHiddenOrDisabled() throws {
+        let root = Pane()
+        let b1 = OpticalButton("First")
+        let disabledButton = OpticalButton("Disabled")
+        disabledButton.isEnabled = false
+        let hiddenButton = OpticalButton("Hidden")
+        hiddenButton.isHidden = true
+        let f1 = OpticalField("Name")
+        let disabledField = OpticalField("Locked")
+        disabledField.isEnabled = false
+        let label = OpticalLabel("Read only").selectable()
+        let b2 = OpticalButton("Last")
+        root.pin(Stack.column([b1, disabledButton, hiddenButton, f1, disabledField, label, b2]))
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(!window.autorecalculatesKeyViewLoop)
+        #expect(window.initialFirstResponder === b1)
+        #expect(b1.nextKeyView === f1.input)
+        #expect(f1.input.nextKeyView === b2)
+        #expect(b2.nextKeyView === b1)
+        #expect(b1.previousKeyView === b2)
+        #expect(disabledButton.nextKeyView == nil)
+        #expect(hiddenButton.nextKeyView == nil)
+        #expect(disabledField.input.nextKeyView == nil)
+        #expect(label.nextKeyView == nil)
+    }
+
+    @Test func keyViewLoopTrapsTabInsideActiveOverlayAndRestoresWindowLoopOnHide() {
+        let root = Pane()
+        let bg1 = OpticalField("Background 1")
+        let bg2 = OpticalField("Background 2")
+        let overlay = OverlayHost()
+        root.pin(Stack.column([bg1, bg2]))
+        root.pin(overlay)
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(bg1.input.nextKeyView === bg2.input)
+        #expect(bg2.input.nextKeyView === bg1.input)
+
+        let modal1 = OpticalField("Modal 1")
+        let modal2 = OpticalButton("Confirm")
+        let modalContent = Pane()
+        modalContent.pin(Stack.column([modal1, modal2]))
+        overlay.show(.panel(.newComputer), OverlayPanel(view: modalContent, focus: modal1.input, title: "Modal", id: "modal", width: 320))
+        window.layoutIfNeeded()
+
+        #expect(window.initialFirstResponder === modal1.input)
+        #expect(modal1.input.nextKeyView === modal2)
+        #expect(modal2.nextKeyView === modal1.input)
+        #expect(modal1.input.previousKeyView === modal2)
+        #expect(bg1.input.nextKeyView == nil && bg2.input.nextKeyView == nil)
+
+        overlay.hide(animated: false)
+        #expect(window.initialFirstResponder === bg1.input)
+        #expect(bg1.input.nextKeyView === bg2.input)
+        #expect(bg2.input.nextKeyView === bg1.input)
+    }
+
+    @Test func keyViewLoopTrapsTabInsideTopmostAnchoredSurfaceOverOverlay() throws {
+        let root = Pane()
+        let anchor = OpticalButton("Anchor")
+        let bgField = OpticalField("Background")
+        let overlay = OverlayHost()
+        root.pin(Stack.column([anchor, bgField]))
+        root.pin(overlay)
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        let modal1 = OpticalField("Modal 1")
+        let modal2 = OpticalButton("Modal Action")
+        let modalContent = Pane()
+        modalContent.pin(Stack.column([modal1, modal2]))
+        overlay.show(.panel(.jumpTo), OverlayPanel(view: modalContent, focus: modal1.input, title: "Modal", id: "modal", width: 320))
+        window.layoutIfNeeded()
+
+        let card1 = OpticalField("Popover Field")
+        let card2 = OpticalButton("Popover Save")
+        let cardContent = Pane()
+        cardContent.pin(Stack.column([card1, card2]))
+        let card = try #require(AnchoredCard.open(cardContent, from: modal2, id: "test.card", label: "Popover", focus: card1))
+        KeyViewLoop.refresh(in: window)
+
+        #expect(window.initialFirstResponder === card1.input)
+        #expect(card1.input.nextKeyView === card2)
+        #expect(card2.nextKeyView === card1.input)
+        #expect(modal1.input.nextKeyView == nil && bgField.input.nextKeyView == nil)
+
+        card.close()
+        KeyViewLoop.refresh(in: window)
+        #expect(window.initialFirstResponder === modal1.input)
+        #expect(modal1.input.nextKeyView === modal2)
+        #expect(modal2.nextKeyView === modal1.input)
+    }
+
+    @Test func keyViewLoopOrdersMainWindowRegionsTopBarStripsSidebarStageDock() async throws {
+        let harness = try FleetHarness(remotes: ["devbox": .linux])
+        var windowToClose: NSWindow?
+        do {
+            harness.fleet.start()
+            try await harness.run(.setUpComputer(name: "api", networkMode: .limited), on: .local)
+            let compId = try #require(harness.sim.computers(on: .local).first?.id)
+            try await harness.run(.start(computer: compId), on: .local)
+
+            let shell = ShellState()
+            let model = ShellModel(fleet: harness.fleet, shell: shell)
+            let stageField = OpticalField("Stage input")
+            let dockField = OpticalField("Dock input")
+            let stageView = Pane()
+            stageView.pin(stageField, x: 12, y: 12)
+            let dockView = Pane()
+            dockView.pin(dockField, x: 12, y: 12)
+
+            let controller = MainWindowController(model, slots: ShellSlots(
+                overview: { stageView },
+                workspace: { _ in stageView },
+                dock: { _, _ in dockView },
+                panel: { _ in nil },
+                receipt: { _, _ in false }
+            ), window: NSWindow(), autosaveName: nil)
+            let window = try #require(controller.window)
+            windowToClose = window
+            window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1260, height: 760), display: false)
+            controller.fill(window)
+
+            shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: compId, history: harness.bridge.projection?.history))
+            shell.openDock(.secrets(returnToBoundary: false), for: .overview)
+            try await waitUntil("dock, confirm strip, and sidebar mounted") {
+                window.layoutIfNeeded()
+                let views = KeyViewLoop.keyViews(in: window)
+                return controller.root?.dock != nil
+                    && views.contains { ($0 as? Pressable)?.accessibilityLabel() == "Cancel" }
+                    && views.contains { $0.accessibilityIdentifier() == RavineAccessibilityID.hostSidebarManage }
+            }
+            window.layoutIfNeeded()
+            KeyViewLoop.refresh(in: window)
+
+            let start = try #require(window.initialFirstResponder)
+            var loop: [NSView] = []
+            var cursor: NSView? = start
+            repeat {
+                guard let current = cursor else { break }
+                loop.append(current)
+                cursor = current.nextKeyView
+            } while cursor != nil && cursor !== start && loop.count < 200
+            #expect(cursor === start, "key view loop must close cleanly back to initialFirstResponder")
+
+            let root = try #require(controller.root)
+            let topBarIndex = try #require(loop.firstIndex { $0 === root.topBar.overview })
+            let confirmCancelIndex = try #require(loop.firstIndex { ($0 as? Pressable)?.accessibilityLabel() == "Cancel" })
+            let sidebarIndex = try #require(loop.firstIndex { $0.accessibilityIdentifier() == RavineAccessibilityID.hostSidebarManage })
+            let stageIndex = try #require(loop.firstIndex { $0 === stageField.input })
+            let dockIndex = try #require(loop.firstIndex { $0 === dockField.input })
+
+            #expect(topBarIndex < confirmCancelIndex)
+            #expect(confirmCancelIndex < sidebarIndex)
+            #expect(sidebarIndex < stageIndex)
+            #expect(stageIndex < dockIndex)
+        } catch {
+            windowToClose?.close()
+            await harness.cleanUp()
+            throw error
+        }
+        windowToClose?.close()
+        await harness.cleanUp()
+    }
+
+    @Test func keyViewLoopWiresButtonsEvenDuringLeftMouseDown() {
+        let root = Pane()
+        let first = OpticalButton("One")
+        let second = OpticalButton("Two")
+        root.pin(Stack.row([first, second]))
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        let previous = CurrentEvent.read
+        CurrentEvent.read = { Self.mouse(.leftMouseDown) }
+        defer { CurrentEvent.read = previous }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(first.nextKeyView === second)
+        #expect(second.nextKeyView === first)
     }
 }

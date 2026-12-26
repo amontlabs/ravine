@@ -4,108 +4,108 @@ import RavineClient
 
 enum WorkspaceMetrics {
     static let recordRefresh: Duration = .seconds(2)
+    static let maxSpanRows: UInt32 = 100_000
+    static let recordLimitText = "the newest 10,000 lines, up to 64 MiB, with older reports left out before facts"
 }
 
-/// Memoizes one shared `WorkspaceSpan` per `(computerId, scope, logVersions, checkpoints, receipt)` so `ComputerWorkspaceView`, `WorkspaceLensCountCache`, and the active lens share a single slice.
+/// Memoizes one shared `WorkspaceSpan` per `(computerId, host, scope, versions, receiptShown)` so
+/// `WorkspaceView`, `WorkspaceLensCountCache`, and the active lens share a single read from `PresenterBridge`.
 @MainActor
 final class WorkspaceSpanCache {
-    struct StateStamp: Equatable {
-        let isLoading: Bool
-        let hasValue: Bool
-        let errorMessage: String?
-        let unsupportedReason: String?
-    }
-
     struct Key: Equatable {
         let computerId: UInt64
+        let host: HostID
         let scope: ComputerScope
-        let epoch: UInt64
+        let history: String?
         let isConnected: Bool
-        let chainIds: [UInt64]
-        let recordVersions: [UInt64]
-        let grainVersion: UInt64
-        let unreadableCounts: [Int]
-        let checkpoints: [[CheckpointRow]]
-        let recordStamps: [StateStamp]
-        let checkpointStamps: [StateStamp]
-        let receiptStamp: StateStamp?
-        let receipt: ReceiptDetail?
+        let recordVersion: UInt64
+        let auxVersion: UInt64
+        let receiptShown: Bool
     }
 
     private let cache = LastValueCache<Key, WorkspaceSpan>()
 
-    static func stamp<T>(_ state: LoadState<T>?) -> StateStamp {
-        StateStamp(
-            isLoading: state?.isLoading == true,
-            hasValue: state?.value != nil,
-            errorMessage: state?.error?.readMessage,
-            unsupportedReason: state?.unsupportedReason)
-    }
-
-    static func makeKey(store: RavineStore, computerId: UInt64, scope: ComputerScope) -> Key {
-        let chain = scope.isLive
-            ? [computerId]
-            : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId])
-        let rKey: ReceiptKey? = if case .receipt(let s) = scope {
-            WorkspaceScoping.receiptKey(computer: computerId, span: s)
-        } else {
-            nil
-        }
+    static func makeKey(
+        bridge: PresenterBridge,
+        computerId: UInt64,
+        scope: ComputerScope,
+        on host: HostID? = nil,
+        receiptShown: Bool = true
+    ) -> Key {
+        let target = host ?? bridge.shownHost ?? .local
+        let history = (target == bridge.shownHost ? bridge.projection?.history : nil) ?? bridge.host(target)?.history
         return Key(
             computerId: computerId,
+            host: target,
             scope: scope,
-            epoch: store.epoch,
-            isConnected: store.connectionState.isLive,
-            chainIds: chain,
-            recordVersions: chain.map { store.recordVersion(of: $0) },
-            grainVersion: store.feed(computerId).grainVersion,
-            unreadableCounts: chain.map { store.recordsByComputer[$0]?.value?.unreadable.count ?? 0 },
-            checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
-            recordStamps: chain.map { stamp(store.recordsByComputer[$0]) },
-            checkpointStamps: chain.map { stamp(store.checkpointsByComputer[$0]) },
-            receiptStamp: rKey.map { stamp(store.receiptDetailCache[$0]) },
-            receipt: rKey.flatMap { store.receiptDetailCache[$0]?.value })
+            history: history,
+            isConnected: bridge.connectionState(on: target).isLive,
+            recordVersion: bridge.recordVersion,
+            auxVersion: bridge.auxVersion,
+            receiptShown: receiptShown)
     }
 
-    func resolve(store: RavineStore, computerId: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
-        cache.value(for: Self.makeKey(store: store, computerId: computerId, scope: scope)) {
-            WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: receiptShown)
+    func resolve(
+        bridge: PresenterBridge,
+        computerId: UInt64,
+        scope: ComputerScope,
+        on host: HostID? = nil,
+        receiptShown: Bool = true
+    ) -> WorkspaceSpan {
+        cache.value(for: Self.makeKey(bridge: bridge, computerId: computerId, scope: scope, on: host, receiptShown: receiptShown)) {
+            WorkspaceScoping.span(bridge: bridge, computer: computerId, scope: scope, on: host, receiptShown: receiptShown)
         }
     }
 }
 
-/// The counts of the lenses not on screen, read from the lines of the span in one pass and kept until those lines, or the diff counted, may have changed. Reading a record again without finding a new line, as the live poll does every two seconds, keeps them.
+/// The counts of the lenses not on screen, read from the lines of the span in one pass and kept until
+/// those lines, or the diff counted, may have changed.
 @MainActor
 final class WorkspaceLensCountCache {
     private struct Key: Equatable {
+        let computerId: UInt64
+        let host: HostID
         let window: WorkspaceWindow
-        let recordVersions: [UInt64]
+        let recordVersion: UInt64
+        let auxVersion: UInt64
         let unreadableCount: Int
         let includeReports: Bool
         let diffRowCount: Int?
-        /// The checkpoints Diff compares live, and the versions of the records their span is read from,
-        /// while their diff is not read.
         let compared: ReceiptSpan?
-        let comparedVersions: [UInt64]
     }
 
     private var cachedKey: Key?
     private var cachedCounts = LensCounts()
 
-    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan, includeReports: Bool = false) -> LensCounts {
-        let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
+    func counts(
+        bridge: PresenterBridge,
+        computerId: UInt64,
+        scope: ComputerScope,
+        span: WorkspaceSpan,
+        on host: HostID? = nil,
+        includeReports: Bool = false
+    ) -> LensCounts {
+        let target = host ?? bridge.shownHost ?? .local
+        let pair = ReceiptWay(bridge: bridge, computer: computerId, segments: span.segments, on: target).compared(scope)
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
-        let diffRowCount = pair == nil && scope.isLive
-            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.rows.count }
+        let diffRowCount: Int? = if pair == nil && scope.isLive {
+            0
+        } else if let pair {
+            (try? bridge.diff(DiffKey(computer: computerId, from: pair.from, to: pair.to), on: target).value?.rows.count)
+        } else {
+            nil
+        }
         let compared = scope.isLive && diffRowCount == nil ? pair.map { ReceiptSpan(from: $0.from, to: $0.to) } : nil
         let key = Key(
+            computerId: computerId,
+            host: target,
             window: span.window,
-            recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
+            recordVersion: bridge.recordVersion,
+            auxVersion: bridge.auxVersion,
             unreadableCount: span.unreadable.count,
             includeReports: includeReports,
             diffRowCount: diffRowCount,
-            compared: compared,
-            comparedVersions: compared == nil ? [] : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId]).map(store.recordVersion))
+            compared: compared)
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
@@ -114,19 +114,14 @@ final class WorkspaceLensCountCache {
         for line in lines {
             if includeReports || line.is != .report { visibleRecordCount += 1 }
             guard line.is == .fact else { continue }
-            switch line.kind {
-            case .hostReached:
-                if let host = line.reachedHost {
-                    hosts.insert(host)
-                }
-            default:
-                break
+            if line.kind == .hostReached, let reached = line.reachedHost {
+                hosts.insert(reached)
             }
         }
         let next = LensCounts(
             record: visibleRecordCount + span.unreadable.count,
             diff: diffRowCount ?? Self.filesChanged(in: compared.map {
-                WorkspaceScoping.span(store: store, computer: computerId, scope: .receipt($0), receiptShown: false)
+                WorkspaceScoping.span(bridge: bridge, computer: computerId, scope: .receipt($0), on: target, receiptShown: false)
             } ?? span),
             network: hosts.count,
             traffic: TrafficConversation.callCount(lines))
@@ -145,20 +140,38 @@ final class WorkspaceLensCountCache {
     }
 }
 
-/// What a one-shot read is keyed on: the thing read, the connection it is read on, and the person's
-/// asking to try again.
+/// What a one-shot read or view reload is keyed on: the thing read, the host & history it is read on,
+/// connectivity, and the person's asking to try again.
 struct WorkspaceReload<ID: Hashable>: Hashable {
     let id: ID
-    let epoch: UInt64
+    let host: HostID
+    let history: String?
     let isLive: Bool
     let triesAgain: UInt64
 
     @MainActor
-    init(id: ID, store: RavineStore) {
+    init(id: ID, bridge: PresenterBridge, window: WindowState, on host: HostID? = nil) {
+        let target = host ?? window.host
         self.id = id
-        triesAgain = store.triesAgain
-        epoch = store.epoch
-        isLive = store.connectionState.isLive
+        self.host = target
+        history = (target == bridge.shownHost ? bridge.projection?.history : nil) ?? bridge.host(target)?.history
+        isLive = bridge.connectionState(on: target).isLive
+        triesAgain = window.triesAgain
+    }
+
+    @MainActor
+    init(id: ID, bridge: PresenterBridge, triesAgain: UInt64 = 0, on host: HostID? = nil) {
+        let target = host ?? bridge.shownHost ?? .local
+        self.id = id
+        self.host = target
+        history = (target == bridge.shownHost ? bridge.projection?.history : nil) ?? bridge.host(target)?.history
+        isLive = bridge.connectionState(on: target).isLive
+        self.triesAgain = triesAgain
+    }
+
+    @MainActor
+    init(id: ID, model: ShellModel) {
+        self.init(id: id, bridge: model.bridge, window: model.window, on: model.host)
     }
 }
 
@@ -173,10 +186,11 @@ struct WorkspaceWindow: Hashable, Sendable {
     let toNs: Int64?
     /// False while the bounds of the receipt are not read yet: nothing is shown as in the receipt until they are.
     let isResolved: Bool
-    /// For a receipt that starts on a computer this one was forked from: the lines of each computer on the way, oldest first, which come before this computer's own.
-    var ancestors: [ReceiptCut.Segment] = []
-    /// This computer's own lines of a receipt cut from its record.
-    var own: ReceiptCut.Segment?
+    /// For a receipt that starts on a computer this one was forked from: the segments of each computer
+    /// on the way, oldest first, which come before this computer's own.
+    var ancestors: [PresenterReceiptSegment] = []
+    /// This computer's own segment of a receipt cut by the presenter.
+    var own: PresenterReceiptSegment?
 
     static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
     static let unresolved = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: false)
@@ -185,11 +199,11 @@ struct WorkspaceWindow: Hashable, Sendable {
         WorkspaceWindow(afterSeq: after, throughSeq: through, bySeq: true, fromNs: nil, toNs: nil, isResolved: true)
     }
 
-    /// The window of a receipt cut from the records held: this computer's segment, and those of the computers above it.
-    static func cut(_ cut: ReceiptCut) -> WorkspaceWindow? {
-        guard let own = cut.segments.last else { return nil }
-        var window = seq(after: own.afterSeq, through: own.throughSeq)
-        window.ancestors = Array(cut.segments.dropLast())
+    /// The window of a receipt cut by the presenter: this computer's segment, and those of the computers above it.
+    static func cut(_ segments: [PresenterReceiptSegment]) -> WorkspaceWindow? {
+        guard let own = segments.last else { return nil }
+        var window = seq(after: own.afterSeq, through: own.through)
+        window.ancestors = Array(segments.dropLast())
         window.own = own
         return window
     }
@@ -222,15 +236,19 @@ struct WorkspaceWindow: Hashable, Sendable {
     }
 }
 
-/// Everything a lens needs to say what it shows of a span: the lines in it, whether the record is read, and whether Ravine knows it misses something there.
+/// Everything a lens needs to say what it shows of a span: the lines in it, whether the record is read,
+/// and whether Ravine knows it misses something there.
 struct WorkspaceSpan {
     let window: WorkspaceWindow
     /// This computer's record lines in the window, oldest first.
     let lines: [RecordLine]
-    /// Every line of the span, oldest first: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way, then this computer's.
+    /// Every line of the span, oldest first: for a receipt that starts on a computer this one was
+    /// forked from, the lines of each computer on the way, then this computer's.
     let receiptLines: [RecordLine]
-    let state: LoadState<RecordLog>?
-    /// Lines of the span are among those left out of the 10,000 the app holds.
+    let isRead: Bool
+    let recordError: RavineError?
+    let recordUnsupportedReason: String?
+    /// Lines of the span are among those left out of what the app holds.
     let isCut: Bool
     /// Gap lines in the window, and gaps of the receipt read.
     var gapCount: Int
@@ -238,26 +256,36 @@ struct WorkspaceSpan {
     var unreadable: [PresentedUnreadableLine] = []
     /// A computer this one was forked from whose lines the receipt holds, and whose record is not read.
     var notRead: UInt64?
-    /// How many facts the receipt read left out, when it left any out: the record shown may then lack what the receipt holds, so an empty list says nothing about what the record holds.
+    /// How many facts the receipt read left out, when it left any out: the record shown may then lack
+    /// what the receipt holds, so an empty list says nothing about what the record holds.
     let receiptLeftOut: Int?
     let isConnected: Bool
     /// The receipt shown, when the lens shows one.
     let receiptKey: ReceiptKey?
-    /// The computers whose checkpoints and records bound the receipt: this one, and those it was forked from that are still there.
+    /// The computers whose checkpoints and records bound the receipt.
     let boundsComputers: [UInt64]
     /// While the bounds are not known: why, once nothing that could find them is being read.
     let boundsProblem: String?
+    /// Disk browser state reported by `PresenterRecordPage.disk`.
+    var disk: PresenterRecordPage.Disk = .init()
+    /// Total lines on disk reported by `PresenterRecordPage.totalLines`.
+    var totalLines: UInt64 = 0
+    /// Total reports on disk reported by `PresenterRecordPage.totalReports`.
+    var totalReports: UInt64 = 0
+    /// Held entry count reported by `PresenterRecordPage.held`.
+    var heldCount: Int = 0
+    /// Receipt segments reported by `PresenterRecordPage.segments`, oldest first.
+    var segments: [PresenterReceiptSegment] = []
 
-    var isRead: Bool { state?.value != nil }
     /// There is nothing to show of it: the record is not read, or what bounds the receipt is not known.
     var isBlocked: Bool { !isRead || !window.isResolved }
     /// Why the record could not be read again: its lines are those of the last read that worked.
-    var staleError: RavineError? { isRead ? state?.error : nil }
-    var error: RavineError? { isRead ? nil : state?.error }
-    var unsupportedReason: String? { isRead ? nil : state?.unsupportedReason }
+    var staleError: RavineError? { isRead ? recordError : nil }
+    var error: RavineError? { isRead ? nil : recordError }
+    var unsupportedReason: String? { isRead ? nil : recordUnsupportedReason }
 }
 
-/// Reads what a scope covers from what the store holds.
+/// Reads what a scope covers from `PresenterBridge`.
 @MainActor
 enum WorkspaceScoping {
     static func receiptKey(computer: UInt64, span: ReceiptSpan) -> ReceiptKey {
@@ -266,138 +294,296 @@ enum WorkspaceScoping {
     }
 
     /// A computer's checkpoints, oldest first.
-    static func sortedCheckpoints(store: RavineStore, computer: UInt64) -> [CheckpointRow] {
-        (store.checkpointsByComputer[computer]?.value ?? []).sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
+    static func sortedCheckpoints(bridge: PresenterBridge, computer: UInt64, on host: HostID? = nil) -> [CheckpointRow] {
+        ((try? bridge.kept(.checkpoints(computer: computer), on: host).value) ?? [])
+            .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
     }
 
-    /// A checkpoint of any computer read, such as the base checkpoint of a fork.
-    static func checkpoint(_ id: UInt64, store: RavineStore) -> CheckpointRow? {
-        for state in store.checkpointsByComputer.values {
-            if let row = state.value?.first(where: { $0.id == id }) { return row }
+    /// A checkpoint of any computer in `computers` (or of the shown host's projection when omitted).
+    static func checkpoint(
+        _ id: UInt64,
+        bridge: PresenterBridge,
+        computers: [UInt64]? = nil,
+        on host: HostID? = nil
+    ) -> CheckpointRow? {
+        let search: [UInt64] = if let computers {
+            computers
+        } else {
+            (host == nil || host == bridge.shownHost ? bridge.projection?.computers.map(\.id) : nil)
+                ?? (host ?? bridge.shownHost).flatMap { bridge.host($0)?.computers?.map(\.id) }
+                ?? []
+        }
+        for computer in search {
+            if let row = (try? bridge.kept(.checkpoints(computer: computer), on: host).value)?.first(where: { $0.id == id }) {
+                return row
+            }
         }
         return nil
     }
 
-    /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the engine cuts it, across the computers it was forked from; else from the engine's own times for it; else from its checkpoints' times.
-    static func window(store: RavineStore, computer: UInt64, scope: ComputerScope) -> WorkspaceWindow {
-        guard case .receipt(let span) = scope else { return .live }
-        if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store), let window = WorkspaceWindow.cut(cut) {
-            return window
+    /// Decodes presenter rows (newest-first on wire) into oldest-first readable lines (excluding moment marks)
+    /// and unreadable lines.
+    static func decodeRows(
+        _ rows: [PresenterRecordRow],
+        defaultComputer: UInt64
+    ) -> (lines: [RecordLine], unreadable: [PresentedUnreadableLine]) {
+        var lines: [RecordLine] = []
+        var unreadable: [PresentedUnreadableLine] = []
+        lines.reserveCapacity(rows.count)
+        for row in rows.reversed() {
+            let scope = RecordScope.computer(row.computer ?? defaultComputer)
+            switch row.entry {
+            case .line(let line):
+                if !line.isMomentMark { lines.append(line) }
+            case .unreadable(let bad):
+                unreadable.append(PresentedUnreadableLine(bad, scope: scope))
+            }
         }
-        if let summary = store.receiptDetailCache[receiptKey(computer: computer, span: span)]?.value?.summary {
+        return (lines, unreadable)
+    }
+
+    /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
+    static func withoutMarks(_ lines: [RecordLine]) -> [RecordLine] {
+        lines.contains(where: \.isMomentMark) ? lines.filter { !$0.isMomentMark } : lines
+    }
+
+    /// The lines of `lines` (oldest first) in `window`, oldest first.
+    static func slice(_ lines: [RecordLine], window: WorkspaceWindow) -> [RecordLine] {
+        if window.isLive { return lines }
+        guard window.isResolved, !lines.isEmpty else { return [] }
+        return lines.filter(window.contains)
+    }
+
+    /// Reads the span of `computer` under `scope` directly from `PresenterBridge.recordRows`.
+    static func span(
+        bridge: PresenterBridge,
+        computer: UInt64,
+        scope: ComputerScope,
+        on host: HostID? = nil,
+        receiptShown: Bool = true
+    ) -> WorkspaceSpan {
+        let target = host ?? bridge.shownHost ?? .local
+        let isConnected = bridge.connectionState(on: target).isLive
+        let scopeWire: PresenterView.Scope? = if case .receipt(let s) = scope { PresenterView.Scope(s) } else { nil }
+
+        let pageResult: Result<PresenterRecordPage, RavineError>
+        do throws(RavineError) {
+            pageResult = .success(try bridge.recordRows(
+                PresenterRecordWindow(
+                    computer: computer,
+                    scope: scopeWire,
+                    filter: PresenterRecordFilter(),
+                    first: 0,
+                    count: WorkspaceMetrics.maxSpanRows),
+                on: target))
+        } catch {
+            pageResult = .failure(error)
+        }
+
+        let page: PresenterRecordPage?
+        let isRead: Bool
+        var recordError: RavineError?
+        var recordUnsupportedReason: String?
+
+        switch pageResult {
+        case .success(let p):
+            page = p
+            isRead = p.isRead
+            if let code = p.code {
+                if code == .notSupportedInMvp {
+                    recordUnsupportedReason = RavineErrorCode.notSupportedInMvp.userMessage
+                } else {
+                    recordError = .failed(code, message: code.engineName ?? "code \(code.rawCode)")
+                }
+            }
+        case .failure(let err):
+            page = nil
+            isRead = false
+            if err.code == .notSupportedInMvp {
+                recordUnsupportedReason = err.userMessage
+            } else if err.code == .unknownComputer {
+                // Record is not yet held by the presenter: check host computer summary for an explicit read failure.
+                if let rawCode = bridge.host(target)?.computers?.first(where: { $0.id == computer })?.recordCode, rawCode != 0 {
+                    let code = RavineErrorCode(rawCode: rawCode)
+                    if code == .notSupportedInMvp {
+                        recordUnsupportedReason = code.userMessage
+                    } else {
+                        recordError = .failed(code, message: code.engineName ?? "code \(rawCode)")
+                    }
+                }
+            } else if isConnected {
+                recordError = err
+            }
+        }
+
+        switch scope {
+        case .live:
+            let decoded: (lines: [RecordLine], unreadable: [PresentedUnreadableLine]) =
+                page.map { decodeRows($0.rows, defaultComputer: computer) } ?? (lines: [], unreadable: [])
+            let grainGapsCount = (try? bridge.grainGaps(computer: computer, on: target).gapTimes.count) ?? 0
+            let lineGapsCount = decoded.lines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+            let gaps = max(grainGapsCount, lineGapsCount)
+            let isCut = (page?.mayLackLines == true) || (page?.hasMore == true)
+            return WorkspaceSpan(
+                window: .live,
+                lines: decoded.lines,
+                receiptLines: decoded.lines,
+                isRead: isRead,
+                recordError: recordError,
+                recordUnsupportedReason: recordUnsupportedReason,
+                isCut: isCut,
+                gapCount: gaps,
+                unreadable: decoded.unreadable,
+                notRead: nil,
+                receiptLeftOut: nil,
+                isConnected: isConnected,
+                receiptKey: nil,
+                boundsComputers: [computer],
+                boundsProblem: nil,
+                disk: page?.disk ?? .init(),
+                totalLines: page?.totalLines ?? 0,
+                totalReports: page?.totalReports ?? 0,
+                heldCount: page?.held ?? decoded.lines.count + decoded.unreadable.count,
+                segments: [])
+
+        case .receipt(let receiptSpan):
+            let rKey = receiptKey(computer: computer, span: receiptSpan)
+            let projection: RavineProjection? = (target == bridge.shownHost) ? bridge.projection : nil
+            let ancestors = bridge.forkAncestors(of: computer, on: target)
+            let boundsComputers = [computer] + ancestors.filter { projection?.computer($0) != nil }
+            let receiptRead = try? bridge.kept(.receipt(computer: computer, from: receiptSpan.from, to: receiptSpan.to), on: target)
+
+            var window = WorkspaceWindow.unresolved
+            var ownLines: [RecordLine] = []
+            var receiptLines: [RecordLine] = []
+            var unreadable: [PresentedUnreadableLine] = []
+            var isCut = false
+            var notRead: UInt64?
+            var segments: [PresenterReceiptSegment] = []
+
+            if let page, page.receiptStatus == .cut, let cutWindow = WorkspaceWindow.cut(page.segments) {
+                window = cutWindow
+                segments = page.segments
+                let decoded = decodeRows(page.rows, defaultComputer: computer)
+                receiptLines = decoded.lines
+                ownLines = decoded.lines.filter { $0.computer == .computer(computer) }
+                unreadable = decoded.unreadable
+                isCut = page.segments.contains(where: \.isCut) || page.hasMore
+            } else {
+                if let page, page.receiptStatus == .needsRecord, let above = page.needsComputer, above != computer {
+                    notRead = above
+                }
+                window = timeWindowFallback(
+                    bridge: bridge,
+                    computer: computer,
+                    span: receiptSpan,
+                    receiptDetail: receiptRead?.value,
+                    computers: [computer] + ancestors,
+                    on: target)
+                if window.isResolved,
+                   let wholePage = try? bridge.recordRows(
+                       PresenterRecordWindow(
+                           computer: computer,
+                           scope: nil,
+                           filter: PresenterRecordFilter(),
+                           first: 0,
+                           count: WorkspaceMetrics.maxSpanRows),
+                       on: target)
+                {
+                    let decoded = decodeRows(wholePage.rows, defaultComputer: computer)
+                    let sliced = slice(decoded.lines, window: window)
+                    ownLines = sliced
+                    receiptLines = sliced
+                    isCut = wholePage.mayLackLines || wholePage.hasMore
+                }
+            }
+
+            var gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+            var leftOut: Int?
+            if let detail = receiptRead?.value {
+                let facts = WorkspaceReceiptFacts(ReceiptPresentation(detail: detail))
+                gaps = max(gaps, facts.gapCount)
+                leftOut = facts.leftOut
+            }
+
+            let problem: String? = window.isResolved ? nil : boundsProblem(
+                bridge: bridge,
+                receiptStatus: page?.receiptStatus,
+                receipt: receiptRead,
+                computers: boundsComputers,
+                isRead: isRead,
+                isConnected: isConnected,
+                receiptShown: receiptShown,
+                on: target)
+
+            return WorkspaceSpan(
+                window: window,
+                lines: ownLines,
+                receiptLines: receiptLines,
+                isRead: isRead,
+                recordError: recordError,
+                recordUnsupportedReason: recordUnsupportedReason,
+                isCut: isCut,
+                gapCount: gaps,
+                unreadable: unreadable,
+                notRead: notRead,
+                receiptLeftOut: leftOut,
+                isConnected: isConnected,
+                receiptKey: rKey,
+                boundsComputers: boundsComputers,
+                boundsProblem: problem,
+                disk: page?.disk ?? .init(),
+                totalLines: page?.totalLines ?? 0,
+                totalReports: page?.totalReports ?? 0,
+                heldCount: page?.held ?? receiptLines.count + unreadable.count,
+                segments: segments)
+        }
+    }
+
+    private static func timeWindowFallback(
+        bridge: PresenterBridge,
+        computer: UInt64,
+        span: ReceiptSpan,
+        receiptDetail: ReceiptDetail?,
+        computers: [UInt64],
+        on host: HostID
+    ) -> WorkspaceWindow {
+        if let summary = receiptDetail?.summary {
             return .time(from: summary.from == nil ? nil : summary.startedNs, to: summary.endedNs)
         }
-        guard let to = checkpoint(span.to, store: store) else { return .unresolved }
-        guard let fromId = span.from ?? ReceiptWay(store: store, computer: computer).start(of: span.to) else {
+        guard let to = checkpoint(span.to, bridge: bridge, computers: computers, on: host) else { return .unresolved }
+        guard let fromId = span.from ?? ReceiptWay(bridge: bridge, computer: computer, on: host).start(of: span.to) else {
             return .time(from: nil, to: to.createdAtNs)
         }
-        guard let from = checkpoint(fromId, store: store) else { return .unresolved }
+        guard let from = checkpoint(fromId, bridge: bridge, computers: computers, on: host) else { return .unresolved }
         return .time(from: from.createdAtNs, to: to.createdAtNs)
     }
 
-    /// Reads the records a receipt's cut needs and does not hold: those of the computers it was forked from, for a span that starts on one of them, dropped ones too, whose records the engine keeps.
-    static func loadRecordsOfCut(store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
-        var asked = Set<UInt64>()
-        while !Task.isCancelled, store.connectionState.isLive,
-              case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
-              asked.insert(c).inserted {
-            await store.loadRecords(computer: c)
+    private static func boundsProblem(
+        bridge: PresenterBridge,
+        receiptStatus: PresenterReceiptStatus?,
+        receipt: LoadState<ReceiptDetail>?,
+        computers: [UInt64],
+        isRead: Bool,
+        isConnected: Bool,
+        receiptShown: Bool,
+        on host: HostID
+    ) -> String? {
+        guard isConnected else { return bridge.connectionState(on: host).userMessage }
+        if let error = receipt?.error { return bridge.readText(error, on: host) }
+        if let reason = receipt?.unsupportedReason { return reason }
+        if receiptStatus == .notOnTheWay {
+            return "The bounds of this receipt are not known: the start checkpoint is not on the way to the end checkpoint."
         }
-    }
-
-    /// Reads a receipt, and after it the records its lines are in: what the receipt no longer waits for
-    /// is then among the lines held.
-    static func readReceipt(_ key: ReceiptKey, store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
-        await store.readReceiptUntilWhole(key) {
-            await loadRecordsOfCut(store: store, computer: computer, span: span)
-            await readRecordsOfCutOn(store: store, computer: computer, span: span)
-        }
-    }
-
-    /// Reads on the record of each computer whose lines the receipt holds.
-    static func readRecordsOfCutOn(store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
-        var computers = [computer]
-        if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store) {
-            for segment in cut.segments where !computers.contains(segment.computer) { computers.append(segment.computer) }
-        }
-        for c in computers {
-            guard !Task.isCancelled, store.connectionState.isLive else { return }
-            await store.loadRecords(computer: c)
-        }
-    }
-
-    /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`.
-    static func span(store: RavineStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
-        let state = store.recordsByComputer[computer]
-        let window = window(store: store, computer: computer, scope: scope)
-        let own = withoutMarks(slice(state?.value, window: window))
-        let receiptLines: [RecordLine]
-        if window.isLive {
-            receiptLines = own
-        } else if let segment = window.own, !window.ancestors.isEmpty {
-            receiptLines = withoutMarks(ReceiptCut.lines(of: window.ancestors + [segment]) { store.recordsByComputer[$0]?.value })
-        } else {
-            receiptLines = own
-        }
-        let feed = store.feed(computer)
-        var gaps: Int
-        if window.isLive, feed.grainVersion > 0 {
-            gaps = feed.grain.gapTimes.count
-        } else {
-            gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
-        }
-        var leftOut: Int?
-        if case .receipt(let span) = scope,
-           let presentation = store.receiptPresentation(receiptKey(computer: computer, span: span)) {
-            let facts = WorkspaceReceiptFacts(presentation)
-            // The receipt's gaps cover lines the app may not hold; the larger count stands.
-            gaps = max(gaps, facts.gapCount)
-            leftOut = facts.leftOut
-        }
-        let cut = isCut(
-            own: state?.value, window: window,
-            ancestors: window.ancestors.map { ($0, store.recordsByComputer[$0.computer]?.value) })
-        var key: ReceiptKey?
-        var boundsComputers = [computer]
-        var problem: String?
-        if case .receipt(let receiptSpan) = scope {
-            let receiptKey = receiptKey(computer: computer, span: receiptSpan)
-            key = receiptKey
-            boundsComputers += ReceiptCut.ancestors(of: computer, store: store).filter { store.projection?.computer($0) != nil }
-            if !window.isResolved {
-                problem = boundsProblem(
-                    store: store, key: receiptKey, computers: boundsComputers, record: state, receiptShown: receiptShown)
+        let reading = (receipt == nil && receiptShown)
+            || receipt?.isLoading == true
+            || !isRead
+            || computers.contains { id in
+                guard let cp = try? bridge.kept(.checkpoints(computer: id), on: host) else { return false }
+                return cp.isLoading && cp.value == nil && cp.error == nil && cp.unsupportedReason == nil
             }
-        }
-        var span = WorkspaceSpan(
-            window: window, lines: own, receiptLines: receiptLines, state: state, isCut: cut, gapCount: gaps,
-            receiptLeftOut: leftOut, isConnected: store.connectionState.isLive,
-            receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
-        span.unreadable = unreadable(store: store, computer: computer, window: window)
-        // Until it is read, the lines shown are this computer's alone.
-        if case .receipt(let receiptSpan) = scope, !window.bySeq,
-           case .needsRecord(let above) = ReceiptCut.of(span: receiptSpan, computer: computer, store: store), above != computer {
-            span.notRead = above
-        }
-        return span
-    }
-
-    /// The lines of the window the app cannot read, oldest first, those of the computers on the way first, as `lines` orders the lines read.
-    static func unreadable(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [PresentedUnreadableLine] {
-        guard window.isResolved else { return [] }
-        func held(_ c: UInt64) -> RecordLog? { store.recordsByComputer[c]?.value }
-        func shown(_ lines: [UnreadableRecordLine], _ c: UInt64) -> [PresentedUnreadableLine] {
-            lines.map { PresentedUnreadableLine($0, scope: .computer(c)) }
-        }
-        guard let own = held(computer) else { return [] }
-        if window.isLive { return shown(own.unreadable, computer) }
-        let above = window.ancestors.flatMap { segment in
-            shown(held(segment.computer)?.unreadable(after: segment.afterSeq, through: segment.throughSeq) ?? [], segment.computer)
-        }
-        let mine = window.bySeq
-            ? own.unreadable(after: window.afterSeq, through: window.throughSeq)
-            : own.unreadable(fromNs: window.fromNs, toNs: window.toNs)
-        return above + shown(mine, computer)
+        if reading { return nil }
+        return "The bounds of this receipt are not known: Ravine has not read the checkpoints it names."
     }
 
     /// Whether lines of the window may be among those left out, of this computer's record or of that of a computer on the way.
@@ -415,68 +601,24 @@ enum WorkspaceScoping {
         return false
     }
 
-    /// Why a receipt's bounds are not known, or nil while something that could give them is still being read: the receipt, the record, or the checkpoints of its computers.
-    private static func boundsProblem(
-        store: RavineStore, key: ReceiptKey, computers: [UInt64], record: LoadState<RecordLog>?, receiptShown: Bool
-    ) -> String? {
-        guard store.connectionState.isLive else { return store.connectionState.userMessage }
-        let receipt = store.receiptDetailCache[key]
-        if let error = receipt?.error { return store.readText(error) }
-        if let reason = receipt?.unsupportedReason { return reason }
-        // Not asked yet counts as being read only when the strip is there to ask for it. Only a
-        // first read counts: one read again after an answer or a failure is the live poll, every
-        // two seconds, and counting it would make the alert come and go.
-        let reading = (receipt == nil && receiptShown) || receipt?.isLoading == true
-            || record.map(Self.isFirstRead) == true
-            || computers.contains { store.checkpointsByComputer[$0].map(Self.isFirstRead) == true }
-            || computers.contains { store.recordsByComputer[$0].map(Self.isFirstRead) == true }
-        if reading { return nil }
-        return "The bounds of this receipt are not known: Ravine has not read the checkpoints it names."
-    }
-
-    private static func isFirstRead<Value>(_ state: LoadState<Value>) -> Bool {
-        state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
-    }
-
-    /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
-    static func withoutMarks(_ lines: [RecordLine]) -> [RecordLine] {
-        lines.contains(where: \.isMomentMark) ? lines.filter { !$0.isMomentMark } : lines
-    }
-
-    /// The lines of `log` in `window`, oldest first. Lines are held in `seq` order, so bounds by `seq` are searched for; the clock can go back between two lines, so bounds by time are checked line by line.
-    static func slice(_ log: RecordLog?, window: WorkspaceWindow) -> [RecordLine] {
-        guard let log else { return [] }
-        let lines = log.lines
-        if window.isLive { return lines }
-        guard window.isResolved, !lines.isEmpty else { return [] }
-        if let own = window.own { return Array(log.lines(in: own)) }
-        if window.bySeq {
-            let lo = window.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
-            let hi = window.throughSeq.map { upperBoundSeq(lines, after: $0) } ?? lines.count
-            return lo < hi ? Array(lines[lo..<hi]) : []
-        }
-        return lines.filter(window.contains)
-    }
-
-    private static func upperBoundSeq(_ lines: [RecordLine], after target: UInt64) -> Int {
-        var lo = 0
-        var hi = lines.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if lines[mid].seq <= target { lo = mid + 1 } else { hi = mid }
-        }
-        return lo
-    }
-
-    /// The versions of the records the lines of `window` are read from, in the order of those lines: they change whenever those lines may, and reading them costs nothing per line.
-    static func recordVersions(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [UInt64] {
-        let own = store.recordVersion(of: computer)
+    /// The versions of the records the lines of `window` are read from, in the order of those lines.
+    static func recordVersions(
+        bridge: PresenterBridge,
+        computer: UInt64,
+        window: WorkspaceWindow,
+        on host: HostID? = nil
+    ) -> [UInt64] {
+        let own = (try? bridge.feedMeta(computer: computer, on: host).logVersion) ?? bridge.recordVersion
         if window.isLive { return [own] }
-        return window.ancestors.map { store.recordVersion(of: $0.computer) } + [own]
+        return window.ancestors.map {
+            (try? bridge.feedMeta(computer: $0.computer, on: host).logVersion) ?? bridge.recordVersion
+        } + [own]
     }
 }
 
-/// What a lens shows next to a span total when lines may be missing: `gap` only when Ravine recorded a gap, and `partial` when lines are missing for another reason (older lines past the app's limit, unreadable lines, or receipt facts left out).
+/// What a lens shows next to a span total when lines may be missing: `gap` only when Ravine recorded a gap,
+/// and `partial` when lines are missing for another reason (older lines past the app's limit, unreadable
+/// lines, or receipt facts left out).
 enum SpanWholenessBadge: Equatable, Sendable {
     case gap
     case partial

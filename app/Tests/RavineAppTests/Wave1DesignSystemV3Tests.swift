@@ -1,11 +1,11 @@
 import AppKit
 import CoreGraphics
 import CoreText
-import RavineClient
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+@testable import RavineClient
 
 // The design system of Optical Hardware v3: the bundled typefaces, the palette read from
 // `design/tokens.json`, rails that tile across 28pt rows and say a failed verification without
@@ -555,7 +555,7 @@ struct Wave1IntegrationTests {
             )
         }
         let slots = try h.bridge.receiptAperture(computer: 1, scope: PresenterView.Scope(from: nil, to: 2))
-        let computer = try RavineJSON.decode(
+        let computer = try RavineJSON.decoder().decode(
             ComputerRow.self,
             from: PresenterTestWire.computerRow(id: 1, name: "worker", state: .running, networkMode: .limited, lastCheckpoint: 2).json())
         let model = ApertureModel(computer: computer, receipt: slots, spanText: "#2")

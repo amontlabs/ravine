@@ -23,21 +23,28 @@ struct MenuBarWaiting: Equatable {
 
     @MainActor
     init(fleet: FleetStore) {
+        let bridge = fleet.bridge
+        let localLinksAvailable = bridge.shownHost == .local
         var count = 0
         var places: [Place] = []
         for host in fleet.hosts where fleet.reachability(of: host).isLive {
-            guard let store = fleet.store(for: host), let links = store.projection?.links.count else { continue }
-            let held = store.heldRequests.values.reduce(0, +)
+            guard let hostState = bridge.host(host), hostState.history != nil else { continue }
+            let summary = hostState.summary
+            let links = (host == .local && localLinksAvailable)
+                ? (bridge.projection?.links.count ?? summary.totalWaitingLinks)
+                : summary.totalWaitingLinks
+            let held = bridge.heldRequests(on: host).values.reduce(0, +)
             count += held + links
-            let words = WaitingWords.of(held: held, links: host.isRemote ? links : 0)
+            let listedIndividually = host == .local && localLinksAvailable
+            let words = WaitingWords.of(held: held, links: listedIndividually ? 0 : links)
             if !words.isEmpty { places.append(Place(host: host, text: "\(host.displayName): \(words)")) }
         }
         self.count = count
         self.places = places
         // The last state read stays shown when the engine goes: nothing in it can be answered.
         let answered = fleet.reachability(of: .local).isLive
-        links = answered ? fleet.local.projection?.links ?? [] : []
-        held = answered ? fleet.local.heldRequests : [:]
+        links = answered && localLinksAvailable ? (bridge.projection?.links ?? []) : []
+        held = answered ? bridge.heldRequests(on: .local) : [:]
     }
 
     /// Beside the mark; nil while nothing waits.

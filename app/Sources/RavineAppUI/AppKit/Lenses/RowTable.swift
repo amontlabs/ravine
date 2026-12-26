@@ -200,12 +200,14 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
     func scrollToNewest(animated: Bool = false) {
         newAbove = 0
         let origin = NSPoint(x: contentView.bounds.minX, y: -contentInsets.top)
-        guard animated else { return scroll(toY: origin.y) }
-        NSAnimationContext.runAnimationGroup { animation in
+        guard animated, window?.isVisible == true, NSApp.isActive else { return scroll(toY: origin.y) }
+        NSAnimationContext.runAnimationGroup({ animation in
             animation.duration = DesignTokens.Motion.selectSeconds
             animation.allowsImplicitAnimation = true
             contentView.animator().setBoundsOrigin(origin)
-        }
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated { self?.scroll(toY: origin.y) }
+        })
     }
 
     private func apply(_ next: any RowPage) {

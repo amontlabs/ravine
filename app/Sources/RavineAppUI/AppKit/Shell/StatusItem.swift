@@ -29,7 +29,7 @@ final class StatusItem: NSObject {
             },
             // The item lives as long as the app: the preview windows follow every server from here.
             followValue {
-                model.fleet.hosts.map { PreviewKeep(host: $0, projection: model.fleet.store(for: $0)?.projection) }
+                model.fleet.hosts.map { PreviewKeep(host: $0, bridge: model.bridge) }
             } _: { _, _ in PreviewWindows.shared.sync(fleet: model.fleet) },
         ]
     }
@@ -56,6 +56,7 @@ final class DeckPanel: NSPanel {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         level = .popUpMenu
         isReleasedWhenClosed = false
+        animationBehavior = .none
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -79,6 +80,7 @@ final class DeckPanel: NSPanel {
         top = button.minY - 4
         setFrame(NSRect(x: left, y: top - size.height, width: size.width, height: size.height), display: false)
         makeKeyAndOrderFront(nil)
+        KeyViewLoop.refresh(in: self)
         stopWatching()
         outside = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated { self?.close() }
@@ -97,8 +99,10 @@ final class DeckPanel: NSPanel {
     /// laid out yet.
     override func layoutIfNeeded() {
         super.layoutIfNeeded()
-        guard let height = contentView?.fittingSize.height, abs(height - frame.height) > 0.5 else { return }
-        setFrame(NSRect(x: frame.minX, y: top - height, width: frame.width, height: height), display: false)
+        if let height = contentView?.fittingSize.height, abs(height - frame.height) > 0.5 {
+            setFrame(NSRect(x: frame.minX, y: top - height, width: frame.width, height: height), display: false)
+        }
+        KeyViewLoop.refresh(in: self)
     }
 
     override func close() {
@@ -130,14 +134,13 @@ final class Deck: ModelPane {
         OpticalLabel("Waiting for you", .amberText, size: Plex.Size.small, weight: .semibold), OpticalScroll(links, cap: 300), places,
     ]), OpticalDivider()], spacing: 0)
     private let showWindow: @MainActor () -> Void
-    private var store: RavineStore { model.fleet.local }
 
     init(_ model: ShellModel, showWindow: @escaping @MainActor () -> Void, quit: @escaping @MainActor () -> Void) {
         self.showWindow = showWindow
         super.init(model, background: .e2)
         setGroup(RavineAccessibilityID.menuBarDeck, label: "Ravine")
         new.onPress = { [weak self] in self?.open { $0.shell.open(.newComputer) } }
-        reconnect.onPress = { model.fleet.local.reconnectNow() }
+        reconnect.onPress = { try? model.bridge.reconnect(.local) }
         let foot = Stack.bar(
             [OpticalButton("Overview", style: .subtle) { [weak self] in self?.showOverview(on: .local) }],
             [OpticalButton("Open Ravine", style: .subtle) { showWindow() }, OpticalButton("Quit Ravine", style: .subtle, onPress: quit)], spacing: 4)
@@ -166,10 +169,14 @@ final class Deck: ModelPane {
     }
 
     override func update() {
-        let state = store.connectionState, asked = MenuBarWaiting(fleet: model.fleet), all = store.fleetSummary.computers
-        let history = store.projection?.history
-        dot.show(.init(store.connectionMark), label: store.connectionMark.title)
-        title.text = store.connectionMark.title
+        let bridge = model.bridge, hostState = bridge.host(.local)
+        let state = bridge.connectionState(on: .local), asked = MenuBarWaiting(fleet: model.fleet)
+        let all = hostState?.summary.computers ?? []
+        let history = hostState?.history ?? (bridge.shownHost == .local ? bridge.projection?.history : nil)
+        let mark = bridge.connectionMark(on: .local)
+        let hasState = history != nil
+        dot.show(.init(mark), label: mark.title)
+        title.text = mark.title
         why.say(state.isLive ? nil : state.userMessage)
         reconnect.setShown(!state.isConnected)
 
@@ -184,10 +191,12 @@ final class Deck: ModelPane {
             DeckComputer.Shown(
                 computer: computer, held: asked.held[computer.id, default: 0], links: asked.links.count { $0.computer == computer.id }, history: history)
         }, make: { [model] _ in
-            DeckComputer(model) { [weak self] id in self?.open { $0.fleet.local.openComputer(id) } }
+            DeckComputer(model) { [weak self] id in
+                self?.open { m in m.fleet.open(FleetComputerRef(host: .local, computer: id)) }
+            }
         }, update: { $0.shown = $1 })
-        none.say(!all.isEmpty ? nil : store.projection == nil ? "Ravine is waiting for the engine." : "No computers yet.")
-        new.setShown(all.isEmpty && store.projection != nil)
+        none.say(!all.isEmpty ? nil : !hasState ? "Ravine is waiting for the engine." : "No computers yet.")
+        new.setShown(all.isEmpty && hasState)
         more.setShown(all.count > Self.fewComputers)
         more.show("\(all.count - Self.fewComputers) more in Overview") { [weak self] in self?.showOverview(on: .local) }
     }
@@ -203,13 +212,21 @@ final class Deck: ModelPane {
     private func showOverview(on host: HostID) {
         model.shell.close()
         model.fleet.select(host: host)
-        model.fleet.store(for: host)?.showOverview()
+        let win = model.fleet.window(for: host)
+        win.showOverview()
+        try? win.syncView(to: model.bridge, host: host)
         showWindow()
     }
 
     /// The window reads the records of the server it shows, and only while it is on screen: what the
     /// deck says of this Mac's computers is read, and ages, from here.
-    override func follow() -> [Task<Void, Never>] { followRecords { [fleet = model.fleet] in fleet.local } isShown: { true } }
+    override func follow() -> [Task<Void, Never>] {
+        followRecords(
+            bridge: { [model] in model.bridge },
+            window: { [fleet = model.fleet] in fleet.window(for: .local) },
+            host: { .local },
+            isShown: { true })
+    }
 }
 
 /// A row that leads to Overview.
@@ -240,7 +257,7 @@ private final class DeckLink: ModelPane {
         super.init(model)
         let plain = LinkHost.plain(of: link.url), query = LinkHost.querySummary(of: link.url), small = Plex.Size.small - 1
         let head: [NSView?] = [
-            OpticalBadge(model.fleet.local.computerName(link.computer) ?? "Computer \(link.computer)"),
+            OpticalBadge(model.bridge.computerName(link.computer, on: .local) ?? "Computer \(link.computer)"),
             plain.map { OpticalLabel($0, face: .mono, size: small, weight: .medium, cut: .byTruncatingMiddle) }
                 ?? OpticalBadge(DesignCopy.EpistemicBadge.noPlainHost, .attention),
             query.map { OpticalLabel("\($0.byteLength) B", .ink3, face: .mono, size: Plex.Size.micro - 1).holding() },
@@ -258,10 +275,12 @@ private final class DeckLink: ModelPane {
     }
 
     override func update() {
-        let store = model.fleet.local, history = store.projection?.history, answer = LinkAnswer(store: store, link: link.id)
-        deny.onPress = { [link] in store.submit(.denyLink(link: link.id), history: history) }
-        open.onPress = { [link] in store.submit(.approveLink(link: link.id), history: history) }
-        for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: store.connectionState.isLive) }
+        let bridge = model.bridge
+        let history = bridge.host(.local)?.history ?? (bridge.shownHost == .local ? bridge.projection?.history : nil)
+        let answer = LinkAnswer(bridge: bridge, link: link.id, on: .local)
+        deny.onPress = { [link] in _ = try? bridge.act(.denyLink(link: link.id), on: .local, history: history) }
+        open.onPress = { [link] in _ = try? bridge.act(.approveLink(link: link.id), on: .local, history: history) }
+        for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: bridge.connectionState(on: .local).isLive) }
         problem.say(answer.problem)
     }
 }
@@ -279,7 +298,7 @@ private final class DeckComputer: ModelPane {
         didSet {
             guard shown != oldValue else { return }
             // A question the computer can no longer take is not asked again once it can.
-            if let asked = confirming, !asked.holds(in: model.fleet.local) { confirming = nil }
+            if let asked = confirming, !asked.holds(in: model.bridge, on: .local) { confirming = nil }
             needsUpdateConstraints = true
         }
     }
@@ -309,15 +328,18 @@ private final class DeckComputer: ModelPane {
 
     override func update() {
         guard let shown else { return }
-        let store = model.fleet.local, computer = shown.computer, asked = confirming.flatMap { $0.holds(in: store) ? $0 : nil }
-        let isBusy = store.computerIsHeld(computer.id), acts = !isBusy && asked == nil && store.connectionState.isLive
-        aperture.apply(ShellAperture.model(computer, waiting: shown.held + shown.links, in: store))
+        let bridge = model.bridge, computer = shown.computer
+        let asked = confirming.flatMap { $0.holds(in: bridge, on: .local) ? $0 : nil }
+        let isLocalShown = bridge.shownHost == .local
+        let isBusy = isLocalShown ? bridge.computerIsHeld(computer.id) : computer.state.isTransitional
+        let acts = !isBusy && asked == nil && bridge.connectionState(on: .local).isLive
+        aperture.apply(ShellAperture.model(computer, waiting: shown.held + shown.links, in: bridge, on: .local))
         name.text = computer.name
         alerts.sync(OverviewLaneAlerts(summary: computer, held: shown.held, links: shown.links).alerts.map { alert in
             Alert(id: alert.text, tone: alert.tone)
         }, make: { OpticalBadge($0.id, $0.tone) }, update: { $0.tone = $1.tone })
         busy.isHidden = !isBusy
-        busy.toolTip = store.projection?.computer(computer.id).map(store.computerBusyTitle)
+        busy.toolTip = isLocalShown ? bridge.projection?.computer(computer.id).map(bridge.computerBusyTitle) : computer.stateWord
         for (button, action, symbol) in [(run, computer.runs, computer.state == .running ? "pause" : "play"), (stop, computer.stops, "stop")] {
             button.setShown(acts && action != nil)
             guard let action else { continue }
@@ -332,17 +354,20 @@ private final class DeckComputer: ModelPane {
             confirm.title = asked.kind.title
             confirm.onPress = { [weak self] in
                 self?.confirming = nil
-                if asked.holds(in: store) { asked.send(in: store) }
+                if asked.holds(in: bridge, on: .local) { asked.send(in: bridge, on: .local) }
             }
         }
         // The window, which shows these too, may be closed.
-        let problem = store.lastProblem(.computer(computer.id))
+        let problem = isLocalShown ? bridge.lastProblem(.computer(computer.id), on: .local) : nil
         says.say(asked?.kind.consequence ?? problem ?? (computer.pauseCause == nil ? nil : computer.stateWord))
         says.paint = asked == nil && problem == nil ? .ink2 : .carmine
     }
 
     private func act(_ action: UserAction, on computer: UInt64, _ history: String?) {
-        guard action.kind.isDestructive else { return _ = model.fleet.local.submit(action, history: history) }
+        guard action.kind.isDestructive else {
+            _ = try? model.bridge.act(action, on: .local, history: history)
+            return
+        }
         confirming = DestructiveConfirmation(kind: action.kind, computer: computer, history: history)
     }
 }

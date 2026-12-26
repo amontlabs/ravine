@@ -5,10 +5,12 @@ import RavineClient
 
 /// The record of a computer, line by line, with runs of like lines folded and a heading where the day or the
 /// computer changes. `RecorderModel` works its rows out off the main actor. Older lines and matches come
-/// from disk as they are asked for.
+/// from the presenter as they are asked for.
 @MainActor @Observable
 final class RecordLens: WorkspaceLens {
-    let disk = RecordDiskBrowser()
+    static let olderPageSize: UInt32 = 500
+
+    private(set) var disk = PresenterRecordPage.Disk()
     private(set) var model = RecorderModel.empty
     /// The runs opened, by the name each had when it was.
     private var unfolded: Set<String> = []
@@ -17,37 +19,53 @@ final class RecordLens: WorkspaceLens {
 
     @ObservationIgnored private var building: (key: RecorderKey, task: Task<Void, Never>)?
     @ObservationIgnored private var span: (window: WorkspaceWindow, history: String?)?
-    @ObservationIgnored private var synced: DiskAsk?
+    @ObservationIgnored private var diskHeld = 0
+    @ObservationIgnored private var autoLoadedReceipt: ReceiptAutoLoadKey?
     @ObservationIgnored private var merged = LastValueCache<MergeKey, Held>()
     @ObservationIgnored private var unreadable = ListPages<UnreadableKey>()
     @ObservationIgnored private var damages: (value: RecordDamage, generation: Int)?
     @ObservationIgnored private(set) var isCurrentKey = false
 
-    /// The lines of the span and those read from disk beside them, oldest first.
+    /// The lines of the span and any older lines returned by the presenter beside them, oldest first.
     private struct Held {
         let lines: [RecordLine]
         let unreadable: [PresentedUnreadableLine]
     }
     private struct MergeKey: Equatable {
-        let window: WorkspaceWindow, versions: [UInt64], count: Int, unreadable: Int, extra: UInt64
+        let window: WorkspaceWindow
+        let recordVersion: UInt64
+        let spanCount: Int
+        let spanUnreadable: Int
+        let filter: PresenterRecordFilter
+        let pageCount: Int
+        let pageHeld: Int
     }
     private struct UnreadableKey: Equatable {
         let lines: [PresentedUnreadableLine], damage: RecordDamage
     }
-    private struct DiskAsk: Equatable {
-        let context: RecordDiskBrowser.Context, isMissing: Bool, before: UInt64?, isLive: Bool
+    private struct ReceiptAutoLoadKey: Equatable {
+        let scope: ComputerScope
+        let history: String?
+        let held: Int
     }
 
-    init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) { super.init(.record, store, computer, filter) }
+    init(
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        _ filter: LensFilter,
+        host: HostID? = nil
+    ) {
+        super.init(.record, bridge, windowState, computer, filter, host: host)
+    }
 
     isolated deinit { cancel() }
 
-    /// Ends what is being worked out or read. What the next `read()` needs is asked for again.
+    /// Ends what is being worked out. What the next `read()` needs is asked for again.
     func cancel() {
         building?.task.cancel()
         building = nil
-        disk.cancel()
-        synced = nil
+        autoLoadedReceipt = nil
     }
 
     override var nothingPicked: String { "No line selected" }
@@ -65,6 +83,7 @@ final class RecordLens: WorkspaceLens {
         super.forget()
         asked = nil
         unfolded = []
+        autoLoadedReceipt = nil
     }
 
     // MARK: Reading
@@ -75,14 +94,50 @@ final class RecordLens: WorkspaceLens {
             span = (scene.span.window, scene.history)
             if !unfolded.isEmpty { unfolded = [] }
         }
-        let missing = missing(in: scene.span)
-        readDisk(scene, missing)
-        let held = held(scene), log = scene.span.state?.value
+        let scopeWire: PresenterView.Scope? = if case .receipt(let s) = scene.scope { PresenterView.Scope(s) } else { nil }
+        let recordFilter = filter.presenterFilter
+        let page = try? bridge.recordRows(
+            PresenterRecordWindow(
+                computer: computer,
+                scope: scopeWire,
+                filter: recordFilter,
+                first: 0,
+                count: WorkspaceMetrics.maxSpanRows),
+            on: host)
+
+        let nextDisk = page?.disk ?? scene.span.disk
+        if disk != nextDisk { disk = nextDisk }
+        diskHeld = page?.held ?? scene.span.heldCount
+
+        // The older lines of a receipt come by themselves, also after the connection or the view was away.
+        if scene.scope.isLive || !scene.span.isConnected {
+            autoLoadedReceipt = nil
+        } else if filter.search.isEmpty, scene.span.window.isResolved,
+                  disk.hasOlder, !disk.isReading, !disk.reachedStart, !disk.isUnavailable
+        {
+            let autoKey = ReceiptAutoLoadKey(scope: scene.scope, history: scene.history, held: diskHeld)
+            if autoLoadedReceipt != autoKey {
+                autoLoadedReceipt = autoKey
+                reachOlder()
+            }
+        }
+
+        let held = held(scene, page: page, filter: recordFilter)
         let key = RecorderKey(
-            count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq, shown: held.lines.count,
-            versions: WorkspaceScoping.recordVersions(store: store, computer: computer, window: scene.span.window),
-            extraVersion: disk.extraVersion, history: scene.history, window: scene.span.window, pill: .all, search: filter.search,
-            allowedKinds: kinds, unfoldedKeys: unfolded, segments: segments(scene), host: scene.host)
+            count: held.lines.count,
+            firstSeq: held.lines.first?.seq,
+            lastSeq: held.lines.last?.seq,
+            shown: held.lines.count,
+            versions: WorkspaceScoping.recordVersions(bridge: bridge, computer: computer, window: scene.span.window, on: host),
+            extraVersion: bridge.recordVersion,
+            history: scene.history,
+            window: scene.span.window,
+            pill: .all,
+            search: filter.search,
+            allowedKinds: kinds,
+            unfoldedKeys: unfolded,
+            segments: segments(scene),
+            host: scene.host)
         build(key, held.lines)
         isCurrentKey = model.key == key
 
@@ -91,7 +146,7 @@ final class RecordLens: WorkspaceLens {
             ? unreadable.page(for: UnreadableKey(lines: held.unreadable, damage: scene.damage)) { Self.rows(held.unreadable, scene.damage) }
             : RecordPage(model, scene.damage, damages?.generation ?? 0)
         count = model.key == nil ? nil : model.rows.count + held.unreadable.count
-        remarks = said(scene, held, isMissing: missing.isMissing)
+        remarks = said(scene, held)
         blank = blank(scene)
         // What is changed while it is read is not noticed as a change: it is read again at once.
         if isCurrentKey, let asked, settle(asked, scene, held) { read() }
@@ -107,7 +162,17 @@ final class RecordLens: WorkspaceLens {
         guard key != building?.key else { return }
         building?.task.cancel()
         let isTyped = key.search != model.key?.search && !key.search.isEmpty
-        let records = ([computer] + key.window.ancestors.map(\.computer)).compactMap { store.recordsByComputer[$0]?.value?.lines }
+        let records: [[RecordLine]] = if key.window.isLive {
+            [lines]
+        } else {
+            ([computer] + key.window.ancestors.map(\.computer)).compactMap { cid in
+                guard let whole = try? bridge.recordRows(
+                    PresenterRecordWindow(computer: cid, first: 0, count: WorkspaceMetrics.maxSpanRows),
+                    on: host)
+                else { return nil }
+                return WorkspaceScoping.decodeRows(whole.rows, defaultComputer: cid).lines
+            }
+        }
         building = (key, Task { [weak self] in
             if isTyped { try? await Task.sleep(for: .milliseconds(120)) }
             guard let before = self?.model, !Task.isCancelled,
@@ -120,93 +185,103 @@ final class RecordLens: WorkspaceLens {
         })
     }
 
-    private func held(_ scene: WorkspaceScene) -> Held {
+    private func held(_ scene: WorkspaceScene, page: PresenterRecordPage?, filter: PresenterRecordFilter) -> Held {
         let span = scene.span
+        let usePage = page != nil && (scene.scope.isLive || page?.receiptStatus == .cut)
         let key = MergeKey(
-            window: span.window, versions: WorkspaceScoping.recordVersions(store: store, computer: computer, window: span.window),
-            count: span.receiptLines.count, unreadable: span.unreadable.count, extra: disk.extraVersion)
+            window: span.window,
+            recordVersion: bridge.recordVersion,
+            spanCount: span.receiptLines.count,
+            spanUnreadable: span.unreadable.count,
+            filter: filter,
+            pageCount: usePage ? (page?.rows.count ?? 0) : 0,
+            pageHeld: usePage ? (page?.held ?? 0) : 0)
         return merged.value(for: key) {
-            guard !disk.extraLines.isEmpty || !disk.extraUnreadable.isEmpty else {
+            guard usePage, let page, !page.rows.isEmpty else {
                 return Held(lines: span.receiptLines, unreadable: span.unreadable)
             }
+            let decoded = WorkspaceScoping.decodeRows(page.rows, defaultComputer: computer)
             return Held(
-                lines: RecordDiskBrowser.merge(base: span.receiptLines, extra: disk.extraLines),
-                unreadable: RecordDiskBrowser.mergeUnreadable(base: span.unreadable, extra: disk.extraUnreadable, computerId: computer))
+                lines: Self.mergeLines(base: span.receiptLines, extra: decoded.lines),
+                unreadable: Self.mergeUnreadable(base: span.unreadable, extra: decoded.unreadable))
         }
+    }
+
+    private static func mergeLines(base: [RecordLine], extra: [RecordLine]) -> [RecordLine] {
+        guard !extra.isEmpty else { return base }
+        guard !base.isEmpty else { return extra }
+        var seen = Set(base.map(\.lineID))
+        let additions = extra.filter { seen.insert($0.lineID).inserted }
+        guard !additions.isEmpty else { return base }
+        var scopes: [RecordScope: Int] = [:]
+        for line in base where scopes[line.computer] == nil { scopes[line.computer] = scopes.count }
+        for line in additions where scopes[line.computer] == nil { scopes[line.computer] = scopes.count }
+        return (base + additions).sorted { (scopes[$0.computer]!, $0.seq) < (scopes[$1.computer]!, $1.seq) }
+    }
+
+    private static func mergeUnreadable(
+        base: [PresentedUnreadableLine], extra: [PresentedUnreadableLine]
+    ) -> [PresentedUnreadableLine] {
+        guard !extra.isEmpty else { return base }
+        guard !base.isEmpty else { return extra }
+        var seen = Set(base.map(\.id))
+        let additions = extra.filter { seen.insert($0.id).inserted }
+        guard !additions.isEmpty else { return base }
+        var scopes: [RecordScope: Int] = [:]
+        for item in base where scopes[item.scope] == nil { scopes[item.scope] = scopes.count }
+        for item in additions where scopes[item.scope] == nil { scopes[item.scope] = scopes.count }
+        return (base + additions).sorted { (scopes[$0.scope]!, $0.line.position) < (scopes[$1.scope]!, $1.line.position) }
     }
 
     /// The headings of a receipt that starts on a computer this one was forked from.
     private func segments(_ scene: WorkspaceScene) -> [RecorderSegmentMeta] {
-        let window = scene.span.window
-        guard !window.ancestors.isEmpty, case .receipt(let receipt) = scene.scope else { return [] }
+        let segs = scene.span.segments
+        guard segs.count > 1 || !scene.span.window.ancestors.isEmpty, case .receipt(let receipt) = scene.scope else { return [] }
+        let input = segs.isEmpty
+            ? scene.span.window.ancestors + [PresenterReceiptSegment(
+                computer: computer, name: bridge.recordName(.computer(computer), on: host),
+                after: scene.span.window.afterSeq ?? 0, through: scene.span.window.throughSeq ?? 0, isCut: scene.span.isCut)]
+            : segs
+        let bridge = bridge, host = host
         return RecorderSegmentMeta.of(
-            window.ancestors + [ReceiptCut.Segment(computer: computer, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)],
-            from: receipt.from, name: { store.recordName(.computer($0)) },
-            checkpoint: { id, seq in store.recordsByComputer[id]?.value.flatMap { SpineBench.checkpoint(at: seq, in: $0) } },
-            forkedAt: { store.projection?.computer($0)?.parentCheckpoint })
+            input,
+            from: receipt.from,
+            name: { bridge.recordName(.computer($0), on: host) },
+            checkpoint: { id, seq in SpineBench.checkpoint(at: seq, computer: id, in: bridge, on: host) },
+            forkedAt: { id in bridge.projection?.computer(id)?.parentCheckpoint })
     }
 
-    // MARK: Disk
-
-    /// Whether lines the filter shows were let go of, and the line after the newest of them.
-    private func missing(in span: WorkspaceSpan) -> (isMissing: Bool, before: UInt64?) {
-        guard let log = span.state?.value, span.window.isResolved else { return (false, nil) }
-        func dropped(_ leftOut: RecordLog.LeftOut?, _ isShown: Bool) -> UInt64? {
-            guard isShown, let leftOut, log.lines.isEmpty || span.window.reaches(leftOut) else { return nil }
-            return leftOut.seqs.upperBound
-        }
-        let facts = dropped(log.factsLeftOut, kinds.map { !$0.subtracting([.report]).isEmpty } ?? true)
-        guard let last = [facts, dropped(log.reportsLeftOut, kinds?.contains(.report) ?? true)].compactMap({ $0 }).max()
-        else { return (false, nil) }
-        func after(_ seq: UInt64) -> UInt64? { seq == .max ? nil : seq + 1 }
-        return (true, [after(last), span.window.throughSeq.flatMap(after)].compactMap { $0 }.min())
+    /// The rows in view come near the oldest: more are asked from the presenter.
+    func reachOlder() {
+        guard bridge.connectionState(on: host).isLive, disk.hasOlder, !disk.isReading, !disk.isUnavailable else { return }
+        try? bridge.readOlder(lines: Self.olderPageSize)
     }
-
-    private func readDisk(_ scene: WorkspaceScene, _ missing: (isMissing: Bool, before: UInt64?)) {
-        let window = scene.span.window, wanted = RecordKindFilter.diskFilter(for: kinds)
-        // A window by time is after its start and up to its end; the engine reads from a start up to before an end.
-        func next(_ ns: Int64) -> Int64 { ns == .max ? .max : ns + 1 }
-        let context = RecordDiskBrowser.Context(
-            computerId: computer, history: scene.history, afterSeq: window.bySeq ? window.afterSeq : nil,
-            throughSeq: window.bySeq ? window.throughSeq : nil, sinceNs: window.bySeq ? nil : window.fromNs.map(next),
-            untilNs: window.bySeq ? nil : window.toNs.flatMap { $0 == .max ? nil : $0 + 1 }, filter: wanted.filter, kinds: wanted.kinds,
-            search: filter.search)
-        let ask = DiskAsk(context: context, isMissing: missing.isMissing, before: missing.before, isLive: scene.span.isConnected)
-        guard ask != synced else { return }
-        synced = ask
-        // `sync` tells a new context by the one the browser has: it is let go of here only when nothing is read.
-        guard ask.isLive, window.isResolved else { return disk.clearIfContextChanged(context) }
-        disk.sync(context: context, hasMissing: ask.isMissing, initialBeforeSeq: ask.before, store: store)
-        // The older lines of a receipt come by themselves, also after the connection or the view was away.
-        if !scene.scope.isLive, filter.search.isEmpty, disk.extraLines.isEmpty, !disk.reachedStart { disk.loadOlder(using: store) }
-    }
-
-    /// The rows in view come near the oldest: more are read.
-    func reachOlder() { disk.loadOlder(using: store) }
 
     // MARK: Around the rows
 
-    private func said(_ scene: WorkspaceScene, _ held: Held, isMissing: Bool) -> [LensRemark] {
-        let window = scene.span.window
-        let isCutAbove = window.isResolved && window.ancestors.contains { segment in
-            guard let log = store.recordsByComputer[segment.computer]?.value, let leftOut = log.leftOut else { return false }
-            return log.lines.isEmpty || WorkspaceWindow.seq(after: segment.afterSeq, through: segment.throughSeq).reaches(leftOut)
-        }
+    private func said(_ scene: WorkspaceScene, _ held: Held) -> [LensRemark] {
+        let isCutAbove = scene.span.segments.contains { $0.computer != computer && $0.isCut }
         var span = scene.span
         span.unreadable = held.unreadable
         let toggle = LensAct(showsUnreadable ? "Show all" : "Show") { [filter, showsUnreadable] in
             filter.kinds = showsUnreadable ? RecordKindFilter.defaultKinds : [.unreadable]
         }
-        return LensRemark.of(span, store, computer, isCut: (isMissing && disk.diskUnavailable) || isCutAbove, unreadable: toggle)
-            + [LensRemark.of(disk, store, isConnected: span.isConnected)].compactMap { $0 }
+        return LensRemark.of(
+            span, bridge, windowState, computer, on: host,
+            isCut: (span.isCut && disk.isUnavailable) || isCutAbove,
+            unreadable: toggle
+        ) + [LensRemark.of(
+            disk: disk, held: diskHeld, isSearch: !filter.search.isEmpty, isConnected: span.isConnected
+        ) { [weak self] in self?.reachOlder() }].compactMap { $0 }
     }
 
     /// Why no line shows. That there is none is said only when nothing is known to be missing.
     private func blank(_ scene: WorkspaceScene) -> LensBlank? {
         guard rows.count == 0 else { return nil }
-        if let state = LensBlank.of(scene.span, store, computer) { return state }
-        if disk.isSearchingDisk { return LensBlank("Searching full record on disk", isReading: true) }
-        if disk.isLoadingOlder { return LensBlank("Loading older lines", isReading: true) }
+        if let state = LensBlank.of(scene.span, bridge, windowState, computer, on: host) { return state }
+        if disk.isReading {
+            return LensBlank(filter.search.isEmpty ? "Loading older lines" : "Searching full record on disk", isReading: true)
+        }
         guard isCurrentKey else { return LensBlank(filter.search.isEmpty ? "Reading the record" : "Searching", isReading: true) }
         guard model.totalInWindow > 0 else {
             let text = if scene.span.isCut {
@@ -216,9 +291,9 @@ final class RecordLens: WorkspaceLens {
             } else {
                 scene.scope.isLive ? "No lines in this computer's record yet." : "No lines in this span"
             }
-            return LensBlank(text, acts: disk.canLoadMore ? [LensAct("Load older lines") { [weak self] in self?.reachOlder() }] : [])
+            return LensBlank(text, acts: disk.hasOlder ? [LensAct("Load older lines") { [weak self] in self?.reachOlder() }] : [])
         }
-        let reports = Self.reports(scene, store), isDefault = filter.kinds == RecordKindFilter.defaultKinds
+        let reports = Self.reports(scene, bridge, on: host), isDefault = filter.kinds == RecordKindFilter.defaultKinds
         var acts: [LensAct] = []
         if !filter.kinds.contains(.report), reports.count > 0 {
             acts.append(LensAct("Show \(WorkbenchFormat.number(reports.count)) reports") { [filter] in filter.kinds.insert(.report) })
@@ -228,11 +303,17 @@ final class RecordLens: WorkspaceLens {
     }
 
     /// How many reports the span holds, exact unless some were let go of and the engine has not counted them.
-    static func reports(_ scene: WorkspaceScene, _ store: RavineStore) -> (count: UInt64, isApproximate: Bool) {
-        if scene.scope.isLive, let log = scene.span.state?.value {
-            guard log.reportsLeftOut != nil else { return (UInt64(log.visibleReportCount), false) }
-            if let all = store.recordStatsByComputer[scene.computer.id] { return (all.reportCount, false) }
-            return (UInt64(log.visibleReportCount), true)
+    static func reports(_ scene: WorkspaceScene, _ bridge: PresenterBridge, on host: HostID = .local) -> (count: UInt64, isApproximate: Bool) {
+        if scene.scope.isLive {
+            if scene.span.totalReports > 0 {
+                return (scene.span.totalReports, false)
+            }
+            let held = UInt64(scene.span.lines.count { EpistemicClassifier.classify(recordLine: $0) == .report })
+            if !scene.span.isCut { return (held, false) }
+            if let meta = try? bridge.feedMeta(computer: scene.computer.id, on: host) {
+                return (UInt64(meta.reports), meta.mayLackLines)
+            }
+            return (held, true)
         }
         return (UInt64(scene.span.receiptLines.count { EpistemicClassifier.classify(recordLine: $0) == .report }), scene.span.isCut)
     }
@@ -245,7 +326,9 @@ final class RecordLens: WorkspaceLens {
         let wanted = RecorderModel.wanted(line.seq, of: line.computer, own: computer, in: held.lines)
         // A line held that the span does not show was not let go of.
         var isHeld = false
-        if case .computer(let id) = wanted.scope { isHeld = store.recordsByComputer[id]?.value?.holds(seq: wanted.seq) == true }
+        if case .computer(let id) = wanted.scope {
+            isHeld = (try? bridge.recordLine(computer: id, seq: wanted.seq, on: host)) != nil
+        }
         let near = RecorderModel.oldestHeld(wanted, in: held.lines, unreadable: held.unreadable, isCut: scene.span.isCut && !isHeld)
         if let found = [wanted, near].first(where: { model.entry(for: $0) != nil }), !showsUnreadable {
             asked = nil
@@ -305,30 +388,13 @@ final class RecordLens: WorkspaceLens {
         id.value(as: RecordLineID.self).flatMap { model.selectionSpan(for: $0, fallbackComputer: computer) }
     }
 
-    /// The matcher's opinions of the line in the inspector are read on as its record grows.
-    override func follow() -> [Task<Void, Never>] {
-        struct Asked: Equatable, Sendable { let computer: UInt64, version: UInt64, line: RecordLineID?, epoch: UInt64 }
-        return [followTask { [store, computer, weak self] in
-            let line = self?.shownLine
-            let of: UInt64 = if case .computer(let id)? = line?.computer { id } else { computer }
-            return Asked(computer: of, version: store.recordVersion(of: of), line: line?.lineID, epoch: store.epoch)
-        } _: { [store, weak self] asked in
-            if let line = self?.shownLine { await store.readOpinions(computer: asked.computer, about: line) }
-        }]
-    }
-
-    private var shownLine: RecordLine? {
-        guard case .line(let row, _, _, _)? = picked?.value(as: RecordLineID.self).flatMap(model.entry(for:)) else { return nil }
-        return row.line
-    }
-
     override func inspect(_ id: RowID) -> [InspectorBlock] {
         if let unread: UnreadableLineID = id.value() {
             guard let row = rows.index(of: id).map(rows.row) else { return [] }
             return [
                 .head("Unreadable", detail: row.cells.first?.text ?? ""),
                 .standing(.unreadable, damaged: row.damaged, "Bytes do not parse"),
-                .fields([.init(name: "computer", value: store.recordName(unread.scope))]), .code(row.copied, language: .plain),
+                .fields([.init(name: "computer", value: bridge.recordName(unread.scope, on: host))]), .code(row.copied, language: .plain),
             ]
         }
         switch id.value(as: RecordLineID.self).flatMap(model.entry(for:)) {
@@ -360,7 +426,7 @@ final class RecordLens: WorkspaceLens {
     private func inspect(_ row: RecorderModel.DisplayRow, foldKey: String?, folded: Int?) -> [InspectorBlock] {
         let line = row.line, damage = scene?.damage
         let isDamaged = damage?.covers(row.id) == true, isBreak = damage?.begins(at: row.id) == true
-        let other: String? = if case .computer(computer) = line.computer { nil } else { store.recordName(line.computer) }
+        let other: String? = if case .computer(computer) = line.computer { nil } else { bridge.recordName(line.computer, on: host) }
         var blocks: [InspectorBlock] = [.head(
             WorkbenchRecordFormatter.kindColumnTitle(row.row),
             detail: [WorkbenchFormat.number(line.seq), other].compactMap { $0 }.joined(separator: " · "))]
@@ -375,7 +441,8 @@ final class RecordLens: WorkspaceLens {
             blocks.append(.standing(row.kind, damaged: isDamaged, [standing, broken].compactMap { $0 }.joined(separator: ". ")))
         }
         blocks.append(.fields([
-            .init(name: "time", value: RecorderModel.clock(ns: line.timeNs)), .init(name: "computer", value: store.recordName(line.computer)),
+            .init(name: "time", value: RecorderModel.clock(ns: line.timeNs)),
+            .init(name: "computer", value: bridge.recordName(line.computer, on: host)),
             .init(name: "is", value: line.is.rawValue),
         ]))
         func section(_ title: String, _ fields: [WorkbenchRecordFormatter.InspectorField]) {
@@ -385,7 +452,9 @@ final class RecordLens: WorkspaceLens {
             })]
         }
         section("Fields", WorkbenchRecordFormatter.inspectorFields(row.row))
-        section("Opinion · unverified", WorkbenchRecordFormatter.opinionFields(for: row.row, held: store.opinionsByComputer))
+        let ownerId: UInt64 = if case .computer(let id) = line.computer { id } else { 0 }
+        let inspected = try? bridge.recordLine(computer: ownerId, seq: line.seq, sub: 0, on: host)
+        section("Opinion · unverified", WorkbenchRecordFormatter.opinionFields(for: row.row, inspected: inspected))
         let same = sameRequest(row)
         if !same.isEmpty { blocks.append(.rows("Same request", oldestFirst: same)) }
         if !line.prev.isEmpty { blocks += [.section("Chain"), .fields([.init(name: "prev", value: line.prev, tone: .ink2)])] }
@@ -529,15 +598,14 @@ struct RecordPage: RowPage {
 }
 
 extension SpineBench {
-    /// The checkpoint that line `seq` of `log` says was taken or restored; nil when it says none.
-    nonisolated static func checkpoint(at seq: UInt64, in log: RecordLog) -> UInt64? {
-        let lines = log.lines
-        var low = 0, high = lines.count
-        while low < high {
-            let middle = (low + high) / 2
-            if lines[middle].seq < seq { low = middle + 1 } else { high = middle }
-        }
-        guard low < lines.count, lines[low].seq == seq, lines[low].is == .fact, lines[low].kind == .event(.computerCheckpoint) else { return nil }
-        return lines[low].fields["checkpoint"]?.uint64Value
+    /// The checkpoint that line `seq` of `computer` says was taken or restored; nil when it says none.
+    @MainActor
+    static func checkpoint(at seq: UInt64, computer: UInt64, in bridge: PresenterBridge, on host: HostID? = nil) -> UInt64? {
+        guard let inspected = try? bridge.recordLine(computer: computer, seq: seq, on: host),
+              case .line(let line) = inspected.row.entry,
+              line.is == .fact,
+              line.kind == .event(.computerCheckpoint)
+        else { return nil }
+        return line.fields["checkpoint"]?.uint64Value
     }
 }

@@ -99,6 +99,7 @@ final class ServersPanel: PanelPane {
             header.title.text = Copy.thisMac
             pages.show([.kept("thisMac", thisMac)])
         }
+        if window != nil { KeyViewLoop.refresh(in: window) }
     }
 
     override func mounted(_ isMounted: Bool) {

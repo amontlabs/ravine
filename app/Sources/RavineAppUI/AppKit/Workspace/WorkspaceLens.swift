@@ -14,6 +14,12 @@ final class LensFilter {
 
     var search: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    var presenterFilter: PresenterRecordFilter {
+        let selected = kinds == RecordKindFilter.allKinds ? nil : kinds
+        let (shows, queryKinds) = RecordKindFilter.diskFilter(for: selected)
+        return PresenterRecordFilter(kinds: queryKinds, shows: shows, search: search)
+    }
+
     func reset() {
         text = ""
         kinds = RecordKindFilter.defaultKinds
@@ -43,9 +49,16 @@ struct RecordDamage: Equatable {
     init() {}
 
     /// The damage to `computer` and to those it was forked from. A check that could not run found none.
-    @MainActor init(_ store: RavineStore, of computer: UInt64) {
-        for id in store.forkAncestors(of: computer) + [computer] {
-            if let pin = store.feed(id).verifyFailure, !pin.couldNotCheck { from[.computer(id)] = .some(pin.seq) }
+    @MainActor init(_ bridge: PresenterBridge, of computer: UInt64, on host: HostID? = nil) {
+        for id in bridge.forkAncestors(of: computer, on: host) + [computer] {
+            if let pin = bridge.verifyFailure(of: id, on: host), !pin.couldNotCheck {
+                from[.computer(id)] = .some(pin.seq)
+            }
+        }
+        if let ancestor = bridge.damagedAncestor(of: computer, on: host), !ancestor.pin.couldNotCheck,
+           from[.computer(ancestor.computer)] == nil
+        {
+            from[.computer(ancestor.computer)] = .some(ancestor.pin.seq)
         }
     }
 
@@ -73,7 +86,9 @@ enum WorkspaceLink: Hashable, Sendable {
 @MainActor @Observable
 class WorkspaceLens {
     let kind: ComputerLens
-    let store: RavineStore
+    let bridge: PresenterBridge
+    let windowState: WindowState
+    let host: HostID
     let computer: UInt64
     let filter: LensFilter
     /// The row the person picked, also while the filter hides it.
@@ -93,9 +108,18 @@ class WorkspaceLens {
     /// How many the tab counts; nil while the lens cannot say.
     @ObservationIgnored var count: Int?
 
-    init(_ kind: ComputerLens, _ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
+    init(
+        _ kind: ComputerLens,
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        _ filter: LensFilter,
+        host: HostID? = nil
+    ) {
         self.kind = kind
-        self.store = store
+        self.bridge = bridge
+        self.windowState = windowState
+        self.host = host ?? windowState.host
         self.computer = computer
         self.filter = filter
     }
@@ -177,7 +201,7 @@ class WorkspaceLens {
     /// hides with a way to clear it.
     func blank(_ empty: @autoclosure () -> String?, filtered: String, isFiltered: Bool) -> LensBlank? {
         guard rows.count == 0, let scene else { return nil }
-        if let state = LensBlank.of(scene.span, store, computer) { return state }
+        if let state = LensBlank.of(scene.span, bridge, windowState, computer, on: host) { return state }
         if isFiltered { return LensBlank(filtered, acts: [.init("Clear filter") { [filter] in filter.text = "" }]) }
         return empty().map { LensBlank($0) }
     }

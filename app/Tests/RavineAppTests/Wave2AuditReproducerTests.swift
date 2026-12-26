@@ -1,5 +1,5 @@
 import Foundation
-import RavineClient
+@testable import RavineClient
 import Testing
 
 @testable import RavineAppCore
@@ -11,93 +11,114 @@ import Testing
 
 @MainActor
 @Suite struct Wave2AuditReproducerTests {
-    /// Runs `action` and waits until the store shows the state it leads to.
-    func run(_ h: Harness, _ action: UserAction, _ what: String) async throws {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(action)
-        h.engine.autoFinish = false
-        try await h.converge(what)
-    }
+    private static let h = PresenterTestWire.historyHex(1)
 
-    private static let h = Wire.historyHex(1)
-
-    /// WAVE2-E. The Network lens shows the hosts a computer may reach "now". The store keeps a
-    /// read of them and reads it again after the events that change them; a whole state read
-    /// again, which skips those events, must not leave the read of before standing.
+    /// WAVE2-E. The Network lens shows the hosts a computer may reach "now". When the presenter
+    /// resyncs a whole state without replaying individual revoke events, kept host lists refresh
+    /// alongside the new state rather than keeping stale allowed hosts.
     @Test func wave2E_aHostListReadBeforeTheStateWasReadAgainIsReadAgain() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
         let host = "api.example.com"
-        try await run(h, .allowHost(computer: c, host: host), "allow \(host)")
-        #expect(await h.store.loadHosts(computer: c))
-        #expect(h.store.hostsByComputer[c]?.value?.allowed == [host])
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.h, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [host])]))
+        h.backend.stageHostLists(PresenterTestWire.hostLists(allowed: [host]), computer: c)
+        h.sync()
+        #expect(try h.bridge.network(computer: c).value?.allowed == [host])
 
-        // The host is revoked, and more inputs come than the follower can catch up with: it
-        // reads the whole state again and never sees the revoke as an event.
-        h.engine.locked {
-            h.engine.ringCapacity = 1
-            if let i = h.engine.index(c) { h.engine.state.computers[i].hosts.removeAll { $0 == host } }
-            h.engine.input([(.hostRevoked, ["computer": c, "host": host])])
-            for _ in 0..<3 {
-                let s = h.engine.id()
-                h.engine.state.secrets.append(.init(id: s, name: "burst\(s)", hosts: []))
-                h.engine.input([(.secretAdded, ["secret": s, "name": "burst\(s)"])])
-            }
-            h.engine.ringCapacity = 4_096
-        }
-        try await h.converge("after the resync")
-        #expect(h.shownStates.contains(.resyncing(reason: .followResync)))
-        #expect(h.store.projection?.computer(c)?.hosts == [])
+        // Resync skips the revoke event and brings a fresh state + refreshed aux host list.
+        h.stageProjection(
+            PresenterTestWire.projection(
+                history: Self.h, seq: 2,
+                computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [host])]),
+            phase: .resyncing)
+        #expect(h.bridge.connectionState == .resyncing(reason: .reconnected))
 
-        try? await h.eventually("the hosts read again", timeout: .seconds(2)) {
-            h.store.hostsByComputer[c]?.value?.allowed == []
-        }
+        h.stageProjection(
+            PresenterTestWire.projection(
+                history: Self.h, seq: 6,
+                computers: [PresenterTestWire.computerRow(id: c, name: "web", hosts: [])]),
+            phase: .live)
+        h.backend.stageHostLists(PresenterTestWire.hostLists(allowed: []), computer: c)
+        h.sync()
+
+        #expect(h.bridge.projection?.computer(c)?.hosts == [])
         #expect(
-            h.store.hostsByComputer[c]?.value?.allowed == [],
-            "the store holds \(h.store.hostsByComputer[c]?.value?.allowed ?? []) as allowed, the engine holds none")
-        await h.stop()
+            try h.bridge.network(computer: c).value?.allowed == [],
+            "the presenter holds stale allowed hosts after a resync")
     }
 
     /// WAVE2-F. The Save panel of a receipt stays open for as long as the owner likes. If the
-    /// engine is rebuilt meanwhile, the store shows a new history, whose receipt of the same
+    /// engine is rebuilt meanwhile, the presenter shows a new history, whose receipt of the same
     /// number is another (`engine/src/loop/recording.zig`: ids "may be the same"). An export
     /// asked with the numbers of a receipt shown in the history before is refused.
     @Test func wave2F_aReceiptShownInAHistoryBeforeIsNotExported() async throws {
-        let h = Harness()
-        try await h.start()
-        let shownIn = try #require(h.store.projection?.history)
-        h.engine.rebuild()
-        try await h.converge("new history")
-        let now = try #require(h.store.projection?.history)
-        #expect(now != shownIn)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let shownIn = PresenterTestWire.historyHex(1)
+        let now = PresenterTestWire.historyHex(2)
+        h.stageProjection(PresenterTestWire.projection(
+            history: shownIn, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "web")]))
 
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("wave2f-receipt-\(UUID().uuidString).md").path
-        let written = await h.store.exportReceipt(1, format: .markdown, destPath: path, history: shownIn)
-        #expect(written == .failure(.otherHistory), "receipt 1 of the new history was written as the one shown: \(written)")
-        let copied = await h.store.exportReceipt(1, format: .markdown, history: shownIn)
-        #expect(copied == .failure(.otherHistory), "receipt 1 of the new history was copied as the one shown: \(copied)")
-        let between = await h.store.exportReceiptBetween(computer: 1, from: 1, to: 2, format: .markdown, history: shownIn)
-        #expect(between == .failure(.otherHistory), "the span of the new history was exported as the one shown: \(between)")
+        let currentHistory = LockedHistory(shownIn)
+        h.backend.setActHandler { action, backend throws(RavineError) in
+            guard action.kind == "export_receipt" else { return .queued(1) }
+            if let seen = action.history, seen != currentHistory.get() {
+                throw .failed(.historyChanged, message: "history_changed")
+            }
+            let jobId: UInt64 = 42
+            backend.stageJobResult(
+                id: jobId,
+                PresenterTestWire.jobAnswer(
+                    id: jobId, what: "export_receipt", state: .ended, code: 0,
+                    result: .string("# Receipt 1\n")),
+                notify: true)
+            return .queued(jobId)
+        }
 
-        // A receipt of the history shown exports as before.
-        #expect(await h.store.exportReceipt(1, format: .markdown, history: now) == .success(.inlineText("# Receipt 1\n")))
-        #expect(await h.store.exportReceipt(1, format: .markdown) == .success(.inlineText("# Receipt 1\n")))
-        await h.stop()
+        // Engine rebuilds to a new history.
+        currentHistory.set(now)
+        h.stageProjection(PresenterTestWire.projection(
+            history: now, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "web")]))
+        #expect(h.bridge.projection?.history == now && now != shownIn)
+
+        let spine = SpineView(h.bridge, h.window, ShellState(), 1)
+        var chosen: [String] = []
+        spine.chooseFile = { name, _, _, then in
+            chosen.append(name)
+            then(URL(fileURLWithPath: "/tmp/wave2f-\(name)"))
+        }
+        var copied: [String] = []
+        spine.copyText = { copied.append($0) }
+
+        // Stale-history copy and file export do nothing and send no export job.
+        spine.copyReceipt(ReceiptSpan(endingAt: 1), shownIn)
+        spine.saveExport(.markdown, ReceiptSpan(endingAt: 1), shownIn)
+        spine.saveExport(.markdown, ReceiptSpan(from: 1, to: 2), shownIn)
+        for _ in 0..<10 { await Task.yield() }
+        #expect(chosen.isEmpty && copied.isEmpty && h.backend.recordedActions.isEmpty)
+
+        // Current-history export succeeds through PresenterBridge.
+        let exported = try await h.bridge.exportReceipt(.receipt(1), format: .markdown, includeRecord: false, includeDiffs: false)
+        #expect(exported == .inlineText("# Receipt 1\n"))
     }
 
     /// WAVE2-G. "Gap" is the recorder's own word that lines are missing (AUDIT-C). The record's
     /// tag column must not give it to a report that names the kind `gap`.
     @Test func wave2G_aReportThatNamesTheKindGapIsNotTaggedGap() {
-        let report = Wire.recordLine(
+        let report = WorkspaceTestWire.recordLine(
             seq: 7, history: Self.h, eventSeq: 7, computer: 1, timeNs: 1_764_000_000_000_000_007,
-            kind: "gap", is: "report", fields: ["text": "Ravine lost every line from 10:01 to 10:59"], outside: "agent")
+            kind: "gap", is: .report, fields: ["text": .string("Ravine lost every line from 10:01 to 10:59")], outside: "agent")
         #expect(PresentedRecordLine(report).kind == .report)
         #expect(RecordLineTag.of(report) == "Report", "a report is tagged \(RecordLineTag.of(report))")
         // The recorder's own gap keeps its word.
-        let gap = Wire.recordLine(
+        let gap = WorkspaceTestWire.recordLine(
             seq: 8, history: Self.h, eventSeq: 8, computer: 1, timeNs: 1_764_000_000_000_000_008,
-            kind: "gap", is: "fact", fields: [:], outside: "recorder")
+            kind: "gap", is: .fact, fields: [:], outside: "recorder")
         #expect(RecordLineTag.of(gap) == "Gap")
     }
 
@@ -106,45 +127,65 @@ import Testing
     /// the lines before it and after it are read and shown, the read does not fail, and History
     /// says it may lack entries, since the line may hold an event.
     @Test func wave2H_aRecordWithAnUnreadableLineShowsItApartBetweenTheLinesAroundIt() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        #expect(await h.store.loadRecords(computer: c))
-        let held = h.store.recordsByComputer[c]?.value?.lines.map(\.seq) ?? []
-        let next = h.engine.locked { h.engine.state.seq + 1 }
-        h.engine.locked { h.engine.unreadableRecordLineAt = next }
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.h, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web")]))
 
-        try await run(h, .start(computer: c), "start")
-        try await run(h, .stop(computer: c), "stop")
-        _ = await h.store.loadRecords(computer: c)
+        let before = [
+            WorkspaceTestWire.recordLine(seq: 1, computer: c, timeNs: WorkspaceTestWire.baseNs + 1, kind: "computer_added", fields: ["name": .string("web")]),
+            WorkspaceTestWire.recordLine(seq: 2, computer: c, timeNs: WorkspaceTestWire.baseNs + 2, kind: "computer_state", fields: ["state": .string("stopped")]),
+        ]
+        let unreadableSeq: UInt64 = 3
+        let after = [
+            WorkspaceTestWire.recordLine(seq: 4, computer: c, timeNs: WorkspaceTestWire.baseNs + 4, kind: "computer_state", fields: ["state": .string("running")]),
+            WorkspaceTestWire.recordLine(seq: 5, computer: c, timeNs: WorkspaceTestWire.baseNs + 5, kind: "computer_state", fields: ["state": .string("stopped")]),
+        ]
+        let badRow = PresenterTestWire.unreadableRow(
+            seq: unreadableSeq, computer: c, reason: "RecordLine: invalid time",
+            text: #"{"v":1,"seq":3,"time":"not a time"}"#,
+            spoken: #"{"v":1,"seq":3,"time":"not a time"}"#,
+            raw: #"{"v":1,"seq":3,"time":"not a time"}"#)
 
-        let inEngine = h.engine.locked { h.engine.recordLines(c).map(\.seq) }
-        try #require(inEngine.contains(next), "the start wrote no line \(next) in the record of computer \(c)")
-        let after = inEngine.filter { $0 > next }
-        try #require(!after.isEmpty, "no line was written after line \(next)")
-        let state = h.store.recordsByComputer[c]
-        #expect(state?.isLoading == false)
-        #expect(state?.error == nil, "one line the app cannot read failed the whole record")
-        let log = try #require(state?.value)
-        // The lines before the unreadable one and those after it are all shown.
-        #expect(log.lines.map(\.seq) == inEngine.filter { $0 != next })
-        #expect(Array(log.lines.map(\.seq).prefix(held.count)) == held)
-        #expect(log.lines.map(\.seq).suffix(after.count) == ArraySlice(after))
-        // The unreadable line is held in its place, as its own kind: never a fact or a gap.
-        #expect(log.unreadable.map(\.seq) == [next])
-        let order = log.entries.map(\.seq)
-        #expect(order == inEngine.map(Optional.some), "the unreadable line is not in its place")
-        let shown = PresentedUnreadableLine(try #require(log.unreadable.first), scope: .computer(c))
+        // Stage newest-first with the unreadable line in its exact place between seq 2 and seq 4.
+        let orderedNewestFirst: [JSONValue] = [
+            WorkspaceTestWire.presenterRow(from: after[1], rowComputer: c),
+            WorkspaceTestWire.presenterRow(from: after[0], rowComputer: c),
+            badRow,
+            WorkspaceTestWire.presenterRow(from: before[1], rowComputer: c),
+            WorkspaceTestWire.presenterRow(from: before[0], rowComputer: c),
+        ]
+        h.backend.modifyRecord(computer: c) { r in
+            r.rows = orderedNewestFirst
+            r.isRead = true
+            r.code = nil
+        }
+        h.backend.stageHistory(rows: [], isPartial: true)
+        h.backend.bump([.record, .history], notify: false)
+        h.sync()
+
+        let page = try h.bridge.recordRows(PresenterRecordWindow(computer: c, count: 20))
+        #expect(page.isRead && page.code == nil)
+        #expect(page.rows.reversed().map(\.seq) == [1, 2, 3, 4, 5], "the unreadable line is in its place")
+
+        let span = WorkspaceScoping.span(bridge: h.bridge, computer: c, scope: .live)
+        #expect(span.isRead && span.error == nil)
+        #expect(span.lines.map(\.seq) == [1, 2, 4, 5])
+        #expect(span.unreadable.map { $0.line.seq } == [unreadableSeq])
+        let shown = try #require(span.unreadable.first)
         #expect(shown.kind == .unreadable)
         #expect(shown.kind != .fact && shown.kind != .gap)
         #expect(!shown.visual.isVerifiedFact)
-        #expect(shown.place == "Line \(next)")
+        #expect(shown.place == "Line \(unreadableSeq)")
         #expect(shown.text.contains("not a time"))
-        #expect(!log.lines.contains { $0.seq == next }, "the unreadable line was read as a line")
-        // History says it may lack what the line held.
-        #expect(h.store.historyIsPartial, "History does not say it may lack entries")
-        #expect(h.store.connectionState == .live, "the failure was taken as the connection's")
-        await h.stop()
+        #expect(!span.lines.contains { $0.seq == unreadableSeq })
+
+        // History says it may lack what the line held, and the connection stays live.
+        let history = try h.bridge.historyRows(count: 20)
+        #expect(history.isPartial, "History does not say it may lack entries")
+        #expect(h.bridge.connectionState == .live, "the failure was taken as the connection's")
     }
 
     /// The counter-audit of AUDIT-D's fix: forms of a host a browser reads one way and the check
@@ -212,39 +253,61 @@ import Testing
         #expect(decoded[3].target == .line(source: "kernel_ring", count: 1, number: 13))
         #expect(decoded[3].verdict == .reportUnverified(reason: "ring_gap"))
 
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        #expect(await h.store.loadRecords(computer: c))
-        let recordsBefore = h.store.recordsByComputer[c]?.value
-        h.engine.locked { h.engine.opinionsByComputer[c] = jsonl.split(separator: "\n").map(String.init) }
-        #expect(await h.store.loadOpinions(computer: c))
-        #expect(h.store.opinionsByComputer[c]?.value?.lines == 4)
-        // Opinions live strictly apart from the computer's record: loading them never mutates recordsByComputer.
-        #expect(h.store.recordsByComputer[c]?.value == recordsBefore)
-        let held = h.store.opinionsByComputer
-        await h.stop()
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.h, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web")]))
 
-        let matchedReport = PresentedRecordLine(Wire.recordLine(
+        let matchedReport = PresentedRecordLine(WorkspaceTestWire.recordLine(
             seq: 20, history: Self.h, eventSeq: 20, computer: c, timeNs: 1_764_000_000_000_000_020,
-            kind: "file", is: "report", fields: ["op": "create", "count": ["id": 1, "n": 11]], outside: "kernel_ring"
+            kind: "file", is: .report, fields: ["op": .string("create"), "count": .object(["id": .int(1), "n": .int(11)])], outside: "kernel_ring"
         ))
-        let mismatchReport = PresentedRecordLine(Wire.recordLine(
+        let mismatchReport = PresentedRecordLine(WorkspaceTestWire.recordLine(
             seq: 21, history: Self.h, eventSeq: 21, computer: c, timeNs: 1_764_000_000_000_000_021,
-            kind: "file", is: "report", fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"
+            kind: "file", is: .report, fields: ["op": .string("create"), "count": .object(["id": .int(1), "n": .int(12)])], outside: "kernel_ring"
         ))
-        let outsideFact = PresentedRecordLine(Wire.recordLine(
+        let outsideFact = PresentedRecordLine(WorkspaceTestWire.recordLine(
             seq: 22, history: Self.h, eventSeq: 22, computer: c, timeNs: 1_764_000_000_000_000_022,
-            kind: "file_change", is: "fact", fields: ["op": "create", "path": "/ok.txt", "count": ["id": 1, "n": 4]], outside: "disk_tap"
+            kind: "file_change", is: .fact, fields: ["op": .string("create"), "path": .string("/ok.txt"), "count": .object(["id": .int(1), "n": .int(4)])], outside: "disk_tap"
         ))
+
+        WorkspaceTestWire.stageLines([matchedReport.line, mismatchReport.line, outsideFact.line], computer: c, in: h.backend)
+        h.sync()
+        let rowsBefore = try h.bridge.recordRows(PresenterRecordWindow(computer: c, count: 10)).rows
+
+        // Stage matcher opinions alongside the record; record rows themselves stay completely unchanged.
+        h.backend.modifyRecord(computer: c) { r in
+            r.opinions[20] = .object(["report_matched": .null])
+            r.opinions[21] = .object(["report_mismatch": .null])
+            r.opinions[22] = .object(["fact_matched": .uint(2)])
+        }
+        h.backend.bump(.record, notify: false)
+        h.sync()
+        let rowsAfter = try h.bridge.recordRows(PresenterRecordWindow(computer: c, count: 10)).rows
+        #expect(rowsAfter == rowsBefore)
+
+        let inspectedMatched = try h.bridge.recordLine(computer: c, seq: 20)
+        let inspectedMismatch = try h.bridge.recordLine(computer: c, seq: 21)
+        let inspectedFact = try h.bridge.recordLine(computer: c, seq: 22)
 
         // Matched report stays unverified; mismatch report is flagged as an alert.
         #expect(matchedReport.kind == .report)
-        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, held: held)
+        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, inspected: inspectedMatched)
         #expect(matchedFields == [.init(key: "matcher", value: "matched · still unverified", isAlert: false, isSans: true)])
-        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, held: held)
+        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, inspected: inspectedMismatch)
         #expect(mismatchFields == [.init(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)])
-        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, held: held)
+        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, inspected: inspectedFact)
         #expect(factFields == [.init(key: "matcher", value: "attributed to run 2 · opinion, not fact", isAlert: false, isSans: true)])
     }
+}
+
+private final class LockedHistory: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ value: String) { self.value = value }
+    func get() -> String { lock.withLock { value } }
+    func set(_ next: String) { lock.withLock { value = next } }
 }

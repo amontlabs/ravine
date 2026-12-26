@@ -1,12 +1,13 @@
 import AppKit
+import os
 import RavineClient
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
 
-// The workspace of a computer as AppKit has it: the real views over a fake engine, in a window far from
-// every screen, driven by the events AppKit would send.
+// The workspace of a computer as AppKit has it: the real views over `TestPresenterBackend`, in a window far
+// from every screen, driven by the events AppKit would send.
 
 /// A window that is seen and has the keyboard, whatever the Mac shows.
 private final class SeenWindow: NSWindow {
@@ -24,7 +25,17 @@ private final class SeenWindow: NSWindow {
 private final class Desk {
     static let base: Int64 = 1_764_000_000_000_000_000, second: Int64 = 1_000_000_000
 
-    let h = Harness()
+    struct ComputerSpec {
+        let id: UInt64
+        var name: String
+        var state: ComputerState
+        var networkMode: NetworkMode
+        var lastCheckpoint: UInt64?
+        var parentComputer: UInt64?
+        var parentCheckpoint: UInt64?
+    }
+
+    let h: PresenterHarness
     let shell = ShellState()
     let window: SeenWindow
     /// What holds the workspace in the window, under what floats over it.
@@ -32,44 +43,122 @@ private final class Desk {
     private(set) var view: WorkspaceView!
     private(set) var id: UInt64 = 0
 
+    private var historyIndex: UInt64 = 1
+    private var projectionSeq: UInt64 = 1
+    private var nextComputerId: UInt64 = 1
+    private var computers: [ComputerSpec] = []
+    private var extensionsOnComputers: [JSONValue] = []
+    private var stagedLines: [UInt64: [RecordLine]] = [:]
+    private var stagedCheckpoints: [UInt64: [(id: UInt64, parent: UInt64?, seconds: Int64)]] = [:]
+
     init(width: CGFloat = 1400, height: CGFloat = 760) async throws {
         _ = NSApplication.shared
+        h = try PresenterHarness()
         window = SeenWindow(
             contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height), styleMask: [.borderless], backing: .buffered,
             defer: false)
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
         window.appearance = NSAppearance(named: .darkAqua)
         floor.frame = NSRect(x: 0, y: 0, width: width, height: height)
         window.contentView = floor
         window.orderFrontRegardless()
-        try await h.start()
+        pushProjection()
     }
 
-    var store: RavineStore { h.store }
-    var engine: FakeEngine { h.engine }
+    var bridge: PresenterBridge { h.bridge }
+    var windowState: WindowState { h.window }
+    var backend: TestPresenterBackend { h.backend }
     var spine: SpineView { view.spine }
     var bar: LensBar { view.bar }
     var table: RowTable { view.lensView.table! }
     var inspector: Inspector { view.lensView.inspector }
-    var history: String? { store.projection?.history }
+    var history: String? { bridge.projection?.history }
+    var currentHistoryHex: String { PresenterTestWire.historyHex(historyIndex) }
+
+    func pushProjection() {
+        let proj = PresenterTestWire.projection(
+            history: currentHistoryHex,
+            seq: projectionSeq,
+            computers: computers.map { c in
+                PresenterTestWire.computerRow(
+                    id: c.id,
+                    name: c.name,
+                    state: c.state,
+                    networkMode: c.networkMode,
+                    lastCheckpoint: c.lastCheckpoint,
+                    parentComputer: c.parentComputer,
+                    parentCheckpoint: c.parentCheckpoint)
+            },
+            extensions: extensionsOnComputers)
+        projectionSeq += 1
+        h.stageProjection(proj, sync: true)
+        draw()
+    }
+
+    @discardableResult
+    func addComputer(
+        _ name: String,
+        state: ComputerState = .running,
+        networkMode: NetworkMode = .limited,
+        parentComputer: UInt64? = nil,
+        parentCheckpoint: UInt64? = nil
+    ) -> UInt64 {
+        let id = nextComputerId
+        nextComputerId += 1
+        computers.append(ComputerSpec(
+            id: id, name: name, state: state, networkMode: networkMode,
+            lastCheckpoint: nil, parentComputer: parentComputer, parentCheckpoint: parentCheckpoint))
+        backend.modifyRecord(computer: id) { _ in }
+        backend.stageCheckpoints([], computer: id)
+        pushProjection()
+        return id
+    }
+
+    func setComputerState(_ id: UInt64, _ state: ComputerState) {
+        guard let idx = computers.firstIndex(where: { $0.id == id }) else { return }
+        computers[idx].state = state
+        pushProjection()
+    }
+
+    func dropComputer(_ id: UInt64) {
+        computers.removeAll { $0.id == id }
+        pushProjection()
+    }
+
+    func enableExtension(computer: UInt64, id: String, digest: String = String(repeating: "a", count: 64)) {
+        extensionsOnComputers.append(.members([
+            "computer": .uint(computer),
+            "id": .string(id),
+            "digest": .string(digest),
+            "enabled": .bool(true),
+        ]))
+        pushProjection()
+    }
+
+    func rebuildHistory() {
+        historyIndex += 1
+        pushProjection()
+    }
 
     /// Shows computer `id` as the app does when it is opened.
     func open(_ id: UInt64) {
         self.id = id
         view?.removeFromSuperview()
-        view = WorkspaceView(store: store, shell: shell, computer: id)
+        view = WorkspaceView(bridge: bridge, window: windowState, shell: shell, computer: id, host: .local)
         view.frame = floor.bounds
         view.autoresizingMask = [.width, .height]
         floor.addSubview(view)
         window.workspace = view
-        store.openComputer(id)
+        windowState.openComputer(id)
+        try? windowState.syncView(to: bridge, host: .local)
         draw()
     }
 
     func close() async {
         view?.removeFromSuperview()
         window.close()
-        await h.stop()
+        await h.close()
     }
 
     /// Lays out and draws what changed, as the end of a turn of the run loop does.
@@ -82,6 +171,7 @@ private final class Desk {
         // Shorter than the 2 seconds between two readings of the record: one would hide a change that the
         // views did not notice themselves.
         try await waitUntil(what, timeout: .milliseconds(1500)) {
+            self.h.sync()
             self.draw()
             return condition()
         }
@@ -90,80 +180,210 @@ private final class Desk {
     // MARK: The record
 
     static func line(
-        _ seq: UInt64, _ c: UInt64, _ kind: String, _ fields: [String: Any] = [:], at seconds: Int64? = nil, outside: String? = "boundary",
-        inside: String? = nil
+        _ seq: UInt64, _ c: UInt64, _ kind: String, _ fields: [String: JSONValue] = [:], at seconds: Int64? = nil,
+        outside: String? = "boundary", inside: String? = nil
     ) -> RecordLine {
-        Wire.recordLine(
-            seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: base + (seconds ?? Int64(seq)) * second, kind: kind,
-            is: inside == nil ? "fact" : "report", fields: fields.merging(["computer_id": c]) { own, _ in own },
+        WorkspaceTestWire.recordLine(
+            seq: seq, history: PresenterTestWire.historyHex(1), eventSeq: seq, computer: c,
+            timeNs: base + (seconds ?? Int64(seq)) * second, kind: kind,
+            is: inside == nil ? .fact : .report,
+            fields: fields.merging(["computer_id": .uint(c)]) { own, _ in own },
             outside: inside == nil ? outside : nil, inside: inside)
     }
 
     static func file(_ seq: UInt64, _ c: UInt64, _ path: String, at seconds: Int64? = nil) -> RecordLine {
-        line(seq, c, "file_change", ["op": "create", "path": path, "size": 10], at: seconds, outside: "disk_tap")
+        line(seq, c, "file_change", ["op": .string("create"), "path": .string(path), "size": .uint(10)], at: seconds, outside: "disk_tap")
     }
 
     static func host(_ seq: UInt64, _ c: UInt64, _ host: String, refused: Bool = false) -> RecordLine {
-        line(seq, c, "host_reached", ["host": host, "denied": refused, "bytes_out": 100, "bytes_in": 2000])
+        line(seq, c, "host_reached", ["host": .string(host), "denied": .bool(refused), "bytes_out": .uint(100), "bytes_in": .uint(2000)])
     }
 
     static func checkpoint(_ seq: UInt64, _ c: UInt64, _ id: UInt64, parent: UInt64?) -> RecordLine {
-        line(seq, c, "computer_checkpoint", ["checkpoint": id, "parent": Wire.null(parent), "taken": true], outside: nil)
+        var fields: [String: JSONValue] = ["checkpoint": .uint(id), "taken": .bool(true)]
+        fields["parent"] = parent.map(JSONValue.uint) ?? .null
+        return line(seq, c, "computer_checkpoint", fields, outside: nil)
     }
 
-    /// Puts `lines` in the record of `c` after its events, and reads them.
-    func write(_ lines: [RecordLine], of c: UInt64, checkpoints: [(id: UInt64, parent: UInt64?, seconds: Int64)]? = nil) async {
-        engine.locked {
-            engine.extraRecordLines[c] = lines
-            if let checkpoints {
-                engine.checkpoints[c] = checkpoints.map {
-                    FakeEngine.Checkpoint(id: $0.id, parent: $0.parent, createdAtNs: Self.base + $0.seconds * Self.second)
+    /// Puts `lines` in the record of `c`, updating checkpoints, single-computer receipt pages and since-checkpoint data.
+    func write(
+        _ lines: [RecordLine],
+        unreadable: [JSONValue] = [],
+        of c: UInt64,
+        checkpoints: [(id: UInt64, parent: UInt64?, seconds: Int64)]? = nil,
+        disk: PresenterRecordPage.Disk = .init(),
+        mayLackLines: Bool = false,
+        totalLines: UInt64? = nil,
+        code: RavineErrorCode? = nil
+    ) {
+        stagedLines[c] = lines
+        if let checkpoints {
+            stagedCheckpoints[c] = checkpoints
+            backend.stageCheckpoints(
+                checkpoints.map { cp in
+                    PresenterTestWire.checkpointRow(
+                        id: cp.id, createdAtNs: Self.base + cp.seconds * Self.second, trigger: .asked, label: nil, parent: cp.parent)
+                },
+                computer: c)
+            if let idx = computers.firstIndex(where: { $0.id == c }) {
+                let last = checkpoints.last?.id
+                if computers[idx].lastCheckpoint != last {
+                    computers[idx].lastCheckpoint = last
+                    pushProjection()
                 }
             }
         }
-        await store.loadRecords(computer: c, full: true)
-        await store.loadCheckpoints(computer: c)
+        WorkspaceTestWire.stageLines(
+            lines, unreadable: unreadable, computer: c, in: backend,
+            mayLackLines: mayLackLines, totalLines: totalLines, disk: disk, code: code)
+        stageDerivedSingleComputerPages(of: c, lines: lines, disk: disk, mayLackLines: mayLackLines)
+        h.sync()
+        draw()
+    }
+
+    private func stageDerivedSingleComputerPages(
+        of c: UInt64,
+        lines: [RecordLine],
+        disk: PresenterRecordPage.Disk,
+        mayLackLines: Bool
+    ) {
+        let cps = stagedCheckpoints[c] ?? []
+        let name = computers.first { $0.id == c }?.name ?? "computer #\(c)"
+        let cpSeq: [UInt64: UInt64] = Dictionary(
+            lines.compactMap { line -> (UInt64, UInt64)? in
+                guard line.kind == .event(.computerCheckpoint), let id = line.fields["checkpoint"]?.uint64Value else { return nil }
+                return (id, line.seq)
+            },
+            uniquingKeysWith: { _, newer in newer })
+        backend.modifyRecord(computer: c) { record in
+            for toCp in cps {
+                let toSeq = cpSeq[toCp.id] ?? UInt64.max
+                let endingSlice = lines.filter { $0.seq <= toSeq }
+                let endingRows = endingSlice.reversed().map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) }
+                record.receiptPages[.init(from: 0, to: toCp.id)] = WorkspaceTestWire.receiptPage(
+                    rows: endingRows,
+                    status: .cut,
+                    segments: [PresenterTestWire.receiptSegment(
+                        computer: c, name: name, after: 0, through: cpSeq[toCp.id] ?? (endingSlice.last?.seq ?? 0), isCut: mayLackLines)],
+                    mayLackLines: mayLackLines,
+                    disk: disk)
+                for fromCp in cps where fromCp.id != toCp.id {
+                    let fromSeq = cpSeq[fromCp.id] ?? 0
+                    guard fromSeq < toSeq else { continue }
+                    let slice = lines.filter { $0.seq > fromSeq && $0.seq <= toSeq }
+                    let rows = slice.reversed().map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) }
+                    record.receiptPages[.init(from: fromCp.id, to: toCp.id)] = WorkspaceTestWire.receiptPage(
+                        rows: rows,
+                        status: .cut,
+                        segments: [PresenterTestWire.receiptSegment(
+                            computer: c, name: name, after: fromSeq, through: cpSeq[toCp.id] ?? (slice.last?.seq ?? 0), isCut: mayLackLines)],
+                        mayLackLines: mayLackLines,
+                        disk: disk)
+                }
+            }
+            if let lastCp = cps.last {
+                let afterSeq = cpSeq[lastCp.id] ?? 0
+                let after = lines.filter { $0.seq > afterSeq }
+                let fileChanges = after.filter { $0.is == .fact && $0.kind == .fileChange }
+                let fileGaps = after.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }
+                record.sinceCheckpoint = .members([
+                    "v": .int(10),
+                    "checkpoint": .uint(lastCp.id),
+                    "file_changes": .array(fileChanges.map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) }),
+                    "file_gaps": .array(fileGaps.map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) }),
+                    "file_gap_count": .int(Int64(fileGaps.count)),
+                    "unreadable_count": .int(0),
+                    "is_cut": .bool(mayLackLines),
+                    "other_counts": .array([]),
+                ])
+            }
+        }
+        backend.bump(.record, notify: false)
+    }
+
+    /// Stages a cross-fork receipt page spanning `main` and `fork` (segments oldest-first).
+    func stageCrossForkReceipt(
+        computer fork: UInt64,
+        from: UInt64,
+        to: UInt64,
+        main: UInt64,
+        mainAfter: UInt64,
+        mainThrough: UInt64,
+        forkedAt: UInt64,
+        forkThrough: UInt64
+    ) {
+        let mainName = computers.first { $0.id == main }?.name ?? "main"
+        let forkName = computers.first { $0.id == fork }?.name ?? "fork"
+        let mainSlice = (stagedLines[main] ?? []).filter { $0.seq > mainAfter && $0.seq <= mainThrough }
+        let forkSlice = (stagedLines[fork] ?? []).filter { $0.seq <= forkThrough }
+        let rowsNewestFirst = (mainSlice.map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: main) }
+            + forkSlice.map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: fork) }).reversed()
+        backend.modifyRecord(computer: fork) { record in
+            record.receiptPages[.init(from: from, to: to)] = WorkspaceTestWire.receiptPage(
+                rows: Array(rowsNewestFirst),
+                status: .cut,
+                segments: [
+                    PresenterTestWire.receiptSegment(
+                        computer: main, name: mainName, after: mainAfter, through: mainThrough, forkedAt: forkedAt),
+                    PresenterTestWire.receiptSegment(
+                        computer: fork, name: forkName, after: 0, through: forkThrough),
+                ])
+        }
+        backend.bump(.record, notify: false)
+        h.sync()
         draw()
     }
 
     /// A computer that runs, shown live, with `lines` in its record.
     @discardableResult
-    func computer(_ name: String = "web", checkpoints: [(UInt64, UInt64?, Int64)]? = nil, _ lines: (UInt64) -> [RecordLine]) async throws -> UInt64 {
-        let c = try await h.setUpComputer(name)
-        engine.locked { engine.autoFinish = true }
-        await store.submitAnswered(.start(computer: c), history: history)
-        engine.locked { engine.autoFinish = false }
-        try await h.converge("start")
-        await write(lines(c), of: c, checkpoints: checkpoints)
+    func computer(
+        _ name: String = "web",
+        checkpoints: [(UInt64, UInt64?, Int64)]? = nil,
+        _ lines: (UInt64) -> [RecordLine]
+    ) async throws -> UInt64 {
+        let c = addComputer(name, state: .running)
+        let built = lines(c)
+        write(built, of: c, checkpoints: checkpoints)
         open(c)
-        let last = lines(c).last?.seq
+        let last = built.last?.seq
         try await shows("the record") { last == nil || self.view.record.model.rows.last.map { $0.id.seq >= last! } == true }
         return c
     }
 
     /// A check found damage from line `seq` on, or the record so damaged that no line is named when nil.
-    func damage(_ c: UInt64, at seq: UInt64?) {
-        mend(c)
-        store.feed(c).settleVerify(seq.map { seq in
-            .success(Wire.decode(RecordVerify.self, ["ok": false, "checked_lines": 16, "first_bad_seq": seq] as [String: Any]))
-        } ?? .failure(.failed(.logDamaged, message: "log_damaged")))
+    func damage(_ c: UInt64, at seq: UInt64?, damagedAboveOf child: UInt64? = nil) {
+        let check = seq.map { PresenterCheck(isUnchecked: false, badSeq: $0, checkedLines: 16) }
+            ?? PresenterCheck(isUnchecked: false, failure: "log_damaged")
+        backend.stageCheck(computer: c, check: check)
+        if let child {
+            backend.stageCheck(computer: child, check: nil, damagedAbove: c)
+        }
+        h.sync()
         draw()
     }
 
     func mend(_ c: UInt64) {
-        store.feed(c).settleVerify(.success(Wire.decode(
-            RecordVerify.self, ["ok": true, "checked_lines": 16, "first_bad_seq": NSNull()] as [String: Any])))
+        backend.stageCheck(computer: c, check: nil)
+        h.sync()
         draw()
     }
 
-    /// Sends `actions` one after the other, and waits until the engine carried each out.
-    func done(_ actions: UserAction...) async throws {
-        for action in actions {
-            engine.locked { engine.autoFinish = true }
-            await store.submitAnswered(action, history: history)
-            engine.locked { engine.autoFinish = false }
-            try await h.converge("\(action.kind)")
-        }
+    func openReceipt(_ c: UInt64, span: ReceiptSpan) {
+        windowState.openReceipt(computer: c, span: span)
+        try? windowState.syncView(to: bridge, host: .local)
+        draw()
+    }
+
+    func returnToLive(_ c: UInt64) {
+        windowState.returnToLive(computer: c)
+        try? windowState.syncView(to: bridge, host: .local)
+        draw()
+    }
+
+    func selectLens(_ lens: ComputerLens, of c: UInt64) {
+        windowState.selectLens(lens, computer: c)
+        try? windowState.syncView(to: bridge, host: .local)
+        draw()
     }
 
     /// The rows shown, the newest first.
@@ -239,19 +459,15 @@ private final class Desk {
 @Suite(.serialized) @MainActor struct AppKitWorkspaceTests {
     // MARK: The spine
 
-    /// `main` with checkpoints #1 and #2, and `fork` made from #2, each with lines of its own.
-    private func forked(_ desk: Desk) async throws -> (main: UInt64, fork: UInt64) {
-        let main = try await desk.h.setUpComputer("main")
-        await desk.write(
+    /// `main` with checkpoints #101 and #102, and `fork` made from #102, each with lines of its own.
+    private func forked(_ desk: Desk) -> (main: UInt64, fork: UInt64) {
+        let main = desk.addComputer("main", state: .running)
+        desk.write(
             [Desk.file(1000, main, "/a"), Desk.checkpoint(1010, main, 101, parent: nil), Desk.file(1100, main, "/b"),
              Desk.checkpoint(1200, main, 102, parent: 101), Desk.file(1300, main, "/after")],
             of: main, checkpoints: [(101, nil, 1010), (102, 101, 1200)])
-        desk.engine.locked { desk.engine.autoFinish = true }
-        await desk.store.submitAnswered(.fork(computer: main, checkpoint: 102, name: "fork"), history: desk.history)
-        desk.engine.locked { desk.engine.autoFinish = false }
-        try await desk.h.converge("fork")
-        let fork = try #require(desk.store.projection?.computers.first { $0.name == "fork" }?.id)
-        await desk.write([Desk.file(1500, fork, "/own"), Desk.file(1900, fork, "/newest")], of: fork)
+        let fork = desk.addComputer("fork", state: .running, parentComputer: main, parentCheckpoint: 102)
+        desk.write([Desk.file(1500, fork, "/own"), Desk.file(1900, fork, "/newest")], of: fork)
         desk.open(fork)
         return (main, fork)
     }
@@ -260,7 +476,7 @@ private final class Desk {
     /// from there up to now. The earliest counts, and what the other did after the fork does not.
     @Test func damageToAComputerForkedFromTurnsTheSpineCarmine() async throws {
         let desk = try await Desk()
-        let (main, fork) = try await forked(desk)
+        let (main, fork) = forked(desk)
         let carmine = Palette(isDark: true).swatch(.carmine)
         func damaged() throws -> Int { try desk.pixels(of: carmine, inRowsFrom: 9, to: 14) }
         try await desk.shows("the bench") { desk.spine.canvas.model?.lineage.count == 2 }
@@ -289,36 +505,36 @@ private final class Desk {
     /// computer above is not held; a check that could not run found none.
     @Test func damageThatCannotBePlacedCountsFromTheStart() async throws {
         let desk = try await Desk()
-        let (main, fork) = try await forked(desk)
+        let (main, fork) = forked(desk)
         let carmine = Palette(isDark: true).swatch(.carmine)
         func damaged() throws -> Int { try desk.pixels(of: carmine, inRowsFrom: 9, to: 14) }
         try await desk.shows("the bench") { desk.spine.canvas.model?.lineage.count == 2 }
         let start = try #require(desk.spine.canvas.model?.lineage.first?.startNs)
 
-        desk.store.feed(main).settleVerify(.failure(.failed(.engineUnreachable, message: "")))
+        desk.backend.stageCheck(computer: main, check: PresenterCheck(isUnchecked: true, failure: "engine_unreachable"))
+        desk.h.sync()
         desk.draw()
-        #expect(desk.store.feed(main).verifyFailure?.couldNotCheck == true)
+        #expect(desk.bridge.verifyFailure(of: main)?.couldNotCheck == true)
         #expect(desk.spine.canvas.model?.verifyFailTimeNs == nil && desk.bar.tabs[0].alert == nil)
 
         desk.damage(main, at: nil)
         try await desk.shows("damage to all of it") { desk.spine.canvas.model?.verifyFailTimeNs == start }
         #expect(desk.spine.canvas.model?.verifyFailSeq == nil && desk.bar.tabs[0].alert == "Record damaged")
         #expect(try damaged() > 100)
-        let all = RecordDamage(desk.store, of: fork), line = RecordLineID(scope: .computer(main), seq: 1000)
+        let all = RecordDamage(desk.bridge, of: fork), line = RecordLineID(scope: .computer(main), seq: 1000)
         #expect(all.covers(line) && !all.begins(at: line) && !all.covers(RecordLineID(scope: .computer(fork), seq: 1500)))
 
         // Dropped since, it is still what this one came from.
         desk.mend(main)
         try await desk.shows("none") { desk.spine.canvas.model?.verifyFailTimeNs == nil }
-        try await desk.done(.fork(computer: fork, checkpoint: 102, name: "leaf"))
-        let leaf = try #require(desk.store.projection?.computers.first { $0.name == "leaf" }?.id)
-        await desk.write([Desk.file(2000, leaf, "/leaf")], of: leaf)
-        try await desk.done(.stop(computer: fork), .drop(computer: fork))
+        let leaf = desk.addComputer("leaf", state: .running, parentComputer: fork, parentCheckpoint: 102)
+        desk.write([Desk.file(2000, leaf, "/leaf")], of: leaf)
+        desk.dropComputer(fork)
         desk.open(leaf)
         try await desk.shows("the bench of the leaf") { desk.spine.canvas.model?.lineage.last?.isOwn == true }
-        #expect(desk.store.projection?.computer(fork) == nil && desk.store.forkAncestors(of: leaf) == [fork, main])
+        #expect(desk.bridge.projection?.computer(fork) == nil)
         #expect(desk.spine.canvas.model?.lineage.contains { $0.computerId == main } == false, "nothing shown names it any more")
-        desk.damage(main, at: 1100)
+        desk.damage(main, at: 1100, damagedAboveOf: leaf)
         let first = try #require(desk.spine.canvas.model?.lineage.first?.startNs)
         try await desk.shows("the damage above it") { desk.spine.canvas.model?.verifyFailTimeNs == first }
         #expect(try damaged() > 100 && desk.bar.tabs[0].alert == "Record damaged")
@@ -328,10 +544,12 @@ private final class Desk {
     /// In a receipt across the fork each record is damaged from its own line up: the other one still holds.
     @Test func aDamagedLineMarksTheRowsOfItsOwnRecordAlone() async throws {
         let desk = try await Desk()
-        let (main, fork) = try await forked(desk)
-        await desk.write(
+        let (main, fork) = forked(desk)
+        desk.write(
             [Desk.file(1500, fork, "/own"), Desk.checkpoint(1600, fork, 201, parent: 102)], of: fork, checkpoints: [(201, 102, 1600)])
-        desk.store.openReceipt(computer: fork, span: ReceiptSpan(from: 101, to: 201))
+        desk.stageCrossForkReceipt(
+            computer: fork, from: 101, to: 201, main: main, mainAfter: 1010, mainThrough: 1200, forkedAt: 102, forkThrough: 1600)
+        desk.openReceipt(fork, span: ReceiptSpan(from: 101, to: 201))
         try await desk.shows("both records") { desk.place("/own") != nil && desk.place("/b") != nil }
         #expect(desk.rows.contains { $0.isSection && $0.copied.contains("main") })
         desk.damage(main, at: 1200)
@@ -350,18 +568,21 @@ private final class Desk {
     /// A gap that may hide a change of a file is damaged with the record it is a line of.
     @Test func aGapOfAComputerAboveIsDamagedWithItsRecord() async throws {
         let desk = try await Desk()
-        let main = try await desk.h.setUpComputer("main")
-        await desk.write(
+        let main = desk.addComputer("main", state: .running)
+        desk.write(
             [Desk.checkpoint(1010, main, 101, parent: nil),
-             Desk.line(1100, main, "gap", ["count": 12, "source": "disk_tap", "why": "ring full"], outside: "recorder"),
+             Desk.line(1100, main, "gap", ["count": .uint(12), "source": .string("disk_tap"), "why": .string("ring full")], outside: "recorder"),
              Desk.checkpoint(1200, main, 102, parent: 101)],
             of: main, checkpoints: [(101, nil, 1010), (102, 101, 1200)])
-        try await desk.done(.fork(computer: main, checkpoint: 102, name: "fork"))
-        let fork = try #require(desk.store.projection?.computers.first { $0.name == "fork" }?.id)
-        await desk.write([Desk.checkpoint(1600, fork, 201, parent: 102)], of: fork, checkpoints: [(201, 102, 1600)])
+        let fork = desk.addComputer("fork", state: .running, parentComputer: main, parentCheckpoint: 102)
+        desk.write([Desk.checkpoint(1600, fork, 201, parent: 102)], of: fork, checkpoints: [(201, 102, 1600)])
+        desk.stageCrossForkReceipt(
+            computer: fork, from: 101, to: 201, main: main, mainAfter: 1010, mainThrough: 1200, forkedAt: 102, forkThrough: 1600)
+        desk.backend.stageDiff(nil, computer: fork, from: 101, to: 201, code: .notSupportedInMvp)
+        desk.h.sync()
         desk.open(fork)
-        desk.store.openReceipt(computer: fork, span: ReceiptSpan(from: 101, to: 201))
-        desk.store.selectLens(.diff, computer: fork)
+        desk.openReceipt(fork, span: ReceiptSpan(from: 101, to: 201))
+        desk.selectLens(.diff, of: fork)
         try await desk.shows("the gap") { desk.rows.contains { $0.kind == .gap && !$0.damaged } }
         desk.damage(main, at: 1050)
         try await desk.shows("its damage") { desk.rows.contains { $0.kind == .gap && $0.damaged } }
@@ -373,27 +594,28 @@ private final class Desk {
     @Test func hostsAndCallsThatHoldADamagedLineAreDamaged() async throws {
         let desk = try await Desk()
         func call(_ seq: UInt64, _ c: UInt64, _ name: String, _ status: Int) -> [RecordLine] {
-            let own: [String: Any] = ["conversation": name, "request": 1]
-            return [Desk.line(seq, c, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
-                    Desk.line(seq + 1, c, "model_call", own.merging(["side": "reply", "status": status]) { $1 })]
+            let own: [String: JSONValue] = ["conversation": .string(name), "request": .uint(1)]
+            return [Desk.line(seq, c, "model_call", own.merging(["side": .string("request"), "model": .string("m-1")]) { $1 }),
+                    Desk.line(seq + 1, c, "model_call", own.merging(["side": .string("reply"), "status": .int(Int64(status))]) { $1 })]
         }
-        let main = try await desk.h.setUpComputer("main")
-        await desk.write(
+        let main = desk.addComputer("main", state: .running)
+        desk.write(
             [Desk.checkpoint(1010, main, 101, parent: nil), Desk.host(1100, main, "before.example"), Desk.host(1101, main, "both.example")]
                 + call(1110, main, "before", 201) + [Desk.host(1150, main, "both.example")] + call(1160, main, "after", 202)
                 + [Desk.checkpoint(1200, main, 102, parent: 101)],
             of: main, checkpoints: [(101, nil, 1010), (102, 101, 1200)])
-        try await desk.done(.fork(computer: main, checkpoint: 102, name: "fork"))
-        let fork = try #require(desk.store.projection?.computers.first { $0.name == "fork" }?.id)
-        await desk.write(
+        let fork = desk.addComputer("fork", state: .running, parentComputer: main, parentCheckpoint: 102)
+        desk.write(
             [Desk.host(1500, fork, "own.example")] + call(1510, fork, "own", 203) + [Desk.checkpoint(1600, fork, 201, parent: 102)],
             of: fork, checkpoints: [(201, 102, 1600)])
+        desk.stageCrossForkReceipt(
+            computer: fork, from: 101, to: 201, main: main, mainAfter: 1010, mainThrough: 1200, forkedAt: 102, forkThrough: 1600)
         desk.open(fork)
-        desk.store.openReceipt(computer: fork, span: ReceiptSpan(from: 101, to: 201))
+        desk.openReceipt(fork, span: ReceiptSpan(from: 101, to: 201))
         func damaged() -> [String] { desk.rows.filter(\.damaged).map(\.copied) }
         let says = InspectorBlock.standing(.fact, damaged: true, "Holds lines after the break; not verified")
 
-        desk.store.selectLens(.network, computer: fork)
+        desk.selectLens(.network, of: fork)
         try await desk.shows("the hosts") { desk.rows.count == 3 }
         #expect(damaged() == [])
         desk.damage(main, at: 1150)
@@ -404,7 +626,7 @@ private final class Desk {
         try desk.select("before.example")
         #expect(!desk.inspector.blocks.contains(says))
 
-        desk.store.selectLens(.traffic, computer: fork)
+        desk.selectLens(.traffic, of: fork)
         try await desk.shows("the damaged call") { damaged() == ["reply 202 · 0 tool calls"] }
         #expect(desk.rows.filter { $0.isSection && $0.copied.hasSuffix(" · damaged") }.count == 1, "\(desk.lines)")
         try desk.select("reply 202")
@@ -413,12 +635,14 @@ private final class Desk {
         #expect(!desk.inspector.blocks.contains(says))
 
         // The status of a call can stand in the line of its connection alone, after the break.
-        let own: [String: Any] = ["id": 9, "request": 1, "conversation": "split"]
-        await desk.write(
-            [Desk.line(1500, fork, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
-             Desk.line(1501, fork, "reply", ["id": 9, "request": 1, "status": 204, "host": "a.example"]),
+        let own: [String: JSONValue] = ["id": .uint(9), "request": .uint(1), "conversation": .string("split")]
+        desk.write(
+            [Desk.line(1500, fork, "model_call", own.merging(["side": .string("request"), "model": .string("m-1")]) { $1 }),
+             Desk.line(1501, fork, "reply", ["id": .uint(9), "request": .uint(1), "status": .int(204), "host": .string("a.example")]),
              Desk.checkpoint(1600, fork, 201, parent: 102)],
             of: fork, checkpoints: [(201, 102, 1600)])
+        desk.stageCrossForkReceipt(
+            computer: fork, from: 101, to: 201, main: main, mainAfter: 1010, mainThrough: 1200, forkedAt: 102, forkThrough: 1600)
         desk.damage(fork, at: 1501)
         try await desk.shows("the reply of the connection") { damaged().contains("reply 204 · 0 tool calls") }
         desk.mend(fork)
@@ -450,7 +674,7 @@ private final class Desk {
         desk.spine.openMore()
         for kind in ["stop", "drop"] { try keep(kind, desk.spine.openMenu?.items.first { $0.id == kind }?.onPick) }
         desk.spine.closePopovers()
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(from: 101, to: 102))
+        desk.openReceipt(id, span: ReceiptSpan(from: 101, to: 102))
         try await desk.shows("the receipt") { !desk.spine.copyPlaceIsHidden }
         try keep("restore", desk.spine.restore.onPress)
         var files: [String] = []
@@ -466,19 +690,19 @@ private final class Desk {
         var copied: [String] = []
         desk.spine.copyText = { copied.append($0) }
         // A form open since then, too.
-        let form = ForkForm(desk.store, try #require(desk.spine.row), 102, before)
+        let form = ForkForm(desk.bridge, try #require(desk.spine.row), 102, before, on: .local)
 
-        desk.engine.rebuild()
-        try await desk.h.converge("the next history")
-        #expect(desk.history != before && desk.store.projection?.computer(id) != nil)
-        await desk.write([Desk.checkpoint(1100, id, 101, parent: nil)], of: id, checkpoints: [(101, nil, 1100), (102, 101, 1200)])
-        let calls = desk.engine.locked { desk.engine.clientCalls }, scope = desk.store.scope(of: id)
+        desk.rebuildHistory()
+        #expect(desk.history != before && desk.bridge.projection?.computer(id) != nil)
+        desk.write([Desk.checkpoint(1100, id, 101, parent: nil)], of: id, checkpoints: [(101, nil, 1100), (102, 101, 1200)])
+        desk.backend.clearRecordedActions()
+        let scope = desk.windowState.scope(of: id)
         for (name, press) in presses {
             desk.shell.cancelConfirmation()
             press()
             if let asked = desk.shell.pendingConfirmation {
                 #expect(asked.history == before, "\(name) asks in the live history")
-                #expect(!asked.holds(in: desk.store))
+                #expect(!asked.holds(in: desk.bridge))
             }
         }
         desk.floor.addSubview(form)
@@ -486,11 +710,10 @@ private final class Desk {
         form.submit.onPress?()
         #expect(!form.submit.isEnabled && form.problem.stringValue == UserText.otherHistory)
         for _ in 0..<20 { await Task.yield() }
-        #expect(desk.engine.locked { desk.engine.clientCalls } == calls, "a press of the history before reached the engine")
-        #expect(desk.store.actions.isEmpty && copied.isEmpty)
-        #expect(desk.engine.reads(of: "export:101-102").isEmpty)
+        #expect(desk.backend.recordedActions.isEmpty, "a press of the history before reached the engine")
+        #expect(desk.bridge.actions.isEmpty && copied.isEmpty)
         #expect(files.isEmpty && !desk.spine.fileExport.isBusy, "a file was asked for of a receipt of the history before")
-        #expect(desk.store.scope(of: id) == scope, "a receipt of the history before was opened")
+        #expect(desk.windowState.scope(of: id) == scope, "a receipt of the history before was opened")
         await desk.close()
     }
 
@@ -509,25 +732,20 @@ private final class Desk {
         }
         view.removeFromSuperview()
         let before = view.spine.history
-        desk.engine.rebuild()
-        try await desk.h.converge("the next history")
-        desk.engine.locked { desk.engine.autoFinish = true }
-        await desk.store.submitAnswered(.start(computer: id), history: desk.history)
-        desk.engine.locked { desk.engine.autoFinish = false }
-        try await desk.h.converge("it runs there too")
+        desk.rebuildHistory()
         #expect(before != nil && view.spine.history == before && desk.history != before)
-        #expect(desk.store.projection?.computer(id)?.state == .running)
-        let calls = desk.engine.locked { desk.engine.clientCalls }
+        #expect(desk.bridge.projection?.computer(id)?.state == .running)
+        desk.backend.clearRecordedActions()
         try press(17, "t")
-        #expect(desk.engine.locked { desk.engine.clientCalls } == calls && desk.store.actions.isEmpty)
-        #expect(desk.store.toasts.items.last?.message == UserText.otherHistory)
+        #expect(desk.backend.recordedActions.isEmpty && desk.bridge.actions.isEmpty)
+        #expect(desk.windowState.toasts.items.last?.message == UserText.otherHistory)
         #expect(view.receipt(.copy) == false)
         // What the bench and R offer are checkpoints of that history too, and a click on a line is one of its lines.
         view.spine.canvas.onOpenReceipt?(ReceiptSpan(from: 101, to: 102))
         try press(15, "r")
-        #expect(desk.store.scope(of: id).isLive)
+        #expect(desk.windowState.scope(of: id).isLive)
         view.spine.canvas.onJump?(3, Desk.base + 1150 * Desk.second)
-        #expect(desk.shell.pendingRecordNavigation == nil && desk.store.scope(of: id).isLive)
+        #expect(desk.shell.pendingRecordNavigation == nil && desk.windowState.scope(of: id).isLive)
         await desk.close()
     }
 
@@ -538,18 +756,17 @@ private final class Desk {
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
             [Desk.checkpoint(1100, c, 101, parent: nil), Desk.host(1150, c, "a.example"), Desk.checkpoint(1200, c, 102, parent: 101)]
         }
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(from: 101, to: 102))
+        desk.openReceipt(id, span: ReceiptSpan(from: 101, to: 102))
         try await desk.shows("the receipt") { desk.bar.scope.title == "#101 → #102" }
         try desk.select("a.example")
         desk.spine.openEnds()
         #expect(desk.view.record.picked != nil && desk.spine.hasPopover)
-        desk.engine.rebuild()
-        try await desk.h.converge("the next history")
-        desk.engine.locked { desk.engine.checkpoints[id] = [] }
-        await desk.store.loadCheckpoints(computer: id)
+        desk.rebuildHistory()
+        desk.backend.stageCheckpoints([], computer: id)
+        desk.h.sync()
         try await desk.shows("nothing picked") { desk.view.record.picked == nil }
         #expect(!desk.spine.hasPopover)
-        desk.store.returnToLive(computer: id)
+        desk.returnToLive(id)
         try await desk.shows("no receipt to go back to") { !desk.bar.scope.isEnabled }
         await desk.close()
     }
@@ -629,7 +846,18 @@ private final class Desk {
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
             [Desk.checkpoint(1100, c, 101, parent: nil), Desk.checkpoint(1200, c, 102, parent: 101)]
         }
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(from: 101, to: 102))
+        desk.backend.setActHandler { action, backend in
+            guard action.kind == "export_receipt" else { return .queued(1) }
+            let jobId: UInt64 = 77
+            backend.stageJobResult(
+                id: jobId,
+                PresenterTestWire.jobAnswer(
+                    id: jobId, what: "export_receipt", state: .ended,
+                    result: .string("# Receipt #101 to #102 of computer \(id)\n")),
+                notify: true)
+            return .queued(jobId)
+        }
+        desk.openReceipt(id, span: ReceiptSpan(from: 101, to: 102))
         try await desk.shows("the receipt") { !desk.spine.copyPlaceIsHidden }
         var copied = 0
         desk.spine.copyText = { _ in copied += 1 }
@@ -645,7 +873,7 @@ private final class Desk {
                 if flags.isEmpty { desk.view.keyDown(with: event) }
             }
             #expect(!desk.view.showsInspector && desk.shell.dock(for: .computer(id)) == nil, "under \(what)")
-            #expect(!desk.spine.receiptCopy.isCopying && desk.spine.openMenu === menu && !desk.store.scope(of: id).isLive, "under \(what)")
+            #expect(!desk.spine.receiptCopy.isCopying && desk.spine.openMenu === menu && !desk.windowState.scope(of: id).isLive, "under \(what)")
         }
         desk.shell.open(.jumpTo)
         try isLeftAlone("a panel")
@@ -677,29 +905,43 @@ private final class Desk {
 
     /// In the window of the app: what the workspace leaves, the window closes, and the receipt comes last.
     @Test func theWindowClosesWhatTheWorkspaceLeaves() async throws {
-        let fleet = try FleetHarness(remotes: [:]), model = ShellModel(fleet: fleet.fleet, shell: ShellState())
-        fleet.fleet.start()
-        try await fleet.settle(.local, fleet.localEngine, "this Mac live")
-        try await fleet.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, fleet.localEngine)
-        let id = try #require(model.store.projection?.computers.first?.id)
+        let h = try PresenterHarness()
+        let fleet = FleetStore(bridge: h.bridge, defaults: nil)
+        let model = ShellModel(fleet: fleet, shell: ShellState())
+        let id: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(1),
+            seq: 1,
+            computers: [PresenterTestWire.computerRow(id: id, name: "web", state: .running, networkMode: .limited, lastCheckpoint: 101)]))
+        h.backend.stageCheckpoints([PresenterTestWire.checkpointRow(id: 101, createdAtNs: Desk.base)], computer: id)
+        WorkspaceTestWire.stageLines([Desk.checkpoint(100, id, 101, parent: nil)], computer: id, in: h.backend)
+        h.backend.modifyRecord(computer: id) { record in
+            record.receiptPages[.init(from: 0, to: 101)] = WorkspaceTestWire.receiptPage(
+                rows: [WorkspaceTestWire.presenterRow(from: Desk.checkpoint(100, id, 101, parent: nil), rowComputer: id)],
+                status: .cut,
+                segments: [PresenterTestWire.receiptSegment(computer: id, name: "web", after: 0, through: 100)])
+        }
+        h.backend.bump(.record, notify: false)
+        h.sync()
+        model.window.reconcile(with: model.bridge.projection)
+
         final class Place { var view: WorkspaceView? }
         let place = Place()
         let window = SeenWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
         let controller = MainWindowController(model, slots: ShellSlots(
             overview: { NSView() },
             workspace: { id in
-                let view = WorkspaceView(store: model.store, shell: model.shell, computer: id, fleet: model.fleet, host: model.host)
+                let view = WorkspaceView(
+                    bridge: model.bridge, window: model.window, shell: model.shell,
+                    computer: id, fleet: model.fleet, host: model.host)
                 place.view = view
                 return view
             },
             dock: { _, _ in NSView() }, panel: { _ in nil }, receipt: { command, _ in place.view?.receipt(command) ?? false }),
             window: window, autosaveName: nil)
         window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1500, height: 760), display: false)
-        fleet.localEngine.locked {
-            fleet.localEngine.checkpoints[id] = [.init(id: 101, parent: nil, createdAtNs: Desk.base)]
-        }
-        await model.store.loadCheckpoints(computer: id)
-        model.store.openComputer(id)
+        model.window.openComputer(id)
+        try? model.window.syncView(to: model.bridge, host: model.host)
         controller.fill(window)
         func shows(_ what: String, _ condition: @escaping () -> Bool) async throws {
             try await waitUntil(what, timeout: .seconds(4)) {
@@ -714,8 +956,9 @@ private final class Desk {
         }
         try await shows("the workspace") { place.view?.window === window }
         let view = try #require(place.view)
-        model.store.selectLens(.network, computer: id)
-        model.store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 101))
+        model.window.selectLens(.network, computer: id)
+        model.window.openReceipt(computer: id, span: ReceiptSpan(endingAt: 101))
+        try? model.window.syncView(to: model.bridge, host: model.host)
         model.shell.openBoundary(for: id)
         model.shell.setInspectorOpen(true, computer: id, lens: .network)
         // The dock covers the end of the stage: all but the spine keeps beside it.
@@ -730,12 +973,12 @@ private final class Desk {
         try escape()
         #expect(!model.shell.isInspectorOpen(computer: id, lens: .network) && model.shell.dock(for: .computer(id)) == .boundary)
         try escape()
-        #expect(model.shell.dock(for: .computer(id)) == nil && !model.store.scope(of: id).isLive)
+        #expect(model.shell.dock(for: .computer(id)) == nil && !model.window.scope(of: id).isLive)
         try await shows("the whole width") { view.bar.frame.maxX == view.bounds.width }
         try escape()
-        #expect(model.store.scope(of: id).isLive)
+        #expect(model.window.scope(of: id).isLive)
         window.close()
-        await fleet.cleanUp()
+        await h.close()
     }
 
     // MARK: The rows
@@ -754,7 +997,7 @@ private final class Desk {
         desk.table.reflectScrolledClipView(desk.table.contentView)
         let first = desk.table.table.row(at: NSPoint(x: 0, y: 1401)), kept = desk.rows[first].copied
         lines += (0..<3).map { Desk.host(1200 + $0, id, "new\($0).example") }
-        await desk.write(lines, of: id)
+        desk.write(lines, of: id)
         try await desk.shows("the count") { !desk.bar.newest.isHidden && desk.bar.newest.title == "3 new ↑" }
         #expect(desk.bar.newest.accessibilityLabel() == "Show 3 new lines")
         let y = desk.table.contentView.bounds.minY
@@ -812,29 +1055,56 @@ private final class Desk {
         await desk.close()
     }
 
-    /// The lines of a receipt that the app let go of come from disk with nobody asking, also when the view was
-    /// away while they were read.
+    /// The lines of a receipt that the presenter holds on disk are asked for automatically once the receipt
+    /// opens, never while Live, and are asked for again if the view leaves and returns before they arrive.
     @Test func theOlderLinesOfAReceiptComeFromDiskByThemselves() async throws {
         let desk = try await Desk()
-        let held = UInt64(RecordLog.capacity), last = 2_000 + held + 400
-        let c = try await desk.h.setUpComputer("web")
-        await desk.write(
-            [Desk.checkpoint(1100, c, 101, parent: nil)] + (2_000..<last).map { Desk.host($0, c, "h\($0).example") }
-                + [Desk.checkpoint(last, c, 102, parent: 101)],
-            of: c, checkpoints: [(101, nil, 1100), (102, 101, Int64(last))])
-        #expect(desk.store.recordsByComputer[c]?.value?.isTruncated == true)
+        let c = desk.addComputer("web", state: .running)
+        let recentLines: [RecordLine] = (2_400..<2_500).map { Desk.host($0, c, "h\($0).example") }
+            + [Desk.checkpoint(2_500, c, 102, parent: 101)]
+        let fullLines: [RecordLine] = [Desk.checkpoint(1100, c, 101, parent: nil)]
+            + (2_000..<2_500).map { Desk.host($0, c, "h\($0).example") }
+            + [Desk.checkpoint(2_500, c, 102, parent: 101)]
+        desk.write(
+            recentLines, of: c, checkpoints: [(101, nil, 1100), (102, 101, 2_500)],
+            disk: PresenterRecordPage.Disk(isReading: false, hasOlder: true), mayLackLines: true)
+        desk.backend.modifyRecord(computer: c) { record in
+            record.receiptPages[.init(from: 101, to: 102)] = WorkspaceTestWire.receiptPage(
+                rows: recentLines.reversed().map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) },
+                status: .cut,
+                segments: [PresenterTestWire.receiptSegment(computer: c, name: "web", after: 1100, through: 2_500, isCut: true)],
+                mayLackLines: true,
+                disk: PresenterRecordPage.Disk(isReading: false, hasOlder: true))
+        }
+        desk.backend.bump(.record, notify: false)
+        desk.h.sync()
         desk.open(c)
-        try await desk.shows("the lines held") { desk.view.record.isCurrent && desk.rows.count > 1000 }
-        #expect(desk.view.record.disk.extraLines.isEmpty && !desk.view.record.disk.isLoadingOlder, "live they wait to be asked for")
+        try await desk.shows("the lines held") { desk.view.record.isCurrent && desk.rows.count > 50 }
+        #expect(desk.backend.recordedActions.filter { $0.kind == "read_older" }.isEmpty, "live they wait to be asked for")
 
-        desk.store.openReceipt(computer: c, span: ReceiptSpan(from: 101, to: 102))
-        try await desk.shows("a page on its way") { desk.view.record.disk.isLoadingOlder }
+        desk.openReceipt(c, span: ReceiptSpan(from: 101, to: 102))
+        try await desk.shows("read_older sent automatically") {
+            desk.backend.recordedActions.count { $0.kind == "read_older" } == 1
+        }
+        // Unmounting cancels receipt auto-load state; remounting asks again while older lines remain unread.
         desk.view.removeFromSuperview()
-        #expect(!desk.view.record.disk.isLoadingOlder)
         desk.floor.addSubview(desk.view)
-        try await waitUntil("the lines on disk", timeout: .seconds(5)) {
-            desk.draw()
-            return desk.view.record.disk.extraLines.contains { $0.seq == 2_000 }
+        try await desk.shows("read_older asked again after remount") {
+            desk.backend.recordedActions.count { $0.kind == "read_older" } == 2
+        }
+        // Presenter delivers older lines from disk.
+        desk.backend.modifyRecord(computer: c) { record in
+            record.receiptPages[.init(from: 101, to: 102)] = WorkspaceTestWire.receiptPage(
+                rows: fullLines.reversed().map { WorkspaceTestWire.presenterRow(from: $0, rowComputer: c) },
+                status: .cut,
+                segments: [PresenterTestWire.receiptSegment(computer: c, name: "web", after: 1100, through: 2_500, isCut: false)],
+                mayLackLines: false,
+                disk: PresenterRecordPage.Disk(isReading: false, hasOlder: false, reachedStart: true))
+        }
+        desk.backend.bump(.record, notify: false)
+        desk.h.sync()
+        try await desk.shows("the lines on disk") {
+            desk.view.record.model.rows.contains { $0.id.seq == 2_000 }
         }
         await desk.close()
     }
@@ -842,7 +1112,8 @@ private final class Desk {
     @Test func aReportIsNeverShownAsAFactAndIsOneClickAway() async throws {
         let desk = try await Desk()
         try await desk.computer { c in
-            [Desk.host(1000, c, "a.example"), Desk.line(1001, c, "report", ["text": "all tests pass", "source": "agent"], inside: "agent"),
+            [Desk.host(1000, c, "a.example"),
+             Desk.line(1001, c, "report", ["text": .string("all tests pass"), "source": .string("agent")], inside: "agent"),
              Desk.host(1002, c, "bad.example", refused: true)]
         }
         #expect(desk.place("all tests pass") == nil, "reports are hidden at first")
@@ -883,7 +1154,7 @@ private final class Desk {
         #expect(desk.bar.tabs[2].detail == "2" && desk.bar.tabs[3].detail == "0")
         // By the place of the key, as on AZERTY where the digits type signs.
         try desk.key(20, "\"")
-        #expect(desk.store.lens(of: id) == .network && desk.bar.tabs[2].isOn)
+        #expect(desk.windowState.lens(of: id) == .network && desk.bar.tabs[2].isOn)
         #expect(desk.lines == ["b.example", "a.example"])
         #expect(desk.inspector.blocks.first == .head("b.example"), "the first host is shown without a pick")
         try desk.select("a.example")
@@ -907,9 +1178,9 @@ private final class Desk {
         #expect(desk.shell.dock(for: .computer(id)) == .boundary && desk.spine.boundary.isOn)
         try desk.key(11, "b")
         try desk.key(15, "r")
-        #expect(desk.store.scope(of: id) == .receipt(ReceiptSpan(endingAt: 101)))
+        #expect(desk.windowState.scope(of: id) == .receipt(ReceiptSpan(endingAt: 101)))
         try desk.key(15, "r")
-        #expect(desk.store.scope(of: id).isLive)
+        #expect(desk.windowState.scope(of: id).isLive)
         try desk.key(38, "j")
         #expect(desk.table.selection == desk.table.page.id(at: 1))
         try desk.key(3, "f")
@@ -921,8 +1192,11 @@ private final class Desk {
         try desk.key(36, "\r")
         #expect(desk.window.firstResponder === desk.table.table && desk.table.selection != nil)
         #expect(desk.lines == ["b.example"])
+        desk.backend.clearRecordedActions()
         try desk.key(17, "t")
-        #expect(desk.store.underWay(.computer(id), kind: .createCheckpoint) != nil)
+        #expect(desk.backend.recordedActions.contains {
+            $0.kind == "call" && $0.data?["kind"]?.stringValue == "checkpoints" && $0.data?["data"]?["kind"]?.stringValue == "create"
+        })
         await desk.close()
     }
 
@@ -961,14 +1235,14 @@ private final class Desk {
         let desk = try await Desk()
         let id = try await desk.computer { c in
             (0..<5).map { Desk.host(1000 + $0, c, "api.example") }
-                + [Desk.line(1010, c, "report", ["text": "said so"], inside: "agent"), Desk.file(1011, c, "/home/a/x/file")]
+                + [Desk.line(1010, c, "report", ["text": .string("said so")], inside: "agent"), Desk.file(1011, c, "/home/a/x/file")]
         }
         try desk.key(20, "3")
         desk.view.filter.text = "api"
         desk.view.filter.kinds = [.fileChange]
         desk.draw()
         try desk.follow("1\u{202F}002")
-        #expect(desk.store.lens(of: id) == .record)
+        #expect(desk.windowState.lens(of: id) == .record)
         try await desk.shows("the line in its run") {
             desk.table.selection?.value(as: RecordLineID.self)?.seq == 1002 && desk.view.record.isCurrent && desk.lines.count > 4
         }
@@ -985,7 +1259,7 @@ private final class Desk {
         desk.shell.setInspectorOpen(true, computer: id, lens: .record)
         desk.draw()
         try desk.follow("Show in Diff")
-        #expect(desk.store.lens(of: id) == .diff)
+        #expect(desk.windowState.lens(of: id) == .diff)
         desk.showRecordLine(1003)
         try await desk.shows("the host") { desk.table.selection?.value(as: RecordLineID.self)?.seq == 1003 && desk.view.record.isCurrent }
         try desk.follow("Boundary")
@@ -994,28 +1268,29 @@ private final class Desk {
     }
 
     @Test func diffListsWhatTheEngineComparedUnderItsGaps() async throws {
-        func file(_ path: String, _ kind: String, _ before: UInt64?, _ after: UInt64?) -> DiffRow {
-            Wire.decode(DiffRow.self, ["path": path, "kind": kind, "size_before": Wire.null(before), "size_after": Wire.null(after)] as [String: Any])
-        }
         let desk = try await Desk()
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
             [Desk.checkpoint(1100, c, 101, parent: nil), Desk.file(1110, c, "/home/a/app/changed"),
-             Desk.line(1120, c, "gap", ["count": 12, "source": "disk_tap", "why": "ring full"], outside: "recorder"),
+             Desk.line(1120, c, "gap", ["count": .uint(12), "source": .string("disk_tap"), "why": .string("ring full")], outside: "recorder"),
              Desk.checkpoint(1200, c, 102, parent: 101), Desk.file(1300, c, "/home/a/since")]
         }
         // An engine that cannot compare them: the record's own changes, and why.
-        desk.store.selectLens(.diff, computer: id)
+        desk.backend.stageDiff(nil, computer: id, from: 101, to: 102, code: .notSupportedInMvp)
+        desk.h.sync()
+        desk.selectLens(.diff, of: id)
         try await desk.shows("the record's changes, and why") {
             desk.lines.contains("— File changes in the record")
                 && desk.view.remarks.contains { $0.accessibilityIdentifier() == "ravine.workspace.remark.diff" }
         }
 
-        desk.engine.locked {
-            desk.engine.diff = CheckpointDiff(rows: [
-                file("/home/a/app/changed", "changed", 3000, 1200), file("/home/a/new", "added", nil, 1200), file("/home/a/old", "removed", 420, nil),
-            ], gaps: [])
-        }
-        desk.store.tryAgain()
+        desk.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [
+                PresenterTestWire.diffRow(path: "/home/a/app/changed", kind: .changed, sizeBefore: 3000, sizeAfter: 1200),
+                PresenterTestWire.diffRow(path: "/home/a/new", kind: .added, sizeBefore: nil, sizeAfter: 1200),
+                PresenterTestWire.diffRow(path: "/home/a/old", kind: .removed, sizeBefore: 420, sizeAfter: nil),
+            ]),
+            computer: id, from: 101, to: 102)
+        desk.h.sync()
         try await desk.shows("the files") { desk.place("/home/a/new") != nil && desk.bar.tabs[1].detail == "3" }
         #expect(desk.lines == ["12 lines missing from the record · \(WorkbenchFormat.clock(ns: Desk.base + 1120 * Desk.second))",
                                "/home/a/app/changed", "/home/a/new", "/home/a/old"])
@@ -1028,7 +1303,7 @@ private final class Desk {
         try desk.select("/home/a/app/changed")
         #expect(desk.inspector.blocks.first == .head("changed"))
         try desk.follow("1\u{202F}110")
-        #expect(desk.store.lens(of: id) == .record)
+        #expect(desk.windowState.lens(of: id) == .record)
         // A file asked for that is not among those compared selects no other in its place.
         desk.shell.setInspectorOpen(true, computer: id, lens: .record)
         desk.showRecordLine(1300)
@@ -1042,15 +1317,76 @@ private final class Desk {
         await desk.close()
     }
 
+    /// Polish #5: navigating `(101,102) -> nil -> (102,103)` clears any stale picked file from the first pair,
+    /// and while the next pair's diff is loading (`hasDiff == false`), `"Not among the changes from #102 to #103."`
+    /// never flashes in the inspector.
+    @Test func diffLensStalePairAndLoadingNotListedNeverFlashInWorkspace() async throws {
+        let desk = try await Desk()
+        let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200), (103, 102, 1300)]) { c in
+            [Desk.checkpoint(1100, c, 101, parent: nil),
+             Desk.file(1150, c, "/home/a/from-first"),
+             Desk.checkpoint(1200, c, 102, parent: 101),
+             Desk.file(1250, c, "/home/a/only-in-record"),
+             Desk.checkpoint(1300, c, 103, parent: 102)]
+        }
+        desk.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [
+                PresenterTestWire.diffRow(path: "/home/a/from-first", kind: .added, sizeAfter: 100),
+            ]),
+            computer: id, from: 101, to: 102)
+        // Diff for (102, 103) is still loading (`value: nil`).
+        desk.backend.stageDiff(nil, computer: id, from: 102, to: 103, isShown: true)
+        desk.h.sync()
+
+        desk.openReceipt(id, span: ReceiptSpan(from: 101, to: 102))
+        desk.selectLens(.diff, of: id)
+        desk.shell.setInspectorOpen(true, computer: id, lens: .diff)
+        try await desk.shows("first pair loaded") { desk.view.diff.hasDiff && desk.place("/home/a/from-first") != nil }
+        try desk.select("/home/a/from-first")
+        #expect(desk.view.diff.picked == RowID(FilePath("/home/a/from-first")))
+
+        // Cross through `pair == nil` (first checkpoint #101 has no prior checkpoint).
+        desk.openReceipt(id, span: ReceiptSpan(endingAt: 101))
+        try await desk.shows("nil pair clears stale pick") { desk.view.diff.pair == nil && desk.view.diff.picked == nil }
+
+        // Open (102, 103) while its diff is still loading.
+        desk.openReceipt(id, span: ReceiptSpan(from: 102, to: 103))
+        try await desk.shows("second pair loading") {
+            desk.view.diff.pair == DiffLens.DiffPair(from: 102, to: 103) && !desk.view.diff.hasDiff
+        }
+        #expect(desk.view.diff.picked == nil && desk.view.diff.notListed == nil)
+
+        // Ask to show `/home/a/only-in-record` while (102, 103) is still loading: `notListed` must NOT flash!
+        desk.view.diff.picked = RowID(FilePath("/home/a/only-in-record"))
+        desk.draw()
+        #expect(!desk.view.diff.hasDiff)
+        #expect(desk.view.diff.notListed == nil)
+        #expect(!desk.says("Not among the changes from #102 to #103.", in: desk.inspector))
+
+        // Once the diff response arrives without `/home/a/only-in-record`, `notListed` appears cleanly.
+        desk.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [
+                PresenterTestWire.diffRow(path: "/home/a/other-file", kind: .added, sizeAfter: 50),
+            ]),
+            computer: id, from: 102, to: 103)
+        desk.h.sync()
+        try await desk.shows("diff arrives and notListed shows") {
+            desk.view.diff.hasDiff && desk.says("Not among the changes from #102 to #103.", in: desk.inspector)
+        }
+        #expect(desk.view.diff.notListed == FilePath("/home/a/only-in-record"))
+        await desk.close()
+    }
+
     @Test func trafficGroupsCallsUnderTheirConversation() async throws {
         let desk = try await Desk()
-        func call(_ seq: UInt64, _ c: UInt64, _ side: String, _ conversation: String, _ fields: [String: Any] = [:]) -> RecordLine {
-            Desk.line(seq, c, "model_call", ["side": side, "conversation": conversation, "request": 1].merging(fields) { $1 })
+        func call(_ seq: UInt64, _ c: UInt64, _ side: String, _ conversation: String, _ fields: [String: JSONValue] = [:]) -> RecordLine {
+            Desk.line(seq, c, "model_call", ["side": .string(side), "conversation": .string(conversation), "request": .uint(1)].merging(fields) { $1 })
         }
         let id = try await desk.computer { c in
-            [call(1000, c, "request", "old", ["model": "m-1"]), call(1001, c, "reply", "old", ["status": 200, "tokens_in": 1200, "ms": 1800]),
-             call(1010, c, "request", "new", ["model": "m-2"]),
-             Desk.line(1020, c, "gap", ["count": 3, "source": "boundary"], outside: "recorder")]
+            [call(1000, c, "request", "old", ["model": .string("m-1")]),
+             call(1001, c, "reply", "old", ["status": .int(200), "tokens_in": .uint(1200), "ms": .uint(1800)]),
+             call(1010, c, "request", "new", ["model": .string("m-2")]),
+             Desk.line(1020, c, "gap", ["count": .uint(3), "source": .string("boundary")], outside: "recorder")]
         }
         try desk.key(21, "4")
         #expect(desk.rows.map(\.isSection) == [true, false, true, false])
@@ -1073,12 +1409,12 @@ private final class Desk {
     /// A tool call that was refused stands out among those the model made.
     @Test func aRefusedToolCallStandsOutInItsRequest() async throws {
         let desk = try await Desk()
-        let own: [String: Any] = ["conversation": "c", "request": 1]
+        let own: [String: JSONValue] = ["conversation": .string("c"), "request": .uint(1)]
         _ = try await desk.computer { c in
             [
-                Desk.line(1000, c, "model_call", own.merging(["side": "request", "model": "m-1"]) { $1 }),
-                Desk.line(1001, c, "tool_call", own.merging(["side": "request", "tool": "bash", "command": "ls"]) { $1 }),
-                Desk.line(1002, c, "tool_call", own.merging(["side": "reply", "tool": "bash", "command": "ls", "status": "denied"]) { $1 }),
+                Desk.line(1000, c, "model_call", own.merging(["side": .string("request"), "model": .string("m-1")]) { $1 }),
+                Desk.line(1001, c, "tool_call", own.merging(["side": .string("request"), "tool": .string("bash"), "command": .string("ls")]) { $1 }),
+                Desk.line(1002, c, "tool_call", own.merging(["side": .string("reply"), "tool": .string("bash"), "command": .string("ls"), "status": .string("denied")]) { $1 }),
             ]
         }
         try desk.key(21, "4")
@@ -1093,14 +1429,48 @@ private final class Desk {
     @Test func panelsOfTheExtensionsStandOverTheCalls() async throws {
         let desk = try await Desk()
         let id = try await desk.computer(checkpoints: [(101, nil, 1100)]) { c in [Desk.checkpoint(1100, c, 101, parent: nil)] }
+        desk.backend.stagePanels(.members([
+            "panels": .array([
+                .members([
+                    "extension": .string("anthropic"),
+                    "panel": .string("usage"),
+                    "title": .string("Usage"),
+                    "where": .string("traffic"),
+                ]),
+            ]),
+        ]))
+        desk.backend.stagePanel(
+            .members([
+                "id": .string("usage"),
+                "title": .string("Usage"),
+                "where": .string("traffic"),
+                "rows": .string("calls"),
+                "read": .uint(2),
+                "skipped": .uint(0),
+                "counted": .uint(1),
+                "calls_split": .uint(0),
+                "widgets": .array([
+                    .members([
+                        "kind": .string("summary"),
+                        "items": .array([
+                            .members(["label": .string("Input"), "value": .uint(1300)]),
+                            .members(["label": .string("Output"), "value": .uint(420)]),
+                            .members(["label": .string("Cache read"), "value": .uint(900)]),
+                            .members(["label": .string("Cache write"), "value": .uint(150)]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            computer: id, extension: "anthropic", panel: "usage")
+        desk.h.sync()
+
         try desk.key(21, "4")
-        try await desk.shows("no panel") { desk.store.trafficPanels.value != nil && desk.views(ExtensionStrip.self).first?.isHidden == true }
+        try await desk.shows("no panel") {
+            (try? desk.bridge.traffic(on: .local).value) != nil && desk.views(ExtensionStrip.self).first?.isHidden == true
+        }
         #expect(desk.view.lensView.frame.minY == desk.bar.frame.maxY, "it takes no room")
-        let digest = try #require(desk.engine.locked { desk.engine.extensionStore.digest("anthropic") })
-        desk.engine.locked { desk.engine.autoFinish = true }
-        await desk.store.submitAnswered(.installExtension(computer: id, id: "anthropic", shownDigest: digest), history: desk.history)
-        desk.engine.locked { desk.engine.autoFinish = false }
-        try await desk.h.converge("installed")
+
+        desk.enableExtension(computer: id, id: "anthropic")
         try await desk.shows("the panel") { desk.views(ExtensionStrip.self).first.map { desk.says("1\u{2009}300", in: $0) } == true }
         let panels = try #require(desk.views(ExtensionStrip.self).first)
         #expect(panels.frame.minY == desk.bar.frame.maxY && panels.frame.maxY == desk.view.lensView.frame.minY)
@@ -1113,7 +1483,7 @@ private final class Desk {
         // The frame of a text reaches 2 points past its letters.
         #expect(summary.convert(summary.bounds, to: panels).minX == 12)
         #expect(try #require(summary.cell).cellSize(forBounds: room).height <= summary.frame.height + 1, "a value is cut")
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 101))
+        desk.openReceipt(id, span: ReceiptSpan(endingAt: 101))
         desk.draw()
         #expect(desk.views(ExtensionStrip.self).isEmpty, "a panel folds the whole record, not a receipt")
         await desk.close()
@@ -1137,22 +1507,38 @@ private final class Desk {
 
         // A record that cannot be read again keeps its lines and says so.
         try desk.key(18, "1")
-        desk.engine.locked { desk.engine.failNextRead["records:\(id)"] = .failed(.logDamaged, message: "log_damaged") }
-        await desk.store.loadRecords(computer: id)
+        desk.backend.modifyRecord(computer: id) { $0.code = .logDamaged }
+        desk.backend.bump(.record, notify: false)
+        desk.h.sync()
         try await desk.shows("the failure") { desk.view.remarks.contains { $0.accessibilityIdentifier() == "ravine.workspace.remark.stale" } }
         #expect(desk.says("Lines from the last read.") && desk.place("a.example") != nil)
         let retry = try #require(desk.view.remarks.first?.act)
         #expect(retry.title == "Try again" && !retry.isHidden)
+        desk.backend.clearRecordedActions()
+        desk.backend.setActHandler { action, backend in
+            if action.kind == "read_again" {
+                backend.modifyRecord(computer: id) { $0.code = nil }
+                backend.bump(.record, notify: true)
+            }
+            return .queued(0)
+        }
         retry.onPress?()
         try await desk.shows("it read again") { desk.view.remarks.isEmpty }
+        #expect(desk.backend.recordedActions.contains { $0.kind == "read_again" })
         await desk.close()
     }
 
     /// Lines the app cannot read stand apart from every kind, as their bytes.
     @Test func linesTheAppCannotReadAreShownAsTheirBytes() async throws {
         let desk = try await Desk()
-        desk.engine.locked { desk.engine.unreadableRecordLineAt = 1001 }
-        try await desk.computer { c in (0..<3).map { Desk.host(1000 + $0, c, "h\($0).example") } }
+        let c = desk.addComputer("web", state: .running)
+        let rawBad = #"{"v":1,"seq":1001,"time":"not a time","computer":"c\#(c)","source":{"outside":"boundary"},"is":"fact","kind":"host_reached"}"#
+        desk.write(
+            [Desk.host(1000, c, "h0.example"), Desk.host(1002, c, "h2.example")],
+            unreadable: [PresenterTestWire.unreadableRow(
+                seq: 1001, sub: 0, computer: c, reason: "bad time", text: rawBad, spoken: rawBad, raw: rawBad)],
+            of: c)
+        desk.open(c)
         try await desk.shows("the remark") { !desk.view.remarks.isEmpty }
         let remark = try #require(desk.view.remarks.first)
         #expect(remark.text.stringValue == "A line this app cannot read." && remark.act.title == "Show")
@@ -1173,7 +1559,21 @@ private final class Desk {
     @Test func aForkIsNamedMadeAndOffered() async throws {
         let desk = try await Desk()
         let id = try await desk.computer(checkpoints: [(101, nil, 1100)]) { c in [Desk.checkpoint(1100, c, 101, parent: nil)] }
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 101))
+        let forkAction = OSAllocatedUnfairLock<(id: UInt64, call: JSONValue)?>(initialState: nil)
+        desk.backend.setActHandler { action, backend in
+            guard action.kind == "call", let call = action.data else { return .queued(0) }
+            let actionId: UInt64 = 42
+            forkAction.withLock { $0 = (actionId, call) }
+            backend.stageActions(.members([
+                "v": .int(10),
+                "under_way": .array([
+                    .members(["id": .uint(actionId), "call": call, "phase": .string("accepted"), "op": .uint(99)]),
+                ]),
+                "ended": .array([]), "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+            ]), notify: true)
+            return .queued(actionId)
+        }
+        desk.openReceipt(id, span: ReceiptSpan(endingAt: 101))
         try await desk.shows("the receipt") { !desk.spine.fork.isHidden && desk.spine.fork.title == "Fork #101" }
         #expect(desk.spine.checkpoint.isHidden && desk.spine.boundary.isHidden && !desk.spine.live.isHidden)
         desk.spine.fork.onPress?()
@@ -1188,15 +1588,28 @@ private final class Desk {
         form.name.text = "twin"
         form.name.onChange?("twin")
         form.name.onSubmit?()
-        try await desk.shows("the engine at work") { !desk.engine.runningOps.isEmpty && form.submit.isBusy }
+        try await desk.shows("the engine at work") { forkAction.withLock { $0 != nil } && form.submit.isBusy }
         #expect(desk.spine.card?.isOpen == true && !desk.spine.fork.isHidden, "the card says how it stands until it is made")
         // It is offered by the name it was made with, whatever the field says since.
         form.name.text = "another"
-        desk.engine.finishAll()
+        let finished = try #require(forkAction.withLock { $0 })
+        let twinId = desk.addComputer("twin", state: .stopped, parentComputer: id, parentCheckpoint: 101)
+        desk.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array([]),
+            "ended": .array([
+                .members([
+                    "id": .uint(finished.id), "call": finished.call, "phase": .string("accepted"),
+                    "op": .uint(99), "end": .string("done"), "is_past": .bool(false),
+                ]),
+            ]),
+            "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]), notify: true)
+        desk.h.sync()
         try await desk.shows("the way to it") { !desk.spine.forked.isHidden && !desk.spine.hasPopover }
         #expect(desk.spine.forked.title == "Open twin" && desk.spine.fork.isHidden)
         desk.spine.forked.onPress?()
-        #expect(desk.store.activeComputerId == desk.store.projection?.computers.first { $0.name == "twin" }?.id)
+        #expect(desk.windowState.activeComputerId == twinId)
         await desk.close()
     }
 
@@ -1205,8 +1618,19 @@ private final class Desk {
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
             [Desk.checkpoint(1100, c, 101, parent: nil), Desk.checkpoint(1200, c, 102, parent: 101)]
         }
+        desk.backend.setActHandler { action, backend in
+            guard action.kind == "export_receipt" else { return .queued(0) }
+            let jobId: UInt64 = 88
+            backend.stageJobResult(
+                id: jobId,
+                PresenterTestWire.jobAnswer(
+                    id: jobId, what: "export_receipt", state: .ended,
+                    result: .string("# Receipt #101 to #102 of computer \(id)\n")),
+                notify: true)
+            return .queued(jobId)
+        }
         #expect(!desk.view.receipt(.copy) && !desk.view.receipt(.export), "live, there is none")
-        desk.store.openReceipt(computer: id, span: ReceiptSpan(from: 101, to: 102))
+        desk.openReceipt(id, span: ReceiptSpan(from: 101, to: 102))
         try await desk.shows("the receipt") { !desk.spine.copyPlaceIsHidden }
         #expect(desk.spine.caption.text == "RECEIPT" && desk.spine.ends.text == "#101 → #102")
         var copied: [String] = []
@@ -1228,17 +1652,30 @@ private final class Desk {
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
             [Desk.checkpoint(1100, c, 101, parent: nil), Desk.checkpoint(1200, c, 102, parent: 101)]
         }
+        let nextJob = OSAllocatedUnfairLock(initialState: UInt64(100))
+        desk.backend.setActHandler { action, backend in
+            guard action.kind == "export_receipt" else { return .queued(0) }
+            let jobId = nextJob.withLock { n -> UInt64 in n += 1; return n }
+            let dest = action.data?["dest_path"]?.stringValue ?? "/tmp/never-written.md"
+            backend.stageJobResult(
+                id: jobId,
+                PresenterTestWire.jobAnswer(
+                    id: jobId, what: "export_receipt", state: .ended,
+                    result: .members(["kind": .string("written"), "data": .string(dest)])),
+                notify: true)
+            return .queued(jobId)
+        }
         var choose: [@MainActor (URL?) -> Void] = []
         desk.spine.chooseFile = { _, _, _, then in choose.append(then) }
         let span = ReceiptSpan(from: 101, to: 102), place = URL(fileURLWithPath: "/tmp/never-written.md")
         func ask() async throws {
-            desk.store.openReceipt(computer: id, span: span)
+            desk.openReceipt(id, span: span)
             try await desk.shows("the receipt") { !desk.spine.copyPlaceIsHidden && !desk.spine.fileExport.isBusy }
             desk.spine.saveExport(.markdown, span, desk.spine.history)
         }
         func written() async -> Int {
             for _ in 0..<20 { await Task.yield() }
-            return desk.engine.reads(of: "export:101-102").count
+            return desk.backend.recordedActions.count { $0.kind == "export_receipt" }
         }
         try await ask()
         #expect(desk.spine.fileExport.isBusy)
@@ -1247,19 +1684,20 @@ private final class Desk {
 
         // The spine went back to Live while the panel was open, and then to the same receipt again.
         try await ask()
-        desk.store.returnToLive(computer: id)
+        desk.returnToLive(id)
         try await desk.shows("live") { desk.spine.copyPlaceIsHidden }
         choose.removeLast()(place)
         #expect(await written() == 0 && !desk.spine.fileExport.isBusy, "the receipt was left")
 
         try await ask()
         choose.removeLast()(place)
-        try await desk.shows("the write") { desk.engine.reads(of: "export:101-102").count == 1 && !desk.spine.fileExport.isBusy }
+        try await desk.shows("the write") {
+            desk.backend.recordedActions.count { $0.kind == "export_receipt" } == 1 && !desk.spine.fileExport.isBusy
+        }
 
         try await ask()
         let drawn = desk.spine.history
-        desk.engine.rebuild()
-        try await desk.h.converge("the next history")
+        desk.rebuildHistory()
         choose.removeLast()(place)
         #expect(await written() == 1, "another history")
         // Asked for by a control of the history before, no panel opens at all.
@@ -1272,13 +1710,52 @@ private final class Desk {
         let desk = try await Desk()
         let id = try await desk.computer { c in [Desk.host(1000, c, "a.example")] }
         #expect(desk.view.importLine == nil && desk.bar.frame.minY == 58)
-        desk.engine.locked { desk.engine.autoFinish = true }
-        await desk.store.submitAnswered(
-            .importFiles(computer: id, spec: ImportSpec(source: "/Users/ana/app", dest: "app")), history: desk.history)
-        desk.engine.locked { desk.engine.autoFinish = false }
+        desk.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array([]),
+            "ended": .array([]),
+            "sequences": .array([]),
+            "imports": .array([
+                .members([
+                    "computer": .uint(id),
+                    "op": .uint(5),
+                    "state": .string("ended"),
+                    "event": .members([
+                        "computer": .uint(id),
+                        "op": .uint(5),
+                        "spec": .members([
+                            "source": .string("/Users/ana/app"),
+                            "dest": .string("app"),
+                            "include_ignored": .bool(false),
+                            "include_env": .bool(false),
+                            "https_remotes": .bool(false),
+                        ]),
+                        "outcome": .members(["kind": .string("done")]),
+                        "summary": .members([
+                            "files": .uint(3), "dirs": .uint(1), "links": .uint(0), "bytes": .uint(420),
+                            "skipped_ignored": .uint(0), "skipped_env": .uint(0), "skipped_links_outside": .uint(0),
+                            "skipped_special": .uint(0), "skipped_unreadable": .uint(0),
+                            "repositories": .uint(0), "ssh_remotes": .uint(0),
+                            "remotes_rewritten": .uint(0), "credentials_removed": .uint(0), "attempts": .uint(1),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            "failed": .array([]),
+            "jobs": .array([]),
+        ]))
+        desk.h.sync()
         try await desk.shows("the line") { desk.view.importLine?.isHidden == false && desk.bar.frame.minY == 90 }
         #expect(desk.view.importLine?.accessibilityIdentifier() == RavineAccessibilityID.importLine)
-        desk.store.dismissImport(computer: id)
+        desk.backend.clearRecordedActions()
+        try desk.bridge.dismissImport(computer: id, on: .local)
+        #expect(desk.backend.recordedActions.contains { $0.kind == "dismiss_import" })
+        desk.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array([]), "ended": .array([]), "sequences": .array([]),
+            "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]))
+        desk.h.sync()
         try await desk.shows("it gone") { desk.view.importLine?.isHidden == true && desk.bar.frame.minY == 58 }
         // The More menu opens the form in the window.
         desk.spine.openMore()
@@ -1301,7 +1778,7 @@ private final class Desk {
     @Test(arguments: [960.0, 1119, 1260, 1600]) func nothingInTheBarsIsCutOrOverlaps(_ width: CGFloat) async throws {
         let desk = try await Desk(width: width)
         let id = try await desk.computer(checkpoints: [(101, nil, 1100), (102, 101, 1200)]) { c in
-            [Desk.checkpoint(1100, c, 101, parent: nil), Desk.line(1101, c, "report", ["text": "x"], inside: "agent"),
+            [Desk.checkpoint(1100, c, 101, parent: nil), Desk.line(1101, c, "report", ["text": .string("x")], inside: "agent"),
              Desk.checkpoint(1200, c, 102, parent: 101)]
         }
         desk.shell.setInspectorOpen(true, computer: id, lens: .record)
@@ -1317,7 +1794,7 @@ private final class Desk {
             }
         }
         for scope in [ComputerScope.live, .receipt(ReceiptSpan(from: 101, to: 102))] {
-            if case .receipt(let span) = scope { desk.store.openReceipt(computer: id, span: span) }
+            if case .receipt(let span) = scope { desk.openReceipt(id, span: span) }
             desk.draw()
             check(desk.bar.tabs + [desk.bar.reports, desk.bar.kinds, desk.bar.scope, desk.bar.field, desk.bar.inspector], in: desk.bar)
             let s = desk.spine
@@ -1339,17 +1816,17 @@ private final class Desk {
         // The columns of Network stand over the rows, and the filter has the keyboard.
         try desk.key(20, "3")
         desk.bar.field.focus()
-        try await desk.done(.stop(computer: id))
+        desk.setComputerState(id, .stopped)
         desk.spine.openMore()
         desk.bar.field.focus()
-        try await desk.done(.drop(computer: id))
-        try #require(desk.store.projection?.computer(id) == nil)
+        desk.dropComputer(id)
+        try #require(desk.bridge.projection?.computer(id) == nil)
         try await desk.shows("the words") { desk.says("This computer no longer exists.") }
         #expect(desk.view.subviews.filter { !$0.isHidden } == [desk.view.blank], "something of it is still there")
         #expect(!desk.spine.hasPopover && desk.window.firstResponder === desk.window)
         #expect(desk.spine.isHidden && !desk.view.takeEscape())
         // Its views, its tasks and its lenses go with it.
-        let other = try await desk.h.setUpComputer("next")
+        let other = desk.addComputer("next", state: .running)
         autoreleasepool { desk.open(other) }
         for _ in 0..<50 where view != nil { try await Task.sleep(for: .milliseconds(10)) }
         #expect(view == nil, "the workspace is held after it left the window")
@@ -1364,8 +1841,10 @@ private final class Desk {
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
             // An action is sent in the history it was drawn in, never in the one of the moment it is sent.
-            for call in text.components(separatedBy: "submit(").dropFirst() {
-                #expect(!call.prefix(160).contains("store.projection?.history"), "a live history in \(file.lastPathComponent)")
+            for callSite in ["submit(", "bridge.act(", "bridge.send("] {
+                for call in text.components(separatedBy: callSite).dropFirst() {
+                    #expect(!call.prefix(160).contains("bridge.projection?.history"), "a live history in \(file.lastPathComponent)")
+                }
             }
             for word in ["import SwiftUI", "NSViewRepresentable", "NSHostingView", "addLocalMonitorForEvents", "NSMenu(", "NSPopUpButton", "NSPopover", "NSAlert"] {
                 #expect(!text.contains(word), "\(word) in \(file.lastPathComponent)")

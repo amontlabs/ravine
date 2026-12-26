@@ -302,21 +302,19 @@ enum PresenterTestWire {
         } else if let outside {
             sourceVal = .object(["outside": .string(outside)])
         } else {
-            var ev: [String: JSONValue] = ["seq": .uint(eventSeq ?? seq)]
+            var ev: [String: JSONValue] = ["engine_event": .uint(eventSeq ?? seq)]
             if let history { ev["history"] = .string(history) }
-            sourceVal = .object(["engine_event": .object(ev)])
+            sourceVal = .object(ev)
         }
-        var stored: [String: JSONValue] = [
-            "v": .int(1),
-            "seq": .uint(seq),
-            "prev": .string(String(repeating: "0", count: 64)),
-            "time": .string(rfc3339(ns: timeNs)),
-            "computer": .string(scopeStr),
-            "source": sourceVal,
-            "is": .string(isWhat.rawValue),
-            "kind": .string(kind),
-        ]
-        for (k, v) in fields { stored[k] = v }
+        var stored: [String: JSONValue] = fields
+        stored["v"] = .int(inside != nil ? 2 : 1)
+        stored["seq"] = .uint(seq)
+        stored["prev"] = .string(String(repeating: "0", count: 64))
+        stored["time"] = .string(rfc3339(ns: timeNs))
+        stored["computer"] = .string(scopeStr)
+        stored["source"] = sourceVal
+        stored["is"] = .string(isWhat.rawValue)
+        stored["kind"] = .string(kind)
         let rawText = String(decoding: JSONValue.object(stored).json(), as: UTF8.self)
 
         let shown: String

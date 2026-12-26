@@ -35,18 +35,26 @@ struct LensRemark: Identifiable {
     /// totals alone.
     @MainActor
     static func of(
-        _ span: WorkspaceSpan, _ store: RavineStore, _ computer: UInt64, isCut: Bool, unreadable: LensAct? = nil
+        _ span: WorkspaceSpan,
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        on host: HostID = .local,
+        isCut: Bool,
+        unreadable: LensAct? = nil
     ) -> [LensRemark] {
         var remarks: [LensRemark] = []
         if let error = span.staleError {
-            let retry = LensAct("Try again", isBusy: span.state?.isLoading == true) {
-                Task { await store.loadRecords(computer: computer, full: true) }
+            let retry = LensAct("Try again") {
+                windowState.tryAgain()
+                try? bridge.readAgain(host)
             }
             remarks.append(LensRemark(
                 id: "stale", mark: .symbol("exclamationmark.triangle", .carmine), lead: "Lines from the last read.",
-                text: store.readText(error), wash: .carmineWash, act: span.isConnected ? retry : nil))
+                text: bridge.readText(error, on: host), wash: .carmineWash, act: span.isConnected ? retry : nil))
         }
-        if let count = span.unreadable.count as Int?, count > 0 {
+        if span.unreadable.count > 0 {
+            let count = span.unreadable.count
             remarks.append(LensRemark(
                 id: "unreadable", mark: .rail(.unreadable), tag: DesignCopy.EpistemicBadge.unreadable,
                 text: count == 1 ? "\(PresentedUnreadableLine.title)." : "\(count) lines this app cannot read.", act: unreadable))
@@ -56,38 +64,50 @@ struct LensRemark: Identifiable {
                 id: "gap", mark: .rail(.gap), tag: DesignCopy.EpistemicBadge.gap,
                 text: "Ravine missed part of this span, so this list may be incomplete.", wash: .amberWash))
         }
-        if let above = span.notRead, let error = store.recordsByComputer[above]?.error {
+        if let above = span.notRead,
+           let rawCode = bridge.host(host)?.computers?.first(where: { $0.id == above })?.recordCode,
+           rawCode != 0
+        {
+            let code = RavineErrorCode(rawCode: rawCode)
+            let error = RavineError.failed(code, message: code.engineName ?? "code \(rawCode)")
             remarks.append(LensRemark(
                 id: "above", mark: .symbol("exclamationmark.triangle", .carmine),
-                text: "The lines of \(store.recordName(.computer(above))) are not read. \(store.readText(error))", wash: .carmineWash))
+                text: "The lines of \(bridge.recordName(.computer(above), on: host)) are not read. \(bridge.readText(error, on: host))",
+                wash: .carmineWash))
         }
         if isCut {
             remarks.append(LensRemark(
                 id: "cut", mark: .symbol("scissors", .ink3),
-                text: "Older lines are past what the app holds: \(RecordLog.limitText)."))
+                text: "Older lines are past what the app holds: \(WorkspaceMetrics.recordLimitText)."))
         }
         return remarks
     }
 
-    /// How far the lines on disk past those held were read. Nil when all of them are here.
+    /// How far the lines on disk past those held were read, directly from `PresenterRecordPage.Disk`.
+    /// Nil when all of them are here.
     @MainActor
-    static func of(_ disk: RecordDiskBrowser, _ store: RavineStore, isConnected: Bool) -> LensRemark? {
+    static func of(
+        disk: PresenterRecordPage.Disk,
+        held: Int,
+        isSearch: Bool,
+        isConnected: Bool,
+        loadOlder: @escaping @MainActor () -> Void
+    ) -> LensRemark? {
         func older(_ title: String) -> LensAct? {
-            disk.canLoadMore && isConnected ? LensAct(title) { disk.loadOlder(using: store) } : nil
+            disk.hasOlder && isConnected ? LensAct(title, loadOlder) : nil
         }
-        if disk.isSearchingDisk { return LensRemark(id: "disk.busy", mark: .busy, text: "Searching full record on disk…") }
-        if disk.isLoadingOlder { return LensRemark(id: "disk.busy", mark: .busy, text: "Loading older lines from disk…") }
-        if let error = disk.error {
-            return LensRemark(id: "disk.error", mark: .symbol("exclamationmark.triangle", .carmine), text: error, act: older("Try again"))
+        if disk.isReading {
+            return LensRemark(
+                id: "disk.busy", mark: .busy,
+                text: isSearch ? "Searching full record on disk…" : "Loading older lines from disk…")
         }
-        if disk.atCap {
-            let count = WorkbenchFormat.number(disk.extraLines.count + disk.extraUnreadable.count)
+        if disk.isFull {
+            let count = WorkbenchFormat.number(held)
             return LensRemark(
                 id: "disk", mark: .symbol("internaldrive", .ink3),
-                text: "Showing \(count) older lines from disk. Narrow the search or kind filter to load more.")
+                text: "Showing \(count) lines from disk. Narrow the search or kind filter to load more.")
         }
-        guard disk.canLoadMore else { return nil }
-        let isSearch = disk.context?.search.isEmpty == false
+        guard disk.hasOlder else { return nil }
         return LensRemark(
             id: "disk", mark: .symbol("internaldrive", .ink3),
             text: isSearch ? "More matching lines exist earlier on disk." : "Older lines stay on disk. Scroll down or load them here.",
@@ -156,23 +176,28 @@ struct LensBlank {
     /// The state of the record itself while it is not read or the receipt has no bounds: reading, not
     /// connected, not supported, or failed with a way to read it again.
     @MainActor
-    static func of(_ span: WorkspaceSpan, _ store: RavineStore, _ computer: UInt64) -> LensBlank? {
+    static func of(
+        _ span: WorkspaceSpan,
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        on host: HostID = .local
+    ) -> LensBlank? {
         if let reason = span.unsupportedReason { return LensBlank(reason) }
         if let error = span.error {
-            return LensBlank(store.readText(error), isAlert: true, acts: [LensAct("Try again") {
-                Task { await store.loadRecords(computer: computer, full: true) }
+            return LensBlank(bridge.readText(error, on: host), isAlert: true, acts: [LensAct("Try again") {
+                windowState.tryAgain()
+                try? bridge.readAgain(host)
             }])
         }
         guard span.isRead else {
-            return span.isConnected ? LensBlank("Reading the record", isReading: true) : LensBlank(store.connectionState.userMessage)
+            return span.isConnected ? LensBlank("Reading the record", isReading: true) : LensBlank(bridge.connectionState(on: host).userMessage)
         }
         guard !span.window.isResolved else { return nil }
         guard let problem = span.boundsProblem else { return LensBlank("Reading the bounds of this receipt", isReading: true) }
         let retry = LensAct("Try again") {
-            Task {
-                store.tryAgain()
-                for id in span.boundsComputers { await store.loadCheckpoints(computer: id) }
-            }
+            windowState.tryAgain()
+            try? bridge.readAgain(host)
         }
         return LensBlank(problem, isAlert: true, acts: span.isConnected ? [retry] : [])
     }

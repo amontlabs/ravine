@@ -134,53 +134,53 @@ private final class PreviewSim: @unchecked Sendable {
     private func handleAct(_ recorded: TestPresenterBackend.RecordedAction, backend: TestPresenterBackend) throws(RavineError) -> PresenterActed {
         switch recorded.kind {
         case "preview":
-            return try lock.withLock { () throws(RavineError) in
-                guard recorded.history == nil || recorded.history == history else {
-                    throw .failed(.historyChanged, message: "history_changed")
-                }
-                let guestPort = UInt16(recorded.data?["guest_port"]?.uint64Value ?? 0)
-                let seqId = nextActionId
-                nextActionId += 1
-                if !ports.contains(where: { $0.computer == computerId && $0.kind == .forward && $0.guestPort == guestPort }) {
-                    _ = openPortLocked(guestPort: guestPort, kind: .forward)
-                }
-                if !ports.contains(where: { $0.computer == computerId && $0.kind == .preview }) {
-                    _ = openPortLocked(guestPort: 0, kind: .preview)
-                }
-                sequences.append(.members([
-                    "id": .uint(seqId), "steps": .uint(1), "at": .uint(1), "state": .string("done"),
-                ]))
-                stageNow(notify: true)
-                return .queued(seqId)
+            lock.lock()
+            defer { lock.unlock() }
+            guard recorded.history == nil || recorded.history == history else {
+                throw .failed(.historyChanged, message: "history_changed")
             }
+            let guestPort = UInt16(recorded.data?["guest_port"]?.uint64Value ?? 0)
+            let seqId = nextActionId
+            nextActionId += 1
+            if !ports.contains(where: { $0.computer == computerId && $0.kind == .forward && $0.guestPort == guestPort }) {
+                _ = openPortLocked(guestPort: guestPort, kind: .forward)
+            }
+            if !ports.contains(where: { $0.computer == computerId && $0.kind == .preview }) {
+                _ = openPortLocked(guestPort: 0, kind: .preview)
+            }
+            sequences.append(.members([
+                "id": .uint(seqId), "steps": .uint(1), "at": .uint(1), "state": .string("done"),
+            ]))
+            stageNow(notify: true)
+            return .queued(seqId)
         case "sequence":
-            return try lock.withLock { () throws(RavineError) in
-                guard recorded.history == nil || recorded.history == history else {
-                    throw .failed(.historyChanged, message: "history_changed")
-                }
-                let seqId = nextActionId
-                nextActionId += 1
-                for step in recorded.data?.items ?? [] {
-                    applyCallLocked(step)
-                }
-                sequences.append(.members([
-                    "id": .uint(seqId), "steps": .uint(UInt64(recorded.data?.items.count ?? 0)),
-                    "at": .uint(UInt64(recorded.data?.items.count ?? 0)), "state": .string("done"),
-                ]))
-                stageNow(notify: true)
-                return .queued(seqId)
+            lock.lock()
+            defer { lock.unlock() }
+            guard recorded.history == nil || recorded.history == history else {
+                throw .failed(.historyChanged, message: "history_changed")
             }
+            let seqId = nextActionId
+            nextActionId += 1
+            for step in recorded.data?.items ?? [] {
+                applyCallLocked(step)
+            }
+            sequences.append(.members([
+                "id": .uint(seqId), "steps": .uint(UInt64(recorded.data?.items.count ?? 0)),
+                "at": .uint(UInt64(recorded.data?.items.count ?? 0)), "state": .string("done"),
+            ]))
+            stageNow(notify: true)
+            return .queued(seqId)
         case "call":
-            return try lock.withLock { () throws(RavineError) in
-                guard recorded.history == nil || recorded.history == history else {
-                    throw .failed(.historyChanged, message: "history_changed")
-                }
-                let id = nextActionId
-                nextActionId += 1
-                if let call = recorded.data { applyCallLocked(call) }
-                stageNow(notify: true)
-                return .queued(id)
+            lock.lock()
+            defer { lock.unlock() }
+            guard recorded.history == nil || recorded.history == history else {
+                throw .failed(.historyChanged, message: "history_changed")
             }
+            let id = nextActionId
+            nextActionId += 1
+            if let call = recorded.data { applyCallLocked(call) }
+            stageNow(notify: true)
+            return .queued(id)
         case "preview_key":
             return lock.withLock {
                 let proxy = recorded.data?["port"]?.uint64Value ?? 0
@@ -201,14 +201,13 @@ private final class PreviewSim: @unchecked Sendable {
     }
 
     private func applyCallLocked(_ call: JSONValue) {
-        if let portsObj = call["ports"] {
-            if let open = portsObj["open"] {
-                let guestPort = UInt16(open["guest_port"]?.uint64Value ?? 0)
-                let kind = open["kind"]?.stringValue.flatMap(PortKind.init(rawValue:)) ?? .forward
-                _ = openPortLocked(guestPort: guestPort, kind: kind)
-            } else if let close = portsObj["close"] {
-                if let id = close["port"]?.uint64Value { closePortLocked(id: id) }
-            }
+        switch UserAction(engineCall: call) {
+        case .openPort(_, let guestPort, let kind):
+            _ = openPortLocked(guestPort: guestPort, kind: kind)
+        case .closePort(let id):
+            closePortLocked(id: id)
+        default:
+            break
         }
     }
 
@@ -226,7 +225,17 @@ private final class PreviewSim: @unchecked Sendable {
         let entry = PortEntry(id: id, computer: computerId, guestPort: guestPort, hostPort: hostPort, kind: kind)
         ports.append(entry)
         changes.append(.openPort)
-        tracer?.record(category: .store, name: "action.openPort", fields: ["port": "\(id)"])
+        if let tracer {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    tracer.record(category: .store, name: "action.openPort", fields: ["port": "\(id)"])
+                }
+            } else {
+                Task { @MainActor in
+                    tracer.record(category: .store, name: "action.openPort", fields: ["port": "\(id)"])
+                }
+            }
+        }
         if kind == .preview {
             keysByProxy[id] = forcedPreviewKey ?? .key(Self.key(for: id))
         }
@@ -247,9 +256,9 @@ private final class PreviewSim: @unchecked Sendable {
         }
         let key = forcedPreviewKey ?? keysByProxy[proxy] ?? .key(Self.key(for: proxy))
         let resultJSON: JSONValue = switch key {
-        case .key(let text): .members(["key": .string(text.text)])
-        case .none: .members(["none": .object([:])])
-        case .forgotten: .members(["forgotten": .object([:])])
+        case .key(let text): .of("key", .string(text.text))
+        case .none: .of("none")
+        case .forgotten: .of("forgotten")
         }
         return PresenterTestWire.jobAnswer(id: jobId, host: 0, what: "preview_key", state: .ended, code: 0, result: resultJSON)
     }
@@ -372,7 +381,7 @@ private final class PreviewSim: @unchecked Sendable {
     @Test func aPortOpenedOrClosedAfterThePreviewIsFollowed() async throws {
         let (bridge, _, _, previews) = try start()
         try await show(previews)
-        func followed() -> PreviewKeep { PreviewKeep(host: .local, projection: bridge.projection) }
+        func followed() -> PreviewKeep { PreviewKeep(host: .local, bridge: bridge) }
         let one = followed()
         _ = try bridge.act(.openPort(computer: previews.computer, guestPort: 8000, kind: .forward))
         try await waitUntil("8000 open") {

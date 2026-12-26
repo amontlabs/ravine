@@ -8,8 +8,77 @@ import Testing
 // When the web data previews saved (cookies, sign-ins) is removed. The data stores are the
 // test's: it answers each listing and each removal when it chooses.
 
+@MainActor
+private final class PreviewWebDataFixture {
+    let folder: URL
+    let registry: HostRegistry
+    let backend: TestPresenterBackend
+    let bridge: PresenterBridge
+    let fleet: FleetStore
+    private let hostIndices: [HostID: UInt32]
+
+    init(remotes: [String] = ["devbox"]) throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-webdata-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        registry = HostRegistry(dataDirectory: folder.path)
+        var entries: [HostEntry] = []
+        for name in remotes {
+            let entry = HostEntry(name: name, sshTarget: "me@\(name)")
+            try registry.add(entry, nowNs: 1)
+            entries.append(entry)
+        }
+        let hosts: [(HostID, PresenterHostConfig)] = [(.local, .local(dataDirectory: folder.path))]
+            + entries.map { ($0.id, $0.presenterConfig) }
+        var indices: [HostID: UInt32] = [:]
+        for (i, pair) in hosts.enumerated() { indices[pair.0] = UInt32(i) }
+        hostIndices = indices
+        backend = TestPresenterBackend(hostNames: [nil] + remotes.map(Optional.some))
+        bridge = try PresenterBridge(client: backend, hosts: hosts)
+        // Start hosts unanswered (`history == nil`, `computers == nil`) until staged explicitly.
+        for (host, idx) in indices {
+            _ = host
+            backend.modifyHost(idx) {
+                $0.phase = .connecting
+                $0.history = nil
+                $0.computers = nil
+                $0.projection = nil
+            }
+        }
+        backend.bump(.fleet, notify: false)
+        bridge.sync()
+        fleet = FleetStore(
+            bridge: bridge,
+            registry: registry,
+            userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
+            defaults: nil,
+            cliLinkReader: FleetHarness.noCliLink)
+        fleet.sync()
+    }
+
+    func stage(
+        _ computers: [JSONValue] = [],
+        history: String,
+        on host: HostID = .local,
+        phase: PresenterHost.Phase = .live
+    ) {
+        let idx = hostIndices[host] ?? 0
+        backend.stageProjection(
+            PresenterTestWire.projection(history: history, computers: computers),
+            host: idx, phase: phase, notify: false)
+        fleet.sync()
+    }
+
+    func cleanUp() async {
+        await fleet.stopRemoteHosts()
+        try? await bridge.close()
+        try? FileManager.default.removeItem(at: folder)
+    }
+}
+
 @Suite(.serialized) @MainActor struct PreviewWebDataTests {
     let devbox = HostID.remote("devbox")
+    let localHistory = PresenterTestWire.historyHex(1)
+    let remoteHistory = PresenterTestWire.historyHex(2)
 
     @MainActor final class Stores {
         var ids: Set<UUID>
@@ -35,105 +104,101 @@ import Testing
         func answerAll() { while !lists.isEmpty || !removals.isEmpty { answerList(); answerRemovals() } }
     }
 
-    private func id(_ engine: FakeEngine, _ computer: UInt64) -> UUID {
-        PortPreview.dataStoreID(history: engine.currentProjection.history, computer: computer)
+    private func id(_ history: String, _ computer: UInt64) -> UUID {
+        PortPreview.dataStoreID(history: history, computer: computer)
     }
 
     @Test func aServerThatHasNotAnsweredLosesNoWebData() async throws {
-        let h = try FleetHarness()
-        let remote = h.remote()
-        let kept = id(remote, 1), gone = UUID()
+        let f = try PreviewWebDataFixture()
+        let kept = id(remoteHistory, 1), gone = UUID()
         let stores = Stores([kept, gone])
         let windows = stores.windows
-        // This Mac alone has given its state.
-        h.fleet.local.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        windows.sync(fleet: h.fleet)
+
+        // This Mac alone has given its state; devbox has not answered yet.
+        f.stage([], history: localHistory, on: .local)
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
         #expect(stores.ids == [kept, gone])
 
-        h.fleet.start()
-        try await h.settle(devbox, remote, "devbox live")
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
-        let computer = try #require(remote.currentState.computers.first?.id)
-        stores.ids.insert(id(remote, computer))
-        windows.sync(fleet: h.fleet)
+        // Once devbox answers with computer #1, stale UUID is removed while computer #1's data stays.
+        f.stage([PresenterTestWire.computerRow(id: 1, name: "api", state: .stopped)], history: remoteHistory, on: devbox)
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
-        #expect(stores.ids == [id(remote, computer)])
-        await h.cleanUp()
+        #expect(stores.ids == [kept])
+        await f.cleanUp()
     }
 
     @Test func aServerTakenOffTheListNoLongerHoldsBackTheRemoval() async throws {
-        let h = try FleetHarness()
+        let f = try PreviewWebDataFixture()
         let gone = UUID()
         let stores = Stores([gone])
         let windows = stores.windows
-        h.fleet.local.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        windows.sync(fleet: h.fleet)
+        f.stage([], history: localHistory, on: .local)
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
         #expect(stores.ids == [gone])
-        try await h.fleet.removeHost("devbox")
-        windows.sync(fleet: h.fleet)
+
+        try await f.fleet.removeHost("devbox")
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
         #expect(stores.ids.isEmpty)
-        await h.cleanUp()
+        await f.cleanUp()
     }
 
     @Test func aListOfServersThatCannotBeReadRemovesNoWebData() async throws {
-        let h = try FleetHarness()
-        try Data("{".utf8).write(to: h.folder.appendingPathComponent("hosts.json"))
+        let f = try PreviewWebDataFixture(remotes: [])
+        try Data("{".utf8).write(to: f.folder.appendingPathComponent("hosts.json"))
+        let corruptHarness = try PresenterHarness(hosts: [.local])
+        corruptHarness.stageProjection(PresenterTestWire.projection(history: localHistory), on: .local)
         let fleet = FleetStore(
-            local: FleetHarness.store(of: h.localEngine), registry: h.registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
-            userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
+            bridge: corruptHarness.bridge,
+            registry: f.registry,
+            userSshConfig: f.folder.appendingPathComponent("user_ssh_config").path,
+            defaults: nil,
             cliLinkReader: FleetHarness.noCliLink)
+        fleet.sync()
         #expect(fleet.registryError != nil)
+
         let stores = Stores([UUID()])
         let windows = stores.windows
-        fleet.local.start()
-        try await h.eventually("this Mac live") { fleet.local.connectionState == .live && fleet.local.projection != nil }
         windows.sync(fleet: fleet)
         stores.answerAll()
         #expect(stores.ids.count == 1)
         await fleet.stopRemoteHosts()
-        await fleet.local.stop()
-        await h.cleanUp()
+        await corruptHarness.close()
+        await f.cleanUp()
     }
 
     @Test func aComputerMadeWhileTheRemovalLooksKeepsItsWebData() async throws {
-        let h = try FleetHarness(remotes: [:])
+        let f = try PreviewWebDataFixture(remotes: [])
         let stores = Stores([])
         let windows = stores.windows
-        h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        windows.sync(fleet: h.fleet)
+        f.stage([], history: localHistory, on: .local)
+        windows.sync(fleet: f.fleet)
+
         // The computer is set up and previewed before WebKit answers the listing.
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
-        let computer = try #require(h.localEngine.currentState.computers.first?.id)
-        let kept = id(h.localEngine, computer)
+        f.stage([PresenterTestWire.computerRow(id: 1, name: "api", state: .stopped)], history: localHistory, on: .local)
+        let kept = id(localHistory, 1)
         stores.ids.insert(kept)
-        windows.sync(fleet: h.fleet)
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
         #expect(stores.ids == [kept])
-        await h.cleanUp()
+        await f.cleanUp()
     }
 
     @Test func aComputerDroppedWhileARemovalRunsLosesItsWebDataAfterIt() async throws {
-        let h = try FleetHarness(remotes: [:])
-        h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
-        let computer = try #require(h.localEngine.currentState.computers.first?.id)
-        let stores = Stores([id(h.localEngine, computer), UUID()])
+        let f = try PreviewWebDataFixture(remotes: [])
+        f.stage([PresenterTestWire.computerRow(id: 1, name: "api", state: .stopped)], history: localHistory, on: .local)
+        let stores = Stores([id(localHistory, 1), UUID()])
         let windows = stores.windows
-        windows.sync(fleet: h.fleet)
+        windows.sync(fleet: f.fleet)
         stores.answerList()
-        try await h.run(.drop(computer: computer), on: .local, h.localEngine)
-        // The last change of state there is: nothing syncs again after it.
-        windows.sync(fleet: h.fleet)
+
+        // Drop computer #1 while removal of the earlier stale UUID is still in flight.
+        f.stage([], history: localHistory, on: .local)
+        windows.sync(fleet: f.fleet)
         stores.answerAll()
         #expect(stores.ids.isEmpty)
-        await h.cleanUp()
+        await f.cleanUp()
     }
 }

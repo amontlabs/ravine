@@ -2,6 +2,80 @@ import AppKit
 import RavineAppCore
 import RavineClient
 
+/// Coordinates `PresenterView.docks` across every mounted dock or floating panel sharing a host,
+/// so opening e.g. Extensions alongside Boundary never drops Boundary's kept asks.
+@MainActor
+enum PresenterDockAsks {
+    private struct Entry {
+        let id: ObjectIdentifier
+        weak var owner: AnyObject?
+        var asks: [PresenterAsk]
+    }
+
+    private static var scopes: [ObjectIdentifier: [Entry]] = [:]
+
+    static func set(
+        _ asks: [PresenterAsk],
+        owner: AnyObject,
+        bridge: PresenterBridge,
+        window: WindowState?,
+        host: HostID
+    ) {
+        let scopeKey = ObjectIdentifier((window as AnyObject?) ?? bridge)
+        var list = (scopes[scopeKey] ?? []).filter { $0.owner != nil }
+        let ownerId = ObjectIdentifier(owner)
+        if asks.isEmpty {
+            list.removeAll { $0.id == ownerId }
+        } else if let idx = list.firstIndex(where: { $0.id == ownerId }) {
+            list[idx].asks = asks
+        } else {
+            list.append(Entry(id: ownerId, owner: owner, asks: asks))
+        }
+        if list.isEmpty {
+            scopes.removeValue(forKey: scopeKey)
+        } else {
+            scopes[scopeKey] = list
+        }
+        sync(list: list, bridge: bridge, window: window, host: host)
+    }
+
+    static func clear(
+        owner: AnyObject,
+        bridge: PresenterBridge,
+        window: WindowState?,
+        host: HostID
+    ) {
+        set([], owner: owner, bridge: bridge, window: window, host: host)
+    }
+
+    private static func sync(
+        list: [Entry],
+        bridge: PresenterBridge,
+        window: WindowState?,
+        host: HostID
+    ) {
+        var merged: [PresenterAsk] = []
+        var seen: Set<PresenterAsk> = []
+        for entry in list where entry.owner != nil {
+            for ask in entry.asks where seen.insert(ask).inserted {
+                merged.append(ask)
+            }
+        }
+        guard !bridge.isClosed, bridge.hosts.contains(host) else { return }
+        if let window {
+            if window.activeDocks != merged || (bridge.shownHost == host && bridge.view.docks != merged) {
+                try? window.syncView(to: bridge, host: host, docks: merged)
+            }
+        } else if bridge.shownHost == host || bridge.shownHost == nil {
+            var view = bridge.view
+            if view.docks != merged {
+                view.docks = merged
+                try? bridge.show(view, on: host)
+            }
+        }
+    }
+}
+
 /// The boundary of one computer in the dock at the right of the window, as the engine has it now
 /// whatever span the workspace shows: its network mode, its hosts, the services of your Mac it is
 /// granted, the hosts it was seen reaching or refused, its ports, its secrets and its extensions.
@@ -17,17 +91,16 @@ final class BoundaryDock: Pane {
     private let ask: BoundaryAsk
     private let hosts: BoundaryHosts
     private let seen: BoundarySeen
-    private var reads = DockLast<WorkspaceReload<UInt64>>()
-    private var reading: Task<Void, Never>?
     private var pointedAt = DockLast<String?>()
     /// The host to scroll to once its row has its place.
     private var reveals: String?
 
     init(
-        store: RavineStore, shell: ShellState, computer: UInt64,
+        bridge: PresenterBridge, window: WindowState? = nil, shell: ShellState, computer: UInt64,
+        host: HostID? = nil,
         previews: PreviewRequests = PreviewRequests(windows: PreviewWindows.shared)
     ) {
-        source = BoundarySource(store: store, shell: shell, id: computer)
+        source = BoundarySource(bridge: bridge, window: window, shell: shell, id: computer, host: host)
         ask = BoundaryAsk(source)
         hosts = BoundaryHosts(source)
         seen = BoundarySeen(source)
@@ -46,12 +119,25 @@ final class BoundaryDock: Pane {
         layOut(header: Stack.bar([Stack.row([title, name], spacing: 6)], [close]), body: content)
     }
 
+    convenience init(
+        _ model: ShellModel, computer: UInt64,
+        previews: PreviewRequests = PreviewRequests(windows: PreviewWindows.shared)
+    ) {
+        self.init(
+            bridge: model.bridge, window: model.window, shell: model.shell, computer: computer,
+            host: model.host, previews: previews)
+    }
+
+    isolated deinit {
+        PresenterDockAsks.clear(owner: self, bridge: source.bridge, window: source.window, host: source.host)
+    }
+
     override func update() {
         guard let computer = source.computer else { return }
-        let store = source.store
+        let bridge = source.bridge
         name.text = computer.name
-        offline.text = source.isLive ? nil : store.connectionState.userMessage
-        held.text = source.isLive && store.computerIsHeld(computer.id) ? store.computerBusyTitle(computer) : nil
+        offline.text = source.isLive ? nil : bridge.connectionState(on: source.host).userMessage
+        held.text = source.isLive && bridge.computerIsHeld(computer.id) ? bridge.computerBusyTitle(computer) : nil
         notices.isHidden = offline.text == nil && held.text == nil
         // Open reaches every host and closed none: only limited has a host to ask about.
         ask.setShown(computer.networkMode == .limited)
@@ -61,25 +147,24 @@ final class BoundaryDock: Pane {
             reveals = host
             needsLayout = true
         }
-        if window != nil, reads.isNew(WorkspaceReload(id: computer.id, store: store)) { read() }
-    }
-
-    /// Reads what the dock shows and the engine does not push, on each connection.
-    private func read() {
-        guard source.isLive else { return }
-        reading?.cancel()
-        reading = Task { [source] in
-            await source.store.loadHosts(computer: source.id)
-            // The presets and the extensions come from the engine's list. One read before shows at once and
-            // its events keep it fresh.
-            if !Task.isCancelled, source.store.extensionList.answer == nil { await source.store.loadExtensions() }
+        if window != nil {
+            PresenterDockAsks.set(
+                [.hosts(computer: source.id), .extensions], owner: self,
+                bridge: bridge, window: source.window, host: source.host)
+            KeyViewLoop.refresh(in: window)
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         needsUpdateConstraints = true
-        if window == nil { reading?.cancel() }
+        if window == nil {
+            PresenterDockAsks.clear(owner: self, bridge: source.bridge, window: source.window, host: source.host)
+        } else {
+            PresenterDockAsks.set(
+                [.hosts(computer: source.id), .extensions], owner: self,
+                bridge: source.bridge, window: source.window, host: source.host)
+        }
     }
 
     override func layout() {
@@ -124,36 +209,44 @@ extension Pane {
 /// The computer a boundary dock is about.
 @MainActor
 final class BoundarySource {
-    let store: RavineStore
+    let bridge: PresenterBridge
+    let window: WindowState?
     let shell: ShellState
     let id: UInt64
+    private let explicitHost: HostID?
     private var last = HistoryPick<ComputerRow>()
+    private lazy var fallbackWindow = WindowState(host: host)
 
-    init(store: RavineStore, shell: ShellState, id: UInt64) {
-        self.store = store
+    init(bridge: PresenterBridge, window: WindowState? = nil, shell: ShellState, id: UInt64, host: HostID? = nil) {
+        self.bridge = bridge
+        self.window = window
         self.shell = shell
         self.id = id
+        self.explicitHost = host
     }
+
+    var host: HostID { explicitHost ?? window?.host ?? bridge.shownHost ?? .local }
+    var previewWindow: WindowState { window ?? fallbackWindow }
 
     /// The computer as the engine has it now. The dock stays open while it changes, so one the engine
     /// lists no more is the one last listed, in the same history: another gives its number to another.
     var computer: ComputerRow? {
-        let history = store.projection?.history
-        if let now = store.projection?.computer(id) { last.set(now, in: history) }
+        let history = bridge.projection?.history
+        if let now = bridge.projection?.computer(id) { last.set(now, in: history) }
         return last.value(in: history)
     }
 
-    var isLive: Bool { store.connectionState.isLive }
+    var isLive: Bool { bridge.connectionState(on: host).isLive }
 
     func ports(of computer: ComputerRow) -> [PortRow] {
-        (store.projection?.ports ?? []).filter { $0.computer == computer.id }.sorted { $0.guestPort < $1.guestPort }
+        (bridge.projection?.ports ?? []).filter { $0.computer == computer.id }.sorted { $0.guestPort < $1.guestPort }
     }
 
     /// What was sent for the computer and is not done.
     func ghosts(of computer: ComputerRow) -> BoundaryGhosts {
         BoundaryGhosts(
-            actions: store.actions.underWay, computer: computer.id, ports: ports(of: computer),
-            operations: store.projection?.operations ?? [])
+            actions: bridge.actions.underWay, computer: computer.id, ports: ports(of: computer),
+            operations: bridge.projection?.operations ?? [])
     }
 }
 
@@ -169,7 +262,7 @@ class BoundarySection: Pane {
     }
 
     final override func update() {
-        if let computer = source.computer { show(computer, source.store.projection?.history) }
+        if let computer = source.computer { show(computer, source.bridge.projection?.history) }
     }
 
     /// Writes the section for `computer`. `history` is the one it was read in: a button sends what it
@@ -192,21 +285,22 @@ final class BoundaryMode: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, key = ActionKey.networkMode(computer: computer.id), ghosts = source.ghosts(of: computer)
+        let bridge = source.bridge, host = source.host, window = source.window
+        let key = ActionKey.networkMode(computer: computer.id), ghosts = source.ghosts(of: computer)
         modes.active = computer.networkMode
         modes.pending = ghosts.pendingMode(on: computer.networkMode)
-        modes.isEnabled = source.isLive && !store.computerIsHeld(computer.id)
+        modes.isEnabled = source.isLive && !bridge.computerIsHeld(computer.id)
         for (mode, segment) in zip([NetworkMode.closed, .limited, .open], modes.segments) where mode == modes.pending {
             segment.setAccessibilityValueDescription(ghosts.modeIsUnknown ? "Outcome unknown" : DesignCopy.Progress.mode)
         }
-        let means = ServiceCopy.on(store.host, computer.networkMode.summary(services: computer.services.count))
+        let means = ServiceCopy.on(host, computer.networkMode.summary(services: computer.services.count))
         modes.toolTip = means
         modes.setAccessibilityHelp(means)
         modes.onSelect = { mode in
-            guard store.actions[key] == nil else { return }
-            store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
+            guard bridge.actions[key] == nil else { return }
+            bridge.send(.setNetworkMode(computer: computer.id, mode: mode), on: host, window: window, history: history)
         }
-        notice.text = store.lastProblem(key)
+        notice.text = bridge.lastProblem(key, on: host)
     }
 }
 
@@ -230,11 +324,12 @@ final class BoundaryAsk: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, key = ActionKey.askUnlisted(computer: computer.id), isOn = computer.askUnlisted
+        let bridge = source.bridge, host = source.host, window = source.window
+        let key = ActionKey.askUnlisted(computer: computer.id), isOn = computer.askUnlisted
         toggle.isOn = isOn
-        toggle.pending = store.actions[key] == nil ? nil : !isOn
+        toggle.pending = bridge.actions[key] == nil ? nil : !isOn
         toggle.isEnabled = source.isLive
-        toggle.onPress = { store.submit(.setAskUnlisted(computer: computer.id, on: !isOn), history: history) }
-        notice.text = store.lastProblem(key)
+        toggle.onPress = { bridge.send(.setAskUnlisted(computer: computer.id, on: !isOn), on: host, window: window, history: history) }
+        notice.text = bridge.lastProblem(key, on: host)
     }
 }

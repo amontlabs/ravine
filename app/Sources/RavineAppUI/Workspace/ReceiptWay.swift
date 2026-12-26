@@ -44,14 +44,25 @@ struct ReceiptWay {
     }
 
     @MainActor
-    init(store: RavineStore, computer: UInt64) {
+    init(bridge: PresenterBridge, computer: UInt64, segments: [PresenterReceiptSegment] = [], on host: HostID? = nil) {
+        let projection: RavineProjection? = (host == nil || host == bridge.shownHost) ? bridge.projection : nil
+        let segmentForks = Dictionary(
+            segments.compactMap { seg in seg.forkedAt.map { (seg.computer, $0) } },
+            uniquingKeysWith: { first, _ in first })
+        var ancestorIds = bridge.forkAncestors(of: computer, on: host)
+        for seg in segments.reversed() where seg.computer != computer && !ancestorIds.contains(seg.computer) {
+            ancestorIds.append(seg.computer)
+        }
         func read(_ id: UInt64) -> Computer {
-            let row = store.projection?.computer(id)
+            let row = projection?.computer(id)
+            let checkpoints = (try? bridge.kept(.checkpoints(computer: id), on: host).value) ?? []
             return Computer(
-                id: id, forkedAt: row?.parentCheckpoint, checkpoints: store.checkpointsByComputer[id]?.value ?? [],
+                id: id,
+                forkedAt: row?.parentCheckpoint ?? segmentForks[id],
+                checkpoints: checkpoints,
                 at: row?.lastCheckpoint)
         }
-        self.init(read(computer), ancestors: ReceiptCut.ancestors(of: computer, store: store).map(read))
+        self.init(read(computer), ancestors: ancestorIds.map(read))
     }
 
     /// Where the receipt that ends at `checkpoint` begins; nil when it begins with the computer, or

@@ -70,6 +70,7 @@ final class OverlayHost: Pane {
         ])
         (self.plate, self.panel, shown) = (plate, panel, overlay)
         window?.makeFirstResponder(panel.focus ?? panel.view)
+        KeyViewLoop.refresh(in: window)
         plate.layer?.appear(from: CATransform3DMakeTranslation(0, -3, 0), seconds: DesignTokens.Motion.selectSeconds)
     }
 
@@ -79,7 +80,9 @@ final class OverlayHost: Pane {
         guard let plate else { return }
         if animated { layer?.fadeOut(pictureOf: plate, over: backdrop, seconds: DesignTokens.Motion.selectSeconds) }
         (self.plate, panel, shown) = (nil, nil, .none)
-        window?.takeKeyboardBack()
+        let hostWindow = window
+        hostWindow?.takeKeyboardBack()
         plate.removeFromSuperview()
+        KeyViewLoop.refresh(in: hostWindow)
     }
 }

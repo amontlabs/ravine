@@ -16,7 +16,7 @@ final class BoundarySecrets: BoundarySection {
             source.shell.openDock(.secrets(returnToBoundary: true), for: .computer(source.id))
         }
         title = DockTitle("Secrets attached", trailing: [Stack.row([all, OpticalKeyCap(DesignCopy.Shortcut.secrets)], spacing: 4)])
-        form = AttachForm(source.store, picks: "Secret", label: "Secret")
+        form = AttachForm(source.bridge, host: source.host, window: source.window, picks: "Secret", label: "Secret")
         super.init(source)
         [title, none, lines, ghosts, form].forEach(content.addArrangedSubview)
         form.onEdit = { [weak self] in self?.needsUpdateConstraints = true }
@@ -28,9 +28,9 @@ final class BoundarySecrets: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, underWay = source.ghosts(of: computer)
-        let secrets = store.projection?.secrets ?? []
-        let attachments = (store.projection?.attachments ?? []).filter { $0.computer == computer.id }
+        let bridge = source.bridge, host = source.host, window = source.window, underWay = source.ghosts(of: computer)
+        let secrets = bridge.projection?.secrets ?? []
+        let attachments = (bridge.projection?.attachments ?? []).filter { $0.computer == computer.id }
         let attached = Set(attachments.map(\.secret)), attaching = Set(underWay.attaching.map(\.secretId))
         let name = { (id: UInt64) in secrets.first { $0.id == id }?.name ?? "#\(id)" }
 
@@ -38,9 +38,9 @@ final class BoundarySecrets: BoundarySection {
         lines.sync(attachments.map(Attached.init), make: { _ in AttachmentLine() }, update: { line, item in
             let secret = item.row.secret, key = ActionKey.attachment(secret: secret, computer: computer.id)
             line.show(
-                name(secret), item.row.envVar, isBusy: store.actions[key] != nil, isLive: source.isLive, problem: store.lastProblem(key)
+                name(secret), item.row.envVar, isBusy: bridge.actions[key] != nil, isLive: source.isLive, problem: bridge.lastProblem(key, on: host)
             ) {
-                store.submit(.detachSecret(secret: secret, computer: computer.id), history: history)
+                bridge.send(.detachSecret(secret: secret, computer: computer.id), on: host, window: window, history: history)
             }
         })
         // The engine takes a secret off the list at the call, before it is taken from the computer.
@@ -101,7 +101,9 @@ final class AttachForm: Pane {
     /// Why the attach was not done, as the form says it.
     var problem: String? { notice.text }
 
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let host: HostID
+    private let windowState: WindowState?
     private let picker: OpticalPicker
     private let variable = OpticalField("ENV_VAR", face: .mono).leavingOnEscape()
     private let attach = OpticalButton("Attach")
@@ -113,11 +115,13 @@ final class AttachForm: Pane {
     /// What is picked, read only in the history it was picked in: the next one numbers others the same.
     private var picked = HistoryPick<UInt64>()
     /// The steps the form sent, until it is edited.
-    private var sent: SequenceID?
+    private var sent: SequenceSubmission?
     private var history = DockLast<String?>()
 
-    init(_ store: RavineStore, picks: String, label: String) {
-        self.store = store
+    init(_ bridge: PresenterBridge, host: HostID, window: WindowState?, picks: String, label: String) {
+        self.bridge = bridge
+        self.host = host
+        self.windowState = window
         picker = OpticalPicker(picks, label: label, width: 112)
         row = Stack.filled([picker, variable, attach])
         super.init()
@@ -137,8 +141,13 @@ final class AttachForm: Pane {
         sent = nil
     }
 
+    private var activeSequence: PresenterSequence? {
+        if case .started(let id) = sent { return bridge.sequence(id) }
+        return nil
+    }
+
     /// Whether the steps the form sent are under way.
-    var isSending: Bool { sent.flatMap { store.sequences[$0] }?.isBusy == true }
+    var isSending: Bool { activeSequence?.state == .running }
 
     /// Lists `choices`. `isBusy` is for another attach under way that takes this one's place, and
     /// `isOffered` for whether there is something to attach. What was picked and typed stays until the
@@ -149,7 +158,7 @@ final class AttachForm: Pane {
     ) {
         let isBusy = isBusy || isSending
         let wasTaken = picked.value(in: history).map { id in !isBusy && !choices.contains { $0.id == id } } ?? false
-        if self.history.isNew(history) || sent.flatMap({ store.sequences[$0] })?.isDone == true || wasTaken { clear() }
+        if self.history.isNew(history) || activeSequence?.state == .done || wasTaken { clear() }
 
         let chosen = picked.value(in: history).flatMap(pair)
         picker.show(choices.map { choice in
@@ -162,29 +171,33 @@ final class AttachForm: Pane {
                 self?.edited()
             }
         })
-        needs.show(chosen.map { AttachNeeds(secret: $0.secret, computer: $0.computer, rules: store.projection?.rules ?? []) })
+        needs.show(chosen.map { AttachNeeds(secret: $0.secret, computer: $0.computer, rules: bridge.projection?.rules ?? []) })
         variable.placeholder = hint
         picker.isEnabled = !isBusy
         variable.isEnabled = !isBusy
         attach.isBusy = isBusy
-        attach.isEnabled = isBusy || (chosen != nil && !typed.isEmpty && store.connectionState.isLive)
+        attach.isEnabled = isBusy || (chosen != nil && !typed.isEmpty && bridge.connectionState(on: host).isLive)
         let send: @MainActor () -> Void = { [weak self] in
             guard let self, attach.takesPresses, let chosen else { return }
             variable.blur()
-            sent = store.submitAttach(
+            sent = bridge.sendAttach(
                 secret: chosen.secret.id, computer: chosen.computer.id, envVar: typed, allow: needs.allows, read: needs.reads,
-                history: history)
+                on: host, window: windowState, history: history)
             onEdit?()
         }
         attach.onPress = send
         variable.onSubmit = send
 
-        let sequence = sent.flatMap { store.sequences[$0] }
+        let sequence = activeSequence
         // What was ticked is sent first, one step at a time, in the place the secret will take.
-        steps.ghosts = sequence?.current.flatMap {
-            $0.kind == .attachSecret ? nil : [.init(progress: $0.kind.progressText, subject: $0.key.subject)]
-        } ?? []
-        notice.text = store.text(of: sequence)
+        if sequence?.state == .running, let actionId = sequence?.action,
+           case .underWay(let current)? = bridge.actions[ActionID(value: actionId)], current.kind != .attachSecret
+        {
+            steps.ghosts = [.init(progress: current.kind.progressText, subject: current.key.subject)]
+        } else {
+            steps.ghosts = []
+        }
+        notice.text = bridge.text(of: sent, on: host)
         row.setShown(isOffered)
         if !isOffered { needs.setShown(false) }
         setShown(isOffered || !steps.ghosts.isEmpty || notice.text != nil)

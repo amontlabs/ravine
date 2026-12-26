@@ -15,10 +15,49 @@ final class TimelineCanvas: DrawnView {
         let checkpoint: CheckpointRow?
     }
 
+    /// A computer's grain projection and gap times, read on demand when a lane's strip is drawn.
+    struct GrainSource: Sendable {
+        let source: GrainBenchSource
+        let gapTimes: @Sendable () -> [Int64]
+
+        static let empty = GrainSource(source: .empty(), gapTimes: { [] })
+
+        init(source: GrainBenchSource, gapTimes: @escaping @Sendable () -> [Int64] = { [] }) {
+            self.source = source
+            self.gapTimes = gapTimes
+        }
+
+        @MainActor
+        static func presenter(_ bridge: PresenterBridge, computer: UInt64, on host: HostID? = nil) -> GrainSource {
+            GrainSource(
+                source: .presenter(bridge, computer: computer, host: host),
+                gapTimes: {
+                    MainActor.assumeIsolated {
+                        (try? bridge.grainGaps(computer: computer, on: host).gapTimes) ?? []
+                    }
+                }
+            )
+        }
+    }
+
+    private struct SweepDrag {
+        let startPlace: CGPoint
+        let startHit: Hit?
+        /// Checkpoints visible when the drag began; a change gives up the drag so it never opens a stale span.
+        let checkpointsByLane: [[UInt64]]
+        var currentPlace: CGPoint
+        var moved = false
+        var startNode: TimelineNodeKey?
+        var endNode: TimelineNodeKey?
+        var span: TimelineSpan?
+    }
+
     var onHoverLane: ((Int?) -> Void)?
     var onOpenComputer: ((UInt64) -> Void)?
     /// A press on a checkpoint of a computer, and whether Shift was held.
     var onPickCheckpoint: ((_ computer: UInt64, CheckpointRow, _ shift: Bool) -> Void)?
+    /// A drag across two causally related checkpoints along a lane (or across a fork).
+    var onSweepReceipt: ((_ computer: UInt64, _ span: ReceiptSpan) -> Void)?
     /// A press where there is no lane.
     var onClear: (() -> Void)?
 
@@ -29,18 +68,22 @@ final class TimelineCanvas: DrawnView {
     var crosshair: TimelineCrosshair? { didSet { if crosshair != oldValue { placeOverlays() } } }
 
     private(set) var model = OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange(t0Ns: 0, t1Ns: OverviewTimeRange.hourNs))
-    private var grain: (UInt64) -> GrainSeries = { _ in GrainSeries() }
+    private var grain: (UInt64) -> GrainSource = { _ in .empty }
     private var palette: Palette?
 
     /// The lanes that hold an image, each with what it was drawn from.
     private(set) var strips: [Int: (key: LaneStrip.Key, layer: CALayer)] = [:]
     private(set) var drawnStrips = 0
+    /// The causal receipt span currently previewed by an active drag sweep, if any.
+    var activeSweep: TimelineSpan? { sweepDrag?.moved == true ? sweepDrag?.span : nil }
     private var hover: (place: CGPoint, hit: Hit)? {
         didSet { if hover?.hit.lane != oldValue?.hit.lane { onHoverLane?(hover?.hit.lane) } }
     }
 
     private let lanesLayer = CALayer()
     private let litLayer = CALayer()
+    private let sweepWashLayer = CAShapeLayer()
+    private let sweepCaliperLayer = CAShapeLayer()
     private let nowLayer = CALayer()
     private let hoverRing = CAShapeLayer()
     private let anchorRing = CAShapeLayer()
@@ -49,6 +92,7 @@ final class TimelineCanvas: DrawnView {
     private let tooltip = TimelineTooltip()
 
     private typealias Lines = DesignGeometry.OverviewTimeline
+    private static let dragSlop: CGFloat = 3
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -58,25 +102,36 @@ final class TimelineCanvas: DrawnView {
             ring.fillColor = nil
             ring.lineWidth = width
         }
-        layer?.sublayers = [litLayer, lanesLayer, nowLayer, hoverRing, anchorRing, crosshairLayer, crosshairRing]
+        layer?.sublayers = [
+            litLayer, lanesLayer, sweepWashLayer, sweepCaliperLayer, nowLayer, hoverRing, anchorRing, crosshairLayer, crosshairRing,
+        ]
         addSubview(tooltip)
         followPointer(.mouseMoved, when: .activeInKeyWindow)
     }
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(max(1, model.lanes.count)) * TimelineLayout.laneHeight)
     }
 
-    /// Shows `model`. `grain` gives a computer's own, whose version is in its lane.
-    func apply(_ model: OverviewWorkbenchModel, grain: @escaping (UInt64) -> GrainSeries) {
+    /// Shows `model`. `grain` gives each computer's grain projection and gap times, whose version is in its lane.
+    func apply(_ model: OverviewWorkbenchModel, grain: @escaping (UInt64) -> GrainSource) {
         let isTaller = model.lanes.count != self.model.lanes.count
         self.model = model
         self.grain = grain
+        if let drag = sweepDrag, drag.checkpointsByLane != model.lanes.map({ $0.checkpoints.map(\.id) }) {
+            sweepDrag = nil
+        }
         if isTaller { invalidateIntrinsicContentSize() }
         // The lanes may have moved under a pointer that has not.
         if let hover { self.hover = hit(at: hover.place).map { (hover.place, $0) } }
         render()
+    }
+
+    /// Shows `model`, projecting each computer's grain and gap times through `bridge`.
+    func apply(_ model: OverviewWorkbenchModel, bridge: PresenterBridge, on host: HostID? = nil) {
+        apply(model) { .presenter(bridge, computer: $0, on: host) }
     }
 
     // MARK: Lanes
@@ -134,17 +189,23 @@ final class TimelineCanvas: DrawnView {
             }
         }
         CATransaction.still {
-            for layer in [hoverRing, anchorRing, crosshairRing] { layer.contentsScale = scale }
+            for layer in [sweepWashLayer, sweepCaliperLayer, hoverRing, anchorRing, crosshairRing] { layer.contentsScale = scale }
 
             let lit = (hover?.hit.lane ?? litLane).flatMap { model.lanes.indices.contains($0) ? $0 : nil }
             litLayer.isHidden = lit == nil
             litLayer.backgroundColor = palette.cgColor(.e2)
             litLayer.frame = CGRect(x: 0, y: CGFloat(lit ?? 0) * laneHeight, width: width, height: laneHeight)
 
+            let sweepGeometry = sweepBandGeometry(width: width, laneHeight: laneHeight)
+            sweepWashLayer.path = sweepGeometry.map { CGPath(rect: $0, transform: nil) }
+            sweepWashLayer.fillColor = palette.cgColor(.clayWash)
+            sweepCaliperLayer.path = sweepGeometry.map(Self.sweepCalipers(for:))
+            sweepCaliperLayer.fillColor = palette.cgColor(.clay)
+
             nowLayer.backgroundColor = palette.swatch(.ink).opacity(0.35).cgColor
             nowLayer.frame = CGRect(x: stands(model.range.t1Ns).rounded(), y: 0, width: 1, height: height)
 
-            hoverRing.path = hoveredCheckpoint.flatMap { ring(around: $0, 5) }
+            hoverRing.path = sweepDrag?.moved == true ? nil : hoveredCheckpoint.flatMap { ring(around: $0, 5) }
             hoverRing.strokeColor = palette.cgColor(.ink)
             anchorRing.path = anchor.flatMap { ring(around: $0, 5.5) }
             anchorRing.strokeColor = palette.cgColor(.clay)
@@ -159,9 +220,47 @@ final class TimelineCanvas: DrawnView {
             }
             crosshairRing.strokeColor = palette.cgColor(.clay)
             crosshairRing.fillColor = palette.cgColor(.e1)
-
         }
-        tooltip.show(hover.flatMap(words), at: hover?.place ?? .zero, in: bounds.size)
+        if let drag = sweepDrag, drag.moved {
+            tooltip.show(sweepTooltipWords(for: drag), at: drag.currentPlace, in: bounds.size)
+        } else {
+            tooltip.show(hover.flatMap(words), at: hover?.place ?? .zero, in: bounds.size)
+        }
+    }
+
+    /// Band rectangle spanning the resolved causal checkpoints during an active drag sweep.
+    private func sweepBandGeometry(width: CGFloat, laneHeight: CGFloat) -> CGRect? {
+        guard let drag = sweepDrag, drag.moved, drag.span != nil,
+              let startNode = drag.startNode, let endNode = drag.endNode,
+              let startPlace = model.place(startNode), let endPlace = model.place(endNode)
+        else { return nil }
+        let xa = model.range.x(for: startPlace.row.createdAtNs, width: width).rounded()
+        let xb = model.range.x(for: endPlace.row.createdAtNs, width: width).rounded()
+        let lowerX = min(xa, xb), upperX = max(xa, xb)
+        let topLane = min(startPlace.lane, endPlace.lane), bottomLane = max(startPlace.lane, endPlace.lane)
+        return CGRect(
+            x: lowerX,
+            y: CGFloat(topLane) * laneHeight,
+            width: max(1, upperX - lowerX),
+            height: CGFloat(bottomLane - topLane + 1) * laneHeight
+        )
+    }
+
+    /// 2pt Clay caliper ticks on both ends of a live drag sweep band plus hairline top/bottom beams.
+    private static func sweepCalipers(for band: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.addRect(CGRect(x: band.minX - 1, y: band.minY, width: 2, height: band.height))
+        path.addRect(CGRect(x: band.maxX - 1, y: band.minY, width: 2, height: band.height))
+        path.addRect(CGRect(x: band.minX, y: band.minY, width: band.width, height: 1))
+        path.addRect(CGRect(x: band.minX, y: band.maxY - 1, width: band.width, height: 1))
+        return path
+    }
+
+    private func sweepTooltipWords(for drag: SweepDrag) -> TimelineTooltip.Words? {
+        guard let resolved = drag.span else { return nil }
+        let start = resolved.span.from.map { "#\($0)" } ?? "start"
+        let name = model.lane(for: resolved.computer)?.name ?? "#\(resolved.computer)"
+        return .init(number: "\(start) → #\(resolved.span.to)", headline: name, meta: "· Receipt")
     }
 
     private var hoveredCheckpoint: TimelineNodeKey? {
@@ -197,8 +296,15 @@ final class TimelineCanvas: DrawnView {
         return Hit(lane: index, checkpoint: nearest.flatMap { distance($0) <= 6 ? $0 : nil })
     }
 
-    override func mouseMoved(with event: NSEvent) { point(at: convert(event.locationInWindow, from: nil)) }
-    override func mouseExited(with event: NSEvent) { point(at: nil) }
+    override func mouseMoved(with event: NSEvent) {
+        guard sweepDrag == nil else { return }
+        point(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard sweepDrag == nil else { return }
+        point(at: nil)
+    }
 
     private func point(at place: CGPoint?) {
         hover = place.flatMap { place in hit(at: place).map { (place, $0) } }
@@ -208,14 +314,58 @@ final class TimelineCanvas: DrawnView {
 
     /// What the mouse went down on; nil inside for no lane, and outside while no press is under way.
     private var pressed: Hit??
+    private var sweepDrag: SweepDrag?
     private let clicks = UUID()
 
-    override func mouseDown(with event: NSEvent) { pressed = .some(hit(at: convert(event.locationInWindow, from: nil))) }
+    override func mouseDown(with event: NSEvent) {
+        let place = convert(event.locationInWindow, from: nil)
+        let startHit = hit(at: place)
+        pressed = .some(startHit)
+        sweepDrag = SweepDrag(
+            startPlace: place,
+            startHit: startHit,
+            checkpointsByLane: model.lanes.map { $0.checkpoints.map(\.id) },
+            currentPlace: place
+        )
+    }
 
-    /// A press counts where it is let go on what it went down on.
+    override func mouseDragged(with event: NSEvent) {
+        guard var drag = sweepDrag else { return }
+        let place = convert(event.locationInWindow, from: nil)
+        drag.currentPlace = place
+        drag.moved = drag.moved || abs(place.x - drag.startPlace.x) > Self.dragSlop
+        if drag.moved {
+            let startNode = checkpointNode(at: drag.startPlace, prefer: drag.startHit, fallbackLane: nil)
+            let currentHit = hit(at: place)
+            let endNode = checkpointNode(at: place, prefer: currentHit, fallbackLane: drag.startHit?.lane)
+            drag.startNode = startNode
+            drag.endNode = endNode
+            if let startNode, let endNode {
+                drag.span = model.causalSpan(between: startNode, and: endNode)
+            } else {
+                drag.span = nil
+            }
+        }
+        sweepDrag = drag
+        guard drag.moved else { return }
+        NSCursor.crosshair.set()
+        placeOverlays()
+    }
+
+    /// A press counts where it is let go on what it went down on; a horizontal drag across two causally
+    /// related checkpoints opens their receipt span.
     override func mouseUp(with event: NSEvent) {
         let place = convert(event.locationInWindow, from: nil), end = hit(at: place)
+        let drag = sweepDrag
+        sweepDrag = nil
         defer { pressed = nil }
+        if let drag, drag.moved {
+            point(at: bounds.contains(place) ? place : nil)
+            if let resolved = drag.span {
+                onSweepReceipt?(resolved.computer, resolved.span)
+            }
+            return
+        }
         guard let pressed, pressed == end, bounds.contains(place), ClickSeries.takesEvent(by: clicks) else { return }
         guard let end else { return onClear?() ?? () }
         // A computer still being set up has nothing to open.
@@ -225,6 +375,49 @@ final class TimelineCanvas: DrawnView {
         } else {
             onOpenComputer?(computer)
         }
+    }
+
+    /// Cancels an active sweep drag cleanly (e.g. on Escape). Returns whether a drag was active.
+    @discardableResult
+    func cancelSweepDrag() -> Bool {
+        guard sweepDrag != nil else { return false }
+        sweepDrag = nil
+        pressed = nil
+        placeOverlays()
+        NSCursor.arrow.set()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if sweepDrag != nil, event.keyCode == Key.escape {
+            cancelSweepDrag()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    /// Resolves a pointer place on a non-ghost lane to its hit checkpoint, or the nearest checkpoint on that lane.
+    private func checkpointNode(at place: CGPoint, prefer hit: Hit?, fallbackLane: Int?) -> TimelineNodeKey? {
+        if let hit, let cp = hit.checkpoint, let computer = model.lanes[hit.lane].computerId {
+            return TimelineNodeKey(lane: computer, checkpoint: cp.id)
+        }
+        let laneIdx: Int? = if let hitLane = hit?.lane, model.lanes.indices.contains(hitLane),
+                               model.lanes[hitLane].computerId != nil
+        {
+            hitLane
+        } else {
+            fallbackLane
+        }
+        guard let laneIdx, model.lanes.indices.contains(laneIdx),
+              let computer = model.lanes[laneIdx].computerId
+        else { return nil }
+        let checkpoints = model.lanes[laneIdx].checkpoints
+        guard !checkpoints.isEmpty else { return nil }
+        let nearest = checkpoints.min {
+            abs(model.range.x(for: $0.createdAtNs, width: bounds.width) - place.x)
+                < abs(model.range.x(for: $1.createdAtNs, width: bounds.width) - place.x)
+        }
+        return nearest.map { TimelineNodeKey(lane: computer, checkpoint: $0.id) }
     }
 
     // MARK: Lifecycle
@@ -260,6 +453,8 @@ final class TimelineCanvas: DrawnView {
     override func viewDidMoveToWindow() {
         followClip()
         hover = nil
+        sweepDrag = nil
+        pressed = nil
         super.viewDidMoveToWindow()
     }
 }
@@ -387,7 +582,7 @@ struct LaneStrip: Equatable {
 
     private func x(_ timeNs: Int64) -> CGFloat { range.x(for: timeNs, width: width) }
 
-    func image(grain: GrainSeries?, scale: CGFloat) -> CGImage? {
+    func image(grain: TimelineCanvas.GrainSource?, scale: CGFloat) -> CGImage? {
         .raster(width: width, height: Self.height, scale: scale) { ctx in
             // A line between two lanes is half in each.
             let edges = (index > 0 ? [-0.5] : []) + (isLast ? [] : [Self.height - 0.5])
@@ -419,16 +614,16 @@ struct LaneStrip: Equatable {
         var unreadable: [CGFloat] = []
         var refused: [CGFloat] = []
 
-        init(_ grain: GrainSeries, on strip: LaneStrip) {
+        init(_ grain: TimelineCanvas.GrainSource, on strip: LaneStrip) {
             let range = strip.range
-            gaps = grain.gapTimes.filter { $0 >= range.t0Ns && $0 <= range.t1Ns }.map(strip.x)
+            gaps = grain.gapTimes().filter { $0 >= range.t0Ns && $0 <= range.t1Ns }.map(strip.x)
             let start = max(range.t0Ns, strip.lane.startNs), end = min(range.t1Ns, strip.lane.endNs)
             guard end >= start else { return }
             let left = strip.x(start), right = strip.x(end)
             // A lane too short for a ridge keeps its marks, in its middle.
             let isWide = right - left >= 3
             let bins = isWide ? OverviewRidgeProfile.binCount(spanWidth: right - left) : 1
-            let counts = grain.project(columnCount: bins, t0: start, t1: end)
+            let counts = grain.source.project(bins, start, end, false)
             func places(_ holds: (Int) -> Bool, apart: CGFloat) -> [CGFloat] {
                 var kept: [CGFloat] = []
                 for bin in 0..<bins where holds(bin) {

@@ -1,9 +1,9 @@
 import AppKit
-import RavineClient
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+@testable import RavineClient
 
 /// What the workspace's spine draws again, and when: images are counted, on a clock the test holds.
 @MainActor
@@ -465,7 +465,7 @@ import Testing
              forkedAt: UInt64? = nil, receipt: ReceiptSpan? = nil) {
             func rows(_ list: [(id: UInt64, parent: UInt64?, minute: Int64)]) -> [CheckpointRow] {
                 list.map {
-                    try! RavineJSON.decode(
+                    try! RavineJSON.decoder().decode(
                         CheckpointRow.self,
                         from: PresenterTestWire.checkpointRow(
                             id: $0.id, createdAtNs: start + $0.minute * 60 * second, trigger: .asked, label: nil, parent: $0.parent

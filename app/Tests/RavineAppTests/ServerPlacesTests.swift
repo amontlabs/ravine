@@ -54,41 +54,70 @@ import Testing
     /// Why an action was not done, beside its control and in the form that sent it.
     @Test func whyAnActionOnAServerWasNotDoneNamesTheServer() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
-        h.fleet.start()
-        for (host, engine, place) in [(HostID.local, h.localEngine, "your Mac"), (devbox, remote, "devbox")] {
-            try await h.settle(host, engine, "\(host) live")
-            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host, engine)
-            let id = try #require(engine.currentState.computers.first?.id)
-            let store = h.store(host)
-            let sent = store.submit(.revokeService(computer: id, port: 11434))
-            try await h.eventually("refused") { store.lastProblem(.service(computer: id, port: 11434)) != nil }
-            let why = "This computer is not granted that port on \(place)."
-            #expect(store.lastProblem(.service(computer: id, port: 11434)) == why)
-            #expect(store.sent(sent)?.text == why)
+        for (host, place) in [(HostID.local, "your Mac"), (devbox, "devbox")] {
+            let hostIdx = try #require(h.sim.index(of: host))
+            let history = PresenterTestWire.historyHex(UInt64(hostIdx + 1))
+            let id: UInt64 = 1
+            h.backend.stageProjection(PresenterTestWire.projection(
+                history: history, seq: 2,
+                computers: [PresenterTestWire.computerRow(id: id, name: "api", state: .stopped, networkMode: .limited)]),
+                host: hostIdx)
+            h.fleet.select(host: host)
+            h.sync()
 
-            let steps = store.submitInOrder([.revokeService(computer: id, port: 11434)])
-            try await h.eventually("the steps stopped") { store.text(of: store.sequences[steps]) != nil }
-            #expect(store.text(of: store.sequences[steps]) == why)
+            h.sim.setNextFailCode(.unknownService, on: host)
+            let sent = h.bridge.send(
+                .revokeService(computer: id, port: 11434),
+                on: host, window: h.fleet.window(for: host), history: history)
+            h.sync()
+            let why = "This computer is not granted that port on \(place)."
+            #expect(h.bridge.lastProblem(.service(computer: id, port: 11434), on: host) == why)
+            #expect(h.bridge.sent(sent, on: host)?.text == why)
+
+            h.backend.stageActions(.members([
+                "v": .int(10),
+                "under_way": .array([]),
+                "ended": .array([]),
+                "sequences": .array([.members([
+                    "id": .uint(77),
+                    "steps": .uint(1),
+                    "at": .uint(0),
+                    "action": .uint(0),
+                    "state": .string("stopped"),
+                    "code": .int(Int64(RavineErrorCode.unknownService.rawCode)),
+                ])]),
+                "imports": .array([]),
+                "failed": .array([]),
+                "jobs": .array([]),
+            ]), host: hostIdx)
+            h.sync()
+            #expect(h.bridge.text(of: h.bridge.sequence(SequenceID(value: 77)), on: host) == why)
         }
         await h.cleanUp()
     }
 
     /// A list of servers that cannot be read is no empty list: the panel says so, and what to do.
     @Test func aListOfServersThatCannotBeReadIsSaidInTheServersPanel() async throws {
-        let h = try FleetHarness()
-        func fleet() -> FleetStore {
-            FleetStore(
-                local: FleetHarness.store(of: h.localEngine), registry: h.registry,
-                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
-                userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-server-places-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        var opened: [FleetStore] = []
+        func makeFleet() throws -> FleetStore {
+            let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
+            let fleet = FleetStore(
+                bridge: bridge, registry: registry,
+                userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
                 cliLinkReader: FleetHarness.noCliLink)
+            opened.append(fleet)
+            return fleet
         }
         let path = "~/Ravine/hosts.json"
-        #expect(ServersPanel.problem(fleet().registryError, path: path) == nil)
+        #expect(ServersPanel.problem(try makeFleet().registryError, path: path) == nil)
 
-        try Data("{".utf8).write(to: h.registry.fileURL)
-        let broken = fleet()
+        try Data("{".utf8).write(to: registry.fileURL)
+        let broken = try makeFleet()
         #expect(broken.remoteHosts.isEmpty)
         #expect(!ServersPanel.saysNoServer(broken))
         let unread = try #require(ServersPanel.problem(broken.registryError, path: path))
@@ -101,10 +130,13 @@ import Testing
         #expect(unsaved.fix.hasPrefix("hosts.json was not written: The disk is full. "))
         #expect(unsaved.fix.contains("~/Ravine"))
 
-        try FileManager.default.removeItem(at: h.registry.fileURL)
-        let none = fleet()
+        try FileManager.default.removeItem(at: registry.fileURL)
+        let none = try makeFleet()
         #expect(ServersPanel.saysNoServer(none))
         #expect(ServersPanel.problem(none.registryError, path: path) == nil)
-        await h.cleanUp()
+        for fleet in opened {
+            await fleet.stopRemoteHosts()
+            try? await fleet.bridge.close()
+        }
     }
 }

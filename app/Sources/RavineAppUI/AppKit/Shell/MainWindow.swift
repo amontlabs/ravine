@@ -52,12 +52,12 @@ final class RootView: ModelPane {
         for stack in [body, whole] { stack.setHuggingPriority(.init(1), for: .vertical) }
         whole.distribution = .fill
         pin(whole)
+        pin(overlay)
         let toasts = Toasts(model)
         toasts.translatesAutoresizingMaskIntoConstraints = false
         addSubview(toasts)
         toasts.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
         toasts.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
-        pin(overlay)
         overlay.onBackdropClick = {
             AppKitTracer.shared.noteBackdropClick()
             model.shell.close()
@@ -79,17 +79,23 @@ final class RootView: ModelPane {
             followValue { [weak self] in self?.wantedStage } _: { [weak self] _, _ in self?.showStage() },
             followValue { [weak self] in self?.wantedDock } _: { [weak self] _, _ in self?.showDock() },
             followValue { [model] in model.shell.overlay } _: { [weak self] _, _ in self?.showOverlay() },
-        ] + followRecords { [model] in model.store } isShown: { FleetFollow.isVisible }
+        ] + followRecords(
+            bridge: { [model] in model.bridge },
+            window: { [model] in model.window },
+            host: { [model] in model.host },
+            isShown: { FleetFollow.isVisible })
     }
 
     private var wantedStage: Stage {
-        guard let state = model.store.projection else { return .waiting(model.host) }
-        guard let id = model.store.activeComputerId, state.computer(id) != nil else { return .overview(model.host) }
+        guard let state = model.bridge.projection, model.bridge.shownHost == model.host else { return .waiting(model.host) }
+        guard let id = model.window.activeComputerId, state.computer(id) != nil else { return .overview(model.host) }
         return .computer(model.host, id)
     }
 
     private var wantedDock: Dock? {
-        guard let host = model.store.visibleDockHost, let content = model.shell.dock(for: host) else { return nil }
+        guard let host = model.window.dockHost(in: model.bridge.projection),
+              let content = model.shell.dock(for: host)
+        else { return nil }
         return Dock(stage: wantedStage, host: host, content: content)
     }
 
@@ -110,6 +116,7 @@ final class RootView: ModelPane {
         place.dock = nil
         dock = nil
         showDock()
+        KeyViewLoop.refresh(in: window)
     }
 
     /// The dock sits under the spine of a computer, which keeps the whole width.
@@ -134,7 +141,9 @@ final class RootView: ModelPane {
             dock = (wanted.host, wanted.content, view)
         }
         stage?.additionalSafeAreaInsets.right = dock == nil ? 0 : DesignTokens.Layout.dockWidth
+        stage?.needsLayout = true
         AppKitTracer.shared.noteDockChange()
+        KeyViewLoop.refresh(in: window)
     }
 
     func showOverlay() {
@@ -142,11 +151,12 @@ final class RootView: ModelPane {
         guard wanted != overlay.shown else { return }
         let panel: OverlayPanel? = switch wanted {
         case .none: nil
-        case .switcher: Switcher.panel(model, at: topBar.convert(topBar.switcher.frame, to: overlay).minX)
+        case .switcher: Switcher.panel(model, at: topBar.switcher.convert(topBar.switcher.bounds, to: overlay).minX)
         case .panel(let panel): slots.panel(panel)
         }
         AppKitTracer.shared.noteOverlayChange(from: overlay.shown, to: wanted)
         if let panel { overlay.show(wanted, panel) } else { overlay.hide() }
+        KeyViewLoop.refresh(in: window)
     }
 
     // MARK: Keys that work wherever the keyboard is
@@ -159,7 +169,7 @@ final class RootView: ModelPane {
         guard event.type == .keyDown, window?.isCovered != true, model.shell.overlay == .none else { return false }
         if event.held == .command, Key.returns.contains(event.keyCode) { return !event.isARepeat && ConfirmStrip.confirm(model) }
         guard event.held == [.command, .shift], model.shell.pendingConfirmation == nil, KeyRepeat.focus(in: window) == .nothing,
-              let id = model.store.activeComputerId else { return false }
+              let id = model.window.activeComputerId else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "c": return slots.receipt(.copy, id)
         case "e": return slots.receipt(.export, id)
@@ -290,10 +300,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// A key nothing in the window took. A digit alone goes to a lens of the computer on screen.
     override func keyDown(with event: NSEvent) {
         if Key.isEscape(event), root?.takeEscape() == true { return }
-        guard let id = model.store.activeComputerId, model.shell.overlay == .none,
+        guard let id = model.window.activeComputerId, model.shell.overlay == .none,
               let lens = KeyboardFocusTracker.lens(for: KeyRepeat.Press(event))
         else { return super.keyDown(with: event) }
-        model.store.selectLens(lens, computer: id)
+        model.window.selectLens(lens, computer: id, in: model.bridge.projection)
+        try? model.window.syncView(to: model.bridge, host: model.host)
     }
 
     /// Docks and questions name computers by number, which another server or another history gives to
@@ -301,15 +312,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func followComputers() -> [Task<Void, Never>] {
         struct Place: Equatable { let host: HostID, history: String? }
         return [
-            followValue { [model] in Place(host: model.host, history: model.store.projection?.history) } _: { [model] before, _ in
+            followValue { [model] in Place(host: model.host, history: model.bridge.projection?.history) } _: { [model] before, _ in
                 guard before != nil else { return }
                 model.shell.retainComputerDocks(in: [])
                 model.shell.cancelConfirmation()
             },
-            followValue { [model] in model.store.projection == nil ? nil : model.store.peerTabOrder } _: { [model] _, order in
+            followValue { [model] in model.bridge.projection == nil ? nil : model.window.peerTabOrder } _: { [model] _, order in
                 guard let order else { return }
                 model.shell.retainComputerDocks(in: Set(order))
-                if let id = model.store.activeComputerId, !order.contains(id) { model.store.showOverview() }
+                if let id = model.window.activeComputerId, !order.contains(id) {
+                    model.window.showOverview()
+                    try? model.window.syncView(to: model.bridge, host: model.host)
+                }
             },
         ]
     }
@@ -322,7 +336,7 @@ private final class EngineWaitPane: ModelPane {
 
     init(_ model: ShellModel) {
         super.init(model)
-        retry.onPress = { model.store.reconnectNow() }
+        retry.onPress = { try? model.bridge.reconnect(model.host) }
         for label in [title, detail] { label.alignment = .center }
         let column = Stack.column([BrandMarkView(side: 44), spinner, title, detail, retry], spacing: 12, fills: false)
         column.alignment = .centerX
@@ -331,7 +345,7 @@ private final class EngineWaitPane: ModelPane {
     }
 
     override func update() {
-        let state = model.store.connectionState
+        let state = model.bridge.connectionState(on: model.host)
         spinner.isHidden = !state.isConnected
         retry.setShown(!state.isConnected)
         guard case .disconnected(let error) = state else {

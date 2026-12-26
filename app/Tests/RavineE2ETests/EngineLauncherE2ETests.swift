@@ -8,9 +8,9 @@ import Testing
 
 extension RavineE2ETests {
     @Suite struct BundledEngineAutoStart {
-        /// Opening the store with `EngineLauncher` starts `ravine-engine` automatically when none
-        /// runs, connects live, leaves the detached engine running after the store stops, and lets
-        /// a second store reconnect to the same history without spawning a second engine.
+        /// Launching with `EngineLauncher` starts `ravine-engine` automatically when none runs,
+        /// connects live via `PresenterBridge`, leaves the detached engine running after detaching,
+        /// and lets a second launch reconnect to the same history without spawning a second engine.
         @MainActor @Test func autoStartsEngineDetachedAndReusesAcrossReconnect() async throws {
             if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
             let folder = try E2EFolder()
@@ -29,57 +29,56 @@ extension RavineE2ETests {
                 restartCooldown: .seconds(2)
             )
             let launcher = EngineLauncher(config: config)
-            let store = RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
-                followTimeoutMs: 200,
-                reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
-                defaults: nil
-            )
 
             var spawnedPid: pid_t?
-            var secondStore: RavineStore?
+            var firstBridge: PresenterBridge?
+            var secondBridge: PresenterBridge?
             var failure: (any Error)?
             do {
-                store.start()
-                try await waitUntil("store live after auto-start") {
-                    store.connectionState == .live && store.projection != nil
-                }
+                try await launcher.ensureStartedAsync()
                 #expect(launcher.launchCount == 1)
                 let pid = try #require(launcher.runningChildPid)
                 spawnedPid = pid
                 // Spawned in its own session (`POSIX_SPAWN_SETSID`) so it outlives the app.
                 #expect(getsid(pid) == pid)
 
-                let firstHistory = try #require(store.projection?.history)
+                let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+                firstBridge = bridge
+                try await waitUntil("bridge live after auto-start") {
+                    bridge.sync()
+                    return bridge.connectionState(on: .local) == .live && bridge.projection != nil
+                }
+
+                let firstHistory = try #require(bridge.projection?.history)
                 let secretBytes = SecretBytes(copying: Array("autostart-secret-value".utf8))
-                guard let actionId = await store.submitAnswered(
-                    .addSecret(name: "autostart-secret", allowedHosts: ["api.example.com"], value: secretBytes)
+                guard case .started(let actionId) = try bridge.act(
+                    .addSecret(name: "autostart-secret", allowedHosts: ["api.example.com"], value: secretBytes),
+                    history: firstHistory
                 ) else {
                     throw E2EFailure("addSecret was not sent")
                 }
                 try await waitUntil("secret added") {
-                    if case .ended(let end)? = store.actions[actionId], case .done = end.end {
-                        return store.projection?.secrets.contains { $0.name == "autostart-secret" } == true
+                    bridge.sync()
+                    if case .ended(let end)? = bridge.actions[actionId], case .done = end.end {
+                        return bridge.projection?.secrets.contains { $0.name == "autostart-secret" } == true
                     }
                     return false
                 }
 
-                // Closing the app store leaves the detached engine running.
-                await store.stop()
+                // Detaching the bridge leaves the detached engine running.
+                try await bridge.close(quitMode: .detach, timeoutMs: 2_000)
+                firstBridge = nil
                 #expect(Darwin.kill(pid, 0) == 0)
 
                 // A second app launch reconnects to the running engine without spawning another.
                 let secondLauncher = EngineLauncher(config: config)
-                let reopened = RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try secondLauncher.open() },
-                    followTimeoutMs: 200,
-                    reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
-                    defaults: nil
-                )
-                secondStore = reopened
-                reopened.start()
-                try await waitUntil("second store live without spawn") {
-                    reopened.connectionState == .live && reopened.projection != nil
+                try await secondLauncher.ensureStartedAsync()
+                #expect(secondLauncher.launchCount == 0)
+                let reopened = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+                secondBridge = reopened
+                try await waitUntil("second bridge live without spawn") {
+                    reopened.sync()
+                    return reopened.connectionState(on: .local) == .live && reopened.projection != nil
                 }
                 #expect(secondLauncher.launchCount == 0)
                 #expect(reopened.projection?.history == firstHistory)
@@ -90,9 +89,9 @@ extension RavineE2ETests {
                 // releases the data-directory lock.
                 #expect(secondLauncher.runningChildPid == nil)
                 secondLauncher.suppressAutoStart()
-                let stopErr = await reopened.requestEngineStop(force: false, appManagedOnly: true)
-                #expect(stopErr == nil)
-                await reopened.stop()
+                let outcome = await reopened.close(carryingOut: .stopIdleEngineAndQuit, within: .seconds(5))
+                secondBridge = nil
+                #expect(outcome == .allStopped)
                 let exited = await secondLauncher.waitForEngineExit(timeout: .seconds(5))
                 #expect(exited)
                 #expect(isEngineLockFree(dataDirectory: folder.data))
@@ -102,8 +101,8 @@ extension RavineE2ETests {
                 failure = error
             }
 
-            if let secondStore { await secondStore.stop() }
-            await store.stop()
+            if let secondBridge, !secondBridge.isClosed { try? await secondBridge.close() }
+            if let firstBridge, !firstBridge.isClosed { try? await firstBridge.close() }
             if let pid = spawnedPid {
                 _ = Darwin.kill(pid, SIGTERM)
                 let deadline = Date().addingTimeInterval(5)
@@ -132,17 +131,16 @@ extension RavineE2ETests {
                 environment: ["HOME": ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()],
                 keychainInMemory: true, logPath: folder.root + "/engine.log",
                 startupTimeout: .seconds(10), pollInterval: .milliseconds(25), restartCooldown: .seconds(2)))
-            let store = RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
-                followTimeoutMs: 200, defaults: nil)
+            let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
             let fleet = FleetStore(
-                local: store, registry: nil, transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) },
+                bridge: bridge, registry: nil,
                 cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: false) })
-            store.start()
+            let startTask = Task { try? await launcher.ensureStartedAsync() }
             try await waitUntil("the engine is spawned") { launcher.launchCount == 1 }
             let pid = launcher.runningChildPid
             launcher.suppressAutoStart()
-            await QuitWork.stopUnconnectedEngine(store: store, fleet: fleet, launcher: launcher, within: .seconds(10))
+            await QuitWork.stopUnconnectedEngine(fleet: fleet, launcher: launcher, within: .seconds(10))
+            await startTask.value
             #expect(launcher.runningChildPid == nil && isEngineLockFree(dataDirectory: folder.data))
             if let pid, launcher.runningChildPid != nil { kill(pid, SIGKILL) }
             if RavineLibrary.isInitialized { #expect(throws: Never.self) { try RavineLibrary.shutdown() } }
@@ -164,7 +162,7 @@ extension RavineE2ETests {
                 environment: ["RAVINE_NO_AUTOSTART_ENGINE": "1"],
                 keychainInMemory: true
             ))
-            #expect(throws: RavineError.self) { _ = try launcher.open() }
+            #expect(throws: RavineError.self) { try launcher.ensureStarted() }
             #expect(launcher.launchCount == 0)
         }
 

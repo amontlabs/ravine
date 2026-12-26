@@ -698,11 +698,10 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    /// The matcher's opinion of one inspected record line, from what is held of its own computer's
-    /// opinions (`reports-matched-to-facts`, `never-shown-as-a-fact`): each computer numbers its
-    /// lines from one.
-    static func opinionFields(for row: PresentedRecordLine, held: [UInt64: LoadState<OpinionLog>]) -> [InspectorField] {
-        guard case .computer(let id) = row.line.computer, let verdict = held[id]?.value?.about(row.line) else { return [] }
+    /// The matcher's opinion of one inspected record line, as the presenter returns it alongside
+    /// the line (`reports-matched-to-facts`, `never-shown-as-a-fact`).
+    static func opinionFields(for row: PresentedRecordLine, verdict: MatcherOpinion.Verdict?) -> [InspectorField] {
+        guard let verdict else { return [] }
         switch row.kind {
         case .report:
             switch verdict {
@@ -733,6 +732,11 @@ enum WorkbenchRecordFormatter {
         case .gap, .opinion, .unreadable:
             return []
         }
+    }
+
+    /// Reads the matcher verdict directly from `PresenterInspectedLine.opinion`.
+    static func opinionFields(for row: PresentedRecordLine, inspected: PresenterInspectedLine?) -> [InspectorField] {
+        opinionFields(for: row, verdict: inspected?.opinion)
     }
 }
 

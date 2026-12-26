@@ -2943,9 +2943,13 @@ final class Harness {
         #expect(h.store.session.activeConnectionId == connection)
         #expect(h.store.readsInFlight.byEntry[key]?.count == 2, "the reads of the connection were dropped")
         h.engine.releaseRead(g1.id)
+        // Resync bumped `epoch`, so `carryRecord` re-checks the record in the new epoch after the reads the
+        // resync asked of other entries before `first` completes.
+        let g1Retry = try await gated(h, "\(key) retry") { $0.key == key && $0.id != g1.id }
+        h.engine.releaseRead(g1Retry.id)
         #expect(await first.value)
-        // The reads the resync asked of other entries went in the queue before the next one.
-        let g2 = try await gated(h, key)
+        // Then the second read runs on the same connection.
+        let g2 = try await gated(h, "\(key) second") { $0.key == key && $0.id != g1Retry.id }
         h.engine.releaseRead(g2.id)
         #expect(await second.value)
         h.engine.locked { h.engine.gateReads = false }
@@ -3447,6 +3451,14 @@ struct SplitMix64 {
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
         z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
+    }
+}
+
+extension OpinionLog {
+    /// The opinions of `text`, the whole of their file.
+    init(of text: String) {
+        self.init()
+        append(OpinionPage(Data(text.utf8)).lines[...])
     }
 }
 

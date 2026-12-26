@@ -53,9 +53,9 @@ extension SpineView {
 
     func openExport() {
         guard let receipt else { return }
-        let history = history, isOnline = store.connectionState.isLive
+        let history = history, isOnline = bridge.connectionState(on: host).isLive
         // The engine writes a file on the disk of its own machine.
-        let isHere = RavineStore.exportsToFiles(on: store.host), toFile = isOnline && isHere && !fileExport.isBusy
+        let isHere = !host.isRemote, toFile = isOnline && isHere && !fileExport.isBusy
         func file(_ title: String, _ format: ExportFormat) -> MenuSurface.Item {
             .init(id: "export.\(format.rawValue)", title: title, symbol: "square.and.arrow.down", isEnabled: toFile) { [weak self] in
                 self?.saveExport(format, receipt, history)
@@ -93,13 +93,13 @@ extension SpineView {
 
     func openMore() {
         guard let row else { return }
-        let history = history, isOnline = store.connectionState.isLive, isFree = isOnline && !store.computerIsHeld(id)
-        let ssh = SpineSshPresentation.resolve(store: store, computer: row, fleet: fleet, host: host)
+        let history = history, isOnline = bridge.connectionState(on: host).isLive, isFree = isOnline && !bridge.computerIsHeld(id)
+        let ssh = SpineSshPresentation.resolve(bridge: bridge, computer: row, fleet: fleet, host: host)
         func ask(_ kind: UserAction.Kind) -> @MainActor () -> Void {
             { [shell, id] in shell.askConfirmation(DestructiveConfirmation(kind: kind, computer: id, history: history)) }
         }
-        let canImport = SpineImportOffer.isOpen(for: row, in: store)
-        let whyNot = NewComputerPanel.takesCopyIn(on: store.host) ? DesignCopy.Imports.openNotRunning : "Only for computers on this Mac"
+        let canImport = SpineImportOffer.isOpen(for: row, in: bridge, on: host)
+        let whyNot = NewComputerPanel.takesCopyIn(on: host) ? DesignCopy.Imports.openNotRunning : "Only for computers on this Mac"
         var items: [MenuSurface.Item] = [
             .init(
                 id: "ssh.copy", title: "Copy SSH command", symbol: "terminal", detail: ssh.copyCommand == nil ? ssh.command : nil,
@@ -108,7 +108,7 @@ extension SpineView {
             .init(id: "ssh.details", title: "SSH details…", symbol: "doc.text") { [weak self] in self?.openSsh(row) },
             .init(
                 id: RavineAccessibilityID.panelImportOpen, title: DesignCopy.Imports.open, symbol: "square.and.arrow.down",
-                detail: canImport || row.state == .running && store.host == .local ? nil : whyNot, isEnabled: canImport
+                detail: canImport || row.state == .running && host == .local ? nil : whyNot, isEnabled: canImport
             ) { [weak self] in self?.openImport(row, history) },
             .divider("computer"),
         ]
@@ -116,14 +116,14 @@ extension SpineView {
             items.append(.init(id: "boundary", title: "Boundary", symbol: "rectangle.lefthalf.inset.filled", shortcut: "B") { [shell, id] in
                 shell.toggleBoundary(for: id)
             })
-        } else if let last = WorkspaceScoping.sortedCheckpoints(store: store, computer: id).last {
+        } else if let last = WorkspaceScoping.sortedCheckpoints(bridge: bridge, computer: id, on: host).last {
             items.append(.init(id: "fork", title: "Fork from #\(last.id)…", symbol: "arrow.triangle.branch", isEnabled: isOnline) { [weak self] in
                 if let self { openFork(row, at: last.id, history, under: more) }
             })
         }
         if row.state == .stopped {
-            items.append(.init(id: "start", title: "Start", symbol: "play.fill", isEnabled: isFree) { [store, id] in
-                store.submit(.start(computer: id), history: history)
+            items.append(.init(id: "start", title: "Start", symbol: "play.fill", isEnabled: isFree) { [weak self, id] in
+                self?.submit(.start(computer: id), history: history)
             })
         } else {
             items.append(.init(id: "stop", title: "Stop…", symbol: "stop.fill", isEnabled: isFree && row.state.canStop, onPick: ask(.stop)))
@@ -136,7 +136,7 @@ extension SpineView {
     // MARK: Cards
 
     func openFork(_ row: ComputerRow, at checkpoint: UInt64, _ history: String?, under control: OpticalButton) {
-        let form = ForkForm(store, row, checkpoint, history)
+        let form = ForkForm(bridge, row, checkpoint, history, on: host)
         form.onForked = { [weak self] name in
             self?.card?.close()
             self?.note(forked: name, in: history)
@@ -145,11 +145,13 @@ extension SpineView {
     }
 
     private func openSsh(_ row: ComputerRow) {
-        open(SshDetails(store, row, fleet, host), under: more, "SSH")
+        open(SshDetails(bridge, windowState, row, fleet, host), under: more, "SSH")
     }
 
     private func openImport(_ row: ComputerRow, _ history: String?) {
-        let panel = ImportPanel(store: store, computer: row, history: history) { [weak self] in self?.card?.close() }
+        let panel = ImportPanel(bridge: bridge, computer: row, history: history, host: host, window: windowState) { [weak self] in
+            self?.card?.close()
+        }
         open(panel, under: more, DesignCopy.Imports.title, focus: panel.form.choose)
     }
 }
@@ -162,15 +164,16 @@ final class ForkForm: FollowingPane {
     let name: OpticalField
     let submit = OpticalButton("Fork", symbol: "arrow.triangle.branch", style: .primary, id: "ravine.spine.fork.submit")
     let problem = OpticalLabel("", .carmine, size: Plex.Size.caption, lines: 0)
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let host: HostID
     private let computer: ComputerRow
     private let checkpoint: UInt64
     private let history: String?
     private var mine: Submission? { didSet { needsUpdateConstraints = true } }
     private var made: Task<Void, Never>?
 
-    init(_ store: RavineStore, _ computer: ComputerRow, _ checkpoint: UInt64, _ history: String?) {
-        (self.store, self.computer, self.checkpoint, self.history) = (store, computer, checkpoint, history)
+    init(_ bridge: PresenterBridge, _ computer: ComputerRow, _ checkpoint: UInt64, _ history: String?, on host: HostID = .local) {
+        (self.bridge, self.host, self.computer, self.checkpoint, self.history) = (bridge, host, computer, checkpoint, history)
         name = OpticalField("New computer name", id: "ravine.spine.fork.name")
         super.init(background: .e3)
         name.text = "\(computer.name)-\(checkpoint)"
@@ -183,7 +186,7 @@ final class ForkForm: FollowingPane {
         // A name changed after a refusal is another try.
         name.onChange = { [weak self] _ in
             guard let self else { return }
-            if store.sent(mine)?.isBusy != true { mine = nil }
+            if bridge.sent(mine, on: host)?.isBusy != true { mine = nil }
             needsUpdateConstraints = true
         }
         name.onSubmit = { [weak self] in self?.send() }
@@ -194,15 +197,15 @@ final class ForkForm: FollowingPane {
     override func mounted(_ isMounted: Bool) { if !isMounted { made?.cancel() } }
 
     private var wanted: String { name.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var isBusy: Bool { store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: wanted)] != nil }
-    private var canFork: Bool { !wanted.isEmpty && store.projection?.history == history && store.connectionState.isLive && !isBusy }
+    private var isBusy: Bool { bridge.sent(mine, on: host)?.isBusy == true || bridge.actions[.newComputer(name: wanted)] != nil }
+    private var canFork: Bool { !wanted.isEmpty && bridge.projection?.history == history && bridge.connectionState(on: host).isLive && !isBusy }
 
     override func update() {
-        let isSame = store.projection?.history == history
+        let isSame = bridge.projection?.history == history
         submit.isBusy = isBusy
         submit.isEnabled = canFork || isBusy
         name.isEnabled = !isBusy
-        problem.say(store.sent(mine)?.text ?? (isSame ? nil : UserText.otherHistory))
+        problem.say(bridge.sent(mine, on: host)?.text ?? (isSame ? nil : UserText.otherHistory))
     }
 
     /// The fork is followed from here on, by the name it was sent with: the field can say another by the time
@@ -210,9 +213,11 @@ final class ForkForm: FollowingPane {
     private func send() {
         guard canFork else { return }
         let name = wanted
-        mine.record(store.submit(.fork(computer: computer.id, checkpoint: checkpoint, name: name), history: history))
+        let submission: Submission = (try? bridge.act(
+            .fork(computer: computer.id, checkpoint: checkpoint, name: name), on: host, history: history)) ?? .notStarted(.notConnected)
+        mine.record(submission)
         made?.cancel()
-        made = followValue { [store, mine] in store.sent(mine)?.isDone == true } _: { [weak self] _, isDone in
+        made = followValue { [bridge, host, mine] in bridge.sent(mine, on: host)?.isDone == true } _: { [weak self] _, isDone in
             if isDone { self?.onForked?(name) }
         }
     }
@@ -220,32 +225,41 @@ final class ForkForm: FollowingPane {
 
 /// How the computer is reached from a terminal, and a way to turn that on while it is off.
 final class SshDetails: FollowingPane {
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState
     private let computer: ComputerRow
     private let fleet: FleetStore?
     private let host: HostID
     private let column = Stack.column(spacing: 8)
+    private var addedSshAsk = false
 
-    init(_ store: RavineStore, _ computer: ComputerRow, _ fleet: FleetStore?, _ host: HostID) {
-        (self.store, self.computer, self.fleet, self.host) = (store, computer, fleet, host)
+    init(_ bridge: PresenterBridge, _ windowState: WindowState, _ computer: ComputerRow, _ fleet: FleetStore?, _ host: HostID) {
+        (self.bridge, self.windowState, self.computer, self.fleet, self.host) = (bridge, windowState, computer, fleet, host)
         super.init(background: .e3)
         pin(column, x: 12, y: 12)
         fix(width: 360)
     }
 
+    isolated deinit { removeSshAsk() }
+
     override func mounted(_ isMounted: Bool) {
-        guard isMounted else { return }
+        guard isMounted else { return removeSshAsk() }
         fleet?.refreshLocalSshInclude()
-        if store.sshInfoByComputer[computer.id]?.value == nil, store.connectionState.isLive {
-            Task { [store, computer] in await store.loadSshInfo(computer: computer.id) }
-        }
+        addedSshAsk = true
+        PresenterDockAsks.set([.sshInfo(computer: computer.id)], owner: self, bridge: bridge, window: windowState, host: host)
+    }
+
+    private func removeSshAsk() {
+        guard addedSshAsk else { return }
+        addedSshAsk = false
+        PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
     }
 
     override func update() {
         typealias Copy = DesignCopy.Onboarding
         // It can start, stop or take another name while the card is open.
-        let computer = store.projection?.computer(computer.id) ?? computer
-        let said = SpineSshPresentation.resolve(store: store, computer: computer, fleet: fleet, host: host)
+        let computer = bridge.projection?.computer(computer.id) ?? computer
+        let said = SpineSshPresentation.resolve(bridge: bridge, computer: computer, fleet: fleet, host: host)
         var blocks: [PanelBlock] = [.heading("SSH · \(computer.name)")]
         blocks += [("alias", said.alias), ("user", said.user), ("config", said.configText), ("command", said.command)].map { name, value in
             PanelBlock("\(name) \(value)") {

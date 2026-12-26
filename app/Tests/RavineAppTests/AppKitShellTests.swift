@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import RavineClient
 import Testing
 
@@ -15,13 +16,32 @@ private final class KeyWindow: NSWindow {
     override var isKeyWindow: Bool { isKey }
 }
 
-/// A window over a fake engine, its stage, docks and panels plain views that say which they are.
+/// A window over `TestPresenterBackend` + `PresenterBridge` + `FleetStore`, its stage, docks and
+/// panels plain views that say which they are.
 @MainActor
 private final class Shell {
-    let fleet: FleetHarness
+    struct ComputerEntry {
+        var id: UInt64
+        var name: String
+        var state: ComputerState
+        var pauseCause: PauseCause?
+    }
+
+    let folder: URL
+    let registry: HostRegistry
+    let harness: PresenterHarness
+    let fleet: FleetStore
     let model: ShellModel
     let controller: MainWindowController
     var receipts: [ShellSlots.ReceiptCommand] = []
+
+    private var computerRows: [ComputerEntry] = []
+    private var linkRows: [(id: UInt64, json: JSONValue)] = []
+    private var askRows: [JSONValue] = []
+    private var nextComputerId: UInt64 = 1
+    private var nextLinkId: UInt64 = 1
+    private var nextAskLine: UInt32 = 1
+    private var seq: UInt64 = 1
 
     /// A view of a slot with a field in it.
     final class Part: NSView {
@@ -38,8 +58,26 @@ private final class Shell {
     }
 
     init(computers: [String] = [], remotes: [String: RemotePlatform?] = [:]) async throws {
-        fleet = try FleetHarness(remotes: remotes)
-        model = ShellModel(fleet: fleet.fleet, shell: ShellState())
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-shell-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        registry = HostRegistry(dataDirectory: folder.path)
+        let remoteNames = remotes.keys.sorted()
+        for name in remoteNames {
+            let osWord: String? = switch remotes[name] ?? nil {
+            case .linux: "linux"
+            case .mac: "darwin"
+            case .other, nil: nil
+            }
+            try registry.add(HostEntry(name: name, sshTarget: "me@\(name)", os: osWord), nowNs: 1)
+        }
+        harness = try PresenterHarness(hosts: [.local] + remoteNames.map(HostID.remote))
+        fleet = FleetStore(
+            bridge: harness.bridge,
+            registry: registry,
+            userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
+            defaults: nil,
+            cliLinkReader: FleetHarness.noCliLink)
+        model = ShellModel(fleet: fleet, shell: ShellState())
         final class Late { weak var shell: Shell? }
         let late = Late()
         controller = MainWindowController(model, slots: ShellSlots(
@@ -55,13 +93,17 @@ private final class Shell {
                 return true
             }), window: KeyWindow(), autosaveName: nil)
         late.shell = self
-        fleet.fleet.start()
-        try await fleet.settle(.local, fleet.localEngine, "this Mac live")
-        for name in computers {
-            try await fleet.run(.setUpComputer(name: name, networkMode: .limited), on: .local, fleet.localEngine)
-            try await fleet.run(.start(computer: id(name)), on: .local, fleet.localEngine)
-            fleet.localEngine.locked { fleet.localEngine.sshInfoByComputer[id(name)] = MultiHostFleetTests.sshInfo(name) }
+
+        for (idx, name) in remoteNames.enumerated() {
+            harness.stageProjection(
+                PresenterTestWire.projection(history: PresenterTestWire.historyHex(UInt64(idx + 2))),
+                on: .remote(name))
         }
+        stageProjection()
+        for name in computers {
+            addComputer(name)
+        }
+        fleet.start()
         window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1260, height: 760), display: false)
         controller.fill(window)
         try await shows("the stage") { self.root.stage != nil && self.root.topBar.overview.frame.width > 0 }
@@ -70,10 +112,93 @@ private final class Shell {
     var window: NSWindow { controller.window! }
     var root: RootView { controller.root! }
     var topBar: TopBar { root.topBar }
-    var store: RavineStore { model.store }
+    var bridge: PresenterBridge { model.bridge }
+    var windowState: WindowState { model.window }
     var shell: ShellState { model.shell }
-    var engine: FakeEngine { fleet.localEngine }
-    func id(_ name: String) -> UInt64 { store.projection!.computers.first { $0.name == name }!.id }
+    var backend: TestPresenterBackend { harness.backend }
+
+    func id(_ name: String) -> UInt64 { bridge.projection!.computers.first { $0.name == name }!.id }
+
+    @discardableResult
+    func addComputer(_ name: String, state: ComputerState = .running) -> UInt64 {
+        let id = nextComputerId
+        nextComputerId += 1
+        computerRows.append(ComputerEntry(id: id, name: name, state: state, pauseCause: nil))
+        backend.stageAux(.sshInfo(computer: id), host: 0, value: .members([
+            "ssh_alias": .string(name),
+            "user": .string("agent"),
+            "config_installed": .bool(true),
+            "ssh_command": .string("ssh \(name)"),
+        ]))
+        stageProjection()
+        return id
+    }
+
+    func setComputerState(_ id: UInt64, state: ComputerState, pauseCause: PauseCause? = nil) {
+        if let idx = computerRows.firstIndex(where: { $0.id == id }) {
+            computerRows[idx].state = state
+            computerRows[idx].pauseCause = pauseCause
+        }
+        stageProjection()
+    }
+
+    @discardableResult
+    func requestLink(_ computerId: UInt64) -> UInt64 {
+        let id = nextLinkId
+        nextLinkId += 1
+        linkRows.append((id, PresenterTestWire.linkRow(id: id, computer: computerId)))
+        stageProjection()
+        return id
+    }
+
+    func removeLink(_ linkId: UInt64) {
+        linkRows.removeAll { $0.id == linkId }
+        stageProjection()
+    }
+
+    @discardableResult
+    func holdRequest(_ computerId: UInt64, host: String, method: String = "GET", path: String = "/") -> UInt32 {
+        let line = nextAskLine
+        nextAskLine += 1
+        askRows.append(PresenterTestWire.askLine(
+            computer: computerId, line: line, host: host, method: method, path: path, status: .held))
+        stageProjection()
+        return line
+    }
+
+    func disconnectLocal() {
+        stageProjection(phase: .disconnected)
+    }
+
+    func stageProjection(phase: PresenterHost.Phase = .live) {
+        seq += 1
+        let proj = PresenterTestWire.projection(
+            seq: seq,
+            computers: computerRows.map {
+                PresenterTestWire.computerRow(
+                    id: $0.id, name: $0.name, state: $0.state, networkMode: .limited, pauseCause: $0.pauseCause)
+            },
+            links: linkRows.map(\.json),
+            askLines: askRows)
+        harness.stageProjection(proj, on: .local, phase: phase)
+        fleet.sync()
+    }
+
+    func openComputer(_ id: UInt64) {
+        windowState.openComputer(id, in: bridge.projection)
+        try? windowState.syncView(to: bridge, host: model.host)
+    }
+
+    func showOverview() {
+        windowState.showOverview()
+        try? windowState.syncView(to: bridge, host: model.host)
+    }
+
+    func recordedCalls() -> [UserAction] {
+        backend.recordedActions
+            .filter { $0.kind == "call" }
+            .compactMap { $0.data.flatMap(UserAction.init(engineCall:)) }
+    }
 
     /// Waits until the window, laid out as before each frame, shows what `condition` asks.
     func shows(_ what: String, _ condition: @escaping () -> Bool) async throws {
@@ -110,7 +235,9 @@ private final class Shell {
 
     func close() async {
         window.close()
-        await fleet.cleanUp()
+        await fleet.stopRemoteHosts()
+        await harness.close()
+        try? FileManager.default.removeItem(at: folder)
     }
 }
 
@@ -175,7 +302,7 @@ private final class Shell {
     func everyControlOfTheTopBarTakesItsOwnClicks(width: CGFloat) async throws {
         let s = try await Shell(computers: ["api", "web"])
         s.window.setContentSize(NSSize(width: width, height: 700))
-        _ = try #require(s.engine.requestLink(s.id("web")))
+        _ = s.requestLink(s.id("web"))
         #expect(Set(s.topBar.controls.map { $0.accessibilityIdentifier() }) == [
             "ravine.topBar.overview", "ravine.topBar.switcher", "ravine.topBar.waiting", "ravine.topBar.sshCopy",
             "ravine.topBar.jumpTo", "ravine.topBar.secrets", "ravine.topBar.newComputer",
@@ -199,7 +326,7 @@ private final class Shell {
         #expect(Set(shown()) == ["ravine.topBar.overview", "ravine.topBar.newComputer", "ravine.topBar.jumpTo", "ravine.topBar.secrets"])
         checkClicks()
 
-        s.store.openComputer(s.id("api"))
+        s.openComputer(s.id("api"))
         try await s.shows("a computer's controls") { shown().contains("ravine.topBar.waiting") && shown().contains("ravine.topBar.sshCopy") }
         #expect(!shown().contains("ravine.topBar.newComputer"))
         #expect(s.topBar.switcher.accessibilityValue() as? String == "api")
@@ -234,11 +361,11 @@ private final class Shell {
         s.shell.close()
         s.topBar.secrets.onPress?()
         try await s.shows("the secrets") { s.root.dock?.content.isSecrets == true && s.topBar.secrets.isOn }
-        s.store.openComputer(s.id("api"))
+        s.openComputer(s.id("api"))
         s.topBar.switcher.onPress?()
         #expect(s.shell.showsSwitcher)
         s.topBar.overview.onPress?()
-        #expect(s.shell.overlay == .none && s.store.activeView == .overview)
+        #expect(s.shell.overlay == .none && s.windowState.activeView == .overview)
         await s.close()
     }
 
@@ -250,6 +377,7 @@ private final class Shell {
         s.shell.open(.jumpTo)
         try await s.shows("the panel over the dock") { s.root.overlay.plate != nil && s.root.dock != nil }
         #expect(s.window.firstResponder is NSTextView, "the panel's field has the keyboard")
+        s.window.animationBehavior = .none
         s.window.orderFrontRegardless()
         s.window.sendEvent(s.key(53, "\u{1b}"))
         #expect(s.shell.overlay == .none)
@@ -266,29 +394,29 @@ private final class Shell {
     @Test func theRowOfDigitsPicksALensOnAnyKeyboard() async throws {
         let s = try await Shell(computers: ["api"])
         let id = s.id("api")
-        s.store.openComputer(id)
+        s.openComputer(id)
         try await s.shows("the computer") { s.views(Shell.Part.self).map(\.name) == ["computer \(id)"] }
         for (code, typed, lens) in [(19, "é", ComputerLens.diff), (20, "\"", .network), (21, "'", .traffic), (18, "&", .record)] {
             s.window.sendEvent(s.key(UInt16(code), typed))
-            #expect(s.store.lens(of: id) == lens)
+            #expect(s.windowState.lens(of: id) == lens)
         }
         s.window.sendEvent(s.key(19, "2", .command))
-        #expect(s.store.lens(of: id) == .record, "a digit with Command is a menu's")
+        #expect(s.windowState.lens(of: id) == .record, "a digit with Command is a menu's")
         s.shell.open(.jumpTo)
         s.window.sendEvent(s.key(19, "2"))
-        #expect(s.store.lens(of: id) == .record, "a panel is open")
+        #expect(s.windowState.lens(of: id) == .record, "a panel is open")
         await s.close()
     }
 
     @Test func commandReturnConfirmsAndTheReceiptKeysReachTheStage() async throws {
         let s = try await Shell(computers: ["api"])
         let id = s.id("api")
-        s.store.openComputer(id)
-        s.shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: s.store.projection?.history))
+        s.openComputer(id)
+        s.shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: s.bridge.projection?.history))
         try await s.shows("the question") { s.button("Stop") != nil && s.text(in: s.root).contains("Stop api?") }
         #expect(s.root.performKeyEquivalent(with: s.key(36, "\r", .command)))
         #expect(s.shell.pendingConfirmation == nil)
-        #expect(s.store.actions[.computer(id)]?.kind == .stop)
+        #expect(s.recordedCalls().map(\.engineCall).contains(UserAction.stop(computer: id).engineCall))
         try await s.shows("no question") { s.button("Stop") == nil }
 
         #expect(s.root.performKeyEquivalent(with: s.key(8, "C", [.command, .shift])))
@@ -357,7 +485,7 @@ private final class Shell {
         #expect(dock.frame.height == stage.frame.height && stage.frame.width == 1260)
         #expect(stage.additionalSafeAreaInsets.right == 360)
 
-        s.store.openComputer(id)
+        s.openComputer(id)
         try await s.shows("no dock") { s.root.dock == nil && s.views(Shell.Part.self).map(\.name) == ["computer \(id)"] }
         #expect(s.root.stage?.additionalSafeAreaInsets.right == 0)
         s.shell.openBoundary(for: id)
@@ -382,23 +510,23 @@ private final class Shell {
     @Test func damageToTheRecordKeepsACarmineRowThatLeadsToTheLine() async throws {
         let s = try await Shell(computers: ["api"])
         let id = s.id("api")
-        s.store.openComputer(id)
+        s.openComputer(id)
         #expect(HealthRow.rows(s.model).isEmpty)
-        s.store.feed(id).settleVerify(.success(Wire.decode(
-            RecordVerify.self, ["ok": false, "checked_lines": 16, "first_bad_seq": 9] as [String: Any])))
+        s.backend.stageCheck(host: 0, computer: id, check: PresenterCheck(isUnchecked: false, badSeq: 9, checkedLines: 16))
+        s.fleet.sync()
         try await s.shows("the strip") { s.text(in: s.root).contains("Record damaged at line 9") }
         #expect(HealthRow.rows(s.model).map(\.tone) == [.bad])
-        s.store.selectLens(.traffic, computer: id)
+        s.windowState.selectLens(.traffic, computer: id)
         s.button("Show")?.onPress?()
-        #expect(s.store.lens(of: id) == .record)
+        #expect(s.windowState.lens(of: id) == .record)
         #expect(s.shell.consumeRecordNavigation(for: id)?.action == .jump(9))
 
-        s.engine.pauseForDisk(id, .diskFull)
+        s.setComputerState(id, state: .paused, pauseCause: .diskFull)
         try await s.shows("why it is paused") { s.text(in: s.root).contains("api was paused: this Mac's disk was full.") }
         s.views(Pressable.self, in: s.views(HealthStrip.self)[0]).first { $0.accessibilityLabel() == "Resume" }?.onPress?()
-        #expect(s.store.actions[.computer(id)]?.kind == .resume)
+        #expect(s.recordedCalls().map(\.engineCall).contains(UserAction.resume(computer: id).engineCall))
 
-        s.engine.crash()
+        s.disconnectLocal()
         try await s.shows("the lost connection") { s.button("Reconnect now") != nil && HealthRow.rows(s.model).count > 1 }
         #expect(HealthRow.rows(s.model).first?.act == .reconnect)
         await s.close()
@@ -407,8 +535,8 @@ private final class Shell {
     @Test func whatWaitsTakesAClickOnceItStoodStill() async throws {
         let s = try await Shell(computers: ["api"])
         let id = s.id("api")
-        let link = try #require(s.engine.requestLink(id))
-        _ = s.engine.holdRequest(id, host: "registry.npmjs.org", path: "/left-pad")
+        let link = s.requestLink(id)
+        _ = s.holdRequest(id, host: "registry.npmjs.org", path: "/left-pad")
         let strip = try #require(s.views(WaitingStrip.self).first)
         try await s.shows("both") {
             s.button("Deny", in: strip) != nil && s.views(Pressable.self, in: strip).contains { $0.accessibilityIdentifier() == "ask.1.deny" }
@@ -420,18 +548,18 @@ private final class Shell {
 
         // The link above it goes: the row moves up, and what was aimed at the link lands on nothing.
         let before = deny().convert(NSPoint.zero, to: s.root).y
-        _ = try s.engine.locked { try s.engine.resolveLink(link, .denied) }
+        s.removeLink(link)
         try await s.shows("the row moved") { deny().convert(NSPoint.zero, to: s.root).y < before }
         #expect(s.hit(deny())?.isDescendant(of: deny()) != true)
         // The keyboard and VoiceOver do not wait.
         deny().onPress?()
-        #expect(s.store.actions[.askLine(computer: id, line: 1)]?.kind == .answerAsk)
+        #expect(s.recordedCalls().contains { if case .answerAsk(computer: id, _, line: 1, action: .deny, _) = $0 { true } else { false } })
         await s.close()
     }
 
     @Test func threeWaitUntilTheRestIsAskedFor() async throws {
         let s = try await Shell(computers: ["api"])
-        for n in 0..<5 { _ = s.engine.holdRequest(s.id("api"), host: "example.com", path: "/" + String(repeating: "x", count: n)) }
+        for n in 0..<5 { _ = s.holdRequest(s.id("api"), host: "example.com", path: "/" + String(repeating: "x", count: n)) }
         let strip = try #require(s.views(WaitingStrip.self).first)
         try await s.shows("three and the rest") { s.button("2 more waiting", in: strip) != nil }
         #expect(s.views(StandingControls.self, in: strip).count == 3)
@@ -441,13 +569,39 @@ private final class Shell {
         await s.close()
     }
 
+    /// Polish #4: A 120-character host name truncates cleanly and never pushes Allow/Deny answer
+    /// buttons past the trailing edge of the waiting strip.
+    @Test(arguments: [900.0, 680.0])
+    func aLongHostNameInWaitingStripKeepsAnswerButtonsInsideTrailingEdge(width: CGFloat) async throws {
+        let s = try await Shell(computers: ["api"])
+        s.window.setContentSize(NSSize(width: width, height: 700))
+        let longHost = String(repeating: "very-long-subdomain.", count: 6) + "example.com"
+        #expect(longHost.count >= 120)
+        _ = s.holdRequest(s.id("api"), host: longHost, method: "POST", path: "/v1/artifacts/upload")
+        let strip = try #require(s.views(WaitingStrip.self).first)
+        let ids = ["ask.1.deny", "ask.1.always_deny", "ask.1.allow_and_add", "ask.1.allow_once"]
+        try await s.shows("held ask buttons") {
+            ids.allSatisfy { id in s.views(OpticalButton.self, in: strip).contains { $0.accessibilityIdentifier() == id } }
+        }
+        var lastMaxX: CGFloat = 0
+        for id in ids {
+            let button = try #require(s.views(OpticalButton.self, in: strip).first { $0.accessibilityIdentifier() == id })
+            let frame = button.convert(button.bounds, to: strip)
+            #expect(frame.width >= button.intrinsicContentSize.width - 0.5, "\(id) squished at width \(width): \(frame.width) < \(button.intrinsicContentSize.width)")
+            #expect(frame.minX >= lastMaxX - 0.5, "\(id) overlaps previous button")
+            #expect(frame.maxX <= strip.bounds.maxX + 0.5, "\(id) clipped past trailing edge: \(frame.maxX) > \(strip.bounds.maxX)")
+            lastMaxX = frame.maxX
+        }
+        await s.close()
+    }
+
     // MARK: Notices, the switcher, the servers
 
     @Test func onlyTheNoticesTakeAClick() async throws {
         let s = try await Shell()
         let toasts = try #require(s.views(Toasts.self).first)
         #expect(toasts.accessibilityIdentifier() == "ravine.toast.overlay")
-        s.store.recipeFailed(computer: "web", recipe: "dev", "No disk.")
+        s.windowState.recipeFailed(computer: "web", recipe: "dev", "No disk.")
         try await s.shows("the notice") { s.text(in: toasts).contains("No disk.") && toasts.frame.height > 40 }
         let message = try #require(s.views(NSTextField.self, in: toasts).first { $0.stringValue.contains("No disk.") })
         #expect(message.isSelectable)
@@ -459,10 +613,32 @@ private final class Shell {
         await s.close()
     }
 
+    /// Polish #7a: Toasts float above the dimming overlay backdrop and stay clickable while empty
+    /// clicks around them still reach the overlay backdrop.
+    @Test func toastsFloatAboveDimmingOverlayBackdrop() async throws {
+        let s = try await Shell()
+        let toasts = try #require(s.views(Toasts.self).first)
+        let overlayIndex = try #require(s.root.subviews.firstIndex(of: s.root.overlay))
+        let toastsIndex = try #require(s.root.subviews.firstIndex(of: toasts))
+        #expect(toastsIndex > overlayIndex, "toasts must be stacked above the dimming overlay")
+
+        s.shell.open(.newComputer)
+        s.windowState.recipeFailed(computer: "web", recipe: "dev", "No disk.")
+        try await s.shows("panel and toast") {
+            s.root.overlay.plate != nil && s.button("Close", in: toasts) != nil
+        }
+        let close = try #require(s.button("Close", in: toasts))
+        #expect(s.hit(close) === close, "toast close button sits above the dimming backdrop")
+        #expect(s.hit(s.root, at: NSPoint(x: 40, y: 400)) === s.root.overlay, "backdrop still receives clicks outside the toast")
+        await s.close()
+    }
+
+    /// Polish #7b: Switcher overlay aligns with the switcher button in overlay coordinates (including
+    /// the traffic-light inset on `TopBar.left`), not the switcher's local frame inside `left`.
     @Test func theSwitcherListsWhoNeedsYouFirstAndFollowsTheArrows() async throws {
         let s = try await Shell(computers: ["api", "web", "db"])
-        s.store.openComputer(s.id("api"))
-        _ = s.engine.holdRequest(s.id("db"), host: "example.com")
+        s.openComputer(s.id("api"))
+        _ = s.holdRequest(s.id("db"), host: "example.com")
         s.shell.toggleSwitcher()
         try await s.shows("the list") { (s.root.overlay.plate?.frame.height ?? 0) > 100 }
         let list = try #require(s.views(Switcher.self).first)
@@ -471,13 +647,15 @@ private final class Shell {
         try await s.shows("the held request") { s.views(Pressable.self, in: list).first?.accessibilityLabel()?.hasPrefix("db") == true }
         #expect(s.views(Pressable.self, in: list).map { $0.accessibilityLabel()!.prefix(3) } == ["db,", "api", "web", "New"])
         #expect(s.views(Pressable.self, in: list)[0].accessibilityLabel()?.contains("1 held request") == true)
-        #expect(s.root.overlay.plate!.frame.minX == s.topBar.switcher.frame.minX)
+        let expectedX = s.topBar.switcher.convert(s.topBar.switcher.bounds, to: s.root.overlay).minX
+        #expect(s.root.overlay.plate!.frame.minX == expectedX)
+        #expect(expectedX > s.topBar.switcher.frame.minX + 50, "includes TopBar leading traffic-light inset")
 
         #expect(list.cursor == .computer(s.id("api")))
         s.window.sendEvent(s.key(125, "\u{F701}"))
         #expect(list.cursor == .computer(s.id("web")))
         s.window.sendEvent(s.key(36, "\r"))
-        #expect(s.store.activeView == .computer(s.id("web")) && s.shell.overlay == .none)
+        #expect(s.windowState.activeView == .computer(s.id("web")) && s.shell.overlay == .none)
         await s.close()
     }
 
@@ -528,9 +706,10 @@ private final class Shell {
         ])
 
         // A computer made since the menu was opened last is found by its key.
-        try await s.fleet.run(.setUpComputer(name: "new", networkMode: .limited), on: .local, s.engine)
+        let newId = s.addComputer("new", state: .stopped)
+        try await waitUntil("menu refreshed with new") { items("Go").contains { $0.title == "new" } }
         #expect(menu.menu.performKeyEquivalent(with: s.key(26, "7", .command)))
-        #expect(s.store.activeView == .computer(s.id("new")))
+        #expect(s.windowState.activeView == .computer(newId))
         #expect(shown == 1)
         #expect(menu.menu.performKeyEquivalent(with: s.key(12, "q", [.command, .option])))
         #expect(quits.count == 1 && quits[0] != nil)
@@ -563,9 +742,10 @@ private final class Shell {
 
         // It grows down with what it shows.
         let height = panel.frame.height
-        _ = s.engine.requestLink(s.id("api"))
+        _ = s.requestLink(s.id("api"))
         try await waitUntil("the link, by the panel's own frames") {
-            last.map { s.button("Open in browser", in: $0) != nil } == true && panel.frame.height > height + 60
+            panel.layoutIfNeeded()
+            return last.map { s.button("Open in browser", in: $0) != nil } == true && panel.frame.height > height + 60
         }
         #expect(panel.frame.maxY == item.minY - 4)
 
@@ -618,7 +798,7 @@ private final class Shell {
                 try await settled(s)
                 clickEveryControl()
             }
-            s.store.openComputer(s.id("api"))
+            s.openComputer(s.id("api"))
             s.shell.toggleSwitcher()
             try await settled(s)
             s.shell.closeSwitcher()
@@ -626,7 +806,7 @@ private final class Shell {
             try await settled(s)
             s.shell.toggleSecrets(for: .computer(s.id("api")))
             try await settled(s)
-            s.store.showOverview()
+            s.showOverview()
             try await settled(s)
             clickEveryControl()
             #expect(trace.eventCount > 20)

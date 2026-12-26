@@ -313,7 +313,7 @@ import Testing
             run = nil
             await held.end(RavineCommandOutput(status: 1, text: "ravine: The recipe's disk was not built.\n"))
             try await h.eventually("the run ended") { h.fleet.recipeRuns.isEmpty }
-            let told = h.fleet.store(for: host)?.toasts.items.map(\.message)
+            let told = h.fleet.window(for: host).toasts.items.map(\.message)
             #expect(told == (shown ? [] : ["Making web from dev failed. The recipe's disk was not built."]))
             await h.cleanUp()
         }
@@ -329,7 +329,7 @@ import Testing
             return RavineCommandOutput(status: 15, text: "")
         })
         h.fleet.makeFromRecipe(RecipeSetupRun(), computer: "web", mode: .limited, recipe: "dev", host: .local, service: service)
-        await QuitWork.leaveEngine(store: h.fleet.local, fleet: h.fleet)
+        await QuitWork.leaveEngine(fleet: h.fleet)
         #expect(ended.withLock { $0 })
         await h.cleanUp()
     }

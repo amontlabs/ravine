@@ -67,19 +67,19 @@ final class BoundaryPorts: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, isLive = source.isLive, underWay = source.ghosts(of: computer)
-        let open = source.ports(of: computer), heard = store.projection?.listeners(of: computer.id) ?? []
+        let bridge = source.bridge, host = source.host, window = source.window, isLive = source.isLive, underWay = source.ghosts(of: computer)
+        let open = source.ports(of: computer), heard = bridge.projection?.listeners(of: computer.id) ?? []
         let isStopped = computer.state == .stopped, isPaused = computer.state == .paused
 
         title.count = isStopped ? 0 : open.count
         lines.sync(isStopped ? [] : BoundaryPorts.order(open).map(Port.init), make: { _ in PortLine() }, update: { line, item in
             let port = item.row
             line.show(
-                port, on: store.host, isHeard: heard.contains { $0.port == port.guestPort }, isPaused: isPaused, isLive: isLive,
-                isClosing: store.actions[.port(port.id)] != nil, problem: store.lastProblem(.port(port.id)), preview: { button in
+                port, on: host, isHeard: heard.contains { $0.port == port.guestPort }, isPaused: isPaused, isLive: isLive,
+                isClosing: bridge.actions[.port(port.id)] != nil, problem: bridge.lastProblem(.port(port.id), on: host), preview: { button in
                     preview(port.guestPort, with: button, of: computer, history)
                 }
-            ) { store.submit(.closePort(port: port.id), history: history) }
+            ) { bridge.send(.closePort(port: port.id), on: host, window: window, history: history) }
         })
         opening.ghosts = isStopped ? [] : underWay.opening.filter { ask in
             !open.contains { $0.guestPort == ask.guestPort && $0.kind == ask.kind }
@@ -98,34 +98,38 @@ final class BoundaryPorts: BoundarySection {
         showGrants(underWay, of: computer, history)
 
         // Carried out after the section is written: it sends what the preview needs.
-        if awaited.isNew(previews.awaited(in: store)) { Task { [previews] in previews.advance(in: store) } }
+        let previewWindow = source.previewWindow
+        if awaited.isNew(previews.awaited(in: bridge, window: previewWindow)) {
+            Task { [previews, bridge, previewWindow] in previews.advance(in: bridge, window: previewWindow) }
+        }
     }
 
     private func showListeners(_ unopened: [ListenerRow], of computer: ComputerRow, _ history: String?) {
-        let store = source.store
+        let bridge = source.bridge, host = source.host, window = source.window
         listening.count = unopened.count
         silent.isHidden = !unopened.isEmpty
         let shown = showsAll ? unopened : Array(unopened.prefix(Self.listenersShown))
         listeners.sync(shown.map(Listener.init), make: { _ in ListenerLine() }, update: { line, item in
             let port = item.row.port, key = ActionKey.newPort(computer: computer.id, guestPort: port)
             line.show(
-                item.row, on: store.host, isLive: source.isLive, isOpening: store.actions[key] != nil, problem: store.lastProblem(key),
+                item.row, on: host, isLive: source.isLive, isOpening: bridge.actions[key] != nil, problem: bridge.lastProblem(key, on: host),
                 preview: { preview(port, with: $0, of: computer, history, why: DesignCopy.Ports.previewWhy) }
-            ) { store.submit(.openPort(computer: computer.id, guestPort: port, kind: .forward), history: history) }
+            ) { bridge.send(.openPort(computer: computer.id, guestPort: port, kind: .forward), on: host, window: window, history: history) }
         })
         more.superview?.setShown(unopened.count > Self.listenersShown)
         more.title = showsAll ? DesignCopy.Ports.fewer : "\(unopened.count - Self.listenersShown) \(DesignCopy.Ports.more)"
     }
 
     private func showGrants(_ underWay: BoundaryGhosts, of computer: ComputerRow, _ history: String?) {
-        let store = source.store, isLive = source.isLive, held = store.projection?.portGrants(of: computer.id) ?? []
+        let bridge = source.bridge, host = source.host, window = source.window, isLive = source.isLive
+        let held = bridge.projection?.portGrants(of: computer.id) ?? []
         grantedTitle.count = held.count
         grants.sync(held.map(Grant.init), make: { _ in GrantLine() }, update: { line, item in
             let range = item.range, key = ActionKey.portGrant(computer: computer.id, first: range.first, last: range.last)
             line.show(
-                BoundaryPorts.rangeText(range.first, range.last), isBusy: store.actions[key] != nil, isLive: isLive,
-                problem: store.lastProblem(key)
-            ) { store.submit(.revokePorts(computer: computer.id, first: range.first, last: range.last), history: history) }
+                BoundaryPorts.rangeText(range.first, range.last), isBusy: bridge.actions[key] != nil, isLive: isLive,
+                problem: bridge.lastProblem(key, on: host)
+            ) { bridge.send(.revokePorts(computer: computer.id, first: range.first, last: range.last), on: host, window: window, history: history) }
         })
         granting.ghosts = underWay.preGranting.filter { asked in
             !held.contains { $0.first == asked.lowerBound && $0.last == asked.upperBound }
@@ -139,7 +143,7 @@ final class BoundaryPorts: BoundarySection {
             case .success(let ports):
                 notice.text = nil
                 range.text = ""
-                store.submit(.grantPorts(computer: computer.id, first: ports.lowerBound, last: ports.upperBound), history: history)
+                bridge.send(.grantPorts(computer: computer.id, first: ports.lowerBound, last: ports.upperBound), on: host, window: window, history: history)
                 needsUpdateConstraints = true
             }
         }
@@ -150,13 +154,13 @@ final class BoundaryPorts: BoundarySection {
     /// Writes the preview's button of `port`: under way, and pressed by nobody, while what it needs is
     /// opening or closing or a preview asked for here does not show yet.
     private func preview(_ port: UInt16, with button: OpticalButton, of computer: ComputerRow, _ history: String?, why: String? = nil) {
-        let store = source.store, isPaused = computer.state == .paused
-        let isBusy = previews.isBusy(port) || store.previewIsBusy(computer: computer.id, guestPort: port)
+        let bridge = source.bridge, previewWindow = source.previewWindow, isPaused = computer.state == .paused
+        let isBusy = previews.isBusy(port) || bridge.previewIsBusy(computer: computer.id, guestPort: port)
         button.isBusy = isBusy
         button.isEnabled = isBusy || (source.isLive && !isPaused)
         button.tip = isPaused ? DesignCopy.Ports.paused : isBusy ? DesignCopy.Ports.previewBusy : why ?? DesignCopy.Ports.preview
         button.setAccessibilityLabel("\(DesignCopy.Ports.preview) \(port)")
-        button.onPress = { [previews] in previews.ask(port, of: computer.id, history: history, in: store) }
+        button.onPress = { [previews, bridge, previewWindow] in previews.ask(port, of: computer.id, history: history, in: bridge, window: previewWindow) }
     }
 }
 

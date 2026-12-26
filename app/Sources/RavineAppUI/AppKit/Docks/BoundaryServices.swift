@@ -26,8 +26,8 @@ final class BoundaryServices: BoundarySection {
     private var opened: UInt16? { didSet { needsUpdateConstraints = true } }
 
     override init(_ source: BoundarySource) {
-        title = DockTitle(ServiceCopy.on(source.store.host, DesignCopy.Hosts.serviceTitle))
-        none = OpticalLabel(ServiceCopy.on(source.store.host, DesignCopy.Hosts.serviceNone), .ink3, size: Plex.Size.small, lines: 0)
+        title = DockTitle(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceTitle))
+        none = OpticalLabel(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceNone), .ink3, size: Plex.Size.small, lines: 0)
         form = Stack.filled([port, name, add])
         super.init(source)
         port.fix(width: 72)
@@ -47,10 +47,11 @@ final class BoundaryServices: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, isLive = source.isLive, underWay = source.ghosts(of: computer), rules = store.projection?.rules ?? []
+        let bridge = source.bridge, host = source.host, window = source.window
+        let isLive = source.isLive, underWay = source.ghosts(of: computer), rules = bridge.projection?.rules ?? []
         let views = ServiceView.of(computer: computer, rules: rules), granted = Set(views.map(\.grant.port))
         title.count = views.count
-        lines.sync(views.map(Service.init), make: { ServiceLine($0.view.grant, store: store) }, update: { line, item in
+        lines.sync(views.map(Service.init), make: { ServiceLine($0.view.grant, source: source) }, update: { line, item in
             let port = item.view.grant.port
             line.show(item.view, of: computer, history, isOpen: opened == port, isRevoking: underWay.revokingServices.contains(port)) {
                 [weak self] in self?.opened = self?.opened == port ? nil : port
@@ -72,16 +73,16 @@ final class BoundaryServices: BoundarySection {
         if let asked {
             let key = ActionKey.service(computer: computer.id, port: asked.port)
             let sentence = CopyTemplate.fill(
-                ServiceCopy.on(store.host, DesignCopy.Hosts.serviceConfirm), ["computer": computer.name, "port": String(asked.port)])
+                ServiceCopy.on(host, DesignCopy.Hosts.serviceConfirm), ["computer": computer.name, "port": String(asked.port)])
             confirm.show(
                 "\(sentence) (\(asked.name))", port: asked.port, kept: ServiceRulesKept.kept(rules, computer: computer.id, port: asked.port),
-                isBusy: store.actions[key] != nil, isLive: isLive, onCancel: { [weak self] in self?.asked = nil }
+                isBusy: bridge.actions[key] != nil, isLive: isLive, onCancel: { [weak self] in self?.asked = nil }
             ) { [weak self] in
-                self?.granted(asked, store.submit(
-                    .grantService(computer: computer.id, port: asked.port, name: asked.name), history: history))
+                self?.granted(asked, bridge.send(
+                    .grantService(computer: computer.id, port: asked.port, name: asked.name), on: host, window: window, history: history))
             }
         }
-        notice.text = problem ?? asked.flatMap { store.lastProblem(.service(computer: computer.id, port: $0.port)) }
+        notice.text = problem ?? asked.flatMap { bridge.lastProblem(.service(computer: computer.id, port: $0.port), on: host) }
     }
 
     /// Reads the form. The grant waits for your confirmation, whatever the form holds.
@@ -153,7 +154,7 @@ final class GrantConfirm: Pane {
 
 /// One granted service: its line, with the menu that revokes it, and, open, what decides its calls.
 private final class ServiceLine: Pane {
-    private let store: RavineStore
+    private let source: BoundarySource
     private let row: DockRow
     private let toggle: Pressable, name = OpticalLabel("", weight: .medium)
     private let address = OpticalLabel("", .ink3, face: .mono, size: Plex.Size.small)
@@ -162,15 +163,15 @@ private final class ServiceLine: Pane {
     private let notice = OpticalNotice()
     private let detail: ServiceDetail
 
-    init(_ grant: ServiceGrant, store: RavineStore) {
-        self.store = store
+    init(_ grant: ServiceGrant, source: BoundarySource) {
+        self.source = source
         toggle = Pressable(label: "", id: "service.\(grant.port)")
         toggle.pin(Stack.filled([name, address], spacing: 8), y: 4)
         more = OpticalButton(
             symbol: "ellipsis", style: .subtle, compact: true, id: "service.\(grant.port).menu", tip: DesignCopy.Hosts.serviceMore)
-        more.setAccessibilityHelp(ServiceCopy.on(store.host, DesignCopy.Hosts.serviceRevokeWhy))
+        more.setAccessibilityHelp(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceRevokeWhy))
         row = DockRow([toggle], [count, more])
-        detail = ServiceDetail(grant.port, store: store)
+        detail = ServiceDetail(grant.port, source: source)
         super.init()
         pin(Stack.column([row, notice, detail], spacing: 4))
     }
@@ -179,7 +180,8 @@ private final class ServiceLine: Pane {
         _ view: ServiceView, of computer: ComputerRow, _ history: String?, isOpen: Bool, isRevoking: Bool,
         onToggle: @escaping @MainActor () -> Void
     ) {
-        let store = store, port = view.grant.port, isLive = store.connectionState.isLive
+        let bridge = source.bridge, host = source.host, window = source.window
+        let port = view.grant.port, isLive = source.isLive
         row.isLit = isOpen
         (name.text, address.text) = (view.grant.name, view.grant.address)
         toggle.setAccessibilityLabel("\(view.grant.name), \(view.grant.address)")
@@ -192,11 +194,11 @@ private final class ServiceLine: Pane {
             guard let more else { return }
             MenuSurface.open([
                 .init(id: "service.\(port).revoke", title: DesignCopy.Hosts.serviceRevoke, tone: .danger, isEnabled: isLive) {
-                    store.submit(.revokeService(computer: computer.id, port: port), history: history)
+                    bridge.send(.revokeService(computer: computer.id, port: port), on: host, window: window, history: history)
                 },
             ], from: more, label: more.accessibilityLabel() ?? "", minWidth: 140)
         }
-        notice.text = store.lastProblem(.service(computer: computer.id, port: port))
+        notice.text = bridge.lastProblem(.service(computer: computer.id, port: port), on: host)
         detail.setShown(isOpen)
         if isOpen { detail.show(view, of: computer, history) }
     }
@@ -205,7 +207,7 @@ private final class ServiceLine: Pane {
 /// What decides the calls to one service: all of them, or only those its rules allow, the rules, and a
 /// form to add one.
 private final class ServiceDetail: Pane {
-    private let store: RavineStore
+    private let source: BoundarySource
     private let port: UInt16
     private let all: DockChoice, only: DockChoice
     private let warning = OpticalNotice(DesignCopy.Hosts.serviceAllCallsWarning, .attention)
@@ -218,8 +220,8 @@ private final class ServiceDetail: Pane {
     private var isConfirming = false
     private var again: (@MainActor () -> Void)?
 
-    init(_ port: UInt16, store: RavineStore) {
-        self.store = store
+    init(_ port: UInt16, source: BoundarySource) {
+        self.source = source
         self.port = port
         all = DockChoice(DesignCopy.Hosts.serviceAllCalls, id: "service.\(port).all")
         only = DockChoice(DesignCopy.Hosts.serviceOnlyRules, id: "service.\(port).rules")
@@ -227,7 +229,7 @@ private final class ServiceDetail: Pane {
         confirm = OpticalButton(DesignCopy.Hosts.serviceAllCalls, style: .primary, compact: true, id: "service.\(port).all.confirm")
         let cancel = OpticalButton(DesignCopy.Hosts.serviceCancel, compact: true)
         confirmRow = Stack.bar([], [cancel, confirm], spacing: 6)
-        form = ServiceRuleForm(port, store: store)
+        form = ServiceRuleForm(port, source: source)
         super.init()
         pin(Pane(Stack.column([
             Stack.column([all, only], spacing: 0), warning, confirmRow, refuses, rules, form,
@@ -247,11 +249,12 @@ private final class ServiceDetail: Pane {
     }
 
     func show(_ view: ServiceView, of computer: ComputerRow, _ history: String?) {
-        let store = store, port = port, isLive = store.connectionState.isLive, letsAll = view.allCalls
+        let bridge = source.bridge, host = source.host, window = source.window
+        let port = port, isLive = source.isLive, letsAll = view.allCalls
         again = { [weak self] in self?.show(view, of: computer, history) }
         if letsAll { isConfirming = false }
         let isAsking = isConfirming
-        let isChanging = store.actions[.serviceRule(computer: computer.id, id: ServiceRuleText.allCallsId(port: port))] != nil
+        let isChanging = bridge.actions[.serviceRule(computer: computer.id, id: ServiceRuleText.allCallsId(port: port))] != nil
         all.isOn = letsAll || isAsking
         only.isOn = !letsAll && !isAsking
         (all.isBusy, only.isBusy) = (isChanging && !letsAll, isChanging && letsAll)
@@ -261,20 +264,20 @@ private final class ServiceDetail: Pane {
             self?.confirming(false)
             guard letsAll else { return }
             let steps = view.rules.filter(\.isAllCalls).map { UserAction.removeServiceRule(computer: computer.id, id: $0.id) }
-            store.submitInOrder(steps, history: history)
+            bridge.send(inOrder: steps, on: host, window: window, history: history)
         }
         warning.isHidden = !letsAll && !isAsking
         confirmRow.setShown(isAsking)
         confirm.isEnabled = isLive
         confirm.onPress = { [weak self] in
             self?.confirming(false)
-            store.submit(.addServiceRule(computer: computer.id, rule: ServiceRuleText.allCallsRule(port: port)), history: history)
+            bridge.send(.addServiceRule(computer: computer.id, rule: ServiceRuleText.allCallsRule(port: port)), on: host, window: window, history: history)
         }
         refuses.isHidden = letsAll || !ServiceView.refusesEveryCall(view.limitingRules)
         rules.sync(view.limitingRules.map(Listed.init), make: { _ in ServiceRuleLine() }, update: { line, item in
             let rule = item.rule, key = ActionKey.serviceRule(computer: computer.id, id: rule.id)
-            line.show(rule, isBusy: store.actions[key] != nil, isLive: isLive, problem: store.lastProblem(key)) {
-                store.submit(.removeServiceRule(computer: computer.id, id: rule.id), history: history)
+            line.show(rule, isBusy: bridge.actions[key] != nil, isLive: isLive, problem: bridge.lastProblem(key, on: host)) {
+                bridge.send(.removeServiceRule(computer: computer.id, id: rule.id), on: host, window: window, history: history)
             }
         })
         form.setShown(!letsAll)
@@ -307,7 +310,7 @@ private final class ServiceRuleLine: Pane {
 /// A rule as a person writes it: what it does, and the method, the path and a field of the body it is
 /// about, any of them left out.
 private final class ServiceRuleForm: Pane {
-    private let store: RavineStore
+    private let source: BoundarySource
     private let port: UInt16
     private let action = OpticalPicker("", label: "Action", compact: true), compare = OpticalPicker("", label: "Compare", compact: true)
     private let method = OpticalField("\(DesignCopy.Hosts.serviceMethod): GET", face: .mono, compact: true).leavingOnEscape()
@@ -320,8 +323,8 @@ private final class ServiceRuleForm: Pane {
     private var picked = ServiceRuleDraft()
     private var again: (@MainActor () -> Void)?
 
-    init(_ port: UInt16, store: RavineStore) {
-        self.store = store
+    init(_ port: UInt16, source: BoundarySource) {
+        self.source = source
         self.port = port
         add = OpticalButton(DesignCopy.Hosts.serviceAddRule, compact: true, id: "service.\(port).addRule")
         super.init()
@@ -344,7 +347,7 @@ private final class ServiceRuleForm: Pane {
     }
 
     func show(for computer: ComputerRow, _ history: String?) {
-        let store = store
+        let bridge = source.bridge, host = source.host, window = source.window
         again = { [weak self] in self?.show(for: computer, history) }
         action.show([RuleAction.allow, .hold, .deny].map { choice in
             .init(id: "rule.\(choice.rawValue)", title: ServiceCopy.actionWord(choice), isChecked: choice == picked.action) { [weak self] in
@@ -358,8 +361,8 @@ private final class ServiceRuleForm: Pane {
                 self?.edited()
             }
         })
-        add.isBusy = draft.rule(port: port).map { store.actions[.serviceRule(computer: computer.id, id: $0.id)] != nil } ?? false
-        add.isEnabled = add.isBusy || store.connectionState.isLive
+        add.isBusy = draft.rule(port: port).map { bridge.actions[.serviceRule(computer: computer.id, id: $0.id)] != nil } ?? false
+        add.isEnabled = add.isBusy || source.isLive
         add.onPress = { [weak self] in
             guard let self else { return }
             let filled = draft
@@ -367,7 +370,7 @@ private final class ServiceRuleForm: Pane {
                 notice.text = filled.problem.map { "Refused: " + $0.prefix(1).lowercased() + String($0.dropFirst()) }
                 return
             }
-            switch store.submit(.addServiceRule(computer: computer.id, rule: rule), history: history) {
+            switch bridge.send(.addServiceRule(computer: computer.id, rule: rule), on: host, window: window, history: history) {
             case .started:
                 picked = ServiceRuleDraft()
                 for field in [method, path, key, values] { field.text = "" }
@@ -405,17 +408,18 @@ final class BoundaryExtensions: BoundarySection {
     }
 
     override func show(_ computer: ComputerRow, _ history: String?) {
-        let store = source.store, list = store.extensionList.value
+        let bridge = source.bridge, host = source.host
+        let list = try? bridge.kept(.extensions, on: host).value
         // Before the engine's list is read, the rows of the state shown stand in, by id.
         let shown = list == nil
-            ? (store.projection?.extensions(of: computer.id) ?? []).map { Installed(id: $0.id, name: $0.id, isEnabled: $0.enabled) }
-            : ExtensionCatalog.rows(list: list, projection: store.projection, computer: computer.id)
+            ? (bridge.projection?.extensions(of: computer.id) ?? []).map { Installed(id: $0.id, name: $0.id, isEnabled: $0.enabled) }
+            : ExtensionCatalog.rows(list: list, projection: bridge.projection, computer: computer.id)
                 .filter { $0.status == .installed || $0.status == .disabled }
                 .map { Installed(id: $0.id, name: $0.name, origin: $0.origin, isEnabled: $0.status == .installed) }
         title.count = shown.count
         none.isHidden = !shown.isEmpty
         lines.sync(shown, make: { _ in ExtensionLine() }, update: { line, item in
-            line.show(item, presets: list?.servicePresets(of: item.id) ?? [], of: computer, history, store: store)
+            line.show(item, presets: list?.servicePresets(of: item.id) ?? [], of: computer, history, source: source)
         })
     }
 }
@@ -438,7 +442,7 @@ private final class ExtensionLine: Pane {
 
     func show(
         _ item: BoundaryExtensions.Installed, presets named: [ExtensionServicePreset], of computer: ComputerRow, _ history: String?,
-        store: RavineStore
+        source: BoundarySource
     ) {
         name.text = item.name
         let isMissing = item.origin == .missing
@@ -450,7 +454,7 @@ private final class ExtensionLine: Pane {
         standing.paint = item.isEnabled ? .ink3 : .amberText
         presets.isHidden = named.isEmpty
         presets.sync(named.map(Preset.init), make: { ServicePresetLine($0.preset.port) }, update: { line, item2 in
-            line.show(item2.preset, isOffered: item.isEnabled, of: computer, history, store: store)
+            line.show(item2.preset, isOffered: item.isEnabled, of: computer, history, source: source)
         })
     }
 }
@@ -479,17 +483,18 @@ private final class ServicePresetLine: Pane {
     }
 
     func show(
-        _ preset: ExtensionServicePreset, isOffered: Bool, of computer: ComputerRow, _ history: String?, store: RavineStore
+        _ preset: ExtensionServicePreset, isOffered: Bool, of computer: ComputerRow, _ history: String?, source: BoundarySource
     ) {
-        again = { [weak self] in self?.show(preset, isOffered: isOffered, of: computer, history, store: store) }
-        let port = preset.port, key = ActionKey.service(computer: computer.id, port: port), isLive = store.connectionState.isLive
-        let isGranted = computer.services.contains { $0.port == port }, isBusy = store.actions[key] != nil
+        again = { [weak self] in self?.show(preset, isOffered: isOffered, of: computer, history, source: source) }
+        let bridge = source.bridge, host = source.host, window = source.window
+        let port = preset.port, key = ActionKey.service(computer: computer.id, port: port), isLive = source.isLive
+        let isGranted = computer.services.contains { $0.port == port }, isBusy = bridge.actions[key] != nil
         if isGranted || !isOffered { isConfirming = false }
         words.text = CopyTemplate.fill(
-            ServiceCopy.on(store.host, DesignCopy.Extensions.servicePreset), ["port": String(port), "name": preset.name])
+            ServiceCopy.on(host, DesignCopy.Extensions.servicePreset), ["port": String(port), "name": preset.name])
         have.isHidden = !isGranted
         step.title = CopyTemplate.fill(
-            ServiceCopy.on(store.host, DesignCopy.Extensions.serviceGrantStep), ["computer": computer.name, "port": String(port)]) + "…"
+            ServiceCopy.on(host, DesignCopy.Extensions.serviceGrantStep), ["computer": computer.name, "port": String(port)]) + "…"
         step.superview?.setShown(!isGranted && isOffered && !isConfirming)
         step.isBusy = isBusy
         step.isEnabled = isLive || isBusy
@@ -497,13 +502,13 @@ private final class ServicePresetLine: Pane {
         confirm.setShown(isConfirming)
         confirm.show(
             DesignCopy.Extensions.serviceGrantStepWhy, port: port,
-            kept: ServiceRulesKept.kept(store.projection?.rules ?? [], computer: computer.id, port: port), isBusy: isBusy, isLive: isLive,
+            kept: ServiceRulesKept.kept(bridge.projection?.rules ?? [], computer: computer.id, port: port), isBusy: isBusy, isLive: isLive,
             onCancel: { [weak self] in self?.confirming(false) }
         ) { [weak self] in
             self?.confirming(false)
-            store.submit(
-                .grantService(computer: computer.id, port: port, name: ServicePresetLines.grantName(preset)), history: history)
+            bridge.send(
+                .grantService(computer: computer.id, port: port, name: ServicePresetLines.grantName(preset)), on: host, window: window, history: history)
         }
-        notice.text = store.lastProblem(key)
+        notice.text = bridge.lastProblem(key, on: host)
     }
 }

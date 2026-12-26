@@ -2160,18 +2160,21 @@ public final class FleetStore {
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {
+            // Capture reachability before `keepPaths` may re-follow the host onto a fresh presenter connection.
+            let wasLive = bridge.connectionState(on: host).isLive
+            let wasVersionUnsupported = isVersionUnsupportedDisconnected(host)
             await keepPaths(of: hostEntry, ravinePath: result?.remoteRavinePath, keptDataDir: result?.keptDataDir)
             guard !Task.isCancelled, hasRemoteHost(hostName) else { return }
             remoteVersions[host] = targetVersion
             failedUpdates[host] = nil
             cutUpdates.remove(host)
             // Until it connects, the engine from before the install can be the one that runs.
-            let live = bridge.connectionState(on: host).isLive
+            let live = wasLive || bridge.connectionState(on: host).isLive
             serverUpdateState[host] = live ? .same : .older(remoteVersion: check.installedVersion)
             nextVersionChecks[hostName] = nil
             try? bridge.reconnect(host)
             scheduleSshSync(for: hostName)
-            if started, !live, isVersionUnsupportedDisconnected(host) {
+            if started, !live, wasVersionUnsupported || isVersionUnsupportedDisconnected(host) {
                 scheduleNewerVersionProbeIfNeeded(for: hostName, initialDelay: versionProbeRetry)
             }
         } else {

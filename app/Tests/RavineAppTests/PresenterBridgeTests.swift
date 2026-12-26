@@ -395,89 +395,85 @@ import Testing
     // The fleet's
     // -----------------------------------------------------------------------------------------
 
-    /// The fleet makes its presenter when it is first asked for, has it follow the servers it does, and lets go of
-    /// it with a quit.
+    /// The fleet keeps its presenter bridge in step with registered servers, reopens it via
+    /// `bridgeFactory` after a failed stop-all quit, and closes it on quit.
     @Test func theFleetKeepsItsPresenterInStep() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-bridge-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox.invalid"), nowNs: 1)
         var made: [[String]] = []
-        let engine = FakeEngine()
+        let first = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.path))])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: engine), registry: registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) }, cliLinkReader: FleetHarness.noCliLink,
-            presenterFactory: { servers throws(RavineError) in
+            bridge: first, registry: registry, cliLinkReader: FleetHarness.noCliLink,
+            bridgeFactory: { servers throws(RavineError) in
                 made.append(servers.map(\.name))
-                // No server is reached: `ssh` refuses the address before it looks for any.
                 return try PresenterBridge(
                     hosts: [(.local, .local(dataDirectory: folder.path))] + servers.map { ($0.id, .server(name: $0.name, SSHEndpoint(sshTarget: "-refused"))) })
             })
-        #expect(made.isEmpty, "a presenter nobody asked for connects to every host twice")
-        let bridge = try #require(try fleet.presenter())
-        #expect(try fleet.presenter() === bridge)
-        #expect(made == [["devbox"]] && bridge.hosts == [.local, .remote("devbox")])
+        #expect(made.isEmpty)
+        #expect(fleet.bridge === first && fleet.bridge.hosts == [.local, .remote("devbox")])
 
         try await fleet.removeHost("devbox")
-        #expect(bridge.hosts == [.local])
+        #expect(fleet.bridge.hosts == [.local])
         #expect(fleet.presenterErrors.isEmpty)
 
-        // A quit that could not stop the computers closed it, and the person stays: the fleet has another.
-        #expect(await bridge.close(carryingOut: .stopComputersAndQuit, within: .milliseconds(50)) == .failed(UserText.notConnected))
-        let another = try #require(try fleet.presenter())
-        #expect(another !== bridge && !another.isClosed && another.hosts == [.local])
-        #expect(made == [["devbox"], []])
+        // A quit that could not stop the computers closed it, and the person stays: the fleet reopens another.
+        #expect(await fleet.bridge.close(carryingOut: .stopComputersAndQuit, within: .milliseconds(50)) == .failed(UserText.notConnected))
+        #expect(fleet.bridge.isClosed)
+        try fleet.reopenBridge()
+        let another = fleet.bridge
+        #expect(another !== first && !another.isClosed && another.hosts == [.local])
+        #expect(made == [[]])
 
-        await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+        await QuitWork.leaveEngine(fleet: fleet)
         #expect(another.isClosed)
-        #expect(try fleet.presenter() == nil, "one is made after the quit")
-        await fleet.closePresenter()
-        // A fleet made with none has none.
-        let without = FleetStore(
-            local: FleetHarness.store(of: engine), registry: nil, transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) },
-            cliLinkReader: FleetHarness.noCliLink)
-        #expect(try without.presenter() == nil)
+
+        // A fleet made with no bridgeFactory leaves a closed bridge closed on reopenBridge.
+        let bare = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.path))])
+        let without = FleetStore(bridge: bare, registry: nil, cliLinkReader: FleetHarness.noCliLink)
+        try await bare.close()
+        try without.reopenBridge()
+        #expect(without.bridge === bare && without.bridge.isClosed)
     }
 
-    /// A presenter that is closed follows nobody, which is nothing to say of a server: the one made in its place
-    /// follows it, and what was said of the one before goes with that one.
+    /// A presenter that is closed follows nobody, which is nothing to say of a server: the one reopened in its
+    /// place follows it, and what was said of the one before goes with that one.
     @Test func theFleetSaysNothingOfAPresenterThatIsClosed() async throws {
-        let engine = FakeEngine()
+        let first = try PresenterBridge(hosts: [(.local, .local(dataDirectory: "/nonexistent/ravine-bridge"))])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: engine), registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) }, cliLinkReader: FleetHarness.noCliLink,
-            presenterFactory: { servers throws(RavineError) in
+            bridge: first, registry: nil, cliLinkReader: FleetHarness.noCliLink,
+            bridgeFactory: { servers throws(RavineError) in
                 try PresenterBridge(
                     hosts: [(.local, .local(dataDirectory: "/nonexistent/ravine-bridge"))]
                         + servers.map { ($0.id, .server(name: $0.name, SSHEndpoint(sshTarget: "-refused"))) })
             })
-        let first = try #require(try fleet.presenter())
         try await first.close()
-        try await fleet.addHost(HostEntry(name: "devbox", sshTarget: "me@devbox"))
+        try await fleet.addHost(HostEntry(name: "devbox", sshTarget: "me@devbox.invalid"))
         #expect(fleet.presenterErrors.isEmpty)
-        let second = try #require(try fleet.presenter())
+        try fleet.reopenBridge()
+        let second = fleet.bridge
         #expect(second !== first && second.hosts == [.local, .remote("devbox")])
 
         // One that fails while it is open is said, until another takes its place.
         try await second.handle.close(quitMode: .detach, timeoutMs: 0)
-        try await fleet.addHost(HostEntry(name: "far", sshTarget: "me@far"))
+        try await fleet.addHost(HostEntry(name: "far", sshTarget: "me@far.invalid"))
         #expect(fleet.presenterErrors.keys.sorted() == [.remote("far")])
         try await second.close()
-        let third = try #require(try fleet.presenter())
+        try fleet.reopenBridge()
+        let third = fleet.bridge
         #expect(third.hosts == [.local, .remote("devbox"), .remote("far")])
         #expect(fleet.presenterErrors.isEmpty)
-        await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+        await QuitWork.leaveEngine(fleet: fleet)
     }
 
     // -----------------------------------------------------------------------------------------
     // Quitting
     // -----------------------------------------------------------------------------------------
 
-    /// What a quit does through a presenter is what it does through the store (`QuitPlan.decide`): computers that
-    /// may run are stopped or said not to be, and an engine known to be idle is waited for by nobody.
+    /// What a quit does through a presenter follows `QuitPlan.decide`: computers that may run are stopped or
+    /// said not to be, and an engine known to be idle is waited for by nobody.
     @Test func aQuitOutOfReachEndsAsTheStoresDoes() async throws {
         func projection(_ states: [ComputerState]) -> RavineProjection {
             Wire.projection(FakeState(
@@ -496,16 +492,12 @@ import Testing
         ]
         for (plan, mode) in cases { #expect(plan.presenterQuitMode == mode, "\(plan)") }
 
-        // Both wait for an engine that is away, for as long as they are given, and say the same of it.
-        let store = RavineStore(clientFactory: { () throws(RavineError) in throw .failed(.engineUnreachable, message: "") }, reconnectBackoff: FleetHarness.backoff)
-        store.start()
+        // Waits for an engine that is away, for as long as given, and says it could not be reached.
         let limit = Duration.milliseconds(200)
-        let ofStore = await QuitStopCoordinator.stopAllComputers(in: store, timeout: limit)
-        await store.stop()
         let began = ContinuousClock.now
         let ofBridge = try await Alone().bridge.close(carryingOut: .stopComputersAndQuit, within: limit)
         #expect(ContinuousClock.now - began >= .milliseconds(190))
-        #expect(ofBridge == ofStore && ofStore == .failed(UserText.notConnected))
+        #expect(ofBridge == .failed(UserText.notConnected))
 
         // One known to be idle, or left running, is waited for by neither.
         for plan in [QuitPlan.quitUnconnected, .keepRunningAndQuit] {

@@ -40,7 +40,7 @@ final class HostSidebar: ModelPane {
     }
 
     override func update() {
-        let fleet = model.fleet, opened = model.store.activeComputerId
+        let fleet = model.fleet, opened = model.window.activeComputerId
         rows.sync(fleet.groups.flatMap { [Item.server($0)] + $0.computers.map(Item.computer) }, make: { item -> RowButton in
             switch item {
             case .server(let group): ServerPlace(group.reachability)
@@ -53,7 +53,9 @@ final class HostSidebar: ModelPane {
                 row.isOn = model.host == group.host && opened == nil
                 row.onPress = {
                     fleet.select(host: group.host)
-                    fleet.store(for: group.host)?.showOverview()
+                    let win = fleet.window(for: group.host)
+                    win.showOverview()
+                    try? win.syncView(to: fleet.bridge, host: group.host)
                 }
             case .computer(let computer):
                 (row as? ComputerPlace)?.show(computer)

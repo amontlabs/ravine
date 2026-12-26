@@ -11,27 +11,94 @@ import Testing
 // asked without touching what the engine holds.
 
 @MainActor
+private struct Wave3Workspace {
+    let h: PresenterHarness
+    let computer: UInt64
+    let view: WorkspaceView
+    let hosted: HostedView
+
+    init(_ lens: ComputerLens = .record, _ lines: [(String, [String: JSONValue])], scope: ComputerScope = .live) throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running, networkMode: .limited)]),
+            sync: false)
+        let rowsOldestFirst = lines.enumerated().map { at, item in
+            PresenterTestWire.recordRow(
+                seq: UInt64(1001 + at),
+                computer: c,
+                rowComputer: c,
+                timeNs: 1_764_000_000_000_000_000 + Int64(at) * 1_000_000,
+                kind: item.0,
+                is: item.0 == "report" ? .report : .fact,
+                fields: item.1,
+                outside: item.0 == "computer_checkpoint" ? nil : "boundary",
+                eventSeq: 1,
+                history: history)
+        }
+        h.backend.modifyRecord(host: 0, computer: c) { r in
+            r.rows = rowsOldestFirst.reversed()
+            r.isRead = true
+            r.totalLines = UInt64(rowsOldestFirst.count)
+            r.mayLackLines = lines.contains { $0.0 == "gap" }
+        }
+        h.backend.bump(.record)
+        h.sync()
+        self.init(lens, h, c, scope: scope)
+    }
+
+    init(_ lens: ComputerLens, _ h: PresenterHarness, _ computer: UInt64, scope: ComputerScope = .live) {
+        h.window.openComputer(computer)
+        h.window.selectLens(lens, computer: computer)
+        if case .receipt(let span) = scope { h.window.openReceipt(computer: computer, span: span) }
+        try? h.window.syncView(to: h.bridge)
+        view = WorkspaceView(bridge: h.bridge, window: h.window, shell: ShellState(), computer: computer)
+        hosted = HostedView(view, width: 1_000, height: 420)
+        (self.h, self.computer) = (h, computer)
+    }
+
+    var table: RowTable { view.lensView.table! }
+    var rows: [RowContent] { (0..<table.page.count).map(table.page.row(at:)) }
+
+    func inspect(_ words: String) async throws -> [InspectorBlock] {
+        let row = try #require(rows.firstIndex { !$0.isSection && $0.copied.contains(words) }, "no \(words)")
+        table.table.selectRowIndexes([row], byExtendingSelection: false)
+        if !view.showsInspector { view.toggleInspector() }
+        await hosted.settle(for: 4)
+        return hosted.views(Inspector.self).first?.blocks ?? []
+    }
+
+    func close() async {
+        hosted.close()
+        await h.close()
+    }
+}
+
+@MainActor
 @Suite struct Wave3LensesBoundaryV3Tests {
     private static let second: Int64 = 1_000_000_000
 
     private func line(
-        _ seq: UInt64, at seconds: Int64, kind: String, computer: UInt64 = 1, fields: [String: Any] = [:]
+        _ seq: UInt64, at seconds: Int64, kind: String, computer: UInt64 = 1,
+        is isWhat: RecordLineIs = .fact, fields: [String: JSONValue] = [:]
     ) -> RecordLine {
-        Wire.recordLine(
-            seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer,
-            timeNs: seconds * Self.second, kind: kind, fields: fields, outside: "test")
+        let row = PresenterTestWire.recordRow(
+            seq: seq, computer: computer, timeNs: seconds * Self.second, kind: kind,
+            is: isWhat, fields: fields, outside: "test", eventSeq: seq, history: PresenterTestWire.historyHex(1))
+        return try! RecordLine.decode(line: row["raw"]!.stringValue!)
     }
 
     private func reached(_ seq: UInt64, _ host: String, out: UInt64 = 0, in bytesIn: UInt64 = 0, denied: Bool = false) -> RecordLine {
-        var fields: [String: Any] = ["host": host, "bytes_out": out, "bytes_in": bytesIn]
-        if denied { fields["denied"] = true }
+        var fields: [String: JSONValue] = ["host": .string(host), "bytes_out": .uint(out), "bytes_in": .uint(bytesIn)]
+        if denied { fields["denied"] = .bool(true) }
         return line(seq, at: Int64(seq), kind: "host_reached", fields: fields)
     }
 
     private func call(_ seq: UInt64, conversation: String?) -> PresentedRecordLine {
-        var fields: [String: Any] = ["model": "m"]
-        fields["request"] = seq
-        if let conversation { fields["conversation_id"] = conversation }
+        var fields: [String: JSONValue] = ["model": .string("m"), "request": .uint(seq)]
+        if let conversation { fields["conversation_id"] = .string(conversation) }
         return PresentedRecordLine(line(seq, at: Int64(seq), kind: "model_call", fields: fields))
     }
 
@@ -106,9 +173,7 @@ import Testing
             reached(4, "pypi.org", out: 10, in: 20),
             reached(5, "evil.example", out: 999, denied: true),
             // A report naming a host is not a fact of the record.
-            Wire.recordLine(
-                seq: 6, history: Wire.historyHex(1), eventSeq: 6, computer: 1, timeNs: 6 * Self.second,
-                kind: "host_reached", is: "report", fields: ["host": "x.example"], outside: "test"),
+            line(6, at: 6, kind: "host_reached", is: .report, fields: ["host": .string("x.example")]),
         ]
         let entries = NetworkHostTally.of(lines)
         #expect(entries.map(\.host) == ["api.example.com", "pypi.org", "evil.example"])
@@ -139,7 +204,6 @@ import Testing
     }
 
     @Test func theTextAReceiptCopiesIsTheEnginesOwn() throws {
-        // The copy writes what the engine exported, byte for byte: no count is rewritten.
         var copy = ReceiptCopy()
         let key = ReceiptKey.receipt(4)
         let started = copy.begin(key, format: .markdown)
@@ -178,16 +242,26 @@ import Testing
 
     /// Diff has no `+N/-M` line counts and no file contents: `DiffRow` has neither.
     @Test func noLineCountOrPreviewIsShownForAFile() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("web")
-        let file = Wire.decode(DiffRow.self, ["path": "/src/main.swift", "kind": "changed", "size_before": 1000, "size_after": 2200] as [String: Any])
-        h.engine.locked {
-            h.engine.diff = CheckpointDiff(rows: [file], gaps: [])
-            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
-        }
-        _ = await h.store.loadCheckpoints(computer: c)
-        let shown = HostedWorkspace(.diff, h, c)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let file = DiffRow(path: "/src/main.swift", kind: .changed, sizeBefore: 1000, sizeAfter: 2200)
+        h.stageProjection(PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(1),
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running, networkMode: .limited, lastCheckpoint: 2)]),
+            sync: false)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: 1_764_000_000_000_000_001, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: 1_764_000_000_000_000_002, parent: 1),
+        ], computer: c)
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [
+                PresenterTestWire.diffRow(path: "/src/main.swift", kind: .changed, sizeBefore: 1000, sizeAfter: 2200),
+            ], gaps: []),
+            computer: c, from: 1, to: 2)
+        h.backend.modifyRecord(host: 0, computer: c) { $0.isRead = true }
+        h.sync()
+
+        let shown = Wave3Workspace(.diff, h, c)
         await shown.hosted.settle { shown.rows.contains { $0.copied.contains("main.swift") } }
         let row = try #require(shown.rows.first { $0.copied.contains("main.swift") })
         #expect(row.metrics.map(\.shown) == [DiffRowText.size(file)] && row.glyph?.letter == "M")
@@ -199,9 +273,9 @@ import Testing
 
     @Test func theGapsOfASpanAreRowsNewestFirst() {
         let lines = [
-            line(1, at: 1, kind: "gap", fields: ["from_ns": 1, "to_ns": 2]),
-            line(2, at: 2, kind: "file_change", fields: ["path": "a"]),
-            line(3, at: 3, kind: "gap", fields: ["from_ns": 3, "to_ns": 4]),
+            line(1, at: 1, kind: "gap", fields: ["from_ns": .int(1), "to_ns": .int(2)]),
+            line(2, at: 2, kind: "file_change", fields: ["path": .string("a")]),
+            line(3, at: 3, kind: "gap", fields: ["from_ns": .int(3), "to_ns": .int(4)]),
         ]
         let gaps = DiffGapItem.of(
             lines: lines, receiptGaps: [], computer: 1, pin: VerifyPin(seq: 3, message: "bad", checkedLines: nil))
@@ -280,8 +354,6 @@ import Testing
     }
 
     @Test func aGhostChangesNothingTheEngineHolds() {
-        // The ghosts are read from the actions under way alone: the ports passed are not changed,
-        // and a port being closed still shows as open until the engine closes it.
         let ports = [port(7, computer: 1, guest: 8080)]
         let ghosts = BoundaryGhosts(actions: [action(1, .closePort(port: 7), closingGuestPort: 8080)], computer: 1, ports: ports)
         #expect(ghosts.closing == [8080])
@@ -307,8 +379,6 @@ import Testing
         #expect(BoundarySeenHost(host: "x", listedRefused: true).summary == "refused")
     }
 
-    /// The engine lists a computer's first hosts only and says how many more its record holds. Those a line
-    /// held here shows are above that count, so they are not in it.
     @Test func hostsPastThoseListedAreCounted() {
         func said(_ seen: UInt32, _ denied: UInt32, _ lines: [RecordLine] = []) -> String? {
             var lists = HostLists(allowed: [], read: [], seen: ["cdn.example"], denied: ["evil.example"])
@@ -329,13 +399,10 @@ import Testing
     /// opened has a line when it begins and one when it ends, and one refused before it named a host
     /// has an address, which no list takes.
     @Test func boundaryCountsConnectionsAsTheNetworkLensDoes() {
-        func line(_ seq: UInt64, _ fields: [String: Any]) -> RecordLine {
-            RecorderNavigationTests.line(seq, fields)
-        }
         let lines = [
-            line(1, ["host": "api.example.com", "address": "192.0.2.1:443", "id": 1, "way": "ended"]),
-            line(2, ["host": "api.example.com", "address": "192.0.2.1:443", "id": 1, "way": "closed", "bytes_out": 10, "bytes_in": 20]),
-            line(3, ["host": "", "address": "203.0.113.5:22", "id": 2, "way": "refused", "why": "outbound-denied", "denied": true]),
+            line(1, at: 1, kind: "host_reached", fields: ["host": .string("api.example.com"), "address": .string("192.0.2.1:443"), "id": .uint(1), "way": .string("ended")]),
+            line(2, at: 2, kind: "host_reached", fields: ["host": .string("api.example.com"), "address": .string("192.0.2.1:443"), "id": .uint(1), "way": .string("closed"), "bytes_out": .uint(10), "bytes_in": .uint(20)]),
+            line(3, at: 3, kind: "host_reached", fields: ["host": .string(""), "address": .string("203.0.113.5:22"), "id": .uint(2), "way": .string("refused"), "why": .string("outbound-denied"), "denied": .bool(true)]),
         ]
         let seen = BoundarySeenHost.build(lists: nil, lines: lines, allowed: [])
         #expect(seen.map(\.host) == ["api.example.com"])
@@ -346,10 +413,12 @@ import Testing
 
     /// Everything the dock opens is drawn in the window: no sheet, no menu and no picker of AppKit's own.
     @Test func theBoundaryDockPresentsNoSheetAndNoNativePicker() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("web", mode: .limited)
-        let dock = HostedView(BoundaryDock(store: h.store, shell: ShellState(), computer: c), width: DesignTokens.Layout.dockWidth, height: 1_600)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(1),
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running, networkMode: .limited)]))
+        let dock = HostedView(BoundaryDock(bridge: h.bridge, window: h.window, shell: ShellState(), computer: c), width: DesignTokens.Layout.dockWidth, height: 1_600)
         await dock.settle(for: 4)
         let pickers = dock.views(OpticalPicker.self).filter(\.takesPresses)
         for picker in pickers {
@@ -362,7 +431,7 @@ import Testing
         #expect(!dock.views(DockTitle.self).isEmpty)
         #expect(dock.seen.allSatisfy { $0.menu == nil && !($0 is NSPopUpButton) })
         dock.close()
-        await h.stop()
+        await h.close()
     }
 
     // MARK: Reports and gaps
@@ -370,8 +439,9 @@ import Testing
     /// What a program reports leans by its font wherever a lens shows it: Plex is bundled with no italic face.
     @Test func aReportLeansInTheRowsAndInTheInspector() async throws {
         func lean(_ font: NSFont?) throws -> CGFloat { CTFontGetMatrix(try #require(font) as CTFont).c }
-        let shown = try await HostedWorkspace(.record, [
-            ("report", ["text": "the build passed", "source": "make"]), ("host_reached", ["host": "a.example", "way": "ended"]),
+        let shown = try Wave3Workspace(.record, [
+            ("report", ["text": .string("the build passed"), "source": .string("make")]),
+            ("host_reached", ["host": .string("a.example"), "way": .string("ended")]),
         ])
         shown.view.filter.kinds.insert(.report)
         await shown.hosted.settle { shown.rows.contains { $0.kind == .report } }
@@ -385,15 +455,15 @@ import Testing
         await shown.close()
     }
 
-    /// A gap in the span is said over the rows of the lenses that count its lines. Diff has the gaps between
-    /// the checkpoints it compares among its rows (`aGapIsSelectedOnlyWhenNothingElseWasAskedFor`).
+    /// A gap in the span is said over the rows of the lenses that count its lines.
     @Test func theLensesThatCountLinesSayThatTheirSpanHoldsAGap() async throws {
-        let shown = try await HostedWorkspace(.record, [
-            ("host_reached", ["host": "a.example", "way": "ended"]), ("gap", ["count": 3, "source": "boundary"]),
-            ("model_call", ["side": "request", "request": 1, "conversation": "c", "model": "m"]),
+        let shown = try Wave3Workspace(.record, [
+            ("host_reached", ["host": .string("a.example"), "way": .string("ended")]),
+            ("gap", ["count": .uint(3), "source": .string("boundary")]),
+            ("model_call", ["side": .string("request"), "request": .uint(1), "conversation": .string("c"), "model": .string("m")]),
         ])
         for lens in ComputerLens.allCases where lens != .diff {
-            shown.h.store.selectLens(lens, computer: shown.computer)
+            shown.h.window.selectLens(lens, computer: shown.computer)
             #expect(await shown.hosted.settle {
                 shown.view.lens.kind == lens && shown.view.remarks.contains { $0.accessibilityIdentifier() == "ravine.workspace.remark.gap" }
             }, "\(lens)")
@@ -403,7 +473,7 @@ import Testing
 
     /// A host or a request with hundreds of lines: the inspector lists the newest, and says of how many.
     @Test func theListsOfTheInspectorAreCutToTheNewestAndSayIt() async throws {
-        func listed(_ shown: HostedWorkspace, _ row: String, _ name: String) async throws -> (leads: [String], says: String) {
+        func listed(_ shown: Wave3Workspace, _ row: String, _ name: String) async throws -> (leads: [String], says: String) {
             _ = try await shown.inspect(row)
             let inspector = try #require(shown.hosted.views(Inspector.self).first)
             let rows = shown.hosted.views(RowButton.self).filter { $0.isDescendant(of: inspector) }
@@ -414,23 +484,25 @@ import Testing
             }
             return (leads.filter { UInt64($0) != nil }, words)
         }
-        let hosts = (1...250).map { _ in ("host_reached", ["host": "api.example.com", "way": "ended", "bytes_out": 10] as [String: Any]) }
-        let network = try await HostedWorkspace(.network, hosts)
+        let hosts = (1...250).map { _ in
+            ("host_reached", ["host": .string("api.example.com"), "way": .string("ended"), "bytes_out": .uint(10)] as [String: JSONValue])
+        }
+        let network = try Wave3Workspace(.network, hosts)
         await network.hosted.settle { !network.rows.isEmpty }
         let lines = try await listed(network, "api.example.com", "Lines")
         #expect(lines.leads.count == Inspector.listed && Inspector.listed == 60)
         #expect(lines.leads.first == "1250" && lines.leads.last == "1191" && lines.says.contains("newest 60 of 250"))
         await network.close()
 
-        let few = try await HostedWorkspace(.network, Array(hosts.prefix(25)))
+        let few = try Wave3Workspace(.network, Array(hosts.prefix(25)))
         await few.hosted.settle { !few.rows.isEmpty }
         let all = try await listed(few, "api.example.com", "Lines")
         #expect(all.leads.count == 25 && all.leads.first == "1025" && all.leads.last == "1001" && !all.says.contains("newest"))
         await few.close()
 
-        let own: [String: Any] = ["request": 1, "conversation": "c"]
-        let tools = (1...250).map { _ in ("tool_call", own.merging(["side": "request", "tool": "bash"]) { $1 }) }
-        let traffic = try await HostedWorkspace(.traffic, [("model_call", own.merging(["side": "request", "model": "m"]) { $1 })] + tools)
+        let own: [String: JSONValue] = ["request": .uint(1), "conversation": .string("c")]
+        let tools = (1...250).map { _ in ("tool_call", own.merging(["side": .string("request"), "tool": .string("bash")]) { $1 }) }
+        let traffic = try Wave3Workspace(.traffic, [("model_call", own.merging(["side": .string("request"), "model": .string("m")]) { $1 })] + tools)
         await traffic.hosted.settle { !traffic.rows.isEmpty }
         let calls = try await listed(traffic, "250 tool calls", "Tool calls")
         #expect(calls.leads.count == 60 && calls.leads.first == "1251" && calls.says.contains("newest 60 of 250"))
@@ -454,24 +526,24 @@ import Testing
     @Test func trafficConversationsPairRequestsWithRepliesAndToolsNewestFirst() throws {
         let rows: [PresentedRecordLine] = [
             PresentedRecordLine(line(1, at: 10, kind: "model_call", fields: [
-                "conversation_id": "conv-a", "request": 1, "side": "request",
-                "provider": "anthropic", "model": "claude-sonnet-4-6", "bytes_out": 4_200,
+                "conversation_id": .string("conv-a"), "request": .uint(1), "side": .string("request"),
+                "provider": .string("anthropic"), "model": .string("claude-sonnet-4-6"), "bytes_out": .uint(4_200),
             ])),
             PresentedRecordLine(line(2, at: 12, kind: "model_call", fields: [
-                "conversation_id": "conv-a", "request": 1, "side": "reply",
-                "status": 200, "tokens_in": 12_000, "tokens_out": 800, "ms": 3_200,
+                "conversation_id": .string("conv-a"), "request": .uint(1), "side": .string("reply"),
+                "status": .uint(200), "tokens_in": .uint(12_000), "tokens_out": .uint(800), "ms": .uint(3_200),
             ])),
             PresentedRecordLine(line(3, at: 13, kind: "tool_call", fields: [
-                "conversation_id": "conv-a", "request": 1, "side": "request",
-                "tool": "edit", "path": "src/main.rs",
+                "conversation_id": .string("conv-a"), "request": .uint(1), "side": .string("request"),
+                "tool": .string("edit"), "path": .string("src/main.rs"),
             ])),
             PresentedRecordLine(line(4, at: 14, kind: "tool_call", fields: [
-                "conversation_id": "conv-a", "request": 1, "side": "reply",
-                "tool": "edit", "path": "src/main.rs", "exit": 0, "ms": 90,
+                "conversation_id": .string("conv-a"), "request": .uint(1), "side": .string("reply"),
+                "tool": .string("edit"), "path": .string("src/main.rs"), "exit": .uint(0), "ms": .uint(90),
             ])),
             PresentedRecordLine(line(5, at: 20, kind: "model_call", fields: [
-                "conversation_id": "conv-a", "request": 2, "side": "request",
-                "provider": "anthropic", "model": "claude-sonnet-4-6",
+                "conversation_id": .string("conv-a"), "request": .uint(2), "side": .string("request"),
+                "provider": .string("anthropic"), "model": .string("claude-sonnet-4-6"),
             ])),
         ]
         let conversations = TrafficConversation.build(rows.map(\.line))

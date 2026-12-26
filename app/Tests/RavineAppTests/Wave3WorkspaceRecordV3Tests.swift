@@ -7,9 +7,9 @@ import Testing
 @Suite struct Wave3WorkspaceRecordV3Tests {
     @MainActor
     @Test func newestIsFirstAndSlicesKeepAncestralSequenceNumbersDistinct() async throws {
-        let above = Wire.recordLine(
-            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 9,
-            timeNs: 1_764_000_000_123_000_000, kind: "host_reached", fields: ["host": "parent.example"])
+        let above = WorkspaceTestWire.recordLine(
+            seq: 2, eventSeq: 2, computer: 9,
+            timeNs: 1_764_000_000_123_000_000, kind: "host_reached", fields: ["host": .string("parent.example")], outside: "boundary")
         let lines = [above] + (1...3).map { WorkspaceReviewTests.recordLine($0, text: "h\($0).example") }
         let model = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 1))
         #expect(model.rows.map(\.id) == lines.map { RecordLineID(scope: $0.computer, seq: $0.seq) })
@@ -111,17 +111,24 @@ import Testing
     }
 
     @MainActor
-    @Test func failedVerificationMarksOnlyItsRecordAtAndAboveTheFailure() {
-        let h = Harness()
-        h.store.feed(1).settleVerify(.success(Wire.decode(
-            RecordVerify.self, ["ok": false, "checked_lines": 60, "first_bad_seq": 50] as [String: Any])))
-        let damage = RecordDamage(h.store, of: 1)
+    @Test func failedVerificationMarksOnlyItsRecordAtAndAboveTheFailure() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "web"),
+            PresenterTestWire.computerRow(id: 2, name: "other"),
+        ]))
+        h.backend.stageCheck(computer: 1, check: PresenterCheck(isUnchecked: false, badSeq: 50, checkedLines: 60))
+        h.sync()
+
+        let damage = RecordDamage(h.bridge, of: 1)
         func line(_ seq: UInt64, of computer: UInt64) -> RecordLineID { RecordLineID(scope: .computer(computer), seq: seq) }
         #expect([49, 50, 51].map { damage.covers(line($0, of: 1)) } == [false, true, true])
         #expect(!damage.covers(line(51, of: 2)) && damage.begins(at: line(50, of: 1)) && !damage.begins(at: line(51, of: 1)))
-        h.store.feed(1).settleVerify(.success(Wire.decode(
-            RecordVerify.self, ["ok": true, "checked_lines": 60, "first_bad_seq": NSNull()] as [String: Any])))
-        #expect(!RecordDamage(h.store, of: 1).covers(line(51, of: 1)))
+
+        h.backend.stageCheck(computer: 1, check: nil)
+        h.sync()
+        #expect(!RecordDamage(h.bridge, of: 1).covers(line(51, of: 1)))
     }
 
     @MainActor
@@ -164,16 +171,21 @@ import Testing
     }
 
     @MainActor
-    @Test func anOpenDockHidesTheInspectorOnlyBelow1360Points() {
-        let h = Harness(), shell = ShellState(), model = h.model(shell)
+    @Test func anOpenDockHidesTheInspectorOnlyBelow1360Points() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let fleet = FleetStore(
+            bridge: h.bridge,
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/usr/local/bin/ravine", targetPath: nil, dirOnPath: false) })
+        let shell = ShellState(), model = ShellModel(fleet: fleet, shell: shell)
         let root = RootView(model, slots: ShellSlots(
             overview: { NSView() }, workspace: { _ in NSView() }, dock: { _, _ in nil }, panel: { _ in nil }, receipt: { _, _ in false }))
-        let view = WorkspaceView(store: h.store, shell: shell, computer: 7)
-        shell.setInspectorOpen(true, computer: 7, lens: h.store.lens(of: 7), narrowDock: false)
+        let view = WorkspaceView(bridge: h.bridge, window: model.window, shell: shell, computer: 7)
+        shell.setInspectorOpen(true, computer: 7, lens: model.window.lens(of: 7), narrowDock: false)
         for (width, isOpen, shows) in [(1359.0, true, false), (1359, false, true), (1360, true, true)] {
             root.setFrameSize(NSSize(width: width, height: 760))
             if isOpen { shell.openBoundary(for: 7) } else { shell.closeDock(for: .computer(7)) }
-            shell.setInspectorOpen(true, computer: 7, lens: h.store.lens(of: 7), narrowDock: false)
+            shell.setInspectorOpen(true, computer: 7, lens: model.window.lens(of: 7), narrowDock: false)
             if isOpen, shell.dock(for: .computer(7)) == nil { shell.openBoundary(for: 7) }
             #expect(view.showsInspector == shows, "\(width), dock \(isOpen)")
         }
@@ -188,58 +200,66 @@ import Testing
         #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: false, hasSearch: true) == .clearSearch)
         #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: false, hasSearch: false) == .shell)
         #expect(RecorderEscapeAction.resolve(overlay: nil, dockOpen: false, hasSelection: true, hasSearch: false) == .clearSelection)
-
     }
 
     @MainActor
     @Test func receiptShortcutOpensTheNewestOwnCheckpointAndSkipsAnEmptyFork() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("web")
-        let view = WorkspaceView(store: h.store, shell: ShellState(), computer: c), hosted = HostedView(view, width: 1_260, height: 760)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]))
+        WorkspaceTestWire.stageLines([], computer: c, in: h.backend)
+        h.backend.stageCheckpoints([], computer: c)
+        h.sync()
+        h.window.openComputer(c)
+        let view = WorkspaceView(bridge: h.bridge, window: h.window, shell: ShellState(), computer: c)
+        let hosted = HostedView(view, width: 1_260, height: 760)
         defer { hosted.close() }
         func press() async throws -> ComputerScope {
-            _ = view.performKeyEquivalent(with: KeyboardFocusTests.key(15, "r"))
+            _ = view.performKeyEquivalent(with: WorkspaceTestWire.keyEvent(15, "r"))
             await hosted.settle(for: 4)
-            return h.store.scope(of: c)
+            return h.window.scope(of: c)
         }
         await hosted.settle(for: 4)
         #expect(try await press().isLive, "it has no checkpoint of its own")
-        h.engine.locked { h.engine.checkpoints[c] = [(2, nil), (5, 2)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) } }
-        #expect(await h.store.loadCheckpoints(computer: c))
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: WorkspaceTestWire.baseNs + 2, parent: nil),
+            PresenterTestWire.checkpointRow(id: 5, createdAtNs: WorkspaceTestWire.baseNs + 5, parent: 2),
+        ], computer: c)
+        h.sync()
         await hosted.settle(for: 4)
         #expect(try await press() == .receipt(ReceiptSpan(endingAt: 5)))
         // Again, it goes back to live, and then opens the one shown last.
         #expect(try await press().isLive)
-        h.store.openReceipt(computer: c, span: ReceiptSpan(endingAt: 2))
+        h.window.openReceipt(computer: c, span: ReceiptSpan(endingAt: 2))
         await hosted.settle(for: 4)
         #expect(try await press().isLive)
         #expect(try await press() == .receipt(ReceiptSpan(endingAt: 2)))
-        await h.stop()
+        await h.close()
     }
 
     @MainActor
     @Test func consecutiveIdenticalRunsFoldAtThreeAndUnfoldWithBrackets() async throws {
         let baseNs: Int64 = 1_764_000_000_000_000_000
         let lines: [RecordLine] = [
-            Wire.recordLine(
-                seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: baseNs + 1_000_000_000,
-                kind: "tool_call", fields: ["tool": "bash", "side": "request", "command": "ls"]),
-            Wire.recordLine(
-                seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: baseNs + 2_000_000_000,
-                kind: "tool_call", fields: ["tool": "bash", "side": "request", "command": "ls"]),
-            Wire.recordLine(
-                seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: baseNs + 3_000_000_000,
-                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 1_000, "bytes_in": 500]),
-            Wire.recordLine(
-                seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: baseNs + 4_000_000_000,
-                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 2_000, "bytes_in": 1_500]),
-            Wire.recordLine(
-                seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: baseNs + 5_000_000_000,
-                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 3_000, "bytes_in": 2_000]),
-            Wire.recordLine(
-                seq: 6, history: Wire.historyHex(1), eventSeq: 6, computer: 1, timeNs: baseNs + 6_000_000_000,
-                kind: "file_change", fields: ["op": "write", "path": "src/main.swift", "size": 1_800]),
+            WorkspaceTestWire.recordLine(
+                seq: 1, eventSeq: 1, computer: 1, timeNs: baseNs + 1_000_000_000,
+                kind: "tool_call", fields: ["tool": .string("bash"), "side": .string("request"), "command": .string("ls")], outside: "boundary"),
+            WorkspaceTestWire.recordLine(
+                seq: 2, eventSeq: 2, computer: 1, timeNs: baseNs + 2_000_000_000,
+                kind: "tool_call", fields: ["tool": .string("bash"), "side": .string("request"), "command": .string("ls")], outside: "boundary"),
+            WorkspaceTestWire.recordLine(
+                seq: 3, eventSeq: 3, computer: 1, timeNs: baseNs + 3_000_000_000,
+                kind: "host_reached", fields: ["host": .string("api.anthropic.com:443"), "bytes_out": .int(1_000), "bytes_in": .int(500)], outside: "boundary"),
+            WorkspaceTestWire.recordLine(
+                seq: 4, eventSeq: 4, computer: 1, timeNs: baseNs + 4_000_000_000,
+                kind: "host_reached", fields: ["host": .string("api.anthropic.com:443"), "bytes_out": .int(2_000), "bytes_in": .int(1_500)], outside: "boundary"),
+            WorkspaceTestWire.recordLine(
+                seq: 5, eventSeq: 5, computer: 1, timeNs: baseNs + 5_000_000_000,
+                kind: "host_reached", fields: ["host": .string("api.anthropic.com:443"), "bytes_out": .int(3_000), "bytes_in": .int(2_000)], outside: "boundary"),
+            WorkspaceTestWire.recordLine(
+                seq: 6, eventSeq: 6, computer: 1, timeNs: baseNs + 6_000_000_000,
+                kind: "file_change", fields: ["op": .string("write"), "path": .string("src/main.swift"), "size": .int(1_800)], outside: "disk_tap"),
         ]
         let folded = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 1))
         // Newest first: [seq 6, folded(3..5), seq 2, seq 1]. A 2-line run must not fold.
@@ -284,9 +304,9 @@ import Testing
         let midnight = try #require(calendar.date(from: DateComponents(year: 2025, month: 12, day: 4)))
         let midnightNs = Int64(midnight.timeIntervalSince1970) * 1_000_000_000
         func reached(_ seq: UInt64, _ secondsAfterMidnight: Int64) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: midnightNs + secondsAfterMidnight * 1_000_000_000,
-                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 1, "bytes_in": 1])
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: midnightNs + secondsAfterMidnight * 1_000_000_000,
+                kind: "host_reached", fields: ["host": .string("api.anthropic.com:443"), "bytes_out": .int(1), "bytes_in": .int(1)], outside: "boundary")
         }
         let before = [reached(1, -4), reached(2, -3), reached(3, -1)]
         let lines = before + [reached(4, 0), reached(5, 1), reached(6, 2)]
@@ -320,10 +340,10 @@ import Testing
     @Test func crossForkSegmentsInsertHeadersAboveEachComputersSlice() async throws {
         let baseNs: Int64 = 1_764_000_000_000_000_000
         let lines: [RecordLine] = [
-            Wire.recordLine(seq: 10, history: Wire.historyHex(1), eventSeq: 10, computer: 9, timeNs: baseNs + 1, kind: "file_change", fields: ["op": "write", "path": "a.rs"]),
-            Wire.recordLine(seq: 11, history: Wire.historyHex(1), eventSeq: 11, computer: 9, timeNs: baseNs + 2, kind: "file_change", fields: ["op": "write", "path": "b.rs"]),
-            Wire.recordLine(seq: 1, history: Wire.historyHex(1), eventSeq: 12, computer: 1, timeNs: baseNs + 3, kind: "file_change", fields: ["op": "write", "path": "c.rs"]),
-            Wire.recordLine(seq: 2, history: Wire.historyHex(1), eventSeq: 13, computer: 1, timeNs: baseNs + 4, kind: "file_change", fields: ["op": "write", "path": "d.rs"]),
+            WorkspaceTestWire.recordLine(seq: 10, eventSeq: 10, computer: 9, timeNs: baseNs + 1, kind: "file_change", fields: ["op": .string("write"), "path": .string("a.rs")], outside: "disk_tap"),
+            WorkspaceTestWire.recordLine(seq: 11, eventSeq: 11, computer: 9, timeNs: baseNs + 2, kind: "file_change", fields: ["op": .string("write"), "path": .string("b.rs")], outside: "disk_tap"),
+            WorkspaceTestWire.recordLine(seq: 1, eventSeq: 12, computer: 1, timeNs: baseNs + 3, kind: "file_change", fields: ["op": .string("write"), "path": .string("c.rs")], outside: "disk_tap"),
+            WorkspaceTestWire.recordLine(seq: 2, eventSeq: 13, computer: 1, timeNs: baseNs + 4, kind: "file_change", fields: ["op": .string("write"), "path": .string("d.rs")], outside: "disk_tap"),
         ]
         let segments = [
             RecorderSegmentMeta(scope: .computer(9), computerName: "dev-box", spanDetail: "from start → #13"),
@@ -359,33 +379,33 @@ import Testing
         #expect(WorkbenchFormat.durationMs(162) == "162 ms")
         #expect(WorkbenchFormat.durationMs(8_200) == "8.2 s")
 
-        let modelReply = Wire.recordLine(
-            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "model_call",
-            fields: ["side": "reply", "tokens_in": 28_100, "tokens_out": 1_900, "ms": 8_200])
+        let modelReply = WorkspaceTestWire.recordLine(
+            seq: 1, eventSeq: 1, computer: 1, timeNs: 1, kind: "model_call",
+            fields: ["side": .string("reply"), "tokens_in": .int(28_100), "tokens_out": .int(1_900), "ms": .int(8_200)], outside: "boundary")
         #expect(WorkbenchFormat.recordMetric(for: modelReply) == "28.1k in · 1.9k out · 8.2 s")
         #expect(WorkbenchFormat.foldKey(for: modelReply) == nil)
 
-        let toolReply = Wire.recordLine(
-            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: 2, kind: "tool_call",
-            fields: ["side": "reply", "tool": "edit", "path": "a.rs", "ms": 162])
+        let toolReply = WorkspaceTestWire.recordLine(
+            seq: 2, eventSeq: 2, computer: 1, timeNs: 2, kind: "tool_call",
+            fields: ["side": .string("reply"), "tool": .string("edit"), "path": .string("a.rs"), "ms": .int(162)], outside: "boundary")
         #expect(WorkbenchFormat.recordMetric(for: toolReply) == "162 ms")
         #expect(WorkbenchFormat.foldKey(for: toolReply) == "t|edit|reply|a.rs")
 
-        let hostAllowed = Wire.recordLine(
-            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: 3, kind: "host_reached",
-            fields: ["host": "api.anthropic.com:443", "bytes_out": 47_000, "bytes_in": 7_400])
+        let hostAllowed = WorkspaceTestWire.recordLine(
+            seq: 3, eventSeq: 3, computer: 1, timeNs: 3, kind: "host_reached",
+            fields: ["host": .string("api.anthropic.com:443"), "bytes_out": .int(47_000), "bytes_in": .int(7_400)], outside: "boundary")
         #expect(WorkbenchFormat.recordMetric(for: hostAllowed) == "↑ 47 KB ↓ 7.4 KB")
         #expect(WorkbenchFormat.foldKey(for: hostAllowed) == "h|api.anthropic.com:443|false")
 
-        let hostRefused = Wire.recordLine(
-            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "host_reached",
-            fields: ["host": "evil.example:443", "denied": true, "bytes_out": 100])
+        let hostRefused = WorkspaceTestWire.recordLine(
+            seq: 4, eventSeq: 4, computer: 1, timeNs: 4, kind: "host_reached",
+            fields: ["host": .string("evil.example:443"), "denied": .bool(true), "bytes_out": .int(100)], outside: "boundary")
         #expect(WorkbenchFormat.recordMetric(for: hostRefused) == "")
         #expect(WorkbenchFormat.foldKey(for: hostRefused) == "h|evil.example:443|true")
 
-        let reportLine = Wire.recordLine(
-            seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "host_reached",
-            is: "report", fields: ["host": "api.anthropic.com:443"], outside: "agent")
+        let reportLine = WorkspaceTestWire.recordLine(
+            seq: 5, eventSeq: 5, computer: 1, timeNs: 5, kind: "host_reached",
+            is: .report, fields: ["host": .string("api.anthropic.com:443")], outside: "agent")
         // Reports fold only in their own `r|` namespace and can never fold with a fact of the same kind.
         #expect(WorkbenchFormat.foldKey(for: reportLine) == "r|report")
         #expect(WorkbenchFormat.foldKey(for: reportLine) != WorkbenchFormat.foldKey(for: hostAllowed))
@@ -393,62 +413,62 @@ import Testing
 
     /// A count no whole number of 64 bits holds is no count, and a fraction counts its whole part.
     @Test func aCountTooLargeToHoldIsNoCount() {
-        let huge = Wire.recordLine(
-            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "host_reached",
-            fields: ["host": "api.example.com:443", "bytes_out": 1e30, "bytes_in": 900.5])
+        let huge = WorkspaceTestWire.recordLine(
+            seq: 1, eventSeq: 1, computer: 1, timeNs: 1, kind: "host_reached",
+            fields: ["host": .string("api.example.com:443"), "bytes_out": .double(1e30), "bytes_in": .double(900.5)], outside: "boundary")
         #expect(huge.fields["bytes_out"] == .double(1e30))
         #expect(WorkbenchFormat.recordMetric(for: huge) == "↓ 900 B")
     }
 
     @Test func computerAddedWithNullParentCheckpointFormatsAsSetUpNotForkedNull() {
-        let added = Wire.recordLine(
-            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "computer_added",
-            fields: ["name": "fix-auth", "parent_checkpoint": NSNull()])
+        let added = WorkspaceTestWire.recordLine(
+            seq: 1, eventSeq: 1, computer: 1, timeNs: 1, kind: "computer_added",
+            fields: ["name": .string("fix-auth"), "parent_checkpoint": .null])
         #expect(WorkbenchRecordFormatter.controlText(added) == "Set up fix-auth")
 
-        let forked = Wire.recordLine(
-            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 2, timeNs: 2, kind: "computer_added",
-            fields: ["name": "try-b", "parent_checkpoint": 13])
+        let forked = WorkspaceTestWire.recordLine(
+            seq: 2, eventSeq: 2, computer: 2, timeNs: 2, kind: "computer_added",
+            fields: ["name": .string("try-b"), "parent_checkpoint": .int(13)])
         #expect(WorkbenchRecordFormatter.controlText(forked) == "Forked try-b at #13")
 
-        let opStart = Wire.recordLine(
-            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: 3, kind: "operation_started",
-            fields: ["op": 2, "operation_kind": "start"])
+        let opStart = WorkspaceTestWire.recordLine(
+            seq: 3, eventSeq: 3, computer: 1, timeNs: 3, kind: "operation_started",
+            fields: ["op": .int(2), "operation_kind": .string("start")])
         #expect(WorkbenchRecordFormatter.controlText(opStart) == "Started start #2")
 
-        let opDone = Wire.recordLine(
-            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "operation_finished",
-            fields: ["op": 2, "outcome": ["kind": "done"]])
+        let opDone = WorkspaceTestWire.recordLine(
+            seq: 4, eventSeq: 4, computer: 1, timeNs: 4, kind: "operation_finished",
+            fields: ["op": .int(2), "outcome": .object(["kind": .string("done")])])
         #expect(WorkbenchRecordFormatter.controlText(opDone) == "Operation #2 finished")
     }
 
     /// The mark of a checkpoint's moment, which each source of a computer's helper writes, is a word
-    /// of Ravine's to itself: the record shown leaves it out, and the raw log the app holds keeps it.
+    /// of Ravine's to itself: the record shown leaves it out.
     @MainActor
     @Test func marksOfMomentsAreNotShown() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        func line(_ seq: UInt64, kind: String, _ fields: [String: Any], outside: String? = "disk_tap", inside: String? = nil) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
-                kind: kind, is: inside == nil ? "fact" : "report", fields: fields, outside: outside, inside: inside)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web")]))
+        func line(_ seq: UInt64, kind: String, _ fields: [String: JSONValue], outside: String? = "disk_tap", inside: String? = nil) -> RecordLine {
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, is: inside == nil ? .fact : .report, fields: fields, outside: outside, inside: inside)
         }
-        let mark: [String: Any] = ["control": "checkpoint_moment", "since": 3]
-        h.engine.locked {
-            h.engine.extraRecordLines[c] = [
-                line(10_000, kind: "file_change", ["op": "create", "path": "/a", "since": 2]),
-                line(10_001, kind: "control", mark),
-                // The same words from another source are that source's own.
-                line(10_002, kind: "control", mark, outside: "test"),
-                line(10_003, kind: "control", mark, outside: "boundary"),
-                line(10_004, kind: "control", mark, outside: nil, inside: "kernel_ring"),
-                line(10_005, kind: "control", mark, outside: nil, inside: "cli_report"),
-            ]
-        }
-        await h.store.loadRecords(computer: c)
-        #expect(h.store.recordsByComputer[c]?.value?.lines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_001, 10_002, 10_003, 10_004, 10_005])
-        let span = WorkspaceScoping.span(store: h.store, computer: c, scope: .live)
+        let mark: [String: JSONValue] = ["control": .string("checkpoint_moment"), "since": .int(3)]
+        let all = [
+            line(10_000, kind: "file_change", ["op": .string("create"), "path": .string("/a"), "since": .int(2)]),
+            line(10_001, kind: "control", mark),
+            // The same words from another source are that source's own.
+            line(10_002, kind: "control", mark, outside: "test"),
+            line(10_003, kind: "control", mark, outside: "boundary"),
+            line(10_004, kind: "control", mark, outside: nil, inside: "kernel_ring"),
+            line(10_005, kind: "control", mark, outside: nil, inside: "cli_report"),
+        ]
+        WorkspaceTestWire.stageLines(all, computer: c, in: h.backend)
+        h.sync()
+        let span = WorkspaceScoping.span(bridge: h.bridge, computer: c, scope: .live)
         #expect(span.receiptLines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_002])
         #expect(span.lines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_002])
     }
@@ -457,34 +477,36 @@ import Testing
     /// keeps them, a line that lands is counted, and a receipt counts its own lines only.
     @MainActor
     @Test func lensCountsFollowTheRecord() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        func line(_ seq: UInt64, kind: String, _ fields: [String: Any]) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web")]))
+        func line(_ seq: UInt64, kind: String, _ fields: [String: JSONValue]) -> RecordLine {
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
                 kind: kind, fields: fields, outside: "test")
         }
         let cache = WorkspaceLensCountCache()
         func counts() -> LensCounts {
             cache.counts(
-                store: h.store, computerId: c, scope: .live,
-                span: WorkspaceScoping.span(store: h.store, computer: c, scope: .live))
+                bridge: h.bridge, computerId: c, scope: .live,
+                span: WorkspaceScoping.span(bridge: h.bridge, computer: c, scope: .live))
         }
-        h.engine.locked {
-            h.engine.extraRecordLines[c] = [
-                line(10_000, kind: "host_reached", ["host": "a.example:443"]),
-                line(10_001, kind: "model_call", ["side": "request"]),
-            ]
-        }
-        #expect(await h.store.loadRecords(computer: c))
+        let initial = [
+            line(10_000, kind: "host_reached", ["host": .string("a.example:443")]),
+            line(10_001, kind: "model_call", ["side": .string("request")]),
+        ]
+        WorkspaceTestWire.stageLines(initial, computer: c, in: h.backend)
+        h.sync()
         let first = counts()
         #expect(first.network == 1 && first.traffic == 1)
-        #expect(await h.store.loadRecords(computer: c))
         #expect(counts() == first)
-        h.engine.locked { h.engine.extraRecordLines[c]?.append(line(10_002, kind: "host_reached", ["host": "b.example:443"])) }
-        #expect(await h.store.loadRecords(computer: c))
+
+        WorkspaceTestWire.stageLines(
+            initial + [line(10_002, kind: "host_reached", ["host": .string("b.example:443")])],
+            computer: c, in: h.backend)
+        h.sync()
         #expect(counts().network == 2 && counts().record == first.record + 1)
-        await h.stop()
     }
 }

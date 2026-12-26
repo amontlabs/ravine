@@ -272,8 +272,11 @@ final class AddServerView: PanelPane {
             }
             let opens = button(CopyTemplate.fill(Copy.openHost, ["host": server]), id: ID.panelHostsOpenHost) { [weak self] in
                 self?.finish()
-                fleet.select(host: .remote(server))
-                fleet.store(for: .remote(server))?.showOverview()
+                let remote = HostID.remote(server)
+                fleet.select(host: remote)
+                let win = fleet.window(for: remote)
+                win.showOverview()
+                try? win.syncView(to: fleet.bridge, host: remote)
                 self?.model.shell.close(.hosts)
             }
             return [.gap, done, opens]

@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import RavineClient
 import Testing
 
@@ -6,7 +7,7 @@ import Testing
 @testable import RavineAppUI
 
 // The boundary dock, the secrets dock and the Settings window as AppKit has them: real views in a window
-// far from every screen, over the fake engine, pressed as VoiceOver and the tools that drive the app do.
+// far from every screen, over `PresenterBridge` + `TestPresenterBackend`, pressed as VoiceOver and LCU do.
 
 /// A view in a window nobody sees. It is laid out only when a test asks for it, so a test can press what
 /// was drawn before the engine changed.
@@ -93,31 +94,523 @@ import Testing
     }
 }
 
-@MainActor private func boundary(_ h: Harness, _ computer: UInt64, shell: ShellState = ShellState()) -> Stage<BoundaryDock> {
-    Stage(BoundaryDock(store: h.store, shell: shell, computer: computer))
-}
+/// Self-contained in-memory presenter simulator for `AppKitDocksTests` supporting boundary & secrets actions.
+private final class DocksSim: @unchecked Sendable {
+    struct Comp {
+        var id: UInt64
+        var name: String
+        var state: ComputerState
+        var mode: NetworkMode
+        var hosts: [String] = []
+        var readHosts: [String] = []
+        var askUnlisted = false
+        var services: [ServiceGrant] = []
+    }
 
-@MainActor private func secrets(
-    _ h: Harness, shell: ShellState = ShellState(), host: DockHost = .overview, returns: Bool = false, root: Bool = false
-) -> Stage<SecretsDock> {
-    Stage(SecretsDock(store: h.store, shell: shell, host: host, returnsToBoundary: returns, isReadableByRoot: { root }))
-}
+    struct Secret {
+        var id: UInt64
+        var name: String
+        var hosts: [String]
+    }
 
-extension Harness {
-    /// Sends `actions` one after the other, and waits until the engine carried each out.
-    fileprivate func done(_ actions: UserAction...) async throws {
-        engine.autoFinish = true
-        for action in actions {
-            await store.submitAnswered(action)
-            try await converge("\(action.kind)")
+    struct Attachment {
+        var secret: UInt64
+        var computer: UInt64
+        var envVar: String
+    }
+
+    struct Port {
+        var id: UInt64
+        var computer: UInt64
+        var guestPort: UInt16
+        var hostPort: UInt16
+        var kind: PortKind
+        var state: PortState
+        var grantedBy: PortGrantedBy
+    }
+
+    struct PendingOp {
+        let id: UInt64
+        let call: JSONValue
+        let apply: @Sendable (DocksSim) -> Void
+    }
+
+    private let lock = NSLock()
+    let backend: TestPresenterBackend
+    let hostIndex: UInt32
+    private var generation: UInt64 = 1
+    private var seq: UInt64 = 1
+    private var computers: [Comp] = []
+    private var secrets: [Secret] = []
+    private var attachments: [Attachment] = []
+    private var ports: [Port] = []
+    private var listeners: [(computer: UInt64, port: UInt16, loopbackOnly: Bool)] = []
+    private var portGrants: [(computer: UInt64, first: UInt16, last: UInt16)] = []
+    private var rules: [(computer: UInt64, rule: Rule)] = []
+    private var operations: [(id: UInt64, computer: UInt64?, kind: OperationKind)] = []
+    private var extensions: [(computer: UInt64, id: String, digest: String, enabled: Bool)] = []
+    private var shippedExtensions: [[String: Any]] = []
+    private var underWay: [JSONValue] = []
+    private var ended: [JSONValue] = []
+    private var sequences: [JSONValue] = []
+    private var pendingOps: [PendingOp] = []
+    private var heldActions: [(id: UInt64, call: JSONValue, action: UserAction)] = []
+    private var nextComputerId: UInt64 = 1
+    private var nextSecretId: UInt64 = 1
+    private var nextPortId: UInt64 = 1
+    private var nextGrantId: UInt64 = 1
+    private var nextActionId: UInt64 = 1
+    private var nextHostPort: UInt16 = 49152
+    private var autoFinishStorage = false
+    private var holdActionsStorage = false
+    private var clientCallsStorage = 0
+    private var crossHistoryCallsStorage = 0
+
+    var autoFinish: Bool {
+        get { lock.withLock { autoFinishStorage } }
+        set { lock.withLock { autoFinishStorage = newValue } }
+    }
+
+    var holdActions: Bool {
+        get { lock.withLock { holdActionsStorage } }
+        set { lock.withLock { holdActionsStorage = newValue } }
+    }
+
+    var runningOpsCount: Int { lock.withLock { pendingOps.count + heldActions.count } }
+    var clientCalls: Int { lock.withLock { clientCallsStorage } }
+    var crossHistoryCalls: Int { lock.withLock { crossHistoryCallsStorage } }
+    var history: String { lock.withLock { PresenterTestWire.historyHex(generation) } }
+
+    init(backend: TestPresenterBackend, hostIndex: UInt32 = 0) {
+        self.backend = backend
+        self.hostIndex = hostIndex
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("RavineClientTests/Fixtures/extensions_list.json")
+        if let data = try? Data(contentsOf: url),
+           let list = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rows = list["extensions"] as? [[String: Any]]
+        {
+            shippedExtensions = rows.filter { $0["origin"] as? String == "shipped" }.map { $0.filter { $0.key != "installations" } }
         }
-        engine.autoFinish = false
+        lock.withLock { stageLocked(notify: false) }
+        backend.setActHandler { [weak self] recorded, _ throws(RavineError) in
+            guard let self else { throw .failed(.handleClosed, message: "closed") }
+            return try self.handle(recorded)
+        }
     }
 
-    fileprivate func addSecret(_ name: String, _ hosts: [String] = ["api.github.com"]) async throws -> UInt64 {
-        try await done(.addSecret(name: name, allowedHosts: hosts, value: SecretBytes(copying: [1])))
-        return try #require(store.projection?.secrets.first { $0.name == name }?.id)
+    func shippedDigest(_ id: String) -> String? {
+        lock.withLock { shippedExtensions.first { $0["id"] as? String == id }?["digest"] as? String }
     }
+
+    @discardableResult
+    func addComputer(_ name: String, mode: NetworkMode = .limited, state: ComputerState = .stopped) -> UInt64 {
+        lock.withLock {
+            let id = nextComputerId
+            nextComputerId += 1
+            computers.append(Comp(id: id, name: name, state: state, mode: mode))
+            seq += 1
+            stageLocked(notify: true)
+            return id
+        }
+    }
+
+    @discardableResult
+    func addSecret(_ name: String, hosts: [String] = ["api.github.com"]) -> UInt64 {
+        lock.withLock {
+            let id = nextSecretId
+            nextSecretId += 1
+            secrets.append(Secret(id: id, name: name, hosts: hosts))
+            seq += 1
+            stageLocked(notify: true)
+            return id
+        }
+    }
+
+    func setListeners(_ c: UInt64, _ list: [(UInt16, Bool)]) {
+        lock.withLock {
+            listeners.removeAll { $0.computer == c }
+            for (port, loopback) in list { listeners.append((c, port, loopback)) }
+            seq += 1
+            stageLocked(notify: true)
+        }
+    }
+
+    func addExternalOperation(computer: UInt64, kind: OperationKind) -> UInt64 {
+        lock.withLock {
+            let id = nextActionId
+            nextActionId += 1
+            operations.append((id, computer, kind))
+            if kind == .revokeHost, let idx = computers.firstIndex(where: { $0.id == computer }) {
+                computers[idx].hosts.removeAll()
+            } else if kind == .setMode, let idx = computers.firstIndex(where: { $0.id == computer }) {
+                computers[idx].mode = .closed
+            }
+            seq += 1
+            stageLocked(notify: true)
+            return id
+        }
+    }
+
+    func addRule(computer: UInt64, _ rule: Rule) {
+        lock.withLock {
+            rules.append((computer, rule))
+            seq += 1
+            stageLocked(notify: true)
+        }
+    }
+
+    func stageUnderWay(_ entries: [JSONValue]) {
+        lock.withLock {
+            underWay = entries
+            stageLocked(notify: true)
+        }
+    }
+
+    func runImmediate(_ actions: UserAction...) {
+        lock.withLock {
+            let prev = autoFinishStorage
+            autoFinishStorage = true
+            defer { autoFinishStorage = prev }
+            for action in actions {
+                let id = nextActionId
+                nextActionId += 1
+                _ = applyActionLocked(action, id: id, call: action.engineCall, recordEnd: false)
+            }
+            stageLocked(notify: true)
+        }
+    }
+
+    func releaseActions() {
+        lock.withLock {
+            let held = heldActions
+            heldActions.removeAll()
+            for item in held {
+                underWay.removeAll { $0["id"]?.uint64Value == item.id }
+                _ = applyActionLocked(item.action, id: item.id, call: item.call, recordEnd: true)
+            }
+            stageLocked(notify: true)
+        }
+    }
+
+    func finishAll() {
+        lock.withLock {
+            let pending = pendingOps
+            pendingOps.removeAll()
+            operations.removeAll()
+            underWay.removeAll()
+            for op in pending {
+                op.apply(self)
+                ended.append(.members([
+                    "id": .uint(op.id), "call": op.call, "phase": .string("accepted"),
+                    "end": .string("done"), "is_past": .bool(false),
+                ]))
+            }
+            seq += 1
+            stageLocked(notify: true)
+        }
+    }
+
+    func rebuild() {
+        lock.withLock {
+            generation += 1
+            seq = 1
+            underWay.removeAll()
+            ended.removeAll()
+            sequences.removeAll()
+            pendingOps.removeAll()
+            heldActions.removeAll()
+            operations.removeAll()
+            stageLocked(notify: true)
+        }
+    }
+
+    private func handle(_ recorded: TestPresenterBackend.RecordedAction) throws(RavineError) -> PresenterActed {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = PresenterTestWire.historyHex(generation)
+        if let seen = recorded.history, seen != current {
+            crossHistoryCallsStorage += 1
+            throw .failed(.historyChanged, message: "history_changed")
+        }
+        clientCallsStorage += 1
+        let id = nextActionId
+        nextActionId += 1
+
+        switch recorded.kind {
+        case "call":
+            guard let call = recorded.data, let action = UserAction(engineCall: call) else { return .queued(id) }
+            if holdActionsStorage {
+                heldActions.append((id, call, action))
+                underWay.append(.members(["id": .uint(id), "call": call, "phase": .string("sending")]))
+                stageLocked(notify: true)
+                return .queued(id)
+            }
+            let result = applyActionLocked(action, id: id, call: call, recordEnd: true)
+            stageLocked(notify: true)
+            return result
+
+        case "sequence":
+            guard let steps = recorded.data?.items else { return .queued(id) }
+            for step in steps {
+                if let action = UserAction(engineCall: step) {
+                    _ = applyActionLocked(action, id: nextActionId, call: step, recordEnd: false)
+                    nextActionId += 1
+                }
+            }
+            sequences.append(.members([
+                "id": .uint(id), "steps": .uint(UInt64(steps.count)), "at": .uint(UInt64(steps.count)),
+                "action": .uint(0), "state": .string("done"),
+            ]))
+            stageLocked(notify: true)
+            return .queued(id)
+
+        case "attach":
+            guard let d = recorded.data,
+                  let secretId = d["secret"]?.uint64Value,
+                  let computerId = d["computer"]?.uint64Value,
+                  let envVar = d["env_var"]?.stringValue
+            else { return .queued(id) }
+            let allow = d["allows_hosts"]?.boolValue ?? false
+            let read = d["reads_hosts"]?.boolValue ?? false
+            if let secret = secrets.first(where: { $0.id == secretId }),
+               let idx = computers.firstIndex(where: { $0.id == computerId })
+            {
+                if allow {
+                    for h in secret.hosts where !computers[idx].hosts.contains(h) { computers[idx].hosts.append(h) }
+                }
+                if read {
+                    for h in secret.hosts where !computers[idx].readHosts.contains(h) { computers[idx].readHosts.append(h) }
+                }
+            }
+            attachments.append(Attachment(secret: secretId, computer: computerId, envVar: envVar))
+            sequences.append(.members([
+                "id": .uint(id), "steps": .uint(1), "at": .uint(1), "action": .uint(0), "state": .string("done"),
+            ]))
+            seq += 1
+            stageLocked(notify: true)
+            return .queued(id)
+
+        default:
+            return .queued(id)
+        }
+    }
+
+    private func applyActionLocked(_ action: UserAction, id: UInt64, call: JSONValue, recordEnd: Bool) -> PresenterActed {
+        func completeNow() -> PresenterActed {
+            if recordEnd {
+                ended.append(.members(["id": .uint(id), "call": call, "phase": .string("accepted"), "end": .string("done"), "is_past": .bool(false)]))
+            }
+            seq += 1
+            return .queued(id)
+        }
+        func queuePending(computer: UInt64?, kind: OperationKind, _ apply: @escaping @Sendable (DocksSim) -> Void) -> PresenterActed {
+            if autoFinishStorage {
+                apply(self)
+                return completeNow()
+            }
+            operations.append((id, computer, kind))
+            underWay.append(.members(["id": .uint(id), "call": call, "phase": .string("accepted"), "op": .uint(id)]))
+            pendingOps.append(PendingOp(id: id, call: call, apply: apply))
+            seq += 1
+            return .queued(id)
+        }
+
+        switch action {
+        case .start(let c):
+            if let i = computers.firstIndex(where: { $0.id == c }) { computers[i].state = .running }
+            return completeNow()
+
+        case .setNetworkMode(let c, let mode):
+            // Narrowings take effect in projection immediately; widenings apply when finished.
+            let current = computers.first(where: { $0.id == c })?.mode ?? .closed
+            let isNarrowing = (current == .open && mode != .open) || (current == .limited && mode == .closed)
+            if isNarrowing, let i = computers.firstIndex(where: { $0.id == c }) { computers[i].mode = mode }
+            return queuePending(computer: c, kind: .setMode) { sim in
+                if let i = sim.computers.firstIndex(where: { $0.id == c }) { sim.computers[i].mode = mode }
+            }
+
+        case .setAskUnlisted(let c, let on):
+            return queuePending(computer: c, kind: .setMode) { sim in
+                if let i = sim.computers.firstIndex(where: { $0.id == c }) { sim.computers[i].askUnlisted = on }
+            }
+
+        case .allowHost(let c, let host):
+            return queuePending(computer: c, kind: .allowHost) { sim in
+                if let i = sim.computers.firstIndex(where: { $0.id == c }), !sim.computers[i].hosts.contains(host) {
+                    sim.computers[i].hosts.append(host)
+                }
+            }
+
+        case .revokeHost(let c, let host):
+            if let i = computers.firstIndex(where: { $0.id == c }) { computers[i].hosts.removeAll { $0 == host } }
+            return queuePending(computer: c, kind: .revokeHost) { _ in }
+
+        case .readHost(let c, let host):
+            return queuePending(computer: c, kind: .readHost) { sim in
+                if let i = sim.computers.firstIndex(where: { $0.id == c }), !sim.computers[i].readHosts.contains(host) {
+                    sim.computers[i].readHosts.append(host)
+                }
+            }
+
+        case .unreadHost(let c, let host):
+            if let i = computers.firstIndex(where: { $0.id == c }) { computers[i].readHosts.removeAll { $0 == host } }
+            return queuePending(computer: c, kind: .unreadHost) { _ in }
+
+        case .grantService(let c, let port, let name):
+            let grantId = nextGrantId
+            nextGrantId += 1
+            return queuePending(computer: c, kind: .grantService) { sim in
+                if let i = sim.computers.firstIndex(where: { $0.id == c }) {
+                    sim.computers[i].services.append(ServiceGrant(port: port, name: name, grant: grantId))
+                }
+            }
+
+        case .revokeService(let c, let port):
+            if let i = computers.firstIndex(where: { $0.id == c }) {
+                computers[i].services.removeAll { $0.port == port }
+            }
+            return queuePending(computer: c, kind: .revokeService) { _ in }
+
+        case .addServiceRule(let c, let rule):
+            rules.append((c, rule))
+            return completeNow()
+
+        case .removeServiceRule(let c, let rid):
+            rules.removeAll { $0.computer == c && $0.rule.id == rid }
+            return completeNow()
+
+        case .openPort(let c, let guestPort, let kind):
+            let pid = nextPortId
+            nextPortId += 1
+            let hp = nextHostPort
+            nextHostPort &+= 1
+            if autoFinishStorage {
+                ports.append(Port(id: pid, computer: c, guestPort: guestPort, hostPort: hp, kind: kind, state: .open, grantedBy: .you))
+                return completeNow()
+            }
+            ports.append(Port(id: pid, computer: c, guestPort: guestPort, hostPort: hp, kind: kind, state: .opening, grantedBy: .you))
+            return queuePending(computer: c, kind: .openPort) { sim in
+                if let i = sim.ports.firstIndex(where: { $0.id == pid }) { sim.ports[i].state = .open }
+            }
+
+        case .closePort(let pid):
+            return queuePending(computer: nil, kind: .closePort) { sim in
+                sim.ports.removeAll { $0.id == pid }
+            }
+
+        case .grantPorts(let c, let first, let last):
+            portGrants.append((c, first, last))
+            return completeNow()
+
+        case .revokePorts(let c, let first, let last):
+            portGrants.removeAll { $0.computer == c && $0.first == first && $0.last == last }
+            return completeNow()
+
+        case .addSecret(let name, let hosts, _):
+            let sid = nextSecretId
+            nextSecretId += 1
+            secrets.append(Secret(id: sid, name: name, hosts: hosts))
+            return completeNow()
+
+        case .deleteSecret(let sid):
+            return queuePending(computer: nil, kind: .deleteSecret) { sim in
+                sim.secrets.removeAll { $0.id == sid }
+                sim.attachments.removeAll { $0.secret == sid }
+            }
+
+        case .attachSecret(let sid, let c, let envVar):
+            attachments.append(Attachment(secret: sid, computer: c, envVar: envVar))
+            return completeNow()
+
+        case .detachSecret(let sid, let c):
+            attachments.removeAll { $0.secret == sid && $0.computer == c }
+            return queuePending(computer: c, kind: .detachSecret) { _ in }
+
+        case .installExtension(let c, let extId, let digest):
+            extensions.append((c, extId, digest, true))
+            return completeNow()
+
+        default:
+            return completeNow()
+        }
+    }
+
+    private func stageLocked(notify: Bool) {
+        let proj = PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(generation),
+            seq: seq,
+            computers: computers.map {
+                PresenterTestWire.computerRow(
+                    id: $0.id, name: $0.name, state: $0.state, networkMode: $0.mode,
+                    hosts: $0.hosts, readHosts: $0.readHosts, askUnlisted: $0.askUnlisted, services: $0.services)
+            },
+            secrets: secrets.map { PresenterTestWire.secretRow(id: $0.id, name: $0.name, hosts: $0.hosts) },
+            attachments: attachments.map { PresenterTestWire.attachmentRow(secret: $0.secret, computer: $0.computer, envVar: $0.envVar) },
+            ports: ports.map {
+                PresenterTestWire.portRow(
+                    id: $0.id, computer: $0.computer, guestPort: $0.guestPort, hostPort: $0.hostPort,
+                    kind: $0.kind, state: $0.state, grantedBy: $0.grantedBy)
+            },
+            listeners: listeners.map {
+                .members(["computer": .uint($0.computer), "port": .uint(UInt64($0.port)), "loopback_only": .bool($0.loopbackOnly), "passed": .bool(false)])
+            },
+            portGrants: portGrants.map {
+                .members(["computer": .uint($0.computer), "first": .uint(UInt64($0.first)), "last": .uint(UInt64($0.last))])
+            },
+            operations: operations.map { PresenterTestWire.operationRow(id: $0.id, computer: $0.computer, kind: $0.kind) },
+            rules: rules.map { PresenterTestWire.ruleRow(computer: $0.computer, rule: $0.rule) },
+            extensions: extensions.map {
+                .members(["computer": .uint($0.computer), "id": .string($0.id), "digest": .string($0.digest), "enabled": .bool($0.enabled)])
+            })
+        backend.stageProjection(proj, host: hostIndex, notify: notify)
+        backend.stageActions(.members([
+            "v": .int(10), "under_way": .array(underWay), "ended": .array(ended),
+            "sequences": .array(sequences), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]), host: hostIndex, notify: notify)
+        backend.stageSecrets(secrets.map { s in
+            PresenterTestWire.secretSummary(
+                id: s.id, name: s.name, allowedHosts: s.hosts,
+                attachedComputers: attachments.filter { $0.secret == s.id }.map(\.computer))
+        }, host: hostIndex, notify: notify)
+        let extListRows: [[String: Any]] = shippedExtensions.map { entry in
+            var copy = entry
+            let id = entry["id"] as? String ?? ""
+            copy["installations"] = extensions.filter { $0.id == id }.map {
+                ["computer": $0.computer, "digest": $0.digest, "enabled": $0.enabled] as [String: Any]
+            }
+            return copy
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: ["store": ["loaded": true, "refused": NSNull()], "extensions": extListRows]),
+           let val = try? JSONDecoder().decode(JSONValue.self, from: data)
+        {
+            backend.stageExtensions(val, host: hostIndex, notify: notify)
+        }
+    }
+}
+
+@MainActor private struct DockFixture {
+    let h: PresenterHarness
+    let sim: DocksSim
+
+    init(hosts: [HostID] = [.local], hostIndex: UInt32 = 0) throws {
+        h = try PresenterHarness(hosts: hosts)
+        sim = DocksSim(backend: h.backend, hostIndex: hostIndex)
+        h.sync()
+    }
+
+    func boundary(_ computer: UInt64, shell: ShellState = ShellState(), host: HostID = .local, height: CGFloat = 1_600) -> Stage<BoundaryDock> {
+        Stage(BoundaryDock(bridge: h.bridge, window: h.window(for: host), shell: shell, computer: computer, host: host), height: height)
+    }
+
+    func secrets(
+        shell: ShellState = ShellState(), host: DockHost = .overview, returns: Bool = false, root: Bool = false
+    ) -> Stage<SecretsDock> {
+        Stage(SecretsDock(bridge: h.bridge, window: h.window, shell: shell, host: host, returnsToBoundary: returns, isReadableByRoot: { root }))
+    }
+
+    func sync() { h.sync() }
+    func close() async { await h.close() }
 }
 
 @Suite(.serialized) @MainActor struct AppKitDocksTests {
@@ -143,7 +636,7 @@ extension Harness {
         var calls = 0
         for file in try FileManager.default.contentsOfDirectory(at: Self.docks, includingPropertiesForKeys: nil) {
             let source = try String(contentsOf: file, encoding: .utf8)
-            for call in ["store.submit(", "store.submitInOrder(", "store.submitAttach(", "previews.ask("] {
+            for call in ["bridge.send(", "bridge.sendAttach(", "previews.ask("] {
                 for piece in source.components(separatedBy: call).dropFirst() {
                     calls += 1
                     var depth = 1
@@ -161,19 +654,19 @@ extension Harness {
     // MARK: The boundary dock
 
     @Test func theBoundaryDockHasEveryIdentifier() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        try await h.done(
-            .start(computer: c), .allowHost(computer: c, host: "api.example.com"), .grantService(computer: c, port: 1234, name: "lm-studio"))
-        try h.engine.locked { try h.engine.reportListeners(c, [(3000, false), (5173, true)] + (6001...6007).map { ($0, false) }) }
-        try await h.converge("listeners")
-        try await h.done(.openPort(computer: c, guestPort: 3000, kind: .forward), .openPort(computer: c, guestPort: 0, kind: .preview))
-        await h.store.loadExtensions()
-        let digest = try #require(h.engine.extensionStore.digest("local-model"))
-        try await h.done(.installExtension(computer: c, id: "local-model", shownDigest: digest))
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited, state: .running)
+        f.sim.runImmediate(
+            .allowHost(computer: c, host: "api.example.com"),
+            .grantService(computer: c, port: 1234, name: "lm-studio"),
+            .openPort(computer: c, guestPort: 3000, kind: .forward),
+            .openPort(computer: c, guestPort: 0, kind: .preview))
+        f.sim.setListeners(c, [(3000, false), (5173, true)] + (6001...6007).map { ($0, false) })
+        let digest = try #require(f.sim.shippedDigest("local-model"))
+        f.sim.runImmediate(.installExtension(computer: c, id: "local-model", shownDigest: digest))
+        f.sync()
 
-        let s = boundary(h, c)
+        let s = f.boundary(c)
         defer { s.close() }
         try await s.shows("the preset's step") { s.view("service.preset.11434") != nil }
         try s.press("service.1234")
@@ -191,7 +684,6 @@ extension Harness {
         try s.press("3 more")
         #expect(s.view("ravine.dock.boundary.listener.6007") != nil && s.button(DesignCopy.Ports.fewer) != nil)
 
-        // The parts that show once something is asked for.
         try s.press("service.1234.all")
         for id in ["service.1234.warning", "service.1234.all.confirm"] { #expect(s.view(id) != nil, "\(id)") }
         try s.press("service.preset.11434")
@@ -202,187 +694,263 @@ extension Harness {
         for id in ["ravine.dock.boundary.service.confirm", "ravine.dock.boundary.service.grant"] { #expect(s.view(id) != nil, "\(id)") }
         #expect(s.reads("Let dev-box reach port 8080 on this Mac (web)"))
         #expect(s.window.firstResponder === s.window, "the keyboard is not left in the form that closed")
-        #expect(h.engine.runningOps.isEmpty, "nothing is sent before it is confirmed")
-        await h.stop()
+        #expect(f.sim.runningOpsCount == 0, "nothing is sent before it is confirmed")
+        await f.close()
+    }
+
+    /// Polish #3a: always-denied hosts show "Remove always-deny" tooltip and gate on `.serviceRule`
+    /// busy key (not `.host`), removing the always-deny rule on press.
+    @Test func anAlwaysDeniedHostSaysRemoveAlwaysDenyAndGatesOnServiceRuleBusy() async throws {
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited, state: .running)
+        f.sim.runImmediate(.allowHost(computer: c, host: "ok.example"))
+        f.sim.addRule(computer: c, Rule(id: "deny-evil", action: .deny, host: "evil.example"))
+        f.sync()
+
+        let s = f.boundary(c)
+        defer { s.close() }
+        let evilLabel = CopyTemplate.fill(DesignCopy.Hosts.removeDeny, ["what": "evil.example"])
+        try await s.shows("both rows") { s.button(evilLabel) != nil && s.button("Revoke ok.example") != nil }
+        #expect(s.reads(DesignCopy.Hosts.alwaysDenied))
+
+        let evilRemove = try #require(s.button(evilLabel) as? OpticalButton)
+        let okRemove = try #require(s.button("Revoke ok.example") as? OpticalButton)
+        #expect(evilRemove.toolTip == "Remove always-deny")
+        #expect(okRemove.toolTip == "Revoke")
+        #expect(evilRemove.isEnabled && !evilRemove.isBusy)
+
+        // An unrelated `.host` action on `evil.example` does NOT block or busy removing the always-deny rule.
+        f.sim.stageUnderWay([.members([
+            "id": .uint(10), "call": UserAction.allowHost(computer: c, host: "evil.example").engineCall, "phase": .string("sending"),
+        ])])
+        f.sync()
+        s.draw()
+        #expect(evilRemove.isEnabled && !evilRemove.isBusy, "always-deny removal gates on .serviceRule, not .host")
+
+        // A `.serviceRule` action on `"deny-evil"` DOES mark the button busy.
+        f.sim.stageUnderWay([.members([
+            "id": .uint(11), "call": UserAction.removeServiceRule(computer: c, id: "deny-evil").engineCall, "phase": .string("sending"),
+        ])])
+        f.sync()
+        s.draw()
+        #expect(evilRemove.isBusy)
+
+        // Idle again: pressing removes the always-deny rule cleanly.
+        f.sim.stageUnderWay([])
+        f.sim.autoFinish = true
+        f.sync()
+        s.draw()
+        try s.press(evilLabel)
+        f.sync()
+        try await s.shows("deny rule removed") { s.button(evilLabel) == nil && !s.reads(DesignCopy.Hosts.alwaysDenied) }
+        await f.close()
+    }
+
+    /// Polish #3b: `BoundarySeen` caps displayed seen hosts at `BoundarySeen.shown` (10) with an
+    /// `"N more"` / `"Show fewer"` toggle so unbounded seen hosts never blow up the stack view.
+    @Test func seenHostsCapAtTenAndExpandWithShowFewer() async throws {
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited, state: .running)
+        let total = BoundarySeen.shown + 5
+        let seenHosts = (1...total).map { String(format: "h%02d.example", $0) }
+        f.h.backend.stageHostLists(PresenterTestWire.hostLists(seen: seenHosts), computer: c)
+        f.sync()
+
+        let s = f.boundary(c)
+        defer { s.close() }
+        #expect(BoundarySeen.shown == 10)
+        try await s.shows("capped seen hosts") { s.reads("h01.example") && s.button("5 more") != nil }
+        #expect(!s.reads("h15.example"), "hosts past the cap stay hidden until expanded")
+
+        try s.press("5 more")
+        try await s.shows("expanded seen hosts") { s.reads("h15.example") && s.button("Show fewer") != nil }
+
+        try s.press("Show fewer")
+        try await s.shows("collapsed again") { !s.reads("h15.example") && s.button("5 more") != nil }
+        await f.close()
     }
 
     @Test func theModeAskedIsAGhostUntilItIsInForce() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .closed)
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .closed)
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         let modes = try #require(s.all(OpticalSegments<NetworkMode>.self).first), knob = try #require(s.all(GhostKnob.self).first)
         #expect(modes.active == .closed && modes.pending == nil && knob.ghost.isHidden)
         #expect(s.view("boundary.askUnlisted") == nil, "only a limited computer asks")
 
         try s.press("open")
-        try await h.eventually("sent") { h.engine.runningOps.count == 1 }
+        f.sync()
         try await s.shows("the dashed knob") { modes.pending == .open }
         #expect(modes.active == .closed, "the knob stays where the engine says")
         #expect(!knob.ghost.isHidden && knob.ghost.style == .ghost && knob.ghost.frame.minX > knob.solid.frame.minX)
         #expect(modes.segments[2].accessibilityValueDescription() == DesignCopy.Progress.mode)
 
-        h.engine.finishAll()
-        try await h.converge("open")
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("the mode in force") { modes.active == .open && modes.pending == nil }
         #expect(knob.ghost.isHidden)
-        await h.stop()
+        await f.close()
     }
 
     @Test func everySwitchThatWasPressedIsAGhostUntilItIsDone() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        try await h.done(.allowHost(computer: c, host: "api.example.com"))
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        f.sim.runImmediate(.allowHost(computer: c, host: "api.example.com"))
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         let read = try #require(s.button("Read traffic for api.example.com") as? OpticalSwitch)
         let ask = try #require(s.view("boundary.askUnlisted") as? OpticalSwitch)
-        h.engine.locked { h.engine.holdActions = true }
+        f.sim.holdActions = true
         #expect(ask.accessibilityPerformPress())
+        f.sync()
         try await s.shows("asking under way") { ask.pending == true }
         #expect(!ask.isOn && !ask.accessibilityPerformPress(), "it takes no second press")
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
-        try await h.eventually("asked") { !h.engine.runningOps.isEmpty || h.store.actions.isEmpty }
-        h.engine.finishAll()
+        f.sim.holdActions = false
+        f.sim.releaseActions()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("asking") { ask.isOn && ask.pending == nil }
 
         #expect(read.accessibilityPerformPress())
+        f.sync()
         try await s.shows("reading under way") { read.pending == true }
         #expect(!read.isOn)
-        try await h.eventually("sent") { !h.engine.runningOps.isEmpty }
-        h.engine.finishAll()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("reading") { read.isOn && read.pending == nil }
-        await h.stop()
+        await f.close()
     }
 
     @Test func hostsBeingAllowedAndRevokedAreDashedRows() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         #expect(s.reads(DesignCopy.Hosts.emptyLimited))
         let field = try #require(s.all(OpticalField.self).first { $0.placeholder == "host.example.com" })
         field.input.setAccessibilityIdentifier("the host field")
         try s.type("api.example.com", in: "the host field")
         try s.press(DesignCopy.Hosts.allowHost)
-        try await h.eventually("sent") { h.engine.runningOps.count == 1 }
+        f.sync()
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.allow), api.example.com"] }
         #expect(field.text == "api.example.com", "the field keeps its text until the host is listed")
         #expect(!s.reads(DesignCopy.Hosts.emptyLimited))
-        h.engine.finishAll()
-        try await h.converge("allowed")
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("the row") { s.button("Revoke api.example.com") != nil && s.ghosts.isEmpty && field.text.isEmpty }
 
-        // A revoke leaves the engine's list at the call, and shows until the helper confirms it.
         try s.press("Revoke api.example.com")
+        f.sync()
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.revoke), api.example.com"] }
-        h.engine.finishAll()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("nothing") { s.ghosts.isEmpty && s.reads(DesignCopy.Hosts.emptyLimited) }
-        await h.stop()
+        await f.close()
     }
 
     /// A narrowing asked with the command, whose host the engine does not tell.
     @Test func aChangeAskedElsewhereIsAGhostToo() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .open)
-        try await h.done(.allowHost(computer: c, host: "a.example"))
-        let command = try h.engine.connect()
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .open)
+        f.sim.runImmediate(.allowHost(computer: c, host: "a.example"))
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
-        _ = try command.networkRevokeHost(computer: c, host: "a.example")
-        _ = try command.networkSetMode(computer: c, mode: .closed)
-        try await h.converge("called")
+        _ = f.sim.addExternalOperation(computer: c, kind: .revokeHost)
+        _ = f.sim.addExternalOperation(computer: c, kind: .setMode)
+        f.sync()
         let modes = try #require(s.all(OpticalSegments<NetworkMode>.self).first)
         try await s.shows("both") { s.ghosts == [DesignCopy.Progress.revoke] && modes.pending == .closed && modes.active == .closed }
-        h.engine.finishAll()
-        try await h.converge("done")
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("neither") { s.ghosts.isEmpty && modes.pending == nil }
-        command.close()
-        await h.stop()
+        await f.close()
     }
 
     @Test func aSignInHostIsReadOnlyOnceItsWarningIsConfirmed() async throws {
         let host = try #require(SubscriptionSignIn.hosts.first)
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        try await h.done(.allowHost(computer: c, host: host))
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        f.sim.runImmediate(.allowHost(computer: c, host: host))
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
-        let calls = h.engine.locked { h.engine.clientCalls }
+        let calls = f.sim.clientCalls
         for way in [DesignCopy.Presets.keepUnread, DesignCopy.Presets.readAnyway] {
             #expect(!s.reads(DesignCopy.Presets.signInWarning))
             try s.press("Read traffic for \(host)")
-            #expect(s.reads(DesignCopy.Presets.signInWarning) && h.engine.locked { h.engine.clientCalls } == calls)
+            #expect(s.reads(DesignCopy.Presets.signInWarning) && f.sim.clientCalls == calls)
             try s.press(way)
         }
-        try await h.eventually("sent") { h.engine.locked { h.engine.clientCalls } == calls + 1 }
-        await h.stop()
+        #expect(f.sim.clientCalls == calls + 1)
+        await f.close()
     }
 
     @Test func aPresetFillsAFormAndSendsNothingUntilItIsAdded() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        await h.store.loadExtensions()
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
-        let calls = h.engine.locked { h.engine.clientCalls }
+        let calls = f.sim.clientCalls
         try s.press(DesignCopy.Presets.pick)
         #expect(s.menu?.window === s.window, "the menu is drawn in the window")
         try s.press("preset.github")
         #expect(s.menu == nil && s.button(DesignCopy.Presets.addHosts) != nil)
-        #expect(h.engine.locked { h.engine.clientCalls } == calls)
-        let host = try #require(ExtensionPresets.hostOptions(h.store.extensionList.value).first { $0.id == "github" }?.hosts.first)
-        h.engine.autoFinish = true
+        #expect(f.sim.clientCalls == calls)
+        let extList = try f.h.bridge.kept(.extensions).value
+        let host = try #require(ExtensionPresets.hostOptions(extList).first { $0.id == "github" }?.hosts.first)
+        f.sim.autoFinish = true
         try s.press(DesignCopy.Presets.addHosts)
+        f.sync()
         try await s.shows("its hosts") { s.button("Revoke \(host)") != nil && s.button(DesignCopy.Presets.addHosts) == nil }
-        await h.stop()
+        await f.close()
     }
 
     @Test func aServiceIsRevokedFromAMenuDrawnInTheWindow() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .closed)
-        try await h.done(.grantService(computer: c, port: 11434, name: "ollama"))
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .closed)
+        f.sim.runImmediate(.grantService(computer: c, port: 11434, name: "ollama"))
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         try s.press("service.11434.menu")
         let menu = try #require(s.menu)
         #expect(menu.window === s.window && s.window.firstResponder === menu)
         #expect(menu.items.map(\.title) == [DesignCopy.Hosts.serviceRevoke])
         #expect(s.views.allSatisfy { $0.menu == nil && !($0 is NSPopUpButton) })
-        #expect(h.engine.runningOps.isEmpty)
+        #expect(f.sim.runningOpsCount == 0)
         menu.close()
-        // The service goes while a rule of it is typed.
+
         try s.press("service.11434")
         let method = try #require(s.all(OpticalField.self).first { $0.placeholder.hasSuffix("GET") })
         method.focus()
         #expect(method.isEditing)
         try s.press("service.11434.menu")
         try s.press("service.11434.revoke")
+        f.sync()
         #expect(s.menu == nil)
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.revokeService), 127.0.0.1:11434"] }
         #expect(s.view("service.11434") == nil)
         let holder = s.window.firstResponder as? NSView
         #expect(holder == nil || holder?.window === s.window, "the keyboard is not left in the form that went")
-        h.engine.finishAll()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("nothing") { s.ghosts.isEmpty }
-        await h.stop()
+        await f.close()
     }
 
     @Test func aServiceTakesRulesAndAllCallsOnlyOnceConfirmed() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .closed)
-        try await h.done(.grantService(computer: c, port: 11434, name: "ollama"))
-        h.engine.autoFinish = true
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .closed)
+        f.sim.runImmediate(.grantService(computer: c, port: 11434, name: "ollama"))
+        f.sim.autoFinish = true
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         try s.press("service.11434")
         #expect(s.reads(DesignCopy.Hosts.serviceNoRules))
@@ -396,39 +964,39 @@ extension Harness {
         #expect(s.menu?.items.map(\.id) == ["rule.allow", "rule.hold", "rule.deny"])
         try s.press("rule.hold")
         try s.press("service.11434.addRule")
+        f.sync()
         try await s.shows("the rule") { s.button("Remove rule GET") != nil && s.reads("HOLD") && method.text.isEmpty }
 
         try s.press("service.11434.all")
-        #expect(h.store.projection?.rules.count == 1, "nothing is sent before it is confirmed")
+        #expect(f.h.bridge.projection?.rules.count == 1, "nothing is sent before it is confirmed")
         try s.press("service.11434.all.confirm")
+        f.sync()
         let all = try #require(s.view("service.11434.all") as? DockChoice)
         let only = try #require(s.view("service.11434.rules") as? DockChoice)
-        // The rule is in the engine's state before the answer to it comes, and until then the choice is busy.
         try await s.shows("all calls") { all.isOn && s.view("service.11434.addRule") == nil && only.takesPresses }
         try s.press("service.11434.rules")
+        f.sync()
         try await s.shows("only its rules") { !all.isOn && s.view("service.11434.addRule") != nil }
-        #expect(h.store.projection?.rules.count == 1)
-        await h.stop()
+        #expect(f.h.bridge.projection?.rules.count == 1)
+        await f.close()
     }
 
     @Test func portsOpenAndCloseAsGhosts() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .open)
-        try await h.done(.start(computer: c))
-        try h.engine.locked { try h.engine.reportListeners(c, [(3000, false)]) }
-        try await h.converge("listening")
-        let s = boundary(h, c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .open, state: .running)
+        f.sim.setListeners(c, [(3000, false)])
+        f.sync()
+        let s = f.boundary(c)
         defer { s.close() }
         let line = try #require(s.view("ravine.dock.boundary.listener.3000"))
         #expect(s.button(DesignCopy.Ports.open, in: line)?.accessibilityPerformPress() == true)
-        try await h.eventually("sent") { !h.engine.runningOps.isEmpty }
+        f.sync()
         try await s.shows("it opening") {
             s.ghosts == ["\(DesignCopy.Progress.openPort), 3000"]
                 || s.view("ravine.dock.boundary.port.3000") != nil && s.reads(DesignCopy.Progress.openPort)
         }
-        h.engine.finishAll()
-        try await h.converge("open")
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("the address") { s.reads("3000.c\(c).localhost") && s.button("Close port 3000")?.takesPresses == true }
 
         try s.type("80", in: "ravine.dock.boundary.ports.grantField")
@@ -436,57 +1004,53 @@ extension Harness {
         #expect(s.reads(DesignCopy.Ports.refused))
         try s.type("5170-5180", in: "ravine.dock.boundary.ports.grantField")
         #expect(!s.reads(DesignCopy.Ports.refused))
-        // The engine has a pre-grant as soon as it answers, so its answer is held back.
-        h.engine.locked { h.engine.holdActions = true }
+        f.sim.holdActions = true
         try s.press(DesignCopy.Ports.preGrant)
+        f.sync()
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.grantPorts), 5170–5180"] }
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
+        f.sim.holdActions = false
+        f.sim.releaseActions()
+        f.sync()
         try await s.shows("the pre-grant") { s.button("Remove pre-grant 5170–5180") != nil && s.ghosts.isEmpty }
-        await h.stop()
+        await f.close()
     }
 
     /// A port of a server's computer is open on that server: it offers nothing of this Mac.
     @Test func aPortOfAServerOffersNothingOfThisMac() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .open)
-        try await h.done(.start(computer: c))
-        try h.engine.locked { try h.engine.reportListeners(c, [(3000, false)]) }
-        try await h.converge("listening")
-        try await h.done(.openPort(computer: c, guestPort: 3000, kind: .forward))
-        h.store.host = .remote("studio")
-        let s = boundary(h, c)
+        let studio = HostID.remote("studio")
+        let f = try DockFixture(hosts: [.local, studio], hostIndex: 1)
+        let c = f.sim.addComputer("dev-box", mode: .open, state: .running)
+        f.sim.setListeners(c, [(3000, false)])
+        f.sim.runImmediate(.openPort(computer: c, guestPort: 3000, kind: .forward))
+        try f.h.window(for: studio).syncView(to: f.h.bridge, host: studio)
+        f.sync()
+        let s = f.boundary(c, host: studio)
         defer { s.close() }
         #expect(s.reads("Open on studio") && s.button("Close port 3000") != nil)
         for offer in [DesignCopy.Ports.copy, DesignCopy.Ports.browser, DesignCopy.Ports.preview] { #expect(s.button("\(offer) 3000") == nil) }
         #expect(s.reads("Services on studio") || s.reads("SERVICES ON STUDIO"))
-        await h.stop()
+        await f.close()
     }
 
     @Test func theHostPickedInTheNetworkLensIsLitAndScrolledTo() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        h.engine.autoFinish = true
-        for index in 10..<50 { await h.store.submitAnswered(.allowHost(computer: c, host: "h\(index).example")) }
-        try await h.converge("allowed")
-        let shell = ShellState(), s = Stage(BoundaryDock(store: h.store, shell: shell, computer: c), height: 400)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        for index in 10..<50 { f.sim.runImmediate(.allowHost(computer: c, host: "h\(index).example")) }
+        f.sync()
+        let shell = ShellState(), s = f.boundary(c, shell: shell, height: 400)
         defer { s.close() }
         let last = try #require(s.button("Revoke h49.example"))
-        /// `visibleRect` is not cut to the view itself.
         func isSeen() -> Bool { last.visibleRect.intersects(last.bounds) }
         #expect(!isSeen())
         shell.openBoundary(for: c, highlightingHost: "h49.example:443")
         try await s.shows("the row") { isSeen() }
         #expect(s.all(DockRow.self).filter(\.isLit).count == 1)
 
-        // What macOS does when a mouse is plugged in, or scroll bars are always shown.
         let scroll = try #require(s.all(OpticalScroll.self).first)
         scroll.scrollerStyle = .legacy
         s.draw()
         #expect(scroll.contentView.frame.width == DesignTokens.Layout.dockWidth && s.view.frame.width == DesignTokens.Layout.dockWidth)
-        await h.stop()
+        await f.close()
     }
 
     // MARK: Pinned history
@@ -494,22 +1058,22 @@ extension Harness {
     /// A rebuilt engine numbers its computers and secrets from 1 again. What a dock drew before is never
     /// carried out on what has the same number after.
     @Test func whatWasDrawnBeforeARebuildSendsNothingAfterIt() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        _ = try await h.setUpComputer("other", mode: .limited)
-        let github = try await h.addSecret("github"), _ = try await h.addSecret("stripe", ["api.stripe.com"])
-        try await h.done(
-            .allowHost(computer: c, host: "api.example.com"), .attachSecret(secret: github, computer: c, envVar: "GITHUB_TOKEN"),
-            .grantService(computer: c, port: 11434, name: "ollama"), .grantPorts(computer: c, first: 5170, last: 5180))
-        h.engine.locked { h.engine.hostsDenied = ["evil.example"] }
-        await h.store.loadHosts(computer: c)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        _ = f.sim.addComputer("other", mode: .limited)
+        let github = f.sim.addSecret("github"), _ = f.sim.addSecret("stripe", hosts: ["api.stripe.com"])
+        f.sim.runImmediate(
+            .allowHost(computer: c, host: "api.example.com"),
+            .attachSecret(secret: github, computer: c, envVar: "GITHUB_TOKEN"),
+            .grantService(computer: c, port: 11434, name: "ollama"),
+            .grantPorts(computer: c, first: 5170, last: 5180))
+        f.h.backend.stageHostLists(PresenterTestWire.hostLists(denied: ["evil.example"]), computer: c)
+        f.sync()
 
-        let s = boundary(h, c), t = secrets(h)
+        let s = f.boundary(c), t = f.secrets()
         defer { s.close(); t.close() }
         try await s.shows("the refused host") { s.button("Allow") != nil }
         try s.press("service.11434")
-        // One of each kind of thing the docks send, as it was drawn.
         var presses: [String: @MainActor () -> Void] = [:]
         func keep(_ name: String, _ control: Pressable?) throws {
             presses[name] = try #require(control, "\(name)").onPress
@@ -535,24 +1099,23 @@ extension Harness {
         try s.type("STRIPE_KEY", in: "field.ENV_VAR")
         try keep("attach", s.button("Attach"))
 
-        h.engine.rebuild()
-        try await h.converge("another history")
-        let calls = h.engine.locked { h.engine.clientCalls }
+        f.sim.rebuild()
+        f.sync()
+        let calls = f.sim.clientCalls
         for (name, press) in presses {
             press()
-            #expect(h.store.actions.isEmpty, "\(name) was sent")
+            #expect(f.h.bridge.actions.isEmpty, "\(name) was sent")
         }
-        #expect(h.engine.locked { h.engine.clientCalls } == calls, "a call of the history before reached the engine")
-        #expect(presses.count == 11 && h.engine.crossHistoryCalls == 0)
+        #expect(f.sim.clientCalls == calls, "a call of the history before reached the engine")
+        #expect(presses.count == 11 && f.sim.crossHistoryCalls == 0)
 
         // Drawn again, the same button is of the history shown.
         s.draw()
         try s.press("Revoke api.example.com")
-        try await h.eventually("sent") { h.engine.locked { h.engine.clientCalls } == calls + 1 }
-        await h.stop()
+        #expect(f.sim.clientCalls == calls + 1)
+        await f.close()
     }
 
-    /// Gives the field of `placeholder` an identifier, for it has none of its own.
     private func field<V: NSView>(_ stage: Stage<V>, _ placeholder: String) throws -> String {
         let field = try #require(stage.all(OpticalField.self).first { $0.placeholder == placeholder }, "\(placeholder)")
         field.input.setAccessibilityIdentifier("field.\(placeholder)")
@@ -562,9 +1125,8 @@ extension Harness {
     // MARK: The secrets dock
 
     @Test func theSecretsDockHasEveryIdentifier() async throws {
-        let h = Harness()
-        try await h.start()
-        let s = secrets(h, root: true)
+        let f = try DockFixture()
+        let s = f.secrets(root: true)
         defer { s.close() }
         let form = ["nameField", "valueField", "hostsField", "cancelAdd", "submitAdd"].map { "ravine.panel.secrets.\($0)" }
         for id in ["ravine.dock.secrets", "ravine.dock.secrets.rootDisclosure", "ravine.panel.secrets.add", "ravine.panel.secrets.close"] {
@@ -580,16 +1142,15 @@ extension Harness {
         try s.press("ravine.panel.secrets.cancelAdd")
         #expect(form.allSatisfy { s.view($0) == nil } && s.window.firstResponder === s.window)
 
-        let own = secrets(h)
+        let own = f.secrets()
         defer { own.close() }
         #expect(own.view("ravine.dock.secrets.rootDisclosure") == nil, "root of this Mac is its owner")
-        await h.stop()
+        await f.close()
     }
 
     @Test func aSecretBeingAddedIsAGhostAndItsFormClosesOnceItIsThere() async throws {
-        let h = Harness()
-        try await h.start()
-        let s = secrets(h)
+        let f = try DockFixture()
+        let s = f.secrets()
         defer { s.close() }
         try s.press("ravine.panel.secrets.add")
         let submit = try #require(s.view("ravine.panel.secrets.submitAdd") as? OpticalButton)
@@ -602,25 +1163,26 @@ extension Harness {
         try s.type("example-value", in: "ravine.panel.secrets.valueField")
         #expect(submit.takesPresses)
 
-        h.engine.locked { h.engine.holdActions = true }
+        f.sim.holdActions = true
         try s.press("ravine.panel.secrets.submitAdd")
+        f.sync()
         #expect(value.isEmpty && value.stringValue.isEmpty, "the value leaves its field as it is sent")
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.addSecret), github"] && submit.isBusy }
-        #expect(h.store.projection?.secrets.isEmpty == true && !s.reads("No secrets yet."))
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
+        #expect(f.h.bridge.projection?.secrets.isEmpty == true && !s.reads("No secrets yet."))
+        f.sim.holdActions = false
+        f.sim.releaseActions()
+        f.sync()
         try await s.shows("the secret") {
             s.button("Delete github") != nil && s.ghosts.isEmpty && s.view("ravine.panel.secrets.nameField") == nil
         }
-        #expect(h.engine.secretValuesReceived == ["example-value"])
-        #expect(h.store.projection?.secrets.first?.hosts == ["api.github.com", "uploads.github.com"])
-        await h.stop()
+        #expect(f.h.backend.recordedActions.contains { $0.matchesSecret(Array("example-value".utf8)) })
+        #expect(f.h.bridge.projection?.secrets.first?.hosts == ["api.github.com", "uploads.github.com"])
+        await f.close()
     }
 
     @Test func aFormOfTheHistoryBeforeSendsNothingAndIsWiped() async throws {
-        let h = Harness()
-        try await h.start()
-        let s = secrets(h)
+        let f = try DockFixture()
+        let s = f.secrets()
         defer { s.close() }
         try s.press("ravine.panel.secrets.add")
         try s.type("github", in: "ravine.panel.secrets.nameField")
@@ -628,21 +1190,19 @@ extension Harness {
         try s.type("example-value", in: "ravine.panel.secrets.valueField")
         let submit = try #require((s.view("ravine.panel.secrets.submitAdd") as? Pressable)?.onPress)
         let value = try #require(s.view("ravine.panel.secrets.valueField") as? SecretField)
-        h.engine.rebuild()
-        try await h.converge("another history")
-        let calls = h.engine.locked { h.engine.clientCalls }
+        f.sim.rebuild()
+        f.sync()
+        let calls = f.sim.clientCalls
         submit()
-        #expect(h.engine.locked { h.engine.clientCalls } == calls && h.engine.secretValuesReceived.isEmpty)
+        #expect(f.sim.clientCalls == calls && f.h.backend.recordedActions.allSatisfy { $0.secretLength == nil })
         s.draw()
         #expect(s.view("ravine.panel.secrets.nameField") == nil && value.isEmpty, "the form of another history closes, wiped")
-        await h.stop()
+        await f.close()
     }
 
     @Test func aTemplateFillsTheNameAndTheHostsAndNoValue() async throws {
-        let h = Harness()
-        try await h.start()
-        await h.store.loadExtensions()
-        let s = secrets(h)
+        let f = try DockFixture()
+        let s = f.secrets()
         defer { s.close() }
         try s.press("ravine.panel.secrets.add")
         try s.press(DesignCopy.Presets.pick)
@@ -653,14 +1213,14 @@ extension Harness {
         #expect(s.all(DockPills.self).first?.hosts.isEmpty == false && s.reads("ANTHROPIC_API_KEY"))
         try s.type("mine", in: "ravine.panel.secrets.nameField")
         #expect(!s.reads("ANTHROPIC_API_KEY"), "a name edited away is no longer the template's")
-        await h.stop()
+        await f.close()
     }
 
     @Test func aDeleteIsConfirmedByCommandReturnAndIsAGhostUntilDone() async throws {
-        let h = Harness()
-        try await h.start()
-        _ = try await h.addSecret("github")
-        let shell = ShellState(), s = secrets(h, shell: shell)
+        let f = try DockFixture()
+        _ = f.sim.addSecret("github")
+        f.sync()
+        let shell = ShellState(), s = f.secrets(shell: shell)
         defer { s.close() }
         func commandReturn(repeats: Bool = false) throws -> Bool {
             s.window.performKeyEquivalent(with: try #require(NSEvent.keyEvent(
@@ -671,33 +1231,33 @@ extension Harness {
         try s.press("Delete github")
         #expect(s.reads("Delete secret github?"))
         #expect(try !commandReturn(repeats: true), "a key held down confirms nothing")
-        // Under a panel, a question or a menu the key is not the dock's.
         shell.open(.jumpTo)
         #expect(try !commandReturn())
         shell.close()
-        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: 1, history: h.store.projection?.history))
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: 1, history: f.sim.history))
         #expect(try !commandReturn())
         shell.cancelConfirmation()
         let menu = try #require(MenuSurface.open([.init(id: "one", title: "One")], from: s.view, label: "Menu"))
         _ = try commandReturn()
         menu.close()
-        #expect(h.store.actions.isEmpty, "a secret was deleted behind what lay over it")
+        #expect(f.h.bridge.actions.isEmpty, "a secret was deleted behind what lay over it")
         #expect(try commandReturn())
+        f.sync()
         try await s.shows("the dashed row") { s.ghosts == ["\(DesignCopy.Progress.deleteSecret), github"] }
-        h.engine.finishAll()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("nothing") { s.ghosts.isEmpty && s.reads("No secrets yet.") }
-        await h.stop()
+        await f.close()
     }
 
     @Test func escapeClosesTheFormThenTheDock() async throws {
-        let h = Harness()
-        try await h.start()
-        _ = try await h.addSecret("github")
+        let f = try DockFixture()
+        _ = f.sim.addSecret("github")
+        f.sync()
         let shell = ShellState()
         shell.openDock(.secrets(returnToBoundary: false), for: .overview)
-        let s = secrets(h, shell: shell)
+        let s = f.secrets(shell: shell)
         defer { s.close() }
-        // As Escape typed in each of its fields comes: the form closes, and the value typed is gone.
         for id in ["valueField", "nameField", "hostsField"] {
             try s.press("ravine.panel.secrets.add")
             try s.type("example-value", in: "ravine.panel.secrets.valueField")
@@ -710,22 +1270,22 @@ extension Harness {
             #expect(s.view("ravine.panel.secrets.valueField") == nil && value.isEmpty && shell.dock(for: .overview) != nil, "\(id)")
         }
         try s.press("Delete github")
-        shell.unwindEscape(in: h.store)
+        shell.unwindEscape(bridge: f.h.bridge, window: f.h.window)
         s.draw()
         #expect(!s.reads("Delete secret github?") && shell.dock(for: .overview) != nil)
-        shell.unwindEscape(in: h.store)
+        shell.unwindEscape(bridge: f.h.bridge, window: f.h.window)
         #expect(shell.dock(for: .overview) == nil)
         s.view.removeFromSuperview()
         #expect(shell.inlineDockEscape == nil, "a dock that left answers no key")
-        await h.stop()
+        await f.close()
     }
 
     @Test func aSecretIsAttachedWithWhatWasTickedAndDetached() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        _ = try await h.addSecret("github")
-        let shell = ShellState(), s = secrets(h, shell: shell, host: .computer(c), returns: true)
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        _ = f.sim.addSecret("github")
+        f.sync()
+        let shell = ShellState(), s = f.secrets(shell: shell, host: .computer(c), returns: true)
         defer { s.close() }
         #expect((s.button("Back to dev-box Boundary") as? OpticalButton)?.title == "dev-box")
         s.expectEveryTitleToShow()
@@ -739,31 +1299,33 @@ extension Harness {
         #expect(boxes.map(\.isOn) == [false, false], "nothing is ticked for the person")
         #expect(boxes[0].accessibilityPerformPress())
         s.draw()
-        h.engine.autoFinish = true
+        f.sim.autoFinish = true
         try s.press("Attach")
-        // The attachment is in the engine's state before the answer to it comes, and until then its line is busy.
+        f.sync()
         try await s.shows("the attachment") { s.button("Detach")?.takesPresses == true && s.reads("GITHUB_TOKEN") }
-        let row = try #require(h.store.projection?.computer(c))
+        let row = try #require(f.h.bridge.projection?.computer(c))
         #expect(row.hosts == ["api.github.com"] && row.readHosts.isEmpty, "only what was ticked is turned on")
 
-        h.engine.autoFinish = false
+        f.sim.autoFinish = false
         try s.press("Detach")
+        f.sync()
         try await s.shows("the dashed row") { s.ghosts.contains { $0.hasPrefix(DesignCopy.Progress.detach) } }
-        h.engine.finishAll()
+        f.sim.finishAll()
+        f.sync()
         try await s.shows("nothing") { s.button("Detach") == nil && s.ghosts.isEmpty }
-        await h.stop()
+        await f.close()
     }
 
     @Test func aDockThatClosedIsLetGo() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("dev-box", mode: .limited)
-        _ = try await h.addSecret("github")
-        try await h.done(.allowHost(computer: c, host: "api.example.com"), .grantService(computer: c, port: 11434, name: "ollama"))
+        let f = try DockFixture()
+        let c = f.sim.addComputer("dev-box", mode: .limited)
+        _ = f.sim.addSecret("github")
+        f.sim.runImmediate(.allowHost(computer: c, host: "api.example.com"), .grantService(computer: c, port: 11434, name: "ollama"))
+        f.sync()
         final class Gone { weak var dock: NSView? }
         let gone = [Gone(), Gone()]
         func open() throws {
-            let s = boundary(h, c), t = secrets(h)
+            let s = f.boundary(c), t = f.secrets()
             (gone[0].dock, gone[1].dock) = (s.view, t.view)
             try s.press("service.11434")
             try s.press("service.11434.all")
@@ -776,7 +1338,7 @@ extension Harness {
         }
         try open()
         try await waitUntil("both are let go", timeout: .seconds(3)) { gone.allSatisfy { $0.dock == nil } }
-        await h.stop()
+        await f.close()
     }
 
     // MARK: Settings
@@ -804,7 +1366,6 @@ extension Harness {
         }
         #expect(control("ravine.settings.appearance.dark")?.accessibilityPerformPress() == true)
         #expect(applied == [.dark] && defaults.string(forKey: AppearanceChoice.storageKey) == "dark")
-        // Changed elsewhere, as the menu bar does.
         defaults.set("light", forKey: AppearanceChoice.storageKey)
         try await waitUntil("light", timeout: .seconds(3)) {
             window.layoutIfNeeded()
@@ -817,6 +1378,27 @@ extension Harness {
         try await waitUntil("the content is let go", timeout: .seconds(3)) { content == nil }
         #expect(controller.fill() === window && control("ravine.settings.quitBehavior.ask") != nil)
         window.close()
+    }
+
+    /// Polish #8: `SettingsWindow` wires a closed `KeyViewLoop` across its controls so Tab navigation
+    /// cycles cleanly inside Settings.
+    @Test func settingsWindowBuildsAKeyViewLoop() throws {
+        let name = "settings-loop-\(UUID().uuidString)", defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let controller = SettingsWindow(defaults: defaults) { _ in }
+        let window = controller.fill()
+        defer { window.close() }
+
+        #expect(!window.autorecalculatesKeyViewLoop)
+        let first = try #require(window.initialFirstResponder)
+        var visited: [ObjectIdentifier] = []
+        var cursor: NSView? = first
+        while let current = cursor, !visited.contains(ObjectIdentifier(current)), visited.count < 32 {
+            visited.append(ObjectIdentifier(current))
+            cursor = current.nextKeyView
+        }
+        #expect(visited.count >= 4, "expected QuitBehavior + Appearance controls in key view loop, got \(visited.count)")
+        #expect(cursor === first, "key view loop must close cleanly back to initialFirstResponder")
     }
 
     @Test func stoppingBeforeQuittingSaysHowFarItIsAndOffersTheWaysOut() async throws {

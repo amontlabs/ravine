@@ -7,10 +7,23 @@ import Testing
 
 // The tracer of `AppTracer.swift`: off costs nothing, the environment turns it on, the ring
 // keeps the latest events, checks report without stopping, the capture stays within its bounds,
-// secrets never reach a field, and the store's trace points never carry a secret's value.
+// secrets never reach a field, and window/bridge trace points never carry a secret's value.
 
-// Random tests use `SplitMix64` of `StoreStateMachineTests.swift`, seeded so a failure runs
-// the same way again.
+private final class TracerCounter {
+    var count = 0
+}
+
+private struct TracerSplitMix64 {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
 
 /// A sink that keeps every line the tracer writes.
 @MainActor
@@ -205,7 +218,7 @@ func scratchFolder() throws -> URL {
     /// Model-based: random writes and clears, checked against a plain array after every step.
     @Test(arguments: [1, 7, 42, 1_234, 99_991] as [UInt64])
     func matchesAReferenceModel(seed: UInt64) {
-        var rng = SplitMix64(seed: seed)
+        var rng = TracerSplitMix64(seed: seed)
         let capacity = Int(rng.next() % 9) + 1
         var ring = TraceRingBuffer(capacity: capacity)
         var model: [TraceEvent] = []
@@ -262,7 +275,7 @@ func scratchFolder() throws -> URL {
         let lines = Lines()
         let t = tracer(lines)
         t.record(category: .focus, name: "focus.moved", fields: ["to": "sidebar"])
-        let state = Counter()
+        let state = TracerCounter()
         state.count = 1
         t.registerStateDumper(name: "panel") { ["open": "true", "count": String(state.count)] }
         state.count = 2
@@ -304,7 +317,7 @@ func scratchFolder() throws -> URL {
         #expect(emoji.message.utf8.count == 509)
         #expect(emoji.message.unicodeScalars.allSatisfy { $0 == "a" || $0 == "😀" })
         // Random texts of mixed widths stay within the bound and are a prefix of the original.
-        var rng = SplitMix64(seed: 5)
+        var rng = TracerSplitMix64(seed: 5)
         let alphabet: [Character] = ["a", "é", "€", "😀", "z"]
         for _ in 0..<200 {
             let text = String((0..<Int(rng.next() % 400)).map { _ in alphabet[Int(rng.next() % 5)] })
@@ -401,7 +414,7 @@ func scratchFolder() throws -> URL {
     /// checked after every step.
     @Test(arguments: [3, 17, 2_024] as [UInt64])
     func theBudgetMatchesAReferenceModel(seed: UInt64) {
-        var rng = SplitMix64(seed: seed)
+        var rng = TracerSplitMix64(seed: seed)
         let maxEvents: Int? = rng.next() % 3 == 0 ? nil : Int(rng.next() % 60) + 1
         let maxBytes: Int? = rng.next() % 3 == 0 ? nil : Int(rng.next() % 6_000) + 100
         let traced: TraceCategory = [.input, .store, .panel]
@@ -538,7 +551,7 @@ func scratchFolder() throws -> URL {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The store's trace points
+// Window and presenter trace points (PLAN BINDING: secret-never-written-down)
 // ---------------------------------------------------------------------------------------------
 
 @Suite @MainActor struct StoreTracingTests {
@@ -553,36 +566,40 @@ func scratchFolder() throws -> URL {
                 enabled: true, categories: .all, enableValidation: true, enableStepCapture: true, outputPath: path,
                 retainInMemory: true),
             sink: lines.sink)
-        let engine = FakeEngine()
-        let store = RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
-            followTimeoutMs: 25, reconnectBackoff: ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
-            tracer: tracer)
-        store.start()
-        try await waitUntil("live", timeout: .seconds(5)) { store.connectionState == .live && store.projection == engine.currentProjection }
+        let backend = TestPresenterBackend(hostNames: [nil])
+        let bridge = try PresenterBridge(client: backend, hosts: [.local])
+        let window = WindowState(host: .local, tracer: tracer)
+        backend.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .open)],
+            secrets: [PresenterTestWire.secretRow(id: 1, name: "github", hosts: ["api.github.com"])]
+        ), host: 0, phase: .live, notify: false)
+        bridge.sync()
+        window.reconcile(with: bridge.projection)
+
+        tracer.registerStateDumper(name: "window") { [weak window, weak bridge] in
+            guard let window, let bridge else { return nil }
+            return [
+                "overviewMode": window.overviewMode.rawValue,
+                "secrets": String(bridge.fleetSummary.secretCount),
+            ]
+        }
 
         let value = SecretBytes(copying: Array(planted.utf8))
-        await store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
+        _ = try bridge.act(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value), on: .local)
         #expect(value.isWiped)
-        await store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
-        try await waitUntil("computer", timeout: .seconds(5)) { store.projection?.computers.isEmpty == false }
-        store.overviewMode = .history
-        if let c = store.projection?.computers.first?.id { store.openComputer(c) }
+        #expect(backend.recordedActions.last?.matchesSecret(planted.utf8) == true)
+        window.overviewMode = .history
+        window.openComputer(1, in: bridge.projection)
         tracer.dumpSnapshot(reason: "test")
-        await store.stop()
+        try await bridge.close()
         tracer.flush()
 
         let names = Set(tracer.capturedEvents.map(\.name))
-        for name in ["store.connection", "store.epoch", "store.projection", "store.action.start", "store.action.answer",
-                     "store.overviewMode", "store.activeView"] {
+        for name in ["window.overviewMode", "window.activeView"] {
             #expect(names.contains(name), "\(name) not traced: \(names.sorted())")
         }
         #expect(tracer.capturedEvents.allSatisfy { $0.category == "store" })
-        let starts = tracer.capturedEvents.filter { $0.name == "store.action.start" }
-        #expect(starts.map { $0.fields["kind"] } == ["addSecret", "setUpComputer"])
-        let states = tracer.capturedEvents.filter { $0.name == "store.connection" }.compactMap { $0.fields["state"] }
-        #expect(states.contains("live") && states.last == "disconnected")
-        // The snapshot has the store's state.
+        // The snapshot has the window's state.
         let snapshot = lines.all.last { $0.contains(#""record":"snapshot""#) }
         #expect(snapshot?.contains(#""overviewMode":"history""#) == true)
         #expect(snapshot?.contains(#""secrets":"1""#) == true)
@@ -602,16 +619,11 @@ func scratchFolder() throws -> URL {
 
     @Test func aStoreWithoutATracerOrWithAnOffOneTracesNothing() async throws {
         let off = AppTracer(config: .disabled)
-        let engine = FakeEngine()
-        let store = RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
-            followTimeoutMs: 25, tracer: off)
-        store.start()
-        try await waitUntil("live", timeout: .seconds(5)) { store.connectionState == .live }
-        store.overviewMode = .history
-        await store.stop()
+        let window = WindowState(host: .local, tracer: off)
+        window.overviewMode = .history
+        window.openComputer(1)
         #expect(off.eventCount == 0)
-        #expect(!off.dumpSnapshot(reason: "x").contains("[store]"))
+        #expect(!off.dumpSnapshot(reason: "x").contains("[window]"))
     }
 }
 
@@ -811,7 +823,7 @@ func fileTracer(_ path: String, maxEvents: Int? = TracerConfig.defaultMaxEvents,
     /// Reads the file back on its own and counts its lines, to check the tracer's own counts.
     @Test(arguments: [11, 23, 4_242, 77_777] as [UInt64])
     func theCountsAreWhatTheFileAndTheSinkHold(seed: UInt64) throws {
-        var rng = SplitMix64(seed: seed)
+        var rng = TracerSplitMix64(seed: seed)
         let maxEvents: Int? = rng.next() % 3 == 0 ? nil : Int(rng.next() % 40) + 1
         let maxBytes: Int? = rng.next() % 3 == 0 ? nil : Int(rng.next() % 8_000) + 200
         let folder = try scratchFolder()
@@ -1071,35 +1083,32 @@ final class ChangeFlag: @unchecked Sendable {
 }
 
 @Suite @MainActor struct StoreTracerIntegrationTests {
-    func store(_ tracer: AppTracer) -> RavineStore {
-        let engine = FakeEngine()
-        return RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() }, tracer: tracer)
-    }
-
     @Test func tracePointsKeepObservationWorking() {
         let tracer = AppTracer(config: TracerConfig(enabled: true, categories: .all), sink: Lines().sink)
-        let s = store(tracer)
+        let w = WindowState(host: .local, tracer: tracer)
         let view = ChangeFlag()
-        withObservationTracking { _ = s.activeView } onChange: { view.fired += 1 }
-        s.activeView = .computer(7)
+        withObservationTracking { _ = w.activeView } onChange: { view.fired += 1 }
+        w.openComputer(7)
         #expect(view.fired == 1)
         let mode = ChangeFlag()
-        withObservationTracking { _ = s.overviewMode } onChange: { mode.fired += 1 }
-        s.overviewMode = .history
+        withObservationTracking { _ = w.overviewMode } onChange: { mode.fired += 1 }
+        w.overviewMode = .history
         #expect(mode.fired == 1)
         let names = tracer.ringBuffer.ordered().map(\.name)
-        #expect(names.contains("store.activeView") && names.contains("store.overviewMode"))
+        #expect(names.contains("window.activeView") && names.contains("window.overviewMode"))
     }
 
     @Test func aReleasedStoreIsLeftOutOfSnapshots() {
         let tracer = AppTracer(config: TracerConfig(enabled: true, categories: .all), sink: Lines().sink)
-        var s: RavineStore? = store(tracer)
-        weak let released = s
-        #expect(tracer.dumpSnapshot(reason: "live").contains("[store]"))
-        s = nil
+        var w: WindowState? = WindowState(host: .local, tracer: tracer)
+        tracer.registerStateDumper(name: "window") { [weak w] in
+            w.map { ["overviewMode": $0.overviewMode.rawValue] }
+        }
+        weak let released = w
+        #expect(tracer.dumpSnapshot(reason: "live").contains("[window]"))
+        w = nil
         #expect(released == nil)
         let report = tracer.dumpSnapshot(reason: "gone")
-        #expect(!report.contains("[store]") && !report.contains("released"))
+        #expect(!report.contains("[window]") && !report.contains("released"))
     }
 }

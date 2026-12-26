@@ -34,15 +34,16 @@ final class ToastCard: ModelPane {
     private static let lifetime: Duration = .seconds(6)
 
     private let notice: FleetNotice
-    private let store: RavineStore
+    private let windowState: WindowState
     private let resume = OpticalButton(UserAction.Kind.resume.title, compact: true)
     private var leaves: Task<Void, Never>?
 
     init(_ model: ShellModel, _ notice: FleetNotice) {
         self.notice = notice
-        store = model.fleet.store(for: notice.host) ?? model.store
+        let windowState = model.fleet.window(for: notice.host)
+        self.windowState = windowState
         super.init(model)
-        let item = notice.item, store = store
+        let item = notice.item
         let mark: (String, Paint) = switch item.kind {
         case .info: ("info.circle", .ink2)
         case .success: ("checkmark.circle.fill", .emerald)
@@ -55,11 +56,13 @@ final class ToastCard: ModelPane {
             said.addArrangedSubview(Stack.filled([text, OpticalButton.copying("Copy \(detail.title.lowercased())") { detail.text }]))
         }
         if case .paused(let computer) = item.about {
-            let history = store.projection?.history
-            resume.onPress = { store.submit(.resume(computer: computer), history: history) }
+            let host = notice.host
+            let history = model.bridge.host(host)?.history
+                ?? (model.bridge.shownHost == host ? model.bridge.projection?.history : nil)
+            resume.onPress = { [model] in _ = model.fleet.submit(.resume(computer: computer), on: host, history: history) }
             said.addArrangedSubview(Stack.bar([resume]))
         }
-        let close = OpticalButton(symbol: "xmark", style: .subtle, compact: true, tip: "Close") { store.dismissToast(item.id) }
+        let close = OpticalButton(symbol: "xmark", style: .subtle, compact: true, tip: "Close") { [windowState] in windowState.dismissToast(item.id) }
         let row = Stack.led(by: Glyph(mark.0, size: 13, mark.1), height: 18, [said, close], spacing: 10)
         pin(FloatingCard(row, insets: NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 6)))
         setGroup(nil)
@@ -70,9 +73,16 @@ final class ToastCard: ModelPane {
 
     override func update() {
         guard case .paused(let id) = notice.item.about else { return }
-        let computer = store.projection?.computer(id)
-        resume.isEnabled = computer?.state == .paused && computer?.op == nil && store.actions[.computer(id)] == nil
-            && store.connectionState.isLive
+        let bridge = model.bridge, host = notice.host
+        let isLive = bridge.connectionState(on: host).isLive
+        if bridge.shownHost == host {
+            let computer = bridge.projection?.computer(id)
+            resume.isEnabled = computer?.state == .paused && computer?.op == nil
+                && bridge.actions[.computer(id)] == nil && isLive
+        } else {
+            let computer = bridge.host(host)?.computers?.first(where: { $0.id == id })
+            resume.isEnabled = computer?.state == .paused && isLive
+        }
     }
 
     override func mounted(_ isMounted: Bool) { leave(after: isMounted ? Self.lifetime : nil) }
@@ -83,6 +93,6 @@ final class ToastCard: ModelPane {
         leaves?.cancel()
         let item = notice.item
         guard let wait, item.kind == .info || item.kind == .success, item.detail == nil else { return }
-        leaves = Task { [store] in if (try? await Task.sleep(for: wait)) != nil { store.dismissToast(item.id) } }
+        leaves = Task { [windowState] in if (try? await Task.sleep(for: wait)) != nil { windowState.dismissToast(item.id) } }
     }
 }

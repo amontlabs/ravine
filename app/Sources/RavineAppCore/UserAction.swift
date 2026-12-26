@@ -251,7 +251,7 @@ public enum UserAction: Sendable {
     }
 
     /// Wipes a secret's value the action holds: once its call returned, or when it is not sent.
-    func discard() {
+    public func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }
     }
 

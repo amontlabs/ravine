@@ -30,25 +30,25 @@ final class Switcher: ModelPane {
         head.edgeInsets = NSEdgeInsets(top: 0, left: 9, bottom: 0, right: 9)
         head.fix(height: 18)
         pin(Stack.column([head, scroll, OpticalDivider(), new], spacing: 4), insets: NSEdgeInsets(top: 8, left: 4, bottom: 4, right: 4))
-        picked = model.store.activeComputerId.map(SwitcherCursor.computer)
+        picked = model.window.activeComputerId.map(SwitcherCursor.computer)
     }
 
     private var peers: [FleetComputerSummary] {
-        Switcher.orderedPeers(model.store.fleetSummary.computers, held: model.store.heldRequests)
+        Switcher.orderedPeers(model.bridge.fleetSummary.computers, held: model.bridge.heldRequests(on: model.host))
     }
 
     /// The row the arrows are on. A computer dropped while the list shows leaves nothing for Return to open.
     var cursor: SwitcherCursor? { picked?.reconciled(with: peers.map(\.id)) }
 
     override func update() {
-        let store = model.store, peers = peers, cursor = cursor
+        let bridge = model.bridge, window = model.window, host = model.host, peers = peers, cursor = cursor
         count.text = "\(peers.count)"
         peerRows.sync(peers, make: { _ in PeerRow() }, update: { row, computer in
-            row.show(computer, in: store)
+            row.show(computer, in: bridge, window: window, on: host)
             row.isOn = cursor == .computer(computer.id)
             row.onPress = { [weak self] in self?.open(computer.id) }
         })
-        madeRows.sync(store.actions.underWay.compactMap { MadeRow.Made($0, in: store) }, make: { MadeRow($0) }, update: { _, _ in })
+        madeRows.sync(bridge.actions.underWay.compactMap { MadeRow.Made($0, in: bridge, on: host) }, make: { MadeRow($0) }, update: { _, _ in })
         scroll.isHidden = peers.isEmpty && madeRows.arrangedSubviews.isEmpty
         new.isOn = cursor == .newComputer
     }
@@ -83,7 +83,8 @@ final class Switcher: ModelPane {
 
     private func open(_ id: UInt64) {
         model.shell.closeSwitcher()
-        model.store.openComputer(id)
+        model.window.openComputer(id, in: model.bridge.projection)
+        try? model.window.syncView(to: model.bridge, host: model.host)
     }
 }
 
@@ -94,12 +95,12 @@ private final class PeerRow: RowButton {
 
     init() { super.init([aperture, name, state, Stack.gap(), marks]) }
 
-    func show(_ computer: FleetComputerSummary, in store: RavineStore) {
-        aperture.apply(ShellAperture.model(computer, waiting: nil, in: store))
+    func show(_ computer: FleetComputerSummary, in bridge: PresenterBridge, window: WindowState, on host: HostID) {
+        aperture.apply(ShellAperture.model(computer, waiting: nil, in: bridge, on: host))
         name.text = computer.name
-        name.font = Plex.sans(12.5, computer.id == store.activeComputerId ? .semibold : .medium)
+        name.font = Plex.sans(12.5, computer.id == window.activeComputerId ? .semibold : .medium)
         state.text = "\(computer.stateWordBesideMark) · \(computer.networkMode.rawValue)"
-        let said = [computer.stateWord, computer.networkMode.rawValue] + marks.show(computer, in: store)
+        let said = [computer.stateWord, computer.networkMode.rawValue] + marks.show(computer, in: bridge, on: host)
         toolTip = said.joined(separator: ", ")
         setAccessibilityLabel(([computer.name] + said).joined(separator: ", "))
     }
@@ -110,14 +111,14 @@ private final class MadeRow: Pane {
     struct Made: Identifiable {
         let id: ActionID, name: String, detail: String, progress: String
 
-        @MainActor init?(_ action: ActionUnderWay, in store: RavineStore) {
+        @MainActor init?(_ action: ActionUnderWay, in bridge: PresenterBridge, on host: HostID) {
             id = action.id
             switch action.intent {
             case .setUpComputer(let name, _):
                 (self.name, detail, progress) = (name, "new", DesignCopy.Progress.setUp + "…")
             case .forkComputer(let source, let checkpoint, let name):
                 (self.name, progress) = (name, DesignCopy.Progress.fork + "…")
-                detail = "fork of \(store.computerName(source) ?? "#\(source)") #\(checkpoint)"
+                detail = "fork of \(bridge.computerName(source, on: host) ?? "#\(source)") #\(checkpoint)"
             default: return nil
             }
         }
@@ -150,8 +151,9 @@ extension Switcher {
     }
 
     /// How many computers other than `computer` have something that needs the person.
-    static func othersWaiting(in store: RavineStore, excluding computer: UInt64) -> Int {
-        let held = store.heldRequests
-        return store.fleetSummary.computers.count { $0.id != computer && isFlagged($0, held: held[$0.id, default: 0]) }
+    static func othersWaiting(in bridge: PresenterBridge, excluding computer: UInt64, on host: HostID? = nil) -> Int {
+        let held = bridge.heldRequests(on: host)
+        let computers = host.flatMap { bridge.host($0)?.summary.computers } ?? bridge.fleetSummary.computers
+        return computers.count { $0.id != computer && isFlagged($0, held: held[$0.id, default: 0]) }
     }
 }

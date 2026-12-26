@@ -138,6 +138,7 @@ final class AperturePreview {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
         panel.hidesOnDeactivate = true
         panel.appearance = aperture.effectiveAppearance
         panel.level = window.level

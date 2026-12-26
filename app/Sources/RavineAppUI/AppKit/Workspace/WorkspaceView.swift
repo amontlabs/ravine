@@ -19,7 +19,8 @@ final class WorkspaceView: FollowingPane {
     private(set) var importLine: ImportLineView?
     private(set) var remarks: [RemarkRow] = []
 
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState
     private let shell: ShellState
     private let computer: UInt64
     private let host: HostID
@@ -29,6 +30,8 @@ final class WorkspaceView: FollowingPane {
     private var shown: WorkspaceLens?
     private var follows: [Task<Void, Never>] = []
     private var head: NSView?
+    /// Ancestor checkpoint asks registered in `windowState.activeDocks` while this workspace is mounted.
+    private var ancestorCheckpointAsks: [PresenterAsk] = []
     /// The receipt shown last, which R opens again.
     private var lastReceipt = HistoryPick<ReceiptSpan>()
     /// The history everything shown is of.
@@ -39,16 +42,24 @@ final class WorkspaceView: FollowingPane {
     /// The inspector stands beside the bar and not under it.
     private var inspector: Inspector { lensView.inspector }
     var lenses: [WorkspaceLens] { [record, diff, network, traffic] }
-    var lens: WorkspaceLens { lenses.first { $0.kind == store.lens(of: computer) } ?? record }
+    var lens: WorkspaceLens { lenses.first { $0.kind == windowState.lens(of: computer) } ?? record }
 
-    init(store: RavineStore, shell: ShellState, computer: UInt64, fleet: FleetStore? = nil, host: HostID = .local) {
-        (self.store, self.shell, self.computer, self.host) = (store, shell, computer, host)
-        spine = SpineView(store, shell, computer, fleet: fleet, host: host)
+    init(
+        bridge: PresenterBridge,
+        window windowState: WindowState,
+        shell: ShellState,
+        computer: UInt64,
+        fleet: FleetStore? = nil,
+        host: HostID? = nil
+    ) {
+        let resolvedHost = host ?? windowState.host
+        (self.bridge, self.windowState, self.shell, self.computer, self.host) = (bridge, windowState, shell, computer, resolvedHost)
+        spine = SpineView(bridge, windowState, shell, computer, fleet: fleet, host: resolvedHost)
         bar = LensBar(filter)
-        record = RecordLens(store, computer, filter)
-        diff = DiffLens(store, computer, filter)
-        network = NetworkLens(store, computer, filter)
-        traffic = TrafficLens(store, computer, filter)
+        record = RecordLens(bridge, windowState, computer, filter, host: resolvedHost)
+        diff = DiffLens(bridge, windowState, computer, filter, host: resolvedHost)
+        network = NetworkLens(bridge, windowState, computer, filter, host: resolvedHost)
+        traffic = TrafficLens(bridge, windowState, computer, filter, host: resolvedHost)
         super.init(background: .e1)
         frame.size = NSSize(width: 1260, height: 720)
         inspector.wantsLayer = true
@@ -57,7 +68,11 @@ final class WorkspaceView: FollowingPane {
 
         spine.onJump = { [weak self] in self?.showRecord($0, of: $1) }
         spine.onFilter = { [weak self] in self?.showRecord(only: $0) }
-        bar.onLens = { store.selectLens($0, computer: computer) }
+        bar.onLens = { [weak self] next in
+            guard let self else { return }
+            self.windowState.selectLens(next, computer: self.computer)
+            self.syncPresenterView()
+        }
         bar.onInspector = { [weak self] in self?.toggleInspector() }
         bar.onPin = { [weak self] in self?.toggleReceipt() }
         bar.onNewest = { [weak self] in
@@ -74,32 +89,47 @@ final class WorkspaceView: FollowingPane {
         inspector.onClose = { [weak self] in self?.setInspector(false) }
     }
 
-    isolated deinit { for task in follows { task.cancel() } }
+    convenience init(model: ShellModel, computer: UInt64) {
+        self.init(bridge: model.bridge, window: model.window, shell: model.shell, computer: computer, fleet: model.fleet, host: model.host)
+    }
+
+    convenience init(_ model: ShellModel, computer: UInt64) {
+        self.init(bridge: model.bridge, window: model.window, shell: model.shell, computer: computer, fleet: model.fleet, host: model.host)
+    }
+
+    isolated deinit {
+        for task in follows { task.cancel() }
+        clearAncestorCheckpointAsks()
+    }
 
     // MARK: What it shows
 
     override func update() {
-        guard let row = store.projection?.computer(computer) else { return showGone() }
-        if history != store.projection?.history {
+        guard let row = bridge.projection?.computer(computer) else { return showGone() }
+        if history != bridge.projection?.history {
             // What was picked in the history before names other things in this one.
             if history != nil { for lens in lenses { lens.forget() } }
-            history = store.projection?.history
+            history = bridge.projection?.history
         }
         (isNarrow, isNarrowDock) = (bounds.width < Metrics.narrowBreakpoint, shell.isNarrowDock)
-        let scope = store.scope(of: computer), lens = lens
+        let scope = windowState.scope(of: computer), lens = lens
         if case .receipt(let span) = scope { lastReceipt.set(span, in: history) }
-        let span = spans.resolve(store: store, computerId: computer, scope: scope)
+        let span = spans.resolve(bridge: bridge, computerId: computer, scope: scope, on: host)
         let scene = WorkspaceScene(
             computer: row, history: history, host: host, scope: scope, span: span,
-            damage: RecordDamage(store, of: computer))
+            damage: RecordDamage(bridge, of: computer, on: host))
         lens.read(scene)
         showRows(lens)
         showBar(scene, lens)
         show(lens.remarks, lens.blank)
+        syncAncestorCheckpointAsks()
+        syncPresenterView()
 
-        let status = store.importsByComputer[computer]
+        let status = bridge.importsByComputer[computer]
         if let status {
-            let line = importLine ?? ImportLineView { [store, computer] in store.dismissImport(computer: computer) }
+            let line = importLine ?? ImportLineView { [bridge, host, computer] in
+                try? bridge.dismissImport(computer: computer, on: host)
+            }
             if importLine == nil { addSubview(line, positioned: .below, relativeTo: spine) }
             importLine = line
             line.show(status)
@@ -107,6 +137,43 @@ final class WorkspaceView: FollowingPane {
         importLine?.setShown(status != nil)
         for view in [spine, bar, lensView, over] { view.setShown(true) }
         needsLayout = true
+    }
+
+    /// Keeps Zig's `PresenterView` aligned with the current lens, scope, Record filter and inspected line.
+    private func syncPresenterView() {
+        let recordFilter = filter.presenterFilter
+        let selection: RecordSelectionUpdate = if lens === record, let line: RecordLineID = record.selected?.value() {
+            .line(line.seq)
+        } else {
+            .none
+        }
+        if windowState.activeComputerId == computer {
+            try? windowState.syncView(to: bridge, host: host, record: recordFilter, selected: selection)
+        } else {
+            if windowState.recordFilter != recordFilter { windowState.recordFilter = recordFilter }
+            switch selection {
+            case .unchanged: break
+            case .none: windowState.selectRecordLine(nil)
+            case .line(let seq): windowState.selectRecordLine(seq)
+            }
+        }
+    }
+
+    /// Keeps fork ancestors' checkpoints requested via `PresenterDockAsks` while this workspace is shown
+    /// so the Spine and cross-fork receipts have their checkpoints.
+    private func syncAncestorCheckpointAsks() {
+        let wanted = bridge.forkAncestors(of: computer, on: host)
+            .filter { bridge.projection?.computer($0) != nil }
+            .map { PresenterAsk.checkpoints(computer: $0) }
+        guard wanted != ancestorCheckpointAsks else { return }
+        ancestorCheckpointAsks = wanted
+        PresenterDockAsks.set(wanted, owner: self, bridge: bridge, window: windowState, host: host)
+    }
+
+    private func clearAncestorCheckpointAsks() {
+        guard !ancestorCheckpointAsks.isEmpty else { return }
+        ancestorCheckpointAsks = []
+        PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
     }
 
     /// The state is not read yet, or the computer was dropped: nothing of it can be seen or have the keyboard.
@@ -117,7 +184,7 @@ final class WorkspaceView: FollowingPane {
         head?.leaveShell()
         head = nil
         inspector.leaveShell()
-        blank.show(store.projection == nil ? LensBlank("Reading Ravine's state.", isReading: true) : LensBlank("This computer no longer exists."))
+        blank.show(bridge.projection == nil ? LensBlank("Reading Ravine's state.", isReading: true) : LensBlank("This computer no longer exists."))
         blank.setShown(true)
         needsLayout = true
     }
@@ -161,7 +228,8 @@ final class WorkspaceView: FollowingPane {
 
     private func showBar(_ scene: WorkspaceScene, _ lens: WorkspaceLens) {
         var all = counts.counts(
-            store: store, computerId: computer, scope: scene.scope, span: scene.span, includeReports: filter.kinds.contains(.report))
+            bridge: bridge, computerId: computer, scope: scene.scope, span: scene.span, on: host,
+            includeReports: filter.kinds.contains(.report))
         // The lens on screen counts its own.
         switch lens.kind {
         case .record: all.record = lens.count ?? all.record
@@ -172,9 +240,9 @@ final class WorkspaceView: FollowingPane {
         let receipt: ReceiptSpan? = if case .receipt(let span) = scene.scope { span } else { nil }
         bar.show(LensBar.Shown(
             lens: lens.kind, counts: all, whole: scene.whole,
-            isDamaged: !OpticalSpineModel.damages(store, computer).isEmpty,
-            reports: RecordLens.reports(scene, store), pinned: receipt, canPin: nextReceipt != nil, hasInspector: showsInspector,
-            isNarrow: isNarrow))
+            isDamaged: !OpticalSpineModel.damages(bridge, computer, on: host).isEmpty,
+            reports: RecordLens.reports(scene, bridge, on: host), pinned: receipt, canPin: nextReceipt != nil,
+            hasInspector: showsInspector, isNarrow: isNarrow))
     }
 
     private func show(_ said: [LensRemark], _ nothing: LensBlank?) {
@@ -229,14 +297,14 @@ final class WorkspaceView: FollowingPane {
 
     /// In a narrow window an open dock takes the place of the inspector.
     private var isBehindDock: Bool { shell.dock(for: .computer(computer)) != nil && shell.isNarrowDock }
-    var showsInspector: Bool { shell.isInspectorOpen(computer: computer, lens: store.lens(of: computer)) && !isBehindDock }
+    var showsInspector: Bool { shell.isInspectorOpen(computer: computer, lens: windowState.lens(of: computer)) && !isBehindDock }
 
     private func setInspector(_ isOpen: Bool, on lens: ComputerLens? = nil) {
-        shell.setInspectorOpen(isOpen, computer: computer, lens: lens ?? store.lens(of: computer), narrowDock: shell.isNarrowDock)
+        shell.setInspectorOpen(isOpen, computer: computer, lens: lens ?? windowState.lens(of: computer), narrowDock: shell.isNarrowDock)
     }
 
     func toggleInspector() {
-        shell.toggleInspector(computer: computer, lens: store.lens(of: computer), narrowDock: shell.isNarrowDock)
+        shell.toggleInspector(computer: computer, lens: windowState.lens(of: computer), narrowDock: shell.isNarrowDock)
     }
 
     // MARK: From one lens to another
@@ -245,6 +313,7 @@ final class WorkspaceView: FollowingPane {
         // A row that left the list is still the one picked: a filter may hide it for a while only.
         if id == nil, let picked = lens.picked, lens.rows.index(of: picked) == nil { return }
         lens.picked = id
+        syncPresenterView()
         // A host picked here is lit in the boundary's list too.
         if lens === network, let host: String = id?.value(), shell.dock(for: .computer(computer)) == .boundary {
             shell.highlightBoundaryHost(host, for: computer)
@@ -274,17 +343,20 @@ final class WorkspaceView: FollowingPane {
         ask(lens)
         lens.reveals = true
         setInspector(true, on: lens.kind)
-        store.selectLens(lens.kind, computer: computer)
+        windowState.selectLens(lens.kind, computer: computer)
+        syncPresenterView()
     }
 
     func showRecord(_ seq: UInt64, of id: UInt64? = nil) {
         record.ask(for: seq, of: id)
-        store.selectLens(.record, computer: computer)
+        windowState.selectLens(.record, computer: computer)
+        syncPresenterView()
     }
 
     private func showRecord(only kind: ApertureParticleKind) {
         filter.kinds = [RecordKindFilter(particle: kind)]
-        store.selectLens(.record, computer: computer)
+        windowState.selectLens(.record, computer: computer)
+        syncPresenterView()
     }
 
     /// Down or Return in the filter gives the keyboard to the rows, with one selected.
@@ -299,12 +371,13 @@ final class WorkspaceView: FollowingPane {
     /// What R opens: the receipt shown last, or the one that ends at the newest checkpoint.
     private var nextReceipt: ReceiptSpan? {
         lastReceipt.value(in: history)
-            ?? WorkspaceScoping.sortedCheckpoints(store: store, computer: computer).last.map { ReceiptSpan(endingAt: $0.id) }
+            ?? WorkspaceScoping.sortedCheckpoints(bridge: bridge, computer: computer, on: host).last.map { ReceiptSpan(endingAt: $0.id) }
     }
 
     private func toggleReceipt() {
-        if !store.scope(of: computer).isLive {
-            store.returnToLive(computer: computer)
+        if !windowState.scope(of: computer).isLive {
+            windowState.returnToLive(computer: computer)
+            syncPresenterView()
         } else if let nextReceipt {
             spine.openReceipt(nextReceipt, in: history)
         }
@@ -312,14 +385,15 @@ final class WorkspaceView: FollowingPane {
 
     private func nudge(_ target: WorkspaceShortcut.NudgeTarget, by delta: Int) {
         guard let shown = spine.receipt else { return delta < 0 ? toggleReceipt() : () }
-        if let next = ReceiptWay(store: store, computer: computer).nudged(shown, target, by: delta) {
-            store.openReceipt(computer: computer, span: next)
+        if let next = ReceiptWay(bridge: bridge, computer: computer, on: host).nudged(shown, target, by: delta) {
+            windowState.openReceipt(computer: computer, span: next)
+            syncPresenterView()
         }
     }
 
     /// Copies the receipt shown, or opens what it can be exported as. Whether there is one.
     func receipt(_ command: ShellSlots.ReceiptCommand) -> Bool {
-        guard let span = spine.receipt, store.projection?.history == spine.history else { return false }
+        guard let span = spine.receipt, bridge.projection?.history == spine.history else { return false }
         switch command {
         case .copy: spine.copyReceipt(span, spine.history)
         case .export: spine.openExport()
@@ -361,7 +435,9 @@ final class WorkspaceView: FollowingPane {
 
     private func perform(_ shortcut: WorkspaceShortcut) -> Bool {
         switch shortcut {
-        case .lens(let lens): store.selectLens(lens, computer: computer)
+        case .lens(let lens):
+            windowState.selectLens(lens, computer: computer)
+            syncPresenterView()
         case .boundary: shell.toggleBoundary(for: computer)
         case .receipt: toggleReceipt()
         case .takeCheckpoint: spine.takeCheckpoint(spine.history)
@@ -371,9 +447,10 @@ final class WorkspaceView: FollowingPane {
             lensView.table?.move(.newest)
         case .step(let delta): lensView.table?.move(delta > 0 ? .down : .up)
         case .peer(let delta):
-            let peers = store.peerComputers
+            let peers = windowState.peerComputers(in: bridge.projection)
             guard peers.count > 1, let at = peers.firstIndex(where: { $0.id == computer }) else { return true }
-            store.openComputer(peers[(at + delta + peers.count) % peers.count].id)
+            windowState.openComputer(peers[(at + delta + peers.count) % peers.count].id)
+            try? windowState.syncView(to: bridge, host: host)
         case .nudge(let target, let delta): nudge(target, by: delta)
         case .toggleFold: return lens === record && record.toggleFold()
         case .openInspector: setInspector(true)
@@ -408,72 +485,22 @@ final class WorkspaceView: FollowingPane {
 
     override func mounted(_ isMounted: Bool) {
         if let shown { follow(shown) }
-        if !isMounted { record.cancel() }
+        if !isMounted {
+            record.cancel()
+            clearAncestorCheckpointAsks()
+        } else {
+            syncAncestorCheckpointAsks()
+            syncPresenterView()
+        }
     }
 
     override func follow() -> [Task<Void, Never>] {
-        [readCheckpoints(), readReceipt(), readRecord(), countRecord(), followValue { [shell] in shell.pendingRecordNavigation?.id } _: {
-            [weak self] _, _ in
+        [followValue { [shell] in shell.pendingRecordNavigation?.id } _: { [weak self] _, _ in
             guard let self, let asked = shell.consumeRecordNavigation(for: computer) else { return }
             switch asked.action {
             case .jump(let seq): showRecord(seq)
             case .filter(let kind): showRecord(only: kind)
             }
         }]
-    }
-
-    /// The checkpoints of the computer, and of those it was forked from with their records: the spine and a
-    /// receipt go back through them.
-    private func readCheckpoints() -> Task<Void, Never> {
-        followTask { [store, computer] in WorkspaceReload(id: computer, store: store) } _: { [store, computer] asked in
-            guard asked.isLive else { return }
-            await store.loadCheckpoints(computer: computer)
-            for above in ReceiptCut.ancestors(of: computer, store: store) {
-                guard !Task.isCancelled, store.connectionState.isLive else { return }
-                if store.projection?.computer(above) != nil, store.checkpointsByComputer[above]?.value == nil {
-                    await store.loadCheckpoints(computer: above)
-                }
-                if store.recordsByComputer[above]?.value == nil { await store.loadRecords(computer: above) }
-            }
-        }
-    }
-
-    private func readReceipt() -> Task<Void, Never> {
-        followTask { [store, computer] in
-            let span: ReceiptSpan? = if case .receipt(let span) = store.scope(of: computer) { span } else { nil }
-            return WorkspaceReload(id: span, store: store)
-        } _: { [store, computer] asked in
-            guard let span = asked.id, asked.isLive else { return }
-            await WorkspaceScoping.readReceipt(
-                WorkspaceScoping.receiptKey(computer: computer, span: span), store: store, computer: computer, span: span)
-        }
-    }
-
-    /// Reads the record once, and on every few seconds while the computer runs, is shown live and is seen.
-    private func readRecord() -> Task<Void, Never> {
-        struct Reading: Equatable, Sendable { let isFollowed: Bool, isOnline: Bool, epoch: UInt64 }
-        return followTask { [store, computer] in
-            let isStopped = store.projection?.computer(computer)?.state == .stopped
-            return Reading(
-                isFollowed: store.scope(of: computer).isLive && !isStopped, isOnline: store.connectionState.isLive, epoch: store.epoch)
-        } _: { [weak self, store, computer] reading in
-            guard reading.isOnline else { return }
-            await store.loadRecords(computer: computer)
-            while reading.isFollowed, (try? await Task.sleep(for: WorkspaceMetrics.recordRefresh)) != nil {
-                if self?.window?.occlusionState.contains(.visible) == true { await store.loadRecords(computer: computer) }
-            }
-        }
-    }
-
-    /// Asks the engine how many lines there are of each kind, once lines of the record were let go of.
-    private func countRecord() -> Task<Void, Never> {
-        struct Reading: Equatable, Sendable { let last: UInt64?, isOnline: Bool, epoch: UInt64 }
-        return followTask { [store, computer] in
-            let log = store.recordsByComputer[computer]?.value
-            return Reading(last: log?.isTruncated == true ? log?.lastSeq : nil, isOnline: store.connectionState.isLive, epoch: store.epoch)
-        } _: { [store, computer] reading in
-            guard reading.isOnline, let last = reading.last, store.recordStatsByComputer[computer]?.totalLines != last else { return }
-            await store.loadRecordStats(computer: computer)
-        }
     }
 }

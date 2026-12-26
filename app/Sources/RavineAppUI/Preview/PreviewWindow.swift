@@ -36,7 +36,8 @@ final class PreviewWindows: PreviewShowing {
     }
 
     private struct Key: Hashable {
-        let storeId: ObjectIdentifier
+        let bridgeId: ObjectIdentifier
+        let host: HostID
         let history: String
         let computer: UInt64
     }
@@ -65,12 +66,12 @@ final class PreviewWindows: PreviewShowing {
         self.makeWindow = makeWindow
     }
 
-    private func key(_ target: PortPreview.Target, _ store: RavineStore) -> Key {
-        Key(storeId: ObjectIdentifier(store), history: target.history, computer: target.computer)
+    private func key(_ target: PortPreview.Target, bridge: PresenterBridge, host: HostID) -> Key {
+        Key(bridgeId: ObjectIdentifier(bridge), host: host, history: target.history, computer: target.computer)
     }
 
-    func showAgain(_ target: PortPreview.Target, computerName: String, store: RavineStore) -> Bool {
-        guard let window = open[key(target, store)], window.proxy == target.proxy else { return false }
+    func showAgain(_ target: PortPreview.Target, computerName: String, bridge: PresenterBridge, host: HostID) -> Bool {
+        guard let window = open[key(target, bridge: bridge, host: host)], window.proxy == target.proxy else { return false }
         window.allow(target.addresses)
         window.load(target.url, title: computerName)
         window.bringForward()
@@ -78,18 +79,24 @@ final class PreviewWindows: PreviewShowing {
     }
 
     /// Closes the window of another opening of the computer's preview, when there is one. When the
-    /// new window closes, the computer's preview proxy is closed through `store`.
-    func show(_ target: PortPreview.Target, key proxyKey: PreviewKeyText?, computerName: String, store: RavineStore) {
-        let key = key(target, store)
+    /// new window closes, the computer's preview proxy is closed through `bridge`.
+    func show(_ target: PortPreview.Target, key proxyKey: PreviewKeyText?, computerName: String, bridge: PresenterBridge, host: HostID) {
+        let key = key(target, bridge: bridge, host: host)
         open[key]?.closeWindow()
-        let window = makeWindow(target, proxyKey, computerName) { [weak self, weak store] in
+        let window = makeWindow(target, proxyKey, computerName) { [weak self, weak bridge] in
             self?.open[key] = nil
             // A proxy nobody previews through is closed: no program of the Mac keeps a way into
             // the computer's ports and rules.
-            guard let store, let p = store.projection, p.history == key.history,
-                  let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
-            else { return }
-            store.submit(.closePort(port: row.id), history: key.history)
+            guard let bridge, !bridge.isClosed else { return }
+            if bridge.shownHost == host {
+                guard let p = bridge.projection, p.history == key.history,
+                      let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
+                else { return }
+                _ = try? bridge.act(.closePort(port: row.id), on: host, history: key.history)
+            } else {
+                guard bridge.host(host)?.history == key.history else { return }
+                _ = try? bridge.act(.closePort(port: target.proxy), on: host, history: key.history)
+            }
         }
         open[key] = window
         window.start()
@@ -99,20 +106,37 @@ final class PreviewWindows: PreviewShowing {
     /// proxy is gone closes; one still open loads only the forwards open now; once every host in
     /// `fleet` has given its state, the web data of every computer none of them holds is removed.
     func sync(fleet: FleetStore) {
-        let stores = fleet.hosts.compactMap { fleet.store(for: $0) }
-        let byStore = Dictionary(uniqueKeysWithValues: stores.map { (ObjectIdentifier($0), $0) })
+        let bridge = fleet.bridge
+        let currentBridgeId = ObjectIdentifier(bridge)
+        let knownHosts = Set(fleet.hosts)
         for (key, controller) in open {
-            guard let store = byStore[key.storeId], let p = store.projection else {
+            guard key.bridgeId == currentBridgeId, knownHosts.contains(key.host) else {
                 controller.closeWindow()
                 open[key] = nil
                 continue
             }
-            let proxy = key.history == p.history ? p.previewPort(of: key.computer) : nil
-            if proxy == nil || proxy?.state != .open || proxy?.id != controller.proxy {
-                controller.closeWindow()
-                open[key] = nil
+            if bridge.shownHost == key.host {
+                guard let p = bridge.projection else {
+                    controller.closeWindow()
+                    open[key] = nil
+                    continue
+                }
+                let proxy = key.history == p.history ? p.previewPort(of: key.computer) : nil
+                if proxy == nil || proxy?.state != .open || proxy?.id != controller.proxy {
+                    controller.closeWindow()
+                    open[key] = nil
+                } else {
+                    controller.allow(PortPreview.addresses(computer: key.computer, in: p))
+                }
             } else {
-                controller.allow(PortPreview.addresses(computer: key.computer, in: p))
+                guard let hostState = bridge.host(key.host),
+                      hostState.history == key.history,
+                      hostState.computers?.contains(where: { $0.id == key.computer }) == true
+                else {
+                    controller.closeWindow()
+                    open[key] = nil
+                    continue
+                }
             }
         }
         if fleet.registryError != nil { listWasUnreadable = true }
@@ -126,8 +150,11 @@ final class PreviewWindows: PreviewShowing {
         guard !listWasUnreadable else { return nil }
         var scopes: [(history: String, computers: [UInt64])] = []
         for host in fleet.hosts {
-            guard let p = fleet.store(for: host)?.projection else { return nil }
-            scopes.append((p.history, p.computers.map(\.id)))
+            guard let hostState = fleet.hostState(for: host),
+                  let history = hostState.history,
+                  let computers = hostState.computers
+            else { return nil }
+            scopes.append((history, computers.map(\.id)))
         }
         return scopes
     }
@@ -255,6 +282,7 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
         let config = PreviewWebConfiguration.make(history: target.history, computer: target.computer, proxyPort: target.proxyPort, key: key)
         notices = Self.notices(guarded: PreviewWebConfiguration.isGuarded(config.preferences), keyed: key != nil)
         webView = WKWebView(frame: .zero, configuration: config)
+        webView.allowsLinkPreview = false
         webView.setAccessibilityIdentifier("ravine.preview.webView")
 
         window = NSWindow(
@@ -626,11 +654,19 @@ struct PreviewKeep: Equatable {
     let computers: [UInt64]
     let ports: [PortRow]
 
-    init(host: HostID, projection p: RavineProjection?) {
+    @MainActor
+    init(host: HostID, bridge: PresenterBridge) {
         self.host = host
-        history = p?.history
-        computers = p?.computers.map(\.id) ?? []
-        ports = p?.ports.filter { $0.kind == .preview || $0.kind == .forward } ?? []
+        if bridge.shownHost == host, let p = bridge.projection {
+            history = p.history
+            computers = p.computers.map(\.id)
+            ports = p.ports.filter { $0.kind == .preview || $0.kind == .forward }
+        } else {
+            let state = bridge.host(host)
+            history = state?.history
+            computers = state?.computers?.map(\.id) ?? []
+            ports = []
+        }
     }
 }
 

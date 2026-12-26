@@ -29,34 +29,54 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     /// the receipt begins at, whose line can be older than those held; `checkpoint` is the checkpoint a
     /// line of a computer says was taken or restored.
     static func of(
-        _ cut: [ReceiptCut.Segment], from: UInt64? = nil, name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
+        _ cut: [PresenterReceiptSegment],
+        from: UInt64? = nil,
+        name: ((UInt64) -> String)? = nil,
+        checkpoint: (UInt64, UInt64) -> UInt64? = { _, _ in nil },
+        forkedAt: ((UInt64) -> UInt64?)? = nil
     ) -> [RecorderSegmentMeta] {
-        var stretches: [ReceiptCut.Segment] = []
+        var stretches: [PresenterReceiptSegment] = []
         for segment in cut {
             // A restore cuts a computer's lines in stretches that follow one another.
             if let last = stretches.last, last.computer == segment.computer {
-                stretches[stretches.count - 1] = .init(computer: last.computer, afterSeq: last.afterSeq, throughSeq: segment.throughSeq)
+                stretches[stretches.count - 1] = PresenterReceiptSegment(
+                    computer: last.computer,
+                    name: last.name.isEmpty ? segment.name : last.name,
+                    after: last.after,
+                    through: segment.through,
+                    isCut: last.isCut || segment.isCut,
+                    forkedAt: last.forkedAt ?? segment.forkedAt)
             } else {
                 stretches.append(segment)
             }
         }
+        func resolvedName(_ segment: PresenterReceiptSegment) -> String {
+            if let name { return name(segment.computer) }
+            return segment.name.isEmpty ? "computer #\(segment.computer)" : segment.name
+        }
+        func resolvedForkedAt(_ segment: PresenterReceiptSegment) -> UInt64? {
+            forkedAt?(segment.computer) ?? segment.forkedAt
+        }
         return stretches.enumerated().map { at, segment in
             // A stretch begins after a checkpoint, or at the line that says one was restored.
             let start = if let after = segment.afterSeq,
-                let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1) {
+                let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1)
+            {
                 "after #\(cp)"
-            } else if at == 0, let from, from != forkedAt(segment.computer) {
+            } else if at == 0, let from, from != resolvedForkedAt(segment) {
                 "after #\(from)"
-            } else if let fork = forkedAt(segment.computer) {
+            } else if let fork = resolvedForkedAt(segment) {
                 "from fork at #\(fork)"
             } else {
                 "from start"
             }
-            let end = checkpoint(segment.computer, segment.throughSeq).map { "#\($0)" }
-                ?? (segment.throughSeq > 0 ? "seq \(WorkbenchFormat.number(segment.throughSeq))" : "now")
-            let next = at + 1 < stretches.count ? " · forked to \(name(stretches[at + 1].computer))" : ""
+            let end = checkpoint(segment.computer, segment.through).map { "#\($0)" }
+                ?? (segment.through > 0 ? "seq \(WorkbenchFormat.number(segment.through))" : "now")
+            let next = at + 1 < stretches.count ? " · forked to \(resolvedName(stretches[at + 1]))" : ""
             return RecorderSegmentMeta(
-                scope: .computer(segment.computer), computerName: name(segment.computer), spanDetail: "\(start) → \(end)\(next)")
+                scope: .computer(segment.computer),
+                computerName: resolvedName(segment),
+                spanDetail: "\(start) → \(end)\(next)")
         }
     }
 }
@@ -421,7 +441,7 @@ struct RecorderModel: Sendable {
 
     /// Whether two texts are the same bytes.
     nonisolated static func sameBytes(_ lhs: String, _ rhs: String) -> Bool {
-        RecordLog.sameBytes(lhs, rhs)
+        FilePath.sameUTF8Bytes(lhs, rhs)
     }
 
     /// A snapshot can share its revision with the preceding one only if the rows that survived eviction still have the same identities and bytes.

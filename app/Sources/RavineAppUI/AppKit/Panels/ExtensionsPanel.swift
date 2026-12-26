@@ -49,7 +49,7 @@ final class ExtensionsPanel: PanelPane {
             Copy.title, closeID: ID.panelExtensionsClose, beside: [counts],
             trailing: [OpticalLabel(Copy.on, .ink3, size: Plex.Size.small), computers, importFile], height: DesignTokens.Layout.lensbarHeight)
         super.init(model, background: .e2)
-        picks.computer.set(model.store.activeComputerId ?? model.store.projection?.computers.first?.id, in: model.store.projection?.history)
+        picks.computer.set(model.window.activeComputerId ?? model.bridge.projection?.computers.first?.id, in: model.bridge.projection?.history)
         let listBox = Pane(), detailBox = Pane()
         listBox.pin(list, x: 6, y: 6)
         detailBox.pin(detail, x: 16, y: 12)
@@ -67,17 +67,29 @@ final class ExtensionsPanel: PanelPane {
         importFile.onPress = { [weak self] in self?.importManifest() }
     }
 
+    isolated deinit {
+        PresenterDockAsks.clear(owner: self, bridge: model.bridge, window: model.window, host: model.host)
+    }
+
     // MARK: What it shows
+
+    private func extensionList() -> LoadState<ExtensionList> {
+        (try? model.bridge.kept(.extensions, on: model.host)) ?? LoadState()
+    }
+
+    private func extensionInspect(id: String, computer: UInt64?) -> LoadState<ExtensionInspect>? {
+        try? model.bridge.kept(.extension(id: id, computer: computer), on: model.host)
+    }
 
     /// The computer shown: the one picked while the state shown has it, else the first one, else none, so
     /// a dropped computer never leaves every row `Not installed`.
     var computer: UInt64? {
-        let state = model.store.projection
+        let state = model.bridge.projection
         return Self.shown(picked: picks.computer.value(in: state?.history), computers: state?.computers.map(\.id) ?? [])
     }
 
     var rows: [ExtensionCatalogRow] {
-        ExtensionCatalog.rows(list: model.store.extensionList.value, projection: model.store.projection, computer: computer)
+        ExtensionCatalog.rows(list: extensionList().value, projection: model.bridge.projection, computer: computer)
     }
 
     /// The extension shown, and marked in the list: the one picked while there is one, else the first.
@@ -86,21 +98,31 @@ final class ExtensionsPanel: PanelPane {
         return rows.first { $0.id == id }
     }
 
+    private func syncAsks() {
+        var asks: [PresenterAsk] = [.extensions]
+        if let row = shown, row.origin != .missing {
+            asks.append(.extension(id: row.id, computer: computer))
+        }
+        PresenterDockAsks.set(asks, owner: self, bridge: model.bridge, window: model.window, host: model.host)
+    }
+
     override func update() {
-        let store = model.store, read = store.extensionList, rows = rows, computer = computer, shown = shown
+        let bridge = model.bridge, win = model.window, host = model.host
+        let read = extensionList(), rows = rows, computer = computer, shown = shown
+        if window != nil { syncAsks() }
         // An action is sent in the history the panel was written in.
-        let history = store.projection?.history
+        let history = bridge.projection?.history
         counts.text = read.value == nil ? "" : Self.countsText(ExtensionCatalog.counts(rows))
-        computers.show((store.projection?.computers ?? []).map { row in
+        computers.show((bridge.projection?.computers ?? []).map { row in
             .init(id: "computer.\(row.id)", title: row.name, detail: row.networkMode.rawValue, isChecked: row.id == computer) { [picks] in
                 picks.computer.set(row.id, in: history)
             }
         })
-        let isImporting = store.extensionImport == .importing, canImport = store.connectionState.isLive && !isImporting
+        let isImporting = win.extensionImport == .importing, canImport = bridge.connectionState(on: host).isLive && !isImporting
         importFile.isBusy = isImporting
         importFile.isEnabled = canImport || isImporting
 
-        var listed: [PanelBlock] = notice(store.extensionImport).map { [$0] } ?? []
+        var listed: [PanelBlock] = notice(win.extensionImport).map { [$0] } ?? []
         if let value = read.value, !value.store.loaded {
             listed.append(.note(.attention, [Copy.storeRefused, value.store.refused].compactMap { $0 }.joined(separator: ": ")))
         }
@@ -116,7 +138,10 @@ final class ExtensionsPanel: PanelPane {
         list.show(listed)
 
         if read.value == nil, let error = read.error {
-            detail.show([Self.placeholder(Copy.notRead, detail: error.userMessage, Copy.readAgain) { Task { await store.loadExtensions() } }])
+            detail.show([Self.placeholder(Copy.notRead, detail: error.userMessage, Copy.readAgain) {
+                win.tryAgain()
+                try? bridge.readAgain(host)
+            }])
             actions.setShown(false)
         } else if read.value == nil {
             detail.show([.reading(Copy.loading, widths: [160, 360, 300, 320, 280, 340, 260])])
@@ -178,12 +203,16 @@ final class ExtensionsPanel: PanelPane {
         let mark = PanelBlock("stale") { OpticalNotice.Tone.attention.mark(size: 10) ?? NSView() }
         return .row("unread.\(text)", (isStale ? [mark] : []) + [
             .text(text, isStale ? .ink3 : .carmine, lines: 2),
-            .button(Copy.readAgain) { [store = model.store] in Task { await store.loadExtensionInspect(id: row.id, computer: computer) } },
+            .button(Copy.readAgain) { [model] in
+                model.window.tryAgain()
+                try? model.bridge.readAgain(model.host)
+            },
         ])
     }
 
     private func described(_ row: ExtensionCatalogRow, on computer: UInt64?, history: String?) -> [PanelBlock] {
-        let store = model.store, inspect = store.extensionInspect(id: row.id, computer: computer), isMissing = row.origin == .missing
+        let bridge = model.bridge, host = model.host
+        let inspect = extensionInspect(id: row.id, computer: computer), isMissing = row.origin == .missing
         let title = Self.title
         var blocks = [PanelBlock("name.\(row.id).\(row.name).\(row.origin)") {
             let origin = Self.tag(ExtensionOriginMark.word(row.origin), isMissing ? .attention : .neutral, why: isMissing ? Copy.missingWhy : nil)
@@ -193,18 +222,18 @@ final class ExtensionsPanel: PanelPane {
         }]
         guard !isMissing else { return blocks + [.text(Copy.missingWhy)] }
         if let about = row.about { blocks.append(.text(about)) }
-        if let grants = inspect?.value?.grants ?? row.grants { blocks += [title(Copy.grants, nil)] + Self.granted(grants, on: store.host) }
+        if let grants = inspect?.value?.grants ?? row.grants { blocks += [title(Copy.grants, nil)] + Self.granted(grants, on: host) }
         if let error = inspect?.error, inspect?.value != nil {
             blocks.append(unread("\(Copy.stale) · \(error.userMessage)", isStale: true, row, computer))
         }
 
-        let target = computer.flatMap { store.projection?.computer($0) }
+        let target = computer.flatMap { bridge.projection?.computer($0) }
         blocks.append(title(Copy.changes, target?.name))
         var changes: [PanelBlock]
         if computer == nil {
             changes = [.text(Copy.pickComputer, .ink3, face: .mono)]
         } else if let plan = inspect?.value?.plan {
-            let lines = ExtensionPlanLines.lines(plan, on: store.host)
+            let lines = ExtensionPlanLines.lines(plan, on: host)
             changes = lines.isEmpty ? [.text(Copy.nothingChanges, .ink3, face: .mono)] : lines.map { .text($0, .ink, face: .mono, selects: true) }
             // Reading a subscription's sign-in is warned of beside the change, before it is turned on.
             let signIn = SubscriptionSignIn.reads(in: plan)
@@ -284,17 +313,17 @@ final class ExtensionsPanel: PanelPane {
     /// The ports of your Mac its presets name, with the grant as a step of its own on the computer
     /// picked: shown whatever the plan says, and never part of enabling.
     private func services(_ presets: [ExtensionServicePreset], on computer: ComputerRow, isEnabled: Bool, history: String?) -> [PanelBlock] {
-        let store = model.store, picks = picks, isLive = store.connectionState.isLive
+        let bridge = model.bridge, win = model.window, host = model.host, picks = picks, isLive = bridge.connectionState(on: host).isLive
         return presets.flatMap { preset -> [PanelBlock] in
-            let port = preset.port, key = ActionKey.service(computer: computer.id, port: port), isBusy = store.actions[key] != nil
+            let port = preset.port, key = ActionKey.service(computer: computer.id, port: port), isBusy = bridge.actions[key] != nil
             let places = ["port": String(port), "name": preset.name, "computer": computer.name]
-            var blocks = [PanelBlock.text(CopyTemplate.fill(ServiceCopy.on(store.host, Copy.servicePreset), places), .ink)]
+            var blocks = [PanelBlock.text(CopyTemplate.fill(ServiceCopy.on(host, Copy.servicePreset), places), .ink)]
             if computer.services.contains(where: { $0.port == port }) {
                 blocks.append(.text(Copy.serviceGrantedAlready, .ink3, size: Plex.Size.caption, face: .mono))
             } else if isEnabled, picks.granting.value(in: history) == port {
                 blocks.append(.text(Copy.serviceGrantStepWhy, .ink3))
                 // A rule outlives the grant it was made for: what decides the calls is said before the grant.
-                if let kept = ServiceRulesKept.kept(store.projection?.rules ?? [], computer: computer.id, port: port) {
+                if let kept = ServiceRulesKept.kept(bridge.projection?.rules ?? [], computer: computer.id, port: port) {
                     blocks.append(.text(kept.text, .ink))
                     if kept.allCalls { blocks.append(.note(.attention, DesignCopy.Hosts.serviceAllCallsWarning)) }
                 }
@@ -302,16 +331,16 @@ final class ExtensionsPanel: PanelPane {
                     .gap, .button(DesignCopy.Hosts.serviceCancel) { picks.granting.set(nil, in: nil) },
                     .button(DesignCopy.Hosts.serviceGrant, .primary, id: "service.preset.\(port).grant", isBusy: isBusy, isEnabled: isLive) {
                         picks.granting.set(nil, in: nil)
-                        store.submit(.grantService(computer: computer.id, port: port, name: ServicePresetLines.grantName(preset)), history: history)
+                        bridge.send(.grantService(computer: computer.id, port: port, name: ServicePresetLines.grantName(preset)), on: host, window: win, history: history)
                     },
                 ], spacing: 6))
             } else if isEnabled {
-                let step = CopyTemplate.fill(ServiceCopy.on(store.host, Copy.serviceGrantStep), places)
+                let step = CopyTemplate.fill(ServiceCopy.on(host, Copy.serviceGrantStep), places)
                 blocks.append(.row("step.\(port)", [.button(step, id: "service.preset.\(port)", isBusy: isBusy, isEnabled: isLive) {
                     picks.granting.set(port, in: history)
                 }, .gap]))
             }
-            if let problem = store.lastProblem(key) { blocks.append(.note(.alert, problem)) }
+            if let problem = bridge.lastProblem(key, on: host) { blocks.append(.note(.alert, problem)) }
             return blocks
         }
     }
@@ -319,16 +348,17 @@ final class ExtensionsPanel: PanelPane {
     /// The foot of the detail: where the extension stands on the computer picked, and what it offers
     /// there. Installing and enabling send the digest of the inspection shown, once it is read.
     private func offered(_ row: ExtensionCatalogRow, on computer: UInt64?, history: String?) -> [PanelBlock] {
-        let store = model.store, isLive = store.connectionState.isLive, digest = store.extensionInspect(id: row.id, computer: computer)?.value?.digest
+        let bridge = model.bridge, win = model.window, host = model.host
+        let isLive = bridge.connectionState(on: host).isLive, digest = extensionInspect(id: row.id, computer: computer)?.value?.digest
         let onKey = computer.map { ActionKey.extensionOn(computer: $0, id: row.id) }, removeKey = ActionKey.extension(id: row.id)
         var blocks: [PanelBlock] = []
         if let computer, let status = row.status {
-            let name = store.projection?.computer(computer)?.name ?? "#\(computer)"
+            let name = bridge.projection?.computer(computer)?.name ?? "#\(computer)"
             blocks.append(.text("\(Copy.on) \(name) · \(ExtensionStatusWord.text(status))", .ink2, face: .mono, lines: 1))
         }
         if let problem = problem(row, on: computer) { blocks.append(.text(problem, .carmine, lines: 2)) }
         blocks.append(.gap)
-        if let underWay = onKey.flatMap({ store.actions[$0] }) ?? store.actions[removeKey] {
+        if let underWay = onKey.flatMap({ bridge.actions[$0] }) ?? bridge.actions[removeKey] {
             return blocks + [.busy(underWay.kind.progressText)]
         }
         return blocks + row.offers.map { offer in
@@ -337,7 +367,7 @@ final class ExtensionsPanel: PanelPane {
             let isMain = offer == .install || offer == .enable, button = PanelBlock.button(
                 Self.offerTitle(offer), isMain ? .primary : .raised, id: "\(ID.panelExtensions).\(offer.rawValue)",
                 isEnabled: isLive && action != nil
-            ) { if let action { store.submit(action, history: history) } }
+            ) { if let action { bridge.send(action, on: host, window: win, history: history) } }
             return PanelBlock(button.id, make: button.make) { view in
                 button.update?(view)
                 // What it changes is told whole, also where it takes more than a tooltip's six words.
@@ -349,8 +379,8 @@ final class ExtensionsPanel: PanelPane {
 
     /// Why the last action on the extension stopped, on the computer picked or on its manifest.
     private func problem(_ row: ExtensionCatalogRow, on computer: UInt64?) -> String? {
-        computer.flatMap { Self.problem(model.store, .extensionOn(computer: $0, id: row.id)) }
-            ?? Self.problem(model.store, .extension(id: row.id))
+        computer.flatMap { Self.problem(model.bridge, .extensionOn(computer: $0, id: row.id), on: model.host) }
+            ?? Self.problem(model.bridge, .extension(id: row.id), on: model.host)
     }
 
     // MARK: What it does
@@ -358,54 +388,42 @@ final class ExtensionsPanel: PanelPane {
     override func mounted(_ isMounted: Bool) {
         guard isMounted else {
             model.shell.clearInlineOverlayEscape(for: .panel(.extensions))
-            return model.store.clearExtensionImport()
+            PresenterDockAsks.clear(owner: self, bridge: model.bridge, window: model.window, host: model.host)
+            return model.window.clearExtensionImport()
         }
+        syncAsks()
         // Escape takes back a grant that waits for its second press, then closes the panel.
         model.shell.registerInlineOverlayEscape(for: .panel(.extensions)) { [picks, model] in
-            guard picks.granting.value(in: model.store.projection?.history) != nil else { return false }
+            guard picks.granting.value(in: model.bridge.projection?.history) != nil else { return false }
             picks.granting.set(nil, in: nil)
             return true
         }
     }
 
-    /// The list and the inspection read before show at once. They are read again each time the panel
-    /// opens, when the extension or the computer picked changes, and on every connection, state read
-    /// again or history changed.
+    /// The list and the inspection read before show at once. They are kept up to date by the
+    /// presenter via `docks` while the panel is open.
     override func follow() -> [Task<Void, Never>] {
-        struct Inspected: Equatable {
-            let reload: WorkspaceReload<ExtensionInspectKey>
-            let isMissing: Bool
-        }
-        func inspect(_ key: ExtensionInspectKey, in store: RavineStore) {
-            guard store.connectionState.isLive else { return }
-            Task { await store.loadExtensionInspect(id: key.id, computer: key.computer) }
-        }
         return [
-            followValue { [model] in WorkspaceReload(id: "extensions", store: model.store) } _: { [model] _, _ in
-                guard model.store.connectionState.isLive else { return }
-                Task { await model.store.loadExtensions() }
-            },
             // The computer picked was dropped: the one shown in its place becomes the one picked.
             followValue { [weak self] in self?.computer } _: { [weak self] _, shown in
                 guard let self else { return }
-                let history = self.model.store.projection?.history
+                let history = self.model.bridge.projection?.history
                 if self.picks.computer.value(in: history) != shown { self.picks.computer.set(shown, in: history) }
             },
-            followValue { [model] in model.store.extensionImport } _: { [picks] _, state in
+            followValue { [model] in model.window.extensionImport } _: { [picks] _, state in
                 if case .imported(let id, _) = state { picks.row = id }
             },
-            followValue { [weak self] () -> Inspected? in
-                guard let self, let row = self.shown else { return nil }
-                let key = ExtensionInspectKey(id: row.id, computer: self.computer)
-                return Inspected(reload: WorkspaceReload(id: key, store: self.model.store), isMissing: row.origin == .missing)
-            } _: { [model] _, shown in
-                if let shown, !shown.isMissing { inspect(shown.reload.id, in: model.store) }
+            followValue { [weak self] () -> ExtensionInspectKey? in
+                guard let self, let row = self.shown, row.origin != .missing else { return nil }
+                return ExtensionInspectKey(id: row.id, computer: self.computer)
+            } _: { [weak self] _, _ in
+                self?.syncAsks()
             },
             // A refusal that the manifest changed since it was shown asks for the inspection again.
             followValue { [weak self] in self.flatMap { panel in panel.shown.flatMap { panel.problem($0, on: panel.computer) } } } _: {
                 [weak self] _, problem in
                 guard let self, problem != nil, let row = self.shown, row.origin != .missing else { return }
-                inspect(ExtensionInspectKey(id: row.id, computer: self.computer), in: self.model.store)
+                try? self.model.bridge.readAgain(self.model.host)
             },
         ]
     }
@@ -413,8 +431,8 @@ final class ExtensionsPanel: PanelPane {
     /// The file is read off the main actor, never past the most the engine takes; one not read says why.
     private func importManifest() {
         guard let url = chooseFile() else { return }
-        let store = model.store
-        Task { _ = await store.importExtension(file: url) }
+        let bridge = model.bridge, win = model.window, host = model.host
+        Task { _ = await win.importExtension(file: url, via: bridge, on: host) }
     }
 }
 
@@ -530,9 +548,9 @@ extension ExtensionsPanel {
 
     /// Why the last action on `key` stopped: a manifest changed since it was shown says to read it
     /// again, in the panel's own words.
-    static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
-        guard let text = store.lastProblem(key) else { return nil }
-        if case .refused(let error)? = store.actions.lastEnd(key)?.end, error.code == .changedSinceShown {
+    static func problem(_ bridge: PresenterBridge, _ key: ActionKey, on host: HostID? = nil) -> String? {
+        guard let text = bridge.lastProblem(key, on: host) else { return nil }
+        if case .refused(let error)? = bridge.actions.lastEnd(key)?.end, error.code == .changedSinceShown {
             return DesignCopy.Extensions.changedSinceShown
         }
         return text

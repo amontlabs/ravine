@@ -4,7 +4,7 @@ import RavineClient
 
 /// The first screen: every computer on one axis of time, each with its card, and History under them. What
 /// is picked in History is a crosshair on the timeline. The switch gives History the whole screen.
-final class OverviewView: Pane {
+final class OverviewView: FollowingPane {
     let canvas = TimelineCanvas(), axis = TimelineAxisView()
     let history: HistoryPane
     let modes: OpticalSegments<OverviewMode>
@@ -14,8 +14,10 @@ final class OverviewView: Pane {
     let note = OpticalLabel("", .ink2, size: Plex.Size.small)
     var cards: [OverviewCard] { column.arrangedSubviews.compactMap { $0 as? OverviewCard } }
 
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState
     private let shell: ShellState
+    private let host: HostID
     private let defaults: UserDefaults
     private let welcome = Pane(background: .e1), lanes = Pane(), column = Stack.column(spacing: 0)
     private lazy var scroll = OpticalScroll(over: lanes)
@@ -27,21 +29,36 @@ final class OverviewView: Pane {
     private var drawnIn: String?
     private var nowNs = GrainBenchClock.nowNs() { didSet { needsUpdateConstraints = true } }
     private var clock: Task<Void, Never>?
-    /// The computers whose checkpoints were asked for and are not here yet.
-    private var reading: Set<UInt64> = []
     private var anchor = HistoryPick<TimelineNodeKey>()
     /// The checkpoint the arrow keys stopped at last.
     private var stop = HistoryPick<OverviewCheckpointStep.Stop>()
     private var drag: (from: Double, height: Double)?
 
-    init(store: RavineStore, shell: ShellState, defaults: UserDefaults = .standard) {
-        self.store = store
+    convenience init(_ model: ShellModel, defaults: UserDefaults = .standard) {
+        self.init(bridge: model.bridge, window: model.window, shell: model.shell, host: model.host, defaults: defaults)
+    }
+
+    convenience init(model: ShellModel, defaults: UserDefaults = .standard) {
+        self.init(model, defaults: defaults)
+    }
+
+    init(
+        bridge: PresenterBridge,
+        window windowState: WindowState,
+        shell: ShellState,
+        host: HostID? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        let resolvedHost = host ?? windowState.host
+        self.bridge = bridge
+        self.windowState = windowState
         self.shell = shell
+        self.host = resolvedHost
         self.defaults = defaults
-        history = HistoryPane(store: store, shell: shell)
+        history = HistoryPane(bridge: bridge, window: windowState, shell: shell, host: resolvedHost)
         modes = OpticalSegments(
-            OverviewMode.allCases, active: store.overviewMode, label: "Overview shows", id: RavineAccessibilityID.overviewMode, compact: true,
-            title: \.title) { store.overviewMode = $0 }
+            OverviewMode.allCases, active: windowState.overviewMode, label: "Overview shows", id: RavineAccessibilityID.overviewMode, compact: true,
+            title: \.title) { [windowState] in windowState.overviewMode = $0 }
         super.init(background: .e1)
         frame.size = NSSize(width: 1260, height: 720)
         [column, rules[1], canvas].forEach(lanes.addSubview)
@@ -51,10 +68,15 @@ final class OverviewView: Pane {
         welcome.center(start)
         [axis, rules[0], scroll, notePlate, divider, history, modes, welcome].forEach(addSubview)
 
-        newComputer.onPress = { shell.open(.newComputer) }
+        newComputer.onPress = { [shell] in shell.open(.newComputer) }
         canvas.onHoverLane = { [weak self] in self?.light($0) }
-        canvas.onOpenComputer = { [weak self] in if self?.isDrawnNow == true { store.openComputer($0) } }
+        canvas.onOpenComputer = { [weak self] id in
+            guard let self, isDrawnNow else { return }
+            windowState.openComputer(id, in: bridge.projection)
+            try? windowState.syncView(to: bridge, host: resolvedHost)
+        }
         canvas.onPickCheckpoint = { [weak self] in self?.pick($0, $1.id, joins: $2) }
+        canvas.onSweepReceipt = { [weak self] computer, span in self?.sweep(computer, span) }
         canvas.onClear = { [weak self] in _ = self?.letGo() }
         history.isFolded = defaults.bool(forKey: Saved.isFolded)
         history.onFold = { [weak self] in self?.fold() }
@@ -69,36 +91,38 @@ final class OverviewView: Pane {
 
     isolated deinit { clock?.cancel() }
 
+    override func follow() -> [Task<Void, Never>] {
+        followRecords(
+            bridge: { [bridge] in bridge },
+            window: { [windowState] in windowState },
+            host: { [host] in host },
+            isShown: { [weak self] in self?.window?.occlusionState.contains(.visible) == true })
+    }
+
     // MARK: What it shows
 
     override func update() {
-        drawnIn = store.projection?.history
-        model = .build(store: store, nowNs: nowNs, restoreArcCache: restores)
+        let current = bridge.projection?.history
+        drawnIn = current
+        model = .build(bridge: bridge, window: windowState, nowNs: nowNs, host: host, restoreArcCache: restores)
         welcome.isHidden = !model.lanes.isEmpty
         for view in [axis, scroll, divider, history, modes] + rules { view.isHidden = model.lanes.isEmpty }
-        modes.active = store.overviewMode
-        axis.apply(model.range, recorderBehind: store.connectionState.isLive && store.fleetSummary.recorderState == .behind)
-        canvas.apply(model) { [store] in store.feed($0).grain }
-        canvas.anchor = anchor.value(in: store.projection?.history)
-        column.sync(model.lanes, make: { [store, shell] _ in OverviewCard(store, shell) }, update: { card, lane in card.lane = lane })
+        modes.active = windowState.overviewMode
+        axis.apply(
+            model.range,
+            recorderBehind: bridge.connectionState(on: host).isLive
+                && (bridge.host(host)?.summary ?? bridge.fleetSummary).recorderState == .behind)
+        canvas.apply(model, bridge: bridge, on: host)
+        canvas.anchor = anchor.value(in: current)
+        column.sync(model.lanes, make: { [bridge, windowState, shell, host] _ in
+            OverviewCard(bridge: bridge, window: windowState, shell: shell, host: host)
+        }, update: { card, lane in card.lane = lane })
         for (index, card) in cards.enumerated() { card.onHover = { [weak self] in self?.light($0 ? index : nil) } }
         showCrosshair()
-        readCheckpoints()
         needsLayout = true
     }
 
-    private var isDrawnNow: Bool { store.projection?.history == drawnIn }
-
-    /// Asks for the checkpoints of each computer that has none read, once.
-    private func readCheckpoints() {
-        guard store.connectionState.isLive else { return }
-        for id in store.fleetSummary.computers.map(\.id) where store.checkpointsByComputer[id] == nil && reading.insert(id).inserted {
-            Task { [weak self, store] in
-                await store.loadCheckpoints(computer: id)
-                self?.reading.remove(id)
-            }
-        }
-    }
+    private var isDrawnNow: Bool { bridge.projection?.history == drawnIn }
 
     private func light(_ lane: Int?) {
         canvas.litLane = lane
@@ -107,7 +131,7 @@ final class OverviewView: Pane {
 
     /// The moment picked in History, or the checkpoint the arrows stopped at, on the axis and every lane.
     private func showCrosshair() {
-        let current = store.projection?.history, stop = stop.value(in: current)
+        let current = bridge.projection?.history, stop = stop.value(in: current)
         let cross = history.selectedEntry.flatMap { Self.crosshair(at: $0, in: current) } ?? stop.map { TimelineCrosshair(timeNs: $0.ns, computer: $0.computer) }
         let isNew = cross?.computer != canvas.crosshair?.computer
         canvas.crosshair = cross
@@ -143,7 +167,7 @@ final class OverviewView: Pane {
     override func layout() {
         super.layout()
         let room = NSSize(width: bounds.width - safeAreaInsets.right, height: bounds.height), bar = OverviewSplit.barHeight
-        let isWhole = store.overviewMode == .history && !model.lanes.isEmpty
+        let isWhole = windowState.overviewMode == .history && !model.lanes.isEmpty
         let rail = bounds.width < Metrics.narrowBreakpoint ? TimelineLayout.narrowRail : TimelineLayout.wideRail
         let foot = isWhole ? room.height : bar + (history.isFolded ? 0 : rowsHeight)
         let top = isWhole ? 0 : max(0, room.height - foot - OverviewSplit.dividerHeight)
@@ -206,9 +230,13 @@ final class OverviewView: Pane {
         canvas.anchor = anchor.value(in: history)
         note.text = ""
         if !joins {
-            store.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint))
+            if windowState.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint), in: bridge.projection) {
+                try? windowState.syncView(to: bridge, host: host)
+            }
         } else if let first, let span = model.causalSpan(between: first, and: key) {
-            store.openReceipt(computer: span.computer, span: span.span)
+            if windowState.openReceipt(computer: span.computer, span: span.span, in: bridge.projection) {
+                try? windowState.syncView(to: bridge, host: host)
+            }
         } else if let first {
             note.text = "#\(min(first.checkpoint, checkpoint)) is not on the way to #\(max(first.checkpoint, checkpoint))"
         } else {
@@ -217,16 +245,28 @@ final class OverviewView: Pane {
         needsLayout = true
     }
 
+    /// Opens the receipt swept out by dragging across two causally related checkpoints on the timeline.
+    private func sweep(_ computer: UInt64, _ span: ReceiptSpan) {
+        guard isDrawnNow else { return }
+        anchor.set(nil, in: nil)
+        canvas.anchor = nil
+        note.text = ""
+        if windowState.openReceipt(computer: computer, span: span, in: bridge.projection) {
+            try? windowState.syncView(to: bridge, host: host)
+        }
+        needsLayout = true
+    }
+
     /// Goes to the checkpoint before or after the last one, by time, and to its entry in History.
     private func step(_ delta: Int) {
-        let current = store.projection?.history
-        let stops = store.fleetSummary.computers.flatMap { computer in
-            (store.checkpointsByComputer[computer.id]?.value ?? []).map {
+        let current = bridge.projection?.history
+        let stops = (bridge.host(host)?.summary ?? bridge.fleetSummary).computers.flatMap { computer in
+            ((try? bridge.kept(.checkpoints(computer: computer.id), on: host).value) ?? []).map {
                 OverviewCheckpointStep.Stop(computer: computer.id, checkpoint: $0.id, ns: $0.createdAtNs)
             }
         }
         guard let next = OverviewCheckpointStep.next(from: stop.value(in: current), delta: delta, in: stops) else { return }
-        history.select(OverviewCheckpointStep.entry(for: next, in: store.visibleHistory, current: current)?.id)
+        history.select(OverviewCheckpointStep.entry(for: next, in: history.visibleEntries, current: current)?.id)
         stop.set(next, in: current)
         showCrosshair()
     }
@@ -234,12 +274,13 @@ final class OverviewView: Pane {
     /// Lets go of what is open or picked here, the last thing first. Whether there was one.
     @discardableResult
     private func letGo() -> Bool {
+        if canvas.cancelSweepDrag() { return true }
         if cards.contains(where: { $0.aperture.closePreview() }) { return true }
         if history.asking != nil {
             history.ask(nil)
             return true
         }
-        let current = store.projection?.history
+        let current = bridge.projection?.history
         guard history.selected != nil || stop.value(in: current) != nil || canvas.anchor != nil || !note.text.isEmpty else { return false }
         history.select(nil)
         stop.set(nil, in: nil)
@@ -324,8 +365,10 @@ final class OverviewCard: Pane {
     /// What the menu offers, each action with the history the card was drawn in.
     private(set) var offers: [MenuSurface.Item] = []
 
-    private let store: RavineStore
+    private let bridge: PresenterBridge
+    private let windowState: WindowState
     private let shell: ShellState
+    private let host: HostID
     private let name = OpticalLabel(weight: .semibold), detail = OpticalLabel("", .ink3, size: Plex.Size.caption)
     private let badges = Stack.row(spacing: 4), spinner = Spinner(size: 14, .ink3)
     private let forkFrom = OpticalLabel("", .ink3, size: Plex.Size.caption)
@@ -335,11 +378,13 @@ final class OverviewCard: Pane {
     private var fork = HistoryPick<UInt64>() { didSet { needsUpdateConstraints = true } }
     /// The history the card was drawn in, in which its numbers name what it shows.
     private var drawnIn: String?
-    private var isDrawnNow: Bool { store.projection?.history == drawnIn }
+    private var isDrawnNow: Bool { bridge.projection?.history == drawnIn }
 
-    init(_ store: RavineStore, _ shell: ShellState) {
-        self.store = store
+    init(bridge: PresenterBridge, window windowState: WindowState, shell: ShellState, host: HostID? = nil) {
+        self.bridge = bridge
+        self.windowState = windowState
         self.shell = shell
+        self.host = host ?? windowState.host
         super.init(background: .e1)
         fix(height: TimelineLayout.laneHeight)
         let line = OpticalDivider()
@@ -381,21 +426,22 @@ final class OverviewCard: Pane {
     private func show(_ action: PendingRecordAction) {
         guard let id = lane?.computerId, isDrawnNow else { return }
         shell.requestRecordNavigation(computer: id, action: action)
-        store.openComputer(id)
-        store.selectLens(.record, computer: id)
+        windowState.openComputer(id, in: bridge.projection)
+        windowState.selectLens(.record, computer: id, in: bridge.projection)
+        try? windowState.syncView(to: bridge, host: host)
     }
 
     override func update() {
-        drawnIn = store.projection?.history
+        drawnIn = bridge.projection?.history
         guard let lane else { return }
-        let row = lane.computerId.flatMap { id in store.projection?.computer(id) }, history = drawnIn
+        let row = lane.computerId.flatMap { id in bridge.projection?.computer(id) }, history = drawnIn
         name.text = lane.name
         name.paint = lane.isGhost ? .ink2 : lane.state == .stopped ? .ink3 : .ink
         spinner.isHidden = row != nil
         aperture.isHidden = row == nil
         more.setShown(row != nil)
         // The image of a new computer is downloaded and unpacked first.
-        let base = lane.state == .settingUp && lane.parentComputerId == nil ? store.baseImageStatus?.compactSubtitle : nil
+        let base = lane.state == .settingUp && lane.parentComputerId == nil ? bridge.fleet.baseImageStatus?.compactSubtitle : nil
         detail.text = base ?? lane.ghostSubtitle ?? (lane.state == .settingUp ? DesignCopy.StateWord.settingUp : "")
         detail.isHidden = detail.text.isEmpty
         marks = row.map { readMarks(of: $0, lane) } ?? []
@@ -406,7 +452,11 @@ final class OverviewCard: Pane {
         let state = detail.isHidden ? lane.state.workbenchWord(lane.pauseCause) : detail.text
         face.setAccessibilityLabel(([lane.name, state] + marks.map(\.text)).joined(separator: ", "))
         face.setAccessibilityHelp(row == nil ? nil : "Opens the computer live")
-        face.onPress = { [weak self] in if let self, let row, isDrawnNow { store.openComputer(row.id) } }
+        face.onPress = { [weak self] in
+            guard let self, let row, isDrawnNow else { return }
+            windowState.openComputer(row.id, in: bridge.projection)
+            try? windowState.syncView(to: bridge, host: host)
+        }
         offers = row.map { actions(on: $0, history) } ?? []
         more.setAccessibilityLabel("Actions for \(lane.name)")
         more.onPress = { [weak self] in
@@ -416,19 +466,24 @@ final class OverviewCard: Pane {
     }
 
     private func readMarks(of row: ComputerRow, _ lane: OverviewWorkbenchModel.Lane) -> [Mark] {
-        let summary = store.fleetSummary.computers.first { $0.id == row.id }, feed = store.feed(row.id)
+        let summary = (bridge.host(host)?.summary ?? bridge.fleetSummary).computers.first { $0.id == row.id }
+        let meta = try? bridge.feedMeta(computer: row.id, on: host)
         if let summary {
             aperture.apply(
-                ApertureModel(
-                    summary: summary, profile: feed.aperture, waiting: lane.heldRequestCount + lane.waitingLinkCount,
-                    connected: store.connectionState.isConnected),
-                pulseToken: feed.pulseToken, pulseStratum: feed.pulseStratum, denialToken: feed.denialToken)
+                ShellAperture.model(
+                    summary,
+                    waiting: lane.heldRequestCount + lane.waitingLinkCount,
+                    in: bridge,
+                    on: host),
+                pulseToken: Int(meta?.pulses ?? 0),
+                pulseStratum: meta?.pulseStratum,
+                denialToken: Int(meta?.denials ?? 0))
         }
         let alerts = OverviewLaneAlerts(summary: summary, held: lane.heldRequestCount, links: lane.waitingLinkCount).alerts
         let shown = alerts.map { Mark(text: $0.text, tone: $0.tone) }
         // What is wrong with the record or what a program is refused comes first: the last ones give way.
-        let state: [Mark] = if store.computerIsHeld(row.id) {
-            [Mark(text: store.computerBusyTitle(row), tone: .neutral)]
+        let state: [Mark] = if bridge.computerIsHeld(row.id) {
+            [Mark(text: bridge.computerBusyTitle(row), tone: .neutral)]
         } else if row.state == .notObserved || row.pauseCause != nil {
             [Mark(text: row.stateWordBesideMark, tone: .attention)]
         } else {
@@ -439,17 +494,43 @@ final class OverviewCard: Pane {
 
     // MARK: What can be done
 
+    @discardableResult
+    private func submit(_ action: UserAction, history: String?) -> Submission {
+        if action.namesByNumber, let history, history != bridge.projection?.history {
+            action.discard()
+            windowState.pushToast(.warning, UserText.otherHistory)
+            return .notStarted(.otherHistory)
+        }
+        guard bridge.connectionState(on: host).isLive, bridge.projection != nil else {
+            action.discard()
+            windowState.pushToast(.warning, UserText.notConnectedForAction)
+            return .notStarted(.notConnected)
+        }
+        do {
+            let result = try bridge.act(action, on: host, history: history)
+            if case .notStarted(.otherHistory) = result {
+                windowState.pushToast(.warning, UserText.otherHistory)
+            } else if case .notStarted(.notConnected) = result {
+                windowState.pushToast(.warning, UserText.notConnectedForAction)
+            }
+            return result
+        } catch {
+            windowState.pushToast(.error, host.placed(error.userMessage))
+            return .notStarted(.notConnected)
+        }
+    }
+
     private func actions(on row: ComputerRow, _ history: String?) -> [MenuSurface.Item] {
-        let id = row.id, isLive = store.connectionState.isLive, isFree = isLive && !store.computerIsHeld(id)
+        let id = row.id, isLive = bridge.connectionState(on: host).isLive, isFree = isLive && !bridge.computerIsHeld(id)
         func act(_ symbol: String, _ action: UserAction) -> MenuSurface.Item {
-            .init(id: action.kind.rawValue, title: action.kind.title, symbol: symbol, isEnabled: isFree) { [store] in
-                store.submit(action, history: history)
+            .init(id: action.kind.rawValue, title: action.kind.title, symbol: symbol, isEnabled: isFree) { [weak self] in
+                self?.submit(action, history: history)
             }
         }
-        let held = (store.projection?.askLines ?? []).filter { $0.computer == id && $0.status == .held }
+        let held = (bridge.projection?.askLines ?? []).filter { $0.computer == id && $0.status == .held }
         var items = held.prefix(3).flatMap { answers(to: $0, revision: row.askRevision, isLive: isLive, history) }
         if !items.isEmpty { items = [.heading("Waiting for you")] + items + [.divider("asks")] }
-        if let line = store.feed(id).verifyFailure?.seq {
+        if let line = bridge.verifyFailure(of: id, on: host)?.seq {
             items.append(.init(id: "damage", title: "Show the damaged line", symbol: "exclamationmark.triangle", tone: .danger) { [weak self] in
                 self?.show(.jump(line))
             })
@@ -465,7 +546,7 @@ final class OverviewCard: Pane {
                 shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: history))
             })
         }
-        let last = store.checkpointsByComputer[id]?.value?.max { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
+        let last = (try? bridge.kept(.checkpoints(computer: id), on: host).value)?.max { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
         items.append(.init(
             id: "fork", title: last.map { "Fork from #\($0.id)…" } ?? "Fork…", symbol: "arrow.triangle.branch", isEnabled: isLive && last != nil
         ) { [weak self] in
@@ -480,13 +561,13 @@ final class OverviewCard: Pane {
     /// The answers for one request alone. One too long to read here is allowed only where it is read whole.
     private func answers(to ask: AskLineRow, revision: UInt64, isLive: Bool, _ history: String?) -> [MenuSurface.Item] {
         let whole = AskAnswers.whole(ask, from: ask.isServiceCall ? "127.0.0.1:\(ask.service)" : ask.destination)
-        let isFree = isLive && store.actions[.askLine(computer: ask.computer, line: ask.line)] == nil
+        let isFree = isLive && bridge.actions[.askLine(computer: ask.computer, line: ask.line)] == nil
         let actions: [AskAction] = whole.count <= 80 ? [.deny, .allowOnce] : [.deny]
         return actions.map { action in
             let answer = UserAction.answerAsk(
                 computer: ask.computer, fingerprint: ask.fingerprint, line: ask.line, action: action, revision: revision)
-            return MenuSurface.Item(id: "ask.\(ask.line).\(action.rawValue)", title: action.title, detail: whole, isEnabled: isFree) { [store] in
-                store.submit(answer, history: history)
+            return MenuSurface.Item(id: "ask.\(ask.line).\(action.rawValue)", title: action.title, detail: whole, isEnabled: isFree) { [weak self] in
+                self?.submit(answer, history: history)
             }
         }
     }
@@ -503,7 +584,7 @@ final class OverviewCard: Pane {
         forkFrom.text = "Starts \(row.networkMode == .closed ? "closed" : "limited"), from #\(from)"
         forkName.onSubmit = { [weak self] in
             guard let self, case let name = forkName.text.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return }
-            if case .started = store.submit(.fork(computer: row.id, checkpoint: from, name: name), history: history) {
+            if case .started = submit(.fork(computer: row.id, checkpoint: from, name: name), history: history) {
                 fork.set(nil, in: nil)
             }
         }

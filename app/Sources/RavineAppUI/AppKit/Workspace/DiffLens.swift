@@ -9,12 +9,21 @@ import RavineClient
 /// change is ever made up.
 @MainActor @Observable
 final class DiffLens: WorkspaceLens {
+    struct DiffPair: Equatable, Sendable {
+        let from: UInt64
+        let to: UInt64
+    }
+
+    /// Observed properties read by `selected`, `subject`, and `notListed`.
+    private(set) var files: [DiffRow] = []
+    private(set) var pair: DiffPair?
+    private(set) var hasDiff = false
+
     @ObservationIgnored private let over: DiffHead
     @ObservationIgnored private var facts = Facts()
-    @ObservationIgnored private var files: [DiffRow] = []
-    @ObservationIgnored private var pair: (from: UInt64, to: UInt64)?
     @ObservationIgnored private var kept = LastValueCache<FactsKey, Facts>()
     @ObservationIgnored private var pages = ListPages<PageKey>()
+    @ObservationIgnored private var activeDiffAsk: PresenterAsk?
 
     /// What the record and the receipt say of the files of the span compared.
     private struct Facts {
@@ -34,10 +43,19 @@ final class DiffLens: WorkspaceLens {
     }
     private enum Fact: Hashable, Sendable { case gap(String), receipt(Int), line(RecordLineID) }
 
-    init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
-        over = DiffHead(store, computer)
-        super.init(.diff, store, computer, filter)
+    init(
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        _ filter: LensFilter,
+        host: HostID? = nil
+    ) {
+        let resolvedHost = host ?? windowState.host
+        over = DiffHead(bridge, computer, host: resolvedHost)
+        super.init(.diff, bridge, windowState, computer, filter, host: resolvedHost)
     }
+
+    isolated deinit { clearDiffAsk() }
 
     /// A line of the record shown over the files was pressed.
     var onOpen: ((RowID) -> Void)? {
@@ -48,26 +66,55 @@ final class DiffLens: WorkspaceLens {
 
     /// The two checkpoints the engine compares for `scope`.
     private func key(_ scope: ComputerScope) -> DiffKey? {
-        ReceiptWay(store: store, computer: computer).compared(scope).map { DiffKey(computer: computer, from: $0.from, to: $0.to) }
+        ReceiptWay(bridge: bridge, computer: computer, on: host).compared(scope)
+            .map { DiffKey(computer: computer, from: $0.from, to: $0.to) }
     }
 
     override func follow() -> [Task<Void, Never>] {
-        [followTask { [store, computer, weak self] in
-            WorkspaceReload(id: self?.key(store.scope(of: computer)), store: store)
-        } _: { [store] asked in
-            if let key = asked.id, asked.isLive { await store.readDiffUntilWhole(key) }
+        [Task { @MainActor [weak self] in
+            defer { self?.clearDiffAsk() }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+            }
         }]
+    }
+
+    private func syncDiffAsk(_ key: DiffKey?) {
+        let wanted = key.map { PresenterAsk.diff(computer: $0.computer, from: $0.from, to: $0.to) }
+        guard wanted != activeDiffAsk else { return }
+        activeDiffAsk = wanted
+        PresenterDockAsks.set(wanted.map { [$0] } ?? [], owner: self, bridge: bridge, window: windowState, host: host)
+    }
+
+    private func clearDiffAsk() {
+        guard activeDiffAsk != nil else { return }
+        activeDiffAsk = nil
+        PresenterDockAsks.clear(owner: self, bridge: bridge, window: windowState, host: host)
     }
 
     // MARK: Reading
 
     override func read() {
         guard let scene else { return }
-        let key = key(scene.scope), state = key.flatMap { store.diffCache[$0] }, diff = state?.value
-        if let pair, let key, pair != (key.from, key.to) { picked = nil }
-        pair = key.map { ($0.from, $0.to) }
+        let key = key(scene.scope)
+        let nextPair = key.map { DiffPair(from: $0.from, to: $0.to) }
+        // Clear any picked row whenever transitioning away from a non-nil pair (including `(1,2) -> nil -> (2,3)`),
+        // while keeping an early pick made before any pair existed (`nil -> (1,2)`).
+        if pair != nil, pair != nextPair {
+            picked = nil
+        }
+        if pair != nextPair { pair = nextPair }
+        syncDiffAsk(key)
+
+        let state: LoadState<CheckpointDiff>? = key.flatMap { try? bridge.diff($0, on: host) }
+        let diff = state?.value
+        let nextHasDiff = diff != nil
+        if hasDiff != nextHasDiff { hasDiff = nextHasDiff }
+
         let factsKey = readFacts(scene, diff)
-        files = diff?.rows ?? []
+        let nextFiles = diff?.rows ?? []
+        if files != nextFiles { files = nextFiles }
+
         let shown = DiffRowText.filter(files, query: filter.search)
         rows = pages.page(for: PageKey(facts: factsKey, files: diff == nil ? nil : shown, search: filter.search)) {
             diff == nil ? factRows(scene.damage) : facts.gaps.map(Self.row) + shown.map(Self.row)
@@ -92,19 +139,22 @@ final class DiffLens: WorkspaceLens {
             scope = .receipt(ReceiptSpan(from: pair.from, to: pair.to))
         }
         let key = FactsKey(
-            span: WorkspaceSpanCache.makeKey(store: store, computerId: computer, scope: scope), scope: scene.scope, gaps: diff?.gaps,
-            omitted: diff?.omittedGaps ?? 0, damage: scene.damage)
+            span: WorkspaceSpanCache.makeKey(bridge: bridge, computerId: computer, scope: scope, on: host, receiptShown: !scene.scope.isLive),
+            scope: scene.scope, gaps: diff?.gaps, omitted: diff?.omittedGaps ?? 0, damage: scene.damage)
         facts = kept.value(for: key) {
             let isLive = scene.scope.isLive
             var facts = Facts(), receiptGaps: [PresentedFact] = []
             if case .receipt(let receipt) = scene.scope,
-               let read = store.receiptPresentation(WorkspaceScoping.receiptKey(computer: computer, span: receipt)) {
-                let all = WorkspaceReceiptFacts(read)
+               let detail = try? bridge.kept(.receipt(computer: computer, from: receipt.from, to: receipt.to), on: host).value
+            {
+                let all = WorkspaceReceiptFacts(ReceiptPresentation(detail: detail))
                 facts.receipt = all.items.filter { $0.factKind == .fileChange }
                 facts.receiptLeftOut = all.leftOut
                 receiptGaps = all.items.filter { $0.kind == .gap }
             }
-            let span = isLive ? WorkspaceScoping.span(store: store, computer: computer, scope: scope, receiptShown: false) : scene.span
+            let span = isLive
+                ? WorkspaceScoping.span(bridge: bridge, computer: computer, scope: scope, on: host, receiptShown: false)
+                : scene.span
             facts.span = span
             facts.lines = DiffLens.changesSeen(in: span.receiptLines)
             facts.byPath = DiffLens.byPath(facts.lines)
@@ -112,16 +162,27 @@ final class DiffLens: WorkspaceLens {
             var computers: [UInt64] = []
             for id in span.window.ancestors.map(\.computer) where id != computer && computers.last != id { computers.append(id) }
             computers.append(computer)
+            var sinceByComputer: [UInt64: PresenterSinceCheckpoint] = [:]
+            for id in computers {
+                if let since = try? bridge.sinceCheckpoint(computer: id, on: host) {
+                    sinceByComputer[id] = since
+                }
+            }
+            let ownCheckpoints = Set(((try? bridge.kept(.checkpoints(computer: computer), on: host).value) ?? []).map(\.id))
             facts.gaps = DiffGapItem.of(
-                lines: span.receiptLines, receiptGaps: receiptGaps, diff: diff,
-                fileGaps: computers.flatMap { store.recordsByComputer[$0]?.value?.fileGaps ?? [] }, computer: computer, pin: nil,
+                lines: span.receiptLines,
+                receiptGaps: receiptGaps,
+                diff: diff,
+                fileGaps: computers.flatMap { sinceByComputer[$0]?.fileGapLines ?? [] },
+                computer: computer,
+                pin: nil,
                 acrossAFork: DiffGapItem.crossesAFork(
                     window: span.window, from: pair?.from, computer: computer,
-                    own: Set((store.checkpointsByComputer[computer]?.value ?? []).map(\.id)), forkedAt: scene.computer.parentCheckpoint),
+                    own: ownCheckpoints, forkedAt: scene.computer.parentCheckpoint),
                 // Cut by line, the span holds the lines of the receipt and no other.
                 receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq,
                 mayHideFiles: { fields, of in
-                    (of.map { [$0] } ?? computers).contains { store.recordsByComputer[$0]?.value?.mayHideFiles(fields) ?? true }
+                    DiffGapItem.mayHideFiles(fields, computer: of, among: computers, since: sinceByComputer)
                 }
             ).map { gap in
                 // A gap is damaged with the record it is a line of, which can be that of a computer above.
@@ -191,7 +252,7 @@ final class DiffLens: WorkspaceLens {
             remarks.append(LensRemark(id: "diff", mark: .symbol("info.circle", .ink3), text: blank.text))
         }
         guard rows.count > 0 else { return remarks }
-        if let span = facts.span { remarks += LensRemark.of(span, store, computer, isCut: span.isCut) }
+        if let span = facts.span { remarks += LensRemark.of(span, bridge, windowState, computer, on: host, isCut: span.isCut) }
         if let more = facts.receiptLeftOut {
             remarks.append(LensRemark(
                 id: "receipt", mark: .symbol("square.and.arrow.up", .ink3), text: more == 1
@@ -210,34 +271,38 @@ final class DiffLens: WorkspaceLens {
         }
         if state?.unsupportedReason != nil {
             guard let span = facts.span else { return nil }
-            if let state = LensBlank.of(span, store, computer) { return state }
+            if let state = LensBlank.of(span, bridge, windowState, computer, on: host) { return state }
             return SpanWholeness(span).mayLackLines || facts.receiptLeftOut != nil
                 ? nil : LensBlank("The record holds no file change for this span.")
         }
         if let error = state?.error {
-            return LensBlank(store.readText(error), isAlert: true, acts: [LensAct("Try again") { [store] in store.tryAgain() }])
+            return LensBlank(bridge.readText(error, on: host), isAlert: true, acts: [LensAct("Try again") { [bridge, windowState, host] in
+                windowState.tryAgain()
+                try? bridge.readAgain(host)
+            }])
         }
-        guard store.connectionState.isLive else { return LensBlank(store.connectionState.userMessage) }
+        guard bridge.connectionState(on: host).isLive else { return LensBlank(bridge.connectionState(on: host).userMessage) }
         return LensBlank("Reading the diff of #\(pair.from) → #\(pair.to)", isReading: true)
     }
 
     /// Why there are no two checkpoints to compare.
     private func noPair(_ scene: WorkspaceScene) -> LensBlank? {
-        let state = store.checkpointsByComputer[computer]
+        let state = try? bridge.kept(.checkpoints(computer: computer), on: host)
         guard state?.value != nil else {
             if let reason = state?.unsupportedReason { return LensBlank(reason) }
             if let error = state?.error {
-                return LensBlank(store.readText(error), isAlert: true, acts: [LensAct("Try again") { [store, computer] in
-                    Task { await store.loadCheckpoints(computer: computer) }
+                return LensBlank(bridge.readText(error, on: host), isAlert: true, acts: [LensAct("Try again") { [bridge, windowState, host] in
+                    windowState.tryAgain()
+                    try? bridge.readAgain(host)
                 }])
             }
-            guard store.connectionState.isLive else { return LensBlank(store.connectionState.userMessage) }
+            guard bridge.connectionState(on: host).isLive else { return LensBlank(bridge.connectionState(on: host).userMessage) }
             return LensBlank("Reading the checkpoints of this computer", isReading: true)
         }
         if case .receipt(let span) = scene.scope {
             return LensBlank("#\(span.to) is the first checkpoint of this computer, so there is none before it to compare.")
         }
-        if let at = ReceiptWay(store: store, computer: computer).nothingSince {
+        if let at = ReceiptWay(bridge: bridge, computer: computer, on: host).nothingSince {
             return LensBlank("This computer went on from #\(at), and no checkpoint was saved since to compare with it.")
         }
         return LensBlank("Save two checkpoints to compare their files.")
@@ -245,9 +310,10 @@ final class DiffLens: WorkspaceLens {
 
     // MARK: The row picked
 
-    /// A file asked for that the comparison does not list. No other is selected in its place.
-    private var notListed: FilePath? {
-        guard pair != nil, let file: FilePath = picked?.value(), !files.contains(where: { $0.file == file }) else { return nil }
+    /// A file asked for that the loaded comparison does not list. No other is selected in its place.
+    /// Gated on `hasDiff` so `"Not among the changes from #from to #to."` never flashes while loading.
+    var notListed: FilePath? {
+        guard hasDiff, pair != nil, let file: FilePath = picked?.value(), !files.contains(where: { $0.file == file }) else { return nil }
         return file
     }
 
@@ -290,7 +356,7 @@ final class DiffLens: WorkspaceLens {
                 .init(name: "kind", value: row.kind.rawValue), .init(name: "before", value: size(row.sizeBefore)),
                 .init(name: "after", value: size(row.sizeAfter)), .init(name: "change", value: DiffRowText.size(row)),
             ]
-        } else if let pair {
+        } else if hasDiff, let pair {
             note = .fields([.init(name: "diff", value: DiffRowText.notListed(from: pair.from, to: pair.to), tone: .ink2, mono: false)])
         }
         return [.head(name), .fields(fields)] + [note].compactMap { $0 } + changes(of: file)
@@ -301,7 +367,7 @@ final class DiffLens: WorkspaceLens {
         let lines = facts.byPath[file] ?? [], whole = facts.span.map(SpanWholeness.init) ?? SpanWholeness()
         var blocks = Self.lacking(whole, "Lines about this path may be missing")
         guard lines.isEmpty else { return blocks + [.rows("Recorded changes", oldestFirst: lines.reversed().map(link))] }
-        let state = facts.span.flatMap { LensBlank.of($0, store, computer)?.text }
+        let state = facts.span.flatMap { LensBlank.of($0, bridge, windowState, computer, on: host)?.text }
         if let said = state ?? (whole.mayLackLines ? nil : "The record holds no line about this path for this span.") {
             blocks += [.section("Recorded changes", detail: "0"), .fields([.init(name: "record", value: said, tone: .ink3, mono: false)])]
         }
@@ -341,8 +407,9 @@ private final class DiffHead: Pane {
     private static let shown = 8
 
     var onOpen: ((RowID) -> Void)?
-    private let store: RavineStore
+    private let bridge: PresenterBridge
     private let computer: UInt64
+    private let host: HostID
     private let recent = ListHead([("", nil)]), table = RowTable(label: "Files changed since the last checkpoint", identifier: "ravine.workspace.diff.since")
     private let none = OpticalLabel("", .ink3, size: Plex.Size.small)
     private let noneRow = Pane(background: .e1)
@@ -351,12 +418,13 @@ private final class DiffHead: Pane {
     private var kept = LastValueCache<SinceKey, DiffSince?>()
     private var pages = ListPages<RowsKey>()
 
-    private struct SinceKey: Equatable { let version: UInt64, history: String?, forkedAt: UInt64?, isStale: Bool }
+    private struct SinceKey: Equatable { let recordVersion: UInt64, logVersion: UInt64, history: String?, isStale: Bool }
     private struct RowsKey: Equatable { let since: SinceKey, search: String, damage: RecordDamage }
 
-    init(_ store: RavineStore, _ computer: UInt64) {
-        self.store = store
+    init(_ bridge: PresenterBridge, _ computer: UInt64, host: HostID) {
+        self.bridge = bridge
         self.computer = computer
+        self.host = host
         super.init(background: .e1)
         noneRow.pin(none, x: 16)
         noneRow.fix(height: DesignTokens.Layout.rowHeight)
@@ -372,7 +440,7 @@ private final class DiffHead: Pane {
         }
     }
 
-    func show(_ scene: WorkspaceScene, pair: (from: UInt64, to: UInt64)?, search: String) {
+    func show(_ scene: WorkspaceScene, pair: DiffLens.DiffPair?, search: String) {
         let named: (String, String)? = if let pair {
             ("#\(pair.from)", "#\(pair.to)")
         } else if case .receipt(let span) = scene.scope {
@@ -384,12 +452,14 @@ private final class DiffHead: Pane {
         ends.detail.text = named.map { "\($0) → \($1)" } ?? ""
         ends.detail.isHidden = named == nil
 
-        let state = store.recordsByComputer[computer]
+        let logVersion = (try? bridge.feedMeta(computer: computer, on: host).logVersion) ?? 0
         let key = SinceKey(
-            version: store.recordVersion(of: computer), history: scene.history, forkedAt: scene.computer.parentCheckpoint,
-            isStale: state?.error != nil)
-        let since = scene.scope.isLive ? state?.value.flatMap { log in
-            kept.value(for: key) { DiffSince(log: log, forkedAt: key.forkedAt, isStale: key.isStale) }
+            recordVersion: bridge.recordVersion,
+            logVersion: logVersion,
+            history: scene.history,
+            isStale: scene.span.staleError != nil)
+        let since: DiffSince? = scene.scope.isLive ? kept.value(for: key) {
+            DiffSince(bridge: bridge, computer: computer, on: host, isStale: key.isStale)
         } : nil
         guard let since else { return [recent, table, noneRow].forEach { $0.setShown(false) } }
         let count = since.files.count

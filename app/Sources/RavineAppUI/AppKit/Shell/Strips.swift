@@ -25,74 +25,74 @@ struct HealthRow: Hashable, Identifiable {
 
     /// Every row there is a reason for now, the connection first.
     @MainActor static func rows(_ model: ShellModel) -> [HealthRow] {
-        let store = model.store
-        guard let history = store.projection?.history else { return [] }
+        let bridge = model.bridge, window = model.window, host = model.host
+        guard let history = bridge.projection?.history, bridge.shownHost == host else { return [] }
         var rows: [HealthRow] = []
-        let unknown = store.actions.underWay.filter(\.isUnknown)
-        let unknownSaysIt = store.connectionState == .resyncing(reason: .outcomeUnknown) && !unknown.isEmpty
-        if !store.connectionState.isConnected {
+        let conn = bridge.connectionState(on: host)
+        let unknown = bridge.actions.underWay.filter(\.isUnknown)
+        let unknownSaysIt = conn == .resyncing(reason: .outcomeUnknown) && !unknown.isEmpty
+        if !conn.isConnected {
             rows.append(HealthRow(
                 lead: "Not connected to Ravine's engine.", rest: "Actions are off until it answers. Trying again.",
                 act: .reconnect, actTitle: "Reconnect now"))
-        } else if !store.connectionState.isLive, !unknownSaysIt {
-            rows.append(HealthRow(rest: store.connectionState.userMessage, act: .working))
-        } else if store.fleetSummary.recorderState == .stopped {
-            let last = store.engineStatus.value.map { " Last line written: event \(WorkbenchFormat.number($0.recorderAckedSeq))." }
+        } else if !conn.isLive, !unknownSaysIt {
+            rows.append(HealthRow(rest: conn.userMessage, act: .working))
+        } else if bridge.fleetSummary.recorderState == .stopped {
             rows.append(HealthRow(
-                tone: .bad, lead: "The recorder stopped.", rest: "What computers do now is not recorded.\(last ?? "")"))
+                tone: .bad, lead: "The recorder stopped.", rest: "What computers do now is not recorded."))
         }
         if let first = unknown.first {
             rows.append(HealthRow(
-                lead: "Outcome unknown:", rest: HealthStrip.unknownSummary(first, more: unknown.count - 1, store: store)))
+                lead: "Outcome unknown:", rest: HealthStrip.unknownSummary(first, more: unknown.count - 1, bridge: bridge, on: host)))
         }
 
         /// Damage found in a record: a way to the damaged line of `computer` when it is known, else a way to
-        /// look again.
-        func damage(_ says: (lead: String, why: String?), _ pin: VerifyPin, of computer: UInt64? = nil, checking: Bool, check: Act) {
+        /// retry the failed or unrun automatic check.
+        func damage(_ says: (lead: String, why: String?), _ pin: VerifyPin, of computer: UInt64? = nil, check: Act) {
             var row = HealthRow(tone: pin.couldNotCheck ? .attention : .bad, lead: says.lead, rest: says.why ?? "")
             if let seq = pin.seq {
                 row.act = computer.map { .show(line: seq, of: $0, history: history) }
                 row.actTitle = "Show"
             } else {
-                row.act = checking ? .working : check
+                row.act = check
                 row.actTitle = pin.couldNotCheck ? "Try again" : "Recheck"
             }
             rows.append(row)
         }
-        func isChecking(_ id: UInt64) -> Bool { store.recordVerifyByComputer[id]?.isLoading == true }
-        if let pin = store.engineIntegrityFailure {
-            damage(HealthStrip.engineVerifyText(pin), pin, checking: store.engineRecordVerify.isLoading, check: .checkEngineRecord)
+        if let pin = bridge.engineIntegrityFailure(on: host) {
+            damage(HealthStrip.engineVerifyText(pin), pin, check: .checkEngineRecord)
         }
-        guard let id = store.activeComputerId else { return rows }
-        if let pin = store.feed(id).verifyFailure {
-            damage(HealthStrip.verifyText(pin), pin, of: id, checking: isChecking(id), check: .checkRecord(id))
+        guard let id = window.activeComputerId else { return rows }
+        if let pin = bridge.verifyFailure(of: id, on: host) {
+            damage(HealthStrip.verifyText(pin), pin, of: id, check: .checkRecord(id))
         }
-        if let (ancestor, pin) = store.damagedAncestor(of: id) {
-            let name = store.computerName(ancestor) ?? "computer #\(ancestor)"
+        if let (ancestor, pin) = bridge.damagedAncestor(of: id, on: host) {
+            let name = bridge.computerName(ancestor, on: host) ?? "computer #\(ancestor)"
             damage(
-                HealthStrip.ancestorVerifyText(name: name, pin: pin), pin, of: store.projection?.computer(ancestor)?.id,
-                checking: isChecking(ancestor), check: .checkRecord(ancestor))
+                HealthStrip.ancestorVerifyText(name: name, pin: pin), pin, of: bridge.projection?.computer(ancestor)?.id,
+                check: .checkRecord(ancestor))
         }
-        if let computer = store.projection?.computer(id), computer.state == .paused, let cause = computer.pauseCause {
+        if let computer = bridge.projection?.computer(id), computer.state == .paused, let cause = computer.pauseCause {
             rows.append(HealthRow(
-                tone: .attention, rest: UserText.paused(computer.name, for: cause, on: model.host),
-                act: store.computerIsHeld(id) ? .working : .resume(id, history: history), actTitle: UserAction.Kind.resume.title))
+                tone: .attention, rest: UserText.paused(computer.name, for: cause, on: host),
+                act: bridge.computerIsHeld(id) ? .working : .resume(id, history: history), actTitle: UserAction.Kind.resume.title))
         }
         return rows
     }
 
     @MainActor func perform(_ model: ShellModel) {
-        let store = model.store
+        let bridge = model.bridge, window = model.window, host = model.host
         switch act {
-        case .reconnect: store.reconnectNow()
-        case .checkEngineRecord: Task { await store.verifyEngineRecord() }
-        case .checkRecord(let id): Task { await store.verifyRecord(computer: id) }
+        case .reconnect: try? bridge.reconnect(host)
+        case .checkEngineRecord: try? bridge.verifyEngineRecord(on: host)
+        case .checkRecord(let id): try? bridge.verifyRecord(computer: id, on: host)
         case .show(let line, let id, let history):
-            guard store.projection?.history == history else { return }
-            if store.activeComputerId != id { store.openComputer(id) }
+            guard bridge.projection?.history == history else { return }
+            if window.activeComputerId != id { window.openComputer(id, in: bridge.projection) }
             model.shell.requestRecordNavigation(computer: id, action: .jump(line))
-            store.selectLens(.record, computer: id)
-        case .resume(let id, let history): store.submit(.resume(computer: id), history: history)
+            window.selectLens(.record, computer: id, in: bridge.projection)
+            try? window.syncView(to: bridge, host: host)
+        case .resume(let id, let history): _ = try? bridge.act(.resume(computer: id), on: host, history: history)
         case .working, nil: break
         }
     }
@@ -160,14 +160,14 @@ final class ConfirmStrip: ModelPane {
     }
 
     private var pending: DestructiveConfirmation? {
-        model.shell.pendingConfirmation.flatMap { $0.holds(in: model.store) ? $0 : nil }
+        model.shell.pendingConfirmation.flatMap { $0.holds(in: model.bridge, on: model.host) ? $0 : nil }
     }
 
     override func update() {
         let now = pending
         setShown(now != nil)
         guard let now else { return }
-        let name = model.store.computerName(now.computer) ?? "computer #\(now.computer)", isDrop = now.kind == .drop
+        let name = model.bridge.computerName(now.computer, on: model.host) ?? "computer #\(now.computer)", isDrop = now.kind == .drop
         let isRestore = now.kind == .restoreCheckpoint, verb = isRestore ? "Restore" : now.kind.title
         question.text = now.checkpoint.map { "Restore \(name) to #\($0)?" } ?? "\(verb) \(name)?"
         consequence.text = (now.kind.consequence ?? "") + (isRestore ? " Takes a before-restore checkpoint first." : "")
@@ -183,9 +183,9 @@ final class ConfirmStrip: ModelPane {
     /// Sends what is asked, if it can still be done. Whether something was asked.
     @discardableResult
     static func confirm(_ model: ShellModel) -> Bool {
-        guard let asked = model.shell.pendingConfirmation, asked.holds(in: model.store) else { return false }
+        guard let asked = model.shell.pendingConfirmation, asked.holds(in: model.bridge, on: model.host) else { return false }
         model.shell.cancelConfirmation()
-        asked.send(in: model.store)
+        asked.send(in: model.bridge, on: model.host)
         return true
     }
 
@@ -240,9 +240,9 @@ final class WaitingStrip: ModelPane {
     var windowHeight: CGFloat = 0 { didSet { scroll.cap = max((windowHeight / 3).rounded(), 120) } }
 
     private var items: [WaitingStrip.WaitingItem] {
-        let store = model.store
-        guard let state = store.projection, !state.computers.isEmpty else { return [] }
-        let isShown = { (id: UInt64) in store.activeComputerId.map { $0 == id } ?? true }
+        let bridge = model.bridge, window = model.window
+        guard let state = bridge.projection, bridge.shownHost == model.host, !state.computers.isEmpty else { return [] }
+        let isShown = { (id: UInt64) in window.activeComputerId.map { $0 == id } ?? true }
         return state.links.filter { isShown($0.computer) }.map { .link($0) } + state.askLines.filter { isShown($0.computer) }.map { .held($0) }
     }
 
@@ -270,25 +270,39 @@ private class WaitingRow: ModelPane {
     var item: WaitingStrip.WaitingItem? { didSet { if item != oldValue { needsUpdateConstraints = true } } }
 
     let name = OpticalLabel("", weight: .semibold)
-    let host = OpticalLabel("", size: 13.5, weight: .semibold, cut: .byTruncatingMiddle).holding(.defaultHigh)
+    let host = OpticalLabel("", size: 13.5, weight: .semibold, cut: .byTruncatingMiddle)
     let asks = OpticalLabel("", .ink2, face: .mono, size: 12)
     let tags = Stack.row(spacing: 6)
     let problem = OpticalLabel("", .carmine, size: 11.5, lines: 2)
     let said = Stack.column(spacing: 1)
     let clock = OpticalLabel("", .ink3, face: .mono, size: 11.5).holding()
     let answers = Stack.row(spacing: 6)
-    private let working = OpticalLabel("", .ink2, size: 12.5, weight: .medium)
+    private let working = OpticalLabel("", .ink2, size: 12.5, weight: .medium).holding()
     private lazy var progress = Stack.row([Spinner(size: 11), working])
 
     override init(_ model: ShellModel, background: Paint? = .e1) {
         super.init(model, background: background)
         name.fix(width: 104)
-        said.addArrangedSubview(Stack.bar([host, asks, tags]))
-        // The answers and the time keep their width: what is asked takes the rest.
+        let headline = Stack.bar([host, asks, tags])
+        headline.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headline.setClippingResistancePriority(.defaultLow, for: .horizontal)
+        said.addArrangedSubview(headline)
+        // The answers and the time keep their width: what is asked takes the rest and truncates
+        // before pushing the answer buttons past the trailing edge.
         clock.setContentHuggingPriority(.required, for: .horizontal)
         said.setHuggingPriority(.init(1), for: .horizontal)
+        said.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        said.setClippingResistancePriority(.defaultLow, for: .horizontal)
+        answers.setHuggingPriority(.required, for: .horizontal)
+        answers.setContentCompressionResistancePriority(.required, for: .horizontal)
+        answers.setClippingResistancePriority(.required, for: .horizontal)
+        progress.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let controls = StandingControls([progress, answers])
+        controls.setContentCompressionResistancePriority(.required, for: .horizontal)
+        controls.row.setContentCompressionResistancePriority(.required, for: .horizontal)
+        controls.row.setClippingResistancePriority(.required, for: .horizontal)
         clock.isHidden = true
-        pin(Stack.filled([name, said, clock, StandingControls([progress, answers])], spacing: 12), insets: NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 10))
+        pin(Stack.filled([name, said, clock, controls], spacing: 12), insets: NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 10))
         edgeBar(.amber)
         edgeLine(.bottom)
         setGroup(nil)
@@ -321,7 +335,8 @@ private final class HeldWaitingRow: WaitingRow {
 
     override func update() {
         guard case .held(let row) = item else { return }
-        let store = model.store, computer = store.projection?.computer(row.computer), live = store.connectionState.isLive
+        let bridge = model.bridge, hostID = model.host
+        let computer = bridge.projection?.computer(row.computer), live = bridge.connectionState(on: hostID).isLive
         // A call to a service on this Mac names its port and the label you gave it, and no host.
         let service = computer?.services.first { $0.port == row.service }.map { " (\($0.name))" } ?? ""
         let to = row.isServiceCall ? "127.0.0.1:\(row.service)\(service)" : row.destination
@@ -353,29 +368,36 @@ private final class HeldWaitingRow: WaitingRow {
         toolTip = AskAnswers.whole(row, from: to) + (row.isAnsweredOnce ? "\n\(once)" : "")
         setAccessibilityLabel("\(DesignCopy.Asks.title): \(to) from \(name.text)")
 
-        let history = store.projection?.history
+        let history = bridge.projection?.history
         // An answer is given on the ask as it is drawn, and refused once the ask moved on.
         let revision = computer?.askRevision ?? row.revision
         var offers: [Offer] = []
         if row.mayBeSetAside {
             offers.append(Offer(id: "dismiss", title: DesignCopy.Asks.dismiss, why: DesignCopy.Asks.dismissWhy, isEnabled: live) {
-                store.submit(.dismissAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line), history: history)
+                _ = try? bridge.act(
+                    .dismissAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line),
+                    on: hostID, history: history)
             })
         }
         offers += AskAnswers.offered(for: row).map { action, why in
             Offer(id: action.rawValue, title: action.title, why: why, isEnabled: live && row.awaitsAnswer) {
-                store.submit(
+                _ = try? bridge.act(
                     .answerAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line, action: action, revision: revision),
-                    history: history)
+                    on: hostID, history: history)
             }
         }
-        answers.sync(offers, make: { OpticalButton($0.title, id: "ask.\(row.line).\($0.id)") }, update: { button, offer in
+        answers.sync(offers, make: { offer -> OpticalButton in
+            let button = OpticalButton(offer.title, id: "ask.\(row.line).\(offer.id)")
+            _ = button.words.holding()
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            return button
+        }, update: { button, offer in
             button.toolTip = offer.why
             button.isEnabled = offer.isEnabled
             button.onPress = offer.press
         })
         let key = ActionKey.askLine(computer: row.computer, line: row.line)
-        show(problem: store.lastProblem(key), underWay: store.actions[key]?.kind.progressText)
+        show(problem: bridge.lastProblem(key, on: hostID), underWay: bridge.actions[key]?.kind.progressText)
     }
 }
 
@@ -402,15 +424,20 @@ private final class LinkWaitingRow: WaitingRow {
         let link = Stack.filled([OpticalScroll(url, cap: Self.tall), expand], spacing: 4)
         link.alignment = .top
         for view in [queryScroll, link, remote, problem] { said.addArrangedSubview(view) }
-        for button in [deny, open] { answers.addArrangedSubview(button) }
+        for button in [deny, open] {
+            _ = button.words.holding()
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            answers.addArrangedSubview(button)
+        }
         expand.onPress = { [weak self] in self?.isWhole.toggle() }
     }
 
     override func update() {
         guard case .link(let link) = item else { return }
-        let store = model.store, plain = LinkHost.plain(of: link.url), summary = LinkHost.querySummary(of: link.url)
+        let bridge = model.bridge, hostID = model.host
+        let plain = LinkHost.plain(of: link.url), summary = LinkHost.querySummary(of: link.url)
         let whole = isWhole || plain == nil
-        name.text = store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
+        name.text = bridge.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
         host.say(plain)
         let numbers = [link.callbackPort.map { "callback :\($0)" }, summary.map { "query · \($0.byteLength) B" }].compactMap { $0 }
         asks.say(numbers.isEmpty ? nil : numbers.joined(separator: "  "))
@@ -426,16 +453,16 @@ private final class LinkWaitingRow: WaitingRow {
         expand.tip = isWhole ? "Hide the full link" : "Show the full link"
         expand.setAccessibilityLabel(expand.tip)
         // The engine opens a link on its own machine, which for a server is not this Mac.
-        remote.say(model.host.isRemote ? "Ravine cannot open a link from \(model.host.displayName) on this Mac yet." : nil)
+        remote.say(hostID.isRemote ? "Ravine cannot open a link from \(hostID.displayName) on this Mac yet." : nil)
         clock.say((window?.frame.width ?? 0) < DesignTokens.Layout.narrowBreakpoint ? nil : asked(link))
         setAccessibilityLabel("Link from \(name.text)")
 
-        let answer = LinkAnswer(store: store, link: link.id), history = store.projection?.history
-        deny.onPress = { store.submit(.denyLink(link: link.id), history: history) }
-        open.onPress = { store.submit(.approveLink(link: link.id), history: history) }
+        let answer = LinkAnswer(bridge: bridge, link: link.id, on: hostID), history = bridge.projection?.history
+        deny.onPress = { _ = try? bridge.act(.denyLink(link: link.id), on: hostID, history: history) }
+        open.onPress = { _ = try? bridge.act(.approveLink(link: link.id), on: hostID, history: history) }
         open.tip = plain == nil ? "Read the whole link first" : "Open in browser"
-        for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: store.connectionState.isLive) }
-        open.setShown(!model.host.isRemote)
+        for button in [deny, open] { button.isEnabled = !answer.isDisabled(live: bridge.connectionState(on: hostID).isLive) }
+        open.setShown(!hostID.isRemote)
         show(problem: answer.problem, underWay: answer.underWay?.progressText)
     }
 
@@ -449,8 +476,14 @@ private final class LinkWaitingRow: WaitingRow {
     /// this Mac's clock when the link is of this Mac.
     private func asked(_ link: LinkRow) -> String? {
         if let askedAt { return askedAt }
-        for line in model.store.feed(link.computer).log.lines.reversed() where line.kind == .event(.linkRequested) {
-            if case .linkRequested(let row) = try? line.engineEvent(), row.id == link.id {
+        if let page = try? model.bridge.recordRows(
+            PresenterRecordWindow(computer: link.computer, filter: PresenterRecordFilter(kinds: [.control]), count: 64),
+            on: model.host)
+        {
+            for entry in page.rows {
+                guard case .line(let line) = entry.entry, line.kind == .event(.linkRequested),
+                      case .linkRequested(let row) = try? line.engineEvent(), row.id == link.id
+                else { continue }
                 askedAt = "asked \(WorkbenchFormat.clock(ns: line.timeNs))"
                 return askedAt
             }
@@ -463,11 +496,11 @@ private final class LinkWaitingRow: WaitingRow {
 // MARK: - Its words
 
 extension HealthStrip {
-    static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
+    static func unknownSummary(_ action: ActionUnderWay, more: Int, bridge: PresenterBridge, on host: HostID? = nil) -> String {
         var what = action.kind.title
         if let subject = action.key.subject { what += " \(subject)" }
         if let computer = action.key.computer {
-            what += " on \(store.computerName(computer) ?? "computer #\(computer)")"
+            what += " on \(bridge.computerName(computer, on: host) ?? "computer #\(computer)")"
         }
         let rest = more > 0 ? " and \(more) more" : ""
         return "\(what)\(rest). It shows here once the engine's state says how it ended."

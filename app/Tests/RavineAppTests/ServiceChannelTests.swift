@@ -1,13 +1,13 @@
 import Foundation
-import RavineClient
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+@testable import RavineClient
 
 // The channel a computer is granted to a port of your Mac (`host-service-channel`): what you type
 // for it, how its rules read, what the dock shows of it, and how it is granted, revoked and
-// answered through the store against `FakeEngine`.
+// answered through `PresenterBridge`.
 
 // MARK: - What is typed
 
@@ -147,30 +147,30 @@ import Testing
 // MARK: - What the row and the rules say
 
 @Suite struct ServiceViewTests {
-    private func row(_ id: UInt64, services: [(UInt16, String, UInt64)]) -> ComputerRow {
-        let grants = services.map { ["port": $0.0, "name": $0.1, "grant": $0.2] as [String: Any] }
-        return Wire.decode(ComputerRow.self, [
-            "id": id, "name": "dev-box", "state": "running", "network_mode": "closed", "last_checkpoint": NSNull(),
-            "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(), "hosts": [String](),
-            "read_hosts": [String](), "ask_unlisted": false, "ask_revision": 0, "services": grants,
-        ] as [String: Any])
+    private func row(_ id: UInt64, services: [(UInt16, String, UInt64)]) throws -> ComputerRow {
+        let raw = PresenterTestWire.computerRow(
+            id: id, name: "dev-box", state: .running, networkMode: .closed,
+            services: services.map { ServiceGrant(port: $0.0, name: $0.1, grant: $0.2) })
+        return try RavineJSON.decoder().decode(ComputerRow.self, from: raw.json())
     }
 
-    @Test func eachGrantCountsTheRulesOfItsOwnPortAndComputer() {
-        func ruleRow(_ computer: UInt64, _ id: String, _ action: RuleAction, host: String = "", method: String = "", path: String = "", service: UInt16 = 0) -> RuleRow {
-            Wire.decode(RuleRow.self, Wire.rule(FakeState.Rule(
-                computer: computer, id: id, action: action, host: host, service: service, method: method, path: path)))
+    @Test func eachGrantCountsTheRulesOfItsOwnPortAndComputer() throws {
+        func ruleRow(_ computer: UInt64, _ id: String, _ action: RuleAction, host: String = "", method: String = "", path: String = "", service: UInt16 = 0) throws -> RuleRow {
+            let raw = PresenterTestWire.ruleRow(
+                computer: computer,
+                rule: Rule(id: id, action: action, host: host, method: method, path: path, service: service))
+            return try RavineJSON.decoder().decode(RuleRow.self, from: raw.json())
         }
         let rows = [
-            ruleRow(1, "a", .allow, method: "GET", service: 11434),
-            ruleRow(1, "b", .deny, path: "/api/pull", service: 11434),
-            ruleRow(1, "c", .allow, service: 8787),
+            try ruleRow(1, "a", .allow, method: "GET", service: 11434),
+            try ruleRow(1, "b", .deny, path: "/api/pull", service: 11434),
+            try ruleRow(1, "c", .allow, service: 8787),
             // Another computer's, and a rule on the network: neither is this service's.
-            ruleRow(2, "d", .allow, service: 11434),
-            ruleRow(1, "e", .allow, host: "11434.example"),
+            try ruleRow(2, "d", .allow, service: 11434),
+            try ruleRow(1, "e", .allow, host: "11434.example"),
         ]
         let views = ServiceView.of(
-            computer: row(1, services: [(8787, "notes-api", 9), (11434, "ollama", 5), (1234, "lm-studio", 8)]), rules: rows)
+            computer: try row(1, services: [(8787, "notes-api", 9), (11434, "ollama", 5), (1234, "lm-studio", 8)]), rules: rows)
         // By port, whatever the order of the grants.
         #expect(views.map(\.grant.port) == [1234, 8787, 11434])
         #expect(views.map(\.rulesCount) == [0, 1, 2])
@@ -179,8 +179,8 @@ import Testing
         #expect(views[0].grant.address == "127.0.0.1:1234")
     }
 
-    @Test func aComputerWithNoGrantHasNoService() {
-        #expect(ServiceView.of(computer: row(1, services: []), rules: []).isEmpty)
+    @Test func aComputerWithNoGrantHasNoService() throws {
+        #expect(ServiceView.of(computer: try row(1, services: []), rules: []).isEmpty)
     }
 }
 
@@ -242,32 +242,49 @@ import Testing
 
     /// History tells a grant, and offers to revoke it while the grant is still in the row.
     @Test func historyTellsAGrantAndARevokeAndOffersToTakeTheGrantBack() throws {
-        let h = HistoryTests.h
-        let granted: [String: Any] = ["port": 11434, "name": "ollama", "grant": 5]
-        let list: [(RavineEventKind, [String: Any])] = [
-            HistoryTests.added(1, "dev-box", state: "stopped"),
-            (.serviceGranted, ["computer": 1, "grant": granted]),
-            (.serviceRevoked, ["computer": 1, "port": 1234]),
-            (.ruleAdded, Wire.rule(FakeState.Rule(
-                computer: 1, id: "service-11434-1", action: .allow, host: "", service: 11434, method: "GET", path: "/api/tags"))),
+        func record(_ seq: UInt64, _ kind: RavineEventKind, _ data: JSONValue) throws -> EventRecord {
+            let raw = JSONValue.members([
+                "seq": .uint(seq), "ends_input": .bool(true),
+                "event": .members(["kind": .string(kind.rawValue), "data": data]),
+            ])
+            return try RavineJSON.decoder().decode(EventRecord.self, from: raw.json())
+        }
+        func projection(history: String, services: [ServiceGrant]) throws -> RavineProjection {
+            let raw = PresenterTestWire.projection(
+                history: history, seq: 4,
+                computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .closed, services: services)])
+            return try RavineJSON.decoder().decode(RavineProjection.self, from: raw.json())
+        }
+        let h = PresenterTestWire.historyHex(1)
+        let baseRecords = [
+            try record(1, .computerAdded, .members([
+                "computer": .uint(1), "name": .string("dev-box"),
+                "state": .string(ComputerState.stopped.rawValue), "network_mode": .string(NetworkMode.closed.rawValue),
+            ])),
+            try record(2, .serviceGranted, .members([
+                "computer": .uint(1),
+                "grant": .members(["port": .uint(11434), "name": .string("ollama"), "grant": .uint(5)]),
+            ])),
+            try record(3, .serviceRevoked, .members(["computer": .uint(1), "port": .uint(1234)])),
+            try record(4, .ruleAdded, PresenterTestWire.ruleRow(
+                computer: 1,
+                rule: Rule(id: "service-11434-1", action: .allow, host: "", method: "GET", path: "/api/tags", service: 11434))),
         ]
-        var p = FakeState(history: h, seq: 4)
-        p.computers = [.init(id: 1, name: "dev-box", state: .stopped, networkMode: .closed, services: [.init(port: 11434, name: "ollama", grant: 5)])]
-        let entries = HistoryTests.build(list, projection: p)
+        let p = try projection(history: h, services: [ServiceGrant(port: 11434, name: "ollama", grant: 5)])
+        let entries = Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: p, names: [:]).reversed())
         #expect(entries[1].title == "Let dev-box reach port 11434 on this Mac, as ollama")
         #expect(entries[1].revert == HistoryRevertAction(history: h, call: .revokeService(computer: 1, port: 11434)))
         #expect(entries[1].revert?.action.kind == .revokeService)
         #expect(entries[2].title == "Took back port 1234 of this Mac from dev-box" && entries[2].revert == nil)
         #expect(entries[3].title == "Added a rule that allows GET /api/tags of port 11434 on this Mac for dev-box")
         // A server's computer reaches the server's ports, and is copied the server's files.
-        func ask(_ status: String, _ answer: Any) -> (RavineEventKind, [String: Any]) {
-            (.askLine, [
-                "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": 3, "host": "", "port": 0,
-                "method": "POST", "path": "/api/chat", "body_sha256": NSNull(), "rule_version": 1, "status": status,
-                "answer": answer, "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 11434,
-            ])
+        func ask(_ seq: UInt64, _ status: AskLineStatus, _ answer: AskAction?) throws -> EventRecord {
+            try record(seq, .askLine, PresenterTestWire.askLine(
+                computer: 1, fingerprint: String(repeating: "0", count: 64), line: 3, host: "", port: 0,
+                method: "POST", path: "/api/chat", status: status, answer: answer, service: 11434))
         }
-        let onServer = HistoryTests.build(list + [ask("held", NSNull()), ask("answered", "allow_once")], projection: p, host: .remote("devbox"))
+        let serverRecords = baseRecords + [try ask(5, .held, nil), try ask(6, .answered, .allowOnce)]
+        let onServer = Array(HistoryBuilder.build(recordItems: [], liveEvents: serverRecords, projection: p, names: [:], host: .remote("devbox")).reversed())
         #expect(onServer.dropFirst().map(\.title) == [
             "Let dev-box reach port 11434 on devbox, as ollama",
             "Took back port 1234 of devbox from dev-box",
@@ -276,11 +293,11 @@ import Testing
             "Allow once for a call to port 11434 on devbox for dev-box",
         ])
         // Once the grant is gone from the row, the entry offers nothing.
-        p.computers[0].services = []
-        #expect(HistoryTests.build(list, projection: p)[1].revert == nil)
+        let none = try projection(history: h, services: [])
+        #expect(Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: none, names: [:]).reversed())[1].revert == nil)
         // A grant of the same port under another id is not the one the entry made.
-        p.computers[0].services = [.init(port: 11434, name: "ollama", grant: 9)]
-        #expect(HistoryTests.build(list, projection: p)[1].revert == nil)
+        let other = try projection(history: h, services: [ServiceGrant(port: 11434, name: "ollama", grant: 9)])
+        #expect(Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: other, names: [:]).reversed())[1].revert == nil)
     }
 }
 
@@ -288,11 +305,10 @@ import Testing
 
 @Suite struct ServiceAskAnswerTests {
     private func line(service: UInt16, rule: String = "", host: String = "registry.npmjs.org", path: String = "/api/chat") -> AskLineRow {
-        Wire.decode(AskLineRow.self, [
-            "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": 3, "host": service == 0 ? host : "",
-            "port": 0, "method": "POST", "path": path, "body_sha256": NSNull(), "rule_version": 1, "status": "held",
-            "answer": NSNull(), "copies": 1, "revision": 1, "rule": rule, "tool": "", "service": service,
-        ] as [String: Any])
+        let raw = PresenterTestWire.askLine(
+            computer: 1, fingerprint: String(repeating: "0", count: 64), line: 3, host: service == 0 ? host : "",
+            port: 0, method: "POST", path: path, status: .held, answer: nil, copies: 1, revision: 1, rule: rule, tool: "", service: service)
+        return try! RavineJSON.decoder().decode(AskLineRow.self, from: raw.json())
     }
 
     /// Only Allow once and Deny: never a rule, whether a rule holds the call or not. Contrast: a held
@@ -404,10 +420,11 @@ import Testing
 // MARK: - What the record says
 
 @Suite struct ServiceRecordTextTests {
-    private func line(kind: String, fields: [String: Any], outside: String? = "boundary") -> RecordLine {
-        Wire.recordLine(
-            seq: 1, history: Wire.historyHex(4), eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001, kind: kind,
-            is: "fact", fields: fields, outside: outside)
+    private func line(kind: String, fields: [String: JSONValue], outside: String? = "boundary") -> RecordLine {
+        let row = PresenterTestWire.recordRow(
+            seq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001, kind: kind, is: .fact, fields: fields,
+            outside: outside, eventSeq: 1, history: PresenterTestWire.historyHex(4))
+        return try! RecordLine.decode(line: row["raw"]!.stringValue!)
     }
 
     /// A stored line of the boundary, as the recorder keeps it: the boundary's line
@@ -505,15 +522,15 @@ import Testing
     }
 
     @Test func aGrantAndARevokeOfTheControlLineAreSaid() {
-        let grant = line(kind: "control", fields: ["action": "grant_service", "port": 11434, "name": "ollama"], outside: nil)
+        let grant = line(kind: "control", fields: ["action": .string("grant_service"), "port": .uint(11434), "name": .string("ollama")], outside: nil)
         #expect(WorkbenchRecordFormatter.controlText(grant) == "Let this computer reach port 11434 on this Mac, as ollama")
         #expect(WorkbenchRecordFormatter.controlText(grant, on: .remote("devbox")) == "Let this computer reach port 11434 on devbox, as ollama")
-        let revoke = line(kind: "control", fields: ["action": "revoke_service", "port": 11434], outside: nil)
+        let revoke = line(kind: "control", fields: ["action": .string("revoke_service"), "port": .uint(11434)], outside: nil)
         #expect(WorkbenchRecordFormatter.controlText(revoke) == "Took back port 11434 of this Mac")
         #expect(WorkbenchRecordFormatter.controlText(revoke, on: .remote("devbox")) == "Took back port 11434 of devbox")
         for (action, words) in [("grant_service", "Let this computer reach port 11434 on devbox, as ollama"),
                                 ("revoke_service", "Took back port 11434 of devbox (ollama)")] {
-            let asked = line(kind: "control", fields: ["action": action, "port": 11434, "name": "ollama"], outside: nil)
+            let asked = line(kind: "control", fields: ["action": .string(action), "port": .uint(11434), "name": .string("ollama")], outside: nil)
             #expect(WorkbenchRecordFormatter.controlText(asked, on: .remote("devbox")) == words)
         }
     }
@@ -521,9 +538,9 @@ import Testing
     /// Contrast: no other line is read as a service's, whatever it names.
     @Test func aLineThatIsNotAboutAServiceSaysNothing() {
         for other in [
-            line(kind: "host_reached", fields: ["host": "pypi.org", "port": 443]),
-            line(kind: "control", fields: ["action": "allow_host", "host": "pypi.org"], outside: nil),
-            line(kind: "reply", fields: ["port": 11434, "status": 200]),
+            line(kind: "host_reached", fields: ["host": .string("pypi.org"), "port": .uint(443)]),
+            line(kind: "control", fields: ["action": .string("allow_host"), "host": .string("pypi.org")], outside: nil),
+            line(kind: "reply", fields: ["port": .uint(11434), "status": .uint(200)]),
         ] {
             let words = WorkbenchRecordFormatter.controlText(other)
             #expect(!["Call", "Channel", "Let", "Took"].contains { words.hasPrefix($0) }, "\(words)")
@@ -545,7 +562,7 @@ import Testing
          "decoders":[],"panels":[],"tools":[],
          "services":[{"id":"ollama","name":"Ollama","port":11434}]}
         """
-        let g = try Wire.decoder().decode(ExtensionGrants.self, from: Data(text.utf8))
+        let g = try RavineJSON.decoder().decode(ExtensionGrants.self, from: Data(text.utf8))
         #expect(g.servicePresets == [ExtensionServicePreset(id: "ollama", name: "Ollama", port: 11434)])
         #expect(g.rules.list.map(\.service) == [11434, 11434] && g.rules.list.map(\.host) == ["", ""])
         #expect(g.rules.list[1].field == FieldMatch(key: "model", op: .suffix, values: ["-cloud"]))
@@ -559,7 +576,7 @@ import Testing
          "hosts_to_allow":["api.anthropic.com"],"hosts_to_read":[],"secret_templates":[],
          "rules":{"allow":0,"hold":0,"deny":0,"list":[]},"decoders":[],"panels":[],"tools":[]}
         """
-        let g = try Wire.decoder().decode(ExtensionGrants.self, from: Data(text.utf8))
+        let g = try RavineJSON.decoder().decode(ExtensionGrants.self, from: Data(text.utf8))
         #expect(g.servicePresets.isEmpty)
     }
 
@@ -586,151 +603,272 @@ import Testing
     }
 }
 
-// MARK: - Through the store
+// MARK: - Through PresenterBridge
+
+/// Minimal in-memory service/rule/ask simulator for `ServiceStoreTests` driving `TestPresenterBackend`.
+final class ServiceSim: @unchecked Sendable {
+    private let lock = NSLock()
+    let computer: UInt64 = 1
+    let history = PresenterTestWire.historyHex(1)
+    var mode: NetworkMode
+    var services: [ServiceGrant] = []
+    var rules: [Rule] = []
+    var askLines: [JSONValue] = []
+    var underWay: [JSONValue] = []
+    var ended: [JSONValue] = []
+    var nextGrantId: UInt64 = 1
+    var nextActionId: UInt64 = 1
+    var autoFinish = true
+    private var pendingGrants: [(actionId: UInt64, call: JSONValue, grant: ServiceGrant)] = []
+    private var pendingRevokes: [(actionId: UInt64, call: JSONValue)] = []
+
+    init(mode: NetworkMode = .closed) { self.mode = mode }
+
+    func install(on backend: TestPresenterBackend) {
+        stage(on: backend)
+        backend.setActHandler { [weak self] recorded, backend throws(RavineError) in
+            guard let self else { throw .failed(.handleClosed, message: "closed") }
+            return self.handle(recorded, on: backend)
+        }
+    }
+
+    func holdServiceCall(port: UInt16, rule: String = "service-11434-e19b6d02", on backend: TestPresenterBackend) {
+        lock.withLock {
+            askLines = [PresenterTestWire.askLine(
+                computer: computer, line: 1, host: "", port: 0, method: "POST", path: "/api/chat",
+                status: .held, rule: rule, service: port)]
+            stageLocked(on: backend)
+        }
+    }
+
+    func finishAll(on backend: TestPresenterBackend) {
+        lock.withLock {
+            for g in pendingGrants {
+                if !services.contains(where: { $0.port == g.grant.port }) { services.append(g.grant) }
+                ended.append(.members(["id": .uint(g.actionId), "call": g.call, "phase": .string("accepted"), "end": .string("done"), "is_past": .bool(false)]))
+            }
+            pendingGrants.removeAll()
+            for r in pendingRevokes {
+                ended.append(.members(["id": .uint(r.actionId), "call": r.call, "phase": .string("accepted"), "end": .string("done"), "is_past": .bool(false)]))
+            }
+            pendingRevokes.removeAll()
+            underWay.removeAll()
+            stageLocked(on: backend)
+        }
+    }
+
+    func stage(on backend: TestPresenterBackend) { lock.withLock { stageLocked(on: backend) } }
+
+    private func stageLocked(on backend: TestPresenterBackend) {
+        backend.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(
+                id: computer, name: "dev-box", state: .running, networkMode: mode, askRevision: 1, services: services)],
+            rules: rules.map { PresenterTestWire.ruleRow(computer: computer, rule: $0) },
+            askLines: askLines))
+        backend.stageActions(.members([
+            "v": .int(10), "under_way": .array(underWay), "ended": .array(ended),
+            "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]))
+    }
+
+    private func handle(_ recorded: TestPresenterBackend.RecordedAction, on backend: TestPresenterBackend) -> PresenterActed {
+        lock.withLock {
+            let id = nextActionId
+            nextActionId += 1
+            guard let call = recorded.data else { return .queued(id) }
+            func refuse(_ code: RavineErrorCode) -> PresenterActed {
+                ended.append(.members([
+                    "id": .uint(id), "call": call, "phase": .string("accepted"),
+                    "end": .string("refused"), "code": .int(Int64(code.rawCode)), "is_past": .bool(false),
+                ]))
+                stageLocked(on: backend)
+                return .queued(id)
+            }
+            func finish() -> PresenterActed {
+                ended.append(.members(["id": .uint(id), "call": call, "phase": .string("accepted"), "end": .string("done"), "is_past": .bool(false)]))
+                stageLocked(on: backend)
+                return .queued(id)
+            }
+
+            switch UserAction(engineCall: call) {
+            case .grantService(_, let port, let name):
+                if port < 1024 { return refuse(.invalidPort) }
+                if services.contains(where: { $0.port == port }) { return refuse(.serviceGranted) }
+                let g = ServiceGrant(port: port, name: name, grant: nextGrantId)
+                nextGrantId += 1
+                if autoFinish {
+                    services.append(g)
+                    return finish()
+                }
+                pendingGrants.append((id, call, g))
+                underWay.append(.members(["id": .uint(id), "call": call, "phase": .string("accepted"), "op": .uint(id)]))
+                stageLocked(on: backend)
+                return .queued(id)
+            case .revokeService(_, let port):
+                guard services.contains(where: { $0.port == port }) else { return refuse(.unknownService) }
+                services.removeAll { $0.port == port }
+                if autoFinish { return finish() }
+                pendingRevokes.append((id, call))
+                underWay.append(.members(["id": .uint(id), "call": call, "phase": .string("accepted"), "op": .uint(id)]))
+                stageLocked(on: backend)
+                return .queued(id)
+            case .addServiceRule(_, let rule):
+                if rules.contains(where: { $0.id == rule.id }) { return refuse(.ruleIdTaken) }
+                rules.append(rule)
+                return finish()
+            case .removeServiceRule(_, let rid):
+                rules.removeAll { $0.id == rid }
+                return finish()
+            case .answerAsk(_, _, _, let action, _):
+                if action == .allowAndAdd || action == .alwaysDeny { return refuse(.onceOnly) }
+                askLines.removeAll()
+                return finish()
+            default:
+                return finish()
+            }
+        }
+    }
+}
 
 @Suite @MainActor struct ServiceStoreTests {
     struct Setup {
-        let h: Harness
-        let computer: UInt64
+        let h: PresenterHarness
+        let sim: ServiceSim
+        var computer: UInt64 { sim.computer }
     }
 
-    func setup(mode: NetworkMode = .closed) async throws -> Setup {
-        let h = Harness()
-        try await h.start()
-        return Setup(h: h, computer: try await h.setUpComputer(mode: mode))
+    func setup(mode: NetworkMode = .closed, autoFinish: Bool = false) throws -> Setup {
+        let h = try PresenterHarness()
+        let sim = ServiceSim(mode: mode)
+        sim.autoFinish = autoFinish
+        sim.install(on: h.backend)
+        h.sync()
+        return Setup(h: h, sim: sim)
     }
 
-    func row(_ s: Setup) throws -> ComputerRow { try #require(s.h.store.projection?.computer(s.computer)) }
+    func row(_ s: Setup) throws -> ComputerRow { try #require(s.h.bridge.projection?.computer(s.computer)) }
 
     /// A grant widens: it is in the row once the helper confirms, whatever the network mode, and a
     /// revoke narrows: it is in the row from the call on. Closed reaches the port all the same.
     @Test func aGrantIsInTheRowOnceAppliedAndARevokeFromTheCall() async throws {
-        let s = try await setup(mode: .closed)
+        let s = try setup(mode: .closed, autoFinish: false)
         let h = s.h
-        h.store.submit(.grantService(computer: s.computer, port: 11434, name: "ollama"), history: h.store.projection?.history)
-        try await h.eventually("grant sent") { h.engine.runningOps.count == 1 }
-        try await h.converge("grant under way")
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 11434, name: "ollama"), window: h.window, history: s.sim.history)
+        h.sync()
         #expect(try row(s).services.isEmpty, "a widening is not shown before it is applied")
-        #expect(h.store.actions[.service(computer: s.computer, port: 11434)]?.kind == .grantService)
-        h.engine.finishAll()
-        try await h.eventually("granted") { (try? row(s).services.map(\.port)) == [11434] }
+        #expect(h.bridge.actions[.service(computer: s.computer, port: 11434)]?.kind == .grantService)
+        s.sim.finishAll(on: h.backend)
+        h.sync()
+        #expect(try row(s).services.map(\.port) == [11434])
         let grant = try #require(row(s).services.first)
         let mode = try row(s).networkMode
         #expect(grant.name == "ollama" && grant.grant > 0 && mode == .closed)
 
-        h.store.submit(.revokeService(computer: s.computer, port: 11434), history: h.store.projection?.history)
-        try await h.eventually("revoked at the call") { (try? row(s).services.isEmpty) == true }
-        #expect(h.engine.runningOps.count == 1, "the helper has not confirmed the cut yet")
-        #expect(h.store.actions[.service(computer: s.computer, port: 11434)]?.kind == .revokeService)
-        h.engine.finishAll()
-        try await h.eventually("action ended") { h.store.actions[.service(computer: s.computer, port: 11434)] == nil }
-        h.checkConverged()
-        await h.stop()
+        _ = h.bridge.send(.revokeService(computer: s.computer, port: 11434), window: h.window, history: s.sim.history)
+        h.sync()
+        #expect(try row(s).services.isEmpty, "revoked at the call")
+        #expect(h.bridge.actions[.service(computer: s.computer, port: 11434)]?.kind == .revokeService)
+        s.sim.finishAll(on: h.backend)
+        h.sync()
+        #expect(h.bridge.actions[.service(computer: s.computer, port: 11434)] == nil)
+        await h.close()
     }
 
-    /// A revoke then a grant of the same port is a grant of its own: another id.
-    /// A port granted with All calls, revoked, and granted again, by hand or as a step of an extension:
-    /// the rule is still there, and the question before Grant says what it lets through.
     @Test func theQuestionBeforeAGrantSaysTheRulesAlreadyThere() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        h.engine.autoFinish = true
+        let s = try setup(mode: .limited, autoFinish: true)
+        let h = s.h
         func kept(_ port: UInt16) -> (text: String, allCalls: Bool)? {
-            ServiceRulesKept.kept(h.store.projection?.rules ?? [], computer: c, port: port)
+            ServiceRulesKept.kept(h.bridge.projection?.rules ?? [], computer: s.computer, port: port)
         }
-        func run(_ action: UserAction) async throws {
-            await h.store.submitAnswered(action)
-            try await h.converge("\(action.kind)")
+        func run(_ action: UserAction) {
+            _ = h.bridge.send(action, window: h.window, history: s.sim.history)
+            h.sync()
         }
-        try await run(.grantService(computer: c, port: 1234, name: "lm-studio"))
-        try await run(.addServiceRule(computer: c, rule: ServiceRuleText.allCallsRule(port: 1234)))
-        try await run(.revokeService(computer: c, port: 1234))
+        run(.grantService(computer: s.computer, port: 1234, name: "lm-studio"))
+        run(.addServiceRule(computer: s.computer, rule: ServiceRuleText.allCallsRule(port: 1234)))
+        run(.revokeService(computer: s.computer, port: 1234))
         #expect(kept(1234)?.text == "Rules for this port are here already: 1 rule." && kept(1234)?.allCalls == true)
         #expect(kept(11434) == nil)
         let tags = Rule(id: "local-models", action: .allow, host: "", method: "GET", path: "/v1/models", service: 11434)
-        try await run(.addServiceRule(computer: c, rule: tags))
+        run(.addServiceRule(computer: s.computer, rule: tags))
         #expect(kept(11434)?.allCalls == false)
-        await h.stop()
+        await h.close()
     }
 
     @Test func aGrantAfterARevokeHasAnotherId() async throws {
-        let s = try await setup()
+        let s = try setup(autoFinish: true)
         let h = s.h
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.grantService(computer: s.computer, port: 11434, name: "ollama"))
-        try await h.converge("granted")
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 11434, name: "ollama"), window: h.window, history: s.sim.history)
+        h.sync()
         let first = try #require(row(s).services.first?.grant)
-        await h.store.submitAnswered(.revokeService(computer: s.computer, port: 11434))
-        try await h.converge("revoked")
-        await h.store.submitAnswered(.grantService(computer: s.computer, port: 11434, name: "ollama"))
-        try await h.converge("granted again")
+        _ = h.bridge.send(.revokeService(computer: s.computer, port: 11434), window: h.window, history: s.sim.history)
+        h.sync()
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 11434, name: "ollama"), window: h.window, history: s.sim.history)
+        h.sync()
         let second = try #require(row(s).services.first?.grant)
         #expect(second != first)
-        await h.stop()
+        await h.close()
     }
 
     @Test func theEngineRefusesWhatItRefusesAndTheActionSaysWhy() async throws {
-        let s = try await setup()
+        let s = try setup(autoFinish: true)
         let h = s.h
-        h.engine.autoFinish = true
         let key = ActionKey.service(computer: s.computer, port: 80)
-        await h.store.submitAnswered(.grantService(computer: s.computer, port: 80, name: "web"))
-        try await h.eventually("refused") { h.store.actions.lastEnd(key)?.end.text != nil }
-        #expect(h.store.actions.lastEnd(key)?.end.text == RavineErrorCode.invalidPort.userMessage)
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 80, name: "web"), window: h.window, history: s.sim.history)
+        h.sync()
+        #expect(h.bridge.actions.lastEnd(key)?.end.text == RavineErrorCode.invalidPort.userMessage)
 
-        await h.store.submitAnswered(.grantService(computer: s.computer, port: 11434, name: "ollama"))
-        try await h.converge("granted")
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 11434, name: "ollama"), window: h.window, history: s.sim.history)
+        h.sync()
         let again = ActionKey.service(computer: s.computer, port: 11434)
-        await h.store.submitAnswered(.grantService(computer: s.computer, port: 11434, name: "ollama"))
-        try await h.eventually("refused again") { h.store.actions.lastEnd(again)?.end.text != nil }
-        #expect(h.store.actions.lastEnd(again)?.end.text == RavineErrorCode.serviceGranted.userMessage)
+        _ = h.bridge.send(.grantService(computer: s.computer, port: 11434, name: "ollama"), window: h.window, history: s.sim.history)
+        h.sync()
+        #expect(h.bridge.actions.lastEnd(again)?.end.text == RavineErrorCode.serviceGranted.userMessage)
 
         let unknown = ActionKey.service(computer: s.computer, port: 4000)
-        await h.store.submitAnswered(.revokeService(computer: s.computer, port: 4000))
-        try await h.eventually("unknown refused") { h.store.actions.lastEnd(unknown)?.end.text != nil }
-        #expect(h.store.actions.lastEnd(unknown)?.end.text == RavineErrorCode.unknownService.userMessage)
-        // Nothing the engine refused is in the row.
+        _ = h.bridge.send(.revokeService(computer: s.computer, port: 4000), window: h.window, history: s.sim.history)
+        h.sync()
+        #expect(h.bridge.actions.lastEnd(unknown)?.end.text == RavineErrorCode.unknownService.userMessage)
         #expect(try row(s).services.map(\.port) == [11434])
-        await h.stop()
+        await h.close()
     }
 
     /// A held call to a service is answered Allow once or Deny; the engine refuses a rule from it
     /// with `once_only`, and the line still waits.
     @Test func aHeldServiceCallTakesOnlyAnAnswerOfOnce() async throws {
-        let s = try await setup(mode: .limited)
+        let s = try setup(mode: .limited, autoFinish: true)
         let h = s.h
-        let line = try #require(h.engine.holdRequest(s.computer, host: "", method: "POST", path: "/api/chat", rule: "service-11434-e19b6d02", service: 11434))
-        try await h.converge("held")
-        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        s.sim.holdServiceCall(port: 11434, on: h.backend)
+        h.sync()
+        let held = try #require(h.bridge.projection?.askLines(of: s.computer).first)
         #expect(held.isServiceCall && held.service == 11434 && held.host.isEmpty)
-        let key = ActionKey.askLine(computer: s.computer, line: line)
+        let key = ActionKey.askLine(computer: s.computer, line: held.line)
 
         for refused in [AskAction.allowAndAdd, .alwaysDeny] {
-            await h.store.submitAnswered(
-                .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: refused, revision: try row(s).askRevision),
-                history: h.store.projection?.history)
-            try await h.eventually("refused \(refused)") { h.store.actions.lastEnd(key)?.end.text != nil }
-            #expect(h.store.actions.lastEnd(key)?.end.text == RavineErrorCode.onceOnly.userMessage)
-            #expect(h.store.projection?.askLines(of: s.computer).first?.status == .held, "the line still waits")
-            #expect(h.store.projection?.rules(of: s.computer).isEmpty == true, "no rule was added")
+            _ = h.bridge.send(
+                .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: held.line, action: refused, revision: try row(s).askRevision),
+                window: h.window, history: s.sim.history)
+            h.sync()
+            #expect(h.bridge.actions.lastEnd(key)?.end.text == RavineErrorCode.onceOnly.userMessage)
+            #expect(h.bridge.projection?.askLines(of: s.computer).first?.status == .held, "the line still waits")
+            #expect(h.bridge.projection?.rules(of: s.computer).isEmpty == true, "no rule was added")
         }
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(
-            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: .allowOnce, revision: try row(s).askRevision),
-            history: h.store.projection?.history)
-        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
-        #expect(h.store.projection?.rules(of: s.computer).isEmpty == true)
-        await h.stop()
+        _ = h.bridge.send(
+            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: held.line, action: .allowOnce, revision: try row(s).askRevision),
+            window: h.window, history: s.sim.history)
+        h.sync()
+        #expect(h.bridge.projection?.askLines(of: s.computer).isEmpty == true)
+        #expect(h.bridge.projection?.rules(of: s.computer).isEmpty == true)
+        await h.close()
     }
 
     /// Whatever order grants, revokes and rules come in, the row and the rules are what a model of
     /// them says after every step: a port is granted once, a revoke takes the grant and no rule, and
     /// a rule is added and removed on its own.
     @Test func randomGrantsRevokesAndRulesMatchAModelAfterEveryStep() async throws {
-        let s = try await setup(mode: .limited)
+        let s = try setup(mode: .limited, autoFinish: true)
         let h = s.h
-        h.engine.autoFinish = true
         var generator = SplitMix(seed: 0x5e12_0042)
         var model = ServiceModel()
         let ports: [UInt16] = [1234, 8787, 11434, 5000]
@@ -752,19 +890,17 @@ import Testing
                 action = .removeServiceRule(computer: s.computer, id: id)
             }
             model.apply(action)
-            await h.store.submitAnswered(action, history: h.store.projection?.history)
-            try await h.eventually("step \(step) ended") { h.engine.runningOps.isEmpty }
-            try await h.converge("step \(step)")
+            _ = h.bridge.send(action, window: h.window, history: s.sim.history)
+            h.sync()
             let now = try row(s)
             #expect(now.services.map(\.port).sorted() == model.granted.sorted(), "step \(step): \(action.kind)")
-            let rules = ServiceView.of(computer: now, rules: h.store.projection?.rules ?? [])
+            let rules = ServiceView.of(computer: now, rules: h.bridge.projection?.rules ?? [])
             for view in rules {
                 #expect(Set(view.rules.map(\.id)) == model.rules[view.grant.port, default: []], "step \(step): port \(view.grant.port)")
             }
             #expect(Set(now.services.map(\.port)).count == now.services.count, "a port is granted once")
         }
-        h.checkConverged()
-        await h.stop()
+        await h.close()
     }
 }
 

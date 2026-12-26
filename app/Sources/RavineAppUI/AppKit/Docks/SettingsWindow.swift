@@ -33,6 +33,8 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
             window.contentView = pane
             window.setContentSize(pane.fittingSize)
         }
+        window.layoutIfNeeded()
+        KeyViewLoop.refresh(in: window)
         return window
     }
 
@@ -41,6 +43,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate {
         let window = fill()
         if !window.isVisible, !RavineMainWindow.place(window) { window.center() }
         window.makeKeyAndOrderFront(nil)
+        KeyViewLoop.refresh(in: window)
         NSApp.activate()
     }
 
@@ -85,6 +88,7 @@ private final class SettingsPane: Pane {
         let behavior = QuitBehavior.load(from: defaults)
         for (choice, radio) in quits { radio.isOn = choice == behavior }
         looks.active = defaults.string(forKey: AppearanceChoice.storageKey).flatMap(AppearanceChoice.init) ?? .system
+        KeyViewLoop.refresh(in: window)
     }
 
     /// Sent on the thread that changed the defaults.

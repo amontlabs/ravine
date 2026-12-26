@@ -22,9 +22,16 @@ final class TrafficLens: WorkspaceLens {
         let span: SpanLinesKey, whole: SpanWholeness, damage: RecordDamage, search: String, names: [String]
     }
 
-    init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
-        panels = ExtensionStrip(store: store, computer: computer)
-        super.init(.traffic, store, computer, filter)
+    init(
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        _ filter: LensFilter,
+        host: HostID? = nil
+    ) {
+        let resolvedHost = host ?? windowState.host
+        panels = ExtensionStrip(bridge: bridge, window: windowState, computer: computer, host: resolvedHost)
+        super.init(.traffic, bridge, windowState, computer, filter, host: resolvedHost)
     }
 
     override var head: NSView? { showsPanels ? panels : nil }
@@ -39,7 +46,7 @@ final class TrafficLens: WorkspaceLens {
 
     override func read() {
         guard let scene else { return }
-        let whole = scene.whole, key = SpanLinesKey(store: store, computerId: computer, span: scene.span)
+        let whole = scene.whole, key = SpanLinesKey(bridge: bridge, computerId: computer, span: scene.span, on: host)
         calls = builds.value(for: key) { TrafficConversation.build(scene.span.receiptLines) }
         requests = Dictionary(calls.flatMap(\.requests).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if scene.span.isRead, let line = asked {
@@ -47,7 +54,7 @@ final class TrafficLens: WorkspaceLens {
             if let call = TrafficConversation.request(holding: line, in: calls) { (picked, reveals) = (RowID(call.id), true) }
         }
         rows = pages.page(for: PageKey(
-            span: key, whole: whole, damage: scene.damage, search: filter.search, names: calls.map { store.recordName($0.computerScope) }
+            span: key, whole: whole, damage: scene.damage, search: filter.search, names: calls.map { bridge.recordName($0.computerScope, on: host) }
         )) {
             TrafficConversation.filter(calls, query: filter.search).flatMap { talk in
                 let calls = talk.requests.map { Self.row($0, damaged: scene.damage.covers(anyOf: $0.restsOn)) }
@@ -56,7 +63,7 @@ final class TrafficLens: WorkspaceLens {
         }
         count = requests.count
         showsPanels = scene.scope.isLive
-        remarks = LensRemark.of(scene.span, store, computer, isCut: scene.span.isCut)
+        remarks = LensRemark.of(scene.span, bridge, windowState, computer, on: host, isCut: scene.span.isCut)
         blank = blank(
             whole.mayLackLines ? "The record held in memory has no traffic for this span." : LensEmptyText.traffic(filtered: false),
             filtered: LensEmptyText.traffic(filtered: true), isFiltered: !calls.isEmpty)
@@ -64,7 +71,8 @@ final class TrafficLens: WorkspaceLens {
 
     private func heading(_ call: TrafficConversation, _ whole: SpanWholeness, damaged: Bool) -> (id: RowID, row: RowContent) {
         let words = call.header(
-            count: whole.count(call.requests.count, one: "request", many: "requests"), computer: store.recordName(call.computerScope))
+            count: whole.count(call.requests.count, one: "request", many: "requests"),
+            computer: bridge.recordName(call.computerScope, on: host))
         let lack = SpanWholenessBadge.of(whole).map { " · \($0.text)" } ?? ""
         return (RowID("conversation \(call.id)"), .section(call.isNamed ? "Conversation" : "Conversation —", detail: words.text + lack + (damaged ? " · damaged" : "")))
     }

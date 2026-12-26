@@ -127,10 +127,92 @@ import Testing
             is: kind == "report" ? "report" : "fact", fields: fields, outside: "test")
     }
 
-    static func grain(_ lines: [RecordLine], unreadable: [Int64] = []) -> GrainSeries {
-        var series = GrainSeries()
-        series.append(lines: lines[...], unreadableTimes: unreadable)
-        return series
+    /// Pure in-memory grain projector for canvas tests (decoupled from legacy store/series types).
+    struct TestGrain: Sendable {
+        enum SampleKind: Sendable {
+            case stratum(Int), denied, control, unreadable, gap
+        }
+
+        let samples: [(timeNs: Int64, kind: SampleKind)]
+        let gapTimes: [Int64]
+
+        init(_ lines: [RecordLine], unreadable: [Int64] = []) {
+            var out: [(Int64, SampleKind)] = []
+            var gaps: [Int64] = []
+            for line in lines {
+                switch EpistemicClassifier.classify(recordLine: line) {
+                case .report:
+                    out.append((line.timeNs, .stratum(4)))
+                case .gap:
+                    out.append((line.timeNs, .gap))
+                    gaps.append(line.timeNs)
+                case .fact:
+                    switch line.kind {
+                    case .modelCall: out.append((line.timeNs, .stratum(0)))
+                    case .toolCall: out.append((line.timeNs, .stratum(1)))
+                    case .fileChange: out.append((line.timeNs, .stratum(2)))
+                    case .hostReached:
+                        if line.hostOutcome == .refused {
+                            out.append((line.timeNs, .denied))
+                        } else if line.hostOutcome == .reached {
+                            out.append((line.timeNs, .stratum(3)))
+                        }
+                    default:
+                        out.append((line.timeNs, .control))
+                    }
+                case .opinion, .unreadable:
+                    break
+                }
+            }
+            for t in unreadable { out.append((t, .unreadable)) }
+            samples = out
+            gapTimes = gaps
+        }
+
+        func project(columnCount: Int, t0: Int64, t1: Int64, keepsLater: Bool = false) -> GrainProjection {
+            var out = GrainProjection(columnCount: columnCount)
+            guard columnCount > 0, t1 >= t0 else { return out }
+            let span = TimelineAxis.span(t0, t1)
+            for (t, kind) in samples {
+                if t < t0 { continue }
+                if t > t1 && !keepsLater { continue }
+                let col: Int = if t > t1 {
+                    columnCount - 1
+                } else if span <= 0 {
+                    0
+                } else {
+                    min(columnCount - 1, max(0, Int((TimelineAxis.span(t0, t) / span) * Double(columnCount))))
+                }
+                switch kind {
+                case .stratum(let s): out.densities[s][col] &+= 1
+                case .denied: out.denied[col] = true
+                case .control: out.control[col] = true
+                case .unreadable: out.unreadable[col] = true
+                case .gap: out.gap[col] = true
+                }
+            }
+            return out
+        }
+
+        func benchSource(fromNs: Int64? = nil, throughNs: Int64? = nil, isAncestor: Bool = false) -> GrainBenchSource {
+            GrainBenchSource(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor) { count, t0, t1, keepsLater in
+                project(columnCount: count, t0: t0, t1: t1, keepsLater: keepsLater)
+            }
+        }
+
+        var timelineSource: TimelineCanvas.GrainSource {
+            TimelineCanvas.GrainSource(source: benchSource(), gapTimes: { gapTimes })
+        }
+    }
+
+    static func grainSource(_ lines: [RecordLine], unreadable: [Int64] = []) -> TimelineCanvas.GrainSource {
+        TestGrain(lines, unreadable: unreadable).timelineSource
+    }
+
+    static func grainBenchSource(
+        _ lines: [RecordLine], unreadable: [Int64] = [], fromNs: Int64? = nil, throughNs: Int64? = nil, isAncestor: Bool = false
+    ) -> GrainBenchSource {
+        TestGrain(lines, unreadable: unreadable).benchSource(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor)
     }
 
     static func checkpoint(
@@ -257,7 +339,7 @@ import Testing
                 way: ReceiptWay(
                     .init(id: 2, forkedAt: forkedAt, checkpoints: own), ancestors: [.init(id: 1, forkedAt: nil, checkpoints: came)]),
                 ownStartNs: child.startNs, t0Ns: start, t1Ns: start + 60 * minute, isLive: isLive,
-                sources: [GrainBenchSource(series: grain(lines), fromNs: start)], grainVersion: UInt64(lines.count), gapTimesNs: [],
+                sources: [grainBenchSource(lines, fromNs: start)], grainVersion: UInt64(lines.count), gapTimesNs: [],
                 activeLens: lens, activeSpan: receipt,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 2, startNs: $0.lowerBound, endNs: $0.upperBound) },
                 verifyFailTimeNs: damagedFrom, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil))
@@ -633,10 +715,11 @@ import Testing
     @MainActor
     final class Lanes {
         let canvas = TimelineCanvas(frame: CGRect(x: 0, y: 0, width: 600, height: 144))
-        var grains: [UInt64: GrainSeries] = [:]
+        var grains: [UInt64: TimelineCanvas.GrainSource] = [:]
         private(set) var hovered: [Int?] = []
         private(set) var opened: [UInt64] = []
         private(set) var picked: [(computer: UInt64, checkpoint: UInt64, shift: Bool)] = []
+        private(set) var swept: [(computer: UInt64, span: ReceiptSpan)] = []
         private(set) var cleared = 0
 
         static func lane(
@@ -667,23 +750,42 @@ import Testing
             }
             lines.append(line("gap", at: 150 * second))
             lines.append(line("host_reached", at: 210 * second, ["host": "evil.example", "denied": true]))
-            grains[1] = grain(lines)
-            grains[2] = grain(stride(from: Int64(130), through: 240, by: 5).map { line("tool_call", at: $0 * second) })
+            grains[1] = grainSource(lines)
+            grains[2] = grainSource(stride(from: Int64(130), through: 240, by: 5).map { line("tool_call", at: $0 * second) })
             canvas.appearance = theme.appearance
             canvas.onHoverLane = { [weak self] in self?.hovered.append($0) }
             canvas.onOpenComputer = { [weak self] in self?.opened.append($0) }
             canvas.onPickCheckpoint = { [weak self] in self?.picked.append(($0, $1.id, $2)) }
+            canvas.onSweepReceipt = { [weak self] in self?.swept.append(($0, $1)) }
             canvas.onClear = { [weak self] in self?.cleared += 1 }
             show(model)
         }
 
-        func show(_ model: OverviewWorkbenchModel) { canvas.apply(model) { [grains] in grains[$0] ?? GrainSeries() } }
+        func show(_ model: OverviewWorkbenchModel) { canvas.apply(model) { [grains] in grains[$0] ?? .empty } }
         func x(_ seconds: Int64) -> CGFloat { canvas.model.range.x(for: seconds * second, width: canvas.bounds.width) }
         func move(to place: CGPoint) { canvas.mouseMoved(with: mouse(.mouseMoved, at: place, of: canvas)) }
 
         func press(_ place: CGPoint, _ flags: NSEvent.ModifierFlags = []) {
             canvas.mouseDown(with: mouse(.leftMouseDown, at: place, of: canvas, flags))
             canvas.mouseUp(with: mouse(.leftMouseUp, at: place, of: canvas, flags))
+        }
+
+        func sweepDown(_ place: CGPoint) { canvas.mouseDown(with: mouse(.leftMouseDown, at: place, of: canvas)) }
+        func sweepMove(_ place: CGPoint) { canvas.mouseDragged(with: mouse(.leftMouseDragged, at: place, of: canvas)) }
+        func sweepUp(_ place: CGPoint) { canvas.mouseUp(with: mouse(.leftMouseUp, at: place, of: canvas)) }
+
+        /// Live Clay wash band box during a drag sweep, if any.
+        var sweepWash: CGRect? {
+            let color = canvas.look.cgColor(.clayWash)
+            return (canvas.layer?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
+                .first { $0.fillColor == color && $0.path != nil }?.path?.boundingBox
+        }
+
+        /// Live Clay caliper box during a drag sweep, if any.
+        var sweepCaliper: CGRect? {
+            let color = canvas.look.cgColor(.clay)
+            return (canvas.layer?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
+                .first { $0.fillColor == color && $0.path != nil }?.path?.boundingBox
         }
 
         /// Where the tooltip lies over the lanes, while it shows.
@@ -714,7 +816,7 @@ import Testing
     /// Reports, control lines and unreadable lines have marks of their own and raise no ridge.
     @Test func onlyFactsRaiseTheRidge() throws {
         let lanes = Lanes()
-        lanes.grains[1] = Self.grain(
+        lanes.grains[1] = Self.grainSource(
             [Self.line("report", at: 50 * Self.second), Self.line("control", at: 150 * Self.second)], unreadable: [250 * Self.second])
         lanes.show(.init(lanes: [Lanes.lane(1, "dev-box", version: 2)], range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second)))
         let strip = try #require(lanes.canvas.strips[0]?.layer.contents)
@@ -785,6 +887,122 @@ import Testing
         lanes.canvas.mouseDown(with: Self.mouse(.leftMouseDown, at: CGPoint(x: lanes.x(100), y: 12), of: lanes.canvas))
         lanes.canvas.mouseUp(with: Self.mouse(.leftMouseUp, at: CGPoint(x: 300, y: 48 + 10), of: lanes.canvas))
         #expect(lanes.opened.count == 2 && lanes.picked.count == 2 && lanes.cleared == 1)
+    }
+
+    /// Dragging past slop from checkpoint A to checkpoint B paints a live Clay sweep band + 2pt caliper
+    /// ticks without redrawing any lane strip, and releasing fires `onSweepReceipt` and clears the band.
+    @Test(arguments: Theme.allCases) func aTimelineDragSweepsACausalReceiptWithClayBand(_ theme: Theme) throws {
+        let lanes = Lanes(theme)
+        let drawnBefore = lanes.canvas.drawnStrips
+        let cp1 = CGPoint(x: lanes.x(100), y: 38)
+        let cp2 = CGPoint(x: lanes.x(240), y: 38)
+
+        // Small movement within slop draws no sweep band.
+        lanes.sweepDown(cp1)
+        lanes.sweepMove(CGPoint(x: cp1.x + 2, y: cp1.y))
+        #expect(lanes.sweepWash == nil && lanes.sweepCaliper == nil && lanes.canvas.activeSweep == nil)
+
+        // Past slop to #2: live Clay wash + 2pt caliper ticks cover #1..#2 on lane 0, zero strip redraws.
+        lanes.sweepMove(cp2)
+        let wash = try #require(lanes.sweepWash)
+        let caliper = try #require(lanes.sweepCaliper)
+        #expect(abs(wash.minX - lanes.x(100).rounded()) <= 1 && abs(wash.maxX - lanes.x(240).rounded()) <= 1)
+        #expect(wash.minY == 0 && wash.height == TimelineLayout.laneHeight)
+        #expect(abs(caliper.minX - (wash.minX - 1)) <= 0.5 && abs(caliper.maxX - (wash.maxX + 1)) <= 0.5)
+        #expect(lanes.canvas.activeSweep == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 2)))
+        #expect(lanes.canvas.drawnStrips == drawnBefore, "live sweep never redraws lane strips")
+        #expect(lanes.swept.isEmpty, "opens only on mouseUp")
+
+        // Pixel check confirms Clay renders visibly on the canvas during the drag.
+        let pixels = try Pixels(lanes.canvas)
+        #expect(pixels.near(theme.palette.swatch(.clay), in: CGRect(x: wash.minX - 2, y: 0, width: 4, height: 48)) > 0)
+
+        // Releasing fires `onSweepReceipt` and clears both sweep layers.
+        lanes.sweepUp(cp2)
+        #expect(lanes.swept.count == 1 && lanes.swept[0].computer == 1 && lanes.swept[0].span == ReceiptSpan(from: 1, to: 2))
+        #expect(lanes.sweepWash == nil && lanes.sweepCaliper == nil && lanes.canvas.activeSweep == nil)
+        #expect(lanes.opened.isEmpty && lanes.picked.isEmpty)
+
+        // Reverse drag (#2 -> #1) resolves the same causal span.
+        lanes.sweepDown(cp2)
+        lanes.sweepMove(cp1)
+        #expect(lanes.canvas.activeSweep == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 2)))
+        lanes.sweepUp(cp1)
+        #expect(lanes.swept.count == 2 && lanes.swept[1].computer == 1 && lanes.swept[1].span == ReceiptSpan(from: 1, to: 2))
+
+        // Cross-fork drag from parent #1 (lane 0) to forked child #3 (lane 1) spans both lanes and opens on child.
+        let cp3 = CGPoint(x: lanes.x(200), y: 48 + 38)
+        lanes.sweepDown(cp1)
+        lanes.sweepMove(cp3)
+        let crossWash = try #require(lanes.sweepWash)
+        #expect(crossWash.minY == 0 && crossWash.height == TimelineLayout.laneHeight * 2)
+        #expect(lanes.canvas.activeSweep == TimelineSpan(computer: 2, span: ReceiptSpan(from: 1, to: 3)))
+        lanes.sweepUp(cp3)
+        #expect(lanes.swept.count == 3 && lanes.swept[2].computer == 2 && lanes.swept[2].span == ReceiptSpan(from: 1, to: 3))
+    }
+
+    /// Dragging across non-causal branches left behind by a restore (or across unrelated computers) paints
+    /// no Clay sweep band and fires nothing on release; Escape cancels an active drag cleanly.
+    @Test func aTimelineDragRejectsNonCausalBranchesAcrossARestoreAndUnrelatedLanes() {
+        // Lane 1: #1 -> #2 -> #3, restored to #1, then #4 (parent: #1) -> #5 (parent: #4).
+        // Lane 2: unrelated computer with #6.
+        let restoredModel = OverviewWorkbenchModel(
+            lanes: [
+                Lanes.lane(1, "dev-box", checkpoints: [
+                    Self.checkpoint(1, at: 20 * Self.second, parent: nil),
+                    Self.checkpoint(2, at: 60 * Self.second, parent: 1),
+                    Self.checkpoint(3, at: 100 * Self.second, parent: 2),
+                    Self.checkpoint(4, at: 160 * Self.second, parent: 1),
+                    Self.checkpoint(5, at: 220 * Self.second, parent: 4),
+                ]),
+                Lanes.lane(2, "scratch", checkpoints: [
+                    Self.checkpoint(6, at: 180 * Self.second, parent: nil),
+                ]),
+            ],
+            range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second))
+        let lanes = Lanes(.dark, restoredModel)
+
+        func pt(_ sec: Int64, lane: Int = 0) -> CGPoint {
+            CGPoint(x: lanes.x(sec), y: CGFloat(lane) * TimelineLayout.laneHeight + 38)
+        }
+
+        // #2 and #4 lie on different branches after the restore to #1: rejected.
+        lanes.sweepDown(pt(60))
+        lanes.sweepMove(pt(160))
+        #expect(lanes.canvas.activeSweep == nil && lanes.sweepWash == nil && lanes.sweepCaliper == nil)
+        lanes.sweepUp(pt(160))
+        #expect(lanes.swept.isEmpty)
+
+        // #3 and #5 also lie on disjoint branches: rejected.
+        lanes.sweepDown(pt(100))
+        lanes.sweepMove(pt(220))
+        #expect(lanes.canvas.activeSweep == nil && lanes.sweepWash == nil)
+        lanes.sweepUp(pt(220))
+        #expect(lanes.swept.isEmpty)
+
+        // Unrelated lanes (#1 on lane 0 to #6 on lane 1): rejected.
+        lanes.sweepDown(pt(20, lane: 0))
+        lanes.sweepMove(pt(180, lane: 1))
+        #expect(lanes.canvas.activeSweep == nil && lanes.sweepWash == nil)
+        lanes.sweepUp(pt(180, lane: 1))
+        #expect(lanes.swept.isEmpty)
+
+        // Causal ancestor across the restore (#1 -> #5): accepted!
+        lanes.sweepDown(pt(20))
+        lanes.sweepMove(pt(220))
+        #expect(lanes.canvas.activeSweep == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 5)))
+        #expect(lanes.sweepWash != nil && lanes.sweepCaliper != nil)
+        lanes.sweepUp(pt(220))
+        #expect(lanes.swept.count == 1 && lanes.swept[0].computer == 1 && lanes.swept[0].span == ReceiptSpan(from: 1, to: 5))
+
+        // Escape mid-drag cancels the sweep and clears layers so mouseUp fires nothing.
+        lanes.sweepDown(pt(20))
+        lanes.sweepMove(pt(60))
+        #expect(lanes.sweepWash != nil)
+        lanes.canvas.keyDown(with: Self.key(53))
+        #expect(lanes.sweepWash == nil && lanes.sweepCaliper == nil && lanes.canvas.activeSweep == nil)
+        lanes.sweepUp(pt(60))
+        #expect(lanes.swept.count == 1)
     }
 
     /// Every lane in view holds an image wherever the timeline is scrolled, and in a window made taller,

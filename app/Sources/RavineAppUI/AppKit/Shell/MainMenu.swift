@@ -60,7 +60,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
         // AppKit fills a menu before it opens, but not before it looks for a key in it: the key of a
         // computer made since would find nothing.
-        follow = followValue { model.store.fleetSummary.computers.map { "\($0.id) \($0.name)" } } _: { [weak self] _, _ in
+        follow = followValue { model.bridge.fleetSummary.computers.map { "\($0.id) \($0.name)" } } _: { [weak self] _, _ in
             self.map { $0.menuNeedsUpdate($0.go) }
         }
     }
@@ -171,13 +171,13 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         return [
             // Behind a panel, a question or a menu there is no inspector to see.
             item("Toggle Inspector", "i", isOn: { [model, app] in
-                model.store.activeComputerId != nil && model.shell.overlay == .none && model.shell.pendingConfirmation == nil && !app.isWindowCovered()
+                model.window.activeComputerId != nil && model.shell.overlay == .none && model.shell.pendingConfirmation == nil && !app.isWindowCovered()
             }) { [model, app] in
-                guard let id = model.store.activeComputerId else { return }
+                guard let id = model.window.activeComputerId else { return }
                 let width = app.windowWidth()
                 model.shell.toggleInspector(
-                    computer: id, lens: model.store.lens(of: id),
-                    narrowDock: width > 0 && width < DesignTokens.Layout.narrowDockBreakpoint)
+                    computer: id, lens: model.window.lens(of: id),
+                    narrowDock: width > 0 && width < DesignTokens.Layout.narrowBreakpoint)
                 app.showWindow()
             },
             .separator(), holder(looks), .separator(),
@@ -203,25 +203,31 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     private var goItems: [NSMenuItem] {
-        let store = model.store
-        let computers = store.fleetSummary.computers.enumerated().map { index, computer in
-            item(computer.name, Self.key(ofComputer: index)) { [weak self] in self?.go { $0.openComputer(computer.id) } }
+        let bridge = model.bridge
+        let computers = bridge.fleetSummary.computers.enumerated().map { index, computer in
+            item(computer.name, Self.key(ofComputer: index)) { [weak self] in
+                self?.go { win, bridge in win.openComputer(computer.id, in: bridge.projection) }
+            }
         }
-        return [item("Overview", "1") { [weak self] in self?.go { $0.showOverview() } }, .separator()]
+        return [item("Overview", "1") { [weak self] in self?.go { win, _ in win.showOverview() } }, .separator()]
             + computers + (computers.isEmpty ? [] : [.separator()]) + [
                 item("Jump To…", "k") { [weak self] in self?.toggle(.jumpTo) },
                 item("Secrets", "5") { [model, app] in
-                    model.shell.toggleSecrets(for: model.shell.currentDockHost(for: model.store))
+                    model.shell.toggleSecrets(for: model.shell.currentDockHost(for: model.window))
                     app.showWindow()
                 },
-                item("Reconnect Now", "r", isOn: { [model] in !model.store.connectionState.isLive }) { [model] in model.store.reconnectNow() },
+                item("Reconnect Now", "r", isOn: { [model] in !model.bridge.connectionState(on: model.host).isLive }) { [model] in
+                    try? model.bridge.reconnect(model.host)
+                },
             ]
     }
 
     /// Closes whatever floats, then goes.
-    private func go(_ navigate: @MainActor (RavineStore) -> Void) {
+    private func go(_ navigate: @MainActor (WindowState, PresenterBridge) -> Void) {
         model.shell.close()
-        navigate(model.store)
+        let win = model.window, bridge = model.bridge, host = model.host
+        navigate(win, bridge)
+        try? win.syncView(to: bridge, host: host)
         app.showWindow()
     }
 

@@ -17,8 +17,14 @@ final class NetworkLens: WorkspaceLens {
 
     private struct PageKey: Equatable { let span: SpanLinesKey, whole: SpanWholeness, damage: RecordDamage, search: String }
 
-    init(_ store: RavineStore, _ computer: UInt64, _ filter: LensFilter) {
-        super.init(.network, store, computer, filter)
+    init(
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ computer: UInt64,
+        _ filter: LensFilter,
+        host: HostID? = nil
+    ) {
+        super.init(.network, bridge, windowState, computer, filter, host: host)
         columns.title.text = "Host"
     }
 
@@ -26,7 +32,7 @@ final class NetworkLens: WorkspaceLens {
 
     override func read() {
         guard let scene else { return }
-        let whole = scene.whole, key = SpanLinesKey(store: store, computerId: computer, span: scene.span)
+        let whole = scene.whole, key = SpanLinesKey(bridge: bridge, computerId: computer, span: scene.span, on: host)
         let all = tallies.value(for: key) { NetworkHostTally.of(scene.span.receiptLines) }
         hosts = Dictionary(all.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
         rows = pages.page(for: PageKey(span: key, whole: whole, damage: scene.damage, search: filter.search)) {
@@ -34,7 +40,7 @@ final class NetworkLens: WorkspaceLens {
         }
         count = all.count
         columns.show(whole)
-        remarks = LensRemark.of(scene.span, store, computer, isCut: scene.span.isCut)
+        remarks = LensRemark.of(scene.span, bridge, windowState, computer, on: host, isCut: scene.span.isCut)
         blank = blank(
             whole.mayLackLines ? nil : LensEmptyText.network(filtered: false), filtered: LensEmptyText.network(filtered: true),
             isFiltered: !all.isEmpty)

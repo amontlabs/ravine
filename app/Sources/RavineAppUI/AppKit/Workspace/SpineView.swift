@@ -41,7 +41,8 @@ final class SpineView: Pane {
     let more = OpticalButton(symbol: "ellipsis", id: "ravine.spine.more", label: "More", tip: "More")
     let busy = OpticalLabel("", .ink2, size: Plex.Size.small, weight: .medium)
 
-    let store: RavineStore
+    let bridge: PresenterBridge
+    let windowState: WindowState
     let shell: ShellState
     let id: UInt64
     let fleet: FleetStore?
@@ -71,13 +72,29 @@ final class SpineView: Pane {
     /// What the bench is drawn from, but for the lens and the lines selected. `chain` is every computer in its
     /// past, those dropped since too.
     private struct BenchKey: Equatable {
-        let computer: ComputerRow, scope: ComputerScope, chain: [UInt64], names: [String]
-        let logs: [UInt64], grains: [UInt64], checkpoints: [[CheckpointRow]], damage: [VerifyPin?], isBehind: Bool
+        let computer: ComputerRow
+        let scope: ComputerScope
+        let chain: [UInt64]
+        let names: [String]
+        let recordVersion: UInt64
+        let auxVersion: UInt64
+        let damage: [VerifyPin?]
+        let damagedAncestorComputer: UInt64?
+        let damagedAncestorPin: VerifyPin?
+        let isBehind: Bool
     }
     private struct ApertureKey: Equatable { let span: WorkspaceSpanCache.Key, computer: ComputerRow }
 
-    init(_ store: RavineStore, _ shell: ShellState, _ id: UInt64, fleet: FleetStore? = nil, host: HostID = .local) {
-        (self.store, self.shell, self.id, self.fleet, self.host) = (store, shell, id, fleet, host)
+    init(
+        _ bridge: PresenterBridge,
+        _ windowState: WindowState,
+        _ shell: ShellState,
+        _ id: UInt64,
+        fleet: FleetStore? = nil,
+        host: HostID? = nil
+    ) {
+        let resolvedHost = host ?? windowState.host
+        (self.bridge, self.windowState, self.shell, self.id, self.fleet, self.host) = (bridge, windowState, shell, id, fleet, resolvedHost)
         busyRow = .row([Spinner(size: 11), busy], spacing: 7)
         cap = .row([busyRow, forked, start, checkpoint, pause, resume, boundary, copyPlace, export, fork, restore, more], spacing: 6)
         super.init(background: .e2)
@@ -118,7 +135,10 @@ final class SpineView: Pane {
         canvas.onReadout = { [weak self] in self?.read(out: $0) }
         canvas.onOpenReceipt = { [weak self] in self?.openReceipt($0, in: self?.history) }
         canvas.onJump = { [weak self] in self?.jump(to: $0, near: $1) }
-        live.onPress = { store.returnToLive(computer: id) }
+        live.onPress = { [windowState, bridge, resolvedHost, id] in
+            windowState.returnToLive(computer: id)
+            if windowState.activeComputerId == id { try? windowState.syncView(to: bridge, host: resolvedHost) }
+        }
         ends.onPress = { [weak self] in self?.openEnds() }
         boundary.onPress = { shell.toggleBoundary(for: id) }
         export.onPress = { [weak self] in self?.openExport() }
@@ -127,11 +147,11 @@ final class SpineView: Pane {
 
     isolated deinit { copying?.cancel() }
 
-    var row: ComputerRow? { store.projection?.computer(id) }
+    var row: ComputerRow? { bridge.projection?.computer(id) }
     /// The engine's history the spine shows now. What a key or a menu does is sent in this one, and never in
     /// one that took its place since.
     var history: String? { last?.history }
-    var receipt: ReceiptSpan? { if case .receipt(let span) = store.scope(of: id) { span } else { nil } }
+    var receipt: ReceiptSpan? { if case .receipt(let span) = windowState.scope(of: id) { span } else { nil } }
 
     /// What a wide window has room for is cut short in a narrow one.
     private var isNarrow = false { didSet { if isNarrow != oldValue { needsUpdateConstraints = true } } }
@@ -151,14 +171,14 @@ final class SpineView: Pane {
 
     override func update() {
         guard let row else { return }
-        let scope = store.scope(of: id), history = store.projection?.history
+        let scope = windowState.scope(of: id), history = bridge.projection?.history
         let shown = Shown(history: history, scope: scope)
         if shown != last {
             if last != nil { leave() }
             last = shown
         }
-        var bench = models.value(for: benchKey(row, scope)) { OpticalSpineModel(store, row, scope) }
-        bench.activeLens = store.lens(of: id)
+        var bench = models.value(for: benchKey(row, scope)) { OpticalSpineModel(bridge, row, scope, on: host) }
+        bench.activeLens = windowState.lens(of: id)
         bench.selectedLineSpan = picked
         model = bench
         canvas.apply(bench)
@@ -168,22 +188,42 @@ final class SpineView: Pane {
     }
 
     private func benchKey(_ row: ComputerRow, _ scope: ComputerScope) -> BenchKey {
-        let chain = store.forkAncestors(of: id) + [id]
+        let chain = bridge.forkAncestors(of: id, on: host) + [id]
+        let ancestorDamage = bridge.damagedAncestor(of: id, on: host)
         return BenchKey(
-            computer: row, scope: scope, chain: chain, names: chain.map { store.computerName($0) ?? "" }, logs: chain.map { store.feed($0).logVersion },
-            grains: chain.map { store.feed($0).grainVersion }, checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
-            damage: chain.map { store.feed($0).verifyFailure },
-            isBehind: store.fleetSummary.recorderState == .behind && store.connectionState.isLive)
+            computer: row,
+            scope: scope,
+            chain: chain,
+            names: chain.map { bridge.computerName($0, on: host) ?? "" },
+            recordVersion: bridge.recordVersion,
+            auxVersion: bridge.auxVersion,
+            damage: chain.map { bridge.verifyFailure(of: $0, on: host) },
+            damagedAncestorComputer: ancestorDamage?.computer,
+            damagedAncestorPin: ancestorDamage?.pin,
+            isBehind: bridge.fleetSummary.recorderState == .behind && bridge.connectionState(on: host).isLive)
     }
 
     private func showAperture(_ row: ComputerRow, _ scope: ComputerScope) {
-        let feed = store.feed(id)
+        let meta = try? bridge.feedMeta(computer: id, on: host)
         // A receipt is cut again only when what it is cut from changed.
-        let shown = scope.isLive ? SpineAperture.model(store: store, computer: row, scope: scope) : apertures.value(for: ApertureKey(
-            span: WorkspaceSpanCache.makeKey(store: store, computerId: id, scope: scope), computer: row
-        )) { SpineAperture.model(store: store, computer: row, scope: scope) }
-        aperture.apply(shown, pulseToken: feed.pulseToken, pulseStratum: scope.isLive ? feed.pulseStratum : nil, denialToken: feed.denialToken)
-        now.show(isBehind: store.fleetSummary.recorderState == .behind && store.connectionState.isLive, pulse: feed.pulseToken)
+        let shown = scope.isLive
+            ? SpineAperture.model(bridge: bridge, computer: row, scope: scope, host: host)
+            : apertures.value(for: ApertureKey(
+                span: WorkspaceSpanCache.makeKey(bridge: bridge, computerId: id, scope: scope, on: host), computer: row
+            )) {
+                let span = WorkspaceScoping.span(bridge: bridge, computer: id, scope: scope, on: host)
+                return SpineAperture.model(
+                    bridge: bridge, computer: row, scope: scope, host: host,
+                    wholenessText: SpineAperture.wholenessText(of: span))
+            }
+        aperture.apply(
+            shown,
+            pulseToken: Int(meta?.pulses ?? 0),
+            pulseStratum: scope.isLive ? meta?.pulseStratum : nil,
+            denialToken: Int(meta?.denials ?? 0))
+        now.show(
+            isBehind: bridge.fleetSummary.recorderState == .behind && bridge.connectionState(on: host).isLive,
+            pulse: Int(meta?.pulses ?? 0))
     }
 
     /// The moment under the pointer, or the state of the computer or the receipt shown.
@@ -208,33 +248,34 @@ final class SpineView: Pane {
     }
 
     private func showCaps(_ row: ComputerRow, _ scope: ComputerScope, _ history: String?) {
-        let isLive = scope.isLive, isOnline = store.connectionState.isLive, isFree = isOnline && !store.computerIsHeld(id)
-        let offer = SpineLiveOffer(state: row.state, isLive: isOnline, held: store.computerIsHeld(id))
+        let isLive = scope.isLive, isOnline = bridge.connectionState(on: host).isLive, isFree = isOnline && !bridge.computerIsHeld(id)
+        let offer = SpineLiveOffer(state: row.state, isLive: isOnline, held: bridge.computerIsHeld(id))
         let isBusy = row.state.isTransitional
         leftWidth.constant = isNarrow ? DesignTokens.Layout.spineLeftCapNarrowWidth : DesignTokens.Layout.spineLeftCapWidth
         now.isHidden = !isLive
         live.isHidden = isLive
 
-        let forking = store.actions.underWay.contains { if case .forkComputer(id, _, _) = $0.intent { true } else { false } }
-        let made = forking ? nil : forkedName.value(in: history).flatMap { name in store.projection?.computers.first { $0.name == name } }
+        let forking = bridge.actions.underWay.contains { if case .forkComputer(id, _, _) = $0.intent { true } else { false } }
+        let made = forking ? nil : forkedName.value(in: history).flatMap { name in bridge.projection?.computers.first { $0.name == name } }
         forked.isHidden = made == nil
         forked.title = isNarrow ? made?.name ?? "" : "Open \(made?.name ?? "")"
         forked.setAccessibilityLabel("Open \(made?.name ?? "")")
-        forked.onPress = { [weak self, store] in
-            guard let made, store.projection?.history == history else { return }
+        forked.onPress = { [weak self, bridge, windowState, host] in
+            guard let made, bridge.projection?.history == history else { return }
             self?.forkedName.set(nil, in: nil)
-            store.openComputer(made.id)
+            windowState.openComputer(made.id)
+            try? windowState.syncView(to: bridge, host: host)
         }
 
         // A card goes with its button, and says how the fork it sent stands: neither leaves before it does.
         let isNaming = card?.isOpen == true && card?.anchor === fork
         busyRow.isHidden = !isBusy && (!forking || isNaming)
-        busy.text = forking && !isBusy ? "\(DesignCopy.Progress.fork)…" : (row.state == .settingUp && row.parentComputer == nil ? store.baseImageStatus?.compactSubtitle : nil) ?? row.stateWord
+        busy.text = forking && !isBusy ? "\(DesignCopy.Progress.fork)…" : (row.state == .settingUp && row.parentComputer == nil ? bridge.fleet.baseImageStatus?.compactSubtitle : nil) ?? row.stateWord
         start.isHidden = !isLive || isBusy || row.state != .stopped
         start.isEnabled = isFree
-        start.onPress = { [store, id] in store.submit(.start(computer: id), history: history) }
+        start.onPress = { [weak self, id] in self?.submit(.start(computer: id), history: history) }
 
-        let isUp = isLive && !isBusy && row.state != .stopped, taking = store.underWay(.computer(id), kind: .createCheckpoint)
+        let isUp = isLive && !isBusy && row.state != .stopped, taking = bridge.underWay(.computer(id), kind: .createCheckpoint)
         checkpoint.isHidden = !isUp
         checkpoint.isBusy = taking != nil && taking?.isUnknown != true
         checkpoint.style = taking?.isUnknown == true ? .ghost : .raised
@@ -242,17 +283,17 @@ final class SpineView: Pane {
         checkpoint.setAccessibilityLabel(taking?.isUnknown == true ? "Checkpoint: outcome unknown" : UserAction.Kind.createCheckpoint.title)
         checkpoint.isEnabled = taking == nil && offer.checkpoint || checkpoint.isBusy
         checkpoint.onPress = { [weak self] in self?.takeCheckpoint(history) }
-        let isTurning = store.underWay(.computer(id), kind: .pause) != nil || store.underWay(.computer(id), kind: .resume) != nil
+        let isTurning = bridge.underWay(.computer(id), kind: .pause) != nil || bridge.underWay(.computer(id), kind: .resume) != nil
         pause.isHidden = !isUp || row.state == .paused
         resume.isHidden = !isUp || row.state != .paused
         for button in [pause, resume] { button.isBusy = isTurning }
         pause.isEnabled = offer.pause || isTurning
         resume.isEnabled = isFree || isTurning
-        pause.onPress = { [store, id] in store.submit(.pause(computer: id), history: history) }
-        resume.onPress = { [store, id] in store.submit(.resume(computer: id), history: history) }
+        pause.onPress = { [weak self, id] in self?.submit(.pause(computer: id), history: history) }
+        resume.onPress = { [weak self, id] in self?.submit(.resume(computer: id), history: history) }
 
         // The engine says a narrower mode before it is in force.
-        let isChanging = store.projection?.operations.contains { $0.computer == id && $0.kind == .setMode } ?? false
+        let isChanging = bridge.projection?.operations.contains { $0.computer == id && $0.kind == .setMode } ?? false
         boundary.isHidden = !isLive
         boundary.title = row.networkMode.rawValue
         boundary.isOn = shell.dock(for: .computer(id)) == .boundary
@@ -290,7 +331,7 @@ final class SpineView: Pane {
 
     /// A menu, a card or an export is of the history and the span it was opened in.
     private func leave() {
-        if last?.history != store.projection?.history { forkedName.set(nil, in: nil) }
+        if last?.history != bridge.projection?.history { forkedName.set(nil, in: nil) }
         while closePopovers() {}
         copying?.cancel()
         copying = nil
@@ -320,30 +361,39 @@ final class SpineView: Pane {
 
     // MARK: Doing
 
+    /// Sends `action` in `history`: in another history nothing is sent and a notice says so.
+    @discardableResult
+    func submit(_ action: UserAction, history: String?) -> Submission {
+        bridge.send(action, on: host, window: windowState, history: history)
+    }
+
     /// Shows a receipt that was offered in `history`: in another its checkpoints are others.
     func openReceipt(_ span: ReceiptSpan, in history: String?) {
-        if store.projection?.history == history { store.openReceipt(computer: id, span: span) }
+        guard bridge.projection?.history == history else { return }
+        windowState.openReceipt(computer: id, span: span)
+        if windowState.activeComputerId == id { try? windowState.syncView(to: bridge, host: host) }
     }
 
     /// Takes a checkpoint, unless the computer cannot be saved now or one is being taken.
     @discardableResult
     func takeCheckpoint(_ history: String?) -> Bool {
-        guard let row, SpineLiveOffer(state: row.state, isLive: store.connectionState.isLive, held: store.computerIsHeld(id)).checkpoint,
-              store.underWay(.computer(id), kind: .createCheckpoint) == nil
+        guard let row,
+              SpineLiveOffer(state: row.state, isLive: bridge.connectionState(on: host).isLive, held: bridge.computerIsHeld(id)).checkpoint,
+              bridge.underWay(.computer(id), kind: .createCheckpoint) == nil
         else { return false }
-        store.submit(.createCheckpoint(computer: id, name: nil), history: history)
+        submit(.createCheckpoint(computer: id, name: nil), history: history)
         return true
     }
 
     /// Copies the receipt shown as Markdown, as the engine writes it.
     func copyReceipt(_ span: ReceiptSpan, _ history: String?) {
-        guard store.connectionState.isLive, store.projection?.history == history else { return }
+        guard bridge.connectionState(on: host).isLive, bridge.projection?.history == history else { return }
         let key = WorkspaceScoping.receiptKey(computer: id, span: span)
         guard let round = receiptCopy.begin(key, format: .markdown) else { return }
         copyError = nil
         copying?.cancel()
-        copying = Task { [weak self, store, id] in
-            let result = await Self.write(store, id, span, .markdown, to: nil, history)
+        copying = Task { [weak self, bridge, host, id] in
+            let result = await Self.write(bridge, host, id, span, .markdown, to: nil, history)
             guard let self else { return }
             let isCancelled = Task.isCancelled
             var text: String?
@@ -361,21 +411,21 @@ final class SpineView: Pane {
     /// Writes the receipt to a file the person chooses, in the history it was shown in or not at all.
     func saveExport(_ format: ExportFormat, _ span: ReceiptSpan, _ history: String?) {
         let key = WorkspaceScoping.receiptKey(computer: id, span: span)
-        guard store.connectionState.isLive, store.projection?.history == history, let round = fileExport.choose(key) else { return }
+        guard bridge.connectionState(on: host).isLive, bridge.projection?.history == history, let round = fileExport.choose(key) else { return }
         let base = span.from.map { "receipt-\($0)-\(span.to)" } ?? "receipt-\(span.to)"
         let name = switch format {
         case .markdown: "\(base).md"
         case .jsonl: "\(base).jsonl"
         case .bundle: base
         }
-        chooseFile(name, format, window) { [weak self, store, id] url in
+        chooseFile(name, format, window) { [weak self, bridge, host, id] url in
             guard let self else { return }
             // While the person chose, the spine may have gone to another receipt or another history.
-            guard let url, let history, store.projection?.history == history, fileExport.begin(key, round: round) else {
+            guard let url, let history, bridge.projection?.history == history, fileExport.begin(key, round: round) else {
                 return fileExport.dismiss(round: round)
             }
             Task { [weak self] in
-                _ = await Self.write(store, id, span, format, to: url.path, history)
+                _ = await Self.write(bridge, host, id, span, format, to: url.path, history)
                 self?.fileExport.finish(key, round: round)
             }
         }
@@ -383,36 +433,46 @@ final class SpineView: Pane {
 
     /// A file holds the record and the diffs of the receipt too.
     private static func write(
-        _ store: RavineStore, _ id: UInt64, _ span: ReceiptSpan, _ format: ExportFormat, to path: String?, _ history: String?
+        _ bridge: PresenterBridge, _ host: HostID, _ id: UInt64, _ span: ReceiptSpan, _ format: ExportFormat, to path: String?, _ history: String?
     ) async -> Result<ExportOutput, ExportFailure> {
+        if path != nil && host.isRemote { return .failure(.onServer) }
+        guard bridge.connectionState(on: host).isLive else { return .failure(.notConnected) }
+        let current = (host == bridge.shownHost ? bridge.projection?.history : nil) ?? bridge.host(host)?.history
+        guard history == nil || current == history else { return .failure(.otherHistory) }
         let isWhole = path != nil
-        guard let from = span.from else {
-            return await store.exportReceipt(
-                span.to, format: format, includeRecord: isWhole, includeDiffs: isWhole, destPath: path, history: history)
+        let key = WorkspaceScoping.receiptKey(computer: id, span: span)
+        do throws(RavineError) {
+            return .success(try await bridge.exportReceipt(
+                key, format: format, includeRecord: isWhole, includeDiffs: isWhole, destPath: path, on: host))
+        } catch {
+            switch error.code {
+            case .historyChanged: return .failure(.otherHistory)
+            case .engineUnreachable, .handleClosed: return .failure(.notConnected)
+            default: return .failure(.engine(error))
+            }
         }
-        return await store.exportReceiptBetween(
-            computer: id, from: from, to: span.to, format: format, includeRecord: isWhole, includeDiffs: isWhole, destPath: path, history: history)
     }
 
     /// Opens the line of `stratum` nearest to a moment of the bench. One that was let go of leads to the
     /// oldest line held after it.
     private func jump(to stratum: Int, near ns: Int64) {
-        guard let model, store.projection?.history == history else { return }
+        guard let model, bridge.projection?.history == history else { return }
         func distance(_ line: RecordLine) -> Double { abs(TimelineAxis.span(line.timeNs, ns)) }
         func owner(_ line: RecordLine) -> UInt64 { if case .computer(let id) = line.computer { id } else { id } }
-        guard store.scope(of: id).isLive else {
-            let span = WorkspaceScoping.span(store: store, computer: id, scope: store.scope(of: id))
+        guard windowState.scope(of: id).isLive else {
+            let span = WorkspaceScoping.span(bridge: bridge, computer: id, scope: windowState.scope(of: id), on: host)
             let near = SpineBench.oldestHeld(after: ns, in: span.receiptLines, isCut: span.isCut)
                 ?? span.receiptLines.filter { SpineBench.stratum(of: $0) == stratum }.min { distance($0) < distance($1) }
             if let near { onJump?(near.seq, owner(near)) }
             return
         }
         let here = model.lineage.last { ns >= $0.startNs && $0.endNs.map { ns <= $0 } ?? true }
-        let letGo = here.flatMap { stretch in
-            SpineBench.oldestHeld(after: ns, in: store.feed(stretch.computerId).log.lines, isCut: store.feed(stretch.computerId).log.isTruncated)
+        let letGo: RecordLine? = here.flatMap { stretch in
+            let span = WorkspaceScoping.span(bridge: bridge, computer: stretch.computerId, scope: .live, on: host)
+            return SpineBench.oldestHeld(after: ns, in: span.lines, isCut: span.isCut)
         }
         let near = letGo ?? model.lineage.compactMap { stretch in
-            store.feed(stretch.computerId).log.lines
+            WorkspaceScoping.span(bridge: bridge, computer: stretch.computerId, scope: .live, on: host).lines
                 .filter { line in SpineBench.stratum(of: line) == stratum && stretch.endNs.map { line.timeNs <= $0 } ?? true }
                 .min { distance($0) < distance($1) }
         }.min { distance($0) < distance($1) }
@@ -425,12 +485,14 @@ final class SpineView: Pane {
             guard let own = model.marks.first(where: \.isOwn),
                   let from = model.way.way(to: own.id).first(where: { times[$0].map { $0 < near.timeNs } ?? false })
             else {
-                guard store.projection?.computer(of) != nil else { return }
+                guard bridge.projection?.computer(of) != nil else { return }
                 shell.requestRecordNavigation(computer: of, action: .jump(near.seq))
-                store.openComputer(of)
+                windowState.openComputer(of)
+                try? windowState.syncView(to: bridge, host: host)
                 return
             }
-            store.openReceipt(computer: id, span: ReceiptSpan(from: from, to: own.id))
+            windowState.openReceipt(computer: id, span: ReceiptSpan(from: from, to: own.id))
+            try? windowState.syncView(to: bridge, host: host)
         }
         onJump?(near.seq, of)
     }
@@ -495,25 +557,32 @@ extension OpticalSpineModel {
     /// The bench of `computer`: the computers it was forked from, the oldest first, each for the stretch it
     /// adds, and then its own record up to now.
     @MainActor
-    init(_ store: RavineStore, _ computer: ComputerRow, _ scope: ComputerScope) {
+    init(_ bridge: PresenterBridge, _ computer: ComputerRow, _ scope: ComputerScope, on host: HostID? = nil) {
         // A new computer has no line and no checkpoint: its bench starts at the clock, in steps of 10 seconds,
         // since every image is drawn again when the start moves.
         let clock = GrainBenchClock.nowNs() / 10_000_000_000 * 10_000_000_000 &- 60_000_000_000
-        let chain = ReceiptCut.ancestors(of: computer.id, store: store).reversed() + [computer.id]
+        let projection: RavineProjection? = (host == nil || host == bridge.shownHost) ? bridge.projection : nil
+        let chain = bridge.forkAncestors(of: computer.id, on: host).reversed() + [computer.id]
         var lineage: [OpticalSpineSegment] = [], marks: [OpticalSpineMark] = [], sources: [GrainBenchSource] = []
         var gaps: [Int64] = [], version: UInt64 = 0
+        var ownLastNs: Int64?
+
         for (at, id) in chain.enumerated() {
-            let feed = store.feed(id), isOwn = id == computer.id
-            let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: id)
-            let forkedAt = isOwn ? nil : store.projection?.computer(chain[at + 1])?.parentCheckpoint
-            let fork = forkedAt.flatMap { id in checkpoints.first { $0.id == id } ?? WorkspaceScoping.checkpoint(id, store: store) }
-            let end = isOwn ? nil : fork?.createdAtNs ?? forkedAt.flatMap { SpineBench.taken($0, in: feed.log)?.timeNs }
-                ?? feed.log.lines.last?.timeNs ?? checkpoints.last?.createdAtNs
-            let earliest = [feed.grain.firstNs, feed.log.lines.first?.timeNs, checkpoints.first?.createdAtNs].compactMap { $0 }.min()
+            let meta = try? bridge.feedMeta(computer: id, on: host)
+            let isOwn = id == computer.id
+            let checkpoints = WorkspaceScoping.sortedCheckpoints(bridge: bridge, computer: id, on: host)
+            let forkedAt = isOwn ? nil : projection?.computer(chain[at + 1])?.parentCheckpoint
+            let fork = forkedAt.flatMap { cpId in
+                checkpoints.first { $0.id == cpId } ?? WorkspaceScoping.checkpoint(cpId, bridge: bridge, computers: chain, on: host)
+            }
+            let times = Self.boundaryTimes(bridge: bridge, computer: id, meta: meta, on: host)
+            if isOwn { ownLastNs = times.lastNs }
+            let end = isOwn ? nil : fork?.createdAtNs ?? times.lastNs ?? checkpoints.last?.createdAtNs
+            let earliest = [times.firstNs, checkpoints.first?.createdAtNs].compactMap { $0 }.min()
             let before = lineage.last
             let start = before.map { max($0.startNs, $0.endNs ?? earliest ?? clock) } ?? earliest ?? end ?? clock
             lineage.append(OpticalSpineSegment(
-                computerId: id, name: store.computerName(id) ?? "computer #\(id)", startNs: start, endNs: end, isOwn: isOwn))
+                computerId: id, name: bridge.computerName(id, on: host) ?? "computer #\(id)", startNs: start, endNs: end, isOwn: isOwn))
 
             // Of a computer it was forked from, the checkpoints up to the fork.
             let kept: ArraySlice<CheckpointRow> = if let last = checkpoints.firstIndex(where: { $0.id == forkedAt }) {
@@ -525,80 +594,53 @@ extension OpticalSpineModel {
                 marks.append(OpticalSpineMark(
                     id: row.id, computerId: id, createdAtNs: row.createdAtNs, trigger: row.trigger, isOwn: isOwn, name: row.label))
             }
-            sources.append(GrainBenchSource(series: feed.grain, fromNs: start, throughNs: end, isAncestor: !isOwn))
-            gaps += feed.grain.gapTimes.filter { gap in gap >= start && end.map { gap <= $0 } ?? true }
-            version = version &* 31 &+ feed.grainVersion
+            sources.append(GrainBenchSource.presenter(bridge, computer: id, host: host, fromNs: start, throughNs: end, isAncestor: !isOwn))
+            let computerGaps = (try? bridge.grainGaps(computer: id, on: host).gapTimes) ?? []
+            gaps += computerGaps.filter { gap in gap >= start && end.map { gap <= $0 } ?? true }
+            version = version &* 31 &+ (meta?.grainVersion ?? bridge.recordVersion)
         }
         marks.sort { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
 
-        let own = store.feed(computer.id).log.lines.last?.timeNs, ownStart = lineage.last?.startNs ?? clock, first = lineage.first?.startNs ?? ownStart
-        let newest = max([own, marks.last?.createdAtNs, ownStart].compactMap { $0 }.max() ?? first, first &+ 60_000_000_000)
-        let isBehind = store.fleetSummary.recorderState == .behind && store.connectionState.isLive
-        let way = ReceiptWay(store: store, computer: computer.id)
+        let ownStart = lineage.last?.startNs ?? clock, first = lineage.first?.startNs ?? ownStart
+        let newest = max([ownLastNs, marks.last?.createdAtNs, ownStart].compactMap { $0 }.max() ?? first, first &+ 60_000_000_000)
+        let isBehind = bridge.fleetSummary.recorderState == .behind && bridge.connectionState(on: host).isLive
+        let way = ReceiptWay(bridge: bridge, computer: computer.id, on: host)
         // With its start named, a receipt is drawn from where the engine begins it.
         let receipt: ReceiptSpan? = if case .receipt(let span) = scope {
             span.from == nil ? way.start(of: span.to).map { ReceiptSpan(from: $0, to: span.to) } ?? span : span
         } else {
             nil
         }
-        let damage = Self.damage(store, computer.id, lineage)
+        let damage = Self.damage(bridge, computer.id, lineage: lineage, on: host)
         self.init(
             computerId: computer.id, lineage: lineage, marks: marks, way: way, ownStartNs: ownStart, t0Ns: first, t1Ns: newest,
             isLive: computer.state != .stopped, sources: sources, grainVersion: version, gapTimesNs: gaps, activeLens: .record,
             activeSpan: receipt, selectedLineSpan: nil, verifyFailTimeNs: damage?.timeNs, verifyFailSeq: damage?.seq,
-            recorderBehind: isBehind, recorderBehindFromNs: isBehind ? own ?? max(first, newest &- 120_000_000_000) : nil)
+            recorderBehind: isBehind, recorderBehindFromNs: isBehind ? ownLastNs ?? max(first, newest &- 120_000_000_000) : nil)
     }
 
-    /// The damage in the past of `computer`: to its own record, and to that of each computer it was forked
-    /// from, one dropped since too, up to the fork. What such a computer did after the fork is not in its past.
-    /// Damage whose place is not known has no line: it is never left out for that.
     @MainActor
-    static func damages(_ store: RavineStore, _ computer: UInt64) -> [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] {
-        var child = computer, found: [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] = []
-        for id in [computer] + store.forkAncestors(of: computer) {
-            defer { child = id }
-            guard let pin = store.feed(id).verifyFailure, !pin.couldNotCheck else { continue }
-            guard let seq = pin.seq else {
-                found.append((id, nil, nil))
-                continue
-            }
-            let log = store.feed(id).log
-            // Of a line older than those held, only its own record says about when it was.
-            let isHeld = id == computer || log.lines.first.map { $0.seq <= seq } == true
-            let time = isHeld ? SpineBench.timeNs(forSeq: seq, in: log) : nil
-            if id != computer, case .fork(_, let checkpoint) = ReceiptCut.origin(of: child, store: store) {
-                // By their numbers when both are held, since a clock can go back between two lines.
-                if let fork = SpineBench.taken(checkpoint, in: log)?.seq {
-                    if seq > fork { continue }
-                } else if let time, let forkedAt = WorkspaceScoping.checkpoint(checkpoint, store: store)?.createdAtNs, time > forkedAt {
-                    continue
-                }
-            }
-            found.append((id, seq, time))
+    private static func boundaryTimes(
+        bridge: PresenterBridge,
+        computer: UInt64,
+        meta: PresenterFeedMeta?,
+        on host: HostID?
+    ) -> (firstNs: Int64?, lastNs: Int64?) {
+        let lastNs = meta?.lastSeq.flatMap { SpineBench.timeNs(forSeq: $0, computer: computer, in: bridge, on: host) }
+        if let firstNs = meta?.firstNs {
+            return (firstNs, lastNs)
         }
-        return found
-    }
-
-    /// Where the earliest damage in the past of `computer` stands on the bench of `lineage`.
-    @MainActor
-    private static func damage(
-        _ store: RavineStore, _ computer: UInt64, _ lineage: [OpticalSpineSegment]
-    ) -> (timeNs: Int64, seq: UInt64?)? {
-        damages(store, computer).map { found in
-            let stretch = lineage.first { $0.computerId == found.computer }
-            // The bench has no stretch of a computer the state shown no longer names: its past ends where the
-            // bench begins.
-            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0, end = stretch == nil ? start : stretch?.endNs ?? .max
-            return (found.seq == nil ? start : max(start, min(found.timeNs ?? start, end)), found.seq)
-        }.min { $0.timeNs < $1.timeNs }
-    }
-}
-
-extension SpineBench {
-    /// The line of `log` that says `checkpoint` was taken, and not gone back to.
-    nonisolated static func taken(_ checkpoint: UInt64, in log: RecordLog) -> RecordLine? {
-        log.lines.first {
-            $0.is == .fact && $0.kind == .event(.computerCheckpoint) && $0.taken != false && $0.fields["checkpoint"]?.uint64Value == checkpoint
+        guard let lines = meta?.lines, lines > 0 else { return (nil, lastNs) }
+        if let page = try? bridge.recordRows(
+            PresenterRecordWindow(computer: computer, first: 0, count: UInt32(min(lines, 10_000))),
+            on: host)
+        {
+            let firstNs = page.rows.reversed().lazy.compactMap { row -> Int64? in
+                if case .line(let line) = row.entry { return line.timeNs }
+                return nil
+            }.first
+            return (firstNs, lastNs)
         }
+        return (nil, lastNs)
     }
 }
