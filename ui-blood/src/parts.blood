@@ -1781,7 +1781,8 @@ pub fn fits<Msg>(mut v: ui.View<Msg>, text: str, width: f32, style: ui.StyleId) 
 }
 
 /// How many bytes of `text` fit in `width` without an ellipsis, breaking cleanly after `?`, `&`, or `/`
-/// near the end of line 1 when wrapping URLs. Allocates nothing.
+/// near the end of line 1 when wrapping URLs. Always advances by at least one grapheme cluster on
+/// non-empty input with positive width, and never splits a UTF-8 codepoint or grapheme cluster. Allocates nothing.
 pub fn fit_prefix<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
     let room = ui.nonneg_f32(width)
     if v.measure_text(text, font) <= room { return text.len() }
@@ -1794,12 +1795,15 @@ pub fn fit_prefix<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32
         let shown: view str = text[0..middle]
         if v.measure_text(shown, font) <= room { low = middle } else { high = middle }
     }
-    if low == 0 || low >= text.len() { return low }
+    if low == 0 {
+        return if room > 0.0 && !text.is_empty() { ui.next_utf8_cluster(text, 0, text.len()) } else { 0u64 }
+    }
+    if low >= text.len() { return low }
     let floor = low * 3 / 5
     let i = low
     while i > floor {
         let ch = text.byte(i - 1)
-        if ch == '?' || ch == '&' || ch == '/' { return i }
+        if (ch == '?' || ch == '&' || ch == '/') && ui.snap_utf8_cluster(text, 0, text.len(), i) == i { return i }
         i -= 1
     }
     low

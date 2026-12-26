@@ -1085,7 +1085,7 @@ priv fn draw_deck_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Ch
             let split = ravine.parts.fit_prefix(mut v, link.url, mono_font, inner)
             let line1: view str = link.url[0..split]
             let rest: view str = link.url[split..link.url.len()]
-            let is_whole = link.reads_whole() && (rest.is_empty() || ravine.parts.fits(mut v, rest, inner, inks.mono))
+            let is_whole = link.reads_whole() && ravine.parts.fits(mut v, line1, inner, inks.mono) && (rest.is_empty() || ravine.parts.fits(mut v, rest, inner, inks.mono))
             v.col_at("link", link_ix(engine.host, link.id), ui.Box { h: .Fixed(DECK_LINK), style: inks.wash, pad: ui.Insets.xy(DECK_PAD, 4.0), justify: .Center, gap: 2.0 }) { mut v =>
                 edge(mut v, DECK_LINK, p.amber)
                 v.row("who", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>

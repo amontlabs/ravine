@@ -647,7 +647,8 @@ priv fn follow_previews(mut app: App) needs { Outside } {
             .Err(error) => say(mut app, refusal(error.code))
         }
     }
-    // Drain & drop any in-flight PreviewKey whose host was unfollowed or rebuilt.
+    // Drain & drop any in-flight PreviewKey whose host was unfollowed or rebuilt (still-running jobs
+    // return `.Waiting` from `open_preview` and stay tracked until they end so their key is consumed & wiped).
     let waited = std.mem.take(mut app.links.waited)
     let (stale, keep): (Vec<Waited>, Vec<Waited>) = ([], [])
     for job in move waited {
@@ -706,7 +707,8 @@ priv fn open_preview(mut app: App, move of: PreviewAsk, job: u64) needs { Outsid
     let key = match try ravine.secret.SecretBytes.from_preview_key(job, mut app.scratch) {
         .Ok(.Key(held)) => held
         .Ok(.Waiting) => {
-            if current { app.links.waited.push(Waited { id: job, what: .PreviewKey { of } }) }
+            // Keep waiting even if `!current`: presenter still holds the in-flight job and will populate its key on end.
+            app.links.waited.push(Waited { id: job, what: .PreviewKey { of } })
             return
         }
         .Ok(.Forgotten) => {
