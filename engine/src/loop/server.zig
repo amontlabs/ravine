@@ -1269,6 +1269,9 @@ pub const Engine = struct {
     fn extensionImport(self: *Engine, q: *const api.ExtensionImport) error{OutOfMemory}!Answered {
         const bytes = q.manifest.checkedSlice() orelse return self.refuse(.invalid_input);
         if (self.store_refused != null) return self.importRefused(.write_failed, "", "");
+        if (try extensions.refusal.checkInlinePanels(self.registry.gpa, bytes)) |refused| {
+            return self.importRefused(.manifest_refused, refused.reason, refused.field());
+        }
         var diag: extensions.manifest.Diagnostic = .{};
         const entry = self.registry.importManifest(bytes, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4238,7 +4241,11 @@ pub const Engine = struct {
             .bundle => if (dest == null) return self.refuse(.invalid_input),
             .markdown, .jsonl => {},
         }
-        if (dest) |d| if (self.unsafeDest(d, e.format)) |code| return self.refuse(code);
+        const pinned: ?PinnedDest = if (dest) |d| switch (self.pinDest(d, e.format)) {
+            .ok => |p| p,
+            .refused => |code| return self.refuse(code),
+        } else null;
+        defer if (pinned) |p| self.ops.close(p.parent_fd);
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
         // The lines stay in the record: the export reads them a part at a time, once for each
@@ -4281,7 +4288,7 @@ pub const Engine = struct {
         const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs, .guard = guarded };
         switch (e.format) {
             .markdown, .jsonl => {
-                const path = dest orelse {
+                const p = if (pinned) |*pin| pin else {
                     var text: BoundedText = .init(self.gpa, self.opts.export_text_max);
                     defer text.deinit();
                     job.text(&text.w) catch |err| switch (err) {
@@ -4290,86 +4297,135 @@ pub const Engine = struct {
                     };
                     return .{ .chunks = .{ .bytes = try text.toOwnedSlice(), .kind = .export_text } };
                 };
-                var dir_buf: sys.PathBuf = undefined;
-                const dir = sys.pathZ(&dir_buf, "{s}", .{std.fs.path.dirname(path).?}) catch return self.refuse(.write_failed);
-                self.ops.writeFileAtomicWith(dir, std.fs.path.basename(path), &job, ExportJob.text) catch |err| switch (err) {
+                self.ops.writeFileAtomicAtWith(p.parent_fd, p.leaf(), &job, ExportJob.text) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
                     error.OutOfMemory, error.Damaged => |x| return x,
                 };
             },
-            .bundle => writeBundleWith(self.ops, dest.?, &job) catch |err| switch (err) {
-                error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
-                error.NotAllowed => return self.refuse(.not_allowed),
-                error.OutOfMemory, error.Damaged => |x| return x,
+            .bundle => {
+                const p = &pinned.?;
+                writeBundleAtWith(self.ops, p.parent_fd, p.leaf(), &job, p.forbidden()) catch |err| switch (err) {
+                    error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                    error.NotAllowed => return self.refuse(.not_allowed),
+                    error.OutOfMemory, error.Damaged => |x| return x,
+                };
             },
         }
         self.reply.* = .{ .read = .{ .receipts_export = .{ .written = e.dest_path.? } } };
         return .reply;
     }
 
-    /// Why an export may not be written at `path`, or null when it may. The path is absolute,
-    /// names no `.` or `..`, holds no zero byte, passes through no symbolic link, and is not in
-    /// the engine's data: an export never writes over the engine's own files. A bundle takes the
-    /// place of an empty directory or of an earlier bundle (`takesABundle`), and never of a
-    /// directory that holds anything else, which the swap would hide and whose files named as a
-    /// bundle's it would remove.
-    fn unsafeDest(self: *const Engine, path: []const u8, format: api.ExportFormat) ?api.ErrorCode {
-        if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return .invalid_input;
-        if (std.mem.indexOfScalar(u8, path, 0) != null) return .invalid_input;
+    const PinnedDest = struct {
+        parent_fd: sys.Fd,
+        leaf_buf: sys.PathBuf = undefined,
+        leaf_len: usize = 0,
+        data_ids: [64]sys.Info = undefined,
+        data_depth: usize = 0,
+
+        fn leaf(p: *const PinnedDest) [:0]const u8 {
+            return p.leaf_buf[0..p.leaf_len :0];
+        }
+
+        fn forbidden(p: *const PinnedDest) []const sys.Info {
+            return p.data_ids[0..p.data_depth];
+        }
+    };
+
+    const PinResult = union(enum) {
+        ok: PinnedDest,
+        refused: api.ErrorCode,
+    };
+
+    /// Validates `path` and pins its parent directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
+    /// by walking every ancestor component from `/`, checking `(dev, ino)` against the engine's
+    /// data directory on every descriptor. The path is absolute, names no `.` or `..`, holds no
+    /// zero byte, passes through no symbolic link, and is not in the engine's data: an export
+    /// never writes over the engine's own files, even if an ancestor directory is swapped to a
+    /// symlink while the receipt is streamed.
+    fn pinDest(self: *const Engine, path: []const u8, format: api.ExportFormat) PinResult {
+        if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return .{ .refused = .invalid_input };
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return .{ .refused = .invalid_input };
         var parts = std.mem.splitScalar(u8, path[1..], '/');
         while (parts.next()) |part| {
-            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .invalid_input;
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .{ .refused = .invalid_input };
         }
         // The data directory, and every directory above it, by device and inode: a path that
         // differs only in case on a volume that ignores case still names the same one.
+        var out: PinnedDest = .{ .parent_fd = -1 };
         var data_buf: [sys.path_max]u8 = undefined;
-        const data = self.ops.realpath(self.rt.dir.rootZ(), &data_buf) catch return .not_allowed;
-        var data_ids: [64]sys.Info = undefined;
-        var data_depth: usize = 0;
+        const data = self.ops.realpath(self.rt.dir.rootZ(), &data_buf) catch return .{ .refused = .not_allowed };
         {
             var at: usize = 1;
             while (at <= data.len) : (at += 1) {
                 if (at != data.len and data[at] != '/') continue;
-                if (data_depth == data_ids.len) return .not_allowed;
+                if (out.data_depth == out.data_ids.len) return .{ .refused = .not_allowed };
                 var buf: sys.PathBuf = undefined;
-                const prefix = sys.pathZ(&buf, "{s}", .{data[0..at]}) catch return .not_allowed;
-                data_ids[data_depth] = self.ops.stat(prefix) catch return .not_allowed;
-                data_depth += 1;
+                const prefix = sys.pathZ(&buf, "{s}", .{data[0..at]}) catch return .{ .refused = .not_allowed };
+                out.data_ids[out.data_depth] = self.ops.stat(prefix) catch return .{ .refused = .not_allowed };
+                out.data_depth += 1;
             }
         }
-        const data_id = data_ids[data_depth - 1];
-        // Every directory on the way, and the file itself if it is there, is checked without
-        // following a link, and must not be the data directory: then the export would be in it.
-        var at: usize = 1;
-        while (at <= path.len) : (at += 1) {
-            if (at != path.len and path[at] != '/') continue;
-            var buf: sys.PathBuf = undefined;
-            const prefix = sys.pathZ(&buf, "{s}", .{path[0..at]}) catch return .invalid_input;
-            const info = self.ops.stat(prefix) catch |err| switch (err) {
-                error.NotFound => if (at == path.len) break else return .invalid_input,
-                error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .not_allowed,
-            };
-            if (info.sameFile(data_id)) return .not_allowed;
+        const data_id = out.data_ids[out.data_depth - 1];
+        const last_slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
+        const leaf_z = sys.pathZ(&out.leaf_buf, "{s}", .{path[last_slash + 1 ..]}) catch return .{ .refused = .invalid_input };
+        out.leaf_len = leaf_z.len;
+
+        var cur_fd = self.ops.openDir("/") catch return .{ .refused = .not_allowed };
+        var keep_fd = false;
+        defer if (!keep_fd) self.ops.close(cur_fd);
+        const root_info = self.ops.fstat(cur_fd) catch return .{ .refused = .not_allowed };
+        if (root_info.sameFile(data_id)) return .{ .refused = .not_allowed };
+        if (last_slash > 0) {
+            var anc = std.mem.splitScalar(u8, path[1..last_slash], '/');
+            while (anc.next()) |part| {
+                var part_buf: sys.PathBuf = undefined;
+                const part_z = sys.pathZ(&part_buf, "{s}", .{part}) catch return .{ .refused = .invalid_input };
+                const next_fd = self.ops.openDirAt(cur_fd, part_z) catch |err| switch (err) {
+                    error.NotFound, error.NameTooLong => return .{ .refused = .invalid_input },
+                    error.AccessDenied => {
+                        const st = self.ops.statAt(cur_fd, part_z) catch return .{ .refused = .not_allowed };
+                        return .{ .refused = switch (st.kind) {
+                            .file => .invalid_input,
+                            .symlink, .socket, .other, .directory => .not_allowed,
+                        } };
+                    },
+                    error.OpenFailed, error.AlreadyExists => return .{ .refused = .not_allowed },
+                };
+                self.ops.close(cur_fd);
+                cur_fd = next_fd;
+                const info = self.ops.fstat(cur_fd) catch return .{ .refused = .not_allowed };
+                if (info.sameFile(data_id)) return .{ .refused = .not_allowed };
+            }
+        }
+
+        if (self.ops.statAt(cur_fd, leaf_z)) |info| {
+            if (info.sameFile(data_id)) return .{ .refused = .not_allowed };
             switch (info.kind) {
-                .symlink, .socket, .other => return .not_allowed,
-                .directory => if (at == path.len) {
+                .symlink, .socket, .other => return .{ .refused = .not_allowed },
+                .directory => {
                     switch (format) {
                         .bundle => {},
-                        .markdown, .jsonl => return .invalid_input,
+                        .markdown, .jsonl => return .{ .refused = .invalid_input },
                     }
                     // A bundle swapped in at a directory that holds the data would move it.
-                    for (data_ids[0..data_depth]) |d| {
-                        if (info.sameFile(d)) return .not_allowed;
+                    for (out.forbidden()) |d| {
+                        if (info.sameFile(d)) return .{ .refused = .not_allowed };
                     }
-                    if (!takesABundle(self.ops, prefix)) return .not_allowed;
+                    if (!takesABundleAt(self.ops, cur_fd, leaf_z, out.forbidden())) return .{ .refused = .not_allowed };
                 },
-                .file => if (at != path.len) return .invalid_input else switch (format) {
-                    .bundle => return .invalid_input,
+                .file => switch (format) {
+                    .bundle => return .{ .refused = .invalid_input },
                     .markdown, .jsonl => {},
                 },
             }
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.NameTooLong => return .{ .refused = .invalid_input },
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return .{ .refused = .not_allowed },
         }
-        return null;
+        out.parent_fd = cur_fd;
+        keep_fd = true;
+        return .{ .ok = out };
     }
 };
 
@@ -4381,25 +4437,31 @@ pub const bundle_marker = ".ravine-bundle";
 /// What the marker holds: what wrote the bundle, and the version of its form.
 pub const bundle_marker_text = "ravine receipt bundle 1\n";
 
-/// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
-/// earlier bundle, `.ravine-bundle` holding what Ravine writes in it, `receipt.md` and perhaps the
-/// other files a bundle holds, each a regular file and nothing else. A directory of the user's that holds `receipt.md`,
-/// `record.jsonl` or `diffs.json` and no marker never may: it is not Ravine's to replace. Nor may a
-/// directory reached through a link, or that cannot be read. The read stops at the first entry
-/// that is not a bundle's, so a large directory costs little.
-fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
+/// Whether a bundle may take the place of the directory `dir` under `parent_fd`: it is empty, or
+/// it holds an earlier bundle, `.ravine-bundle` holding what Ravine writes in it, `receipt.md`
+/// and perhaps the other files a bundle holds, each a regular file and nothing else. A directory
+/// of the user's that holds `receipt.md`, `record.jsonl` or `diffs.json` and no marker never may:
+/// it is not Ravine's to replace. Nor may a directory reached through a link, one matching any of
+/// `forbidden`, or one that cannot be read.
+fn takesABundleAt(ops: *const sys.Sys, parent_fd: sys.Fd, dir: [:0]const u8, forbidden: []const sys.Info) bool {
     comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], bundle_marker));
     comptime std.debug.assert(std.mem.eql(u8, bundle_files[1], "receipt.md"));
-    const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
+    if (forbidden.len > 0) {
+        const info = ops.statAt(parent_fd, dir) catch return false;
+        for (forbidden) |d| {
+            if (info.sameFile(d)) return false;
+        }
+    }
+    const held = ops.filesAmongAt(parent_fd, dir, &bundle_files) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     } orelse return false;
     if (held == 0) return true;
     if (held & 0b11 != 0b11) return false;
     // The marker holds what Ravine writes in it: a file of the user's that bears its name is no
     // marker.
-    var buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, bundle_marker }) catch return false;
-    const fd = ops.open(path, .read) catch return false;
+    const dir_fd = ops.openDirAt(parent_fd, dir) catch return false;
+    defer ops.close(dir_fd);
+    const fd = ops.openAt(dir_fd, bundle_marker, .read) catch return false;
     defer ops.close(fd);
     var text: [bundle_marker_text.len + 1]u8 = undefined;
     const n = ops.readFull(fd, &text) catch return false;
@@ -4410,7 +4472,7 @@ fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
 /// in one rename or swap: a reader sees the old bundle or the new, never a mix of the two.
 ///
 /// What the swap took from `dest` is checked again: something else may have come there since
-/// `unsafeDest` looked. Anything but an empty directory or an earlier bundle is swapped back to
+/// `pinDest` looked. Anything but an empty directory or an earlier bundle is swapped back to
 /// `dest` and the new bundle removed, as `NotAllowed`. Should that swap back fail, what was at
 /// `dest` stays beside it under the new directory's name and is never removed.
 pub fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
@@ -4440,62 +4502,84 @@ pub fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bun
 /// `writeBundle`, each file's bytes made by `files` as they are written: `receiptMd`, and
 /// `recordJsonl` and `diffsJson` when `hasRecord` and `hasDiffs` say the bundle holds them.
 pub fn writeBundleWith(ops: *const sys.Sys, dest: []const u8, files: anytype) !void {
-    const parent = std.fs.path.dirname(dest).?;
+    const parent = std.fs.path.dirname(dest) orelse return error.WriteFailed;
+    var parent_buf: sys.PathBuf = undefined;
+    const pz = try sys.pathZ(&parent_buf, "{s}", .{parent});
+    const parent_fd = ops.openDir(pz) catch |err| switch (err) {
+        error.NameTooLong => return error.NameTooLong,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    };
+    defer ops.close(parent_fd);
+    var leaf_buf: sys.PathBuf = undefined;
+    const leaf_z = try sys.pathZ(&leaf_buf, "{s}", .{std.fs.path.basename(dest)});
+    return writeBundleAtWith(ops, parent_fd, leaf_z, files, &.{});
+}
+
+/// `writeBundleWith` operating strictly relative to an already-pinned `parent_fd`.
+fn writeBundleAtWith(ops: *const sys.Sys, parent_fd: sys.Fd, leaf_z: [:0]const u8, files: anytype, forbidden: []const sys.Info) !void {
     var name_buf: [96]u8 = undefined;
     const staging_name = ops.uniqueName(&name_buf, ".ravine-export-") catch |err| switch (err) {
         error.EntropyFailed => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
     var staging_buf: sys.PathBuf = undefined;
-    const staging = try sys.pathZ(&staging_buf, "{s}/{s}", .{ parent, staging_name });
-    try ops.mkdirExclusive(staging);
+    const staging_z = try sys.pathZ(&staging_buf, "{s}", .{staging_name});
+    try ops.mkdirExclusiveAt(parent_fd, staging_z);
     var placed = false;
-    defer if (!placed) removeStaging(ops, staging);
-    try ops.writeFileAtomic(staging, bundle_marker, bundle_marker_text);
-    const F = @TypeOf(files.*);
-    try ops.writeFileAtomicWith(staging, "receipt.md", files, F.receiptMd);
-    if (files.hasRecord()) try ops.writeFileAtomicWith(staging, "record.jsonl", files, F.recordJsonl);
-    if (files.hasDiffs()) try ops.writeFileAtomicWith(staging, "diffs.json", files, F.diffsJson);
-    try ops.flushDir(staging);
-    var dest_buf: sys.PathBuf = undefined;
-    const dz = try sys.pathZ(&dest_buf, "{s}", .{dest});
-    var parent_buf: sys.PathBuf = undefined;
-    const pz = try sys.pathZ(&parent_buf, "{s}", .{parent});
-    const how = try ops.renameOrSwap(staging, dz);
+    defer if (!placed) removeStagingAt(ops, parent_fd, staging_z);
+    {
+        const staging_fd = ops.openDirAt(parent_fd, staging_z) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+        defer ops.close(staging_fd);
+        try ops.writeFileAtomicAt(staging_fd, bundle_marker, bundle_marker_text);
+        const F = @TypeOf(files.*);
+        try ops.writeFileAtomicAtWith(staging_fd, "receipt.md", files, F.receiptMd);
+        if (files.hasRecord()) try ops.writeFileAtomicAtWith(staging_fd, "record.jsonl", files, F.recordJsonl);
+        if (files.hasDiffs()) try ops.writeFileAtomicAtWith(staging_fd, "diffs.json", files, F.diffsJson);
+        try ops.flushDirFd(staging_fd);
+    }
+    const how = try ops.renameOrSwapAt(parent_fd, staging_z, leaf_z);
     placed = true;
     switch (how) {
-        .renamed => try ops.flushDir(pz),
+        .renamed => try ops.flushDirFd(parent_fd),
         .swapped => {
-            // What was at `dest` is now where the new bundle was made.
-            if (!takesABundle(ops, staging)) {
-                _ = try ops.renameOrSwap(staging, dz);
-                removeStaging(ops, staging);
-                try ops.flushDir(pz);
+            // What was at `leaf_z` is now where the new bundle was made.
+            if (!takesABundleAt(ops, parent_fd, staging_z, forbidden)) {
+                _ = try ops.renameOrSwapAt(parent_fd, staging_z, leaf_z);
+                removeStagingAt(ops, parent_fd, staging_z);
+                try ops.flushDirFd(parent_fd);
                 return error.NotAllowed;
             }
             // The old bundle is removed even when the flush fails, so that nothing is left
-            // beside `dest`.
-            const flushed = ops.flushDir(pz);
-            removeStaging(ops, staging);
+            // beside `leaf_z`.
+            const flushed = ops.flushDirFd(parent_fd);
+            removeStagingAt(ops, parent_fd, staging_z);
             try flushed;
         },
     }
 }
 
-/// Removes a directory of exported files the engine made, and the files in it.
-fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
-    for (bundle_files) |name| {
-        var buf: sys.PathBuf = undefined;
-        const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
-            error.NameTooLong => continue,
-        };
-        // A file that is not there needs no removing; one that stays is left with its directory.
-        ops.unlink(p) catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
+/// Removes a directory of exported files the engine made under `parent_fd`, and the files in it.
+fn removeStagingAt(ops: *const sys.Sys, parent_fd: sys.Fd, dir: [:0]const u8) void {
+    if (ops.openDirAt(parent_fd, dir)) |dir_fd| {
+        defer ops.close(dir_fd);
+        for (bundle_files) |name| {
+            var buf: sys.PathBuf = undefined;
+            const p = sys.pathZ(&buf, "{s}", .{name}) catch |err| switch (err) {
+                error.NameTooLong => continue,
+            };
+            // A file that is not there needs no removing; one that stays is left with its directory.
+            ops.unlinkAt(dir_fd, p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
+    } else |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
     }
     // A directory a file stayed in stays too: it holds an export nobody reads, never data.
-    ops.rmdir(dir) catch |err| switch (err) {
+    ops.rmdirAt(parent_fd, dir) catch |err| switch (err) {
         error.WriteFailed => {},
     };
 }
@@ -5665,7 +5749,10 @@ test "the answers to every read and to an export, every allocation failed" {
         }
 
         pub fn step(self: *@This(), gpa: std.mem.Allocator) !void {
-            removeStaging(&self.ops, "/out");
+            if (self.ops.openDir("/")) |root_fd| {
+                defer self.ops.close(root_fd);
+                removeStagingAt(&self.ops, root_fd, "out");
+            } else |_| {}
             self.e.gpa = gpa;
             defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
@@ -10607,4 +10694,228 @@ test "a report too long for a page of the record is said missing, and hides noth
         try std.testing.expect(std.mem.indexOf(u8, text.items, said) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, text.items, "\"op\":\"exec\"") == null);
+}
+
+test "HIGH-1: receiptExport pins parent_fd against parent symlink swap into data dir for file and bundle exports" {
+    const gpa = std.testing.allocator;
+    const c = std.c;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var raw_root_buf: sys.PathBuf = undefined;
+    const raw_root = try sys.pathZ(&raw_root_buf, "/tmp/ravine-high1-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(raw_root);
+    defer sys.removeTreeQuiet(gpa, raw_root, 8);
+    var real_buf: [sys.path_max]u8 = undefined;
+    const root_slice = try sys.realpath(raw_root, &real_buf);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "{s}", .{root_slice});
+
+    var data_buf: sys.PathBuf = undefined;
+    const data_dir = try sys.pathZ(&data_buf, "{s}/data", .{root});
+    try sys.mkdirExclusive(data_dir);
+    var ext_dir_buf: sys.PathBuf = undefined;
+    const ext_dir = try sys.pathZ(&ext_dir_buf, "{s}/extensions", .{data_dir});
+    try sys.mkdirExclusive(ext_dir);
+
+    const SwapHook = struct {
+        vtable: sys.Sys.VTable,
+        armed: bool = false,
+        fired: bool = false,
+        parent: [:0]const u8 = "",
+        moved: [:0]const u8 = "",
+        target: [:0]const u8 = "",
+
+        fn ops(self: *@This()) sys.Sys {
+            return .{ .ctx = self, .vtable = &self.vtable };
+        }
+
+        fn open(ctx: *anyopaque, path: [:0]const u8, mode: sys.OpenMode) sys.OpenError!sys.Fd {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed and !self.fired and std.mem.indexOf(u8, path, "/record/") != null) {
+                self.fired = true;
+                _ = c.rename(self.parent.ptr, self.moved.ptr);
+                _ = c.symlink(self.target.ptr, self.parent.ptr);
+            }
+            return sys.real.open(path, mode);
+        }
+    };
+
+    var hook: SwapHook = .{ .vtable = sys.real.vtable.* };
+    hook.vtable.open = SwapHook.open;
+    const ops = hook.ops();
+
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.ops = &ops;
+    e.now_ns = 0;
+    e.accept_paused_until = null;
+    e.indexes = .empty;
+    e.opinion_places = .empty;
+    e.block_cache = .{};
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
+    e.preview_ports = .{};
+    e.opts = .{ .data = data_dir, .driver = test_mock.driver(), .ops = &ops };
+    e.reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(e.reply);
+    try e.rt.open(gpa, &ops, .{ .data = data_dir, .segment_size_max = 700 });
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+    }
+    var sink: TestSink = .{};
+    try e.rt.call(.host, HostCalls.header(.register, 0, 0, ""), "", &sink);
+    var h: HostCalls = .{ .e = e, .setup_gpa = gpa, .session = @backingInt(sink.answered.?.registered) };
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("cp1") } } });
+
+    var seal_buf: sys.PathBuf = undefined;
+    const seal_path = try sys.pathZ(&seal_buf, "{s}/engine/seal.key", .{data_dir});
+    const seal_before = try sys.readFileAlloc(gpa, seal_path, 4096);
+    defer gpa.free(seal_before);
+
+    // Direct destination inside data dir and symlink destinations are refused.
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, switch (try e.receiptExport(&.{
+        .target = .{ .by_id = @fromBackingInt(1) },
+        .format = .markdown,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = try api.Path.init(seal_path),
+    })) {
+        .reply => e.reply.read.refused,
+        else => return error.TestUnexpectedResult,
+    });
+    var slink_buf: sys.PathBuf = undefined;
+    const slink = try sys.pathZ(&slink_buf, "{s}/link-to-data", .{root});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(data_dir.ptr, slink.ptr));
+    var slink_dest_buf: sys.PathBuf = undefined;
+    const slink_dest = try sys.pathZ(&slink_dest_buf, "{s}/out.md", .{slink});
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, switch (try e.receiptExport(&.{
+        .target = .{ .by_id = @fromBackingInt(1) },
+        .format = .markdown,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = try api.Path.init(slink_dest),
+    })) {
+        .reply => e.reply.read.refused,
+        else => return error.TestUnexpectedResult,
+    });
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, switch (try e.receiptExport(&.{
+        .target = .{ .by_id = @fromBackingInt(1) },
+        .format = .markdown,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = try api.Path.init(slink),
+    })) {
+        .reply => e.reply.read.refused,
+        else => return error.TestUnexpectedResult,
+    });
+
+    // Subcase A: markdown export with parent directory swapped to symlink -> <data>/engine.
+    var pmd_buf: sys.PathBuf = undefined;
+    const pmd = try sys.pathZ(&pmd_buf, "{s}/parent-md", .{root});
+    var mmd_buf: sys.PathBuf = undefined;
+    const mmd = try sys.pathZ(&mmd_buf, "{s}/moved-md", .{root});
+    var eng_buf: sys.PathBuf = undefined;
+    const eng_dir = try sys.pathZ(&eng_buf, "{s}/engine", .{data_dir});
+    try sys.mkdirExclusive(pmd);
+    var md_dest_buf: sys.PathBuf = undefined;
+    const md_dest = try sys.pathZ(&md_dest_buf, "{s}/seal.key", .{pmd});
+    hook.armed = true;
+    hook.fired = false;
+    hook.parent = pmd;
+    hook.moved = mmd;
+    hook.target = eng_dir;
+    e.dropIndexes();
+    try expectReply(try e.receiptExport(&.{
+        .target = .{ .by_id = @fromBackingInt(1) },
+        .format = .markdown,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = try api.Path.init(md_dest),
+    }));
+    try std.testing.expect(hook.fired);
+    hook.armed = false;
+
+    const seal_after = try sys.readFileAlloc(gpa, seal_path, 4096);
+    defer gpa.free(seal_after);
+    try std.testing.expectEqualSlices(u8, seal_before, seal_after);
+    var written_md_buf: sys.PathBuf = undefined;
+    const written_md = try sys.readFileAlloc(gpa, try sys.pathZ(&written_md_buf, "{s}/seal.key", .{mmd}), 65536);
+    defer gpa.free(written_md);
+    try std.testing.expect(std.mem.indexOf(u8, written_md, "# Receipt 1") != null);
+
+    // Subcase B: bundle export with parent directory swapped to symlink -> <data>.
+    var pb_buf: sys.PathBuf = undefined;
+    const pb = try sys.pathZ(&pb_buf, "{s}/parent-bundle", .{root});
+    var mb_buf: sys.PathBuf = undefined;
+    const mb = try sys.pathZ(&mb_buf, "{s}/moved-bundle", .{root});
+    try sys.mkdirExclusive(pb);
+    var b_dest_buf: sys.PathBuf = undefined;
+    const b_dest = try sys.pathZ(&b_dest_buf, "{s}/extensions", .{pb});
+    hook.armed = true;
+    hook.fired = false;
+    hook.parent = pb;
+    hook.moved = mb;
+    hook.target = data_dir;
+    e.dropIndexes();
+    try expectReply(try e.receiptExport(&.{
+        .target = .{ .by_id = @fromBackingInt(1) },
+        .format = .bundle,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = try api.Path.init(b_dest),
+    }));
+    try std.testing.expect(hook.fired);
+    hook.armed = false;
+
+    // <data>/extensions must still be empty, and the bundle must be in moved-bundle/extensions.
+    const ext_entries = try sys.listDir(gpa, ext_dir);
+    defer sys.freeNames(gpa, ext_entries);
+    try std.testing.expectEqual(@as(usize, 0), ext_entries.len);
+    var mb_md_buf: sys.PathBuf = undefined;
+    const mb_md = try sys.readFileAlloc(gpa, try sys.pathZ(&mb_md_buf, "{s}/extensions/receipt.md", .{mb}), 65536);
+    defer gpa.free(mb_md);
+    try std.testing.expect(std.mem.indexOf(u8, mb_md, "# Receipt 1") != null);
+}
+
+test "MEDIUM-4: Engine.extensionImport refuses inline panels with BiDi/invisible spoofing in lookups or labels" {
+    const gpa = std.testing.allocator;
+    var e: Engine = undefined;
+    e.registry = .init(gpa);
+    defer e.registry.deinit();
+    e.store_refused = null;
+    e.reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(e.reply);
+    const q = try gpa.create(api.ExtensionImport);
+    defer gpa.destroy(q);
+
+    const bad_lookup =
+        \\{"v":1,"kind":"declarative","id":"bidi-lookup","name":"Bidi Lookup",
+        \\ "panels":[{"id":"p","title":"P","where":"traffic",
+        \\  "lookups":{"t":{"k":{"label":"\u202eDENIED\u202c"}}},
+        \\  "widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}}]}]}]}
+    ;
+    q.* = .{ .manifest = try api.ManifestBytes.init(bad_lookup) };
+    _ = try e.extensionImport(q);
+    switch (e.reply.read.extensions_import) {
+        .refused => |r| try std.testing.expectEqual(api.ErrorCode.manifest_refused, r.code),
+        .imported => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(e.registry.find("bidi-lookup") == null);
+
+    const bad_label =
+        \\{"v":1,"kind":"declarative","id":"bidi-label","name":"Bidi Label",
+        \\ "panels":[{"id":"p","title":"P","where":"traffic",
+        \\  "widgets":[{"kind":"summary","items":[{"label":"a\u202eb","value":{"op":"count"}}]}]}]}
+    ;
+    q.* = .{ .manifest = try api.ManifestBytes.init(bad_label) };
+    _ = try e.extensionImport(q);
+    switch (e.reply.read.extensions_import) {
+        .refused => |r| try std.testing.expectEqual(api.ErrorCode.manifest_refused, r.code),
+        .imported => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(e.registry.find("bidi-label") == null);
 }

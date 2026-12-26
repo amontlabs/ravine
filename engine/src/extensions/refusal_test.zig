@@ -205,6 +205,17 @@ test "a panel written in a manifest is refused at its line, with or without a pa
     try testing.expect(std.mem.startsWith(u8, r.text(&buf, ""), "the manifest, line 8 ("));
 }
 
+test "MEDIUM-4: refusal.checkFiles refuses BiDi/invisible characters in panel lookup keys and values while allowing empty strings" {
+    const bad_val = with(",\n  \"panels\": [\n    {\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"lookups\":{\"t\":{\"k\":{\"label\":\"\\u202eDENIED\\u202c\"}}},\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"Calls\",\"value\":{\"op\":\"count\"}}]}]}\n  ]");
+    try testing.expect((try refusal.checkFiles(gpa, "", bad_val)) != null);
+
+    const bad_key = with(",\n  \"panels\": [\n    {\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"lookups\":{\"t\":{\"k\\u202ex\":{\"label\":\"ok\"}}},\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"Calls\",\"value\":{\"op\":\"count\"}}]}]}\n  ]");
+    try testing.expect((try refusal.checkFiles(gpa, "", bad_key)) != null);
+
+    const empty_val = with(",\n  \"panels\": [\n    {\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"lookups\":{\"t\":{\"k\":{\"label\":\"\"}}},\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"Calls\",\"value\":{\"op\":\"count\"}}]}]}\n  ]");
+    try testing.expect((try refusal.checkFiles(gpa, "", empty_val)) == null);
+}
+
 test "a pipe beside a manifest does not hold the import" {
     var e: Extension = try .init();
     defer e.deinit();

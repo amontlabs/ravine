@@ -164,6 +164,18 @@ fn linkRefused(name: []const u8) Refused {
     return r;
 }
 
+/// Checks the inline panels written inside the manifest `bytes`, without touching the filesystem.
+/// Returns null when `bytes` is not a valid manifest (the manifest parser reports that) or when
+/// every inline panel passes `checkPanel`.
+pub fn checkInlinePanels(gpa: Allocator, bytes: []const u8) Oom!?Refused {
+    var m = manifest.parseAndValidate(gpa, bytes, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer m.deinit();
+    return checkWritten(gpa, &m);
+}
+
 /// Checks what the manifest at `path` brings beside itself: the reading maps and the panels it
 /// names, and the panels written in it. The first one refused, or null: also when `bytes` is no
 /// manifest, which the engine says. `path` is empty when the manifest came from no file, and
@@ -328,6 +340,19 @@ pub fn checkPanel(gpa: Allocator, text: []const u8) Oom!?Refused {
     for (panel.widgets[0..panel.n_widgets]) |*w| {
         for (w.items[0..w.n_items]) |*item| {
             if (!manifest.validText(item.label.slice(), panels.spec.str_max)) seen = false;
+        }
+    }
+    for (panel.lookups[0..panel.n_lookups]) |*l| {
+        for (l.keys[0..l.n_keys]) |*k| {
+            if (!manifest.validText(k.slice(), panels.spec.str_max)) seen = false;
+        }
+        for (0..l.n_keys) |row| {
+            for (l.values[row][0..l.n_columns]) |*val| switch (val.*) {
+                .str => |*s| if (s.len > 0 and !manifest.validText(s.slice(), panels.spec.str_max)) {
+                    seen = false;
+                },
+                .null, .num, .bool => {},
+            };
         }
     }
     if (!seen) {
