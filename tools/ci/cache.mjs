@@ -2087,7 +2087,7 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
     }
   } else if (staticSpec.linksMode) {
     const { trackedAll, untrackedAll } = ensureSplitGitFiles(absRoot, env, session);
-    const trackedMdFiles = trackedAll.filter((p) => p.endsWith('.md'));
+    const trackedMdFiles = trackedAll.filter((p) => p.endsWith('.md') || p.endsWith('.mdx'));
     hashedCount += hashRelFiles(trackedMdFiles, { ...hashCtx, tag: 'tracked-md', emitMissing: true });
 
     for (const cfg of LYCHEE_CONFIG_FILES) {

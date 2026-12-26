@@ -300,10 +300,20 @@ test('links scope tracks markdown edits, target deletions, symlink dangling/reta
     const kMdEdit = computeScopeKey({ root: repo, scope: 'links', toolchain: LINKS_TC }).key;
     assert.notEqual(kMdEdit, k0);
 
+    // Staging and editing a tracked .mdx file DOES invalidate links key.
+    mkdirSync(join(repo, 'docs/src/pages'), { recursive: true });
+    writeFileSync(join(repo, 'docs/src/pages/index.mdx'), '# Docs\n');
+    execFileSync(GIT, ['-C', repo, 'add', 'docs/src/pages/index.mdx'], { stdio: 'ignore' });
+    const kMdxAdded = computeScopeKey({ root: repo, scope: 'links', toolchain: LINKS_TC }).key;
+    assert.notEqual(kMdxAdded, kMdEdit);
+    writeFileSync(join(repo, 'docs/src/pages/index.mdx'), '# Docs\nSee [missing](/nope).\n');
+    const kMdxEdit = computeScopeKey({ root: repo, scope: 'links', toolchain: LINKS_TC }).key;
+    assert.notEqual(kMdxEdit, kMdxAdded);
+
     // Deleting the non-markdown target file DOES invalidate links key (catches broken relative links).
     unlinkSync(join(repo, 'engine/src/main.zig'));
     const kTargetDeleted = computeScopeKey({ root: repo, scope: 'links', toolchain: LINKS_TC }).key;
-    assert.notEqual(kTargetDeleted, kMdEdit);
+    assert.notEqual(kTargetDeleted, kMdxEdit);
 
     // Symlink in repo manifest: creating it and turning it dangling (even pointing to a gitignored target) invalidates links.
     writeFileSync(join(repo, 'ignored.tmp'), 'target\n');
