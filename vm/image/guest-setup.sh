@@ -30,7 +30,8 @@ if [ -n "$short" ]; then
 fi
 # Clear inherited user crontabs and disable user systemd timers so parent schedules never run in a fork.
 rm -f /var/spool/cron/crontabs/* 2>/dev/null || true
-rm -f /home/*/.config/systemd/user/timers.target.wants/*.timer /root/.config/systemd/user/timers.target.wants/*.timer 2>/dev/null || true
+find /home/ -mindepth 6 -maxdepth 6 -path '*/.config/systemd/user/timers.target.wants/*.timer' \( -type f -o -type l \) -delete 2>/dev/null || true
+find /root/.config/systemd/user/timers.target.wants -mindepth 1 -maxdepth 1 -name '*.timer' \( -type f -o -type l \) -delete 2>/dev/null || true
 # The Mac pins the key it reads at the first SSH session, for good. A token on the disk always has its
 # key there, and both are there before sshd starts: a power cut never has the fork make another.
 sync
@@ -1214,17 +1215,36 @@ chmod 644 /etc/profile.d/ravine.sh
 # Ubuntu's bash reads ~/.bashrc (not BASH_ENV) for non-interactive remote SSH commands, and
 # Debian's default ~/.bashrc returns early when non-interactive. Prepend /etc/profile.d/ravine.sh
 # before that guard so `ssh <computer> '<cmd>'` sees live attached secret placeholders too.
+rc_stage=$(mktemp -d)
+chmod 700 "$rc_stage"
 for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
-  if [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
+  rc_dir=$(dirname "$rc")
+  if [ ! -L "$rc_dir" ] && [ ! -L "$rc" ] && [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
+    rc_tmp="${rc_stage}/bashrc"
     {
       printf '[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n'
       cat "$rc"
-    } > "${rc}.ravine"
-    chmod --reference="$rc" "${rc}.ravine"
-    chown --reference="$rc" "${rc}.ravine"
-    mv "${rc}.ravine" "$rc"
+    } > "$rc_tmp"
+    python3 -c '
+import os, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    data = f.read()
+fd = os.open(dst, os.O_WRONLY | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise RuntimeError("refusing unsafe rc target: " + dst)
+    os.ftruncate(fd, 0)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+finally:
+    os.close(fd)
+' "$rc_tmp" "$rc"
   fi
 done
+rm -rf "$rc_stage"
 
 systemctl daemon-reload
 systemctl enable ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service > /dev/null 2>&1
