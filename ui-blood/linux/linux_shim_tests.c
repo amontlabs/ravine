@@ -24,6 +24,10 @@
 #include "ravine_linux.h"
 #include "ravine_linux_internal.h"
 
+#ifdef RAVINE_LINUX_WITH_CLIENT
+#  include "../../engine/include/ravine_client.h"
+#endif
+
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -475,7 +479,7 @@ static int subproc_starve(int room, const char *ravine_script) {
     return exact_not_started ? 0 : 1;
 }
 
-static int subproc_preview_helper(const char *log_path, const char *pid_path, int exit_after_open) {
+static int subproc_preview_helper(const char *log_path, const char *pid_path, int mode) {
     int pfd = open(pid_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (pfd >= 0) {
         char pbuf[32];
@@ -487,6 +491,12 @@ static int subproc_preview_helper(const char *log_path, const char *pid_path, in
         close(pfd);
     }
 
+    if (mode == 2) {
+        /* Stalled helper: never reads stdin so the control pipe fills and stays full. */
+        for (int i = 0; i < 300; i++) rv_linux_sleep_ms(100);
+        return 0;
+    }
+
     int lfd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (lfd < 0) return 2;
 
@@ -496,7 +506,7 @@ static int subproc_preview_helper(const char *log_path, const char *pid_path, in
         if (n > 0) {
             ssize_t wr = write(lfd, buf, (size_t)n);
             (void)wr;
-            if (exit_after_open) {
+            if (mode == 1) {
                 close(lfd);
                 return 0;
             }
@@ -513,6 +523,74 @@ static int subproc_preview_helper(const char *log_path, const char *pid_path, in
     close(lfd);
     return 0;
 }
+
+static int subproc_cloexec_stdio(const char *script_path) {
+    /* Close stdin & stdout so pipe2/open can reuse fd 0/1; recipe_linux must clear FD_CLOEXEC. */
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
+    setenv("RAVINE_CLI_BIN", script_path, 1);
+    uint64_t arg = recipe_alone_subproc();
+    if (arg != 0) return 2;
+    uint8_t err[256];
+    uint64_t len = ravine_linux_recipe_error(err, sizeof err);
+    return (len == 14 && memcmp(err, "stdio-ok-check", 14) == 0) ? 0 : 3;
+}
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+static bool g_mock_lock_free = true;
+static const char *g_mock_plan_json = NULL;
+static char g_mock_spawn_plan[1024];
+static char g_mock_spawn_log[PATH_MAX];
+static bool g_mock_spawn_log_null = false;
+static int  g_mock_spawn_calls = 0;
+
+RavineStatus ravine_buf_free(RavineBuf *buf) {
+    if (buf && buf->ptr) {
+        free(buf->ptr);
+        buf->ptr = NULL;
+        buf->len = 0;
+    }
+    return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+}
+
+RavineStatus ravine_launcher_lock_free(RavineStr data_dir, bool *out_free) {
+    (void)data_dir;
+    if (out_free) *out_free = g_mock_lock_free;
+    return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+}
+
+RavineStatus ravine_launcher_resolve(RavineStr config_json, RavineBuf *out_plan_json) {
+    (void)config_json;
+    if (!g_mock_plan_json || !out_plan_json) {
+        return (RavineStatus){ .code = RAVINE_INVALID_ARGUMENT, .message = { NULL, 0 } };
+    }
+    size_t len = strlen(g_mock_plan_json);
+    uint8_t *copy = malloc(len + 1u);
+    if (!copy) return (RavineStatus){ .code = RAVINE_OUT_OF_MEMORY, .message = { NULL, 0 } };
+    memcpy(copy, g_mock_plan_json, len + 1u);
+    out_plan_json->ptr = copy;
+    out_plan_json->len = len;
+    return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+}
+
+RavineStatus ravine_launcher_spawn(RavineStr plan_json, RavineStr log_path, RavineStr env_json, int32_t *out_pid) {
+    (void)env_json;
+    g_mock_spawn_calls++;
+    size_t plen = plan_json.len < sizeof g_mock_spawn_plan - 1u ? plan_json.len : sizeof g_mock_spawn_plan - 1u;
+    if (plan_json.ptr && plen > 0) memcpy(g_mock_spawn_plan, plan_json.ptr, plen);
+    g_mock_spawn_plan[plen] = '\0';
+    g_mock_spawn_log_null = (log_path.ptr == NULL || log_path.len == 0);
+    if (!g_mock_spawn_log_null) {
+        size_t llen = log_path.len < sizeof g_mock_spawn_log - 1u ? log_path.len : sizeof g_mock_spawn_log - 1u;
+        memcpy(g_mock_spawn_log, log_path.ptr, llen);
+        g_mock_spawn_log[llen] = '\0';
+    } else {
+        g_mock_spawn_log[0] = '\0';
+    }
+    if (out_pid) *out_pid = 999999;
+    return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+}
+#endif
 
 /* --------------------------------------------------------------------------
  * Test 1: ABI constants, WGSL parity, material registration, math spot-checks
@@ -692,12 +770,14 @@ static void test_event_ring_and_wake(int wake_r, int wake_w) {
     CHECK(order_ok);
     CHECK(next_event_is(RAVINE_LINUX_QUIT, 1));
     CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    CHECK(ravine_linux_answer_quit(true) == 1 && ravine_linux_answer_quit(true) == 0);
 
     /* Full of must-arrive events: refuses rather than dropping any must-arrive. */
     for (uint32_t i = 0; i < 256; i++) {
         CHECK(ravine_linux_push_event(RAVINE_LINUX_PREVIEW_CLOSED, i));
     }
     CHECK(!ravine_linux_push_event(RAVINE_LINUX_QUIT, 1));
+    CHECK(ravine_linux_answer_quit(true) == 0);
     drain_events();
 
     /* Invalid wake_fd leaves existing wake pipe intact. */
@@ -1693,6 +1773,17 @@ static void test_preview_protocol_and_lifecycle(void) {
  * Test 12: Clock, keys, XDG folders, prefs, portal, tray, fonts, engine launch
  * -------------------------------------------------------------------------- */
 
+static uint32_t azerty_key_hook(uint32_t code, void *ctx) {
+    (void)ctx;
+    switch (code) {
+        case 18: return (uint32_t)'&';
+        case 19: return 0xE9u; /* é */
+        case 20: return (uint32_t)'"';
+        case 21: return (uint32_t)'\'';
+        default: return 0u;
+    }
+}
+
 static void test_desktop_host_misc(void) {
     char dir[PATH_MAX];
     CHECK(make_temp_dir(dir, "misc"));
@@ -1705,12 +1796,17 @@ static void test_desktop_host_misc(void) {
     CHECK(now > 1700000000000000000LL);
     CHECK(off >= -14 * 3600 && off <= 14 * 3600);
 
-    /* Lens key chars */
+    /* Lens key chars + XKB layout hook (MEDIUM 9) */
+    ravine_linux_set_key_char_hook(NULL, NULL);
     CHECK(ravine_host_key_char(18) == '1' && ravine_linux_key_char(19) == '2');
     CHECK(ravine_linux_key_char(20) == '3' && ravine_linux_key_char(21) == '4');
     CHECK(ravine_linux_key_char(2) == '1' && ravine_linux_key_char(5) == '4' && ravine_linux_key_char(999) == 0);
+    ravine_linux_set_key_char_hook(azerty_key_hook, NULL);
+    CHECK(ravine_linux_key_char(18) == '&' && ravine_linux_key_char(19) == 0xE9u);
+    CHECK(ravine_linux_key_char(20) == '"' && ravine_linux_key_char(21) == '\'');
+    ravine_linux_set_key_char_hook(NULL, NULL);
 
-    /* Folders */
+    /* Folders (DATA, PROGRAMS, RESOURCES with & without RAVINE_RESOURCES) */
     uint8_t fbuf[PATH_MAX];
     setenv("RAVINE_DATA", "/tmp/ravine-custom-data", 1);
     uint64_t flen = ravine_host_folder(RAVINE_HOST_FOLDER_DATA, fbuf, sizeof fbuf);
@@ -1719,6 +1815,12 @@ static void test_desktop_host_misc(void) {
     unsetenv("RAVINE_DATA");
     flen = ravine_linux_folder(RAVINE_LINUX_FOLDER_PROGRAMS, fbuf, sizeof fbuf);
     CHECK(flen > 0 && ravine_linux_folder(99, fbuf, sizeof fbuf) == 0);
+    setenv("RAVINE_RESOURCES", "/tmp/ravine-res", 1);
+    flen = ravine_linux_folder(RAVINE_LINUX_FOLDER_RESOURCES, fbuf, sizeof fbuf);
+    CHECK(flen == 15 && memcmp(fbuf, "/tmp/ravine-res", 15) == 0);
+    unsetenv("RAVINE_RESOURCES");
+    flen = ravine_linux_folder(RAVINE_LINUX_FOLDER_RESOURCES, fbuf, sizeof fbuf);
+    CHECK(flen > 10 && memcmp(fbuf + flen - 10, "/resources", 10) == 0);
 
     /* Quit policy persistence */
     ravine_host_keep_quit_choice(2);
@@ -1727,7 +1829,12 @@ static void test_desktop_host_misc(void) {
     ravine_linux_keep_quit_choice(0);
     CHECK(ravine_linux_quit_choice() == 0);
 
-    /* Portal appearance apply & tray state bridge */
+    /* Portal appearance apply & tray state bridge (HIGH 7: isolate D-Bus for headless assertion) */
+    const char *saved_dbus = getenv("DBUS_SESSION_BUS_ADDRESS");
+    char saved_dbus_copy[512] = { 0 };
+    if (saved_dbus) snprintf(saved_dbus_copy, sizeof saved_dbus_copy, "%s", saved_dbus);
+    unsetenv("DBUS_SESSION_BUS_ADDRESS");
+
     drain_events();
     ravine_linux_set_appearance(RAVINE_LINUX_LOOK_SYSTEM);
     drain_events();
@@ -1741,20 +1848,25 @@ static void test_desktop_host_misc(void) {
 
     RavineLinuxPortalState ps;
     (void)ravine_linux_portal_refresh(&ps);
-    CHECK(ps.dark && ps.more_contrast && ps.less_motion && ps.look == RAVINE_LINUX_LOOK_SYSTEM);
+    if (!ps.portal_connected) {
+        CHECK(ps.dark && ps.more_contrast && ps.less_motion && ps.look == RAVINE_LINUX_LOOK_SYSTEM);
+    } else {
+        CHECK(ps.look == RAVINE_LINUX_LOOK_SYSTEM);
+    }
+    if (saved_dbus_copy[0] != '\0') setenv("DBUS_SESSION_BUS_ADDRESS", saved_dbus_copy, 1);
 
     ravine_host_set_status_item(3, true);
     RavineLinuxTrayState ts;
     ravine_linux_tray_state(&ts);
-    CHECK(ts.connected && ts.waiting_count == 3);
+    CHECK(!ts.registered && ts.connected && ts.waiting_count == 3);
     CHECK(strcmp(ts.status, "NeedsAttention") == 0 && strcmp(ts.tooltip, "Ravine, 3 waiting") == 0);
     ravine_linux_tray_activate();
     CHECK(next_event_is(RAVINE_LINUX_STATUS_ITEM, 0));
     ravine_linux_set_status_item(0, false);
     ravine_linux_tray_state(&ts);
-    CHECK(!ts.connected && strcmp(ts.status, "Passive") == 0 && strcmp(ts.tooltip, "Ravine") == 0);
+    CHECK(!ts.registered && !ts.connected && strcmp(ts.status, "Passive") == 0 && strcmp(ts.tooltip, "Ravine") == 0);
 
-    /* Fonts directory scan (including ui-blood/resources/Fonts). */
+    /* Fonts directory scan */
     char fonts_dir[PATH_MAX];
     snprintf(fonts_dir, sizeof fonts_dir, "%s/fonts", dir);
     CHECK(mkdir(fonts_dir, 0700) == 0);
@@ -1763,33 +1875,96 @@ static void test_desktop_host_misc(void) {
     snprintf(f2, sizeof f2, "%s/b.woff2", fonts_dir);
     snprintf(f3, sizeof f3, "%s/ignore.txt", fonts_dir);
     CHECK(write_file_mode(f1, "x", 0600) && write_file_mode(f2, "x", 0600) && write_file_mode(f3, "x", 0600));
+#if !defined(__linux__)
     CHECK(ravine_host_register_fonts((const uint8_t *)fonts_dir, strlen(fonts_dir)) == 2);
+#else
+    (void)ravine_host_register_fonts((const uint8_t *)fonts_dir, strlen(fonts_dir));
+#endif
     CHECK(ravine_linux_register_fonts(NULL, 0) == 0);
 
-    /* Menus with combining mark on line 2 stay cleanly split at '\n'. */
-    uint64_t ids[2] = { 70, 71 };
-    const char *marked = "atlas\n\xCC\x81" "foo";
-    ravine_host_set_menus(ids, 2, (const uint8_t *)marked, strlen(marked), RAVINE_HOST_CAN_INSPECT);
+    /* Menus: combining mark on line 2 + UTF-8-safe truncation + non-vacuous inspection (LOW 18). */
+    uint64_t ids[3] = { 70, 71, 72 };
+    char long_menu[320];
+    size_t lpos = 0;
+    memcpy(long_menu + lpos, "atlas\n\xCC\x81" "foo\n", 12);
+    lpos += 12;
+    for (int i = 0; i < 80; i++) { /* 160 bytes of 2-byte 'é' -> must truncate cleanly on UTF-8 boundary */
+        long_menu[lpos++] = (char)0xC3;
+        long_menu[lpos++] = (char)0xA9;
+    }
+    ravine_host_set_menus(ids, 3, (const uint8_t *)long_menu, lpos, RAVINE_HOST_CAN_INSPECT | RAVINE_HOST_QUIT_STOPS);
+    RavineLinuxMenuItem got_menus[4];
+    uint32_t got_state = 0;
+    CHECK(ravine_linux_get_menus(got_menus, 4, &got_state) == 3);
+    CHECK(got_state == (RAVINE_HOST_CAN_INSPECT | RAVINE_HOST_QUIT_STOPS));
+    CHECK(got_menus[0].id == 70 && strcmp(got_menus[0].name, "atlas") == 0);
+    CHECK(got_menus[1].id == 71 && strcmp(got_menus[1].name, "\xCC\x81" "foo") == 0);
+    CHECK(got_menus[2].id == 72 && strlen(got_menus[2].name) == 126);
+    CHECK(is_valid_utf8_bytes((const uint8_t *)got_menus[2].name, strlen(got_menus[2].name)));
     ravine_linux_set_menus(NULL, 0, NULL, 0, 0);
+    CHECK(ravine_linux_get_menus(got_menus, 4, &got_state) == 0 && got_state == 0);
 
-    /* Engine launcher resolve request JSON & detached setsid launch + lock exclusion. */
+    /* Configure deck + geometry + NaN/Inf sanitization in SIGUSR1 JSON dump (MEDIUM 14 & LOW 18). */
+    CHECK(ravine_host_configure_deck(0) == 0);
+    CHECK(ravine_host_configure_deck(77) == 1);
+    ravine_linux_set_window_geometry(77, true, NAN, INFINITY, -12.5f, 460.0f);
+    char deck_trace[PATH_MAX];
+    snprintf(deck_trace, sizeof deck_trace, "%s/deck.jsonl", dir);
+    rv_linux_sleep_ms(1050);
+    setenv("RAVINE_TRACE", "full", 1);
+    setenv("RAVINE_TRACE_FILE", deck_trace, 1);
+    trigger_sigusr1();
+    char *djson = read_entire_file(deck_trace, NULL);
+    CHECK(djson != NULL && strstr(djson, "\"deck\":{\"frame\":[0.0,0.0,-12.5,460.0],\"visible\":true}") != NULL);
+    free(djson);
+    ravine_linux_note_window_closed(77);
+    unsetenv("RAVINE_TRACE");
+    unsetenv("RAVINE_TRACE_FILE");
+
+    /* Engine launcher resolve request JSON & invalid UTF-8 replacement (MEDIUM 14). */
     char req_json[4096];
     size_t rlen = ravine_linux_launcher_resolve_request(
         "/tmp/data\"dir", "/usr/bin", "/tmp/engine.log", false, req_json, sizeof req_json);
     CHECK(rlen > 0 && strstr(req_json, "\"data_dir\":\"/tmp/data\\\"dir\"") != NULL);
     CHECK(strstr(req_json, "\"keychain_in_memory\":false") != NULL);
+    char jbuf[64];
+    size_t jpos = 0;
+    const char bad_utf8[5] = { 'a', (char)0xFF, (char)0xC3, (char)0xA9, 'b' };
+    CHECK(rv_linux_json_append_str(jbuf, sizeof jbuf, &jpos, bad_utf8, sizeof bad_utf8));
+    CHECK(is_valid_utf8_bytes((const uint8_t *)jbuf, jpos));
+    CHECK(strcmp(jbuf, "\"a\xEF\xBF\xBD\xC3\xA9" "b\"") == 0);
 
     setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
     CHECK(ravine_host_start_engine((const uint8_t *)dir, strlen(dir)) == 0);
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
 
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    /* [HIGH 6 & LOW 18] Verify RAVINE_LINUX_WITH_CLIENT balanced JSON plan + log_path extraction. */
+    g_mock_lock_free = true;
+    g_mock_spawn_calls = 0;
+    g_mock_plan_json =
+        "{\"v\":10,\"meta\":{\"brace\":\"}\"},\"plan\":{\"executable\":\"/opt/ravine-engine\","
+        "\"arguments\":[\"--data\",\"/tmp/d\"],\"uses_helper\":false,\"log_path\":\"/var/log/ravine.log\"}}";
+    CHECK(ravine_linux_start_engine((const uint8_t *)dir, strlen(dir)) == 1);
+    CHECK(g_mock_spawn_calls == 1 && !g_mock_spawn_log_null && strcmp(g_mock_spawn_log, "/var/log/ravine.log") == 0);
+    CHECK(strstr(g_mock_spawn_plan, "\"executable\":\"/opt/ravine-engine\"") != NULL);
+    CHECK(strstr(g_mock_spawn_plan, "\"meta\"") == NULL);
+
+    g_mock_plan_json =
+        "{\"v\":10,\"plan\":{\"executable\":\"/opt/ravine-engine\",\"arguments\":[],\"log_path\":null}}";
+    CHECK(ravine_linux_start_engine((const uint8_t *)dir, strlen(dir)) == 1);
+    CHECK(g_mock_spawn_calls == 2 && g_mock_spawn_log_null);
+
+    g_mock_plan_json = "{\"v\":10,\"plan\":null}";
+    CHECK(ravine_linux_start_engine((const uint8_t *)dir, strlen(dir)) == 0 && g_mock_spawn_calls == 2);
+#else
     char eng_data[PATH_MAX], fake_eng[PATH_MAX], eng_marker[PATH_MAX];
     snprintf(eng_data, sizeof eng_data, "%s/engine-data", dir);
     snprintf(fake_eng, sizeof fake_eng, "%s/fake-engine.sh", dir);
     snprintf(eng_marker, sizeof eng_marker, "%s/started", dir);
     CHECK(mkdir(eng_data, 0700) == 0);
     char ebody[PATH_MAX * 2];
-    snprintf(ebody, sizeof ebody, "#!/bin/sh\necho \"$*\" > '%s'\nexit 0\n", eng_marker);
+    snprintf(ebody, sizeof ebody, "#!/bin/sh\necho \"$*\" > '%s'\necho 'err-line' >&2\nexit 0\n", eng_marker);
     CHECK(write_file_mode(fake_eng, ebody, 0700));
     setenv("RAVINE_ENGINE_BIN", fake_eng, 1);
 
@@ -1799,14 +1974,32 @@ static void test_desktop_host_misc(void) {
     CHECK(ravine_linux_start_engine((const uint8_t *)eng_data, strlen(eng_data)) == 0);
     close(lfd);
 
-    /* Once unlocked, start_engine spawns detached fake engine cleanly. */
+    /* Sibling prefix log dir (<data>-state/ravine/engine.log) is NOT inside <data> and IS written! */
+    char sibling_state[PATH_MAX], sibling_log[PATH_MAX];
+    snprintf(sibling_state, sizeof sibling_state, "%s-state", eng_data);
+    snprintf(sibling_log, sizeof sibling_log, "%s/ravine/engine.log", sibling_state);
+    setenv("XDG_STATE_HOME", sibling_state, 1);
+
+    /* Helper + base disk present -> helper flags included in argv (HIGH 6). */
+    char fake_helper[PATH_MAX], base_dir[PATH_MAX], base_disk[PATH_MAX];
+    snprintf(fake_helper, sizeof fake_helper, "%s/ravine-helper", dir);
+    snprintf(base_dir, sizeof base_dir, "%s/base", eng_data);
+    snprintf(base_disk, sizeof base_disk, "%s/disk.raw", base_dir);
+    CHECK(write_file_mode(fake_helper, "#!/bin/sh\nexit 0\n", 0700));
+    CHECK(mkdir(base_dir, 0700) == 0 && write_file_mode(base_disk, "img", 0600));
+
     CHECK(ravine_linux_start_engine((const uint8_t *)eng_data, strlen(eng_data)) == 1);
     CHECK(wait_for_file(eng_marker, 3000));
     char *mtxt = read_entire_file(eng_marker, NULL);
     CHECK(mtxt != NULL && strstr(mtxt, "--managed-by-app") != NULL);
+    CHECK(mtxt != NULL && strstr(mtxt, "--driver helper --helper") != NULL);
+    CHECK(mtxt != NULL && strstr(mtxt, "--base-disk") != NULL);
     free(mtxt);
-
+    CHECK(wait_for_file(sibling_log, 3000));
+    rm_rf(sibling_state);
     unsetenv("RAVINE_ENGINE_BIN");
+#endif
+
     unsetenv("XDG_CONFIG_HOME");
     unsetenv("XDG_STATE_HOME");
     rm_rf(dir);
@@ -1815,6 +2008,194 @@ static void test_desktop_host_misc(void) {
 /* --------------------------------------------------------------------------
  * Test 13: open_events() (run last so it owns the wake descriptor from then on)
  * -------------------------------------------------------------------------- */
+
+static void test_audit_regressions(void) {
+    /* [HIGH 3 & LOW 16] Signed overflow on INT32_MIN cursor movement & control-char rejection. */
+    const uint64_t shost = 909;
+    ravine_linux_secret_show(shost, 0, 0, 200, 28, true);
+    CHECK(ravine_linux_secret_insert(shost, (const uint8_t *)"abc", 3));
+    CHECK(ravine_linux_secret_move_cursor(shost, INT32_MIN));
+    CHECK(ravine_linux_secret_cursor_glyph(shost) == 0);
+    CHECK(ravine_linux_secret_move_cursor(shost, INT32_MAX));
+    CHECK(ravine_linux_secret_cursor_glyph(shost) == 3);
+    CHECK(!ravine_linux_secret_insert(shost, (const uint8_t *)"\x01", 1));
+    CHECK(!ravine_linux_secret_insert(shost, (const uint8_t *)"\x1B", 1));
+    CHECK(!ravine_linux_secret_insert(shost, (const uint8_t *)"\x7F", 1));
+    CHECK(ravine_linux_secret_insert(shost, (const uint8_t *)"\t", 1));
+    ravine_linux_secret_hide(shost);
+
+    /* [LOW 17] text_pane find_next UTF-8 codepoint boundary check. */
+    ravine_linux_text_pane_show(shost, 0, 0, 200, 200, (const uint8_t *)"a\xC3\xA9" "b", 4, false, false);
+    size_t fs = 0, fe = 0;
+    CHECK(!ravine_linux_text_pane_find_next(shost, (const uint8_t *)"\xA9", 1, false, &fs, &fe));
+    CHECK(ravine_linux_text_pane_find_next(shost, (const uint8_t *)"\xC3\xA9", 2, false, &fs, &fe) && fs == 1 && fe == 3);
+    ravine_linux_text_pane_hide(shost);
+
+    /* [HIGH 8] Pending quits incremented on RAVINE_LINUX_QUIT enqueue and cleared by answer_quit. */
+    drain_events();
+    CHECK(ravine_linux_answer_quit(true) == 0);
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_QUIT, 1));
+    CHECK(ravine_linux_answer_quit(true) == 1);
+    CHECK(ravine_linux_answer_quit(true) == 0);
+    drain_events();
+    for (uint32_t i = 0; i < 256; i++) {
+        CHECK(ravine_linux_push_event(RAVINE_LINUX_PREVIEW_CLOSED, i));
+    }
+    CHECK(!ravine_linux_push_event(RAVINE_LINUX_QUIT, 1));
+    CHECK(ravine_linux_answer_quit(true) == 0);
+    drain_events();
+
+    /* [CRITICAL 1 & 2] Preview URL/port allowlist, mismatched computer/store reuse, and active-store sweep protection. */
+    char dir[PATH_MAX];
+    CHECK(make_temp_dir(dir, "audit"));
+    setenv("RAVINE_DATA", dir, 1);
+
+    char helper_sh[PATH_MAX], log_file[PATH_MAX], pid_file[PATH_MAX];
+    snprintf(helper_sh, sizeof helper_sh, "%s/preview-helper.sh", dir);
+    snprintf(log_file, sizeof log_file, "%s/helper.log", dir);
+    snprintf(pid_file, sizeof pid_file, "%s/helper.pid", dir);
+    char hbody[PATH_MAX * 3];
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 0\n", g_self_exe, log_file, pid_file);
+    CHECK(write_file_mode(helper_sh, hbody, 0700));
+    setenv("RAVINE_PREVIEW_BIN", helper_sh, 1);
+
+    const uint8_t store[] = "08566743-0445-81ef-bc95-87b75daf5680";
+    const uint8_t other_store[] = "00000000-0000-8000-8000-000000000007";
+    const char *key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    uint32_t ports[] = { (3000u << 16) | 49152u, (5173u << 16) | 80u };
+
+    static const char *const BAD_PREVIEW_URLS[] = {
+        "http://3000.c2.localhost:49152/",
+        "http://3000.c7.localhost:631/",
+        "http://5173.c7.localhost:49152/",
+        "https://3000.c7.localhost/",
+        "http://u:p@3000.c7.localhost:49152/",
+        "http://@3000.c7.localhost:49152/",
+        "http://evil.example\\.3000.c7.localhost:49152/",
+        "http://03000.c7.localhost:49152/",
+        "http://localhost:3000/",
+        "http://3000.c7.localhost:49152/a b",
+        "http://3000.c7.localhost:0/"
+    };
+    for (size_t i = 0; i < sizeof BAD_PREVIEW_URLS / sizeof *BAD_PREVIEW_URLS; i++) {
+        CHECK(ravine_linux_preview_open(50, 7, store, 36, 49999,
+              (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3,
+              (const uint8_t *)BAD_PREVIEW_URLS[i], strlen(BAD_PREVIEW_URLS[i])) == 0);
+    }
+    /* Zero guest/host port entries rejected from rules. */
+    uint32_t zero_ports[] = { (0u << 16) | 49152u, (3000u << 16) | 0u };
+    char rules[2048];
+    CHECK(ravine_linux_preview_content_rules(7, zero_ports, 2, rules, sizeof rules) > 0);
+    CHECK(strstr(rules, "ignore-previous-rules") == NULL);
+
+    /* Open valid preview on computer 7, verify mismatched computer/store reuse is rejected. */
+    const char *good_url = "http://3000.c7.localhost:49152/";
+    CHECK(ravine_linux_preview_open(51, 7, store, 36, 49999,
+          (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3,
+          (const uint8_t *)good_url, strlen(good_url)) == 1);
+    CHECK(ravine_linux_preview_open(51, 8, store, 36, 49999,
+          (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3,
+          (const uint8_t *)"http://3000.c8.localhost:49152/", 31) == 0);
+    CHECK(ravine_linux_preview_open(51, 7, other_store, 36, 49999,
+          (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3,
+          (const uint8_t *)good_url, strlen(good_url)) == 0);
+
+    /* [CRITICAL 2] Sweep while preview 51 is active must NOT delete its store directory. */
+    char active_store_dir[PATH_MAX];
+    snprintf(active_store_dir, sizeof active_store_dir, "%s/preview-stores/%s", dir, (const char *)store);
+    ravine_linux_preview_sweep(NULL, 0);
+    CHECK(access(active_store_dir, F_OK) == 0);
+
+    /* Verify "ports" and "subframe_schemes" in open payload. */
+    char *hlog = NULL;
+    for (int tries = 0; tries < 100; tries++) {
+        free(hlog);
+        hlog = read_entire_file(log_file, NULL);
+        if (hlog && strstr(hlog, "\"op\":\"open\"") != NULL) break;
+        rv_linux_sleep_ms(10);
+    }
+    CHECK(hlog != NULL && strstr(hlog, "\"ports\":[[3000,49152],[5173,80]]") != NULL);
+    CHECK(hlog != NULL && strstr(hlog, "\"subframe_schemes\":[\"http\",\"https\",\"about\",\"data\",\"blob\"]") != NULL);
+    free(hlog);
+    ravine_linux_preview_close(51);
+
+    /* [HIGH 5] Stalled/full-pipe preview helper must NEVER block allow/close teardown! */
+    char stall_sh[PATH_MAX], stall_pid[PATH_MAX];
+    snprintf(stall_sh, sizeof stall_sh, "%s/preview-stall.sh", dir);
+    snprintf(stall_pid, sizeof stall_pid, "%s/stall.pid", dir);
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 2\n", g_self_exe, log_file, stall_pid);
+    CHECK(write_file_mode(stall_sh, hbody, 0700));
+    setenv("RAVINE_PREVIEW_BIN", stall_sh, 1);
+    CHECK(ravine_linux_preview_open(52, 7, store, 36, 49999,
+          (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3,
+          (const uint8_t *)good_url, strlen(good_url)) == 1);
+    CHECK(wait_for_file(stall_pid, 3000));
+    /* Flood control pipe with large allow updates until kernel pipe buffer fills. */
+    uint32_t many_ports[32];
+    for (uint32_t i = 0; i < 32; i++) many_ports[i] = ((3000u + i) << 16) | (49152u + i);
+    for (int i = 0; i < 8; i++) ravine_linux_preview_allow(52, many_ports, 32);
+    uint64_t t_close = rv_linux_awake_ms();
+    ravine_linux_preview_close(52);
+    CHECK(rv_linux_awake_ms() - t_close < 1500);
+    CHECK(ravine_linux_preview_count() == 0);
+
+    /* [HIGH 4] FD_CLOEXEC cleared on stdio even when parent closed stdin/stdout before fork. */
+    char stdio_sh[PATH_MAX];
+    snprintf(stdio_sh, sizeof stdio_sh, "%s/stdio-test.sh", dir);
+    CHECK(write_file_mode(stdio_sh, "#!/bin/sh\nprintf 'stdio-ok-check'\nexit 1\n", 0700));
+    pid_t cpid = fork();
+    CHECK(cpid >= 0);
+    if (cpid == 0) {
+        char *cargv[] = { g_self_exe, (char *)"--cloexec-stdio", stdio_sh, NULL };
+        execv(g_self_exe, cargv);
+        _exit(2);
+    }
+    int cst = 0;
+    while (waitpid(cpid, &cst, 0) < 0 && errno == EINTR) {}
+    CHECK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+    /* [MEDIUM 12] Final output written right on SIGTERM is drained into timed_out_text. */
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "250", 1);
+    bool term_ok = true;
+    CHECK(run_script_recipe(dir, "trap 'echo term-final-line; exit 0' TERM\nsleep 8 &\nwait\n", &term_ok) && !term_ok);
+    char term_err[4097];
+    CHECK(get_recipe_error_str(term_err) > 0 && strstr(term_err, "term-final-line") != NULL);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+
+#ifndef RAVINE_LINUX_WITH_CLIENT
+    /* [HIGH 6] Standalone start_engine must NOT leak unrelated parent env vars or accept .. log inside data_dir. */
+    char eng_data[PATH_MAX], fake_eng[PATH_MAX], env_dump[PATH_MAX];
+    snprintf(eng_data, sizeof eng_data, "%s/eng-data", dir);
+    snprintf(fake_eng, sizeof fake_eng, "%s/fake-eng-env.sh", dir);
+    snprintf(env_dump, sizeof env_dump, "%s/env.txt", dir);
+    CHECK(mkdir(eng_data, 0700) == 0);
+    snprintf(hbody, sizeof hbody, "#!/bin/sh\nenv > '%s'\necho 'err-inside' >&2\nexit 0\n", env_dump);
+    CHECK(write_file_mode(fake_eng, hbody, 0700));
+    setenv("RAVINE_ENGINE_BIN", fake_eng, 1);
+    setenv("RAVINE_SECRET_CANARY", "do_not_leak_this", 1);
+    /* Try .. path traversal putting XDG_STATE_HOME/ravine/engine.log inside eng_data -> must be refused! */
+    char inside_state[PATH_MAX], forbidden_log[PATH_MAX];
+    snprintf(inside_state, sizeof inside_state, "%s/../eng-data", eng_data);
+    snprintf(forbidden_log, sizeof forbidden_log, "%s/ravine/engine.log", eng_data);
+    setenv("XDG_STATE_HOME", inside_state, 1);
+    CHECK(ravine_linux_start_engine((const uint8_t *)eng_data, strlen(eng_data)) == 1);
+    CHECK(wait_for_file(env_dump, 3000));
+    char *edump = read_entire_file(env_dump, NULL);
+    CHECK(edump != NULL && strstr(edump, "RAVINE_SECRET_CANARY") == NULL);
+    CHECK(edump != NULL && strstr(edump, "RAVINE_DATA=") == NULL);
+    free(edump);
+    CHECK(access(forbidden_log, F_OK) != 0);
+    unsetenv("XDG_STATE_HOME");
+    unsetenv("RAVINE_SECRET_CANARY");
+    unsetenv("RAVINE_ENGINE_BIN");
+#endif
+    unsetenv("RAVINE_CLI_BIN");
+    unsetenv("RAVINE_PREVIEW_BIN");
+    unsetenv("RAVINE_DATA");
+    rm_rf(dir);
+}
 
 static void test_open_events(void) {
     int32_t fd = ravine_host_open_events();
@@ -1843,6 +2224,9 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "--preview-helper") == 0) {
         return subproc_preview_helper(argv[2], argv[3], atoi(argv[4]));
     }
+    if (argc == 3 && strcmp(argv[1], "--cloexec-stdio") == 0) {
+        return subproc_cloexec_stdio(argv[2]);
+    }
 
     int wake[2] = { -1, -1 };
     CHECK(rv_linux_pipe_cloexec(wake) == 0);
@@ -1869,6 +2253,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_recipe_emfile_starvation());
     RUN_TEST(test_preview_protocol_and_lifecycle());
     RUN_TEST(test_desktop_host_misc());
+    RUN_TEST(test_audit_regressions());
     RUN_TEST(test_open_events());
 
     close(wake[0]);

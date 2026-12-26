@@ -23,7 +23,6 @@
 
 #include "ravine_linux_internal.h"
 
-#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,13 +105,10 @@ static uint8_t *sanitize_utf8_alloc(const uint8_t *src, size_t len, size_t *out_
     size_t needed = 0;
     for (size_t i = 0; i < len;) {
         size_t step = utf8_valid_len(src + i, len - i);
-        if (step > 0) {
-            needed += step;
-            i += step;
-        } else {
-            needed += 3u;
-            i++;
-        }
+        size_t add = (step > 0) ? step : 3u;
+        if (needed > SIZE_MAX - 4u - add) return NULL;
+        needed += add;
+        i += (step > 0) ? step : 1u;
     }
 
     uint8_t *dst = malloc(needed + 1u);
@@ -275,11 +271,19 @@ bool ravine_linux_text_pane_key(uint64_t host, uint32_t key_code) {
     return true;
 }
 
+static uint8_t ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
 static bool ascii_ieq(const uint8_t *a, const uint8_t *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
     }
     return true;
+}
+
+static bool is_utf8_boundary(const uint8_t *text, size_t len, size_t off) {
+    return off == len || (text[off] & 0xC0u) != 0x80u;
 }
 
 bool ravine_linux_text_pane_find_next(
@@ -300,7 +304,9 @@ bool ravine_linux_text_pane_find_next(
             size_t to = (pass == 0) ? limit : (start > 0 ? start - 1 : 0);
             if (pass == 1 && start == 0) break;
             for (size_t i = from; i <= to; i++) {
-                if (ascii_ieq(p->text + i, needle, needle_len)) {
+                if (is_utf8_boundary(p->text, p->len, i) &&
+                    is_utf8_boundary(p->text, p->len, i + needle_len) &&
+                    ascii_ieq(p->text + i, needle, needle_len)) {
                     p->anchor = i;
                     p->focus = i + needle_len;
                     if (out_start) *out_start = i;
@@ -316,7 +322,9 @@ bool ravine_linux_text_pane_find_next(
             size_t stop = (pass == 0) ? 0 : (start < limit ? start + 1 : limit);
             if (pass == 1 && start == limit) break;
             for (size_t i = from;; i--) {
-                if (ascii_ieq(p->text + i, needle, needle_len)) {
+                if (is_utf8_boundary(p->text, p->len, i) &&
+                    is_utf8_boundary(p->text, p->len, i + needle_len) &&
+                    ascii_ieq(p->text + i, needle, needle_len)) {
                     p->anchor = i;
                     p->focus = i + needle_len;
                     if (out_start) *out_start = i;

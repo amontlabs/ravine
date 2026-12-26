@@ -33,7 +33,8 @@ int      rv_linux_pipe_cloexec(int fds[2]);
 void     rv_linux_sleep_ms(uint32_t ms);
 uint64_t rv_linux_mono_ns(void);
 uint64_t rv_linux_awake_ms(void);
-void     rv_linux_write_nosigpipe(int fd, const uint8_t *buf, size_t len);
+bool     rv_linux_write_nosigpipe(int fd, const uint8_t *buf, size_t len);
+bool     rv_linux_write_nosigpipe_timed(int fd, const uint8_t *buf, size_t len, int timeout_ms);
 
 /* JSON string escaping into a bounded buffer. Returns false on overflow. */
 bool     rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s, size_t len);

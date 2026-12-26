@@ -305,7 +305,13 @@ static RecipeEnd run_bounded(
 
     if (pid == 0) {
         /* Child process: establish process group and death signal before execve. */
-        (void)setpgid(0, 0);
+        if (setpgid(0, 0) != 0) {
+            int err = errno;
+            ssize_t wr = write(exec_pipe[1], &err, sizeof err);
+            (void)wr;
+            close(exec_pipe[1]);
+            _exit(127);
+        }
 #if defined(__linux__) && defined(PR_SET_PDEATHSIG)
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent_pid) {
@@ -323,6 +329,7 @@ static RecipeEnd run_bounded(
                 (void)dup2(null_fd, STDIN_FILENO);
                 close(null_fd);
             }
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
         } else {
             close(STDIN_FILENO);
         }
@@ -334,10 +341,15 @@ static RecipeEnd run_bounded(
             close(exec_pipe[1]);
             _exit(127);
         }
+        (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+        (void)fcntl(STDERR_FILENO, F_SETFD, 0);
         if (out_pipe[1] > STDERR_FILENO) {
             close(out_pipe[1]);
         }
 
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
         signal(SIGPIPE, SIG_DFL);
         signal(SIGUSR1, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
@@ -486,6 +498,20 @@ static RecipeEnd run_bounded(
         }
     }
 
+    /* Drain any already-buffered bytes (e.g., final output flushed on SIGTERM) before closing. */
+    if (out_pipe[0] >= 0) {
+        for (int tries = 0; tries < 64; tries++) {
+            uint8_t chunk[RECIPE_ERROR_CAP];
+            ssize_t n = read(out_pipe[0], chunk, sizeof chunk);
+            if (n > 0) {
+                tail_add(tail, chunk, (size_t)n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
     close_fd_if_open(&out_pipe[0]);
     close_fd_if_open(&pidfd);
 
@@ -525,6 +551,7 @@ static RecipeEnd run_bounded(
 
     if (!reaped) {
         (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
         while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
     }
     *out_wstatus = wstatus;

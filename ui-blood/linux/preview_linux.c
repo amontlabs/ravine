@@ -31,7 +31,6 @@
 
 #include "ravine_linux_internal.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -261,6 +260,7 @@ size_t ravine_linux_preview_content_rules(
         for (size_t i = 0; ok && i < port_count; i++) {
             unsigned guest = (ports[i] >> 16) & 0xFFFFu;
             unsigned host_port = ports[i] & 0xFFFFu;
+            if (guest == 0u || host_port == 0u) continue;
             char filter[160];
             snprintf(filter, sizeof filter, "^[^:]+://%u\\.c%llu\\.localhost\\.?:%u[/?#]",
                      guest, (unsigned long long)computer, host_port);
@@ -324,26 +324,110 @@ static bool is_valid_key(const uint8_t *key, size_t len) {
     return true;
 }
 
-static bool is_valid_url(const uint8_t *url, size_t len) {
+static uint8_t ascii_lower_u8(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static bool ascii_ieq_bytes(const uint8_t *a, size_t alen, const char *b) {
+    size_t blen = strlen(b);
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; i++) {
+        if (ascii_lower_u8(a[i]) != ascii_lower_u8((uint8_t)b[i])) return false;
+    }
+    return true;
+}
+
+static bool parse_u16_decimal(const uint8_t *s, size_t len, uint16_t *out) {
+    if (!s || len == 0 || len > 5u) return false;
+    uint32_t acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        acc = acc * 10u + (uint32_t)(s[i] - '0');
+    }
+    if (acc > 65535u) return false;
+    *out = (uint16_t)acc;
+    return true;
+}
+
+/* Exact port of engine/src/appcore/validate.zig Web.of + Address.of + visible-ASCII check. */
+static bool parse_preview_address(
+    const uint8_t *url, size_t len, uint64_t computer,
+    uint16_t *out_guest, uint16_t *out_host_port) {
     if (!url || len < 8u || len > 4096u) return false;
     for (size_t i = 0; i < len; i++) {
-        if (url[i] < 0x20u || url[i] == 0x7Fu) return false;
+        if (url[i] < 0x21u || url[i] > 0x7Eu) return false;
     }
-    bool is_http = (len >= 7u &&
-                    tolower(url[0]) == 'h' && tolower(url[1]) == 't' &&
-                    tolower(url[2]) == 't' && tolower(url[3]) == 'p' &&
-                    url[4] == ':' && url[5] == '/' && url[6] == '/');
-    bool is_https = (len >= 8u &&
-                     tolower(url[0]) == 'h' && tolower(url[1]) == 't' &&
-                     tolower(url[2]) == 't' && tolower(url[3]) == 'p' &&
-                     tolower(url[4]) == 's' && url[5] == ':' &&
-                     url[6] == '/' && url[7] == '/');
-    return is_http || is_https;
+
+    bool tls = (len >= 8u && ascii_ieq_bytes(url, 8u, "https://"));
+    bool plain = (!tls && len >= 7u && ascii_ieq_bytes(url, 7u, "http://"));
+    if (!tls && !plain) return false;
+
+    size_t off = tls ? 8u : 7u;
+    size_t auth_end = off;
+    while (auth_end < len && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#') {
+        if (url[auth_end] == '\\' || url[auth_end] == '@') return false;
+        auth_end++;
+    }
+    const uint8_t *auth = url + off;
+    size_t auth_len = auth_end - off;
+    if (auth_len == 0) return false;
+
+    const uint8_t *colon = memchr(auth, ':', auth_len);
+    const uint8_t *host = auth;
+    size_t host_len = colon ? (size_t)(colon - auth) : auth_len;
+    uint16_t host_port = tls ? 443u : 80u;
+    if (colon) {
+        const uint8_t *port_s = colon + 1;
+        size_t port_len = (size_t)((auth + auth_len) - port_s);
+        if (port_len > 0) {
+            if (!parse_u16_decimal(port_s, port_len, &host_port)) return false;
+        }
+    }
+    if (host_port == 0u || host_len == 0u) return false;
+
+    /* withoutRoot: strip at most one trailing dot. */
+    if (host[host_len - 1u] == '.') host_len--;
+    if (host_len == 0u) return false;
+
+    const uint8_t *dot = memchr(host, '.', host_len);
+    if (!dot) return false;
+    const uint8_t *guest_s = host;
+    size_t guest_len = (size_t)(dot - host);
+    const uint8_t *rest = dot + 1;
+    size_t rest_len = (size_t)((host + host_len) - rest);
+
+    char want_suffix[48];
+    int wn = snprintf(want_suffix, sizeof want_suffix, "c%llu.localhost", (unsigned long long)computer);
+    if (wn <= 0 || (size_t)wn >= sizeof want_suffix) return false;
+    if (!ascii_ieq_bytes(rest, rest_len, want_suffix)) return false;
+    if (guest_len == 0u || guest_s[0] == '0') return false;
+
+    uint16_t guest_port = 0;
+    if (!parse_u16_decimal(guest_s, guest_len, &guest_port) || guest_port == 0u) return false;
+
+    *out_guest = guest_port;
+    *out_host_port = host_port;
+    return true;
+}
+
+static bool url_allowed_for_ports(
+    const uint8_t *url, size_t len, uint64_t computer,
+    const uint32_t *ports, size_t port_count) {
+    if (!ports || port_count == 0u) return false;
+    uint16_t guest = 0, host_port = 0;
+    if (!parse_preview_address(url, len, computer, &guest, &host_port)) return false;
+    for (size_t i = 0; i < port_count; i++) {
+        uint16_t g = (uint16_t)((ports[i] >> 16) & 0xFFFFu);
+        uint16_t h = (uint16_t)(ports[i] & 0xFFFFu);
+        if (g == 0u || h == 0u) continue;
+        if (g == guest && h == host_port) return true;
+    }
+    return false;
 }
 
 static void normalize_uuid_lower(const uint8_t *in, char out[37]) {
     for (size_t i = 0; i < 36u; i++) {
-        out[i] = (char)tolower((unsigned char)in[i]);
+        out[i] = (char)ascii_lower_u8(in[i]);
     }
     out[36] = '\0';
 }
@@ -415,7 +499,8 @@ static void stop_preview_slot(LinuxPreview *p, bool by_app) {
 
     if (p->ctrl_fd >= 0) {
         static const char close_cmd[] = "{\"op\":\"close\"}\n";
-        rv_linux_write_nosigpipe(p->ctrl_fd, (const uint8_t *)close_cmd, sizeof(close_cmd) - 1u);
+        /* Non-blocking best-effort close notification: never block teardown on a stalled child. */
+        (void)rv_linux_write_nosigpipe(p->ctrl_fd, (const uint8_t *)close_cmd, sizeof(close_cmd) - 1u);
         close(p->ctrl_fd);
         p->ctrl_fd = -1;
     }
@@ -493,6 +578,26 @@ size_t ravine_linux_preview_count(void) {
     return rv_linux_preview_active_count();
 }
 
+static bool append_ports_and_schemes(
+    char *msg, size_t cap, size_t *pos, const uint32_t *ports, size_t port_count) {
+    bool ok = rv_linux_json_append_raw(msg, cap, pos, ",\"ports\":[");
+    bool first = true;
+    if (ports) {
+        for (size_t i = 0; ok && i < port_count; i++) {
+            unsigned guest = (ports[i] >> 16) & 0xFFFFu;
+            unsigned host_port = ports[i] & 0xFFFFu;
+            if (guest == 0u || host_port == 0u) continue;
+            if (!first) ok = rv_linux_json_append_raw(msg, cap, pos, ",");
+            first = false;
+            char pair[32];
+            snprintf(pair, sizeof pair, "[%u,%u]", guest, host_port);
+            ok = ok && rv_linux_json_append_raw(msg, cap, pos, pair);
+        }
+    }
+    return ok && rv_linux_json_append_raw(
+        msg, cap, pos, "],\"subframe_schemes\":[\"http\",\"https\",\"about\",\"data\",\"blob\"]");
+}
+
 static bool send_open_or_nav_cmd(
     int ctrl_fd, const char *op, uint64_t preview, uint64_t computer,
     const char *store_uuid, const char *storage_dir,
@@ -555,12 +660,13 @@ static bool send_open_or_nav_cmd(
             && rv_linux_json_append_str(msg, cap, &pos, name ? (const char *)name : "", name_len)
             && rv_linux_json_append_raw(msg, cap, &pos, ",\"url\":")
             && rv_linux_json_append_str(msg, cap, &pos, (const char *)url, url_len)
+            && append_ports_and_schemes(msg, cap, &pos, ports, port_count)
             && rv_linux_json_append_raw(msg, cap, &pos, ",\"content_rules\":")
             && rv_linux_json_append_raw(msg, cap, &pos, rules)
             && rv_linux_json_append_raw(msg, cap, &pos, "}\n");
 
     if (ok) {
-        rv_linux_write_nosigpipe(ctrl_fd, (const uint8_t *)msg, pos);
+        ok = rv_linux_write_nosigpipe_timed(ctrl_fd, (const uint8_t *)msg, pos, 100);
     }
 
     rv_linux_secure_zero(msg, cap);
@@ -577,7 +683,8 @@ uint32_t ravine_linux_preview_open(
     rv_linux_preview_poll_exits();
 
     if (proxy_port == 0 || !is_valid_uuid(store, store_len) ||
-        !is_valid_key(key, key_len) || !is_valid_url(url, url_len)) {
+        !is_valid_key(key, key_len) ||
+        !url_allowed_for_ports(url, url_len, computer, ports, port_count)) {
         return 0;
     }
 
@@ -586,6 +693,9 @@ uint32_t ravine_linux_preview_open(
 
     LinuxPreview *it = find_preview(preview);
     if (it) {
+        if (it->computer != computer || strcmp(it->store, uuid) != 0) {
+            return 0;
+        }
         return send_open_or_nav_cmd(
             it->ctrl_fd, "navigate", preview, it->computer, it->store, "",
             proxy_port, NULL, 0, ports, port_count, name, name_len, url, url_len) ? 1u : 0u;
@@ -645,7 +755,11 @@ uint32_t ravine_linux_preview_open(
             close(exec_pipe[1]);
             _exit(127);
         }
+        (void)fcntl(STDIN_FILENO, F_SETFD, 0);
         if (ctrl_pipe[0] > STDERR_FILENO) close(ctrl_pipe[0]);
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
         signal(SIGUSR1, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         char *argv[3];
@@ -673,6 +787,11 @@ uint32_t ravine_linux_preview_open(
         return 0;
     }
 
+    int cflags = fcntl(ctrl_pipe[1], F_GETFL);
+    if (cflags >= 0) {
+        (void)fcntl(ctrl_pipe[1], F_SETFL, cflags | O_NONBLOCK);
+    }
+
     slot->in_use = true;
     slot->closed_by_app = false;
     slot->preview = preview;
@@ -696,15 +815,17 @@ void ravine_linux_preview_allow(uint64_t preview, const uint32_t *ports, size_t 
     if (!p || p->ctrl_fd < 0) return;
 
     char *rules = calloc(1, 16384);
-    char *msg = calloc(1, 16640);
+    char *msg = calloc(1, 20480);
     if (rules && msg) {
         size_t rlen = ravine_linux_preview_content_rules(p->computer, ports, port_count, rules, 16384);
         size_t pos = 0;
         if (rlen > 0 &&
-            rv_linux_json_append_raw(msg, 16640, &pos, "{\"op\":\"allow\",\"content_rules\":") &&
-            rv_linux_json_append_raw(msg, 16640, &pos, rules) &&
-            rv_linux_json_append_raw(msg, 16640, &pos, "}\n")) {
-            rv_linux_write_nosigpipe(p->ctrl_fd, (const uint8_t *)msg, pos);
+            rv_linux_json_append_raw(msg, 20480, &pos, "{\"op\":\"allow\"") &&
+            append_ports_and_schemes(msg, 20480, &pos, ports, port_count) &&
+            rv_linux_json_append_raw(msg, 20480, &pos, ",\"content_rules\":") &&
+            rv_linux_json_append_raw(msg, 20480, &pos, rules) &&
+            rv_linux_json_append_raw(msg, 20480, &pos, "}\n")) {
+            (void)rv_linux_write_nosigpipe_timed(p->ctrl_fd, (const uint8_t *)msg, pos, 100);
         }
     }
     free(rules);
@@ -735,7 +856,7 @@ static bool keep_list_contains(const uint8_t *stores, size_t stores_len, const c
         if (len == 36u) {
             bool match = true;
             for (size_t i = 0; i < 36u; i++) {
-                if (tolower((unsigned char)stores[start + i]) != tolower((unsigned char)uuid[i])) {
+                if (ascii_lower_u8(stores[start + i]) != ascii_lower_u8((uint8_t)uuid[i])) {
                     match = false;
                     break;
                 }
@@ -747,50 +868,60 @@ static bool keep_list_contains(const uint8_t *stores, size_t stores_len, const c
     return false;
 }
 
-static void remove_tree_nofollow(const char *path, int depth) {
+static bool is_store_active(const char *uuid) {
+    for (size_t i = 0; i < PREVIEW_MAX_OPEN; i++) {
+        if (!g_previews[i].in_use) continue;
+        if (ascii_ieq_bytes((const uint8_t *)uuid, strlen(uuid), g_previews[i].store)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Descriptor-pinned recursive removal: never follows symlinks and eliminates path TOCTOU races. */
+static void remove_tree_at(int parent_fd, const char *name, int depth) {
     if (depth > 32) return;
-    struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (!S_ISDIR(st.st_mode)) {
-        (void)unlink(path);
+    int sub_fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_fd < 0) {
+        if (depth > 0 && (errno == ENOTDIR || errno == ELOOP)) {
+            (void)unlinkat(parent_fd, name, 0);
+        }
         return;
     }
-    DIR *d = opendir(path);
-    if (!d) return;
+    DIR *d = fdopendir(sub_fd);
+    if (!d) {
+        close(sub_fd);
+        return;
+    }
     struct dirent *ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char child[PATH_MAX];
-        int n = snprintf(child, sizeof child, "%s/%s", path, ent->d_name);
-        if (n > 0 && (size_t)n < sizeof child) {
-            remove_tree_nofollow(child, depth + 1);
-        }
+        remove_tree_at(dirfd(d), ent->d_name, depth + 1);
     }
     closedir(d);
-    (void)rmdir(path);
+    (void)unlinkat(parent_fd, name, AT_REMOVEDIR);
 }
 
 void ravine_linux_preview_sweep(const uint8_t *stores, size_t stores_len) {
+    rv_linux_preview_poll_exits();
+
     char root[PATH_MAX];
     if (!preview_stores_root(root, sizeof root)) return;
-    struct stat rst;
-    if (lstat(root, &rst) != 0 || !S_ISDIR(rst.st_mode)) return;
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root_fd < 0) return;
 
-    DIR *d = opendir(root);
-    if (!d) return;
+    DIR *d = fdopendir(root_fd);
+    if (!d) {
+        close(root_fd);
+        return;
+    }
     struct dirent *ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         size_t nlen = strlen(ent->d_name);
         if (!is_valid_uuid((const uint8_t *)ent->d_name, nlen)) continue;
+        if (is_store_active(ent->d_name)) continue;
         if (keep_list_contains(stores, stores_len, ent->d_name)) continue;
-        char child[PATH_MAX];
-        int n = snprintf(child, sizeof child, "%s/%s", root, ent->d_name);
-        if (n > 0 && (size_t)n < sizeof child) {
-            struct stat cst;
-            if (lstat(child, &cst) == 0 && S_ISDIR(cst.st_mode)) {
-                remove_tree_nofollow(child, 0);
-            }
-        }
+        remove_tree_at(dirfd(d), ent->d_name, 0);
     }
     closedir(d);
 }

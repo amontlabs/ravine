@@ -60,6 +60,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__cplusplus)
+static_assert(sizeof(size_t) == sizeof(uint64_t), "Blood FFI slice ABI requires 64-bit size_t");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "Blood FFI slice ABI requires 64-bit size_t");
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -327,6 +333,17 @@ bool     ravine_linux_portal_refresh(RavineLinuxPortalState *out);
 void     ravine_linux_portal_apply(bool dark, bool more_contrast, bool less_motion);
 void     ravine_linux_tray_state(RavineLinuxTrayState *out);
 void     ravine_linux_tray_activate(void);
+
+/* Menu state snapshot & XKB key-char lookup hook. */
+typedef struct RavineLinuxMenuItem {
+    uint64_t id;
+    char     name[128];
+} RavineLinuxMenuItem;
+
+size_t ravine_linux_get_menus(RavineLinuxMenuItem *out_items, size_t cap, uint32_t *out_state);
+
+typedef uint32_t (*RavineLinuxKeyCharFn)(uint32_t code, void *ctx);
+void   ravine_linux_set_key_char_hook(RavineLinuxKeyCharFn fn, void *ctx);
 
 /* Custom WGSL material source & registration callback hook for wgpu_linux.c. */
 typedef uint32_t (*RavineLinuxMaterialRegisterFn)(

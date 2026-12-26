@@ -152,7 +152,7 @@ static size_t newline_len_at(const uint8_t *p, size_t left, bool *is_ascii_eol) 
 static size_t valid_utf8_step(const uint8_t *p, size_t left) {
     if (left == 0) return 0;
     uint8_t lead = p[0];
-    if (lead == 0) return 0; /* reject embedded NUL */
+    if ((lead < 0x20u && lead != '\t') || lead == 0x7Fu) return 0; /* reject NUL and control chars */
     if (lead < 0x80u) return 1u;
     size_t want = (lead >= 0xC2u && lead <= 0xDFu) ? 2u
                 : (lead >= 0xE0u && lead <= 0xEFu) ? 3u
@@ -331,16 +331,18 @@ bool ravine_linux_secret_move_cursor(uint64_t host, int32_t delta_codepoints) {
     SecretSlot *s = find_slot(host);
     if (!s || !s->visible || !s->buf) return false;
     if (delta_codepoints < 0) {
-        int32_t steps = -delta_codepoints;
-        while (steps-- > 0 && s->cursor > 0) {
+        uint32_t steps = 0u - (uint32_t)delta_codepoints;
+        while (steps > 0u && s->cursor > 0) {
+            steps--;
             s->cursor--;
             while (s->cursor > 0 && (s->buf[s->cursor] & 0xC0u) == 0x80u) {
                 s->cursor--;
             }
         }
     } else if (delta_codepoints > 0) {
-        int32_t steps = delta_codepoints;
-        while (steps-- > 0 && s->cursor < s->len) {
+        uint32_t steps = (uint32_t)delta_codepoints;
+        while (steps > 0u && s->cursor < s->len) {
+            steps--;
             s->cursor++;
             while (s->cursor < s->len && (s->buf[s->cursor] & 0xC0u) == 0x80u) {
                 s->cursor++;
