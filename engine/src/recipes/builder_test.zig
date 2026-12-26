@@ -450,7 +450,9 @@ const TestSys = struct {
 
     const vtable: sys.Sys.VTable = .{
         .open = open,
+        .openAt = openAt,
         .openDir = openDir,
+        .openDirAt = openDirAt,
         .close = close,
         .writeAll = writeAll,
         .pwriteAll = pwriteAll,
@@ -458,17 +460,26 @@ const TestSys = struct {
         .preadFull = preadFull,
         .flush = flush,
         .flushDir = flushDir,
+        .flushDirFd = flushDirFd,
         .truncate = truncate,
         .unlink = unlink,
+        .unlinkAt = unlinkAt,
         .rmdir = rmdir,
+        .rmdirAt = rmdirAt,
         .rename = rename,
+        .renameAt = renameAt,
+        .renamePreserveAt = renamePreserveAt,
         .renameOrSwap = renameOrSwap,
+        .renameOrSwapAt = renameOrSwapAt,
         .mkdirPrivate = mkdirPrivate,
         .mkdirExclusive = mkdirExclusive,
+        .mkdirExclusiveAt = mkdirExclusiveAt,
         .stat = stat,
+        .statAt = statAt,
         .fstat = fstat,
         .listDir = listDir,
         .filesAmong = filesAmong,
+        .filesAmongAt = filesAmongAt,
         .lockExclusive = lockExclusive,
         .realpath = realpath,
         .geteuid = geteuid,
@@ -485,9 +496,29 @@ const TestSys = struct {
         self.open_files.put(gpa, fd, name) catch @panic("out of memory in a test");
         return fd;
     }
+    fn openAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8, mode: sys.OpenMode) sys.OpenError!sys.Fd {
+        const self = of(ctx);
+        if (self.struck()) return error.OpenFailed;
+        const fd = try sys.real.openAt(dir, leaf, mode);
+        const name = std.fmt.allocPrint(gpa, "{s}/{s}", .{ self.open_files.get(dir) orelse "?", leaf }) catch @panic("out of memory in a test");
+        self.open_files.put(gpa, fd, name) catch @panic("out of memory in a test");
+        return fd;
+    }
     fn openDir(ctx: *anyopaque, path: [:0]const u8) sys.OpenError!sys.Fd {
-        if (of(ctx).struck()) return error.OpenFailed;
-        return sys.real.openDir(path);
+        const self = of(ctx);
+        if (self.struck()) return error.OpenFailed;
+        const fd = try sys.real.openDir(path);
+        const name = gpa.dupe(u8, path) catch @panic("out of memory in a test");
+        self.open_files.put(gpa, fd, name) catch @panic("out of memory in a test");
+        return fd;
+    }
+    fn openDirAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8) sys.OpenError!sys.Fd {
+        const self = of(ctx);
+        if (self.struck()) return error.OpenFailed;
+        const fd = try sys.real.openDirAt(dir, leaf);
+        const name = std.fmt.allocPrint(gpa, "{s}/{s}", .{ self.open_files.get(dir) orelse "?", leaf }) catch @panic("out of memory in a test");
+        self.open_files.put(gpa, fd, name) catch @panic("out of memory in a test");
+        return fd;
     }
     fn close(ctx: *anyopaque, fd: sys.Fd) void {
         const self = of(ctx);
@@ -520,6 +551,11 @@ const TestSys = struct {
         if (self.struck()) return error.WriteFailed;
         self.note("flushdir {s}", .{path});
     }
+    fn flushDirFd(ctx: *anyopaque, fd: sys.Fd) sys.WriteError!void {
+        const self = of(ctx);
+        if (self.struck()) return error.WriteFailed;
+        self.note("flushdir {s}", .{self.open_files.get(fd) orelse "?"});
+    }
     fn truncate(ctx: *anyopaque, fd: sys.Fd, len: u64) sys.WriteError!void {
         if (of(ctx).struck()) return error.WriteFailed;
         return sys.real.truncate(fd, len);
@@ -528,9 +564,17 @@ const TestSys = struct {
         if (of(ctx).struck()) return error.WriteFailed;
         return sys.real.unlink(path);
     }
+    fn unlinkAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8) sys.WriteError!void {
+        if (of(ctx).struck()) return error.WriteFailed;
+        return sys.real.unlinkAt(dir, leaf);
+    }
     fn rmdir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
         if (of(ctx).struck()) return error.WriteFailed;
         return sys.real.rmdir(path);
+    }
+    fn rmdirAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8) sys.WriteError!void {
+        if (of(ctx).struck()) return error.WriteFailed;
+        return sys.real.rmdirAt(dir, leaf);
     }
     fn rename(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!void {
         const self = of(ctx);
@@ -538,9 +582,25 @@ const TestSys = struct {
         try sys.real.rename(from, to);
         self.note("rename {s} -> {s}", .{ from, to });
     }
+    fn renameAt(ctx: *anyopaque, from_dir: sys.Fd, from: [:0]const u8, to_dir: sys.Fd, to: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        if (self.struck()) return error.WriteFailed;
+        try sys.real.renameAt(from_dir, from, to_dir, to);
+        self.note("rename {s}/{s} -> {s}/{s}", .{ self.open_files.get(from_dir) orelse "?", from, self.open_files.get(to_dir) orelse "?", to });
+    }
+    fn renamePreserveAt(ctx: *anyopaque, from_dir: sys.Fd, from: [:0]const u8, to_dir: sys.Fd, to: [:0]const u8) (sys.WriteError || error{AlreadyExists})!void {
+        const self = of(ctx);
+        if (self.struck()) return error.WriteFailed;
+        try sys.real.renamePreserveAt(from_dir, from, to_dir, to);
+        self.note("rename {s}/{s} -> {s}/{s}", .{ self.open_files.get(from_dir) orelse "?", from, self.open_files.get(to_dir) orelse "?", to });
+    }
     fn renameOrSwap(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!sys.Placed {
         if (of(ctx).struck()) return error.WriteFailed;
         return sys.real.renameOrSwap(from, to);
+    }
+    fn renameOrSwapAt(ctx: *anyopaque, dir: sys.Fd, from: [:0]const u8, to: [:0]const u8) sys.WriteError!sys.Placed {
+        if (of(ctx).struck()) return error.WriteFailed;
+        return sys.real.renameOrSwapAt(dir, from, to);
     }
     fn mkdirPrivate(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
         if (of(ctx).struck()) return error.WriteFailed;
@@ -550,9 +610,17 @@ const TestSys = struct {
         if (of(ctx).struck()) return error.WriteFailed;
         return sys.real.mkdirExclusive(path);
     }
+    fn mkdirExclusiveAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8) sys.WriteError!void {
+        if (of(ctx).struck()) return error.WriteFailed;
+        return sys.real.mkdirExclusiveAt(dir, leaf);
+    }
     fn stat(ctx: *anyopaque, path: [:0]const u8) sys.OpenError!sys.Info {
         if (of(ctx).struck()) return error.OpenFailed;
         return sys.real.stat(path);
+    }
+    fn statAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8) sys.OpenError!sys.Info {
+        if (of(ctx).struck()) return error.OpenFailed;
+        return sys.real.statAt(dir, leaf);
     }
     fn fstat(ctx: *anyopaque, fd: sys.Fd) sys.ReadError!sys.Info {
         if (of(ctx).struck()) return error.ReadFailed;
@@ -565,6 +633,10 @@ const TestSys = struct {
     fn filesAmong(ctx: *anyopaque, path: [:0]const u8, names: []const []const u8) sys.OpenError!?u32 {
         if (of(ctx).struck()) return error.OpenFailed;
         return sys.real.filesAmong(path, names);
+    }
+    fn filesAmongAt(ctx: *anyopaque, dir: sys.Fd, leaf: [:0]const u8, names: []const []const u8) sys.OpenError!?u32 {
+        if (of(ctx).struck()) return error.OpenFailed;
+        return sys.real.filesAmongAt(dir, leaf, names);
     }
     fn lockExclusive(ctx: *anyopaque, fd: sys.Fd) sys.LockError!void {
         if (of(ctx).struck()) return error.LockFailed;
@@ -1726,5 +1798,105 @@ test "a kept disk is still there after a restart gave the volume another device 
         var other_buf: [store.base_id_max]u8 = undefined;
         const id = try std.fmt.bufPrint(&other_buf, "{x}:{x}:{x}", .{ other[0], other[1], info.mtime_ns + other[2] - 1 });
         try testing.expect(!try store.published(&sys.real, gpa, h.dataDir(), &first.key, id, small_disk));
+    }
+}
+
+test "HIGH-2: builder.stamp does not overwrite disk.raw created mid-stamp or follow swapped parent symlink" {
+    const c = std.c;
+    var h = try Harness.init();
+    defer h.deinit();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
+    var build: builder.Report = .{};
+    var init_cfg = h.config(&sys.real, &fake);
+    const built = try builder.ensureBuilt(gpa, &init_cfg, plan, &fixtures.packages_only_resolved, &build);
+
+    // 1. Mid-stamp race: disk.raw appears while copy/grow is in flight -> must return AlreadyThere and preserve it.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try h.computer(&dir_buf, "race-disk");
+        const RaceHook = struct {
+            vtable: sys.Sys.VTable,
+            dir: [:0]const u8,
+            fired: bool = false,
+
+            fn truncate(ctx: *anyopaque, fd: sys.Fd, len: u64) sys.WriteError!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (!self.fired) {
+                    self.fired = true;
+                    sys.writeFileAtomic(self.dir, "disk.raw", "preserve-existing-disk") catch return error.WriteFailed;
+                }
+                return sys.real.truncate(fd, len);
+            }
+        };
+        var hook: RaceHook = .{ .vtable = sys.real.vtable.*, .dir = dir };
+        hook.vtable.truncate = RaceHook.truncate;
+        const s: sys.Sys = .{ .ctx = &hook, .vtable = &hook.vtable };
+        const cfg = h.config(&s, &fake);
+        try testing.expectError(error.AlreadyThere, builder.stamp(gpa, &cfg, &built.key, dir, .{ .disk_mib = 3, .machine = askedOf(plan).machine }));
+        try testing.expect(hook.fired);
+        var p_buf: sys.PathBuf = undefined;
+        const kept = try fixtures.readFile(try sys.pathZ(&p_buf, "{s}/disk.raw", .{dir}));
+        defer gpa.free(kept);
+        try testing.expectEqualStrings("preserve-existing-disk", kept);
+    }
+
+    // 2. Mid-stamp parent symlink swap: parent renamed away and replaced with symlink to victim dir.
+    {
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        var raw_buf: sys.PathBuf = undefined;
+        const raw = try sys.pathZ(&raw_buf, "/tmp/ravine-stamp-swap-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        try sys.mkdirExclusive(raw);
+        defer sys.removeTreeQuiet(gpa, raw, 6);
+        var real_buf: [sys.path_max]u8 = undefined;
+        const base = try sys.realpath(raw, &real_buf);
+        var parent_buf: sys.PathBuf = undefined;
+        const parent = try sys.pathZ(&parent_buf, "{s}/parent", .{base});
+        var moved_buf: sys.PathBuf = undefined;
+        const moved = try sys.pathZ(&moved_buf, "{s}/moved", .{base});
+        var victim_buf: sys.PathBuf = undefined;
+        const victim = try sys.pathZ(&victim_buf, "{s}/victim", .{base});
+        try sys.mkdirExclusive(parent);
+        try sys.mkdirExclusive(victim);
+        var target_buf: sys.PathBuf = undefined;
+        const target = try sys.pathZ(&target_buf, "{s}/c1", .{parent});
+        try sys.mkdirExclusive(target);
+        var vc_buf: sys.PathBuf = undefined;
+        const victim_c1 = try sys.pathZ(&vc_buf, "{s}/c1", .{victim});
+        try sys.mkdirExclusive(victim_c1);
+
+        const SwapHook = struct {
+            vtable: sys.Sys.VTable,
+            parent: [:0]const u8,
+            moved: [:0]const u8,
+            victim: [:0]const u8,
+            fired: bool = false,
+
+            fn truncate(ctx: *anyopaque, fd: sys.Fd, len: u64) sys.WriteError!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (!self.fired) {
+                    self.fired = true;
+                    _ = c.rename(self.parent.ptr, self.moved.ptr);
+                    _ = c.symlink(self.victim.ptr, self.parent.ptr);
+                }
+                return sys.real.truncate(fd, len);
+            }
+        };
+        var hook: SwapHook = .{ .vtable = sys.real.vtable.*, .parent = parent, .moved = moved, .victim = victim };
+        hook.vtable.truncate = SwapHook.truncate;
+        const s: sys.Sys = .{ .ctx = &hook, .vtable = &hook.vtable };
+        const cfg = h.config(&s, &fake);
+        _ = try builder.stamp(gpa, &cfg, &built.key, target, .{ .disk_mib = 3, .machine = askedOf(plan).machine });
+        try testing.expect(hook.fired);
+
+        var p_buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{victim_c1})));
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/machine.json", .{victim_c1})));
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/fork.token", .{victim_c1})));
+        _ = try sys.stat(try sys.pathZ(&p_buf, "{s}/c1/disk.raw", .{moved}));
     }
 }

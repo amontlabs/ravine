@@ -1384,11 +1384,33 @@ pub const SimSys = struct {
         return f;
     }
 
+    fn dirNode(self: *SimSys, fd: Fd) ?u32 {
+        const f = self.file(fd) orelse return null;
+        if (self.nodes.items[f.node].kind != .directory) return null;
+        return f.node;
+    }
+
+    fn validLeaf(name: []const u8) bool {
+        return name.len > 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and std.mem.indexOfScalar(u8, name, '/') == null;
+    }
+
     fn doOpen(self: *SimSys, path: []const u8, mode: sys.OpenMode, dir_only: bool) sys.OpenError!Fd {
+        if (dir_only and std.mem.eql(u8, path, "/")) {
+            if (!self.allows(root_node, false)) return error.AccessDenied;
+            const fd = self.next_fd;
+            self.next_fd += 1;
+            self.fds.put(self.gpa, fd, .{ .node = root_node, .read = true, .write = false, .append = false }) catch oom();
+            return fd;
+        }
         const parent = self.parentOf(path) catch |err| switch (err) {
             error.NotFound => return error.NotFound,
             error.NotDir => return error.OpenFailed,
         };
+        return self.doOpenIn(parent.dir, parent.name, mode, dir_only);
+    }
+
+    fn doOpenIn(self: *SimSys, dir: u32, name: []const u8, mode: sys.OpenMode, dir_only: bool) sys.OpenError!Fd {
+        if (!validLeaf(name)) return error.OpenFailed;
         const access: struct { read: bool, write: bool, create: bool, exclusive: bool, trunc: bool, append: bool } = switch (mode) {
             .read => .{ .read = true, .write = false, .create = false, .exclusive = false, .trunc = false, .append = false },
             .write_create => .{ .read = false, .write = true, .create = true, .exclusive = false, .trunc = true, .append = false },
@@ -1398,7 +1420,7 @@ pub const SimSys = struct {
             .create_exclusive => .{ .read = true, .write = true, .create = true, .exclusive = true, .trunc = false, .append = false },
             .append_create => .{ .read = true, .write = true, .create = true, .exclusive = false, .trunc = false, .append = true },
         };
-        const found = self.nodes.items[parent.dir].entries.get(parent.name);
+        const found = self.nodes.items[dir].entries.get(name);
         const n = if (found) |n| blk: {
             if (access.exclusive) return error.AlreadyExists;
             const node = &self.nodes.items[n];
@@ -1417,9 +1439,9 @@ pub const SimSys = struct {
             break :blk n;
         } else blk: {
             if (!access.create or dir_only) return error.NotFound;
-            if (!self.allows(parent.dir, true)) return error.AccessDenied;
+            if (!self.allows(dir, true)) return error.AccessDenied;
             const n = self.newNode(.file, 0o600);
-            self.changeEntries(.{ .dir = parent.dir, .name = parent.name, .node = n }, null);
+            self.changeEntries(.{ .dir = dir, .name = name, .node = n }, null);
             break :blk n;
         };
         const fd = self.next_fd;
@@ -1499,14 +1521,21 @@ pub const SimSys = struct {
         const parent = self.parentOf(path) catch |err| switch (err) {
             error.NotFound, error.NotDir => return error.WriteFailed,
         };
-        if (self.nodes.items[parent.dir].entries.get(parent.name) != null) {
+        return self.doMkdirIn(parent.dir, parent.name, exclusive);
+    }
+
+    fn doMkdirIn(self: *SimSys, dir: u32, name: []const u8, exclusive: bool) sys.WriteError!void {
+        if (!validLeaf(name)) return error.WriteFailed;
+        if (self.nodes.items[dir].entries.get(name) != null) {
             if (exclusive) return error.WriteFailed;
             return;
         }
-        if (!self.allows(parent.dir, true)) return error.WriteFailed;
+        if (!self.allows(dir, true)) return error.WriteFailed;
         const n = self.newNode(.directory, 0o700);
-        self.changeEntries(.{ .dir = parent.dir, .name = parent.name, .node = n }, null);
+        self.changeEntries(.{ .dir = dir, .name = name, .node = n }, null);
     }
+
+    const RenameMode = enum { replace, preserve, swap };
 
     fn doRename(self: *SimSys, from: []const u8, to: []const u8, swap: bool) sys.WriteError!sys.Placed {
         const src = self.parentOf(from) catch |err| switch (err) {
@@ -1515,28 +1544,36 @@ pub const SimSys = struct {
         const dst = self.parentOf(to) catch |err| switch (err) {
             error.NotFound, error.NotDir => return error.WriteFailed,
         };
-        const moved = self.nodes.items[src.dir].entries.get(src.name) orelse return error.WriteFailed;
-        const over = self.nodes.items[dst.dir].entries.get(dst.name);
+        return self.doRenameIn(src.dir, src.name, dst.dir, dst.name, if (swap) .swap else .replace) catch |err| switch (err) {
+            error.WriteFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+    }
+
+    fn doRenameIn(self: *SimSys, src_dir: u32, src_name: []const u8, dst_dir: u32, dst_name: []const u8, how: RenameMode) (sys.WriteError || error{AlreadyExists})!sys.Placed {
+        if (!validLeaf(src_name) or !validLeaf(dst_name)) return error.WriteFailed;
+        const moved = self.nodes.items[src_dir].entries.get(src_name) orelse return error.WriteFailed;
+        const over = self.nodes.items[dst_dir].entries.get(dst_name);
         if (over) |o| {
+            if (how == .preserve) return error.AlreadyExists;
             if (o == moved) return .renamed;
             const a = self.nodes.items[moved].kind;
             const b = self.nodes.items[o].kind;
-            if (!swap) {
+            if (how == .replace) {
                 if (a != b) return error.WriteFailed;
                 if (b == .directory and self.nodes.items[o].entries.count() != 0) return error.WriteFailed;
             }
         }
-        if (swap) if (over) |o| {
+        if (how == .swap) if (over) |o| {
             self.changeEntries(
-                .{ .dir = dst.dir, .name = dst.name, .node = moved },
-                .{ .dir = src.dir, .name = src.name, .node = o },
+                .{ .dir = dst_dir, .name = dst_name, .node = moved },
+                .{ .dir = src_dir, .name = src_name, .node = o },
             );
             return .swapped;
         };
         // The new name first, then the old one gone: one step, as the disk sees it.
         self.changeEntries(
-            .{ .dir = dst.dir, .name = dst.name, .node = moved },
-            .{ .dir = src.dir, .name = src.name, .node = null },
+            .{ .dir = dst_dir, .name = dst_name, .node = moved },
+            .{ .dir = src_dir, .name = src_name, .node = null },
         );
         return .renamed;
     }
@@ -1581,7 +1618,9 @@ pub const SimSys = struct {
 
     const vtable: sys.Sys.VTable = .{
         .open = open,
+        .openAt = openAt,
         .openDir = openDir,
+        .openDirAt = openDirAt,
         .close = close,
         .writeAll = writeAll,
         .pwriteAll = pwriteAll,
@@ -1589,17 +1628,26 @@ pub const SimSys = struct {
         .preadFull = preadFull,
         .flush = flush,
         .flushDir = flushDir,
+        .flushDirFd = flushDirFd,
         .truncate = truncate,
         .unlink = unlink,
+        .unlinkAt = unlinkAt,
         .rmdir = rmdir,
+        .rmdirAt = rmdirAt,
         .rename = rename,
+        .renameAt = renameAt,
+        .renamePreserveAt = renamePreserveAt,
         .renameOrSwap = renameOrSwap,
+        .renameOrSwapAt = renameOrSwapAt,
         .mkdirPrivate = mkdirPrivate,
         .mkdirExclusive = mkdirExclusive,
+        .mkdirExclusiveAt = mkdirExclusiveAt,
         .stat = stat,
+        .statAt = statAt,
         .fstat = fstat,
         .listDir = listDir,
         .filesAmong = filesAmong,
+        .filesAmongAt = filesAmongAt,
         .lockExclusive = lockExclusive,
         .realpath = realpath,
         .geteuid = geteuid,
@@ -1624,6 +1672,15 @@ pub const SimSys = struct {
         return self.handedOut(plan, result);
     }
 
+    fn openAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8, mode: sys.OpenMode) sys.OpenError!Fd {
+        const self = of(ctx);
+        const plan = self.enterCall(.open, mode == .read);
+        if (plan == .refuse) return error.OpenFailed;
+        const d = self.dirNode(dir) orelse return error.OpenFailed;
+        const result = self.doOpenIn(d, name, mode, false);
+        return self.handedOut(plan, result);
+    }
+
     /// A descriptor made by a call after which the machine stopped never reached the process.
     fn handedOut(self: *SimSys, plan: Plan, result: sys.OpenError!Fd) sys.OpenError!Fd {
         if (!self.after(plan)) return result;
@@ -1640,6 +1697,15 @@ pub const SimSys = struct {
         const plan = self.enter(.open_dir);
         if (plan == .refuse) return error.OpenFailed;
         const result = self.doOpen(path, .read, true);
+        return self.handedOut(plan, result);
+    }
+
+    fn openDirAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8) sys.OpenError!Fd {
+        const self = of(ctx);
+        const plan = self.enter(.open_dir);
+        if (plan == .refuse) return error.OpenFailed;
+        const d = self.dirNode(dir) orelse return error.OpenFailed;
+        const result = self.doOpenIn(d, name, .read, true);
         return self.handedOut(plan, result);
     }
 
@@ -1755,6 +1821,25 @@ pub const SimSys = struct {
         if (self.after(plan)) return error.WriteFailed;
     }
 
+    fn flushDirFd(ctx: *anyopaque, fd: Fd) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.flush_dir);
+        if (plan == .refuse or plan == .partial) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const dir = self.dirNode(fd) orelse return error.WriteFailed;
+        if (plan == .drop) {
+            self.settleHanded(.lost);
+            self.settleEntries(dir, null, .lost);
+            return error.WriteFailed;
+        }
+        self.settleHanded(.whole);
+        self.settleEntries(dir, null, .whole);
+        if (self.after(plan)) return error.WriteFailed;
+    }
+
     fn truncate(ctx: *anyopaque, fd: Fd, len: u64) sys.WriteError!void {
         const self = of(ctx);
         const plan = self.enter(.truncate);
@@ -1793,6 +1878,25 @@ pub const SimSys = struct {
         return result;
     }
 
+    fn unlinkAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.unlink);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const result: sys.WriteError!void = blk: {
+            const d = self.dirNode(dir) orelse break :blk error.WriteFailed;
+            if (!validLeaf(name)) break :blk error.WriteFailed;
+            const n = self.nodes.items[d].entries.get(name) orelse break :blk {};
+            if (self.nodes.items[n].kind == .directory) break :blk error.WriteFailed;
+            self.changeEntries(.{ .dir = d, .name = name, .node = null }, null);
+        };
+        if (self.after(plan)) return error.WriteFailed;
+        return result;
+    }
+
     fn rmdir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
         const self = of(ctx);
         const plan = self.enter(.rmdir);
@@ -1815,6 +1919,26 @@ pub const SimSys = struct {
         return result;
     }
 
+    fn rmdirAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.rmdir);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const result: sys.WriteError!void = blk: {
+            const d = self.dirNode(dir) orelse break :blk error.WriteFailed;
+            if (!validLeaf(name)) break :blk error.WriteFailed;
+            const n = self.nodes.items[d].entries.get(name) orelse break :blk {};
+            const node = &self.nodes.items[n];
+            if (node.kind != .directory or node.entries.count() != 0) break :blk error.WriteFailed;
+            self.changeEntries(.{ .dir = d, .name = name, .node = null }, null);
+        };
+        if (self.after(plan)) return error.WriteFailed;
+        return result;
+    }
+
     fn rename(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!void {
         const self = of(ctx);
         const plan = self.enter(.rename);
@@ -1824,6 +1948,38 @@ pub const SimSys = struct {
             return error.WriteFailed;
         }
         const result = self.doRename(from, to, false);
+        if (self.after(plan)) return error.WriteFailed;
+        _ = try result;
+    }
+
+    fn renameAt(ctx: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.rename);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const sd = self.dirNode(from_dir) orelse return error.WriteFailed;
+        const dd = self.dirNode(to_dir) orelse return error.WriteFailed;
+        const result = self.doRenameIn(sd, from, dd, to, .replace);
+        if (self.after(plan)) return error.WriteFailed;
+        _ = result catch |err| switch (err) {
+            error.WriteFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+    }
+
+    fn renamePreserveAt(ctx: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) (sys.WriteError || error{AlreadyExists})!void {
+        const self = of(ctx);
+        const plan = self.enter(.rename);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const sd = self.dirNode(from_dir) orelse return error.WriteFailed;
+        const dd = self.dirNode(to_dir) orelse return error.WriteFailed;
+        const result = self.doRenameIn(sd, from, dd, to, .preserve);
         if (self.after(plan)) return error.WriteFailed;
         _ = try result;
     }
@@ -1839,6 +1995,22 @@ pub const SimSys = struct {
         const result = self.doRename(from, to, true);
         if (self.after(plan)) return error.WriteFailed;
         return result;
+    }
+
+    fn renameOrSwapAt(ctx: *anyopaque, dir: Fd, from: [:0]const u8, to: [:0]const u8) sys.WriteError!sys.Placed {
+        const self = of(ctx);
+        const plan = self.enter(.rename_or_swap);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const d = self.dirNode(dir) orelse return error.WriteFailed;
+        const result = self.doRenameIn(d, from, d, to, .swap);
+        if (self.after(plan)) return error.WriteFailed;
+        return result catch |err| switch (err) {
+            error.WriteFailed, error.AlreadyExists => return error.WriteFailed,
+        };
     }
 
     fn mkdirPrivate(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
@@ -1867,11 +2039,39 @@ pub const SimSys = struct {
         return result;
     }
 
+    fn mkdirExclusiveAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8) sys.WriteError!void {
+        const self = of(ctx);
+        const plan = self.enter(.mkdir);
+        if (plan == .refuse) return error.WriteFailed;
+        if (plan == .torn) {
+            _ = self.after(plan);
+            return error.WriteFailed;
+        }
+        const d = self.dirNode(dir) orelse return error.WriteFailed;
+        const result = self.doMkdirIn(d, name, true);
+        if (self.after(plan)) return error.WriteFailed;
+        return result;
+    }
+
     fn stat(ctx: *anyopaque, path: [:0]const u8) sys.OpenError!sys.Info {
         const self = of(ctx);
         const plan = self.enter(.stat);
         if (plan == .refuse) return error.OpenFailed;
         const result: sys.OpenError!sys.Info = if (self.resolve(path)) |n| self.info(n) else error.NotFound;
+        if (self.after(plan)) return error.OpenFailed;
+        return result;
+    }
+
+    fn statAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8) sys.OpenError!sys.Info {
+        const self = of(ctx);
+        const plan = self.enter(.stat);
+        if (plan == .refuse) return error.OpenFailed;
+        const result: sys.OpenError!sys.Info = blk: {
+            const d = self.dirNode(dir) orelse break :blk error.OpenFailed;
+            if (!validLeaf(name)) break :blk error.OpenFailed;
+            const n = self.nodes.items[d].entries.get(name) orelse break :blk error.NotFound;
+            break :blk self.info(n);
+        };
         if (self.after(plan)) return error.OpenFailed;
         return result;
     }
@@ -1914,6 +2114,22 @@ pub const SimSys = struct {
         if (plan == .refuse) return error.OpenFailed;
         if (self.after(plan)) return error.OpenFailed;
         const n = self.resolve(path) orelse return error.NotFound;
+        return self.filesAmongNode(n, names);
+    }
+
+    fn filesAmongAt(ctx: *anyopaque, dir: Fd, name: [:0]const u8, names: []const []const u8) sys.OpenError!?u32 {
+        std.debug.assert(names.len <= 32);
+        const self = of(ctx);
+        const plan = self.enter(.files_among);
+        if (plan == .refuse) return error.OpenFailed;
+        if (self.after(plan)) return error.OpenFailed;
+        const d = self.dirNode(dir) orelse return error.OpenFailed;
+        if (!validLeaf(name)) return error.OpenFailed;
+        const n = self.nodes.items[d].entries.get(name) orelse return error.NotFound;
+        return self.filesAmongNode(n, names);
+    }
+
+    fn filesAmongNode(self: *const SimSys, n: u32, names: []const []const u8) sys.OpenError!?u32 {
         const node = &self.nodes.items[n];
         if (node.kind != .directory) return error.AccessDenied;
         if (!self.allows(n, false)) return error.AccessDenied;

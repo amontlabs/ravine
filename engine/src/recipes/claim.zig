@@ -175,7 +175,9 @@ pub const Claim = struct {
             // What is left is removed by the next maker of this name, at its turn.
             error.IoFailed, error.OutOfMemory => {},
         };
-        claim.stamped = try builder.stamp(gpa, cfg, key, dir, asked_for);
+        const dir_fd = s.openDir(dir) catch return error.IoFailed;
+        defer s.close(dir_fd);
+        claim.stamped = try builder.stampAt(gpa, cfg, key, dir_fd, asked_for);
 
         // `held` is locked before it has its name: nobody finds it there and free.
         var new_buf: [64]u8 = undefined;

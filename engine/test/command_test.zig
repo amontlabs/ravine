@@ -6069,10 +6069,19 @@ test "ravine recipe build finds the published disk and stamp gives each copy its
     try list.expectCode(0);
     try expectHolds(list.out, "  yes\n");
 
+    var out_dir = try support.TmpDir.make("cmd-recipe-stamp-out");
+    defer out_dir.remove();
     var first_buf: sys.PathBuf = undefined;
     var second_buf: sys.PathBuf = undefined;
-    const first = try tmp.sub(&first_buf, "first");
-    const second = try tmp.sub(&second_buf, "second");
+    const first = try out_dir.sub(&first_buf, "first");
+    const second = try out_dir.sub(&second_buf, "second");
+    // Stamping inside the data directory is refused.
+    var eng_buf: sys.PathBuf = undefined;
+    const inside_data = try tmp.sub(&eng_buf, "engine");
+    const refused_data = try runProgram(&.{ "recipe", "stamp", "tools", inside_data, "--disk-mib", "1", "--data", tmp.path() }, null);
+    defer refused_data.deinit();
+    try testing.expect(refused_data.code != 0);
+
     for ([_][:0]const u8{ first, second }) |dir| {
         const stamped = try runProgram(&.{ "recipe", "stamp", "tools", dir, "--disk-mib", "1", "--data", tmp.path() }, null);
         defer stamped.deinit();

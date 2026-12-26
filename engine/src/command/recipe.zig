@@ -1352,16 +1352,105 @@ fn runtimeAsset(gpa: std.mem.Allocator, data: []const u8, bin: []const u8, bundl
     return std.fmt.allocPrint(gpa, "{s}/base/{s}", .{ data, name });
 }
 
+const PinnedStampDir = union(enum) {
+    ok: sys.Fd,
+    failed: Failure,
+};
+
+/// Validates `dir` and returns a pinned `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor for it,
+/// refusing symlinks in any ancestor or leaf component and refusing `<ravine-data>` or any path
+/// inside `<ravine-data>` by `(dev, ino)` on every opened descriptor.
+fn pinStampDir(data_dir: []const u8, dir: []const u8) PinnedStampDir {
+    if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, 0) != null) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_z_buf: sys.PathBuf = undefined;
+    const data_z = sys.pathZ(&data_z_buf, "{s}", .{data_dir}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_real_buf: [sys.path_max]u8 = undefined;
+    const data_real = sys.realpath(data_z, &data_real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_real_z_buf: sys.PathBuf = undefined;
+    const data_real_z = sys.pathZ(&data_real_z_buf, "{s}", .{data_real}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const data_info = sys.stat(data_real_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+
+    var abs_buf: sys.PathBuf = undefined;
+    const raw_abs: []const u8 = if (dir[0] == '/')
+        dir
+    else blk: {
+        var rel = dir;
+        while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+        var cwd_buf: [sys.path_max]u8 = undefined;
+        const cwd = sys.realpath(".", &cwd_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        const joined = sys.pathZ(&abs_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rel }) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        break :blk joined;
+    };
+    const trimmed = std.mem.trimEnd(u8, raw_abs, "/");
+    if (trimmed.len < 2 or trimmed[0] != '/') return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var parts = std.mem.splitScalar(u8, trimmed[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    }
+    const last_slash = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var leaf_buf: sys.PathBuf = undefined;
+    const leaf_z = sys.pathZ(&leaf_buf, "{s}", .{trimmed[last_slash + 1 ..]}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+
+    var cur_fd = sys.openDir("/") catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    defer sys.close(cur_fd);
+    const root_info = sys.fstat(cur_fd) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    if (root_info.sameFile(data_info)) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+
+    if (last_slash > 0) {
+        var anc = std.mem.splitScalar(u8, trimmed[1..last_slash], '/');
+        while (anc.next()) |part| {
+            var part_buf: sys.PathBuf = undefined;
+            const part_z = sys.pathZ(&part_buf, "{s}", .{part}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            const next_fd = sys.openDirAt(cur_fd, part_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            sys.close(cur_fd);
+            cur_fd = next_fd;
+            const info = sys.fstat(cur_fd) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            if (info.sameFile(data_info)) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        }
+    }
+
+    const dest_fd = sys.openDirAt(cur_fd, leaf_z) catch |err| switch (err) {
+        error.NotFound => blk: {
+            sys.mkdirExclusiveAt(cur_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            const made = sys.openDirAt(cur_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            sys.flushDirFd(cur_fd) catch {
+                sys.close(made);
+                return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            };
+            break :blk made;
+        },
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .failed = .{ .recipe = .recipe_io_failed } },
+    };
+    const dest_info = sys.fstat(dest_fd) catch {
+        sys.close(dest_fd);
+        return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    };
+    if (dest_info.sameFile(data_info)) {
+        sys.close(dest_fd);
+        return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    }
+    return .{ .ok = dest_fd };
+}
+
 fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: []const u8, disk_mib: ?u64) Error!?Failure {
     var loaded = registry.load(world.gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(world.gpa);
     var key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
     const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
         return .{ .recipe = .recipe_not_built };
-    var dir_buf: sys.PathBuf = undefined;
-    const dest = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return .{ .recipe = .recipe_io_failed };
-    sys.mkdirPrivate(dest) catch return .{ .recipe = .recipe_io_failed };
-    const dest_fd = sys.openDir(dest) catch return .{ .recipe = .recipe_io_failed };
+    var asked: builder.Asked = .of(loaded.recipe);
+    if (disk_mib) |mib| asked.disk_mib = mib;
+    if (asked.disk_mib > preflight.disk_mib_max) {
+        const report = try world.gpa.create(preflight.Report);
+        defer world.gpa.destroy(report);
+        _ = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch);
+        try sayPreflight(world, report, false);
+        return .{ .recipe = .recipe_preflight_refused };
+    }
+    const dest_fd = switch (pinStampDir(registry.data_dir, dir)) {
+        .ok => |fd| fd,
+        .failed => |f| return f,
+    };
     defer sys.close(dest_fd);
     sys.lockExclusive(dest_fd) catch |err| switch (err) {
         error.AlreadyLocked => return .{ .recipe = .recipe_registry_busy },
@@ -1378,18 +1467,9 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
         }.refuse },
         .stopping = world.stop,
     };
-    var asked: builder.Asked = .of(loaded.recipe);
-    if (disk_mib) |mib| asked.disk_mib = mib;
-    if (asked.disk_mib > preflight.disk_mib_max) {
-        const report = try world.gpa.create(preflight.Report);
-        defer world.gpa.destroy(report);
-        _ = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch);
-        try sayPreflight(world, report, false);
-        return .{ .recipe = .recipe_preflight_refused };
-    }
-    const stamped = builder.stamp(world.gpa, &cfg, &key, dest, asked) catch |err| return try buildFailure(err);
+    const stamped = builder.stampAt(world.gpa, &cfg, &key, dest_fd, asked) catch |err| return try buildFailure(err);
     try world.out.writeAll("Stamped ");
-    try io.printable.writeEscaped(world.out, dest);
+    try io.printable.writeEscaped(world.out, dir);
     try world.out.print("/disk.raw ({d} bytes) with a fresh fork.token.\n", .{stamped.disk_bytes});
     return null;
 }
@@ -2125,4 +2205,89 @@ test "a data directory with no room for the socket of a build computer is refuse
         }
         try std.testing.expectEqual(too_long, (try buildHere(&world, data, plan, lock, registered.content_hash, paths, .where)).?);
     }
+}
+
+test "HIGH-2: recipe stamp refuses data dir targets and pre-existing machine.json or fork.token without clobbering" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    var real_data_buf: [sys.path_max]u8 = undefined;
+    const data_real = try sys.realpath(l.dir, &real_data_buf);
+    var data_z_buf: sys.PathBuf = undefined;
+    const data_z = try sys.pathZ(&data_z_buf, "{s}", .{data_real});
+
+    const registry: Registry = .{ .s = &sys.real, .data_dir = data_z };
+    var diag: toml.Diagnostic = .{};
+    const reg = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    const key: store.CacheKey = .{ .arch = native_arch, .content_hash = reg.content_hash };
+    var cache_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&cache_root_buf, "{s}/recipes/cache", .{data_z}));
+    var cache_buf: sys.PathBuf = undefined;
+    const cache = try store.cachePath(&cache_buf, data_z, &key, "");
+    try sys.mkdirPrivate(cache);
+    const disk_bytes = "cached recipe disk";
+    try sys.writeFileAtomic(cache, store.disk_file, disk_bytes);
+    const meta = try store.Meta.init(key, reg.pin, "base-1", disk_bytes.len);
+    try store.writeMeta(&sys.real, cache, &meta);
+
+    var eng_buf: sys.PathBuf = undefined;
+    const eng_dir = try sys.pathZ(&eng_buf, "{s}/engine", .{data_z});
+    try sys.mkdirPrivate(eng_dir);
+    try sys.writeFileAtomic(eng_dir, "seal.key", "secret-seal");
+
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var raw_out_buf: sys.PathBuf = undefined;
+    const raw_out = try sys.pathZ(&raw_out_buf, "/tmp/ravine-stamp-out-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(raw_out);
+    defer sys.removeTreeQuiet(gpa, raw_out, 6);
+    var out_real_buf: [sys.path_max]u8 = undefined;
+    const out_real = try sys.realpath(raw_out, &out_real_buf);
+
+    const world = l.world();
+    // 1. Targeting <ravine-data>/engine or a symlink aliasing <ravine-data> is refused and writes nothing.
+    try std.testing.expect((try stamp(&world, &registry, "demo", eng_dir, 1)) != null);
+    var link_buf: sys.PathBuf = undefined;
+    const link_to_data = try sys.pathZ(&link_buf, "{s}/link-data", .{out_real});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(data_z.ptr, link_to_data.ptr));
+    var link_eng_buf: sys.PathBuf = undefined;
+    const link_eng = try sys.pathZ(&link_eng_buf, "{s}/engine", .{link_to_data});
+    try std.testing.expect((try stamp(&world, &registry, "demo", link_eng, 1)) != null);
+    try std.testing.expect((try stamp(&world, &registry, "demo", data_z, 1)) != null);
+    var p_buf: sys.PathBuf = undefined;
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{eng_dir})));
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/machine.json", .{eng_dir})));
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/fork.token", .{eng_dir})));
+    const seal = try sys.readFileAlloc(gpa, try sys.pathZ(&p_buf, "{s}/seal.key", .{eng_dir}), 64);
+    defer gpa.free(seal);
+    try std.testing.expectEqualStrings("secret-seal", seal);
+
+    // 2. Targeting a dir with existing machine.json refuses without modifying machine.json.
+    var has_m_buf: sys.PathBuf = undefined;
+    const has_m = try sys.pathZ(&has_m_buf, "{s}/has-machine", .{out_real});
+    try sys.mkdirExclusive(has_m);
+    try sys.writeFileAtomic(has_m, "machine.json", "{\"keep\":true}\n");
+    const m_res = try stamp(&world, &registry, "demo", has_m, 1);
+    try std.testing.expect(m_res != null);
+    try std.testing.expectEqual(RecipeFailure.recipe_disk_exists, m_res.?.recipe);
+    const m_after = try sys.readFileAlloc(gpa, try sys.pathZ(&p_buf, "{s}/machine.json", .{has_m}), 64);
+    defer gpa.free(m_after);
+    try std.testing.expectEqualStrings("{\"keep\":true}\n", m_after);
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{has_m})));
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/fork.token", .{has_m})));
+
+    // 3. Targeting a dir with existing fork.token refuses without modifying fork.token.
+    var has_t_buf: sys.PathBuf = undefined;
+    const has_t = try sys.pathZ(&has_t_buf, "{s}/has-token", .{out_real});
+    try sys.mkdirExclusive(has_t);
+    try sys.writeFileAtomic(has_t, "fork.token", "original-token");
+    const t_res = try stamp(&world, &registry, "demo", has_t, 1);
+    try std.testing.expect(t_res != null);
+    try std.testing.expectEqual(RecipeFailure.recipe_disk_exists, t_res.?.recipe);
+    const t_after = try sys.readFileAlloc(gpa, try sys.pathZ(&p_buf, "{s}/fork.token", .{has_t}), 64);
+    defer gpa.free(t_after);
+    try std.testing.expectEqualStrings("original-token", t_after);
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{has_t})));
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/machine.json", .{has_t})));
 }
