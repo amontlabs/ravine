@@ -1514,6 +1514,18 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
     const kVmForCi = snapshot();
     assert.notEqual(kVmForCi.ciChecks, kExtForCi.ciChecks, 'ci-checks-tests must invalidate on vm/image/guest-setup.sh edit');
 
+    // 4. Creating and editing ui-blood/PIN invalidates ci-checks-tests (install-blood.test.mjs reads it) without busting unrelated scopes.
+    mkdirSync(join(repo, 'ui-blood'), { recursive: true });
+    writeFileSync(join(repo, 'ui-blood/PIN'), 'BLOOD_TOOLCHAIN_VERSION=0.0.22\n');
+    const kPin1 = snapshot();
+    assert.notEqual(kPin1.ciChecks, kVmForCi.ciChecks, 'ci-checks-tests must invalidate when ui-blood/PIN is created');
+    writeFileSync(join(repo, 'ui-blood/PIN'), 'BLOOD_TOOLCHAIN_VERSION=0.0.23\n');
+    const kPin2 = snapshot();
+    assert.notEqual(kPin2.ciChecks, kPin1.ciChecks, 'ci-checks-tests must invalidate on ui-blood/PIN edit');
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'links']) {
+      assert.equal(kPin2[s], kPin1[s], `${s} must NOT invalidate on ui-blood/PIN edit`);
+    }
+
     // 4. Editing core tools/ci/common.sh invalidates all check.sh-driven scopes.
     writeFileSync(join(repo, 'tools/ci/common.sh'), '# common v2\n');
     const kCommon2 = snapshot();

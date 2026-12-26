@@ -1,8 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -181,4 +193,175 @@ test('install-blood.sh parses real repository ui-blood/PIN cleanly', () => {
   });
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`Blood ${version.replaceAll('.', '\\.')}`));
+});
+
+test('install-blood.sh canonicalizes relative --cache-dir and RUNNER_TOOL_CACHE for compiler and fork', () => {
+  const caseDir = join(tmp, 'relative-cache');
+  const forkRemote = join(caseDir, 'remote-fork');
+  const { pinnedCommit } = makeFakeForkRepo(forkRemote);
+  const pinPath = join(caseDir, 'PIN');
+  writeFileSync(
+    pinPath,
+    [
+      'BLOOD_TOOLCHAIN_VERSION=0.0.22',
+      'BLOOD_FORK_REPO=amontlabs/blood',
+      'BLOOD_UPSTREAM_TAG=v0.0.22',
+      'BLOOD_FORK_TAG=ravine-v0.0.22-r2',
+      `BLOOD_FORK_COMMIT=${pinnedCommit}`,
+    ].join('\n') + '\n',
+  );
+
+  const absCache = join(caseDir, 'rel-cache');
+  const absCompilerDir = join(absCache, 'blood-0.0.22');
+  const absCompilerBin = makeFakeCompiler(absCompilerDir, 'blood 0.0.22 (#609f4152, store vintage #97d9c993)');
+
+  // 1. Relative `--cache-dir ./rel-cache` prints canonical absolute compiler path.
+  const printedBlood = spawnSync('bash', [SCRIPT, '--verify', '--compiler-only', '--pin', pinPath, '--cache-dir', './rel-cache', '--print-blood'], {
+    cwd: caseDir,
+    encoding: 'utf8',
+    env: cleanEnv(),
+  });
+  assert.equal(printedBlood.status, 0, printedBlood.stderr);
+  assert.equal(printedBlood.stdout.trim(), absCompilerBin);
+  assert.equal(isAbsolute(printedBlood.stdout.trim()), true);
+
+  // 2. Relative `RUNNER_TOOL_CACHE=./rel-cache` writes canonical absolute paths to GITHUB_PATH and GITHUB_ENV.
+  const githubPath = join(caseDir, 'github-path');
+  const githubEnv = join(caseDir, 'github-env');
+  writeFileSync(githubPath, '');
+  writeFileSync(githubEnv, '');
+  const run = spawnSync('bash', [SCRIPT, '--pin', pinPath, '--fork-remote', forkRemote], {
+    cwd: caseDir,
+    encoding: 'utf8',
+    env: cleanEnv({
+      RUNNER_TOOL_CACHE: './rel-cache',
+      GITHUB_PATH: githubPath,
+      GITHUB_ENV: githubEnv,
+    }),
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const absForkDir = join(absCache, `blood-fork-${pinnedCommit}`);
+  assert.equal(readFileSync(githubPath, 'utf8'), `${absCompilerDir}\n`);
+  assert.equal(
+    readFileSync(githubEnv, 'utf8'),
+    `BLOOD=${absCompilerBin}\nBLOOD_FORK_SRC=${absForkDir}\n`,
+  );
+});
+
+test('install-blood.sh atomically locks concurrent fork & archive installs without nesting or displacing valid dirs', async () => {
+  const caseDir = join(tmp, 'atomic-concurrency');
+  const forkRemote = join(caseDir, 'remote-fork');
+  const { pinnedCommit } = makeFakeForkRepo(forkRemote);
+  const pinPath = join(caseDir, 'PIN');
+  writeFileSync(
+    pinPath,
+    [
+      'BLOOD_TOOLCHAIN_VERSION=0.0.22',
+      'BLOOD_FORK_REPO=amontlabs/blood',
+      'BLOOD_UPSTREAM_TAG=v0.0.22',
+      'BLOOD_FORK_TAG=ravine-v0.0.22-r2',
+      `BLOOD_FORK_COMMIT=${pinnedCommit}`,
+    ].join('\n') + '\n',
+  );
+
+  const runAsync = (args, env, cwd = caseDir) =>
+    new Promise((resolvePromise) => {
+      const child = spawn('bash', [SCRIPT, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('close', (status) => resolvePromise({ status, stdout, stderr }));
+    });
+
+  // 1. Concurrent fork fetches against an empty cache: all succeed, zero nesting, zero lock/temp leftovers.
+  const emptyCache = join(caseDir, 'concurrent-empty-cache');
+  const results = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      runAsync(['--fork-only', '--pin', pinPath, '--fork-remote', forkRemote, '--cache-dir', emptyCache, '--print-fork'], cleanEnv()),
+    ),
+  );
+  const expectedForkDir = join(emptyCache, `blood-fork-${pinnedCommit}`);
+  for (const res of results) {
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), expectedForkDir);
+  }
+  const cacheEntries = readdirSync(emptyCache);
+  assert.deepEqual(cacheEntries, [`blood-fork-${pinnedCommit}`], `unexpected cache leftovers: ${cacheEntries.join(', ')}`);
+  const forkEntries = readdirSync(expectedForkDir);
+  assert.equal(
+    forkEntries.some((name) => name.startsWith('.blood-fork-fetch')),
+    false,
+    `nested temp dir found inside target fork dir: ${forkEntries.join(', ')}`,
+  );
+
+  // 2. Pre-existing valid target directory is NEVER rm -rf'd or replaced (inode preserved).
+  const beforeIno = statSync(expectedForkDir).ino;
+  const reuse = spawnSync('bash', [SCRIPT, '--fork-only', '--pin', pinPath, '--fork-remote', forkRemote, '--cache-dir', emptyCache, '--print-fork'], {
+    encoding: 'utf8',
+    env: cleanEnv(),
+  });
+  assert.equal(reuse.status, 0, reuse.stderr);
+  assert.equal(statSync(expectedForkDir).ino, beforeIno, 'valid fork cache dir must not be replaced');
+
+  // 3. Pre-existing corrupt managed fork directory is cleanly replaced without nesting.
+  const corruptCache = join(caseDir, 'corrupt-cache');
+  const corruptTarget = join(corruptCache, `blood-fork-${pinnedCommit}`);
+  mkdirSync(corruptTarget, { recursive: true });
+  writeFileSync(join(corruptTarget, 'junk.txt'), 'corrupt\n');
+  const healed = spawnSync('bash', [SCRIPT, '--fork-only', '--pin', pinPath, '--fork-remote', forkRemote, '--cache-dir', corruptCache, '--print-fork'], {
+    encoding: 'utf8',
+    env: cleanEnv(),
+  });
+  assert.equal(healed.status, 0, healed.stderr);
+  assert.equal(healed.stdout.trim(), corruptTarget);
+  assert.equal(existsSync(join(corruptTarget, 'junk.txt')), false);
+  assert.equal(existsSync(join(corruptTarget, 'pkg/ui/mac/shell_mac.m')), true);
+  assert.deepEqual(readdirSync(corruptCache), [`blood-fork-${pinnedCommit}`]);
+
+  // 4. Concurrent archive compiler installs via fake curl: atomic placement, canonical path, no nesting, valid dir preserved.
+  const stageDir = join(caseDir, 'archive-stage');
+  makeFakeCompiler(join(stageDir, 'blood-0.0.22'), 'blood 0.0.22 (#609f4152, store vintage #97d9c993)');
+  const tarball = join(caseDir, 'blood-0.0.22.tar.gz');
+  execFileSync('tar', ['-czf', tarball, '-C', stageDir, 'blood-0.0.22']);
+  const tarSha = createHash('sha256').update(readFileSync(tarball)).digest('hex');
+
+  const fakeBinDir = join(caseDir, 'fake-bin');
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakeCurl = join(fakeBinDir, 'curl');
+  writeFileSync(
+    fakeCurl,
+    `#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp ${JSON.stringify(tarball)} "$out"
+`,
+  );
+  chmodSync(fakeCurl, 0o755);
+
+  const archiveCacheRel = './archive-cache';
+  const archiveCacheAbs = join(caseDir, 'archive-cache');
+  const archiveEnv = cleanEnv({
+    PATH: `${fakeBinDir}${delimiter}${process.env.PATH}`,
+    BLOOD_ARCHIVE_URL: 'https://blood.example/blood-0.0.22.tar.gz',
+    BLOOD_ARCHIVE_SHA256: tarSha,
+  });
+  const archResults = await Promise.all(
+    Array.from({ length: 3 }, () =>
+      runAsync(['--compiler-only', '--pin', pinPath, '--cache-dir', archiveCacheRel, '--print-blood'], archiveEnv, caseDir),
+    ),
+  );
+  const expectedBloodBin = join(archiveCacheAbs, 'blood-0.0.22/blood');
+  for (const res of archResults) {
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), expectedBloodBin);
+    assert.equal(isAbsolute(res.stdout.trim()), true);
+  }
+  assert.deepEqual(readdirSync(archiveCacheAbs), ['blood-0.0.22']);
+  assert.equal(existsSync(join(archiveCacheAbs, 'blood-0.0.22/blood-0.0.22')), false, 'must never nest blood-0.0.22 inside blood-0.0.22');
 });

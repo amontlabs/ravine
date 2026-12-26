@@ -1701,6 +1701,7 @@ blood_shim_tests_run() {
   fi
   fork_src=$(blood_resolve_fork) || return 1
   zig_present "$zig" || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
   ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
 
   (
@@ -1819,6 +1820,7 @@ blood_tests_run() {
   blood_pin_check || return 1
   blood=$(blood_resolve_compiler) || return 1
   zig_present "$zig" || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
   ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
 
   while IFS= read -r suite; do
@@ -1914,7 +1916,7 @@ blood_app_bundle_run() {
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
 
-    BLOOD="$blood" BLOOD_DB="$work/db" BLOOD_DAEMON=0 ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" || exit 1
+    BLOOD="$blood" BLOOD_DB="$work/db" BLOOD_DAEMON=0 ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --engine || exit 1
     [ -x "$bundle/Contents/MacOS/Ravine" ] || {
       echo "blood-app-bundle: missing executable $bundle/Contents/MacOS/Ravine" >&2
       exit 1
