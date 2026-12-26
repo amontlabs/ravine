@@ -54,8 +54,9 @@ int32_t ravine_mac_open_events(void);
 // Registers every font file of the folder for this process, and answers how many it has.
 uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len);
 
-// Puts rv_raised, rv_recess and rv_ridge in material slots 1, 2 and 3. Call it after the first frame:
-// the first run on a Mac compiles them, for about a quarter of a second.
+// Puts rv_raised, rv_recess and rv_ridge in material slots 1, 2 and 3. Loads precompiled
+// Contents/Resources/ravine_materials.metallib via blood_mac_register_material_metallib when
+// present (zero runtime LLVM shader compiles), and falls back to MSL source otherwise.
 uint32_t ravine_mac_register_materials(uint64_t host);
 
 // Makes the title bar 40 points tall, and keeps the window's frame from one run to the next.
@@ -174,6 +175,13 @@ uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap);
 void *blood_mac_nswindow(uint64_t host);
 uint32_t blood_mac_register_material(
     uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
+uint32_t blood_mac_register_material_metallib(
+    uint64_t host, uint32_t slot, const uint8_t *data, size_t len, const char *frag_name, size_t frag_len);
+
+// Precompiled metallib & MSL fallback registration helpers (also exercised directly by shim_tests.m).
+uint32_t rv_register_materials_metallib(uint64_t host, const uint8_t *data, size_t len);
+uint32_t rv_register_materials_msl(uint64_t host);
+bool rv_materials_used_metallib(void);
 
 // Shared by the files of this folder.
 // Says whether the event is in the queue.

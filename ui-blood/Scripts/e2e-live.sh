@@ -156,7 +156,7 @@ if [[ $skip_app -eq 0 ]]; then
        || "$ui_blood/package.blood" -nt "$app_exe" \
        || "$ui_blood/package.lock" -nt "$app_exe" \
        || "$ui_blood/PIN" -nt "$app_exe" ]] \
-    || [[ -n "$(find "$ui_blood/src" "$ui_blood/mac" "$ui_blood/resources/Fonts" -type f \( -name '*.blood' -o -name '*.m' -o -name '*.h' -o -name '*.woff2' -o -name '*.ttf' -o -name '*.otf' \) ! -name '*_tests.blood' ! -name 'shim_tests.m' -newer "$app_exe" 2>/dev/null | head -n 1)" ]]; then
+    || [[ -n "$(find "$ui_blood/src" "$ui_blood/mac" "$ui_blood/resources/Fonts" -type f \( -name '*.blood' -o -name '*.m' -o -name '*.h' -o -name '*.metal' -o -name '*.woff2' -o -name '*.ttf' -o -name '*.otf' \) ! -name '*_tests.blood' ! -name 'shim_tests.m' -newer "$app_exe" 2>/dev/null | head -n 1)" ]]; then
     need_app=1
   fi
 fi
@@ -236,11 +236,31 @@ grep -q 'entry: "ravine.e2e.main"' "$probe_pkg/package.blood" || die "failed to 
 grep -q 'caps: \[.Fs, .Env, .Process, .Clock, .Stdio\]' "$probe_pkg/package.blood" || die "failed to patch probe package.blood caps"
 
 probe_bin="$work/live_e2e_probe"
+probe_env=()
+if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
+  fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
+  fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
+  if [[ ( -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ) && -f "$BLOOD_FORK_SRC/std/package.blood" ]]; then
+    mkdir -p "$work/std-src"
+    git -C "$BLOOD_FORK_SRC" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
+    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
+    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood_bin" --db "$work/std-db" build --std-store "$work/std-store")
+    probe_env+=("BLOOD_STD_STORE=$work/std-store")
+  fi
+  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]] && git -C "$BLOOD_FORK_SRC" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null; then
+    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+    mkdir -p "$work/pkg-cache/git"
+    git clone --bare --quiet "$BLOOD_FORK_SRC" "$mirror"
+    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
+    (cd -- "$probe_pkg" && BLOOD_PKG_CACHE="$work/pkg-cache" "$blood_bin" pkg fetch --offline >/dev/null)
+    probe_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
+  fi
+fi
 (
   cd -- "$probe_pkg"
-  "$blood_bin" --db "$work/probe-db" check .
-  "$blood_bin" --db "$work/probe-db" lint src/live_e2e_probe.blood
-  "$blood_bin" --db "$work/probe-db" build ravine.e2e.main --release -o "$probe_bin"
+  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" check .
+  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" lint src/live_e2e_probe.blood
+  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" build ravine.e2e.main --release -o "$probe_bin"
 )
 
 start_mock_engine() {
@@ -381,6 +401,7 @@ for attempt in $(seq 1 10); do
         && d.main && d.main.visible === true
         && Array.isArray(d.main.frame) && d.main.frame[2] >= 860 && d.main.frame[3] >= 620
         && d.connected === true
+        && d.materials === "metallib"
         && Number(d.waiting) >= 1
         && Array.isArray(d.computers)
         && d.computers.includes("e2e-alpha")

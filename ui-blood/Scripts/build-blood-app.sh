@@ -127,13 +127,49 @@ done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+
+# Precompile Ravine's 3 Metal fragment materials (`rv_raised`, `rv_recess`, `rv_ridge`) into
+# `ravine_materials.metallib` so startup loads precompiled GPU bytecode with zero runtime LLVM compiles.
+metal_bin="$(xcrun --find metal)" || die "metal compiler not found (xcrun --find metal)"
+metallib_bin="$(xcrun --find metallib)" || die "metallib tool not found (xcrun --find metallib)"
+macos_sdk="$(xcrun --sdk macosx --show-sdk-path)" || die "macOS SDK not found"
+"$metal_bin" -isysroot "$macos_sdk" -std=metal3.2 -mmacosx-version-min=15.0 -fmetal-math-mode=safe \
+  -Wall -Werror -c "$here/mac/materials.metal" -o "$work/ravine_materials.air"
+"$metallib_bin" "$work/ravine_materials.air" -o "$work/ravine_materials.metallib"
+"$metallib_bin" --app-store-validate "$work/ravine_materials.metallib"
+
+# When BLOOD_FORK_SRC points at a local checkout of the pinned Blood fork, seal its std/ into a
+# temporary std-store (unless BLOOD_STD_STORE already names an existing sealed store) so the built
+# app uses the fork's std/rt/buf.blood, and seed an offline package mirror if BLOOD_PKG_CACHE is unset.
+build_env=()
+if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
+  fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$here/PIN")"
+  fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$here/PIN")"
+  if [[ ( -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ) && -f "$BLOOD_FORK_SRC/std/package.blood" ]]; then
+    mkdir -p "$work/std-src"
+    git -C "$BLOOD_FORK_SRC" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
+    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
+    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store")
+    build_env+=("BLOOD_STD_STORE=$work/std-store")
+  fi
+  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]] && git -C "$BLOOD_FORK_SRC" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null; then
+    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+    mkdir -p "$work/pkg-cache/git"
+    git clone --bare --quiet "$BLOOD_FORK_SRC" "$mirror"
+    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
+    (cd "$here" && BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" pkg fetch --offline >/dev/null)
+    build_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
+  fi
+fi
+
 # From the package's folder: Blood looks for its manifest there and above, not where the entry is.
-(cd "$here" && "$blood" --db "${BLOOD_DB:-$work/db}" build ravine.main --release -o "$work/Ravine")
+(cd "$here" && env ${build_env[@]+"${build_env[@]}"} "$blood" --db "${BLOOD_DB:-$work/db}" build ravine.main --release -o "$work/Ravine")
 
 engine_bundle="$bundle/Contents/Helpers/RavineEngine.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources/Fonts" "$engine_bundle/Contents/MacOS"
 copy_fast "$work/Ravine" "$bundle/Contents/MacOS/Ravine"
+copy_fast "$work/ravine_materials.metallib" "$bundle/Contents/Resources/ravine_materials.metallib"
 copy_fast "$zig_out/bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
 copy_fast "$zig_out/bin/ravine-engine" "$engine_bundle/Contents/MacOS/ravine-engine"
 cp "$app/Resources/RavineEngine-Info.plist" "$engine_bundle/Contents/Info.plist"
@@ -200,7 +236,7 @@ linked="$(otool -L "$bundle/Contents/MacOS/Ravine")"
 if grep -E 'libswift|SwiftUI' <<<"$linked" >&2; then die "the app links Swift, and Blood's interface needs none"; fi
 if tail -n +2 <<<"$linked" | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' >&2; then die "the app links a library that is not the Mac's own"; fi
 for file in MacOS/Ravine MacOS/ravine-helper Helpers/ravine Helpers/RavineEngine.app/Contents/MacOS/ravine-engine \
-  Resources/Fonts/OFL.txt Resources/Fonts/ibm-plex-mono-400-italic.woff2 Resources/THIRD_PARTY_NOTICES.txt; do
+  Resources/ravine_materials.metallib Resources/Fonts/OFL.txt Resources/Fonts/ibm-plex-mono-400-italic.woff2 Resources/THIRD_PARTY_NOTICES.txt; do
   [[ -e "$bundle/Contents/$file" ]] || die "$bundle has no Contents/$file"
 done
 

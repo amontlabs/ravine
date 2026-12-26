@@ -4,7 +4,7 @@ Lock {
       name: "abi"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:312b4968254e3d5e8ca731e3d5bc7c20abc4da9557480c115cb0d52ce17968bb"
       path: "pkg/abi"
     }
@@ -12,8 +12,8 @@ Lock {
       name: "ui"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
-      hash: "blake3:3084345e3a0505b18624fe0b885ec204150a7c5c602f9eccb46a9933af42d22e"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
+      hash: "blake3:ef49448a253105775fabd0e7752b761e850dcaaa9e096f22a6ed43c75ff5a4e0"
       path: "pkg/ui"
       deps: ["abi", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
       allow_ffi: true
@@ -23,7 +23,7 @@ Lock {
       name: "ui.app"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:9d84ffa212684ede0d5ec9f1506b589ce57fdd0c7e0ef3533baeff161bb2c1c1"
       path: "pkg/ui/app"
       deps: ["ui", "ui.tokens"]
@@ -33,7 +33,7 @@ Lock {
       name: "ui.authority"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:becf2daec2b004e53ab3c192eceb6ccd186e99515ea31cfb2519bf11d78dea8c"
       path: "pkg/ui/authority"
     }
@@ -41,7 +41,7 @@ Lock {
       name: "ui.desktop"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:2e40b7a18d05f0eaf05881089c48c27fbe8acf0a0873dac5a87cbd9e904417fc"
       path: "pkg/ui/desktop"
       allow_ffi: true
@@ -50,7 +50,7 @@ Lock {
       name: "ui.doc"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:0dbb4f3193e540d100b5ef969e1eb0adecd66db6d2004607a497e573d5a4e837"
       path: "pkg/ui/doc"
     }
@@ -58,7 +58,7 @@ Lock {
       name: "ui.handoff"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:587d1706c34fe18da6a54e8c5f68017e59aaa67fbb9d8fd216711550058095f8"
       path: "pkg/ui/handoff"
     }
@@ -66,7 +66,7 @@ Lock {
       name: "ui.render_plan"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:4b6e58bd06858e69097c89c2047d7648c92327e117e91db5b689b6c8e53baf9d"
       path: "pkg/ui/render_plan"
     }
@@ -74,7 +74,7 @@ Lock {
       name: "ui.tokens"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:723173bbf1b93c0a4665cfe7a8caa41bebd74c4e9836442203e5ff59861bde12"
       path: "pkg/ui/tokens"
     }
@@ -82,7 +82,7 @@ Lock {
       name: "verify"
       url: "https://github.com/amontlabs/blood.git"
       version: "0.1.0"
-      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      commit: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c"
       hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
       path: "pkg/verify"
       test_only: true

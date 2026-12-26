@@ -236,8 +236,15 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
     "  return quad_over((k + c * max(s.cov - k.a, 0.0f)) * s.clip);\n" \
     "}\n"
 
-static const char MAT_RAISED[] =
+static const char MAT_ALL[] =
     RV_MAT_COMMON RV_MAT_SLAB
+    "static float3 rv_lin_to_srgb(float3 c) {\n"
+    "  c = clamp(c, 0.0f, 1.0f);\n"
+    "  return select(1.055f * pow(c, 1 / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
+    "}\n"
+    "static float3 rv_srgb_to_lin(float3 c) {\n"
+    "  return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
+    "}\n"
     "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
@@ -246,10 +253,7 @@ static const char MAT_RAISED[] =
     "  float lip = cover(-sdf_rrect(s.p - float2(0, 1), s.h, s.r, false), s.aa) * float(q.border.x);\n"
     "  float4 c = float4(q.fill);\n"
     "  return ringed(s, float4(c.rgb * (1 - lip) + lip * c.a, c.a), float4(q.second_ink));\n"
-    "}\n";
-
-static const char MAT_RECESS[] =
-    RV_MAT_COMMON RV_MAT_SLAB
+    "}\n"
     "fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
@@ -258,16 +262,6 @@ static const char MAT_RECESS[] =
     "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, s.r <= 0.01f)) * float(q.border.x);\n"
     "  float4 c = float4(q.fill);\n"
     "  return ringed(s, float4(c.rgb * (1 - dim), c.a), float4(q.second_ink));\n"
-    "}\n";
-
-static const char MAT_RIDGE[] =
-    RV_MAT_COMMON
-    "static float3 rv_lin_to_srgb(float3 c) {\n"
-    "  c = clamp(c, 0.0f, 1.0f);\n"
-    "  return select(1.055f * pow(c, 1 / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
-    "}\n"
-    "static float3 rv_srgb_to_lin(float3 c) {\n"
-    "  return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
     "}\n"
     "fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                           constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
@@ -292,17 +286,58 @@ static const char MAT_RIDGE[] =
     "  return quad_over(float4(rv_srgb_to_lin(mix(bg, fg, a)) * (fade * clip), fade * clip));\n"
     "}\n";
 
+static const char *const RV_MAT_NAMES[3] = { "rv_raised", "rv_recess", "rv_ridge" };
+static bool g_materials_used_metallib;
+
+bool rv_materials_used_metallib(void) { return g_materials_used_metallib; }
+
+uint32_t rv_register_materials_metallib(uint64_t host, const uint8_t *data, size_t len) {
+    @autoreleasepool {
+        if (!host || !data || len == 0) return 0;
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!blood_mac_register_material_metallib(host, i + 1, data, len, RV_MAT_NAMES[i], strlen(RV_MAT_NAMES[i]))) {
+                return 0;
+            }
+        }
+        g_materials_used_metallib = true;
+        return 1;
+    }
+}
+
+uint32_t rv_register_materials_msl(uint64_t host) {
+    @autoreleasepool {
+        if (!host) return 0;
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!blood_mac_register_material(host, i + 1, MAT_ALL, sizeof(MAT_ALL) - 1, RV_MAT_NAMES[i], strlen(RV_MAT_NAMES[i]))) {
+                return 0;
+            }
+        }
+        g_materials_used_metallib = false;
+        return 1;
+    }
+}
+
+static NSURL *bundled_materials_metallib_url(void) {
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"ravine_materials" withExtension:@"metallib"];
+    if (url && [NSFileManager.defaultManager isReadableFileAtPath:url.path]) return url;
+    NSString *exe = NSBundle.mainBundle.executablePath;
+    if (exe.length > 0) {
+        NSString *res = [[exe.stringByDeletingLastPathComponent stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:@"Resources/ravine_materials.metallib"];
+        if ([NSFileManager.defaultManager isReadableFileAtPath:res]) return [NSURL fileURLWithPath:res];
+    }
+    return nil;
+}
+
 uint32_t ravine_mac_register_materials(uint64_t host) {
     @autoreleasepool {
-        static const struct { const char *src; size_t len; const char *name; } mats[3] = {
-            {MAT_RAISED, sizeof(MAT_RAISED) - 1, "rv_raised"},
-            {MAT_RECESS, sizeof(MAT_RECESS) - 1, "rv_recess"},
-            {MAT_RIDGE, sizeof(MAT_RIDGE) - 1, "rv_ridge"},
-        };
-        for (uint32_t i = 0; i < 3; i++) {
-            if (!blood_mac_register_material(host, i + 1, mats[i].src, mats[i].len, mats[i].name, strlen(mats[i].name))) return 0;
+        if (!host) return 0;
+        NSURL *url = bundled_materials_metallib_url();
+        if (url) {
+            NSData *bytes NS_VALID_UNTIL_END_OF_SCOPE = [NSData dataWithContentsOfURL:url];
+            if (bytes.length > 0 && rv_register_materials_metallib(host, bytes.bytes, bytes.length)) return 1;
         }
-        return 1;
+        return rv_register_materials_msl(host);
     }
 }
 
@@ -522,6 +557,7 @@ static void dump(void) {
         @"dark": @((looks & RAVINE_MAC_DARK) != 0), @"more_contrast": @((looks & RAVINE_MAC_MORE_CONTRAST) != 0),
         @"less_motion": @((looks & RAVINE_MAC_LESS_MOTION) != 0),
         @"connected": @((BOOL)g_status_connected), @"waiting": @(g_status_waiting), @"computers": computers,
+        @"materials": g_materials_used_metallib ? @"metallib" : @"msl",
     } options:NSJSONWritingSortedKeys error:nil] mutableCopy];
     if (!line) {
         close(fd);

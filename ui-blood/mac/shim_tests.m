@@ -164,6 +164,7 @@ static void test_materials(const char *png) {
     static uint8_t px[H * 2][W * 2][4];
     uint64_t host = blood_ui_open(W, H, (const uint8_t *)"m", 1, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
     CHECK(ravine_mac_register_materials(host) == 1);
+    CHECK(!rv_materials_used_metallib());
     CHECK(ravine_mac_register_materials(0) == 0);
     QuadInst quads[] = {
         quad(0, 0, W, H, 0, 0, 0, 0, 0),
@@ -191,6 +192,96 @@ static void test_materials(const char *png) {
         CGColorSpaceRelease(space);
     }
     blood_ui_close(host);
+}
+
+static NSString *run_tool_stdout(NSString *launch_path, NSArray<NSString *> *args) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:launch_path];
+    task.arguments = args;
+    NSPipe *out = [NSPipe pipe];
+    task.standardOutput = out;
+    task.standardError = [NSPipe pipe];
+    if (![task launchAndReturnError:nil]) return nil;
+    NSData *data = [out.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) return nil;
+    return [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static bool run_tool_ok(NSString *launch_path, NSArray<NSString *> *args) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:launch_path];
+    task.arguments = args;
+    task.standardOutput = [NSPipe pipe];
+    task.standardError = [NSPipe pipe];
+    if (![task launchAndReturnError:nil]) return false;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+static void test_materials_metallib(void) {
+    NSString *metal_src = [[@(__FILE__) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"materials.metal"];
+    CHECK([NSFileManager.defaultManager isReadableFileAtPath:metal_src]);
+    NSString *metal_bin = run_tool_stdout(@"/usr/bin/xcrun", @[@"--find", @"metal"]);
+    NSString *metallib_bin = run_tool_stdout(@"/usr/bin/xcrun", @[@"--find", @"metallib"]);
+    NSString *sdk = run_tool_stdout(@"/usr/bin/xcrun", @[@"--sdk", @"macosx", @"--show-sdk-path"]);
+    CHECK(metal_bin.length > 0 && metallib_bin.length > 0 && sdk.length > 0);
+    if (metal_bin.length == 0 || metallib_bin.length == 0 || sdk.length == 0) return;
+
+    char tmp_tmpl[] = "/tmp/ravine-shim-metallib.XXXXXX";
+    char *tmp_c = mkdtemp(tmp_tmpl);
+    CHECK(tmp_c != NULL);
+    if (!tmp_c) return;
+    NSString *tmp_dir = @(tmp_c);
+    NSString *air_path = [tmp_dir stringByAppendingPathComponent:@"ravine_materials.air"];
+    NSString *lib_path = [tmp_dir stringByAppendingPathComponent:@"ravine_materials.metallib"];
+
+    CHECK(run_tool_ok(metal_bin, @[
+        @"-isysroot", sdk, @"-std=metal3.2", @"-mmacosx-version-min=15.0",
+        @"-fmetal-math-mode=safe", @"-Wall", @"-Werror", @"-c", metal_src, @"-o", air_path
+    ]));
+    CHECK(run_tool_ok(metallib_bin, @[air_path, @"-o", lib_path]));
+    NSData *lib_data NS_VALID_UNTIL_END_OF_SCOPE = [NSData dataWithContentsOfFile:lib_path];
+    [NSFileManager.defaultManager removeItemAtPath:tmp_dir error:nil];
+
+    CHECK(lib_data.length > 16 && memcmp(lib_data.bytes, "MTLB", 4) == 0);
+    if (lib_data.length <= 16) return;
+
+    enum { W = 200, H = 60 };
+    static uint8_t px_ml[H * 2][W * 2][4];
+    static uint8_t px_msl[H * 2][W * 2][4];
+    QuadInst quads[] = {
+        quad(0, 0, W, H, 0, 0, 0, 0, 0),
+        quad(10, 10, 50, 30, UI_QUAD_MATERIAL_BASE + 1, 6, 0.5f, 0.05f, 0),
+        quad(70, 10, 50, 30, UI_QUAD_MATERIAL_BASE + 2, 6, 0.9f, 0.5f, 0.3f),
+        quad(130, 10, 50, 40, UI_QUAD_MATERIAL_BASE + 3, 32, 32, 1, 0),
+    };
+
+    // Host 1: precompiled .metallib via blood_mac_register_material_metallib (0 runtime LLVM compiles).
+    uint64_t h_ml = blood_ui_open(W, H, (const uint8_t *)"ml", 2, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+    CHECK(h_ml != 0);
+    // Reject host 0, empty data, and raw MSL source text (proving no runtime MSL/LLVM fallback inside metallib API).
+    const char *raw_msl = "fragment void rv_raised() {}";
+    CHECK(rv_register_materials_metallib(0, lib_data.bytes, lib_data.length) == 0);
+    CHECK(rv_register_materials_metallib(h_ml, NULL, 0) == 0);
+    CHECK(rv_register_materials_metallib(h_ml, (const uint8_t *)raw_msl, strlen(raw_msl)) == 0);
+    CHECK(rv_register_materials_metallib(h_ml, lib_data.bytes, lib_data.length) == 1);
+    CHECK(rv_materials_used_metallib());
+    blood_ui_present_frame(h_ml, quads, 4, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
+    CHECK(blood_ui_read_pixels(h_ml, &px_ml[0][0][0], sizeof px_ml) == sizeof px_ml);
+    blood_ui_close(h_ml);
+
+    // Host 2: runtime MSL fallback; rendered pixels must match .metallib byte-for-byte.
+    uint64_t h_msl = blood_ui_open(W, H, (const uint8_t *)"msl", 3, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+    CHECK(h_msl != 0);
+    CHECK(rv_register_materials_msl(h_msl) == 1);
+    CHECK(!rv_materials_used_metallib());
+    blood_ui_present_frame(h_msl, quads, 4, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
+    CHECK(blood_ui_read_pixels(h_msl, &px_msl[0][0][0], sizeof px_msl) == sizeof px_msl);
+    blood_ui_close(h_msl);
+
+    CHECK(memcmp(px_ml, px_msl, sizeof px_ml) == 0);
 }
 
 // What a frame drew, blue green red alpha, at two pixels a point.
@@ -1957,6 +2048,7 @@ static void test_signal(void) {
     CHECK([said[@"less_motion"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)]);
     CHECK([said[@"connected"] isEqual:@YES] && [said[@"waiting"] isEqual:@2]);
     CHECK([said[@"computers"] isEqual:@[@"alpha-box", @"beta-box"]]);
+    CHECK([said[@"materials"] isEqual:@"metallib"] || [said[@"materials"] isEqual:@"msl"]);
     ravine_mac_set_menus(NULL, 0, NULL, 0, 0);
     ravine_mac_set_status_item(0, false);
     NSData *line NS_VALID_UNTIL_END_OF_SCOPE = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
@@ -2212,6 +2304,7 @@ int main(int argc, char **argv) {
 #define RUN(test) if (argc < 4 || strstr(#test, argv[3])) do { @autoreleasepool { int was = g_failed; test; printf("%-4s %s\n", was == g_failed ? "ok" : "FAIL", #test); } } while (0)
         test_fonts(argv[1]);
         RUN(test_materials(argc > 2 ? argv[2] : NULL));
+        RUN(test_materials_metallib());
         RUN(test_material_clips());
         RUN(test_material_fades());
         RUN(test_material_edges());
