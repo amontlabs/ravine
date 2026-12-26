@@ -379,7 +379,7 @@ priv fn spoken(w: ui.Scene<Msg>, ix: u64) -> str {
     std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix].to_u64()])
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn warm_frames(mut w: ui.Scene<Msg>, app: App, mut shell: ui.FakeShell) {
     for _ in 0..8u64 {
         w.invalidate()

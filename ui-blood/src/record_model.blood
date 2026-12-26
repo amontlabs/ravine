@@ -62,7 +62,8 @@ priv fn tag_words(line: ravine.presenter.RecordLine) -> str {
 
 /// `line` in words, with its time on a clock `utc_offset_s` seconds east of UTC.
 pub fn Words.of(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> Words {
-    let json = parsed(line.raw)
+    // An unreadable line (`row is .None`) must never have its stored `raw` bytes parsed or leaked.
+    let json = if line.row is .Some(_) { parsed(line.raw) } else { std.json.Value.Null }
     let request = field(json, "request")
     let call = if request.is_empty() { "" } else { "${field(json, "conversation")} · $request" }
     let metric = if number(json, ["ms", "duration_ms"]) is .Some(ms) { time_words(ms) } else {

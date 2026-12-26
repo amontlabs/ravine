@@ -26,7 +26,7 @@ priv fn is_srgb_byte(channel: f32) -> bool {
     ui.srgb_u8_to_linear(ui.linear_to_srgb_u8(channel)).to_bits() == channel.to_bits()
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn palettes_zero_alloc() -> (ravine.theme.Palette, ravine.theme.Palette, ravine.theme.Palette, ravine.theme.Palette) {
     (
         ravine.theme.Appearance.Dark.palette(), ravine.theme.Appearance.Light.palette(),

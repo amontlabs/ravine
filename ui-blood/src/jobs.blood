@@ -148,6 +148,7 @@ priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose)
 /// Canonical `Contents/Helpers/ravine` next to `Contents/MacOS` (`app.programs`), with no `..` segments
 /// (`engine/src/ssh/names.zig:validPath` rejects `..`).
 pub fn helpers_ravine_path(programs: str) -> str {
+    if !programs.starts_with("/") { return "/Helpers/ravine" }
     let end = programs.len()
     while end > 0 && programs.byte(end - 1) == '/' { end -= 1 }
     let base = programs[0..end]

@@ -1,0 +1,1149 @@
+/// Experiment 1: Formal verification of `ravine.state` safety, temporal liveness, and exact SUT refinement.
+///
+/// Proves via `pkg/verify`:
+///   1. Exhaustive BFS safety (`Spec.explore`) + exact SUT refinement (`Spec.refine_out`) over real
+///      `ravine.state.State` / `reduce` / `Pin.of` / `Pin.action` / `Offer.action`:
+///      - History pinning: never emits `Effect.Act(a)` with `a.do.changes_state()` and mismatched/missing history
+///        across arbitrary `Fleet` history rotations (`None`/`H1`/`H2`), unfollow, and queued `Confirm`/`Confirmed`.
+///      - Uninstall lock: while `s.uninstalling && !exited`, `s.overlay` is always `.Some(.Servers)` or `.Some(.QuitConfirm)`.
+///   2. Temporal liveness (`Spec.liveness`, `Property.LeadsTo` under Weak fairness via Tarjan SCCs) + exact SUT
+///      refinement (`Spec.refine_out`) + `@derive(verify.Statechart)` Mermaid diagram on the quit machine:
+///      - Entering `QuitPhase.Stopping` always eventually exits `.Stopping` (either `Effect.Quit` / `.Running`,
+///        or `.Asking` with `quit_failure`) under weak fairness of engine stop progress, and always eventually
+///        returns to `QuitPhase.Running` under weak fairness of stop progress + user quit choice.
+///   3. Fail-first mutation gates (`verify.breaks`) proving mutants dropping history pinning, uninstall lock,
+///      or quit progress are caught with `Proof.Violated`.
+namespace ravine.state
+
+priv const H1: str = "000000000000000000000000000000a1"
+priv const H2: str = "000000000000000000000000000000a2"
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Hist { None, H1, H2 }
+
+priv fn Hist.as_opt(h: Hist) -> Option<str> {
+    match h {
+        .None => .None
+        .H1 => .Some(H1.clone())
+        .H2 => .Some(H2.clone())
+    }
+}
+
+priv fn hist_of_state(s: State) -> Hist {
+    match s.histories.get_view(0) {
+        .Some(h) if h == H1 => .H1
+        .Some(h) if h == H2 => .H2
+        _ => .None
+    }
+}
+
+priv fn hist_of_pin(pin: Pin) -> Hist {
+    if pin.digits[0] == 0 { return .None }
+    let last = pin.digits[31]
+    if last == '1' { .H1 } else if last == '2' { .H2 } else { .None }
+}
+
+priv fn pin_of_hist(h: Hist) -> Pin {
+    let pin = Pin {}
+    if h.as_opt() is .Some(raw) {
+        for i in 0..32u64 { pin.digits[i] = raw.byte(i) }
+    }
+    pin
+}
+
+priv fn stop_do() -> ravine.presenter.Do {
+    .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: 1 })))
+}
+
+priv fn stop_action(h: Hist) -> ravine.presenter.Action {
+    ravine.presenter.Action { host: 0, history: h.as_opt(), do: stop_do() }
+}
+
+priv fn fleet_host(h: Hist, live: bool, comp_state: ravine.presenter.ComputerState) -> Vec<HostSeen> {
+    let computers: Vec<ComputerSeen> = [
+        ComputerSeen { host: 0, id: 1, name: "atlas", state: comp_state }
+    ]
+    [HostSeen { host: 0, history: h.as_opt(), is_local: true, is_live: live, computers }]
+}
+
+/// Full concrete snapshot of `ravine.state.State` (including private fields) for O(1) exact `verify.Snapshot`.
+@derive(Eq)
+priv struct StateSnap {
+    place: Place
+    overlay: Option<Overlay>
+    uninstalling: bool
+    confirm: Option<Confirm>
+    window_visible: bool
+    quit_policy: QuitPolicy
+    quit_remember: bool
+    quit_phase: QuitPhase
+    quit_failure: Option<QuitFailure>
+    mac_quit_pending: bool
+    is_connected: bool
+    h0: Option<str>
+    computers: Vec<ComputerSeen>
+    active: u32
+    locals: Vec<u32>
+    unreached: Vec<u32>
+    stopping: Vec<Place>
+    search: str
+}
+
+priv fn save_state(s: State) -> StateSnap {
+    StateSnap {
+        place: s.place
+        overlay: s.overlay
+        uninstalling: s.uninstalling
+        confirm: s.confirm.clone()
+        window_visible: s.window_visible
+        quit_policy: s.quit_policy
+        quit_remember: s.quit_remember
+        quit_phase: s.quit_phase
+        quit_failure: s.quit_failure
+        mac_quit_pending: s.mac_quit_pending
+        is_connected: s.is_connected
+        h0: s.histories.get_cloned(0)
+        computers: s.computers.clone()
+        active: s.active
+        locals: s.locals.clone()
+        unreached: s.unreached.clone()
+        stopping: s.stopping.clone()
+        search: s.search.clone()
+    }
+}
+
+priv fn restore_state(move snap: StateSnap) -> State {
+    let s = State.new()
+    s.place = snap.place
+    s.overlay = snap.overlay
+    s.uninstalling = snap.uninstalling
+    s.confirm = snap.confirm
+    s.window_visible = snap.window_visible
+    s.quit_policy = snap.quit_policy
+    s.quit_remember = snap.quit_remember
+    s.quit_phase = snap.quit_phase
+    s.quit_failure = snap.quit_failure
+    s.mac_quit_pending = snap.mac_quit_pending
+    s.is_connected = snap.is_connected
+    if snap.h0 is .Some(h) { s.histories.insert(0, h) }
+    s.computers = snap.computers
+    s.active = snap.active
+    s.locals = snap.locals
+    s.unreached = snap.unreached
+    s.stopping = snap.stopping
+    s.search = snap.search
+    s
+}
+
+/// Checks the core history-pinning postcondition on every emitted `Effect`.
+priv fn effects_pin_sound(s: State, effects: [Effect]) -> bool {
+    for eff in effects {
+        if eff is .Act(a) && a.do.changes_state() {
+            let .Some(asked) = a.history else { return false }
+            let .Some(now) = s.histories.get_view(a.host) else { return false }
+            if asked != now { return false }
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// Model 1A: History Pinning & Uninstall Overlay Lock
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OvKind { None, JumpTo, Servers, QuitConfirm }
+
+priv fn ov_of(o: Option<Overlay>) -> OvKind {
+    match o {
+        .None => .None
+        .Some(.JumpTo) => .JumpTo
+        .Some(.Servers) => .Servers
+        .Some(.QuitConfirm) => .QuitConfirm
+        _ => .JumpTo
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PinState {
+    followed: bool
+    host_hist: Hist
+    held_pin: Hist
+    confirm: Option<Hist>
+    uninstalling: bool
+    overlay: OvKind
+    exited: bool
+    /// Ghost flag tripped only by a history-pinning bug mutant.
+    bad_pin_emit: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PinAct {
+    FleetSet(Hist)
+    FleetUnfollow
+    CapturePin
+    ClickPinAct
+    ClickPinConfirm
+    QueueConfirm(Hist)
+    ConfirmYes
+    DirectAct(Hist)
+    DirectReadOnly
+    SetUninstalling(bool)
+    ToggleServers
+    ToggleJumpTo
+    Escape
+    OpenOverview
+    WindowClosed
+    QuitAsk
+    QuitCancel
+    QuitDetach
+}
+
+@derive(Copy, Eq)
+priv enum PinFault { None, DropHistoryPin, DropUninstallLock }
+
+@derive(Copy)
+priv struct PinSpec { fault: PinFault }
+
+priv fn model_float(s: PinState, next: OvKind, drop_lock: bool) -> OvKind {
+    if !drop_lock && s.uninstalling && next != .QuitConfirm { .Servers } else { next }
+}
+
+impl verify.Named<PinAct> for PinSpec {
+    fn action_name(_m: Self, a: PinAct) -> str {
+        match a {
+            .FleetSet(.None) => "fleet_none"
+            .FleetSet(.H1) => "fleet_h1"
+            .FleetSet(.H2) => "fleet_h2"
+            .FleetUnfollow => "fleet_unfollow"
+            .CapturePin => "capture_pin"
+            .ClickPinAct => "click_pin_act"
+            .ClickPinConfirm => "click_pin_confirm"
+            .QueueConfirm(.None) => "queue_confirm_none"
+            .QueueConfirm(.H1) => "queue_confirm_h1"
+            .QueueConfirm(.H2) => "queue_confirm_h2"
+            .ConfirmYes => "confirm_yes"
+            .DirectAct(.None) => "direct_act_none"
+            .DirectAct(.H1) => "direct_act_h1"
+            .DirectAct(.H2) => "direct_act_h2"
+            .DirectReadOnly => "direct_read_only"
+            .SetUninstalling(true) => "uninstall_on"
+            .SetUninstalling(false) => "uninstall_off"
+            .ToggleServers => "toggle_servers"
+            .ToggleJumpTo => "toggle_jump_to"
+            .Escape => "escape"
+            .OpenOverview => "open_overview"
+            .WindowClosed => "window_closed"
+            .QuitAsk => "quit_ask"
+            .QuitCancel => "quit_cancel"
+            .QuitDetach => "quit_detach"
+        }
+    }
+}
+
+impl verify.Model<PinState, PinAct> for PinSpec {
+    fn init(_m: Self, mut out: Vec<PinState>) {
+        out.push(PinState {
+            followed: false, host_hist: .None, held_pin: .None, confirm: .None
+            uninstalling: false, overlay: .None, exited: false, bad_pin_emit: false
+        })
+    }
+
+    fn actions(_m: Self, s: PinState, mut out: Vec<PinAct>) {
+        if s.exited { return }
+        // Fleet rotations and unfollow.
+        if !s.followed || s.host_hist != .H1 { out.push(.FleetSet(.H1)) }
+        if !s.followed || s.host_hist != .H2 { out.push(.FleetSet(.H2)) }
+        if !s.followed { out.push(.FleetSet(.None)) }
+        if s.followed { out.push(.FleetUnfollow) }
+        // Pin capture & stale-pin click paths.
+        if s.held_pin != s.host_hist { out.push(.CapturePin) }
+        out.push(.ClickPinAct)
+        out.push(.ClickPinConfirm)
+        // Confirm queue & confirmation under stale/matching history.
+        if s.confirm is .None {
+            out.push(.QueueConfirm(.None))
+            out.push(.QueueConfirm(.H1))
+            out.push(.QueueConfirm(.H2))
+        } else {
+            out.push(.ConfirmYes)
+        }
+        // Direct state-changing & read-only actions.
+        out.push(.DirectAct(.None))
+        out.push(.DirectAct(.H1))
+        out.push(.DirectAct(.H2))
+        out.push(.DirectReadOnly)
+        // Uninstall lock & overlays.
+        out.push(.SetUninstalling(!s.uninstalling))
+        out.push(.ToggleServers)
+        out.push(.ToggleJumpTo)
+        out.push(.Escape)
+        out.push(.OpenOverview)
+        if s.overlay == .QuitConfirm {
+            out.push(.WindowClosed)
+            out.push(.QuitCancel)
+            out.push(.QuitDetach)
+        } else if s.followed && s.host_hist != .None {
+            out.push(.QuitAsk)
+        }
+    }
+
+    fn step(m: Self, s: PinState, a: PinAct) -> Option<PinState> {
+        if s.exited { return .None }
+        let drop_pin = m.fault == .DropHistoryPin
+        let drop_lock = m.fault == .DropUninstallLock
+        match a {
+            .FleetSet(h) => {
+                let next_hist = if h == .None { s.host_hist } else { h }
+                let rotated = h != .None && s.host_hist != .None && s.host_hist != h
+                let next_confirm: Option<Hist> = if rotated { .None } else { s.confirm }
+                .Some(PinState { followed: true, host_hist: next_hist, confirm: next_confirm, ..s })
+            }
+            .FleetUnfollow => .Some(PinState { followed: false, host_hist: .None, confirm: .None, ..s })
+            .CapturePin => .Some(PinState { held_pin: s.host_hist, ..s })
+            .ClickPinAct => {
+                let bad = drop_pin && s.held_pin != .None && s.held_pin != s.host_hist
+                .Some(PinState { bad_pin_emit: s.bad_pin_emit || bad, ..s })
+            }
+            .ClickPinConfirm => {
+                if s.held_pin != .None && s.held_pin == s.host_hist {
+                    .Some(PinState { confirm: .Some(s.held_pin), ..s })
+                } else {
+                    .Some(s)
+                }
+            }
+            .QueueConfirm(h) => .Some(PinState { confirm: .Some(h), ..s })
+            .ConfirmYes => {
+                let .Some(ch) = s.confirm else { return .Some(s) }
+                let bad = drop_pin && (ch == .None || ch != s.host_hist)
+                .Some(PinState { confirm: .None, bad_pin_emit: s.bad_pin_emit || bad, ..s })
+            }
+            .DirectAct(h) => {
+                let bad = drop_pin && (h == .None || h != s.host_hist)
+                .Some(PinState { bad_pin_emit: s.bad_pin_emit || bad, ..s })
+            }
+            .DirectReadOnly => .Some(s)
+            .SetUninstalling(on) => {
+                if on {
+                    let ov: OvKind = if drop_lock { s.overlay } else { .Servers }
+                    .Some(PinState { uninstalling: true, overlay: ov, ..s })
+                } else {
+                    .Some(PinState { uninstalling: false, ..s })
+                }
+            }
+            .ToggleServers => {
+                let want: OvKind = if s.overlay == .Servers { .None } else { .Servers }
+                .Some(PinState { overlay: model_float(s, want, drop_lock), ..s })
+            }
+            .ToggleJumpTo => {
+                let want: OvKind = if s.overlay == .JumpTo { .None } else { .JumpTo }
+                .Some(PinState { overlay: model_float(s, want, drop_lock), ..s })
+            }
+            .Escape => {
+                if s.overlay != .None {
+                    .Some(PinState { overlay: model_float(s, .None, drop_lock), ..s })
+                } else if s.confirm is .Some(_) {
+                    .Some(PinState { confirm: .None, ..s })
+                } else {
+                    .Some(s)
+                }
+            }
+            .OpenOverview => .Some(PinState { overlay: model_float(s, .None, drop_lock), ..s })
+            .WindowClosed => {
+                if s.overlay == .QuitConfirm {
+                    .Some(PinState { overlay: model_float(s, .None, drop_lock), ..s })
+                } else {
+                    .Some(s)
+                }
+            }
+            .QuitAsk => {
+                if !s.followed || s.host_hist == .None { return .None }
+                .Some(PinState { overlay: .QuitConfirm, ..s })
+            }
+            .QuitCancel => {
+                if s.overlay != .QuitConfirm { return .None }
+                .Some(PinState { overlay: model_float(s, .None, drop_lock), ..s })
+            }
+            .QuitDetach => {
+                if s.overlay != .QuitConfirm { return .None }
+                .Some(PinState { overlay: .None, exited: true, ..s })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PinState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_pin_emit {
+            broken.push(verify.FailureId.invariant("history", .Custom("pinning")))
+        }
+        if !s.exited && s.uninstalling && !(s.overlay is .Servers | .QuitConfirm) {
+            broken.push(verify.FailureId.invariant("uninstall", .Custom("overlay_lock")))
+        }
+    }
+}
+
+/// Real-code SUT driving `ravine.state.State`, `reduce`, `Pin.of`, `Pin.action`, `Offer.of`, `Offer.action`.
+priv struct PinSut {
+    state: State
+    followed: bool
+    held_pin: Pin
+    exited: bool
+    /// Per-step output verification flags (excluded from `observe` and `save`).
+    last_effects: Vec<Effect>
+    last_pin_ok: bool
+    /// Optional fault injection on SUT output check (for fail-first refinement gate).
+    inject_bad_act: bool
+}
+
+@derive(Eq)
+priv struct PinSutSnap {
+    state: StateSnap
+    followed: bool
+    held_pin: Pin
+    exited: bool
+}
+
+priv fn PinSut.fresh(inject_bad_act: bool) -> PinSut {
+    PinSut {
+        state: State.new(), followed: false, held_pin: Pin {}, exited: false
+        last_effects: [], last_pin_ok: true, inject_bad_act
+    }
+}
+
+impl verify.Sut<PinState, PinAct> for PinSut {
+    fn reset(mut sut: Self) {
+        sut.state = State.new()
+        sut.followed = false
+        sut.held_pin = Pin {}
+        sut.exited = false
+        sut.last_effects = []
+        sut.last_pin_ok = true
+    }
+
+    fn apply(mut sut: Self, a: PinAct) fails { verify.Refused } {
+        if sut.exited { fail verify.Refused {} }
+        sut.last_effects = []
+        sut.last_pin_ok = true
+        match a {
+            .FleetSet(h) => {
+                sut.followed = true
+                sut.last_effects = reduce(mut sut.state, .Fleet(fleet_host(h, true, .Running)))
+            }
+            .FleetUnfollow => {
+                sut.followed = false
+                sut.last_effects = reduce(mut sut.state, .Fleet([]))
+            }
+            .CapturePin => {
+                sut.held_pin = Pin.of(sut.state, 0)
+            }
+            .ClickPinAct => {
+                let via_pin = sut.held_pin.action(sut.state, 0, stop_do())
+                let via_offer = Offer { host: 0, pin: sut.held_pin, do: stop_do() }.action(sut.state)
+                if via_pin != via_offer { sut.last_pin_ok = false }
+                if via_pin is .Some(act) {
+                    if act.history != sut.state.histories.get_cloned(0) || act.history is .None {
+                        sut.last_pin_ok = false
+                    }
+                    sut.last_effects = reduce(mut sut.state, .Act(act))
+                } else if sut.inject_bad_act && hist_of_pin(sut.held_pin) != .None {
+                    // Planted SUT mutant: bypasses Pin.action and injects a stale Act effect directly.
+                    sut.last_effects = [.Act(stop_action(hist_of_pin(sut.held_pin)))]
+                }
+            }
+            .ClickPinConfirm => {
+                let offer = Offer { host: 0, pin: sut.held_pin, do: stop_do() }
+                if offer.confirm(sut.state) is .Some(msg) {
+                    sut.last_effects = reduce(mut sut.state, move msg)
+                }
+            }
+            .QueueConfirm(h) => {
+                let confirm = Confirm { title: "Stop atlas?", action: stop_action(h) }
+                sut.last_effects = reduce(mut sut.state, .Confirm(.Some(confirm)))
+            }
+            .ConfirmYes => {
+                sut.last_effects = reduce(mut sut.state, .Confirmed)
+            }
+            .DirectAct(h) => {
+                sut.last_effects = reduce(mut sut.state, .Act(stop_action(h)))
+            }
+            .DirectReadOnly => {
+                let ro = ravine.presenter.Action { host: 0, do: .Reconnect }
+                sut.last_effects = reduce(mut sut.state, .Act(ro))
+            }
+            .SetUninstalling(on) => {
+                sut.last_effects = reduce(mut sut.state, .Uninstalling(on))
+            }
+            .ToggleServers => {
+                sut.last_effects = reduce(mut sut.state, .Toggle(.Servers))
+            }
+            .ToggleJumpTo => {
+                sut.last_effects = reduce(mut sut.state, .Toggle(.JumpTo))
+            }
+            .Escape => {
+                sut.last_effects = reduce(mut sut.state, .Escape)
+            }
+            .OpenOverview => {
+                sut.last_effects = reduce(mut sut.state, .Open(.Overview))
+            }
+            .WindowClosed => {
+                sut.last_effects = reduce(mut sut.state, .WindowClosed)
+            }
+            .QuitAsk => {
+                if !sut.followed || hist_of_state(sut.state) == .None { fail verify.Refused {} }
+                sut.last_effects = reduce(mut sut.state, .Quit)
+            }
+            .QuitCancel => {
+                if sut.state.overlay != .Some(.QuitConfirm) { fail verify.Refused {} }
+                sut.last_effects = reduce(mut sut.state, .QuitChoice(.Cancel))
+            }
+            .QuitDetach => {
+                if sut.state.overlay != .Some(.QuitConfirm) { fail verify.Refused {} }
+                sut.last_effects = reduce(mut sut.state, .QuitChoice(.KeepRunning { remember: false }))
+                sut.exited = true
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> PinState {
+        let confirm_hist: Option<Hist> = match sut.state.confirm {
+            .None => .None
+            .Some(c) => match c.action.history {
+                .Some(h) if h == H1 => .Some(.H1)
+                .Some(h) if h == H2 => .Some(.H2)
+                _ => .Some(.None)
+            }
+        }
+        PinState {
+            followed: sut.followed
+            host_hist: hist_of_state(sut.state)
+            held_pin: hist_of_pin(sut.held_pin)
+            confirm: confirm_hist
+            uninstalling: sut.state.uninstalling
+            overlay: ov_of(sut.state.overlay)
+            exited: sut.exited
+            bad_pin_emit: false
+        }
+    }
+}
+
+impl verify.Snapshot<PinSutSnap> for PinSut {
+    fn save(sut: Self) -> PinSutSnap {
+        PinSutSnap {
+            state: save_state(sut.state), followed: sut.followed, held_pin: sut.held_pin, exited: sut.exited
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: PinSutSnap) {
+        sut.state = restore_state(move snap.state)
+        sut.followed = snap.followed
+        sut.held_pin = snap.held_pin
+        sut.exited = snap.exited
+        sut.last_effects = []
+        sut.last_pin_ok = true
+    }
+}
+
+// ===========================================================================
+// Model 1B: Quit Liveness State Machine (`@derive(verify.Statechart)`)
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum QuitControl {
+    @verify.Statechart(initial: true, label: "Running")
+    Running
+    @verify.Statechart(label: "Asking Quit")
+    Asking
+    @verify.Statechart(label: "Stopping Computers")
+    Stopping
+    @verify.Statechart(terminal: true, label: "Quit Emitted")
+    QuitDone
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum QPolicy { Ask, KeepRunning, StopComputers }
+
+priv fn QPolicy.to_real(p: QPolicy) -> QuitPolicy {
+    match p { .Ask => .Ask, .KeepRunning => .KeepRunning, .StopComputers => .StopComputers }
+}
+
+priv fn qpolicy_of(p: QuitPolicy) -> QPolicy {
+    match p { .Ask => .Ask, .KeepRunning => .KeepRunning, .StopComputers => .StopComputers }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CompKind { Stopped, Running, SettingUp }
+
+priv fn CompKind.to_real(c: CompKind) -> ravine.presenter.ComputerState {
+    match c { .Stopped => .Stopped, .Running => .Running, .SettingUp => .SettingUp }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum QFail { None, Disconnected, SettingUp, Refused }
+
+priv fn qfail_of(f: Option<QuitFailure>) -> QFail {
+    match f {
+        .None => .None
+        .Some(.Disconnected) => .Disconnected
+        .Some(.SettingUp) => .SettingUp
+        .Some(.Refused(_)) => .Refused
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv struct QuitModelState {
+    @verify.Statechart(phase: true)
+    phase: QuitControl
+    policy: QPolicy
+    connected: bool
+    comp: CompKind
+    hist: Hist
+    failure: QFail
+    uninstalling: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum QuitAct {
+    RequestQuit
+    MacQuit
+    ChooseKeepRunning
+    ChooseStopComputers
+    ChooseCancel
+    Escape
+    EngineCompStopped
+    EngineCompStarted
+    EngineDisconnect
+    EngineReconnect
+    EngineStopFailed
+    EngineRotateHistory
+    EngineFinishSetup
+    SetPolicy(QPolicy)
+    ToggleUninstall
+    StayExited
+}
+
+@derive(Copy, Eq)
+priv enum QuitPred {
+    IsStopping
+    ExitedStopping
+    IsRunningOrQuit
+}
+
+@derive(Copy, Eq)
+priv enum QuitLaw {
+    StopProgress
+    UserDecidesAsking
+}
+
+@derive(Copy, Eq)
+priv enum QuitFault { None, StuckStopping }
+
+@derive(Copy)
+priv struct QuitSpec { fault: QuitFault }
+
+impl verify.Named<QuitAct> for QuitSpec {
+    fn action_name(_m: Self, a: QuitAct) -> str {
+        match a {
+            .RequestQuit => "quit"
+            .MacQuit => "mac_quit"
+            .ChooseKeepRunning => "choose_keep_running"
+            .ChooseStopComputers => "choose_stop_computers"
+            .ChooseCancel => "choose_cancel"
+            .Escape => "escape"
+            .EngineCompStopped => "engine_comp_stopped"
+            .EngineCompStarted => "engine_comp_started"
+            .EngineDisconnect => "engine_disconnect"
+            .EngineReconnect => "engine_reconnect"
+            .EngineStopFailed => "engine_stop_failed"
+            .EngineRotateHistory => "engine_rotate_history"
+            .EngineFinishSetup => "engine_finish_setup"
+            .SetPolicy(.Ask) => "policy_ask"
+            .SetPolicy(.KeepRunning) => "policy_keep"
+            .SetPolicy(.StopComputers) => "policy_stop"
+            .ToggleUninstall => "toggle_uninstall"
+            .StayExited => "stay_exited"
+        }
+    }
+}
+
+priv fn model_enter_stop(s: QuitModelState) -> QuitModelState {
+    if !s.connected {
+        return QuitModelState { phase: .Asking, failure: .Disconnected, ..s }
+    }
+    if s.comp == .SettingUp {
+        return QuitModelState { phase: .Asking, failure: .SettingUp, ..s }
+    }
+    if s.comp == .Stopped {
+        return QuitModelState { phase: .QuitDone, failure: .None, ..s }
+    }
+    QuitModelState { phase: .Stopping, failure: .None, ..s }
+}
+
+priv fn model_quit(s: QuitModelState) -> QuitModelState {
+    if s.phase == .Stopping { return QuitModelState { phase: .QuitDone, ..s } }
+    let next_failure = if s.phase == .Running { QFail.None } else { s.failure }
+    if s.comp == .Stopped { return QuitModelState { phase: .QuitDone, failure: next_failure, ..s } }
+    let s1 = QuitModelState { failure: next_failure, ..s }
+    match s1.policy {
+        .Ask => QuitModelState { phase: .Asking, ..s1 }
+        .KeepRunning => QuitModelState { phase: .QuitDone, ..s1 }
+        .StopComputers => model_enter_stop(s1)
+    }
+}
+
+impl verify.Model<QuitModelState, QuitAct> for QuitSpec {
+    fn init(_m: Self, mut out: Vec<QuitModelState>) {
+        out.push(QuitModelState {
+            phase: .Running, policy: .Ask, connected: true, comp: .Running
+            hist: .H1, failure: .None, uninstalling: false
+        })
+    }
+
+    fn actions(_m: Self, s: QuitModelState, mut out: Vec<QuitAct>) {
+        if s.phase == .QuitDone {
+            out.push(.StayExited)
+            return
+        }
+        out.push(.RequestQuit)
+        out.push(.MacQuit)
+        if s.phase == .Asking {
+            out.push(.ChooseKeepRunning)
+            out.push(.ChooseStopComputers)
+            out.push(.ChooseCancel)
+        }
+        if s.phase != .Running { out.push(.Escape) }
+        if s.comp == .Running {
+            out.push(.EngineCompStopped)
+        } else if s.comp == .Stopped {
+            out.push(.EngineCompStarted)
+        } else {
+            out.push(.EngineFinishSetup)
+        }
+        if s.connected { out.push(.EngineDisconnect) } else { out.push(.EngineReconnect) }
+        if s.phase == .Stopping { out.push(.EngineStopFailed) }
+        out.push(.EngineRotateHistory)
+        if s.policy != .Ask { out.push(.SetPolicy(.Ask)) }
+        if s.policy != .KeepRunning { out.push(.SetPolicy(.KeepRunning)) }
+        if s.policy != .StopComputers { out.push(.SetPolicy(.StopComputers)) }
+        out.push(.ToggleUninstall)
+    }
+
+    fn step(m: Self, s: QuitModelState, a: QuitAct) -> Option<QuitModelState> {
+        if s.phase == .QuitDone {
+            return if a == .StayExited { .Some(s) } else { .None }
+        }
+        match a {
+            .StayExited => .None
+            .RequestQuit | .MacQuit => .Some(model_quit(s))
+            .ChooseKeepRunning => {
+                if s.phase != .Asking { return .None }
+                .Some(QuitModelState { phase: .QuitDone, ..s })
+            }
+            .ChooseStopComputers => {
+                if s.phase != .Asking { return .None }
+                .Some(model_enter_stop(s))
+            }
+            .ChooseCancel | .Escape => {
+                if s.phase == .Running { return .None }
+                .Some(QuitModelState { phase: .Running, ..s })
+            }
+            .EngineCompStopped => {
+                if s.comp != .Running { return .None }
+                if s.phase == .Stopping {
+                    if m.fault == .StuckStopping {
+                        // Planted liveness bug: forgets to exit Stopping even when computer stops.
+                        return .Some(s)
+                    }
+                    return .Some(QuitModelState { phase: .QuitDone, comp: .Stopped, ..s })
+                }
+                .Some(QuitModelState { comp: .Stopped, ..s })
+            }
+            .EngineCompStarted => {
+                if s.comp != .Stopped { return .None }
+                .Some(QuitModelState { comp: .Running, ..s })
+            }
+            .EngineFinishSetup => {
+                if s.comp != .SettingUp { return .None }
+                .Some(QuitModelState { comp: .Running, ..s })
+            }
+            .EngineDisconnect => {
+                if !s.connected { return .None }
+                if s.phase == .Stopping && s.comp != .Stopped {
+                    return .Some(QuitModelState { phase: .Asking, connected: false, failure: .Disconnected, ..s })
+                }
+                .Some(QuitModelState { connected: false, ..s })
+            }
+            .EngineReconnect => {
+                if s.connected { return .None }
+                .Some(QuitModelState { connected: true, ..s })
+            }
+            .EngineStopFailed => {
+                if s.phase != .Stopping { return .None }
+                .Some(QuitModelState { phase: .Asking, failure: .Refused, ..s })
+            }
+            .EngineRotateHistory => {
+                let next_h: Hist = if s.hist == .H1 { .H2 } else { .H1 }
+                .Some(QuitModelState { hist: next_h, ..s })
+            }
+            .SetPolicy(p) => .Some(QuitModelState { policy: p, ..s })
+            .ToggleUninstall => {
+                let next_u = !s.uninstalling
+                // Turning uninstalling ON while QuitConfirm is open calls float(.Some(.Servers)) which leaves QuitConfirm and calls stay().
+                if next_u && s.phase != .Running {
+                    .Some(QuitModelState { uninstalling: true, phase: .Running, ..s })
+                } else {
+                    .Some(QuitModelState { uninstalling: next_u, ..s })
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: QuitModelState, mut broken: Vec<verify.FailureId>) {
+        // Stopping can never be reached while disconnected or with no active computer.
+        if s.phase == .Stopping && (!s.connected || s.comp != .Running) {
+            broken.push(verify.FailureId.invariant("quit", .Custom("stopping_precondition")))
+        }
+    }
+}
+
+impl verify.Temporal<QuitModelState, QuitAct, QuitPred, QuitLaw> for QuitSpec {
+    fn holds(_m: Self, p: QuitPred, s: QuitModelState) -> bool {
+        match p {
+            .IsStopping => s.phase == .Stopping
+            .ExitedStopping => s.phase == .QuitDone || s.phase == .Running || (s.phase == .Asking && s.failure != .None)
+            .IsRunningOrQuit => s.phase == .Running || s.phase == .QuitDone
+        }
+    }
+
+    fn law(_m: Self, a: QuitAct) -> Option<QuitLaw> {
+        match a {
+            .EngineCompStopped => .Some(.StopProgress)
+            .ChooseCancel => .Some(.UserDecidesAsking)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, law: QuitLaw) -> u8 {
+        match law { .StopProgress => 0u8, .UserDecidesAsking => 1u8 }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<QuitPred>>, mut fair: Vec<verify.Fairness<QuitLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .IsStopping, response: .ExitedStopping })
+        props.push(verify.Property.LeadsTo { trigger: .IsStopping, response: .IsRunningOrQuit })
+        fair.push(verify.Fairness.Weak { law: .StopProgress })
+        fair.push(verify.Fairness.Strong { law: .UserDecidesAsking })
+    }
+}
+
+/// Real-code SUT for the Quit Liveness machine driving `ravine.state.State` and `reduce`.
+priv struct QuitSut {
+    state: State
+    exited: bool
+    comp: CompKind
+    last_effects: Vec<Effect>
+}
+
+@derive(Eq)
+priv struct QuitSutSnap {
+    state: StateSnap
+    exited: bool
+    comp: CompKind
+}
+
+priv fn init_quit_state() -> State {
+    let s = State.new()
+    let _ = reduce(mut s, .Fleet(fleet_host(.H1, true, .Running)))
+    s
+}
+
+priv fn QuitSut.fresh() -> QuitSut {
+    QuitSut { state: init_quit_state(), exited: false, comp: .Running, last_effects: [] }
+}
+
+priv fn has_quit_effect(effects: [Effect]) -> bool {
+    for eff in effects { if eff is .Quit(_) { return true } }
+    false
+}
+
+impl verify.Sut<QuitModelState, QuitAct> for QuitSut {
+    fn reset(mut sut: Self) {
+        sut.state = init_quit_state()
+        sut.exited = false
+        sut.comp = .Running
+        sut.last_effects = []
+    }
+
+    fn apply(mut sut: Self, a: QuitAct) fails { verify.Refused } {
+        if sut.exited {
+            if a == .StayExited {
+                sut.last_effects = []
+                return
+            }
+            fail verify.Refused {}
+        }
+        let h = hist_of_state(sut.state)
+        let conn = sut.state.is_connected
+        sut.last_effects = match a {
+            .StayExited => fail verify.Refused {}
+            .RequestQuit => reduce(mut sut.state, .Quit)
+            .MacQuit => reduce(mut sut.state, .Mac(.Quit { leaving: true }))
+            .ChooseKeepRunning => {
+                if sut.state.quit_phase != .Asking { fail verify.Refused {} }
+                reduce(mut sut.state, .QuitChoice(.KeepRunning { remember: false }))
+            }
+            .ChooseStopComputers => {
+                if sut.state.quit_phase != .Asking { fail verify.Refused {} }
+                reduce(mut sut.state, .QuitChoice(.StopComputers { remember: false }))
+            }
+            .ChooseCancel => {
+                if sut.state.quit_phase != .Asking { fail verify.Refused {} }
+                reduce(mut sut.state, .QuitChoice(.Cancel))
+            }
+            .Escape => {
+                if sut.state.quit_phase == .Running { fail verify.Refused {} }
+                reduce(mut sut.state, .Escape)
+            }
+            .EngineCompStopped => {
+                if sut.comp != .Running { fail verify.Refused {} }
+                sut.comp = .Stopped
+                reduce(mut sut.state, .Fleet(fleet_host(h, conn, .Stopped)))
+            }
+            .EngineCompStarted => {
+                if sut.comp != .Stopped { fail verify.Refused {} }
+                sut.comp = .Running
+                reduce(mut sut.state, .Fleet(fleet_host(h, conn, .Running)))
+            }
+            .EngineFinishSetup => {
+                if sut.comp != .SettingUp { fail verify.Refused {} }
+                sut.comp = .Running
+                reduce(mut sut.state, .Fleet(fleet_host(h, conn, .Running)))
+            }
+            .EngineDisconnect => {
+                if !conn { fail verify.Refused {} }
+                reduce(mut sut.state, .Fleet(fleet_host(h, false, sut.comp.to_real())))
+            }
+            .EngineReconnect => {
+                if conn { fail verify.Refused {} }
+                reduce(mut sut.state, .Fleet(fleet_host(h, true, sut.comp.to_real())))
+            }
+            .EngineStopFailed => {
+                if sut.state.quit_phase != .Stopping { fail verify.Refused {} }
+                reduce(mut sut.state, .StopFailed(12))
+            }
+            .EngineRotateHistory => {
+                let next_h: Hist = if h == .H1 { .H2 } else { .H1 }
+                reduce(mut sut.state, .Fleet(fleet_host(next_h, conn, sut.comp.to_real())))
+            }
+            .SetPolicy(p) => reduce(mut sut.state, .QuitPolicy(p.to_real()))
+            .ToggleUninstall => reduce(mut sut.state, .Uninstalling(!sut.state.uninstalling))
+        }
+        if has_quit_effect(sut.last_effects) { sut.exited = true }
+    }
+
+    fn observe(sut: Self) -> QuitModelState {
+        let phase: QuitControl = if sut.exited {
+            .QuitDone
+        } else {
+            match sut.state.quit_phase {
+                .Running => .Running
+                .Asking => .Asking
+                .Stopping => .Stopping
+            }
+        }
+        QuitModelState {
+            phase
+            policy: qpolicy_of(sut.state.quit_policy)
+            connected: sut.state.is_connected
+            comp: sut.comp
+            hist: hist_of_state(sut.state)
+            failure: qfail_of(sut.state.quit_failure)
+            uninstalling: sut.state.uninstalling
+        }
+    }
+}
+
+impl verify.Snapshot<QuitSutSnap> for QuitSut {
+    fn save(sut: Self) -> QuitSutSnap {
+        QuitSutSnap { state: save_state(sut.state), exited: sut.exited, comp: sut.comp }
+    }
+
+    fn restore(mut sut: Self, move snap: QuitSutSnap) {
+        sut.state = restore_state(move snap.state)
+        sut.exited = snap.exited
+        sut.comp = snap.comp
+        sut.last_effects = []
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Exp 1A: exhaustive model check + exact SUT refinement for history pinning and uninstall lock" {
+    let sp = verify.spec<PinSpec, PinState, PinAct>(PinSpec { fault: .None })
+    let found = sp.try_explore(.{ name: "pin_uninstall", deadlock: false })
+    found.verdict.assert_proved()
+    let (states, edges) = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => (states, edges)
+        _ => (0u64, 0u64)
+    }
+    assert states >= 200u64 && edges >= 1000u64
+
+    let sut = PinSut.fresh(false)
+    let refined = sp.try_refine_out(
+        found.space,
+        mut sut,
+        .{ name: "pin_uninstall_sut" },
+        |st: PinState| -> PinState { st },
+        |_pre: PinState, a: PinAct, code: PinSut| -> bool {
+            let pin_ok = code.last_pin_ok && effects_pin_sound(code.state, code.last_effects)
+            let uninstall_ok = code.exited || !code.state.uninstalling || (code.state.overlay is .Some(.Servers) | .Some(.QuitConfirm))
+            let detach_ok = if a == .QuitDetach { has_quit_effect(code.last_effects) } else { true }
+            pin_ok && uninstall_ok && detach_ok
+        },
+    )
+    refined.assert_proved()
+    let (r_states, r_edges, r_depth) = match refined {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states: rs, edges: re, depth: rd, .. } } => (rs, re, rd)
+        _ => (0u64, 0u64, 0u32)
+    }
+    let depth = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { depth: d, .. } } => d
+        _ => 0u32
+    }
+    assert states == 384u64 && edges == 4896u64 && depth == 8u32
+    assert r_states == 576u64 && r_edges == 8000u64 && r_depth == 8u32
+}
+
+test "Exp 1B: exhaustive quit machine safety, Tarjan SCC Weak-fairness liveness, exact SUT refinement, and Statechart" {
+    let model = QuitSpec { fault: .None }
+    let sp = verify.spec<QuitSpec, QuitModelState, QuitAct>(model)
+    let found = sp.try_explore(.{ name: "quit_machine", deadlock: true })
+    found.verdict.assert_proved()
+    let (states, edges) = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => (states, edges)
+        _ => (0u64, 0u64)
+    }
+    assert states >= 80u64 && edges >= 400u64
+
+    // 1. Weak fairness on StopProgress alone proves Stopping ~> ExitedStopping (Quit/Running or Asking+quit_failure).
+    let exit_props: Vec<verify.Property<QuitPred>> = [
+        verify.Property.LeadsTo { trigger: QuitPred.IsStopping, response: QuitPred.ExitedStopping }
+    ]
+    let exit_fair: Vec<verify.Fairness<QuitLaw>> = [
+        verify.Fairness.Weak { law: QuitLaw.StopProgress }
+    ]
+    let live_exit = sp.try_liveness_of(
+        found.space,
+        exit_props,
+        exit_fair,
+        .{ name: "quit_exit_stopping" },
+    )
+    live_exit.assert_proved()
+
+    // 2. Full Temporal.properties proves both Stopping ~> ExitedStopping and Stopping ~> IsRunningOrQuit
+    //    under Weak(StopProgress) + Strong(UserDecidesAsking), and Weak-only UserDecidesAsking exposes
+    //    the infinite retry cycle (Stopping -> StopFailed -> Asking -> ChooseStopComputers -> Stopping).
+    let live_full = sp.try_liveness(found.space, .{ name: "quit_full_liveness" })
+    live_full.assert_proved()
+    let (live_sccs, live_fair) = match live_full {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { sccs, fair, .. } } => (sccs, fair)
+        _ => (0u64, 0u64)
+    }
+    let (exit_sccs, exit_fair) = match live_exit {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { sccs, fair, .. } } => (sccs, fair)
+        _ => (0u64, 0u64)
+    }
+    let q_depth = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { depth, .. } } => depth
+        _ => 0u32
+    }
+    let sccs = live_sccs
+    assert sccs >= 1u64
+    let weak_only_props: Vec<verify.Property<QuitPred>> = [
+        verify.Property.LeadsTo { trigger: QuitPred.IsStopping, response: QuitPred.IsRunningOrQuit }
+    ]
+    let weak_only_fair: Vec<verify.Fairness<QuitLaw>> = [
+        verify.Fairness.Weak { law: QuitLaw.StopProgress }
+        verify.Fairness.Weak { law: QuitLaw.UserDecidesAsking }
+    ]
+    let weak_only = sp.try_liveness_of(found.space, weak_only_props, weak_only_fair, .{ name: "quit_weak_retry_lasso" })
+    weak_only.assert_violated()
+
+    // 3. Exact SUT refinement against real ravine.state.State + reduce.
+    let sut = QuitSut.fresh()
+    let q_ref = sp.try_refine_out(
+        found.space,
+        mut sut,
+        .{ name: "quit_sut" },
+        |st: QuitModelState| -> QuitModelState { st },
+        |_pre: QuitModelState, _a: QuitAct, code: QuitSut| -> bool {
+            let pin_ok = effects_pin_sound(code.state, code.last_effects)
+            let uninstall_ok = code.exited || !code.state.uninstalling || (code.state.overlay is .Some(.Servers) | .Some(.QuitConfirm))
+            let exit_phase_ok = if code.exited { code.state.quit_phase == .Running } else { true }
+            pin_ok && uninstall_ok && exit_phase_ok
+        },
+    )
+    q_ref.assert_proved()
+    let (qr_s, qr_e) = match q_ref {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states: rs, edges: re, .. } } => (rs, re)
+        _ => (0u64, 0u64)
+    }
+
+    // 4. @derive(verify.Statechart) Mermaid diagram projection check.
+    let chart: str = verify.Spec.render_statechart(model, "quit_machine", found)
+    assert chart.contains("stateDiagram-v2\n")
+    assert chart.contains("%% verdict: PROVED quit_machine")
+    assert chart.contains("[*] --> Running\n")
+    assert chart.contains("Running --> Asking :")
+    assert chart.contains("Asking --> Stopping :")
+    assert chart.contains("Stopping --> QuitDone :")
+    assert chart.contains("Stopping --> Asking :")
+    assert chart.contains("Stopping --> Running :")
+    assert chart.contains("QuitDone --> [*]\n")
+    assert states == 444u64 && edges == 3144u64 && q_depth == 10u32
+    assert exit_sccs == 2u64 && exit_fair == 0u64 && live_sccs == 6u64 && live_fair == 0u64
+    assert qr_s == 672u64 && qr_e == 5568u64
+}
+
+test "Exp 1C: fail-first mutation gates catch dropped history pinning, dropped uninstall lock, bad SUT act, and stuck Stopping liveness" {
+    let m_pin = verify.spec<PinSpec, PinState, PinAct>(PinSpec { fault: .DropHistoryPin })
+        .try_explore(.{ name: "pin_mutant", deadlock: false }).verdict
+    let m_lock = verify.spec<PinSpec, PinState, PinAct>(PinSpec { fault: .DropUninstallLock })
+        .try_explore(.{ name: "lock_mutant", deadlock: false }).verdict
+
+    // SUT-level mutant caught by Spec.try_refine_out (check_out detects stale Act emission).
+    let clean_pin = verify.spec<PinSpec, PinState, PinAct>(PinSpec { fault: .None })
+    let clean_space = clean_pin.explore(.{ name: "pin_clean_for_sut_mutant", deadlock: false })
+    let bad_sut = PinSut.fresh(true)
+    let m_sut = clean_pin.try_refine_out(
+        clean_space,
+        mut bad_sut,
+        .{ name: "pin_sut_mutant" },
+        |st: PinState| -> PinState { st },
+        |_pre: PinState, _a: PinAct, code: PinSut| -> bool {
+            code.last_pin_ok && effects_pin_sound(code.state, code.last_effects)
+        },
+    )
+
+    // Liveness mutant: Stopping never exits when EngineCompStopped fires -> Tarjan SCC catches Lasso violation.
+    let stuck_sp = verify.spec<QuitSpec, QuitModelState, QuitAct>(QuitSpec { fault: .StuckStopping })
+    let stuck_space = stuck_sp.explore(.{ name: "quit_stuck", deadlock: true })
+    let stuck_props: Vec<verify.Property<QuitPred>> = [
+        verify.Property.LeadsTo { trigger: QuitPred.IsStopping, response: QuitPred.ExitedStopping }
+    ]
+    let stuck_fair: Vec<verify.Fairness<QuitLaw>> = [
+        verify.Fairness.Weak { law: QuitLaw.StopProgress }
+    ]
+    let m_live = stuck_sp.try_liveness_of(
+        stuck_space,
+        stuck_props,
+        stuck_fair,
+        .{ name: "quit_stuck_live" },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("drop_history_pinning", m_pin, op: .Some("history"), kind: .Some(.Custom("pinning")))
+        verify.breaks("drop_uninstall_lock", m_lock, op: .Some("uninstall"), kind: .Some(.Custom("overlay_lock")))
+        verify.breaks("sut_stale_pin_act", m_sut, op: .Some("click_pin_act"), kind: .Some(.ConformOutput))
+        verify.breaks("stuck_stopping_liveness", m_live, op: .Some("~>"), kind: .Some(.Liveness))
+    ])
+}

@@ -78,5 +78,14 @@ Lock {
       hash: "blake3:723173bbf1b93c0a4665cfe7a8caa41bebd74c4e9836442203e5ff59861bde12"
       path: "pkg/ui/tokens"
     }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/amontlabs/blood.git"
+      version: "0.1.0"
+      commit: "ef0f926d78e455e675d67b8a294786fffabc4bc0"
+      hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
+      path: "pkg/verify"
+      test_only: true
+    }
   ]
 }

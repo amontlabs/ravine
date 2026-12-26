@@ -284,7 +284,7 @@ priv fn Bench.stand(b: Bench, mut page: Page, at_ns: u64) {
     let _ = ravine.state.reduce(mut page.s, .Asks { surface, rows: b.rows.clone(), at_ns })
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn warm_frames(mut b: Bench, page: Page, mut shell: ui.FakeShell) {
     for _ in 0..8u64 {
         b.w.invalidate()

@@ -575,7 +575,7 @@ pub fn valid_ssh_alias(s: str) -> bool {
     true
 }
 
-priv fn valid_conf_path(path: str) -> bool {
+pub fn valid_conf_path(path: str) -> bool {
     if path.is_empty() || path.byte(0) != '/' { return false }
     let seg_start: u64 = 1
     for i in 0..path.len() {

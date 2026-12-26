@@ -38,4 +38,10 @@ Package {
             allow_ffi: true
         }
     ]
+    test_deps: [
+        Dep {
+            name: "verify"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "ef0f926d78e455e675d67b8a294786fffabc4bc0", path: "pkg/verify" }
+        }
+    ]
 }

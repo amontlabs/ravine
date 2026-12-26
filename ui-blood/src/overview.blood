@@ -765,7 +765,7 @@ priv fn draw_axis<Msg>(mut v: ui.View<Msg>, data: OverviewData, rail: f32, width
     let span = data.to_ns.to_f64() - data.from_ns.to_f64()
     v.row("axis", ui.Box { h: .Fixed(AXIS), align: .Center }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, AXIS - 1.0, width, 1.0), look)
-        v.row("lit", ui.Box { w: .Fixed(rail), pad: ui.Insets { left: 54.0 } }) { mut v =>
+        v.row("lit", ui.Box { w: .Fixed(rail), h: .Fill, align: .Center, pad: ui.Insets { left: 54.0 } }) { mut v =>
             if data.screen.lit is .Some(place) {
                 v.text("time", moment(data, data.from_ns + (span * place.at.to_f64()).to_i64()), lit)
             }

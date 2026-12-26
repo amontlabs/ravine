@@ -1,0 +1,510 @@
+/// Experiment 3: Exhaustive epistemic integrity verification over real `ui.Scene` rendering.
+///
+/// Sweeps the full Cartesian product of:
+///   - `RecordLine`: `row: .None` (Unreadable), `.Fact`, `.Report`, `.Gap` × all 7 `RecordKind`
+///     × all `Outcome`s (`.None`, `.Reached`, `.Refused`, `.Failed`)
+///   - `Bench` damage positions: whole, damaged before, damaged AT `is_break`, damaged after,
+///     and `damaged_above` (both ancestor stretch present and dropped ancestor)
+///   - All 4 appearances (`Dark`, `DarkHighContrast`, `Light`, `LightHighContrast`)
+/// plus a randomized `Bench` DAG `verify.property` and `verify.breaks` fail-first mutation gates.
+namespace ravine.verify_epistemic_tests
+
+priv const LEANING_FACE: u8 = 4u8
+priv const SECRET_CANARY: str = "CANARY_RAW_LEAK_9981"
+priv const SECRET_REQ: str = "CANARY_REQ_7712"
+priv const SECRET_CONV: str = "CANARY_CONV_4410"
+priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .DarkHighContrast, .Light, .LightHighContrast]
+priv const ALL_KINDS: [ravine.presenter.RecordKind; 7] = [
+    .ModelCall, .ToolCall, .FileChange, .HostReached, .Control, .Gap, .Report
+]
+priv const ALL_OUTCOMES: [Option<ravine.presenter.Outcome>; 4] = [
+    .None, .Some(.Reached), .Some(.Refused), .Some(.Failed)
+]
+priv const T0: i64 = 1_700_000_000_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+
+priv fn make_look(appearance: ravine.theme.Appearance) -> ravine.parts.Look {
+    ravine.parts.Look {
+        materials: false
+        italic_face: LEANING_FACE
+        ..ravine.parts.Look.of(appearance)
+    }
+}
+
+priv fn make_line(
+    seq: u64,
+    shown: Option<ravine.presenter.Shown>,
+    query: ravine.presenter.RecordKind,
+    outcome: Option<ravine.presenter.Outcome>,
+    unreadable_with_text: bool,
+) -> ravine.presenter.RecordLine {
+    match shown {
+        .None => ravine.presenter.RecordLine {
+            seq, sub: 1
+            row: .None
+            unreadable: .Some("unknown_version")
+            v: .Some(99)
+            text: if unreadable_with_text { .Some("v99 unreadable payload") } else { .None }
+            raw: "{\"v\":99,\"text\":\"CANARY_RAW_LEAK_9981\",\"ms\":42,\"bytes_out\":8192,\"request\":\"CANARY_REQ_7712\",\"conversation\":\"CANARY_CONV_4410\",\"host\":\"secret.internal\"}"
+        }
+        .Some(sh) => {
+            let raw: str = match sh {
+                .Report => "{\"text\":\"program claimed tests passed\"}"
+                .Gap => "{\"missing\":7}"
+                .Fact => match query {
+                    .ModelCall => "{\"model\":\"claude-sonnet\",\"status\":\"200\",\"ms\":120}"
+                    .ToolCall => "{\"tool\":\"bash\",\"command\":\"ls -la\"}"
+                    .FileChange => "{\"op\":\"write\",\"path\":\"src/main.blood\"}"
+                    .HostReached => "{\"host\":\"api.anthropic.com\",\"bytes_out\":512}"
+                    .Control => "{\"kind\":\"checkpoint_created\",\"name\":\"cp-1\"}"
+                    .Gap => "{\"kind\":\"gap_marker\"}"
+                    .Report => "{\"kind\":\"report_fact\",\"text\":\"observed\"}"
+                }
+            }
+            ravine.presenter.RecordLine {
+                seq, sub: 0
+                row: .Some(ravine.presenter.RecordRow { seq, time_ns: T0 + 10 * MINUTE, shown: sh, query, outcome })
+                raw
+            }
+        }
+    }
+}
+
+priv fn make_inspected(line: ravine.presenter.RecordLine) -> ravine.presenter.InspectedLine {
+    ravine.presenter.InspectedLine {
+        seq: line.seq, sub: line.sub, row: line.row
+        unreadable: line.unreadable.clone(), text: line.text.clone(), text_more: line.text_more
+        spoken: line.spoken.clone(), spoken_more: line.spoken_more, raw: line.raw.clone()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DamageCase {
+    Whole
+    BeforeLine
+    AtLineBreak
+    AfterLine
+    DamagedAbovePresent
+    DamagedAboveDropped
+}
+
+priv const ALL_DAMAGE_CASES: [DamageCase; 6] = [
+    .Whole, .BeforeLine, .AtLineBreak, .AfterLine, .DamagedAbovePresent, .DamagedAboveDropped
+]
+
+priv fn make_bench(case: DamageCase, seq: u64) -> ravine.workspace.Bench {
+    let parent_stretch = ravine.workspace.Stretch {
+        computer: 10, name: "parent-vm", from_ns: T0, to_ns: T0 + 10 * MINUTE
+        checkpoints: [ravine.presenter.CheckpointRow { id: 1, created_at_ns: T0 + 5 * MINUTE, trigger: .Asked }]
+    }
+    let own_dmg: Option<ravine.workspace.Damage> = match case {
+        .BeforeLine => .Some(ravine.workspace.Damage { seq: seq - 1, at_ns: T0 + 15 * MINUTE })
+        .AtLineBreak => .Some(ravine.workspace.Damage { seq, at_ns: T0 + 20 * MINUTE })
+        .AfterLine => .Some(ravine.workspace.Damage { seq: seq + 5, at_ns: T0 + 30 * MINUTE })
+        .Whole | .DamagedAbovePresent | .DamagedAboveDropped => .None
+    }
+    let own_stretch = ravine.workspace.Stretch {
+        computer: 1, name: "atlas", from_ns: T0 + 10 * MINUTE, to_ns: T0 + 40 * MINUTE
+        checkpoints: [ravine.presenter.CheckpointRow { id: 2, created_at_ns: T0 + 25 * MINUTE, trigger: .Asked, parent: .Some(1) }]
+        damage: own_dmg, parent_checkpoint: .Some(1)
+    }
+    match case {
+        .DamagedAbovePresent => ravine.workspace.Bench.of([parent_stretch, own_stretch], .Some(10))
+        .DamagedAboveDropped => ravine.workspace.Bench.of([own_stretch], .Some(99))
+        _ => ravine.workspace.Bench.of([parent_stretch, own_stretch], .None)
+    }
+}
+
+priv fn expect_damaged(case: DamageCase) -> bool {
+    case is .BeforeLine | .AtLineBreak | .DamagedAbovePresent | .DamagedAboveDropped
+}
+
+priv struct Harness {
+    s: ravine.state.State
+    look: ravine.parts.Look
+    host: ravine.presenter.FleetHost
+    row: ravine.presenter.ComputerRow
+    actions: ravine.presenter.Actions
+    meta: ravine.presenter.FeedMeta
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn>
+    window: ravine.workspace.Window
+    inspected: ravine.workspace.Inspected
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    screen: ravine.workspace.Screen
+}
+
+priv fn Harness.new(appearance: ravine.theme.Appearance, move line: ravine.presenter.RecordLine, move bench: ravine.workspace.Bench) -> Harness {
+    let s = ravine.state.State.new()
+    let comp = ravine.presenter.FleetComputer { id: 1, name: "atlas", state: .Running, network_mode: .Limited }
+    let host = ravine.presenter.FleetHost {
+        index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some("000000000000000000000000000000e1"), computers: [comp]
+    }
+    let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(ravine.presenter.Fleet { hosts: [host.clone()] })))
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 1 }))
+    let _ = ravine.state.reduce(mut s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut s, .Select(.Some(ravine.state.LineSelection.of(line.seq, line.sub))))
+    let insp = ravine.workspace.Inspected.of(make_inspected(line), 0)
+    let rows = ravine.presenter.RecordRows {
+        rows: [line], has_more: false, is_read: true, code: 0, held: 1
+        may_lack_lines: false, total_lines: 1, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    let window = ravine.workspace.Window.of(0, 1, rows, 0)
+    Harness {
+        s, look: make_look(appearance), host
+        row: ravine.presenter.ComputerRow {
+            id: 1, name: "atlas", state: .Running, network_mode: .Limited, hosts: [], read_hosts: []
+        }
+        actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        meta: ravine.presenter.FeedMeta { lines: 1 }
+        chamber: ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
+        bench
+        columns: Vec.filled(16u64, ravine.presenter.GrainColumn {})
+        window, inspected: insp
+        diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
+        screen: ravine.workspace.Screen.new()
+    }
+}
+
+priv fn draw_harness(h: Harness, mut v: ui.View<ravine.workspace.Event>) {
+    let data = ravine.workspace.WorkspaceData {
+        frame: ui.Rect.new(0.0, 0.0, 1280.0, 480.0), width: 1280.0
+        host: h.host, computer: h.host.computers[0], row: h.row
+        actions: h.actions, meta: h.meta, chamber: h.chamber, bench: h.bench, columns: h.columns
+        window: h.window
+        inspected: .Some(h.inspected)
+        diff: h.diff, diff_gaps: [], since: .None, hosts: [], exchanges: [], panels: [], ssh: "ssh atlas", screen: h.screen
+    }
+    ravine.workspace.draw_workspace(mut v, h.s, data, h.look) { move e => e }
+}
+
+priv fn color_close(a: ui.Color, b: ui.Color) -> bool {
+    (a.r - b.r).abs() < 0.025 && (a.g - b.g).abs() < 0.025 && (a.b - b.b).abs() < 0.025
+}
+
+priv fn u8_close(a: u8, b: u8) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= 3u8
+}
+
+priv fn rgba_matches_color(rgba: [u8; 4], c: ui.Color) -> bool {
+    u8_close(rgba[0], ui.linear_to_srgb_u8(c.r))
+        && u8_close(rgba[1], ui.linear_to_srgb_u8(c.g))
+        && u8_close(rgba[2], ui.linear_to_srgb_u8(c.b))
+}
+
+priv fn quad_color(q: ui.engine.QuadInst) -> ui.Color {
+    let f = std.simd.f16x4.to_array(q.fill)
+    ui.Color { r: f[0].to_f32(), g: f[1].to_f32(), b: f[2].to_f32(), a: f[3].to_f32() }
+}
+
+/// Inspects the actual rendered `FrameBuffers` for row 0 of the Record list and verifies:
+///   1. Epistemic rail geometry strictly separates Fact / Report / Gap / Unreadable (never colliding with Fact).
+///   2. Damaged rows render EVERY rail quad in carmine (`palette.bad`) + 2 break ticks while keeping epistemic shape.
+///   3. Non-Fact summaries NEVER render with upright Fact style (`mono_face` + `palette.ink`).
+///   4. Unreadable rows NEVER leak `line.raw` into any rendered text run, Words, or Inspected.
+priv fn verify_rendered_row_err(
+    w: ui.Scene<ravine.workspace.Event>,
+    fb: ui.engine.FrameBuffers,
+    h: Harness,
+    expected_rail: ravine.parts.Rail,
+    expected_damaged: bool,
+) -> str {
+    let row_id = ui.key("workspace").child("lens").child("rows").child("Record").child("rows").index(0)
+    let .Some(row_rect) = w.rect_of(row_id) else { return "missing row_rect" }
+    let rail_right = row_rect.x + ravine.geometry.EPISTEMIC_RAIL_COLUMN_WIDTH + 0.5
+    let row_h = ravine.theme.LAYOUT_ROW_HEIGHT
+
+    let full_bar_2pt: u64 = 0
+    let dot_rects: u64 = 0
+    let gap_dashes: u64 = 0
+    let hollow_1pt_rails: u64 = 0
+    let break_ticks: u64 = 0
+    let rail_quads: u64 = 0
+    let all_carmine = true
+    let any_carmine = false
+
+    for q in fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        let (qx, qy, qw, qh) = (r[0], r[1], r[2], r[3])
+        // Only inspect rail marks painted inside the row's 14pt rail column (skip full-row background/highlight quads).
+        if qx < row_rect.x - 0.5 || qx + qw > rail_right { continue }
+        if qy < row_rect.y - 0.5 || qy + qh > row_rect.y + row_h + 0.5 { continue }
+        if qw >= 12.0 { continue }
+        let c = quad_color(q)
+        if c.a < 0.05 { continue }
+        rail_quads += 1
+        let is_bad = color_close(c, h.look.palette.bad)
+        if !is_bad { all_carmine = false }
+        if is_bad { any_carmine = true }
+        // Classify exact rail geometry emitted by `epistemic_rail`.
+        if (qh - 1.0).abs() < 0.2 && qw >= 4.0 && qw <= 6.0 {
+            break_ticks += 1
+        } else if (qw - 2.0).abs() < 0.2 && (qh - row_h).abs() < 0.5 {
+            full_bar_2pt += 1
+        } else if (qw - 2.0).abs() < 0.2 && qh <= 2.2 {
+            dot_rects += 1
+        } else if (qw - 2.0).abs() < 0.2 && qh >= 5.0 && qh <= 13.0 {
+            gap_dashes += 1
+        } else if (qw - 1.0).abs() < 0.2 && (qh - row_h).abs() < 0.5 {
+            hollow_1pt_rails += 1
+        }
+    }
+
+    if rail_quads == 0 { return "rail_quads == 0" }
+    if expected_damaged {
+        if !all_carmine || break_ticks != 2 { return "damaged color/ticks mismatch: all_carmine=$all_carmine ticks=$break_ticks" }
+    } else {
+        if any_carmine || break_ticks != 0 { return "whole color/ticks mismatch: any_carmine=$any_carmine ticks=$break_ticks" }
+    }
+
+    let shape_ok = match expected_rail {
+        .Fact => full_bar_2pt == 1 && dot_rects == 0 && gap_dashes == 0 && hollow_1pt_rails == 0
+        .Report => full_bar_2pt == 0 && dot_rects >= 4 && gap_dashes == 0 && hollow_1pt_rails == 0
+        .Gap => full_bar_2pt == 0 && dot_rects == 0 && gap_dashes == 2 && hollow_1pt_rails == 0
+        .Unreadable => full_bar_2pt == 0 && dot_rects == 0 && gap_dashes == 0 && hollow_1pt_rails == 2
+    }
+    if !shape_ok { return "shape mismatch for $expected_rail: bar=$full_bar_2pt dots=$dot_rects gap=$gap_dashes hollow=$hollow_1pt_rails" }
+
+    // Verify summary text run style (non-Fact NEVER renders as upright Fact: mono_face + palette.ink).
+    // `encode_gpu` leaves `fb.text` empty on the zero-copy fast path and indexes `w.slab.v.decl.bytes` directly.
+    let text_bytes: [u8] = if fb.text.len() > 0 { fb.text.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let words = h.window.words[0]
+    if !words.summary.is_empty() {
+        let saw_summary = false
+        for run in fb.runs {
+            if run.size_milli == 0u16 { continue }
+            let rr = std.simd.f32x4.to_array(run.rect)
+            let sh = std.simd.f32x2.to_array(run.shift)
+            let ry = rr[1] + sh[1]
+            if ry < row_rect.y - 2.0 || ry > row_rect.y + row_h + 2.0 { continue }
+            let off = run.byte_off.to_u64()
+            let len = run.byte_len.to_u64()
+            if off + len > text_bytes.len() { continue }
+            let txt = std.text.from_utf8_lossy(text_bytes[off..off + len])
+            if txt == words.summary {
+                saw_summary = true
+                let is_upright_fact_style = run.face == h.look.mono_face && rgba_matches_color(run.rgba, h.look.palette.ink)
+                match expected_rail {
+                    .Fact => if !is_upright_fact_style { return "Fact summary not upright mono+ink" }
+                    .Report => if is_upright_fact_style || run.face != h.look.italic_face || !rgba_matches_color(run.rgba, h.look.palette.ink2) { return "Report summary wrong style" }
+                    .Gap | .Unreadable => if is_upright_fact_style || !rgba_matches_color(run.rgba, h.look.palette.ink2) { return "Gap/Unreadable summary wrong style" }
+                }
+            }
+        }
+        if !saw_summary { return "missing summary run '${words.summary}'" }
+    }
+
+    // Verify Unreadable NEVER leaks `line.raw` into Words, Inspected, or ANY rendered text run on screen.
+    if expected_rail == .Unreadable {
+        if words.summary.contains(SECRET_CANARY) || words.summary.contains(SECRET_REQ) { return "Unreadable leaked summary" }
+        if !words.metric.is_empty() || !words.call.is_empty() { return "Unreadable leaked metric/call: '${words.metric}' '${words.call}'" }
+        if words.spoken.contains("42 ms") || words.spoken.contains(SECRET_CANARY) || words.spoken.contains(SECRET_REQ) { return "Unreadable leaked spoken" }
+        if !h.inspected.fields.is_empty() { return "Unreadable leaked fields" }
+        let shown = h.inspected.shown()
+        if shown.contains(SECRET_CANARY) || shown.contains(SECRET_REQ) || shown.contains(SECRET_CONV) { return "Unreadable leaked shown" }
+        for run in fb.runs {
+            let off = run.byte_off.to_u64()
+            let len = run.byte_len.to_u64()
+            if off + len > text_bytes.len() { continue }
+            let txt = std.text.from_utf8_lossy(text_bytes[off..off + len])
+            if txt.contains(SECRET_CANARY) || txt.contains(SECRET_REQ) || txt.contains(SECRET_CONV) || txt == "42 ms" {
+                return "Unreadable leaked run '$txt'"
+            }
+        }
+    }
+
+    // Strict layout lint + WCAG contrast lint across the real rendered Scene!
+    let lint_out = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    ui.lint_contrast(w, ui.ContrastConfig { theme: if h.look.appearance.is_dark() { .Dark } else { .Light } }, mut lint_out)
+    if !lint_out.is_empty() {
+        return "lint finding: ${lint_out[0].rule.slug()} ${lint_out[0].detail}"
+    }
+    ""
+}
+
+/// Pure epistemic classifier + fail-first mutation check model.
+priv fn check_epistemic_classification(
+    line: ravine.presenter.RecordLine,
+    mutant_report_as_fact: bool,
+    mutant_leak_unreadable_raw: bool,
+) -> bool {
+    let words = ravine.workspace.Words.of(line, 0)
+    let insp = ravine.workspace.Inspected.of(make_inspected(line), 0)
+    let rail: ravine.parts.Rail = match line.row {
+        .None => .Unreadable
+        .Some(row) => match row.shown {
+            .Fact => .Fact
+            .Report => if mutant_report_as_fact { .Fact } else { .Report }
+            .Gap => .Gap
+        }
+    }
+    // 1. Report/Gap/Unreadable must never classify as Fact rail.
+    let raw_is_fact = line.row is .Some(r) && r.shown == .Fact
+    if !raw_is_fact && rail == .Fact { return false }
+    // 2. Unreadable must never expose line.raw in Words or Inspected.
+    if line.row is .None {
+        let shown: str = if mutant_leak_unreadable_raw { line.raw.clone() } else { insp.shown().to_owned() }
+        if !insp.fields.is_empty() { return false }
+        if shown.contains(SECRET_CANARY) || words.summary.contains(SECRET_CANARY) { return false }
+        if !words.metric.is_empty() || !words.call.is_empty() { return false }
+    }
+    true
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Exp 3A: exhaustive Cartesian sweep of RecordLine x RecordKind x Outcome x Damage x Appearance in real ui.Scene" {
+    // 1. Exhaustive pure sweep across ALL (Shown x 7 RecordKind x 4 Outcomes) + Unreadable (with/without text) x 6 DamageCases.
+    let pure_cases: u64 = 0
+    for shown in [ravine.presenter.Shown.Fact, .Report, .Gap] {
+        for kind in ALL_KINDS {
+            for outcome in ALL_OUTCOMES {
+                let line = make_line(20, .Some(shown), kind, outcome, true)
+                assert check_epistemic_classification(line, false, false)
+                pure_cases += 1
+            }
+        }
+    }
+    for with_text in [false, true] {
+        let line = make_line(20, .None, .ModelCall, .None, with_text)
+        assert check_epistemic_classification(line, false, false)
+        pure_cases += 1
+    }
+    assert pure_cases == 86u64
+
+    // 2. Real ui.Scene render + framebuffer quad/run + strict layout & contrast verification across:
+    //    4 appearances × 6 damage positions × representative rows for every epistemic rail (Fact×7 kinds, Report, Gap, Unreadable×2).
+    let scene_cases: u64 = 0
+    for appearance in APPEARANCES {
+        for dmg in ALL_DAMAGE_CASES {
+            let is_dmg = expect_damaged(dmg)
+            // Every non-Fact epistemic class + Fact across all 7 RecordKinds on Whole/AtLineBreak, plus core 4 rails on all 6 damage cases.
+            let samples: Vec<(ravine.presenter.RecordLine, ravine.parts.Rail)> = [
+                (make_line(20, .Some(.Fact), .ModelCall, .None, true), .Fact)
+                (make_line(20, .Some(.Report), .Report, .None, true), .Report)
+                (make_line(20, .Some(.Gap), .Gap, .None, true), .Gap)
+                (make_line(20, .None, .ModelCall, .None, true), .Unreadable)
+                (make_line(20, .None, .ModelCall, .None, false), .Unreadable)
+            ]
+            if dmg is .Whole | .AtLineBreak {
+                samples.push((make_line(20, .Some(.Fact), .ToolCall, .None, true), .Fact))
+                samples.push((make_line(20, .Some(.Fact), .FileChange, .None, true), .Fact))
+                samples.push((make_line(20, .Some(.Fact), .HostReached, .Some(.Reached), true), .Fact))
+                samples.push((make_line(20, .Some(.Fact), .HostReached, .Some(.Refused), true), .Fact))
+                samples.push((make_line(20, .Some(.Fact), .HostReached, .Some(.Failed), true), .Fact))
+                samples.push((make_line(20, .Some(.Fact), .Control, .None, true), .Fact))
+                samples.push((make_line(20, .Some(.Report), .ToolCall, .None, true), .Report))
+                samples.push((make_line(20, .Some(.Gap), .FileChange, .None, true), .Gap))
+            }
+            for (line, expected_rail) in move samples {
+                let bench = make_bench(dmg, 20)
+                let h = Harness.new(appearance, move line, move bench)
+                let w = ui.Scene.open<ravine.workspace.Event>(1024, 1280.0, 480.0)
+                w.prefer(.Instant)
+                let shell = ui.FakeShell {}
+                let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_harness)
+                let fb = ui.engine.FrameBuffers.new()
+                let theme: ui.tokens.Theme = if h.look.appearance.is_dark() { .Dark } else { .Light }
+                ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
+                assert verify_rendered_row_err(w, fb, h, expected_rail, is_dmg) == ""
+                scene_cases += 1
+            }
+        }
+    }
+    assert scene_cases == 184u64
+}
+
+test "Exp 3B: randomized Bench DAG + epistemic RecordLine property check" {
+    verify.property(.{ name: "epistemic_random_bench_dag", seed: 303u64, trials: 120u64 }) { mut t =>
+        let appearance = APPEARANCES[t.pick(4)]
+        let rail_pick = t.pick(4)
+        let kind = ALL_KINDS[t.pick(7)]
+        let outcome = ALL_OUTCOMES[t.pick(4)]
+        let seq = t.uint_span(5u64, 50u64)
+        let shown: Option<ravine.presenter.Shown> = match rail_pick {
+            0 => .Some(.Fact)
+            1 => .Some(.Report)
+            2 => .Some(.Gap)
+            _ => .None
+        }
+        let expected_rail: ravine.parts.Rail = match rail_pick {
+            0 => .Fact
+            1 => .Report
+            2 => .Gap
+            _ => .Unreadable
+        }
+        let line = make_line(seq, shown, kind, outcome, t.bool())
+
+        // Build random 1..=3 stretch Bench with optional ancestor/own damage or damaged_above.
+        let n_stretches = t.uint_span(1u64, 3u64)
+        let stretches: Vec<ravine.workspace.Stretch> = []
+        let cur_t = T0
+        let first_damaged_stretch: Option<u64> = .None
+        let own_damage_seq: Option<u64> = .None
+        for i in 0..n_stretches {
+            let from_ns = cur_t
+            let to_ns = cur_t + 10 * MINUTE
+            cur_t = to_ns
+            let dmg: Option<ravine.workspace.Damage> = if t.pick(3) == 0 {
+                let dseq = if i + 1 == n_stretches { t.uint_span(1u64, 60u64) } else { t.uint_span(1u64, 20u64) }
+                let at_ns = from_ns + (t.uint_span(1u64, 9u64).to_i64()) * MINUTE
+                if first_damaged_stretch is .None {
+                    first_damaged_stretch = .Some(i)
+                    if i + 1 == n_stretches { own_damage_seq = .Some(dseq) }
+                }
+                .Some(ravine.workspace.Damage { seq: dseq, at_ns })
+            } else {
+                .None
+            }
+            stretches.push(ravine.workspace.Stretch {
+                computer: 100 + i, name: "vm-$i", from_ns, to_ns, damage: dmg
+            })
+        }
+        let dmg_above: Option<u64> = match t.pick(4) {
+            0 => .Some(999) // dropped ancestor
+            1 => if n_stretches > 1 { .Some(100) } else { .None }
+            _ => .None
+        }
+        let bench = ravine.workspace.Bench.of(stretches, dmg_above)
+        let expected_dmg: bool = match dmg_above {
+            .Some(_) => true
+            .None => match first_damaged_stretch {
+                .None => false
+                .Some(st_idx) => if st_idx + 1 < n_stretches { true } else { (own_damage_seq ?? 0) <= seq }
+            }
+        }
+        if bench.is_damaged(.None, seq) != expected_dmg { return false }
+
+        let h = Harness.new(appearance, move line, move bench)
+        let w = ui.Scene.open<ravine.workspace.Event>(1024, 1280.0, 480.0)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_harness)
+        let fb = ui.engine.FrameBuffers.new()
+        let theme: ui.tokens.Theme = if h.look.appearance.is_dark() { .Dark } else { .Light }
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
+        let err = verify_rendered_row_err(w, fb, h, expected_rail, expected_dmg)
+        t.show("err", err)
+        err == ""
+    }
+}
+
+test "Exp 3C: fail-first mutation gates catch Report-as-Fact and Unreadable raw-leak regressions" {
+    let m_report = verify.check(.{ name: "mutant_report_as_fact", seed: 11u64, trials: 40u64 }) { mut t =>
+        let line = make_line(10, .Some(.Report), ALL_KINDS[t.pick(7)], .None, true)
+        check_epistemic_classification(line, true, false)
+    }
+    let m_raw = verify.check(.{ name: "mutant_unreadable_raw_leak", seed: 12u64, trials: 40u64 }) { mut t =>
+        let line = make_line(10, .None, .ModelCall, .None, t.bool())
+        check_epistemic_classification(line, false, true)
+    }
+    verify.assert_all_break([
+        verify.breaks("report_as_fact", m_report, op: .Some("property"), kind: .Some(.Custom("falsified")))
+        verify.breaks("unreadable_raw_leak", m_raw, op: .Some("property"), kind: .Some(.Custom("falsified")))
+    ])
+}

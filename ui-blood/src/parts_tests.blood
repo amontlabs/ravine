@@ -168,7 +168,7 @@ priv fn play(mut w: ui.Scene<Msg>, mut page: Page, move steps: Vec<ui.Input>) {
     let _ = ui.Tape { steps: move steps }.run_with(mut w, mut page, mut ui.FakeShell {}, ui.OutlineText {}, draw, on)
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn warm_frames(mut w: ui.Scene<Msg>, page: Page, mut shell: ui.FakeShell) {
     for _ in 0..8u64 {
         w.invalidate()
@@ -1169,7 +1169,7 @@ priv fn kit_spoken(w: ui.Scene<KitMsg>, node: ui.Id) -> (str, str) {
     (move label, move value)
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn warm_kit(mut w: ui.Scene<KitMsg>, kit: Kit, mut shell: ui.FakeShell) {
     for _ in 0..8u64 {
         w.invalidate()

@@ -1,0 +1,549 @@
+/// Experiment 5: Coverage-guided BIR VM fuzzers (`(seed: u64, mut t: std.Tape)`) and differential
+/// oracles (`verify.compare`) across all wire JSON decoders, text/path/host sanitizers, UTF-8 slicing,
+/// and the `read_preview_key` zeroize postcondition.
+namespace ravine.fuzz_parsers_tests
+
+// ===========================================================================
+// Helpers & Generators
+// ===========================================================================
+
+/// Seed JSON corpus fragments for coverage-guided mutation across all 13 wire decoders.
+priv const WIRE_SAMPLES: [str; 13] = [
+    "{\"hosts\":[{\"index\":0,\"is_followed\":true,\"phase\":\"live\",\"reason\":\"none\",\"code\":0,\"computers\":[]}],\"image\":\"\"}"
+    "{\"history\":\"000000000000000000000000000000a1\",\"seq\":1,\"computers\":[],\"secrets\":[],\"attachments\":[],\"links\":[],\"ports\":[],\"operations\":[],\"ask_lines\":[]}"
+    "{\"under_way\":[],\"ended\":[],\"sequences\":[],\"imports\":[],\"failed\":[],\"jobs\":[]}"
+    "{\"rows\":[],\"has_more\":false,\"is_read\":true,\"code\":0,\"held\":0,\"may_lack_lines\":false,\"total_lines\":0,\"total_reports\":0,\"disk\":{}}"
+    "{\"seq\":1,\"sub\":0,\"raw\":\"{}\",\"opinion\":\"\"}"
+    "{\"rows\":[],\"has_more\":false,\"is_partial\":false}"
+    "{\"rows\":[{\"id\":1,\"created_at_ns\":100,\"trigger\":\"asked\"}]}"
+    "{\"allowed\":[\"a.com\"],\"read\":[],\"seen\":[],\"denied\":[]}"
+    "{\"rows\":[{\"id\":1,\"name\":\"k\",\"allowed_hosts\":[],\"attached_computers\":[]}]}"
+    "{\"gaps\":[],\"rows\":[{\"path\":\"a.txt\",\"kind\":\"added\"}]}"
+    "{\"checkpoint\":1,\"file_changes\":[],\"file_gaps\":[],\"other_counts\":[]}"
+    "{\"gap_times\":[10,20]}"
+    "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"none\"}}"
+]
+
+/// Builds adversarial bytes: raw fuzzed bytes, malformed UTF-8, deep nesting, truncated or mutated wire JSON.
+priv fn draw_wire_bytes(mut t: std.Tape, which: u64) -> Vec<u8> {
+    match t.pick(5) {
+        0 => t.bytes(160u64)
+        1 => {
+            // Deeply nested JSON objects/arrays (tests recursion depth limits without trapping).
+            let depth = t.uint_span(4u64, 72u64)
+            let use_arr = t.bool()
+            let out: Vec<u8> = []
+            for _ in 0..depth {
+                if use_arr { out.push('[') } else { out.push('{'); out.push('"'); out.push('a'); out.push('"'); out.push(':') }
+            }
+            out.push('0')
+            let close_n = if t.bool() { depth } else { depth / 2 }
+            for _ in 0..close_n { out.push(if use_arr { ']' } else { '}' }) }
+            out
+        }
+        2 => {
+            // Malformed UTF-8 bytes embedded inside JSON string structure.
+            let out: Vec<u8> = ['{', '"', 'x', '"', ':', '"']
+            let n = t.uint_span(1u64, 24u64)
+            for _ in 0..n { out.push((t.pick(256u64)).to_u8()) }
+            out.push('"'); out.push('}')
+            out
+        }
+        3 => {
+            // Truncate a valid wire JSON sample at an arbitrary byte offset.
+            let sample = WIRE_SAMPLES[which % WIRE_SAMPLES.len()]
+            let cut = t.uint_span(0u64, sample.len())
+            let out: Vec<u8> = []
+            for i in 0..cut { out.push(sample.byte(i)) }
+            out
+        }
+        _ => {
+            // Mutate 1..=4 bytes of a valid wire JSON sample.
+            let sample = WIRE_SAMPLES[which % WIRE_SAMPLES.len()]
+            let out: Vec<u8> = []
+            for i in 0..sample.len() { out.push(sample.byte(i)) }
+            let flips = t.uint_span(1u64, 4u64)
+            for _ in 0..flips {
+                if !out.is_empty() {
+                    let pos = t.pick(out.len())
+                    out[pos] = t.pick(256u64).to_u8()
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn try_decode_all_wire(raw: [u8], which: u64) -> u64 {
+    let ok: u64 = 0
+    match which % 13u64 {
+        0 => if (try std.json.decode_bytes<ravine.presenter.Fleet>(raw)).is_ok() { ok += 1 }
+        1 => if (try std.json.decode_bytes<ravine.presenter.Projection>(raw)).is_ok() { ok += 1 }
+        2 => if (try std.json.decode_bytes<ravine.presenter.Actions>(raw)).is_ok() { ok += 1 }
+        3 => if (try std.json.decode_bytes<ravine.presenter.RecordRows>(raw)).is_ok() { ok += 1 }
+        4 => if (try std.json.decode_bytes<ravine.presenter.InspectedLine>(raw)).is_ok() { ok += 1 }
+        5 => if (try std.json.decode_bytes<ravine.presenter.HistoryRows>(raw)).is_ok() { ok += 1 }
+        6 => if (try std.json.decode_bytes<ravine.presenter.Checkpoints>(raw)).is_ok() { ok += 1 }
+        7 => if (try std.json.decode_bytes<ravine.presenter.HostLists>(raw)).is_ok() { ok += 1 }
+        8 => if (try std.json.decode_bytes<ravine.presenter.Secrets>(raw)).is_ok() { ok += 1 }
+        9 => if (try std.json.decode_bytes<ravine.presenter.Diff>(raw)).is_ok() { ok += 1 }
+        10 => if (try std.json.decode_bytes<ravine.presenter.SinceCheckpoint>(raw)).is_ok() { ok += 1 }
+        11 => if (try std.json.decode_bytes<ravine.presenter.GrainGaps>(raw)).is_ok() { ok += 1 }
+        _ => if (try std.json.decode_bytes<ravine.presenter.JobResult>(raw)).is_ok() { ok += 1 }
+    }
+    ok
+}
+
+/// Generates multibyte UTF-8 text biased to cross the 400-byte `SUMMARY_MAX` boundary with 1/2/3/4-byte scalars.
+priv fn draw_multibyte_text(mut t: std.Tape) -> str {
+    let chunks: [str; 8] = ["a", "Z", " ", "é", "Ω", "中", "🚀", "👨‍👩‍👧"]
+    let target = match t.pick(4) {
+        0 => t.uint_span(0u64, 32u64)
+        1 => t.uint_span(390u64, 420u64) // right across SUMMARY_MAX (400 bytes)!
+        2 => t.uint_span(400u64, 520u64)
+        _ => t.uint_span(0u64, 120u64)
+    }
+    let out = ""
+    while out.len() < target {
+        out.push(chunks[t.pick(chunks.len())])
+    }
+    out
+}
+
+/// Independent reference oracle for `contains_ci` on ASCII inputs using `std.text.lower` + `str.trim()`.
+priv fn oracle_contains_ci_ascii(text: str, query: str) -> bool {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return true }
+    std.text.lower(text).contains(q)
+}
+
+/// Independent reference oracle for `contains_ci` on arbitrary UTF-8 (ASCII whitespace trim + ASCII A-Z fold).
+priv fn oracle_contains_ci_utf8(text: str, query: str) -> bool {
+    let q_bytes: Vec<u8> = []
+    for i in 0..query.len() { q_bytes.push(query.byte(i)) }
+    let lo: u64 = 0
+    let hi: u64 = q_bytes.len()
+    while lo < hi && (q_bytes[lo] == ' ' || (q_bytes[lo] >= 9u8 && q_bytes[lo] <= 13u8)) { lo += 1 }
+    while hi > lo && (q_bytes[hi - 1] == ' ' || (q_bytes[hi - 1] >= 9u8 && q_bytes[hi - 1] <= 13u8)) { hi -= 1 }
+    if lo == hi { return true }
+    let q_norm: Vec<u8> = []
+    for i in lo..hi {
+        let b = q_bytes[i]
+        q_norm.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let t_norm: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        t_norm.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let qn = q_norm.len()
+    let tn = t_norm.len()
+    if qn > tn { return false }
+    for at in 0..=tn - qn {
+        let hit = true
+        for k in 0..qn {
+            if t_norm[at + k] != q_norm[k] { hit = false; break }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Independent label-splitting reference oracle for `ravine.presenter.host_takes_rule`.
+priv fn oracle_host_takes_rule(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let parts = host.split(".")
+    if parts.len() < 2 { return false }
+    let last_label = parts[parts.len() - 1]
+    if last_label == "local" || last_label == "internal" || last_label == "localhost" { return false }
+    if parts.len() >= 2 && parts[parts.len() - 2] == "home" && last_label == "arpa" { return false }
+    for idx in 0..parts.len() {
+        let p = parts[idx]
+        if p.is_empty() || p.len() > 63 { return false }
+        let b0 = p.byte(0)
+        let bn = p.byte(p.len() - 1)
+        if b0 == '-' || b0 == '_' || bn == '-' || bn == '_' { return false }
+        let is_final = idx + 1 == parts.len()
+        if is_final && !(b0 >= 'a' && b0 <= 'z') { return false }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || (c == '_' && !is_final)
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Independent segment-splitting reference oracle for `ravine.app.valid_conf_path`.
+priv fn oracle_valid_conf_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f || b == '"' || b == '`' || b == '$' || b == '\\' || b == '!' { return false }
+    }
+    for seg in path.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+/// Independent reference oracle for `ravine.app.helpers_ravine_path`.
+priv fn oracle_helpers_ravine_path(programs: str) -> str {
+    if !programs.starts_with("/") { return "/Helpers/ravine" }
+    let trimmed = programs.clone()
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let parts = trimmed.split("/")
+    if parts.len() <= 1 { return "/Helpers/ravine" }
+    let head: Vec<str> = []
+    for i in 0..parts.len() - 1 { head.push(parts[i].clone()) }
+    let prefix = std.text.join(head, "/")
+    if prefix.is_empty() { "/Helpers/ravine" } else { "$prefix/Helpers/ravine" }
+}
+
+/// Checks `service_grant_name` wire-name postcondition: 1..=32 bytes of `[a-z0-9-]`, starts with `[a-z]`, no trailing `-`, no `--`.
+priv fn valid_service_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    let b0 = name.byte(0)
+    if !(b0 >= 'a' && b0 <= 'z') { return false }
+    if name.byte(name.len() - 1) == '-' { return false }
+    let prev_dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        if b == '-' && prev_dash { return false }
+        prev_dash = b == '-'
+    }
+    true
+}
+
+/// Draws host-like strings biased toward label/dot/underscore/inside-suffix boundary cases.
+priv fn draw_host_candidate(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => t.ascii(40u64)
+        1 => t.utf8(32u64)
+        2 => {
+            let bases: [str; 8] = ["api", "my_app", "a-b", "-bad", "bad_", "0num", "home", ""]
+            let tlds: [str; 8] = ["com", "dev", "local", "internal", "localhost", "arpa", "a_b", "0x"]
+            let out = bases[t.pick(bases.len())].clone()
+            let extra = t.pick(3)
+            for _ in 0..extra {
+                out.push(".")
+                out.push(bases[t.pick(bases.len())])
+            }
+            out.push(".")
+            out.push(tlds[t.pick(tlds.len())])
+            out
+        }
+        3 => {
+            // Length boundary around 63-byte label and 253-byte host.
+            let n = t.uint_span(60u64, 66u64)
+            let out = ""
+            for _ in 0..n { out.push("a") }
+            out.push(".com")
+            out
+        }
+        _ => {
+            let n = t.uint_span(250u64, 256u64)
+            let out = ""
+            let lbl: u64 = 0
+            while out.len() + 4 < n {
+                if lbl == 60 { out.push("."); lbl = 0 } else { out.push("a"); lbl += 1 }
+            }
+            out.push(".com")
+            out
+        }
+    }
+}
+
+/// Draws path-like strings biased toward `..`, shell metachars, control bytes, and slash runs.
+priv fn draw_path_candidate(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => t.ascii(48u64)
+        1 => t.utf8(48u64)
+        2 => {
+            let toks: [str; 12] = ["/", "a", "b", ".", "..", "...", "ssh", "ravine.conf", "$$HOME", "\"", "`", "\\"]
+            let out = if t.bool() { "/" } else { "" }
+            let n = t.uint_span(1u64, 8u64)
+            for _ in 0..n {
+                out.push(toks[t.pick(toks.len())])
+                if t.bool() { out.push("/") }
+            }
+            out
+        }
+        _ => {
+            let out = "/tmp/"
+            let b = t.pick(128u64).to_u8() & 127u8
+            out.push_byte(b)
+            out.push("/ravine.conf")
+            out
+        }
+    }
+}
+
+/// Pure mutex-free parameterized `PresenterApi` stub so `read_preview_key` runs directly inside the BIR VM fuzzer.
+priv layer PresenterKeyStub(payload: Vec<u8>, fail_code: Option<i32>): ravine.presenter.PresenterApi {
+    fn open(_config: str) fails { ravine.presenter.Error } {}
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } { ravine.presenter.Versions {} }
+    fn show(_view: str) fails { ravine.presenter.Error } {}
+    fn act(_action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } {
+        std.mem.volatile_zero(mut secret)
+        1
+    }
+    fn read_into(_query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        if fail_code is .Some(c) { fail ravine.presenter.Error { code: c } }
+        out.clear()
+        out.push_bytes(payload.view_of())
+    }
+    fn grain_project(_request: ravine.presenter.GrainRequest, mut _columns: [ravine.presenter.GrainColumn]) fails { ravine.presenter.Error } {}
+    fn stratum_counts(_host: u32, _computer: u64, _now_ns: i64, mut _particles: [ravine.presenter.ApertureParticle]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts {}, 0)
+    }
+    fn receipt_aperture(_host: u32, _computer: u64, _from_checkpoint: u64, _to_checkpoint: u64, mut _slots: [ravine.presenter.ReceiptSlot]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts {}, 0)
+    }
+    fn feed_meta(_host: u32, _computer: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } {
+        ravine.presenter.FeedMeta {}
+    }
+    fn close(_mode: ravine.presenter.QuitMode, _timeout_ms: u32) fails { ravine.presenter.Error } {}
+}
+
+priv fn all_zero(buf: [u8]) -> bool {
+    for b in buf { if b != 0u8 { return false } }
+    true
+}
+
+priv fn check_read_preview_key_case(move payload: Vec<u8>, fail_code: Option<i32>, buf_cap: u64) -> bool {
+    let key_vec: Vec<u8> = Vec.filled(buf_cap, 0xA5u8)
+    let key_slice: [u8] = key_vec.slice_mut(0, buf_cap)
+    let scratch = std.bytes.Bytes.new()
+    scratch.push_str("PREFILLED_SECRET_SCRATCH_SENTINEL")
+    let res: Result<ravine.presenter.PreviewKey, ravine.presenter.Error> = provide { PresenterKeyStub(payload, fail_code) } {
+        try ravine.presenter.read_preview_key(1u64, mut key_slice, mut scratch)
+    }
+    // Scratch MUST be truncated-zeroized whenever `read_into` succeeded.
+    if fail_code is .None && !scratch.is_empty() { return false }
+    match res {
+        .Ok(.Key(n)) => {
+            if n > buf_cap { return false }
+            // Tail past `n` MUST remain zeroed!
+            for i in n..buf_cap { if key_slice[i] != 0u8 { return false } }
+            true
+        }
+        .Ok(.Waiting) | .Ok(.Open) | .Ok(.Forgotten) | .Err(_) => {
+            // EVERY error or non-Key outcome MUST wipe the entire key buffer to 0!
+            all_zero(key_slice)
+        }
+    }
+}
+
+// ===========================================================================
+// Tests & Coverage-Guided BIR VM Fuzzers
+// ===========================================================================
+
+test "Exp 5A: fuzz all 13 JSON wire decoders on arbitrary bytes, malformed UTF-8, deep nesting, and truncations" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Exercise multiple decoders per trial to maximize VM coverage across all 13 wire structs.
+    let rounds = t.uint_span(2u64, 8u64)
+    let decoded: u64 = 0
+    for _ in 0..rounds {
+        let which = t.pick(13u64)
+        let raw = draw_wire_bytes(mut t, which)
+        decoded += try_decode_all_wire(raw.view_of(), which)
+    }
+    // Also confirm every valid baseline wire sample decodes cleanly.
+    let baseline_idx = t.pick(WIRE_SAMPLES.len())
+    let sample = WIRE_SAMPLES[baseline_idx]
+    let sample_bytes: Vec<u8> = []
+    for i in 0..sample.len() { sample_bytes.push(sample.byte(i)) }
+    assert try_decode_all_wire(sample_bytes.view_of(), baseline_idx) == 1u64
+}
+
+test "Exp 5B: fuzz Words.of UTF-8 SUMMARY_MAX slicing and Inspected.of on arbitrary raw JSON & Unreadable rows" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let text = draw_multibyte_text(mut t)
+    let raw_str: str = match t.pick(4) {
+        0 => {
+            let q = std.json.encode(text)
+            "{\"text\":$q,\"host\":$q,\"path\":$q,\"model\":$q,\"tool\":$q,\"ms\":42,\"request\":\"req-1\",\"conversation\":\"conv-1\"}"
+        }
+        1 => t.utf8(96u64)
+        2 => std.text.from_utf8_lossy(t.bytes(64u64).view_of())
+        _ => "{\"missing\":99999999999999999999999,\"bytes_out\":123456789,\"bytes_in\":987654321}"
+    }
+    let is_unreadable = t.pick(4) == 0
+    let kinds: [ravine.presenter.RecordKind; 7] = [.ModelCall, .ToolCall, .FileChange, .HostReached, .Control, .Gap, .Report]
+    let showns: [ravine.presenter.Shown; 3] = [.Fact, .Report, .Gap]
+    let row: Option<ravine.presenter.RecordRow> = if is_unreadable {
+        .None
+    } else {
+        .Some(ravine.presenter.RecordRow {
+            seq: t.uint_span(1u64, 10000u64)
+            time_ns: t.int_span(-1_000_000_000i64, 2_000_000_000_000_000_000i64)
+            shown: showns[t.pick(3)]
+            query: kinds[t.pick(7)]
+        })
+    }
+    let line = ravine.presenter.RecordLine {
+        seq: 1, row, text: if t.bool() { .Some(text.clone()) } else { .None }, raw: raw_str.clone()
+    }
+    let w = ravine.workspace.Words.of(line, t.int_span(-43200i64, 43200i64))
+    assert w.summary.len() <= 400u64
+    // Confirm valid UTF-8 scalar iteration over sliced summary.
+    let chars: u64 = 0
+    for _ in w.summary.chars() { chars += 1 }
+    assert chars <= w.summary.len()
+
+    let insp = ravine.workspace.Inspected.of(ravine.presenter.InspectedLine {
+        seq: 1, row, text: line.text.clone(), raw: raw_str
+    }, 0)
+    if is_unreadable {
+        assert w.metric.is_empty() && w.call.is_empty()
+        assert insp.fields.is_empty()
+        let want_shown: str = if line.text is .Some(txt) { txt.clone() } else { "" }
+        assert insp.shown() == want_shown
+    }
+}
+
+test "Exp 5C: differential oracles (verify.compare) for contains_ci, host_takes_rule, valid_conf_path, and helpers_ravine_path" {
+    // 1. contains_ci vs std.text.lower().contains(trim) on ASCII strings.
+    verify.compare<(str, str), bool>(
+        .{ name: "contains_ci_ascii_oracle", seed: 501u64, trials: 300u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> (str, str) { (t.ascii(48u64), t.ascii(16u64)) },
+        |p: (str, str)| -> bool { ravine.workspace.contains_ci(p.0, p.1) },
+        |p: (str, str)| -> bool { oracle_contains_ci_ascii(p.0, p.1) },
+    )
+
+    // 2. contains_ci vs byte-level ASCII case/trim oracle on arbitrary UTF-8 strings.
+    verify.compare<(str, str), bool>(
+        .{ name: "contains_ci_utf8_oracle", seed: 502u64, trials: 300u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> (str, str) { (t.utf8(48u64), t.utf8(16u64)) },
+        |p: (str, str)| -> bool { ravine.workspace.contains_ci(p.0, p.1) },
+        |p: (str, str)| -> bool { oracle_contains_ci_utf8(p.0, p.1) },
+    )
+
+    // 3. host_takes_rule vs independent label-splitting oracle.
+    verify.compare<str, bool>(
+        .{ name: "host_takes_rule_oracle", seed: 503u64, trials: 400u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> str { draw_host_candidate(mut t) },
+        |h: str| -> bool { ravine.presenter.host_takes_rule(h) },
+        |h: str| -> bool { oracle_host_takes_rule(h) },
+    )
+
+    // 4. valid_conf_path vs independent segment-splitting oracle.
+    verify.compare<str, bool>(
+        .{ name: "valid_conf_path_oracle", seed: 504u64, trials: 400u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> str { draw_path_candidate(mut t) },
+        |p: str| -> bool { ravine.app.valid_conf_path(p) },
+        |p: str| -> bool { oracle_valid_conf_path(p) },
+    )
+
+    // 5. helpers_ravine_path vs independent slash-splitting oracle.
+    verify.compare<str, str>(
+        .{ name: "helpers_ravine_path_oracle", seed: 505u64, trials: 300u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> str { draw_path_candidate(mut t) },
+        |p: str| -> str { ravine.app.helpers_ravine_path(p) },
+        |p: str| -> str { oracle_helpers_ravine_path(p) },
+    )
+}
+
+test "Exp 5D: fuzz sanitizers (contains_ci, host_takes_rule, valid_conf_path, service_grant_name, helpers_ravine_path)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // contains_ci
+    let s1 = t.utf8(40u64)
+    let q1 = t.utf8(16u64)
+    assert ravine.workspace.contains_ci(s1, q1) == oracle_contains_ci_utf8(s1, q1)
+
+    // host_takes_rule
+    let host = draw_host_candidate(mut t)
+    assert ravine.presenter.host_takes_rule(host) == oracle_host_takes_rule(host)
+
+    // valid_conf_path + safe_ssh_command hardening
+    let path = draw_path_candidate(mut t)
+    let path_ok = ravine.app.valid_conf_path(path)
+    assert path_ok == oracle_valid_conf_path(path)
+    let fhost = ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0 }
+    let ssh = ravine.presenter.SshInfo { ssh_alias: "atlas", config_installed: false, ssh_command: "ssh evil; rm -rf /" }
+    let cmd = ravine.app.safe_ssh_command(fhost, ssh, .Off, path, "")
+    if path_ok {
+        assert cmd == "ssh -F \"$path\" atlas"
+    } else {
+        assert cmd.is_empty()
+    }
+
+    // service_grant_name postcondition
+    let sid = t.utf8(48u64)
+    let sname = t.utf8(48u64)
+    let port = t.uint_span(0u64, 65535u64).to_u16()
+    let grant = ravine.dock.service_grant_name(sid, sname, port)
+    assert valid_service_name(grant)
+
+    // helpers_ravine_path
+    let hpath = ravine.app.helpers_ravine_path(path)
+    assert hpath == oracle_helpers_ravine_path(path)
+    assert hpath.starts_with("/") && hpath.ends_with("/Helpers/ravine")
+}
+
+test "Exp 5E: fuzz read_preview_key zeroize postcondition across arbitrary wire payloads, errors, and buffer sizes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cap: u64 = match t.pick(5) {
+        0 => 0u64
+        1 => 8u64
+        2 => 63u64
+        3 => 64u64
+        _ => 128u64
+    }
+    let fail_code: Option<i32> = if t.pick(6) == 0 {
+        .Some(t.int_span(1i64, 1020i64).to_i32())
+    } else {
+        .None
+    }
+    let payload: Vec<u8> = match t.pick(7) {
+        0 => {
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"under_way\",\"code\":0,\"result\":null}"
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        1 => {
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":12,\"result\":null}"
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        2 => {
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"none\"}}"
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        3 => {
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"forgotten\"}}"
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        4 => {
+            // Valid key with fuzzed length (0..=80 bytes, exercising both Key(n) and BUFFER_TOO_SMALL!).
+            let klen = t.uint_span(0u64, 80u64)
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"key\",\"data\":\""
+            for _ in 0..klen { s.push("a") }
+            s.push("\"}}")
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        5 => {
+            // Unknown result kind or malformed data type.
+            let s = "{\"id\":1,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"bogus\",\"data\":123}}"
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s.byte(i)) }
+            out
+        }
+        _ => t.bytes(128u64)
+    }
+    assert check_read_preview_key_case(move payload, fail_code, cap)
+}

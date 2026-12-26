@@ -667,6 +667,11 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
             let _ = s.histories.remove(host)
         }
     }
+    // A host unfollowed before its engine ever reported a history is absent from `s.histories`:
+    // still drop any stale confirm, ask standing, or open ask belonging to an unfollowed host.
+    if s.confirm is .Some(confirm) && !followed.contains(confirm.action.host) { s.confirm = .None }
+    s.asks.retain { standing => followed.contains(standing.key.host) }
+    if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
     let active: u32 = 0
     s.locals = []
