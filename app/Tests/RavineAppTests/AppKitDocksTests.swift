@@ -933,6 +933,43 @@ private final class DocksSim: @unchecked Sendable {
         await f.close()
     }
 
+    @Test func emptyPresetsPickersAreHiddenAndBoundaryDockFitsPortsAndSecretsAt800pt() async throws {
+        let f = try DockFixture()
+        let c = f.sim.addComputer("api", mode: .limited, state: .running)
+        let gh = f.sim.addSecret("github-pat", hosts: ["api.github.com"])
+        f.sim.runImmediate(
+            .allowHost(computer: c, host: "api.anthropic.com"),
+            .allowHost(computer: c, host: "api.github.com"),
+            .allowHost(computer: c, host: "pypi.org"),
+            .openPort(computer: c, guestPort: 8080, kind: .forward),
+            .openPort(computer: c, guestPort: 54321, kind: .oneshotCallback),
+            .attachSecret(secret: gh, computer: c, envVar: "GITHUB_TOKEN"))
+        f.h.backend.stageHostLists(PresenterTestWire.hostLists(denied: ["telemetry.example.com", "analytics.vendor.io"]), computer: c)
+        // Clear extensions so zero presets exist.
+        f.h.backend.stageExtensions(.members(["store": .members(["loaded": .bool(true), "refused": .null]), "extensions": .array([])]), host: 0)
+        f.sync()
+
+        // 656pt is BoundaryDock's height in a 1280x800 window with TopBar (40) + WaitingStrip (46) + Spine (58).
+        let boundary = f.boundary(c, height: 656)
+        defer { boundary.close() }
+        try await boundary.shows("boundary settled") { boundary.reads("54321") && boundary.reads("GITHUB_TOKEN") }
+        #expect(boundary.button(DesignCopy.Presets.pick) == nil, "empty Boundary Presets picker must be hidden")
+        let scroll = try #require(boundary.all(OpticalScroll.self).first)
+        let visibleHeight = scroll.contentView.bounds.height
+        let callback = try #require(boundary.view("ravine.dock.boundary.port.54321"))
+        let callbackFrame = callback.convert(callback.bounds, to: scroll.contentView)
+        #expect(callbackFrame.maxY <= visibleHeight, "callback port must not clip at 800pt window (\(callbackFrame.maxY) <= \(visibleHeight))")
+        let secretsTitle = try #require(boundary.all(OpticalLabel.self).first { $0.text == "Secrets attached" })
+        let secretsFrame = secretsTitle.convert(secretsTitle.bounds, to: scroll.contentView)
+        #expect(secretsFrame.maxY <= visibleHeight, "Secrets section must be visible above fold at 800pt (\(secretsFrame.maxY) <= \(visibleHeight))")
+
+        let secrets = f.secrets()
+        defer { secrets.close() }
+        try secrets.press("ravine.panel.secrets.add")
+        #expect(secrets.button(DesignCopy.Presets.pick) == nil, "empty Secrets Presets picker must be hidden")
+        await f.close()
+    }
+
     @Test func aServiceIsRevokedFromAMenuDrawnInTheWindow() async throws {
         let f = try DockFixture()
         let c = f.sim.addComputer("dev-box", mode: .closed)
@@ -1335,6 +1372,21 @@ private final class DocksSim: @unchecked Sendable {
         f.sim.finishAll()
         f.sync()
         try await s.shows("nothing") { s.button("Detach") == nil && s.ghosts.isEmpty }
+        await f.close()
+    }
+
+    @Test func secretPlaceholderFitsFullWidthWithoutTruncation() async throws {
+        let f = try DockFixture()
+        let id = f.sim.addSecret("anthropic-key", hosts: ["api.anthropic.com"])
+        f.sync()
+        let s = f.secrets()
+        defer { s.close() }
+        let written = String(format: "ravine-secret-%016llx", id)
+        try await s.shows("placeholder shown") { s.reads(written) }
+        let label = try #require(s.all(OpticalLabel.self).first { $0.text == written })
+        #expect(
+            label.frame.width >= label.intrinsicContentSize.width - 0.5,
+            "30-char placeholder must fit untruncated (frame=\(label.frame.width) < intrinsic=\(label.intrinsicContentSize.width))")
         await f.close()
     }
 

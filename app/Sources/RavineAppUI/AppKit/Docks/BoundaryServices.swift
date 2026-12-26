@@ -11,10 +11,10 @@ final class BoundaryServices: BoundarySection {
     private let lines = Stack.column(spacing: 0)
     private let ghosts = DockGhosts()
     private let port = OpticalField(
-        DesignCopy.Hosts.servicePort, id: RavineAccessibilityID.boundaryServicePort, face: .mono).leavingOnEscape()
+        DesignCopy.Hosts.servicePort, id: RavineAccessibilityID.boundaryServicePort, face: .mono, compact: true).leavingOnEscape()
     private let name = OpticalField(
-        DesignCopy.Hosts.serviceName, id: RavineAccessibilityID.boundaryServiceName, face: .mono).leavingOnEscape()
-    private let add = OpticalButton(DesignCopy.Hosts.serviceAdd, id: RavineAccessibilityID.boundaryServiceAdd)
+        DesignCopy.Hosts.serviceName, id: RavineAccessibilityID.boundaryServiceName, face: .mono, compact: true).leavingOnEscape()
+    private let add = OpticalButton(DesignCopy.Hosts.serviceAdd, compact: true, id: RavineAccessibilityID.boundaryServiceAdd)
     private let form: Stack
     private let confirm = GrantConfirm(id: RavineAccessibilityID.boundaryServiceGrant)
     private let notice = OpticalNotice()
@@ -27,7 +27,7 @@ final class BoundaryServices: BoundarySection {
 
     override init(_ source: BoundarySource) {
         title = DockTitle(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceTitle))
-        none = OpticalLabel(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceNone), .ink3, size: Plex.Size.small, lines: 0)
+        none = OpticalLabel(ServiceCopy.on(source.host, DesignCopy.Hosts.serviceNone), .ink3, size: Plex.Size.caption, lines: 0)
         form = Stack.filled([port, name, add])
         super.init(source)
         port.fix(width: 72)

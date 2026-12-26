@@ -161,8 +161,10 @@ final class Inspector: Pane {
             return press
         }
         let label = OpticalLabel(field.value, field.tone, face: field.mono ? .mono : .sans, size: 12, lines: 0).selectable()
-        // A hash or a path has no space to break at.
-        if field.mono { label.lineBreakMode = .byCharWrapping }
+        // Paths break cleanly after `/`; unbroken hashes or tokens wrap by character.
+        if field.mono {
+            label.lineBreakMode = (field.value.contains("/") || field.value.contains(" ")) ? .byWordWrapping : .byCharWrapping
+        }
         label.setAccessibilityLabel(field.name)
         return label
     }
@@ -201,15 +203,24 @@ final class Inspector: Pane {
         header.setAccessibilityValue(isOpen ? "open, \(links.count)" : "folded, \(links.count)")
         add(header, spaceAfter: isOpen ? 8 : nil)
         guard isOpen else { return }
-        let rows = Stack.column(links.suffix(Self.listed).reversed().map { link in
-            let lead = OpticalLabel(link.lead, .ink3, face: .mono, size: 12)
-            lead.alignment = .right
-            lead.fix(width: 52)
-            let row = RowButton([
-                lead, OpticalLabel(link.text, link.tone, size: 12).spreading(), OpticalLabel(link.trail, .ink3, face: .mono, size: 11.5).holding(),
-            ], label: [link.lead, link.text, link.trail].filter { !$0.isEmpty }.joined(separator: " "), lit: .e3, height: 26, x: 6, spacing: 8) {
-                [weak self] in self?.onOpen?(link.id)
+        let shown = Array(links.suffix(Self.listed).reversed())
+        let hasLead = shown.contains { !$0.lead.isEmpty }
+        let rows = Stack.column(shown.map { link in
+            var views: [NSView] = []
+            if hasLead {
+                let lead = OpticalLabel(link.lead, .ink3, face: .mono, size: 12)
+                lead.alignment = .right
+                lead.fix(width: 52)
+                views.append(lead)
             }
+            views.append(OpticalLabel(link.text, link.tone, size: 12).spreading())
+            if !link.trail.isEmpty {
+                views.append(OpticalLabel(link.trail, .ink3, face: .mono, size: 11.5).holding())
+            }
+            let row = RowButton(
+                views, label: [link.lead, link.text, link.trail].filter { !$0.isEmpty }.joined(separator: " "),
+                lit: .e3, height: 26, x: 6, spacing: 8
+            ) { [weak self] in self?.onOpen?(link.id) }
             row.isOn = link.isCurrent
             return row
         }, spacing: 0)

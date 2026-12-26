@@ -282,7 +282,12 @@ import Testing
     @Test func aSuggestedVariableIsOneTheEngineTakes() {
         #expect(SecretsDock.envVar(named: "stripe") == "STRIPE_KEY")
         #expect(SecretsDock.envVar(named: "1password") == "_1PASSWORD_KEY")
-        for name in ["", "é", "3d", "a b-c", String(repeating: "x", count: 200)] {
+        #expect(SecretsDock.envVar(named: "anthropic-key") == "ANTHROPIC_KEY")
+        #expect(SecretsDock.envVar(named: "openai_api_key") == "OPENAI_API_KEY")
+        #expect(SecretsDock.envVar(named: "github-token") == "GITHUB_TOKEN")
+        #expect(SecretsDock.envVar(named: "webhook-secret") == "WEBHOOK_SECRET")
+        #expect(SecretsDock.envVar(named: "db-password") == "DB_PASSWORD")
+        for name in ["", "é", "3d", "a b-c", "-key", String(repeating: "x", count: 200), String(repeating: "x", count: 200) + "-key"] {
             #expect(TextKind.envVar.takes(SecretsDock.envVar(named: name)), "\(name)")
         }
     }

@@ -105,8 +105,8 @@ final class AttachForm: Pane {
     private let host: HostID
     private let windowState: WindowState?
     private let picker: OpticalPicker
-    private let variable = OpticalField("ENV_VAR", face: .mono).leavingOnEscape()
-    private let attach = OpticalButton("Attach")
+    private let variable = OpticalField("ENV_VAR", face: .mono, compact: true).leavingOnEscape()
+    private let attach = OpticalButton("Attach", compact: true)
     private let row: Stack
     private let needs = AttachNeedsList()
     private let steps = DockGhosts()
@@ -122,7 +122,7 @@ final class AttachForm: Pane {
         self.bridge = bridge
         self.host = host
         self.windowState = window
-        picker = OpticalPicker(picks, label: label, width: 112)
+        picker = OpticalPicker(picks, label: label, width: 112, compact: true)
         row = Stack.filled([picker, variable, attach])
         super.init()
         pin(Stack.column([steps, row, needs, notice], spacing: 6))

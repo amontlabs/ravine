@@ -333,8 +333,10 @@ private final class AddSecretForm: Pane {
     /// A template fills the name and the hosts. What was pasted as the value stays the person's.
     private func showPresets(_ isEnabled: Bool) {
         let list = (try? bridge.kept(.extensions, on: server)) ?? LoadState()
+        let options = ExtensionPresets.secretOptions(list.value)
+        presets.isHidden = options.isEmpty
         presets.isEnabled = isEnabled
-        presets.show(ExtensionPresets.secretOptions(list.value).map { option in
+        presets.show(options.map { option in
             .init(
                 id: "preset.\(option.id)", title: option.template.template, detail: SecretsDock.presetDetail(option),
                 isChecked: preset?.id == option.id
@@ -403,18 +405,19 @@ private final class SecretLine: Pane {
         self.windowState = window
         let written = String(format: "ravine-secret-%016llx", secret.id)
         placeholder.text = written
+        _ = placeholder.holding(.defaultHigh)
         copy = Pressable(label: "Copy placeholder, \(written)", id: nil, tip: "Copy placeholder", plate: .recessed)
-        copy.pin(Stack.filled([placeholder, Glyph("doc.on.doc", size: 10)], spacing: 5), x: 7)
-        copy.fix(width: 158, height: Metrics.compactHeight)
+        copy.pin(Stack.filled([placeholder, Stack.gap(), Glyph("doc.on.doc", size: 10)], spacing: 6), x: 8)
+        copy.fix(height: Metrics.compactHeight)
         sentTo = Stack.led(by: Glyph("shield"), height: 20, [hosts])
         attach = AttachForm(bridge, host: server, window: window, picks: "Computer", label: "Attach to computer")
         confirm = Pane(Stack.filled([question, cancel, delete]), on: .flat(.carmineWash))
         super.init()
-        let head = Stack.filled([Glyph("key.horizontal"), name, copy, trash])
+        let head = Stack.filled([Glyph("key.horizontal"), name, trash])
         _ = name.spreading(1)
         pin(Stack.column([
-            head, sentTo, lost, attachments, attach, notice, confirm, OpticalDivider(),
-        ], spacing: 8), y: 5)
+            head, copy, sentTo, lost, attachments, attach, notice, confirm, OpticalDivider(),
+        ], spacing: 6), y: 5)
         copy.onPress = { [weak self] in self?.copied(written) }
     }
 
@@ -522,13 +525,21 @@ extension SecretsDock {
     }
 
     /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`TextKind.envVar`),
-    /// whatever the name starts with and however long it is.
+    /// whatever the name starts with and however long it is. Names already ending in `_KEY`,
+    /// `_TOKEN`, `_SECRET`, or `_PASSWORD` are not double-suffixed.
     static func envVar(named name: String) -> String {
-        let suffix = "_KEY"
         let letters = name.uppercased().map { ch -> Character in
             (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
         }
         let start = letters.first?.isNumber == false ? "" : "_"
-        return (start + String(letters)).prefix(AttachNeeds.envVarMax - suffix.count) + suffix
+        let base = start + String(letters)
+        let alreadySuffixed = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"].contains { suffix in
+            base.hasSuffix(suffix) && base.dropLast(suffix.count).contains { $0.isLetter || $0.isNumber }
+        }
+        if alreadySuffixed {
+            return String(base.prefix(AttachNeeds.envVarMax))
+        }
+        let suffix = "_KEY"
+        return base.prefix(AttachNeeds.envVarMax - suffix.count) + suffix
     }
 }

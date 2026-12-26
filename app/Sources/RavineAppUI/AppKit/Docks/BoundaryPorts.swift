@@ -24,8 +24,8 @@ final class BoundaryPorts: BoundarySection {
     private let grants = Stack.column(spacing: 0)
     private let granting = DockGhosts()
     private let range = OpticalField(
-        DesignCopy.Ports.rangePlaceholder, id: RavineAccessibilityID.boundaryPortsGrantField, face: .mono).leavingOnEscape()
-    private let grant = OpticalButton(DesignCopy.Ports.preGrant, tip: DesignCopy.Ports.preGrantWhy)
+        DesignCopy.Ports.rangePlaceholder, id: RavineAccessibilityID.boundaryPortsGrantField, face: .mono, compact: true).leavingOnEscape()
+    private let grant = OpticalButton(DesignCopy.Ports.preGrant, compact: true, tip: DesignCopy.Ports.preGrantWhy)
     private let notice = OpticalNotice()
 
     private let previews: PreviewRequests
@@ -37,12 +37,12 @@ final class BoundaryPorts: BoundarySection {
         let unverified = OpticalBadge(DesignCopy.Ports.unverified.uppercased())
         unverified.toolTip = DesignCopy.Ports.unverifiedWhy
         listening = DockTitle(DesignCopy.Ports.listening, mark: unverified)
-        reported = Stack.column([listening, silent, listeners, Stack.row([more])], spacing: 6)
+        reported = Stack.column([listening, silent, listeners, Stack.row([more])], spacing: 5)
         super.init(source)
-        content.spacing = 16
+        content.spacing = 10
         [
-            Stack.column([title, standing, lines, opening], spacing: 6), reported,
-            Stack.column([grantedTitle, grants, granting, Stack.filled([range, grant]), notice], spacing: 6),
+            Stack.column([title, standing, lines, opening], spacing: 5), reported,
+            Stack.column([grantedTitle, grants, granting, Stack.filled([range, grant]), notice], spacing: 5),
         ].forEach(content.addArrangedSubview)
         more.onPress = { [weak self] in self?.showsAll.toggle() }
         range.onChange = { [weak self] _ in

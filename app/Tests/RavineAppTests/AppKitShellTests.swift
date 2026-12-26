@@ -396,6 +396,20 @@ private final class Shell {
         await s.close()
     }
 
+    @Test func topBarSecretsShowsTitleAndShortcutWhenWideAndCollapsesWhenNarrow() async throws {
+        let s = try await Shell(computers: ["api"])
+        s.window.setContentSize(NSSize(width: 1280, height: 760))
+        try await s.shows("wide secrets button") { s.topBar.bounds.width == 1280 && s.topBar.secrets.title == "Secrets" }
+        let keyCap = s.views(OpticalKeyCap.self, in: s.topBar.secrets).first
+        #expect(keyCap != nil && keyCap?.isHidden == false)
+        #expect(s.text(in: s.topBar.secrets).contains("Secrets") && s.text(in: s.topBar.secrets).contains(DesignCopy.Shortcut.secrets))
+
+        s.window.setContentSize(NSSize(width: 1000, height: 760))
+        try await s.shows("narrow secrets button") { s.topBar.bounds.width == 1000 && s.topBar.secrets.title.isEmpty }
+        #expect(keyCap?.isHidden == true)
+        await s.close()
+    }
+
     // MARK: Keys
 
     @Test func escapeUnwindsOneThingAtATimeAlsoFromAField() async throws {
@@ -889,6 +903,18 @@ private final class Shell {
         autoreleasepool { panel.toggle(under: item) }
         #expect(opened == 2)
         panel.close()
+        await s.close()
+    }
+
+    @Test func deckComputerActionButtonsUseRaisedHighContrastStyle() async throws {
+        let s = try await Shell(computers: ["api"])
+        let deck = HostedView(Deck(s.model, showWindow: {}, quit: {}), width: 340, fills: false)
+        defer { deck.close() }
+        #expect(await deck.settle { deck.button("Pause api") != nil && deck.button("Stop api") != nil && deck.button("Open in window") != nil })
+        for label in ["Pause api", "Stop api", "Open in window"] {
+            let button = try #require(deck.button(label) as? OpticalButton, "\(label)")
+            #expect(button.style == .raised, "\(label) should use .raised plate for crisp contrast on e2")
+        }
         await s.close()
     }
 

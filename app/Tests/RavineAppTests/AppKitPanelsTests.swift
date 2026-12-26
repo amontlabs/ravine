@@ -485,6 +485,47 @@ private final class Answer: @unchecked Sendable {
         await desk.close()
     }
 
+    @Test func jumpToShowsComputersAndCheckpointsAboveFoldAndModalsDimBackdrop() async throws {
+        let desk = try await Desk(computers: ["api", "web", "api-fork"], running: true)
+        let api = desk.id("api")
+        let base: Int64 = 1_764_000_000_000_000_000
+        desk.fleet.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: base + 10_000_000_000, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: base + 20_000_000_000, parent: 1),
+            PresenterTestWire.checkpointRow(id: 3, createdAtNs: base + 30_000_000_000, parent: 2),
+        ], computer: api)
+        desk.winState.openComputer(api)
+        desk.settle()
+
+        let jumpOverlay = JumpToPanel.panel(desk.model)
+        let newOverlay = NewComputerPanel.panel(desk.model, recipes: RecipeService(dataDirectory: desk.fleet.folder.path, run: nil))
+        #expect(jumpOverlay.dims, "JumpToPanel must dim backdrop behind modal")
+        #expect(newOverlay.dims, "NewComputerPanel must dim backdrop behind modal")
+
+        let panel: JumpToPanel = try desk.open(.jumpTo, jumpOverlay)
+        try await desk.shows("computers and checkpoints listed") {
+            panel.items.contains { $0.section == .computers } && panel.items.contains { $0.section == .checkpoints }
+        }
+        let scroll = try #require(desk.views(OpticalScroll.self, in: panel).first)
+        let visibleHeight = scroll.contentView.bounds.height
+        let firstComputer = try #require(desk.views(JumpToRow.self, in: panel).first { $0.item?.section == .computers })
+        let firstCheckpoint = try #require(desk.views(JumpToRow.self, in: panel).first { $0.item?.section == .checkpoints })
+        let computerFrame = firstComputer.convert(firstComputer.bounds, to: scroll.contentView)
+        let checkpointFrame = firstCheckpoint.convert(firstCheckpoint.bounds, to: scroll.contentView)
+        #expect(computerFrame.maxY <= visibleHeight, "first computer must be visible above fold (\(computerFrame.maxY) <= \(visibleHeight))")
+        #expect(checkpointFrame.maxY <= visibleHeight, "first checkpoint must be visible above fold (\(checkpointFrame.maxY) <= \(visibleHeight))")
+
+        // Secondary Go To items remain searchable when typing.
+        try desk.type("diff")
+        #expect(panel.items.contains { $0.id == "lens-diff" })
+
+        // Overflow count reports hidden rows cleanly when more rows exist than fit in the cap.
+        let overflowHeaders: [Bool] = [true] + Array(repeating: false, count: 19)
+        #expect(JumpToPalette.hiddenRowCount(sectionHeaders: overflowHeaders, maxHeight: JumpToPalette.panelMaxListHeight) > 0)
+        #expect(JumpToPalette.hiddenRowCount(sectionHeaders: [true, false, false], maxHeight: JumpToPalette.panelMaxListHeight) == 0)
+        await desk.close()
+    }
+
     // MARK: New computer
 
     @Test func newComputerSendsTheSetUpWaitsOnItAndOpensTheComputer() async throws {

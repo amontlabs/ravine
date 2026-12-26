@@ -723,6 +723,37 @@ private func isNear(_ dot: Dot, _ hex: UInt32) -> Bool {
         #expect(closed == 1)
     }
 
+    @Test func inspectorActionsAlignFlushWithoutLeadAndMonoPathsWrapAtSlashes() throws {
+        let inspector = Inspector(identifier: "lens.inspector")
+        let stage = Stage(inspector, width: 340, height: 600)
+        defer { stage.close() }
+        let path = "/home/ravine/src/app/server/routes.py"
+        let hash = String(repeating: "0", count: 64)
+        inspector.show([
+            .head("File", detail: "1,204"),
+            .section("Fields"),
+            .fields([.init(name: "path", value: path), .init(name: "prev", value: hash)]),
+            .rows("Actions", oldestFirst: [
+                InspectorBlock.Link(id: RowID("raw"), lead: "", text: "Show raw line"),
+                InspectorBlock.Link(id: RowID("copy"), lead: "", text: "Copy JSON"),
+                InspectorBlock.Link(id: RowID("diff"), lead: "", text: "Show in Diff"),
+            ]),
+        ])
+        stage.layout()
+        let labels = descendants(of: inspector).compactMap { $0 as? OpticalLabel }
+        let header = try #require(descendants(of: inspector).compactMap { $0 as? RowButton }.first { $0.accessibilityLabel() == "Actions" })
+        let action = try #require(labels.first { $0.text == "Show in Diff" })
+        let headerX = header.convert(NSPoint.zero, to: inspector).x
+        let actionX = action.convert(NSPoint.zero, to: inspector).x
+        #expect(abs(actionX - headerX) <= 2, "Actions row must align flush with section header (headerX=\(headerX), actionX=\(actionX))")
+
+        let pathLabel = try #require(labels.first { $0.stringValue == path })
+        let hashLabel = try #require(labels.first { $0.stringValue == hash })
+        #expect(pathLabel.lineBreakMode == .byWordWrapping, "mono path should break at / rather than mid-word")
+        #expect(!pathLabel.stringValue.contains("\u{200B}"), "copyable path must stay pure without zero-width spaces")
+        #expect(hashLabel.lineBreakMode == .byCharWrapping, "unbroken hash keeps char wrapping")
+    }
+
     // MARK: Secret field
 
     /// A field in a window, with the keyboard in it and a tracer that keeps what it records.

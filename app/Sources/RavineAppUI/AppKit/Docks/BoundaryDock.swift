@@ -113,9 +113,9 @@ final class BoundaryDock: Pane {
             shell.closeDock(for: .computer(computer))
         }
         let content = Stack.column([
-            notices, BoundaryMode(source), ask, hosts, BoundaryServices(source), seen,
-            BoundaryPorts(source, previews: previews), BoundarySecrets(source), BoundaryExtensions(source),
-        ], spacing: 16)
+            notices, BoundaryMode(source), ask, hosts, seen,
+            BoundaryPorts(source, previews: previews), BoundarySecrets(source), BoundaryServices(source), BoundaryExtensions(source),
+        ], spacing: 12)
         layOut(header: Stack.bar([Stack.row([title, name], spacing: 6)], [close]), body: content)
     }
 
@@ -193,7 +193,7 @@ extension Pane {
         ])
         // A pane runs from its top, so the dock opens on its first section.
         let inset = Pane()
-        inset.pin(body, x: 14, y: 12)
+        inset.pin(body, x: 14, y: 10)
         let whole = Stack.column([bar, OpticalDivider()] + pinned + [OpticalScroll(inset, fills: true)], spacing: 0)
         whole.distribution = .fill
         pin(whole)
@@ -253,7 +253,7 @@ final class BoundarySource {
 /// A part of the boundary dock.
 class BoundarySection: Pane {
     let source: BoundarySource
-    let content = Stack.column(spacing: 6)
+    let content = Stack.column(spacing: 5)
 
     init(_ source: BoundarySource) {
         self.source = source

@@ -15,10 +15,11 @@ final class TopBar: ModelPane, NSPopoverDelegate {
     let ssh: OpticalButton
     let newComputer = OpticalButton("New computer", symbol: "plus", id: ID.topBarNewComputer, tip: "New computer (⌘N)")
     let jumpTo: OpticalButton
-    let secrets = OpticalButton(symbol: "key.horizontal", id: ID.topBarSecrets, label: "Secrets", tip: "Secrets (⌘5)")
+    let secrets: OpticalButton
     private let aperture = ApertureView(side: DesignGeometry.Aperture.titlebarSize)
     private let into = Glyph("chevron.right", size: 9, .ink3), sshMark = Glyph("doc.on.doc", size: 10, .ink3)
     private let jumpKeys = OpticalKeyCap(DesignCopy.Shortcut.jumpTo)
+    private let secretsKeys = OpticalKeyCap(DesignCopy.Shortcut.secrets)
     private let recorder = OpticalBadge("", .attention)
     private let light = CALayer()
 
@@ -40,6 +41,7 @@ final class TopBar: ModelPane, NSPopoverDelegate {
             after: [Glyph("chevron.down", size: 9, .ink3)])
         ssh = OpticalButton(" ", symbol: "terminal", id: ID.topBarSshCopy, label: "", face: .mono, cut: .byTruncatingMiddle, after: [sshMark])
         jumpTo = OpticalButton("Jump to", symbol: "magnifyingglass", id: ID.topBarJumpTo, label: "Jump to", tip: "Jump to (⌘K)", after: [jumpKeys])
+        secrets = OpticalButton("Secrets", symbol: "key.horizontal", id: ID.topBarSecrets, label: "Secrets", tip: "Secrets (⌘5)", after: [secretsKeys])
         super.init(model, background: .e2)
         setGroup(ID.topBar, label: "Top bar")
         layer?.addSublayer(light)
@@ -56,7 +58,7 @@ final class TopBar: ModelPane, NSPopoverDelegate {
         // neither ever to nothing.
         _ = ssh.words.holding(.init(100))
         _ = switcher.words.holding(.init(200))
-        for button in [overview, waiting, newComputer, jumpTo] { _ = button.words.holding() }
+        for button in [overview, waiting, newComputer, jumpTo, secrets] { _ = button.words.holding() }
         NSLayoutConstraint.activate([
             start, left.leadingAnchor.constraint(equalTo: overview.leadingAnchor), left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -6),
             switcher.words.widthAnchor.constraint(lessThanOrEqualToConstant: 180), switcher.words.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
@@ -95,6 +97,8 @@ final class TopBar: ModelPane, NSPopoverDelegate {
         jumpTo.isOn = shell.panel == .jumpTo
         jumpTo.title = isNarrow ? "" : "Jump to"
         jumpKeys.isHidden = isNarrow
+        secrets.title = isNarrow ? "" : "Secrets"
+        secretsKeys.isHidden = isNarrow
         secrets.isOn = shell.dock(for: shell.currentDockHost(for: window))?.isSecrets == true
         secrets.setAccessibilityValue("\(bridge.fleetSummary.secretCount)")
         showRecorder(bridge)

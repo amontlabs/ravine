@@ -13,7 +13,7 @@ final class JumpToPanel: PanelPane {
     static func panel(_ model: ShellModel) -> OverlayPanel {
         let view = JumpToPanel(model)
         return OverlayPanel(
-            view: view, focus: view.field.input, title: "Jump to", id: RavineAccessibilityID.panelJumpTo, width: width, dims: false)
+            view: view, focus: view.field.input, title: "Jump to", id: RavineAccessibilityID.panelJumpTo, width: width, dims: true)
     }
 
     let field = OpticalField(
@@ -38,18 +38,26 @@ final class JumpToPanel: PanelPane {
     private let rows = Stack.column(spacing: 0)
     private let scroll: OpticalScroll
     private let height: NSLayoutConstraint
+    private let overflowBar = Pane()
+    private let overflowLabel = OpticalLabel("", .ink3, size: Plex.Size.micro)
 
     init(_ model: ShellModel) {
         scroll = OpticalScroll(rows, fills: true)
         height = scroll.heightAnchor.constraint(equalToConstant: JumpToRow.height + 10)
         super.init(model)
+        rows.edgeInsets = NSEdgeInsets(top: JumpToPalette.listPadding, left: 0, bottom: JumpToPalette.listPadding, right: 0)
         height.priority = .defaultHigh
         height.isActive = true
         let bar = Pane()
         bar.pin(field, x: 9, y: 9)
         let list = Pane()
         list.pin(scroll, x: 5)
-        pin(Stack.column([bar, OpticalDivider(), list], spacing: 0))
+        overflowLabel.alignment = .center
+        let overflowBox = Pane()
+        overflowBox.pin(overflowLabel, x: 10, y: 5)
+        overflowBar.pin(Stack.column([OpticalDivider(), overflowBox], spacing: 0))
+        overflowBar.isHidden = true
+        pin(Stack.column([bar, OpticalDivider(), list, overflowBar], spacing: 0))
         field.onChange = { [chosen] in chosen.query = $0 }
         field.onArrow = { [weak self] in self?.move($0) }
         field.onSubmit = { [weak self] in self?.submit() }
@@ -99,6 +107,7 @@ final class JumpToPanel: PanelPane {
             needle, in: offered(searching: !needle.isEmpty, history: history), receipt: needle.isEmpty ? nil : receipt(needle))
         if let asking {
             rows.show(confirmation(asking))
+            overflowBar.setShown(false)
             height.constant = rows.fittingSize.height
             return
         }
@@ -121,7 +130,19 @@ final class JumpToPanel: PanelPane {
             blocks = [.group("empty", [.text(said, .ink3, size: Plex.Size.body)], x: 9, y: 12)]
         }
         rows.show(blocks)
-        height.constant = items.isEmpty ? rows.fittingSize.height : JumpToPalette.snappedListHeight(sectionHeaders: heads)
+        if items.isEmpty {
+            overflowBar.setShown(false)
+            height.constant = rows.fittingSize.height
+        } else {
+            let snapped = JumpToPalette.snappedListHeight(sectionHeaders: heads, maxHeight: JumpToPalette.panelMaxListHeight)
+            let hidden = JumpToPalette.hiddenRowCount(sectionHeaders: heads, maxHeight: JumpToPalette.panelMaxListHeight)
+            height.constant = snapped
+            overflowBar.setShown(hidden > 0)
+            if hidden > 0 {
+                overflowLabel.text = "\(hidden) more — scroll or type to filter"
+                scroll.flashScrollers()
+            }
+        }
     }
 
     private static func heading(_ text: String) -> NSView {
@@ -149,14 +170,17 @@ final class JumpToPanel: PanelPane {
         var out: [JumpItem] = []
         func add(
             _ id: String, _ title: String, _ section: JumpItem.Section = .goTo, computer: FleetComputerSummary? = nil,
-            detail: String? = nil, shortcut: String? = nil, closes: Bool = true, _ run: @escaping @MainActor () -> Void
+            detail: String? = nil, shortcut: String? = nil, searchOnly: Bool = false, closes: Bool = true, _ run: @escaping @MainActor () -> Void
         ) {
-            out.append(JumpItem(id: id, title: title, section: section, computer: computer, detail: detail, shortcut: shortcut) {
+            out.append(JumpItem(
+                id: id, title: title, section: section, computer: computer, detail: detail, shortcut: shortcut, searchOnly: searchOnly
+            ) {
                 if closes { shell.close(.jumpTo) }
                 run()
             })
         }
 
+        let inWorkspace = win.activeComputerId != nil
         if let id = win.activeComputerId {
             typealias Keys = DesignCopy.Shortcut
             add("overview", "Overview") {
@@ -167,7 +191,7 @@ final class JumpToPanel: PanelPane {
                 (.record, Keys.recordLens), (.diff, Keys.diffLens), (.network, Keys.networkLens), (.traffic, Keys.trafficLens),
             ]
             for (lens, key) in lenses {
-                add("lens-\(lens.rawValue)", lens.title, detail: win.lens(of: id) == lens ? "shown" : nil, shortcut: key) {
+                add("lens-\(lens.rawValue)", lens.title, detail: win.lens(of: id) == lens ? "shown" : nil, shortcut: key, searchOnly: true) {
                     win.selectLens(lens, computer: id)
                     try? win.syncView(to: bridge, host: host)
                 }
@@ -180,7 +204,7 @@ final class JumpToPanel: PanelPane {
             } else if let head = ((try? bridge.kept(.checkpoints(computer: id), on: host).value) ?? [])
                 .sorted(by: { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }).last?.id
             {
-                add("toggle-receipt", "Receipt of the latest checkpoint", shortcut: Keys.toggleReceipt) {
+                add("toggle-receipt", "Receipt of the latest checkpoint", shortcut: Keys.toggleReceipt, searchOnly: true) {
                     if win.openReceipt(computer: id, span: ReceiptSpan(endingAt: head)) {
                         try? win.syncView(to: bridge, host: host)
                     }
@@ -190,9 +214,9 @@ final class JumpToPanel: PanelPane {
         }
         let dockHost = shell.currentDockHost(for: win)
         add("dock-secrets", "Secrets", shortcut: DesignCopy.Shortcut.secrets) { shell.showSecrets(for: dockHost) }
-        add("panel-extensions", DesignCopy.Extensions.open, closes: false) { shell.open(.extensions) }
+        add("panel-extensions", DesignCopy.Extensions.open, searchOnly: inWorkspace, closes: false) { shell.open(.extensions) }
         for spec in JumpToPalette.serverGoToSpecs(fleet: fleet) {
-            add(spec.id, spec.title, detail: spec.detail, closes: false) {
+            add(spec.id, spec.title, detail: spec.detail, searchOnly: inWorkspace || spec.id != "servers-list", closes: false) {
                 if spec.route == .add, case .live = fleet.addServerStage { fleet.resetAddServer() }
                 shell.openServers(spec.route)
             }
@@ -209,12 +233,12 @@ final class JumpToPanel: PanelPane {
             }
         }
 
-        // The newest checkpoints of every computer: six at rest, all of them while searching.
+        // The newest checkpoints of every computer: three at rest so all sections stay visible, all of them while searching.
         var checkpoints = computers.flatMap { computer in
             ((try? bridge.kept(.checkpoints(computer: computer.id), on: host).value) ?? []).map { (computer: computer, row: $0) }
         }
         checkpoints.sort { ($0.row.createdAtNs, $0.row.id) > ($1.row.createdAtNs, $1.row.id) }
-        for (computer, row) in checkpoints.prefix(searching ? checkpoints.count : 6) {
+        for (computer, row) in checkpoints.prefix(searching ? checkpoints.count : 3) {
             let named = row.label.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
             add(
                 "checkpoint-\(computer.id)-\(row.id)", "#\(row.id)\(named)", .checkpoints,

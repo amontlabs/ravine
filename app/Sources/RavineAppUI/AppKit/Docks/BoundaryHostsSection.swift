@@ -11,9 +11,9 @@ final class BoundaryHosts: BoundarySection {
     private let none = OpticalLabel("", .ink3, size: Plex.Size.small)
     private let lines = Stack.column(spacing: 0), rules = Stack.column(spacing: 0)
     private let ghosts = DockGhosts()
-    private let presets = OpticalPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 100)
-    private let field = OpticalField("host.example.com", face: .mono).leavingOnEscape()
-    private let allow = OpticalButton(DesignCopy.Hosts.allowHost), readHost = OpticalButton(DesignCopy.Hosts.readHost)
+    private let presets = OpticalPicker(DesignCopy.Presets.pick, label: DesignCopy.Presets.pick, width: 96, compact: true)
+    private let field = OpticalField("host.example.com", face: .mono, compact: true).leavingOnEscape()
+    private let allow = OpticalButton(DesignCopy.Hosts.allowHost, compact: true), readHost = OpticalButton(DesignCopy.Hosts.readHost, compact: true)
     private let warning = SignInWarning(cancel: DesignCopy.Presets.addUnread)
     private let notice = OpticalNotice(), presetNotice = OpticalNotice()
     private let presetForm = HostPresetForm()
@@ -110,6 +110,7 @@ final class BoundaryHosts: BoundarySection {
         let bridge = source.bridge, host = source.host, window = source.window
         let list = (try? bridge.kept(.extensions, on: host)) ?? LoadState()
         let options = ExtensionPresets.hostOptions(list.value)
+        presets.isHidden = options.isEmpty
         presets.isEnabled = isLive
         presets.tip = options.isEmpty && !list.isLoading ? DesignCopy.Presets.none : DesignCopy.Presets.pickWhy
         presets.show(options.map { option in

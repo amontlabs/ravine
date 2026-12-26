@@ -185,7 +185,7 @@ final class Deck: ModelPane {
         links.sync(shownLinks.map(Link.init), make: { [model] in DeckLink(model, $0.row) }, update: { _, _ in })
         places.sync(
             (hidden > 0 ? [Place(text: "\(hidden) more in Overview", host: .local)] : []) + asked.places.map { Place(text: $0.text, host: $0.host) },
-            make: { _ in PlaceRow() }, update: { row, place in row.show(place.text) { [weak self] in self?.showOverview(on: place.host) } })
+            make: { _ in PlaceRow(waiting: true) }, update: { row, place in row.show(place.text) { [weak self] in self?.showOverview(on: place.host) } })
 
         computers.sync(Deck.ordered(all, held: asked.held).prefix(Self.fewComputers).map { computer in
             DeckComputer.Shown(
@@ -232,8 +232,9 @@ final class Deck: ModelPane {
 private final class PlaceRow: RowButton {
     private let words = OpticalLabel("", size: Plex.Size.small, cut: .byTruncatingMiddle)
 
-    init() {
-        super.init([words, Stack.gap(), Glyph("chevron.right", size: 9, .ink3)])
+    init(waiting: Bool = false) {
+        let views: [NSView?] = [waiting ? Dot(.amber) : nil, words, Stack.gap(), Glyph("chevron.right", size: 9, waiting ? .ink2 : .ink3)]
+        super.init(views)
         tip = "Answer in Overview"
     }
 
@@ -305,8 +306,9 @@ private final class DeckComputer: ModelPane {
     private let aperture = ApertureView(side: DesignGeometry.Aperture.titlebarSize)
     private let name = OpticalLabel("", weight: .medium, cut: .byTruncatingMiddle), alerts = Stack.row(spacing: 4), busy = Spinner(size: 11)
     private let says = OpticalLabel("", .ink2, size: Plex.Size.small, lines: 0)
-    private let run = OpticalButton(symbol: "play", style: .subtle), stop = OpticalButton(symbol: "stop", style: .subtle)
-    private let show = OpticalButton(symbol: "macwindow", style: .subtle, tip: "Open in window")
+    private let run = OpticalButton(symbol: "play", style: .raised, compact: true)
+    private let stop = OpticalButton(symbol: "stop", style: .raised, compact: true)
+    private let show = OpticalButton(symbol: "macwindow", style: .raised, compact: true, tip: "Open in window")
     private let cancel = OpticalButton("Cancel", compact: true), confirm = OpticalButton("Stop", style: .carmine, compact: true)
     private lazy var answers = Stack.bar([], [StandingControls([cancel, confirm])])
     private let open: @MainActor (UInt64) -> Void
@@ -320,7 +322,7 @@ private final class DeckComputer: ModelPane {
         super.init(model)
         name.widthAnchor.constraint(lessThanOrEqualToConstant: 130).isActive = true
         pin(Stack.column([
-            Stack.bar([aperture, name, alerts], [StandingControls([busy, run, stop, show], spacing: 2)]), says, answers,
+            Stack.bar([aperture, name, alerts], [StandingControls([busy, run, stop, show], spacing: 4)]), says, answers,
         ], spacing: 4))
         cancel.onPress = { [weak self] in self?.confirming = nil }
     }

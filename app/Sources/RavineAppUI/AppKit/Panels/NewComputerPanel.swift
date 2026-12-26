@@ -16,7 +16,7 @@ final class NewComputerPanel: PanelPane {
     /// How the window shows it.
     static func panel(_ model: ShellModel, recipes: RecipeService = .bundled()) -> OverlayPanel {
         let view = NewComputerPanel(model, recipes: recipes)
-        return OverlayPanel(view: view, focus: view.name.input, title: "New computer", id: ID.panelNewComputer, width: width, dims: false)
+        return OverlayPanel(view: view, focus: view.name.input, title: "New computer", id: ID.panelNewComputer, width: width, dims: true)
     }
 
     /// What the person chose and what the dialog sent.

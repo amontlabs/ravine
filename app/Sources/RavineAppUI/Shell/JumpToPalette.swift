@@ -37,6 +37,10 @@ enum JumpToPalette {
 
     static let maxListHeight: CGFloat = 330
 
+    /// Taller list cap for the floating Jump to panel so Go to, Computers, Checkpoints and Actions
+    /// all fit cleanly above the fold on open.
+    static let panelMaxListHeight: CGFloat = 460
+
     /// Computes a list height that ends on a whole row (never cutting through row text and never
     /// ending on a section heading), bounded by `maxHeight`.
     static func snappedListHeight(sectionHeaders: [Bool], maxHeight: CGFloat = maxListHeight) -> CGFloat {
@@ -54,6 +58,23 @@ enum JumpToPalette {
             return total + listPadding
         }
         return lastFit > 0 ? lastFit : maxHeight
+    }
+
+    /// Number of rows that fall below `maxHeight` when the list overflows its viewport.
+    static func hiddenRowCount(sectionHeaders: [Bool], maxHeight: CGFloat = panelMaxListHeight) -> Int {
+        guard !sectionHeaders.isEmpty else { return 0 }
+        var total: CGFloat = listPadding
+        var visible = 0
+        for hasHeader in sectionHeaders {
+            if hasHeader { total += sectionHeight }
+            total += rowHeight
+            if total + listPadding <= maxHeight {
+                visible += 1
+            } else {
+                break
+            }
+        }
+        return max(0, sectionHeaders.count - visible)
     }
 
     /// The row Return opens: the one picked, else the place that matches `query` best, the first of those

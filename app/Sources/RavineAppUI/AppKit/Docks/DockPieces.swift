@@ -37,8 +37,8 @@ final class DockRow: Pane {
         let bar = Stack.bar(leading, trailing)
         // A button at the end lines up its symbol, not its plate, with the text above the list.
         bar.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
-        pin(bar, x: -4, y: high ? 6 : 0)
-        if high { heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true } else { fix(height: 30) }
+        pin(bar, x: -4, y: high ? 4 : 0)
+        if high { heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true } else { fix(height: 26) }
         followPointer()
         show()
     }
@@ -71,7 +71,7 @@ final class DockGhost: Pane {
         super.init()
         pin(PlateView(.ghost), x: 0.5)
         pin(Stack.bar([Spinner(size: 11), progress, subject]), x: 8)
-        fix(height: 30)
+        fix(height: 26)
         setGroup(nil)
     }
 
