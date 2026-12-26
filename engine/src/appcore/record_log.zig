@@ -438,7 +438,7 @@ pub const RecordLog = struct {
         const since: Cut = .{ .log = log, .segment = .{ .computer = 0, .after = from, .through = std.math.maxInt(u64), .kept = said.since }, .places = lines.places };
         var changes: std.ArrayList(*const Entry) = .empty;
         var gaps: std.ArrayList(*const Entry) = .empty;
-        var out: Files = .{ .checkpoint = if (said.at) |at| at.checkpoint else forked_at, .gaps = &.{} };
+        var out: Files = .{ .checkpoint = if (said.at) |at| at.checkpoint else forked_at, .gaps = &.{}, .other_counts = said.other_counts };
         // Both are in the order of the record.
         var next_gap: usize = 0;
         for (log.entries.list.items) |*e| {
@@ -455,7 +455,7 @@ pub const RecordLog = struct {
             }
         }
         out.gaps = gaps.items;
-        if (out.checkpoint == null) return .{ .checkpoint = null, .gaps = out.gaps };
+        if (out.checkpoint == null) return .{ .checkpoint = null, .gaps = out.gaps, .other_counts = said.other_counts };
         out.changes = changes.items;
         out.is_cut = log.isCut(from, std.math.maxInt(u64));
         return out;
@@ -475,6 +475,8 @@ pub const Files = struct {
     is_cut: bool = false,
     /// Every line that says changes of files are missing, whenever, oldest first.
     gaps: []const *const Entry,
+    /// The counts whose lines, when missing, hide no file.
+    other_counts: []const u64 = &.{},
 };
 
 /// The lines of `computer` that `cuts`, those of a receipt oldest first, reach over: after the first number,

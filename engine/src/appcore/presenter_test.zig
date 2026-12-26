@@ -1429,6 +1429,24 @@ test "an entry of History says which line it is of, and computers that are gone 
     try b.expectRead(every_entry, "\"computer_names\":{}");
 }
 
+test "History keeps a computer's record_of and line_seq when the engine's own record holds the same event" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    // Computer 1's own record has network_mode at line_seq 2 (engine_event 2).
+    try b.s.addLine(1, "network_mode", ",\"mode\":\"open\"");
+    // The engine's own record (0) holds the same events at different line numbers, plus an engine-only event.
+    const added = "\"state\":\"stopped\",\"network_mode\":\"open\",\"parent_computer\":null,\"parent_checkpoint\":null";
+    try b.s.addLineFrom(0, "{\"engine_event\":1,\"history\":\"00000000000000000000000000000001\"}", "computer_added", ",\"computer_id\":1,\"name\":\"c1\"," ++ added);
+    try b.s.addLineFrom(0, "{\"engine_event\":10,\"history\":\"00000000000000000000000000000001\"}", "secret_added", ",\"secret\":7,\"name\":\"KEY\"");
+    try b.s.addLineFrom(0, "{\"engine_event\":2,\"history\":\"00000000000000000000000000000001\"}", "network_mode", ",\"computer_id\":1,\"mode\":\"open\"");
+    try b.settle();
+    // Computer 1's record wins over record 0: record_of is 1 with computer 1's line_seq (2), not null / 3.
+    try b.expectRead(every_entry, "\"seq\":2,\"history\":\"00000000000000000000000000000001\",\"time_ns\":2000000000,\"line_seq\":2,\"record_of\":1,\"computer\":1,");
+    // Engine-only events still come from record 0 with record_of: null.
+    try b.expectRead(every_entry, "\"seq\":10,\"history\":\"00000000000000000000000000000001\",\"time_ns\":2000000000,\"line_seq\":2,\"record_of\":null,\"computer\":null,");
+}
+
 const since_one = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}";
 const by_disk = "{\"outside\":\"disk_tap\"}";
 const by_recorder = "{\"outside\":\"recorder\"}";
@@ -1445,7 +1463,7 @@ test "the files since the last checkpoint are those no receipt holds, and a gap 
     try b.s.addLineFrom(1, by_disk, "file_change", ",\"path\":\"/a\",\"count\":{\"id\":7,\"n\":2},\"since\":0");
     try b.settle();
     // It never was at a checkpoint, so nothing is since one.
-    try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":null,\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}");
+    try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":null,\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false,\"other_counts\":[8]}");
 
     // 6: taken. 7 came after it, of before it. The gap 8 is of before it too: it stands before the mark 9.
     try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
@@ -1461,7 +1479,7 @@ test "the files since the last checkpoint are those no receipt holds, and a gap 
     try b.expectLines(since_one, "file_changes", &.{ 10, 11 });
     try b.expectLines(since_one, "file_gaps", &.{8});
     try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":10,\"sub\":0,\"row\":{\"seq\":10,");
-    try b.expectRead(since_one, "\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}");
+    try b.expectRead(since_one, "\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false,\"other_counts\":[8]}");
 
     // 13: the disk says that it lost some; 14 names no number, and 15 no version read.
     try b.s.addLineFrom(1, by_disk, "disk_gap", ",\"since\":1,\"count\":{\"id\":7,\"n\":8}");
@@ -1471,15 +1489,15 @@ test "the files since the last checkpoint are those no receipt holds, and a gap 
     b.s.resyncs = true;
     try b.settle();
     try b.expectLines(since_one, "file_gaps", &.{ 8, 13 });
-    try b.expectRead(since_one, "\"file_gap_count\":1,\"unreadable_count\":2,\"is_cut\":false}");
+    try b.expectRead(since_one, "\"file_gap_count\":1,\"unreadable_count\":2,\"is_cut\":false,\"other_counts\":[8]}");
 
     // Lines let go of before the checkpoint take nothing from what is since it, and later ones may.
     try b.letGo(1, 5);
     try b.expectLines(since_one, "file_changes", &.{ 10, 11 });
-    try b.expectRead(since_one, "\"is_cut\":false}");
+    try b.expectRead(since_one, "\"is_cut\":false,\"other_counts\":[8]}");
     try b.letGo(1, 5);
     try b.expectRead(since_one, "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":11,");
-    try b.expectRead(since_one, "\"is_cut\":true}");
+    try b.expectRead(since_one, "\"is_cut\":true,\"other_counts\":[8]}");
     var len: usize = 0;
     try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), b.p.read("{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":4}}", &.{}, &len));
 }
@@ -1502,6 +1520,51 @@ test "a fork's files are since the checkpoint it was forked at until it is at on
     // It went back to that one.
     try b.expectRead(since, "\"checkpoint\":11,");
     try b.expectLines(since, "file_changes", &.{5});
+}
+
+test "since_checkpoint reports non-disk other_counts with and without a checkpoint and after eviction" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    for ([_][]const u8{
+        "{\"id\":7,\"source\":" ++ by_disk ++ "}",
+        "{\"id\":8,\"source\":{\"outside\":\"boundary\"}}",
+        "{\"id\":9,\"source\":{\"inside\":\"kernel_ring\"}}",
+    }) |opened| {
+        const mark = try std.fmt.allocPrint(b.s.arena(), ",\"mark\":\"count_open\",\"count\":{s},\"process\":70,\"source_version\":2", .{opened});
+        try b.s.addLineFrom(1, by_recorder, "mark", mark);
+    }
+    try b.settle();
+    // Before any checkpoint, non-disk counts (8 and 9) are reported, excluding disk_tap (7).
+    try b.expectRead(since_one, "\"checkpoint\":null,");
+    try b.expectRead(since_one, "\"other_counts\":[8,9]");
+
+    // Evicting count_open lines into let_go before any checkpoint still preserves other_counts.
+    try b.letGo(1, 3);
+    try b.expectRead(since_one, "\"checkpoint\":null,");
+    try b.expectRead(since_one, "\"other_counts\":[8,9]");
+
+    // After a checkpoint is taken and the remaining count_open is evicted, other_counts is still reported.
+    try b.s.addLine(1, "computer_checkpoint", ",\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    b.s.resyncs = true;
+    try b.settle();
+    try b.expectRead(since_one, "\"checkpoint\":1,");
+    try b.expectRead(since_one, "\"other_counts\":[8,9]");
+    try b.letGo(1, 1);
+    try b.expectRead(since_one, "\"checkpoint\":1,");
+    try b.expectRead(since_one, "\"other_counts\":[8,9]");
+}
+
+test "since_checkpoint rejects computer 0 even when the engine record holds checkpoints" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addLineFrom(0, "{\"engine_event\":3,\"history\":\"00000000000000000000000000000001\"}", "computer_checkpoint", ",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true");
+    try b.settle();
+    var out: [4096]u8 = undefined;
+    var len: usize = 0;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), b.p.read("{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":0}}", &out, &len));
+    try testing.expectEqual(@backingInt(Code.invalid_argument), b.p.read("{\"kind\":\"since_checkpoint\",\"data\":{\"host\":1,\"computer\":0}}", &out, &len));
 }
 
 test "the times of a record's gaps are read whole" {
@@ -1618,6 +1681,36 @@ test "the fleet lists the requests that wait for an answer on each host, and cou
     for (host.get("computers").?.array.items, [_]i64{ 2, 0 }) |*computer, count| {
         try testing.expectEqual(count, computer.object.get("waiting_asks").?.integer);
     }
+}
+
+test "fleet exposes each computer's ask_revision as it advances beyond older held asks" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.s.addComputer(2, .stopped, null);
+    try b.settle();
+
+    // Two asks open (revisions 1 and 2), then line 2 closes at revision 5: line 1 stays held at revision 1
+    // while computer 1's ask_revision advances to 5.
+    const second_ask = try askLine(1, 2, .held);
+    b.s.mu.lock();
+    try b.s.emit(.{ .ask_line = try askLine(1, 1, .held) });
+    try b.s.emit(.{ .ask_line = second_ask });
+    try b.s.emit(.{ .ask_line_closed = .{ .computer = @fromBackingInt(1), .fingerprint = second_ask.fingerprint, .line = second_ask.line, .revision = 5 } });
+    b.s.mu.unlock();
+    try b.settle();
+
+    const fleet = try b.read("{\"kind\":\"fleet\"}");
+    defer gpa.free(fleet);
+    const said = try std.json.parseFromSlice(std.json.Value, gpa, fleet, .{});
+    defer said.deinit();
+    const host = said.value.object.get("hosts").?.array.items[0].object;
+    const held = host.get("held_asks").?.array.items;
+    try testing.expectEqual(1, held.len);
+    try testing.expectEqual(@as(i64, 1), held[0].object.get("revision").?.integer);
+    const computers = host.get("computers").?.array.items;
+    try testing.expectEqual(@as(i64, 5), (computers[0].object.get("ask_revision") orelse return error.MissingAskRevision).integer);
+    try testing.expectEqual(@as(i64, 0), (computers[1].object.get("ask_revision") orelse return error.MissingAskRevision).integer);
 }
 
 const key_of_port = "\"do\":{\"kind\":\"preview_key\",\"data\":{\"port\":3}}}";

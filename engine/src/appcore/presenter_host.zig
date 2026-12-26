@@ -921,14 +921,20 @@ pub const Host = struct {
         const engine_events = own.feed.events.items;
         const holds_skipped = h.skipped_to == 0 or (engine_events.len > 0 and engine_events[engine_events.len - 1].seq >= h.skipped_to);
         var is_partial = !holds_skipped or !own_is_whole or own.code != 0;
+        // Put computer records before the engine's own so events held in both keep their computer's `record_of` and `line_seq`.
         const items = try arena.alloc([]const history.Item, h.records.count());
         var whole: std.ArrayList(u64) = .empty;
-        for (items, h.records.keys(), h.records.values()) |*to, computer, held| {
-            to.* = held.feed.events.items;
+        var next: usize = 0;
+        for (h.records.keys(), h.records.values()) |computer, held| {
+            if (computer == 0) continue;
+            items[next] = held.feed.events.items;
+            next += 1;
             const is_whole = held.feed.is_read and !held.feed.log.mayLackLines();
-            if (is_whole and computer != 0) try whole.append(arena, computer);
+            if (is_whole) try whole.append(arena, computer);
             if (h.row(computer) != null and (!is_whole or held.code != 0)) is_partial = true;
         }
+        items[next] = engine_events;
+        std.debug.assert(next + 1 == items.len);
         var names = h.names.keyIterator();
         if (own_is_whole) while (names.next()) |computer| try whole.append(arena, computer.*);
         const told: history.Told = .{ .records = items, .live = h.live.items, .shown = p, .names = h.names, .whole = whole.items, .server = h.config.name };

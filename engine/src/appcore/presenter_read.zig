@@ -99,7 +99,11 @@ fn write(p: *Presenter, arena: std.mem.Allocator, w: *std.Io.Writer, query: *con
         .actions => |q| try actionsOf(p, &jw, try hostOf(p, q.host)),
         .record_rows => |*q| try recordRows(p, arena, &jw, q),
         .record_inspector => |q| try inspector(arena, &jw, try heldOf(p, q.host, q.computer), .{ .seq = q.seq, .sub = q.sub }),
-        .since_checkpoint => |q| try sinceCheckpoint(arena, &jw, try hostOf(p, q.host), try heldOf(p, q.host, q.computer)),
+        .since_checkpoint => |q| {
+            const h = try hostOf(p, q.host);
+            if (q.computer == 0) return error.UnknownComputer;
+            try sinceCheckpoint(arena, &jw, h, try heldOf(p, q.host, q.computer));
+        },
         .grain_gaps => |q| {
             const held = try heldOf(p, q.host, q.computer);
             try begin(&jw);
@@ -201,6 +205,7 @@ fn computerRow(jw: *json.Stringify, h: *const Host, c: *const api.ComputerRow) j
     if (c.pause_cause) |cause| try field(jw, "pause_cause", cause);
     try field(jw, "waiting_links", links);
     try field(jw, "waiting_asks", asks);
+    try field(jw, "ask_revision", c.ask_revision);
     if (h.records.get(id)) |held| {
         try field(jw, "refused", held.counts.of_kind[@backingInt(grain.Kind.denied)]);
         try field(jw, "has_gap", held.counts.has_gap);
@@ -423,6 +428,7 @@ fn sinceCheckpoint(arena: std.mem.Allocator, jw: *json.Stringify, h: *const Host
     try field(jw, "file_gap_count", files.gap_count);
     try field(jw, "unreadable_count", files.unreadable_count);
     try field(jw, "is_cut", files.is_cut);
+    try field(jw, "other_counts", files.other_counts);
     try jw.endObject();
 }
 

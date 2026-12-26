@@ -245,6 +245,19 @@ test "a window reads how a receipt is cut, the files since, the names History ta
     } });
     _ = try w.waitRead(fleet, "\"waiting_asks\":1");
     _ = try w.waitRead(fleet, "\"host\":\"api.example.com\"");
+    // A second held ask advances computer 1's ask_revision beyond the first held line's revision.
+    try mock.observe(.{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = helper_gen,
+        .fingerprint = @splat(0xcd),
+        .host = try .init("api2.example.com"),
+        .port = 0,
+        .method = try .init("GET"),
+        .path = try .init("/v2"),
+        .body_sha256 = null,
+        .rule_version = 1,
+    } });
+    _ = try w.waitRead(fleet, "\"waiting_asks\":2,\"ask_revision\":2");
 
     // What the lines read say of the receipts, of the files since the last and of History.
     try w.show("{\"computer\":1}");
@@ -253,12 +266,20 @@ test "a window reads how a receipt is cut, the files since, the names History ta
     const never_taken = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":99,\"count\":5}}";
     try testing.expect(std.mem.endsWith(u8, try w.read(never_taken), "\"receipt_status\":\"unknown\",\"segments\":[]}"));
     const since = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}";
-    const nothing = "\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false}";
+    const nothing = "\"file_changes\":[],\"file_gaps\":[],\"file_gap_count\":0,\"unreadable_count\":0,\"is_cut\":false,\"other_counts\":[]}";
     try testing.expectEqualStrings("{\"v\":10,\"checkpoint\":2," ++ nothing, try w.waitRead(since, "\"checkpoint\":2,"));
+    var since_zero_len: usize = 0;
+    const since_zero = "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":0}}";
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_presenter_read(w.p, since_zero, since_zero.len, null, 0, &since_zero_len));
     try testing.expectEqualStrings("{\"v\":10,\"gap_times\":[]}", try w.read("{\"kind\":\"grain_gaps\",\"data\":{\"computer\":1}}"));
     const entries = "{\"kind\":\"history_rows\",\"data\":{\"count\":20}}";
     _ = try w.waitRead(entries, "\"line_seq\":1,\"record_of\":1,\"computer\":1,");
     _ = try w.waitRead(entries, "\"computer_names\":{\"1\":\"dev\"}");
+    // Adding a secret reads record 0 (which holds every engine event); computer 1's entries must keep record_of: 1.
+    var secret_val = "SECRET_FOR_RECORD_ZERO".*;
+    try waitDone(&w, try w.act("{\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"secrets\",\"data\":{\"kind\":\"add\",\"data\":{\"name\":\"KEY\",\"allowed_hosts\":[\"a.dev\"]}}}}}", &secret_val));
+    _ = try w.waitRead(entries, "\"record_of\":null,\"computer\":null,\"category\":\"boundary\",\"title\":\"Added secret KEY\"");
+    try testing.expect(std.mem.indexOf(u8, try w.read(entries), "\"line_seq\":1,\"record_of\":1,\"computer\":1,") != null);
 
     // Checked when the window asks, and found damaged once it is.
     const verify = "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":1}}}";

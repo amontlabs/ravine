@@ -943,8 +943,9 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  * out_len. RAVINE_BUFFER_TOO_SMALL says that it is longer, and out_len how long: nothing is taken of a job.
  * query is {"kind":K,"data":{"host":N,...}}, where K is
  *   "fleet": each host, its connection, its computers and what is wrong with their records. A computer has
- *     "waiting_asks":N, its requests that wait for an answer, and a host whose state was read has "held_asks",
- *     those of all its computers, as "ask_lines" of the state writes each;
+ *     "waiting_asks":N, its requests that wait for an answer, and "ask_revision":N, its current ask revision
+ *     for answering one; a host whose state was read has "held_asks", those of all its computers, as
+ *     "ask_lines" of the state writes each;
  *   "projection": the state, as ravine_engine_snapshot gives it;
  *   "actions": what is under way and how the last ones ended, with sequences, imports and jobs;
  *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first.
@@ -962,11 +963,13 @@ RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data
  *     "from" with no "to" is RAVINE_UNKNOWN_RECEIPT;
  *   "since_checkpoint", {"computer":ID}: what the lines held say of the computer's files since the checkpoint its
  *     disk was last at, taken or gone back to, or the one it was forked at: {"v":10,"checkpoint":CP|null,
- *     "file_changes":[ROW,...],"file_gaps":[ROW,...],"file_gap_count":N,"unreadable_count":N,"is_cut":bool}. ROW
- *     is as "record_rows" writes a line, and both lists are oldest first. "file_gaps" are all the lines that say
- *     changes of files are missing, whenever; the rest is since the checkpoint: the gaps that may hide a change,
- *     the lines that cannot be read, and whether lines let go of may be of it. With no "checkpoint", nothing is
- *     said but "file_gaps". Lines that do not read as they must are RAVINE_UNKNOWN_RECEIPT;
+ *     "file_changes":[ROW,...],"file_gaps":[ROW,...],"file_gap_count":N,"unreadable_count":N,"is_cut":bool,
+ *     "other_counts":[ID,...]}. ROW is as "record_rows" writes a line, and both lists are oldest first.
+ *     "file_gaps" are all the lines that say changes of files are missing, whenever, and "other_counts" are the
+ *     counts whose lines, when missing, hide no file (those of lines let go of among them); the rest is since
+ *     the checkpoint: the gaps that may hide a change, the lines that cannot be read, and whether lines let go
+ *     of may be of it. With no "checkpoint", nothing is said but "file_gaps" and "other_counts". Computer 0 is
+ *     RAVINE_UNKNOWN_COMPUTER, and lines that do not read as they must are RAVINE_UNKNOWN_RECEIPT;
  *   "grain_gaps", {"computer":ID}: {"v":10,"gap_times":[NS,...]}, when the gaps of the record were, the last 4096
  *     read at most, in nanoseconds since 1970 and in the order read, those of lines let go of among them;
  *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, written so, and the matcher's opinion of it;

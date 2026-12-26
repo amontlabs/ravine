@@ -765,7 +765,7 @@ fn fleetOverC(failing: std.mem.Allocator, state: *const core.State) !void {
     var len: usize = 0;
     try codeOf(ravine.ravine_presenter_read(p, fleet, fleet.len, &out, out.len, &len));
     try testing.expectEqual(needed, len);
-    for ([_][]const u8{ "\"waiting_asks\":1}", "\"held_asks\":[{\"computer\":1,\"fingerprint\":\"0707", "\"host\":\"unlisted.example\"" }) |holds| {
+    for ([_][]const u8{ "\"waiting_asks\":1,\"ask_revision\":1}", "\"held_asks\":[{\"computer\":1,\"fingerprint\":\"0707", "\"host\":\"unlisted.example\"" }) |holds| {
         try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
     }
 }
