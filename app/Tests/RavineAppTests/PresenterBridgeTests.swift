@@ -1146,6 +1146,9 @@ import Testing
         let boundedRows = try h.bridge.recordRows(
             PresenterRecordWindow(computer: 1, filter: .init(sinceNs: 1_500, untilNs: 3_500), count: 10)).rows
         #expect(boundedRows.map(\.seq) == [3, 4], "since_ns/until_ns filters readable rows while keeping unreadable when kinds==nil && shows==.all")
+        let exclusiveUpperRows = try h.bridge.recordRows(
+            PresenterRecordWindow(computer: 1, filter: .init(sinceNs: 1_500, untilNs: 3_000), count: 10)).rows
+        #expect(exclusiveUpperRows.map(\.seq) == [4], "until_ns is an exclusive upper bound matching recorder and presenter_read")
         let factsOnly = try h.bridge.recordRows(
             PresenterRecordWindow(computer: 1, filter: .init(shows: .facts), count: 10)).rows
         #expect(factsOnly.map(\.seq) == [1], "unreadable rows excluded when shows != .all")

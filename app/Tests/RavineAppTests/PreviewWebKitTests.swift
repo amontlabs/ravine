@@ -245,14 +245,22 @@ final class LoopbackStub: @unchecked Sendable {
                 guard write(c, Data("HTTP/1.1 \(connectStatus)\r\n\r\n".utf8)), !noListener else { return }
                 tunnel = guest
             case .page:
-                if let worker, head[0].hasPrefix("GET /worker.js ") {
-                    return end(c, status: status, body: Data(worker.utf8), type: "text/javascript")
+                if let worker, Self.path(of: head[0]) == "/worker.js" {
+                    return end(c, status: status, body: Data(worker.utf8), type: "application/javascript")
                 }
                 return end(c, status: status, body: Data(page.utf8))
             case .refused(let status):
                 return end(c, status: status, body: Data())
             }
         }
+    }
+
+    private static func path(of requestLine: String) -> String? {
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        let target = String(parts[1])
+        if target.hasPrefix("/") { return target.split(separator: "?", maxSplits: 1).first.map(String.init) }
+        return URL(string: target)?.path
     }
 
     /// The helper's own words for it (`asks_key` in `managed_ports.zig`).
@@ -579,18 +587,18 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
 
     /// Link previews (Force Touch / long press) are disabled so WebKit never previews or prefetches
     /// a link outside the preview window's navigation policy.
-    @Test func theWebViewDisablesLinkPreviews() throws {
+    @Test func theWebViewDisablesLinkPreviews() async throws {
         let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]))
         defer { proxy.stop() }
         let history = Self.history()
         let (controller, _) = try window(proxy: proxy, port: 49_152, history: history, compile: PreviewWindowController.webKitCompile)
-        defer { controller.closeWindow() }
         let view = try #require(controller.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
         #expect(view.allowsLinkPreview == false)
+        await cleanUp(controller, history: history)
     }
 
     /// WebKit holds the service workers of a computer's preview to the content rules of the one opened before,
-    /// also while a worker keeps beating after that window closes and when the preview is opened again:
+    /// also while a worker keeps beating after that window closes and is released and when the preview is opened again:
     /// neither `127.0.0.1` nor `localhost` reaches anything of the Mac's loopback.
     @Test func aServiceWorkerOfAPreviewOpenedAgainReachesNothingOfTheMac() async throws {
         let port = UInt16(49_152)
@@ -608,8 +616,9 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                   let ticks = 0;
                   const id = setInterval(() => {
                     probe();
+                    fetch("/sw-beat?from=tick").catch(() => {});
                     ticks += 1;
-                    if (ticks >= 10) { clearInterval(id); done(); }
+                    if (ticks >= 50) { clearInterval(id); done(); }
                   }, 40);
                 }));
                 e.ports[0].postMessage("beating");
@@ -620,25 +629,39 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             """)
         defer { mac.stop(); proxy.stop() }
         let history = Self.history()
-        for opening in 1...2 {
-            let (window, _) = try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile)
-            window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
-            try await until("the page of opening \(opening)") { window.showsPage }
-            let view = try #require(window.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
-            #expect(view.allowsLinkPreview == false, "opening \(opening)")
-            let said = try await view.callAsyncJavaScript(
-                """
-                const made = await navigator.serviceWorker.register("/worker.js");
-                const worker = made.installing || made.waiting || made.active;
-                return await new Promise((done) => {
-                  const line = new MessageChannel();
-                  line.port1.onmessage = (e) => done(e.data);
-                  worker.postMessage("go", [line.port2]);
-                });
-                """, arguments: [:], in: nil, contentWorld: .page) as? String
-            #expect(said == "blocked,blocked", "opening \(opening)")
-            if opening == 1 {
-                let beating = try await view.callAsyncJavaScript(
+
+        func beats(_ from: String) -> Int {
+            proxy.served.filter { $0[0].contains("/sw-beat?from=\(from) ") }.count
+        }
+
+        // First opening: register the worker, verify both 127.0.0.1 and localhost are blocked,
+        // start it beating, close and release the controller and its web view, and prove the worker
+        // keeps beating after deallocation without reaching the Mac's loopback.
+        weak var releasedFirst: PreviewWindowController?
+        weak var releasedFirstView: WKWebView?
+        let ticksBeforeClose: Int
+        do {
+            var first: PreviewWindowController? = try window(
+                proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile).0
+            releasedFirst = first
+            first?.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+            try await until("the page of opening 1") { first?.showsPage == true }
+            do {
+                let firstView = try #require(first?.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+                releasedFirstView = firstView
+                #expect(firstView.allowsLinkPreview == false, "opening 1")
+                let firstSaid = try await firstView.callAsyncJavaScript(
+                    """
+                    const made = await navigator.serviceWorker.register("/worker.js");
+                    const worker = made.installing || made.waiting || made.active;
+                    return await new Promise((done) => {
+                      const line = new MessageChannel();
+                      line.port1.onmessage = (e) => done(e.data);
+                      worker.postMessage("go", [line.port2]);
+                    });
+                    """, arguments: [:], in: nil, contentWorld: .page) as? String
+                #expect(firstSaid == "blocked,blocked", "opening 1")
+                let beating = try await firstView.callAsyncJavaScript(
                     """
                     const made = await navigator.serviceWorker.ready;
                     const worker = made.active || made.waiting || made.installing;
@@ -649,16 +672,37 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                     });
                     """, arguments: [:], in: nil, contentWorld: .page) as? String
                 #expect(beating == "beating")
-                window.closeWindow()
-                // Let the closed window's service worker beat against 127.0.0.1 and localhost.
-                try await Task.sleep(for: .milliseconds(300))
-            } else {
-                window.closeWindow()
-                try await Task.sleep(for: .milliseconds(150))
+            }
+            ticksBeforeClose = beats("tick")
+            autoreleasepool {
+                first?.closeWindow()
+                first = nil
             }
         }
+        try await until("first preview released and service worker kept beating after close") {
+            releasedFirst == nil && releasedFirstView == nil && beats("tick") >= ticksBeforeClose + 3
+        }
+        #expect(mac.connections == 0, "a service worker still beating after close reached the Mac")
+
+        // Second opening in the same app run: the running service worker stays walled off.
+        let (second, _) = try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile)
+        second.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+        try await until("the page of opening 2") { second.showsPage }
+        let secondView = try #require(second.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+        #expect(secondView.allowsLinkPreview == false, "opening 2")
+        let secondSaid = try await secondView.callAsyncJavaScript(
+            """
+            const made = await navigator.serviceWorker.register("/worker.js");
+            const worker = made.installing || made.waiting || made.active;
+            return await new Promise((done) => {
+              const line = new MessageChannel();
+              line.port1.onmessage = (e) => done(e.data);
+              worker.postMessage("go", [line.port2]);
+            });
+            """, arguments: [:], in: nil, contentWorld: .page) as? String
+        #expect(secondSaid == "blocked,blocked", "opening 2")
         #expect(mac.connections == 0, "a service worker went around the proxy")
-        await cleanUp(try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile).0, history: history)
+        await cleanUp(second, history: history)
     }
 
     /// WebKit could not compile the content rules once, as on a full disk: asked for again, the same

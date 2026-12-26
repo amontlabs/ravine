@@ -1326,7 +1326,7 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
                 if sinceNs != nil || untilNs != nil {
                     guard let timeNs = readRow["time_ns"]?.int64Value else { return false }
                     if let sinceNs, timeNs < sinceNs { return false }
-                    if let untilNs, timeNs > untilNs { return false }
+                    if let untilNs, timeNs >= untilNs { return false }
                 }
             } else if kindsBits != nil || shows != "all" {
                 return false
