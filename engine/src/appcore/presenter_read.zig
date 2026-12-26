@@ -337,7 +337,8 @@ fn lists(f: *const presenter.Filter, e: *const Entry) bool {
             .report => is_report,
         };
         if (!matches_is) return false;
-        if (l.row.time_ns < f.since_ns orelse std.math.minInt(i64) or l.row.time_ns > f.until_ns orelse std.math.maxInt(i64)) return false;
+        if (f.since_ns) |since| if (l.row.time_ns < since) return false;
+        if (f.until_ns) |until| if (l.row.time_ns >= until) return false;
     } else {
         const is_all = switch (f.is) {
             .all => true,
@@ -474,6 +475,7 @@ fn sinceCheckpoint(arena: std.mem.Allocator, jw: *json.Stringify, h: *const Host
 }
 
 fn recordRows(p: *const Presenter, arena: std.mem.Allocator, jw: *json.Stringify, q: *const @FieldType(Query, "record_rows")) Failure!void {
+    if (q.filter.search.len > api.RecordSearchText.capacity) return error.Damaged;
     const held = try heldOf(p, q.host, q.computer);
     const f = &held.feed;
     // A receipt ends at a checkpoint.

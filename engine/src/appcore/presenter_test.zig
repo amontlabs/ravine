@@ -9,6 +9,7 @@ const ask = @import("presenter_ask.zig");
 const presenter = @import("presenter.zig");
 const presenter_engine = @import("presenter_engine.zig");
 const presenter_host = @import("presenter_host.zig");
+const presenter_read = @import("presenter_read.zig");
 const stratum = @import("stratum.zig");
 
 const api = engine.api;
@@ -2668,4 +2669,65 @@ test "record search matches multiword commands and escaped quotes or backslashes
         try b.expectLines(read_q, "rows", case.seqs);
         try b.expectRead(read_q, "\"searched_all\":true");
     }
+}
+
+test "record_rows treats until_ns as an exclusive upper bound across live and disk-fetched rows" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    // seqs 2..29 have timestamps 2s..29s; seq 30 sits at i64 max to verify until_ns == null still admits it.
+    for (0..28) |_| try b.s.addLine(1, "computer_state", ",\"state\":\"running\"");
+    const lines = b.s.records.getPtr(1).?;
+    try lines.append(
+        b.s.arena(),
+        "{\"v\":1,\"seq\":30,\"prev\":\"" ++ &@as([64]u8, @splat('0')) ++ "\",\"time\":\"2262-04-11T23:47:16.854775807Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":30,\"history\":\"00000000000000000000000000000001\"},\"is\":\"fact\",\"kind\":\"computer_state\",\"computer_id\":1,\"state\":\"running\"}",
+    );
+    try b.settle();
+    try b.letGo(1, 20);
+
+    // Live f.log rows: [22s, 25s) includes seq 22 (time == since_ns) and excludes seq 25 (time == until_ns).
+    try b.expectLines(
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"since_ns\":22000000000,\"until_ns\":25000000000}}}",
+        "rows",
+        &.{ 24, 23, 22 },
+    );
+
+    // Disk-fetched disk.extra rows: [5s, 8s) includes seq 5 and excludes seq 8 (time == until_ns).
+    try b.show("{\"computer\":1,\"record\":{\"since_ns\":5000000000,\"until_ns\":8000000000}}");
+    try b.expectLines(
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"since_ns\":5000000000,\"until_ns\":8000000000}}}",
+        "rows",
+        &.{ 7, 6, 5 },
+    );
+
+    // until_ns == null permits std.math.maxInt(i64); explicit until_ns == maxInt(i64) excludes it.
+    try b.expectLines(
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"since_ns\":9223372036854775807}}}",
+        "rows",
+        &.{30},
+    );
+    try b.expectLines(
+        "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"count\":50,\"filter\":{\"since_ns\":9223372036854775807,\"until_ns\":9223372036854775807}}}",
+        "rows",
+        &.{},
+    );
+}
+
+test "record_rows refuses filter.search longer than RecordSearchText.capacity as Damaged" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    try b.settle();
+
+    const max_search: [api.RecordSearchText.capacity]u8 = @splat('a');
+    const over_search: [api.RecordSearchText.capacity + 1]u8 = @splat('a');
+    const ok_q = try std.fmt.allocPrint(gpa, "{{\"kind\":\"record_rows\",\"data\":{{\"computer\":1,\"count\":10,\"filter\":{{\"search\":\"{s}\"}}}}}}", .{&max_search});
+    defer gpa.free(ok_q);
+    const bad_q = try std.fmt.allocPrint(gpa, "{{\"kind\":\"record_rows\",\"data\":{{\"computer\":1,\"count\":10,\"filter\":{{\"search\":\"{s}\"}}}}}}", .{&over_search});
+    defer gpa.free(bad_q);
+
+    try b.expectLines(ok_q, "rows", &.{});
+    var len: usize = 0;
+    try testing.expectError(error.Damaged, presenter_read.answer(b.p, bad_q, &.{}, &len));
+    try testing.expectEqual(@backingInt(Code.invalid_argument), b.p.read(bad_q, &.{}, &len));
 }

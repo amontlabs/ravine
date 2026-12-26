@@ -286,6 +286,7 @@ const Conn = struct {
             return error.EngineUnreachable;
         }
         errdefer c.close();
+        errdefer std.crypto.secureZero(u8, c.buf);
         switch (route.*) {
             // The engine is checked, from the kernel, before one byte is sent to it.
             .local => if (!socket.peerIs(c.fd, opts.expected_uid orelse sys.geteuid())) return error.Unauthenticated,
@@ -762,6 +763,7 @@ pub const Client = struct {
     fn register(self: *Client) Error!void {
         const conn = &self.reads.conn;
         errdefer conn.close();
+        errdefer std.crypto.secureZero(u8, conn.buf);
         if (conn.history != self.reads.pinned) return self.reads.historyChanged();
         socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .register, 0, 0, &conn.nonce, 0) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
