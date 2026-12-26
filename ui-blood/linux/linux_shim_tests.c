@@ -441,19 +441,32 @@ static int subproc_starve(int room, const char *ravine_script) {
     /* Warm up with /bin/sh -c true equivalent. */
     const char *true_bin = (access("/usr/bin/true", X_OK) == 0) ? "/usr/bin/true" : "/bin/true";
     setenv("RAVINE_CLI_BIN", true_bin, 1);
-    if (recipe_alone_subproc() != 1) return 2;
+    uint64_t warm = recipe_alone_subproc();
+    if (warm != 1) {
+        uint8_t werr[4096];
+        uint64_t wlen = ravine_linux_recipe_error(werr, sizeof werr);
+        fprintf(stderr, "  [starve room=%d] warm=%llu werr=[%.*s]\n",
+                room, (unsigned long long)warm, (int)(wlen > 120 ? 120 : wlen), (const char *)werr);
+        return 2;
+    }
 
     struct rlimit few;
     few.rlim_cur = MOST;
     few.rlim_max = MOST;
-    if (setrlimit(RLIMIT_NOFILE, &few) != 0) return 2;
+    if (setrlimit(RLIMIT_NOFILE, &few) != 0) {
+        fprintf(stderr, "  [starve room=%d] setrlimit errno=%d\n", room, errno);
+        return 2;
+    }
 
     while (n < MOST) {
         int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd < 0) break;
         filler[n++] = fd;
     }
-    if (n < room) return 2;
+    if (n < room) {
+        fprintf(stderr, "  [starve room=%d] n=%d < room\n", room, n);
+        return 2;
+    }
     for (int i = 0; i < room; i++) {
         close(filler[--n]);
     }
@@ -472,6 +485,12 @@ static int subproc_starve(int room, const char *ravine_script) {
     setenv("RAVINE_CLI_BIN", true_bin, 1);
     uint64_t after_done = recipe_alone_subproc();
     if (!stdin_ok || was_done > 1 || (was_done == 0) != (elen > 0) || after_done != 1) {
+        uint8_t aerr[4096];
+        uint64_t alen = ravine_linux_recipe_error(aerr, sizeof aerr);
+        fprintf(stderr, "  [starve room=%d] stdin_ok=%d was_done=%llu elen=%llu after_done=%llu err=[%.*s] after_err=[%.*s]\n",
+                room, (int)stdin_ok, (unsigned long long)was_done, (unsigned long long)elen,
+                (unsigned long long)after_done, (int)(elen > 80 ? 80 : elen), (const char *)errbuf,
+                (int)(alen > 80 ? 80 : alen), (const char *)aerr);
         return 2;
     }
     static const char want[] = "The ravine command could not be started.";
@@ -2156,12 +2175,20 @@ static void test_audit_regressions(void) {
     while (waitpid(cpid, &cst, 0) < 0 && errno == EINTR) {}
     CHECK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
 
-    /* [MEDIUM 12] Final output written right on SIGTERM is drained into timed_out_text. */
-    setenv("RAVINE_RECIPE_TIMEOUT_MS", "250", 1);
-    bool term_ok = true;
-    CHECK(run_script_recipe(dir, "trap 'echo term-final-line; exit 0' TERM\nsleep 8 &\nwait\n", &term_ok) && !term_ok);
+    /* [MEDIUM 12] Final output written right on SIGTERM is drained into timed_out_text.
+     * Use begin_recipe_script + test clock so trap is guaranteed installed before SIGTERM fires. */
+    atomic_store(&g_clock_ahead_ms, 0);
+    atomic_store(&g_clock_held_ms, 0);
+    ravine_linux_recipe_set_test_clock(fake_awake_ms);
+    CHECK(begin_recipe_script(dir, "10000",
+        "trap 'echo term-final-line; exit 0' TERM\ntouch begun\nwhile :; do sleep 8 & wait; done\n"));
+    atomic_store(&g_clock_ahead_ms, 10500ULL);
+    uint64_t term_arg = 99;
+    CHECK(wait_for_event(RAVINE_LINUX_RECIPE_DONE, &term_arg, 5000) && term_arg == 0);
     char term_err[4097];
     CHECK(get_recipe_error_str(term_err) > 0 && strstr(term_err, "term-final-line") != NULL);
+    atomic_store(&g_clock_ahead_ms, 0);
+    ravine_linux_recipe_set_test_clock(NULL);
     unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
 
 #ifndef RAVINE_LINUX_WITH_CLIENT
@@ -2187,6 +2214,24 @@ static void test_audit_regressions(void) {
     CHECK(edump != NULL && strstr(edump, "RAVINE_DATA=") == NULL);
     free(edump);
     CHECK(access(forbidden_log, F_OK) != 0);
+
+    /* Uncreated nested data_dir with .. traversal in XDG_STATE_HOME must still detect containment
+     * (regression test for double-slash after .. pop in resolve_canonical_path). */
+    char fresh_data[PATH_MAX], fresh_state[PATH_MAX], fresh_forbidden_log[PATH_MAX];
+    char fresh_env_dump[PATH_MAX], fresh_fake_eng[PATH_MAX];
+    snprintf(fresh_data, sizeof fresh_data, "%s/sub/fresh-data", dir);
+    snprintf(fresh_state, sizeof fresh_state, "%s/sub/missing/../fresh-data", dir);
+    snprintf(fresh_forbidden_log, sizeof fresh_forbidden_log, "%s/ravine/engine.log", fresh_data);
+    snprintf(fresh_env_dump, sizeof fresh_env_dump, "%s/fresh-env.txt", dir);
+    snprintf(fresh_fake_eng, sizeof fresh_fake_eng, "%s/fake-eng-fresh.sh", dir);
+    snprintf(hbody, sizeof hbody, "#!/bin/sh\necho 'fresh-ok' > '%s'\necho 'err-fresh' >&2\nexit 0\n", fresh_env_dump);
+    CHECK(write_file_mode(fresh_fake_eng, hbody, 0700));
+    setenv("RAVINE_ENGINE_BIN", fresh_fake_eng, 1);
+    setenv("XDG_STATE_HOME", fresh_state, 1);
+    CHECK(ravine_linux_start_engine((const uint8_t *)fresh_data, strlen(fresh_data)) == 1);
+    CHECK(wait_for_file(fresh_env_dump, 3000));
+    CHECK(access(fresh_forbidden_log, F_OK) != 0);
+
     unsetenv("XDG_STATE_HOME");
     unsetenv("RAVINE_SECRET_CANARY");
     unsetenv("RAVINE_ENGINE_BIN");

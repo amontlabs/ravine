@@ -1615,7 +1615,9 @@ typedef struct xkb_keymap xkb_keymap;
 typedef struct xkb_state xkb_state;
 typedef uint32_t (*FnXkbStateKeyGetUtf32)(xkb_state *state, uint32_t key);
 typedef xkb_context *(*FnXkbContextNew)(int flags);
+typedef void (*FnXkbContextUnref)(xkb_context *ctx);
 typedef xkb_keymap *(*FnXkbKeymapNewFromNames)(xkb_context *ctx, const void *names, int flags);
+typedef void (*FnXkbKeymapUnref)(xkb_keymap *keymap);
 typedef xkb_state *(*FnXkbStateNew)(xkb_keymap *keymap);
 
 static xkb_state            *g_xkb_state = NULL;
@@ -1628,22 +1630,36 @@ static void ensure_xkb_state(void) {
     void *lib = dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return;
     FnXkbContextNew ctx_new = NULL;
+    FnXkbContextUnref ctx_unref = NULL;
     FnXkbKeymapNewFromNames km_new = NULL;
+    FnXkbKeymapUnref km_unref = NULL;
     FnXkbStateNew st_new = NULL;
     FnXkbStateKeyGetUtf32 utf32 = NULL;
     if (!load_sdbus_sym(lib, "xkb_context_new", &ctx_new) ||
+        !load_sdbus_sym(lib, "xkb_context_unref", &ctx_unref) ||
         !load_sdbus_sym(lib, "xkb_keymap_new_from_names", &km_new) ||
+        !load_sdbus_sym(lib, "xkb_keymap_unref", &km_unref) ||
         !load_sdbus_sym(lib, "xkb_state_new", &st_new) ||
         !load_sdbus_sym(lib, "xkb_state_key_get_utf32", &utf32)) {
         dlclose(lib);
         return;
     }
     xkb_context *ctx = ctx_new(0);
-    if (!ctx) return;
+    if (!ctx) {
+        dlclose(lib);
+        return;
+    }
     xkb_keymap *km = km_new(ctx, NULL, 0);
-    if (!km) return;
-    g_xkb_state = st_new(km);
-    if (g_xkb_state) g_xkb_key_utf32 = utf32;
+    if (km) {
+        g_xkb_state = st_new(km);
+        km_unref(km);
+    }
+    ctx_unref(ctx);
+    if (g_xkb_state) {
+        g_xkb_key_utf32 = utf32;
+    } else {
+        dlclose(lib);
+    }
 }
 #endif
 
@@ -2013,6 +2029,7 @@ static bool resolve_canonical_path(const char *input, char out[PATH_MAX]) {
             if (nlen > 1) {
                 nlen--;
                 while (nlen > 1 && norm[nlen - 1] != '/') nlen--;
+                if (nlen > 1) nlen--;
             }
             continue;
         }

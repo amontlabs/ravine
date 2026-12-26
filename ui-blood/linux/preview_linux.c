@@ -739,7 +739,13 @@ uint32_t ravine_linux_preview_open(
     }
 
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setpgid(0, 0) != 0) {
+            int err = errno;
+            ssize_t wr = write(exec_pipe[1], &err, sizeof err);
+            (void)wr;
+            close(exec_pipe[1]);
+            _exit(127);
+        }
 #if defined(__linux__) && defined(PR_SET_PDEATHSIG)
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent_pid) _exit(127);
@@ -774,7 +780,7 @@ uint32_t ravine_linux_preview_open(
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
+    /* exec_pipe handshake guarantees child's setpgid(0, 0) + execve complete before -pid is signaled. */
     close(ctrl_pipe[0]);
     close(exec_pipe[1]);
 

@@ -363,8 +363,8 @@ static RecipeEnd run_bounded(
         _exit(127);
     }
 
-    /* Parent: race-safe setpgid + exec status handshake. */
-    (void)setpgid(pid, pid);
+    /* Parent: exec_pipe handshake guarantees child's setpgid(0, 0) + execve complete
+     * before we ever signal -pid (and avoids the concurrent parent/child setpgid EPERM race on XNU). */
     close_fd_if_open(&out_pipe[1]);
     close_fd_if_open(&exec_pipe[1]);
 
