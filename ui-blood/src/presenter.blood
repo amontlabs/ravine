@@ -73,6 +73,8 @@ pub struct Error { pub code: i32 }
 
 /// The engine is not there to take it.
 pub const ENGINE_UNREACHABLE: i32 = 1
+/// What was asked cannot be done from here, such as a file written on a server.
+pub const NOT_ALLOWED: i32 = 12
 /// No record was read of the computer.
 pub const UNKNOWN_COMPUTER: i32 = 15
 /// Another action is under way on the same thing.

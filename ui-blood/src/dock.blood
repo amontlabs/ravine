@@ -391,6 +391,36 @@ pub fn draw_boundary_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
         ravine.parts.rule(mut v, "extensions-edge", look.palette.line)
         draw_extensions(mut v, data, c, pin, inks, look, send)
     }
+    if s.popover is .None && s.overlay is .None { draw_boundary_tooltip(mut v, data, c, look) }
+}
+
+/// What a control of the boundary dock does, floated at its bottom right while pointed at.
+priv fn draw_boundary_tooltip<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, look: ravine.parts.Look) {
+    let root = v.scope_id().child("boundary")
+    let hosts = root.child("hosts")
+    let mode = hosts.child("mode")
+    let words = if v.hover_within(mode.child("Closed")) { "Reaches no host" }
+        else if v.hover_within(mode.child("Limited")) { "Only listed hosts allowed" }
+        else if v.hover_within(mode.child("Open")) { "Reaches every host" }
+        else if v.hover_within(hosts.child("head").child("key")) { "Allow an outgoing host" }
+        else if v.hover_within(root.child("ports").child("head").child("key")) { "Forward a guest port" }
+        else if v.hover_within(root.child("attached").child("head").child("key")) { "Attach a stored secret" }
+        else if v.hover_within(root.child("extensions").child("head").child("key")) { "Manage extensions" }
+        else { port_tooltip(mut v, root.child("ports"), data, c) }
+    if !words.is_empty() {
+        ravine.parts.floating_tooltip(mut v, "dock_tip", words, ui.Insets.all(10.0), .End, .End, look)
+    }
+}
+
+priv fn port_tooltip<Msg>(mut v: ui.View<Msg>, ports: ui.Id, data: DockData, c: ravine.presenter.ComputerRow) -> str {
+    for port in data.ports {
+        if port.computer != c.id || port.state != .Open || data.actions.touches(.Port, port.id) { continue }
+        let row = ports.child("port").index(port.id)
+        if port.kind == .Forward && v.hover_within(row.child("preview")) { return "Preview in window" }
+        if v.hover_within(row.child("copy")) { return "Copy local address" }
+        if v.hover_within(row.child("close")) { return "Close forwarded port" }
+    }
+    ""
 }
 
 priv const MODES: [(ravine.presenter.NetworkMode, str); 3] = [(.Closed, "Closed"), (.Limited, "Limited"), (.Open, "Open")]
@@ -750,7 +780,27 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
             }
         }
     }
+    if s.popover is .None && s.overlay is .None { draw_secrets_tooltip(mut v, data, look) }
     secret_slot(s)
+}
+
+/// What a control of the secrets dock does, floated at its bottom right while pointed at.
+priv fn draw_secrets_tooltip<Msg>(mut v: ui.View<Msg>, data: DockData, look: ravine.parts.Look) {
+    let root = v.scope_id().child("secrets")
+    let head = root.child("head")
+    let words = if v.hover_within(head.child("add")) { "Store a new secret" }
+        else if v.hover_within(head.child("cancel")) { "Close form" }
+        else { secret_tooltip(mut v, root.child("list"), data) }
+    if !words.is_empty() {
+        ravine.parts.floating_tooltip(mut v, "dock_tip", words, ui.Insets.all(10.0), .End, .End, look)
+    }
+}
+
+priv fn secret_tooltip<Msg>(mut v: ui.View<Msg>, list: ui.Id, data: DockData) -> str {
+    for secret in data.secrets {
+        if v.hover_within(list.child("secret").index(secret.id).child("delete")) { return "Delete secret" }
+    }
+    ""
 }
 
 /// Whether the question that waits is the deletion of this secret of this host: two hosts number their

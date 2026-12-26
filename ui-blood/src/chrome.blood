@@ -178,10 +178,11 @@ pub fn draw_window<Msg: std.Clone>(
                 if s.place == .Overview { draw_host_sidebar(mut v, s, data, look, send) }
                 v.col("stage", ui.Box { h: .Fill }) { mut v => stage(mut v) }
                 if at.dock.w > 0.0 {
-                    v.col("dock", ui.Box { w: .Fixed(at.dock.w), h: .Fill }) { mut v => dock(mut v) }
+                    v.stack("dock", ui.Box { w: .Fixed(at.dock.w), h: .Fill }) { mut v => dock(mut v) }
                 }
             }
         }
+        draw_top_bar_tooltip(mut v, s, data, look)
         floats(mut v)
         draw_toasts(mut v, data, look)
         draw_quit_overlay(mut v, s, look, send)
@@ -284,6 +285,38 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
 
 /// The widest the SSH command stands whole in the titlebar: a longer one is copied by a pill that says `ssh`.
 priv const SSH_MAX: f32 = 220.0
+
+/// What a key of the titlebar does, floated under it while pointed at. Nothing while anything hangs or floats
+/// over the window, or while a long SSH command already stands beside its pill.
+priv fn draw_top_bar_tooltip<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, look: ravine.parts.Look) {
+    if s.popover is .Some(_) || s.overlay is .Some(_) { return }
+    let bar = v.scope_id().child("page").child("top").child("bar")
+    let top = ravine.theme.LAYOUT_TITLEBAR_HEIGHT + 2.0
+    if v.hover_within(bar.child("overview")) {
+        return ravine.parts.floating_tooltip(mut v, "top_tip", "Overview (⌘1)", ui.Insets { top, left: 78.0 }, .Start, .Start, look)
+    }
+    if s.place is .Workspace { .. } {
+        if v.hover_within(bar.child("switcher")) {
+            return ravine.parts.floating_tooltip(mut v, "top_tip", "Switch computer", ui.Insets { top, left: 160.0 }, .Start, .Start, look)
+        }
+        if v.hover_within(bar.child("waiting")) {
+            return ravine.parts.floating_tooltip(mut v, "top_tip", "View waiting computers", ui.Insets { top, left: 260.0 }, .Start, .Start, look)
+        }
+        if v.hover_within(bar.child("ssh")) && !data.ssh_command.is_empty() && ravine.parts.pill_width(mut v, data.ssh_command, look) <= SSH_MAX {
+            let words = if data.ssh_enabled { "Copy SSH command" } else { "Enable SSH in Servers" }
+            return ravine.parts.floating_tooltip(mut v, "top_tip", words, ui.Insets { top, left: 320.0 }, .Start, .Start, look)
+        }
+    }
+    if s.place == .Overview && v.hover_within(bar.child("new")) {
+        return ravine.parts.floating_tooltip(mut v, "top_tip", "New computer (⌘N)", ui.Insets { top, right: 180.0 }, .End, .Start, look)
+    }
+    if v.hover_within(bar.child("jump")) {
+        return ravine.parts.floating_tooltip(mut v, "top_tip", "Jump to (⌘K)", ui.Insets { top, right: 100.0 }, .End, .Start, look)
+    }
+    if v.hover_within(bar.child("secrets")) {
+        ravine.parts.floating_tooltip(mut v, "top_tip", "Secrets (⌘5)", ui.Insets { top, right: 10.0 }, .End, .Start, look)
+    }
+}
 
 /// How many computers, other than `computer` of `host`, have something that waits for an answer.
 priv fn others_waiting(data: ChromeData, host: u32, computer: u64) -> u64 {

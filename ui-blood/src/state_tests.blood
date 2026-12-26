@@ -996,8 +996,8 @@ test "a popover hangs over all the rest, and goes when the window shows somethin
 }
 
 test "Escape out of a receipt starts the live record at its top, with no line of the receipt picked" {
-    let s = window(1440.0, [.Span(.Receipt { from: 1, to: 3 }), scrolled(290.0, 200), .Select(.Some(41))])
-    assert s.rows[0].top == 10 && s.rows[0].selected == .Some(41)
+    let s = window(1440.0, [.Span(.Receipt { from: 1, to: 3 }), scrolled(290.0, 200), .Select(.Some(LineSelection.at(41)))])
+    assert s.rows[0].top == 10 && s.rows[0].selected == .Some(LineSelection.at(41))
     let _ = reduce(mut s, .Escape)
     assert s.span == .Live && s.rows[0] == Rows { inspector: false }
     let _ = reduce(mut s, scrolled(290.0, 200))
@@ -1171,7 +1171,7 @@ test "a list that lost the row it was scrolled to shows its last one at its edge
 }
 
 test "a new span starts each list at its top with no line picked, and keeps its inspector" {
-    let s = window(1440.0, [scrolled(290.0, 200), .Select(.Some(41)), .ToggleInspector, .Span(.Receipt { from: 1, to: 3 })])
+    let s = window(1440.0, [scrolled(290.0, 200), .Select(.Some(LineSelection.at(41))), .ToggleInspector, .Span(.Receipt { from: 1, to: 3 })])
     assert s.rows[0] == Rows { inspector: true }
 }
 
@@ -1564,10 +1564,19 @@ test "a click on a value copies it, and ⌘C copies the line picked" {
     let s = window(1440.0, [])
     assert reduce(mut s, .Copy("ssh api-refactor")) == [.Copy("ssh api-refactor")]
     assert reduce(mut s, .CopySelection).is_empty()
-    let _ = reduce(mut s, .Select(.Some(41)))
-    assert reduce(mut s, .CopySelection) == [.CopyLine(41)]
+    let _ = reduce(mut s, .Select(.Some(LineSelection.at(41))))
+    assert reduce(mut s, .CopySelection) == [.CopyLine(LineSelection.at(41))]
     let _ = reduce(mut s, .Lens(.Diff))
     assert reduce(mut s, .CopySelection).is_empty()
+}
+
+test "a line that does not read is picked and copied by its place under its number, and the presenter is told the number" {
+    let s = window(1440.0, [.Select(.Some(LineSelection.of(4, 1)))])
+    assert s.rows[0].selected == .Some(LineSelection.of(4, 1)) && s.rows[0].selected != .Some(LineSelection.at(4))
+    assert reduce(mut s, .CopySelection) == [.CopyLine(LineSelection.of(4, 1))]
+    assert s.view().selected == .Some(4) && std.json.encode(s.view()).contains("\"selected\":4,")
+    let _ = reduce(mut s, .Select(.None))
+    assert s.view().selected is .None
 }
 
 test "the Mac's menus, its Dock icon and its appearance reach the state" {
@@ -1684,7 +1693,7 @@ test "Overview shows the presenter no computer, and has every record read on whi
 test "a workspace shows the presenter its computer, lens, receipt, filter, line and what its docks read" {
     let s = window(1440.0, [
         .Lens(.Traffic), .Span(.Receipt { from: 1, to: 3 }), scrolled(2800.0, 500)
-        .Filter(ravine.presenter.Filter { search: "api" }), .Select(.Some(41)), .ToggleBoundary, .Toggle(.JumpTo), .Search("npm")
+        .Filter(ravine.presenter.Filter { search: "api" }), .Select(.Some(LineSelection.at(41))), .ToggleBoundary, .Toggle(.JumpTo), .Search("npm")
     ])
     assert std.json.encode(s.view()) == "{\"host\":0,\"computer\":7,\"lens\":\"traffic\",\"scope\":{\"from\":1,\"to\":3},\"record\":{\"kinds\":null,\"is\":\"all\",\"search\":\"api\",\"since_ns\":null,\"until_ns\":null},\"selected\":41,\"docks\":[{\"kind\":\"secrets\"},{\"kind\":\"checkpoints\",\"data\":{\"computer\":7}},{\"kind\":\"hosts\",\"data\":{\"computer\":7}}],\"visible_panels\":[],\"poll_fleet\":false}"
     let _ = reduce(mut s, .ToggleSecrets)
@@ -1713,8 +1722,8 @@ priv fn carry_out(s: State, move effects: Vec<Effect>, mut scratch: std.bytes.By
     for effect in move effects {
         match move effect {
             .Copy(text) => ravine.presenter.MacShellApi.copy_to_clipboard(1, text)
-            .CopyLine(seq) => if s.place is .Workspace { host, computer } {
-                let query = ravine.presenter.Query.RecordInspector(ravine.presenter.LineQuery { host, computer, seq })
+            .CopyLine(line) => if s.place is .Workspace { host, computer } {
+                let query = ravine.presenter.Query.RecordInspector(ravine.presenter.LineQuery { host, computer, seq: line.seq, sub: line.sub })
                 let line = ravine.presenter.read<ravine.presenter.InspectedLine>(query, mut scratch)?
                 ravine.presenter.MacShellApi.copy_to_clipboard(1, line.raw)
             }
@@ -1760,7 +1769,7 @@ test "a person opens a computer, picks a line, copies it, answers an ask and can
         let state = ravine.presenter.read<ravine.presenter.Projection>(.Projection(ravine.presenter.OfHost {}), mut scratch)?
         let ask = AskKey { host: 0, kind: .Line, id: state.ask_lines[0].computer, line: state.ask_lines[0].line }
         let msgs: Vec<Msg> = [
-            .Resized(ui.WindowInfo { w: 1440.0, h: 834.0 }), .Open(COMPUTER), .Select(.Some(4)), .CopySelection
+            .Resized(ui.WindowInfo { w: 1440.0, h: 834.0 }), .Open(COMPUTER), .Select(.Some(LineSelection.at(4))), .CopySelection
             .Asks { surface: .Strip, rows: [row(ask, 80.0)], at_ns: 1_000_000_000 }
         ]
         for msg in move msgs {

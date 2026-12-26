@@ -25,10 +25,11 @@ pub fn Windows.new() -> Windows { Windows { app: ravine.app.App.new() } }
 priv const MAIN_MIN: ui.app.Size = ui.app.Size { w: ravine.theme.LAYOUT_MIN_WINDOW_WIDTH, h: 620.0 }
 priv const DECK_HEIGHT: f32 = 460.0
 
-/// The faces the windows draw with: IBM Plex Sans for words and for names, and IBM Plex Mono.
+/// The faces the windows draw with: IBM Plex Sans for words and for names, and IBM Plex Mono, upright and leaning.
 priv const FACE_TEXT: u8 = ui.FACE_USER
 priv const FACE_LABEL: u8 = ui.FACE_USER + 1
 priv const FACE_MONO: u8 = ui.FACE_USER + 2
+priv const FACE_ITALIC: u8 = ui.FACE_USER + 3
 
 priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     let s = w.app.s
@@ -151,7 +152,13 @@ pub fn open(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { O
         r.font(FACE_TEXT, "IBM Plex Sans")
         r.font(FACE_LABEL, "IBM Plex Sans", 1)
         r.font(FACE_MONO, "IBM Plex Mono")
-        w.app.look = ravine.parts.Look { text_face: FACE_TEXT, label_face: FACE_LABEL, mono_face: FACE_MONO, ..w.app.look }
+        // By its own name: the family's would give the upright one.
+        r.font(FACE_ITALIC, "IBMPlexMono-Italic")
+        w.app.look = ravine.parts.Look { text_face: FACE_TEXT, label_face: FACE_LABEL, mono_face: FACE_MONO, italic_face: FACE_ITALIC, ..w.app.look }
+    } else {
+        // An app that holds no fonts draws in the Mac's, and so does what leans.
+        r.font(FACE_ITALIC, "Menlo-Italic")
+        w.app.look = ravine.parts.Look { italic_face: FACE_ITALIC, ..w.app.look }
     }
 }
 

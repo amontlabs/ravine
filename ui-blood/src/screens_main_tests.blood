@@ -10,6 +10,9 @@ priv const T0: i64 = 1_798_106_400_000_000_000
 priv const MINUTE: i64 = 60_000_000_000
 priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .Light, .DarkHighContrast, .LightHighContrast]
 
+/// The face of what nobody checked, which no other words are drawn in.
+priv const LEANING: u8 = ui.FACE_USER + 3
+
 priv enum Msg { Overview(ravine.overview.Event), Workspace(ravine.workspace.Event), Chrome(ravine.chrome.Event) }
 
 priv struct App {
@@ -36,6 +39,8 @@ priv struct App {
     /// What reaches atlas over SSH.
     ssh: str = "ssh atlas"
     toasts: Vec<str> = []
+    /// The receipts to write to a file, by their format and their checkpoints.
+    files: Vec<(ravine.presenter.ExportFormat, u64, u64)> = []
     /// What `reduce` left to do, in order.
     effects: Vec<ravine.state.Effect> = []
 }
@@ -154,7 +159,7 @@ priv fn App.new(appearance: ravine.theme.Appearance) -> App {
     ]
     let app = App {
         // Half of the appearances are drawn with Ravine's Metal surfaces, as a window that holds them is.
-        look: ravine.parts.Look { materials: appearance is .DarkHighContrast | .LightHighContrast, ..ravine.parts.Look.of(appearance) }
+        look: ravine.parts.Look { materials: appearance is .DarkHighContrast | .LightHighContrast, italic_face: LEANING, ..ravine.parts.Look.of(appearance) }
         fleet: ravine.presenter.Fleet { hosts: [
             ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some(HISTORY), computers },
             ravine.presenter.FleetHost {
@@ -234,7 +239,7 @@ priv fn App.at(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens)
 priv fn App.told(mut app: App, move msg: ravine.state.Msg) {
     let effects = ravine.state.reduce(mut app.state, move msg)
     app.workspace.settle(app.state)
-    app.overview.settle(app.state, app.hosts)
+    app.overview.settle(app.state, app.fleet, app.hosts)
     for effect in move effects { app.effects.push(move effect) }
 }
 
@@ -248,7 +253,7 @@ priv fn App.frame(app: App) -> ravine.chrome.Frame { ravine.chrome.frame(app.sta
 priv fn overview_data(app: App) -> ravine.overview.OverviewData {
     ravine.overview.OverviewData {
         frame: app.frame().stage, fleet: app.fleet, hosts: app.hosts, lanes: app.lanes, counts: app.counts
-        from_ns: T0, to_ns: T0 + 60 * MINUTE, history: app.entries, screen: app.overview
+        from_ns: T0, to_ns: T0 + 60 * MINUTE, history: app.entries, screen: app.overview, preview_chamber: .Some(app.chamber)
     }
 }
 
@@ -298,6 +303,10 @@ priv fn App.take(mut app: App, move msg: Msg) {
             let reads = ravine.workspace.Reads {
                 window: app.window, inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }, ssh: app.ssh
                 host: 0, computer: 1, last
+            }
+            if event is .ExportFile { format, pin, host, computer, from, to } {
+                assert pin == ravine.state.Pin.of(app.state, 0) && host == 0 && computer == 1
+                app.files.push((format, from, to))
             }
             app.workspace.apply(app.state, reads, move event)
         }
@@ -366,10 +375,11 @@ priv fn warm_frames(mut w: ui.Scene<Msg>, app: App, mut shell: ui.FakeShell) {
     }
 }
 
-/// Overview as it is met: at rest, with a card's menu open, asking about a restore, naming a fork, and as History alone.
+/// Overview as it is met: at rest, with a card's menu or aperture chamber open, asking about a restore, naming a fork, and as History alone.
 priv fn overviews(appearance: ravine.theme.Appearance) -> Vec<App> {
     let (rest, menu, filters) = (App.new(appearance), App.new(appearance), App.new(appearance))
     let (whole, folded, empty) = (App.new(appearance), App.new(appearance), App.new(appearance))
+    let (hovered, reading, pinned) = (App.new(appearance), App.new(appearance), App.new(appearance))
     menu.state.popover = .Some(.Aperture { host: 0, computer: 1 })
     menu.overview.lit = .Some(ravine.parts.Place { lane: 1, at: 0.4 })
     filters.state.popover = .Some(.Menu(ravine.overview.MENU_FILTERS))
@@ -381,17 +391,21 @@ priv fn overviews(appearance: ravine.theme.Appearance) -> Vec<App> {
     folded.overview.is_folded = true
     folded.overview.naming = .Some(ravine.overview.Naming { host: 0, pin, computer: 1, checkpoint: .Some(12), name: "atlas-2" })
     folded.overview.picked = .Some(restore)
+    hovered.overview.preview = .Open { host: 0, computer: 1, y: 196.0, pinned: false }
+    reading.overview.preview = .Open { host: 0, computer: 1, y: 196.0, pinned: false }
+    reading.overview.reading = .Some(1203)
+    pinned.overview.preview = .Open { host: 0, computer: 1, y: 196.0, pinned: true }
     empty.lanes = []
     empty.fleet.hosts[0].computers = []
     empty.fleet.hosts[1].computers = []
-    [rest, menu, filters, whole, folded, empty]
+    [rest, menu, filters, whole, folded, hovered, reading, pinned, empty]
 }
 
 test "Overview passes the strict layout lint and can be read, in every appearance and at every width" {
     for appearance in APPEARANCES {
         let apps = overviews(appearance)
         for app in mut apps {
-            for width in [960.0f32, 1280.0, 1920.0] {
+            for width in [960.0f32, 1280.0, 1440.0, 1920.0] {
                 app.resize(width, if width == 960.0 { 620.0 } else { 700.0 })
                 assert findings(open(app), app.look) == ""
             }
@@ -418,18 +432,31 @@ priv fn workspaces(appearance: ravine.theme.Appearance) -> Vec<App> {
     damaged.fleet.hosts[0].computers[0].pause_cause = .Some(.DiskFull)
     damaged.fleet.hosts[0].computers[0].state = .Paused
     damaged.told(.ToggleInspector)
-    damaged.told(.Select(.Some(1199)))
+    damaged.told(.Select(.Some(ravine.state.LineSelection.at(1199))))
     damaged.told(.Scrolled { dy: 40.0, count: COUNT, height: 400.0 })
     damaged.workspace.arrived = 5
     damaged.inspected = .Some(inspected(1199))
     docked.told(.ToggleBoundary)
     receipt.told(.Span(.Receipt { from: 9, to: 12 }))
     receipt.told(.ToggleInspector)
-    receipt.told(.Select(.Some(1203)))
+    receipt.told(.Select(.Some(ravine.state.LineSelection.at(1203))))
     receipt.inspected = .Some(inspected(1203))
+    for (lens, text) in [(ravine.presenter.Lens.Diff, "SERVER"), (.Network, "TELEMETRY"), (.Traffic, "CLAUDE"), (.Network, "nowhere"), (.Traffic, "nowhere")] {
+        let app = calling(appearance, lens)
+        app.told(.Filter(ravine.presenter.Filter { search: text.clone() }))
+        all.push(app)
+    }
+    let server = App.at(appearance, .Record)
+    server.fleet.hosts[0].name = .Some("build-box")
+    server.told(.Span(.Receipt { from: 9, to: 12 }))
+    server.told(.Popover(.Some(.Menu(ravine.workspace.MENU_EXPORT))))
+    all.push(server)
+    let first = first_taken(appearance)
+    first.told(.Span(.Receipt { from: 0, to: 12 }))
     all.push(damaged)
     all.push(docked)
     all.push(receipt)
+    all.push(first)
     for menu in [ravine.workspace.MENU_KINDS, ravine.workspace.MENU_MORE, ravine.workspace.MENU_EXPORT, ravine.workspace.MENU_NAMING, ravine.workspace.MENU_SSH] {
         let app = App.at(appearance, .Record)
         app.state.popover = .Some(.Menu(menu))
@@ -447,7 +474,7 @@ test "the workspace passes the strict layout lint and can be read, in every appe
     for appearance in APPEARANCES {
         let apps = workspaces(appearance)
         for i in 0..apps.len() {
-            for width in [960.0f32, 1280.0, 1920.0] {
+            for width in [960.0f32, 1280.0, 1440.0, 1920.0] {
                 apps[i].resize(width, if width == 960.0 { 620.0 } else { 700.0 })
                 assert "app $i at $width: ${findings(open(apps[i]), apps[i].look)}" == "app $i at $width: "
             }
@@ -468,9 +495,12 @@ test "a warm frame of the workspace allocates nothing on the heap" {
 
 // Finding and pressing what is on the screen
 
-/// The first node of what floats over the screen, or of the screen when nothing does.
+/// The first node of what floats over the screen and takes the clicks meant for it, or of the screen when nothing does.
 priv fn topmost(w: ui.Scene<Msg>) -> u64 {
-    for ix in 0..w.slab.v.decl.len() { if w.slab.v.decl.styles[w.slab.v.decl.style[ix].to_u64()].overlay { return ix } }
+    for ix in 0..w.slab.v.decl.len() {
+        let style = w.slab.v.decl.styles[w.slab.v.decl.style[ix].to_u64()]
+        if style.overlay && style.blocks_input && !is_in(w, ix, node(["aperture_preview"])) { return ix }
+    }
     0
 }
 
@@ -787,6 +817,158 @@ test "the wheel moves the lanes and History, each within its own, and a menu ope
     assert app.overview.history_top == 15.0
 }
 
+/// The aperture on the card of `lane`.
+priv fn aperture(w: ui.Scene<Msg>, lane: u64) -> ui.Rect {
+    w.rect_of(node(["overview", "lanes", "all", "cards"]).index(lane).child("ring").child("aperture")) ?? ui.Rect.zero()
+}
+
+/// The chamber open beside an aperture, or nothing.
+priv fn preview(w: ui.Scene<Msg>) -> ui.Rect { rect(w, ["aperture_preview", "place", "card"]) }
+
+/// The middle of `rect`, for the pointer to go to at `ms` on the window's clock.
+priv fn point(rect: ui.Rect, ms: u64) -> Vec<ui.Input> {
+    [.Tick { now_ns: ms * 1_000_000 }, .Move { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }]
+}
+
+/// The window's clock reaches `ms`, and what was due by then is done, as the app does it.
+priv fn wait(mut w: ui.Scene<Msg>, mut app: App, ms: u64) {
+    let now_ns = ms * 1_000_000
+    if app.overview.preview_due_ns() is .Some(due) && due <= now_ns { let _ = app.overview.tick(now_ns) }
+    play(mut w, mut app, [.Tick { now_ns }])
+    show(mut w, app)
+}
+
+test "an aperture pointed at opens its chamber after a moment, and lets go of it a moment after the pointer left both" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let (ring, away) = (aperture(w, 0), ui.Rect.new(900.0, 700.0, 10.0, 10.0))
+    assert ring.w == 32.0 && ring.h == 32.0 && !draws(w, "Report")
+    play(mut w, mut app, point(ring, 1000))
+    assert app.overview.preview_target() == .Some((0, 1)) && preview(w).h == 0.0
+    // More moves over it do not start the wait again.
+    play(mut w, mut app, point(ui.Rect.new(ring.x + 6.0, ring.y, ring.w, ring.h), 1100))
+    wait(mut w, mut app, 1109)
+    assert preview(w).h == 0.0
+    wait(mut w, mut app, 1110)
+    let card = preview(w)
+    assert card.w == 340.0 && card.x >= ring.right() && card.y <= ring.y && rect(w, ["aperture_preview", "place", "card", "inside", "particles"]).w == 96.0
+    assert draws(w, "Report")
+    // From the aperture onto its chamber, across the gap between them, in less than it takes to go.
+    play(mut w, mut app, point(ui.Rect.new(ring.right(), ring.y, card.x - ring.right(), ring.h), 1200))
+    play(mut w, mut app, point(card, 1300))
+    wait(mut w, mut app, 1900)
+    assert preview(w) == card
+    play(mut w, mut app, point(away, 2000))
+    wait(mut w, mut app, 2179)
+    assert preview(w) == card
+    wait(mut w, mut app, 2180)
+    assert preview(w).h == 0.0 && app.overview.preview == .Idle
+    // One that is only crossed opens nothing.
+    play(mut w, mut app, point(ring, 3000))
+    play(mut w, mut app, point(away, 3050))
+    wait(mut w, mut app, 3500)
+    assert preview(w).h == 0.0 && app.overview.preview_due_ns() is .None
+    // From one aperture to the next, the second opens in its own time.
+    play(mut w, mut app, point(ring, 4000))
+    wait(mut w, mut app, 4110)
+    play(mut w, mut app, point(aperture(w, 1), 4200))
+    wait(mut w, mut app, 4309)
+    assert preview(w).h == 0.0
+    wait(mut w, mut app, 4310)
+    assert preview(w).h > 0.0 && app.overview.preview_target() == .Some((0, 2)) && app.state.place == .Overview
+}
+
+/// Overview with the chamber of the card of `lane` open beside its aperture, the pointer still on that.
+priv fn previewing(appearance: ravine.theme.Appearance, lane: u64) -> App {
+    let app = App.new(appearance)
+    let w = open(app)
+    play(mut w, mut app, point(aperture(w, lane), 1000))
+    wait(mut w, mut app, 1110)
+    app
+}
+
+test "a chamber that opened by itself takes no click meant for what is beside it" {
+    let app = previewing(.Dark, 0)
+    let w = open(app)
+    let card = preview(w)
+    let last = w.rect_of(node(["overview", "lanes", "all", "cards"]).index(4)) ?? ui.Rect.zero()
+    assert card.h > 0.0 && card.bottom() < last.y
+    play(mut w, mut app, click(ui.Rect.new(last.x + 60.0, last.y, 60.0, last.h)))
+    assert app.state.place == .Workspace { host: 1, computer: 1 } && app.overview.preview == .Idle
+}
+
+test "a press on an aperture keeps its chamber open until it is let go of" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let ring = aperture(w, 0)
+    play(mut w, mut app, click(ring))
+    let card = preview(w)
+    assert card.h > 0.0 && app.state.place == .Overview && w.a11y.node(node(["aperture_preview", "place", "card"])) is .Some(dialog) && dialog.role is .Dialog
+    // The pointer leaves it, and it stays.
+    play(mut w, mut app, point(ui.Rect.new(900.0, 700.0, 10.0, 10.0), 2000))
+    wait(mut w, mut app, 9000)
+    assert preview(w) == card
+    play(mut w, mut app, [.Key { key: .Escape }])
+    assert preview(w).h == 0.0 && app.overview.preview == .Idle
+    // A press beside it closes it, and opens nothing under it.
+    play(mut w, mut app, click(aperture(w, 1)))
+    assert preview(w).h > 0.0
+    play(mut w, mut app, click(ui.Rect.new(900.0, 300.0, 10.0, 10.0)))
+    assert preview(w).h == 0.0 && app.state.place == .Overview
+    // VoiceOver and the keyboard press it too.
+    play(mut w, mut app, [.Focus { id: node(["overview", "lanes", "all", "cards"]).index(1).child("ring").child("aperture").child("action") }, .Key { key: .Enter }])
+    assert app.overview.preview is .Open { pinned: true, computer: 2, .. } && (preview(w).y - (aperture(w, 1).y - 16.0)).abs() <= 1.0
+}
+
+test "Escape lets go of a chamber before anything else Overview holds" {
+    let app = previewing(.Dark, 0)
+    let restore = ravine.overview.RowId { host: 0, seq: 30, time_ns: .Some(T0 + 20 * MINUTE) }
+    let _ = app.overview.apply(app.state, app.fleet, app.hosts, .Revert { row: restore, pin: ravine.state.Pin.of(app.state, 0) })
+    assert app.overview.preview is .Open { .. } && app.overview.escape()
+    assert app.overview.preview == .Idle && app.overview.restoring is .Some(_)
+    assert app.overview.escape() && app.overview.restoring is .None && !app.overview.escape()
+}
+
+test "a chamber goes with what opens over its card, and with its computer" {
+    for told in [ravine.state.Msg.Popover(.Some(.Aperture { host: 0, computer: 2 })), .Toggle(.JumpTo), .Open(.Workspace { host: 0, computer: 2 })] {
+        let app = previewing(.Dark, 0)
+        assert app.overview.preview is .Open { .. }
+        app.told(told.clone())
+        assert app.overview.preview == .Idle
+    }
+    let whole = previewing(.Dark, 0)
+    whole.take(.Overview(.Show(.History)))
+    assert whole.overview.preview == .Idle
+    let gone = previewing(.Dark, 0)
+    gone.fleet.hosts[0].computers[0].id = 9
+    gone.told(.Popover(.None))
+    assert gone.overview.preview == .Idle
+}
+
+test "a line of the chamber opens the record at it, and what it counts of a kind the record of that kind" {
+    let app = previewing(.Dark, 0)
+    let w = open(app)
+    let chamber = rect(w, ["aperture_preview", "place", "card", "inside", "particles"])
+    let (x, y) = (chamber.x + 48.0 + 0.3 * 36.1, chamber.y + 48.0 + 0.1 * 36.1)
+    play(mut w, mut app, [.Move { x, y }])
+    assert app.overview.reading == .Some(1203) && draws(w, "Tool · bash pytest") && !draws(w, "Report")
+    play(mut w, mut app, [.Down { x, y }])
+    play(mut w, mut app, [.Up { x, y }])
+    assert app.state.place == .Workspace { host: 0, computer: 1 } && app.state.lens == .Record
+    assert app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1203)) && app.overview.reading is .None
+    // In the order of the rows: what each kind is to the record.
+    let kinds: [ravine.presenter.RecordKind; 5] = [.ModelCall, .ToolCall, .FileChange, .HostReached, .Report]
+    for i in 0..kinds.len() {
+        let of = previewing(.Dark, 3)
+        let o = open(of)
+        play(mut o, mut of, click(o.rect_of(node(["aperture_preview", "place", "card", "inside", "words"]).index(i)) ?? ui.Rect.zero()))
+        assert of.state.place == .Workspace { host: 0, computer: 4 } && of.state.lens == .Record
+        let narrowed = App.at(.Dark, .Record)
+        narrowed.take(.Workspace(.Kind(kinds[i])))
+        assert of.state.filter == narrowed.state.filter && of.state.filter.kinds is .Some(_)
+    }
+}
+
 test "with no computer there is one thing to do" {
     let app = App.new(.Dark)
     app.lanes = []
@@ -843,7 +1025,7 @@ test "the filter narrows the files of Diff, and keeps what the record is missing
     let app = App.at(.Dark, .Diff)
     let w = open(app)
     press(mut w, mut app, "Filter")
-    play(mut w, mut app, [.Commit { text: "server" }])
+    play(mut w, mut app, [.Commit { text: "Server" }])
     assert draws(w, "routes.py") && draws(w, "legacy.py") && !draws(w, "tests/test_api.py") && draws(w, "RECORD GAP")
     app.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff { rows: [
         ravine.presenter.DiffRow { path: "README.md", kind: .Added, size_after: .Some(1) },
@@ -852,12 +1034,114 @@ test "the filter narrows the files of Diff, and keeps what the record is missing
     assert draws(w, "No files match")
 }
 
+test "a search looks past the case and the spaces around it, and asks for nothing when it is empty" {
+    for query in ["", " ", "\t \n"] { assert !ravine.workspace.has_search(query) && ravine.workspace.contains_ci("", query) && ravine.workspace.contains_ci("pypi.org", query) }
+    for query in ["pypi.org", "PyPI", " org ", "I.O", "é"] { assert ravine.workspace.has_search(query) && ravine.workspace.contains_ci("PYPI.org/é", query) }
+    for query in ["pypi.org/é/x", "pypi org", "npm", "É", "@"] { assert !ravine.workspace.contains_ci("pypi.org/é`", query) }
+    assert !ravine.workspace.contains_ci("", "a")
+}
+
+/// How many texts drawn say `words` and nothing else.
+priv fn drawn(w: ui.Scene<Msg>, words: str) -> u64 {
+    let n: u64 = 0
+    for ix in 0..w.slab.v.decl.len() { if w.slab.v.decl.kind[ix] is .Text && spoken(w, ix) == words { n += 1 } }
+    n
+}
+
+/// Takes what stands in the filter away and types `text`.
+priv fn search(mut w: ui.Scene<Msg>, mut app: App, text: str) {
+    app.take(.Workspace(.Search("")))
+    show(mut w, app)
+    press(mut w, mut app, "Filter")
+    play(mut w, mut app, [.Commit { text: text.clone() }])
+    assert app.state.filter.search == text
+}
+
+/// atlas on `lens`, whose newest call went to another model than the rest and used another tool.
+priv fn calling(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens) -> App {
+    let app = App.at(appearance, lens)
+    let answer = record_rows(60)
+    answer.rows[1].raw = answer.rows[1].raw.replace("\"bash\"", "\"browser\"").replace("pytest -q tests/test_api.py --maxfail=1", "open")
+    answer.rows[2].raw = answer.rows[2].raw.replace("claude-opus-5-6", "gemini-4")
+    app.window = ravine.workspace.Window.of(0, COUNT, answer, 0)
+    app.exchanges = ravine.workspace.exchanges(app.window.answer.rows, app.window.words)
+    app
+}
+
+test "the filter narrows the hosts of Network, however they are written, and a row picked is the one pressed" {
+    let app = calling(.Dark, .Network)
+    let w = open(app)
+    assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 1
+    search(mut w, mut app, " TELEMETRY ")
+    assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 0 && draws(w, "≥ 6")
+    press(mut w, mut app, "telemetry.example.com")
+    assert app.state.rows[2].selected == .Some(ravine.state.LineSelection.at(ravine.workspace.number_of("telemetry.example.com")))
+    search(mut w, mut app, "nowhere")
+    assert drawn(w, "No hosts match") == 1 && !draws(w, "No hosts yet")
+    app.totals = []
+    search(mut w, mut app, " ")
+    assert drawn(w, "No hosts yet") == 1
+}
+
+test "the filter narrows the calls of Traffic by model, tool and reply, and leaves what each counts whole" {
+    let app = calling(.Dark, .Traffic)
+    let w = open(app)
+    let all = drawn(w, "≥ 1 tool call")
+    assert all == 7 && app.exchanges.len() == 7 && drawn(w, "gemini-4") == 1
+    search(mut w, mut app, "CLAUDE")
+    assert drawn(w, "claude-opus-5-6") == 6 && drawn(w, "≥ 1 tool call") == 6 && drawn(w, "gemini-4") == 0
+    // The tools a call used are not on its row.
+    search(mut w, mut app, "Browser")
+    assert drawn(w, "gemini-4") == 1 && drawn(w, "≥ 1 tool call") == 1
+    let call = app.exchanges[0].call.clone()
+    press(mut w, mut app, call)
+    assert app.state.rows[3].selected == .Some(ravine.state.LineSelection.at(app.exchanges[0].seq))
+    search(mut w, mut app, "PYTEST")
+    assert drawn(w, "≥ 1 tool call") == 6 && drawn(w, "gemini-4") == 0
+    search(mut w, mut app, "no such call")
+    assert drawn(w, "No calls match") == 1 && draws(w, "Spend today")
+    app.exchanges = []
+    search(mut w, mut app, "")
+    assert drawn(w, ravine.copy.PANELS_EMPTY) == 1
+}
+
 test "a receipt with no checkpoint before it says how far it goes" {
     let app = App.at(.Dark, .Record)
     app.bench.checkpoints = [c for c in app.bench.checkpoints if c.number == 12]
     app.told(.Span(.Receipt { from: 0, to: 12 }))
     let w = open(app)
     assert draws(w, "RECEIPT") && draws(w, "Up to #12") && says(w, "Restore #12…")
+}
+
+/// atlas as it is met before its second checkpoint.
+priv fn first_taken(appearance: ravine.theme.Appearance) -> App {
+    let app = App.at(appearance, .Record)
+    app.bench = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T0, to_ns: T0 + 60 * MINUTE, checkpoints: [taken(12, 40)] }
+    ], .None)
+    app
+}
+
+test "a computer with one checkpoint has a receipt up to it, from its button, its letter and the bench" {
+    let app = first_taken(.Dark)
+    let w = open(app)
+    let bench = node(["spine", "bench"])
+    press(mut w, mut app, "Live")
+    assert app.state.span == .Receipt { from: 0, to: 12 } && draws(w, "RECEIPT") && draws(w, "Up to #12")
+    assert value_of(w, "Record over time") == "Up to #12"
+    let .Some(ix) = w.slab.v.decl.find(bench) else { assert false; return }
+    assert [p for p in w.slab.v.decl.paints if p.node == ix && p.mark.fill == app.look.palette.clay_wash_on_e2].len() == 1
+    press(mut w, mut app, "Live")
+    assert app.state.span == .Live
+    app.typed('r')
+    assert app.state.span == .Receipt { from: 0, to: 12 }
+    app.typed('r')
+    assert app.state.span == .Live
+    show(mut w, app)
+    let b = rect(w, ["spine", "bench"])
+    let (from, to, y) = (b.x + 20.0, b.x + b.w * 40.0 / 60.0, b.y + 30.0)
+    play(mut w, mut app, [.Move { x: from, y }, .Down { x: from, y }, .Move { x: to - 20.0, y }, .Move { x: to, y }, .Up { x: to, y }])
+    assert app.state.span == .Receipt { from: 0, to: 12 } && app.workspace.preview is .None
 }
 
 priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
@@ -902,6 +1186,33 @@ test "a report keeps its dots where the record is damaged, and never looks like 
     for mark in whole { assert mark.fill == app.look.palette.ink3 && mark.at.h <= 2.0 }
 }
 
+/// The words drawn leaning.
+priv fn leaning(w: ui.Scene<Msg>) -> Vec<str> {
+    let d = w.slab.v.decl
+    [spoken(w, ix) for ix in 0..d.len() if d.kind[ix] is .Text && d.styles[d.style[ix].to_u64()].font.face == LEANING]
+}
+
+test "what a program says leans in its row and in the inspector, and nothing that Ravine vouches for does" {
+    let app = App.at(.Dark, .Record)
+    app.told(.ToggleInspector)
+    app.told(.Select(.Some(ravine.state.LineSelection.at(1199))))
+    app.inspected = .Some(inspected(1199))
+    let w = open(app)
+    let said = leaning(w)
+    assert !said.is_empty() && said.all({ words => REPORT.starts_with(words) || words == "…" || words == UNCHECKED })
+    assert said.contains(UNCHECKED)
+    // That a record is damaged is Ravine's own word, on a report as on any line.
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1199, at_ns: T0 + 50 * MINUTE }))
+    show(mut w, app)
+    assert draws(w, "The record is damaged at or before this line.") && leaning(w) == said
+    app.told(.Select(.Some(ravine.state.LineSelection.at(1204))))
+    app.inspected = .Some(inspected(1204))
+    show(mut w, app)
+    assert !leaning(w).contains(UNCHECKED) && leaning(w).len() == said.len() - 1
+}
+
+priv const UNCHECKED: str = "A program said this. Nobody checked it."
+
 test "damage stands over every lens until it is gone, with no way to check it by hand" {
     let app = App.at(.Dark, .Record)
     app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
@@ -912,7 +1223,7 @@ test "damage stands over every lens until it is gone, with no way to check it by
     }
     assert draws(w, "VERIFY FAILED") && !says(w, "Verify") && !says(w, "Verify record")
     press(mut w, mut app, "Show line")
-    assert app.state.rows[0].selected == .Some(1190) && app.state.rows[0].top == 14
+    assert app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1190)) && app.state.rows[0].top == 14
 }
 
 test "damage of a computer it was forked from reaches it only from before the fork" {
@@ -941,7 +1252,7 @@ test "the inspector opens on a line, and the well of its raw text is where the M
     assert raw_pane(app) is .None && w.surfaces().len() == 0
     press(mut w, mut app, "bash pytest -q tests/test_api.py --maxfail=1")
     press(mut w, mut app, "Inspector")
-    assert app.state.shows_inspector() && app.state.rows[0].selected == .Some(1203) && draws(w, "Reading the line")
+    assert app.state.shows_inspector() && app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1203)) && draws(w, "Reading the line")
     assert raw_pane(app) is .None
     app.inspected = .Some(inspected(1203))
     show(mut w, app)
@@ -972,18 +1283,54 @@ test "⌘C copies the row picked once it has the keyboard, and stays the filter'
     let app = App.at(.Dark, .Record)
     let w = open(app)
     press(mut w, mut app, "reply 200")
-    assert app.state.rows[0].selected == .Some(1204)
+    assert app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1204))
     let copy = ui.Input.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }
     play(mut w, mut app, [copy.clone()])
-    assert app.effects.any({ effect => effect == ravine.state.Effect.CopyLine(1204) })
+    assert app.effects.any({ effect => effect == ravine.state.Effect.CopyLine(ravine.state.LineSelection.at(1204)) })
     app.effects.clear()
     play(mut w, mut app, [.Focus { id: ravine.workspace.filter_field(stage()) }, copy])
     assert app.effects.is_empty()
 }
 
+/// What the rows that are picked say, top to bottom.
+priv fn picked_rows(w: ui.Scene<Msg>) -> Vec<str> {
+    let d = w.slab.v.decl
+    let rows = stage().child("workspace").child("lens").child("rows")
+    let out: Vec<str> = []
+    for ix in 0..d.len() {
+        if !(d.kind[ix] is .Button) || !is_in(w, ix, rows) { continue }
+        if w.a11y.node(d.id[ix]) is .Some(node) && (node.flags & ui.SELECTED) != 0 { out.push(spoken(w, ix)) }
+    }
+    out
+}
+
+/// Whether node `ix` was drawn in the one that has `id`.
+priv fn is_in(w: ui.Scene<Msg>, ix: u64, id: ui.Id) -> bool {
+    let d = w.slab.v.decl
+    let at = ix
+    while d.parent[at] != ui.NO_NODE {
+        at = d.parent[at].to_u64()
+        if d.id[at] == id { return true }
+    }
+    false
+}
+
+test "of two lines under one number, only the one pressed is picked" {
+    let app = App.at(.Dark, .Record)
+    // The line that does not read stands under the number of the gap over it.
+    app.window.answer.rows[8].seq = 1197
+    let w = open(app)
+    press(mut w, mut app, UNREAD)
+    assert picked_rows(w) == [UNREAD]
+    press(mut w, mut app, "3 lines missing")
+    assert picked_rows(w) == ["3 lines missing"]
+    press(mut w, mut app, "3 lines missing")
+    assert picked_rows(w).is_empty()
+}
+
 test "a line leads to the others of its request" {
     let app = App.at(.Dark, .Record)
-    app.told(.Select(.Some(1203)))
+    app.told(.Select(.Some(ravine.state.LineSelection.at(1203))))
     app.told(.ToggleInspector)
     app.inspected = .Some(inspected(1203))
     let w = open(app)
@@ -992,12 +1339,12 @@ test "a line leads to the others of its request" {
     let link = w.rect_of(same.index(1202)) ?? ui.Rect.zero()
     assert link.h > 0.0 && w.rect_of(same.index(1195)) is .None
     play(mut w, mut app, click(link))
-    assert app.state.rows[0].selected == .Some(1202) && app.state.lens == .Record
+    assert app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1202)) && app.state.lens == .Record
 }
 
 test "what is not vouched for is said beside its own rail, no wider than it stands in a row" {
     let app = App.at(.Dark, .Record)
-    app.told(.Select(.Some(1199)))
+    app.told(.Select(.Some(ravine.state.LineSelection.at(1199))))
     app.told(.ToggleInspector)
     app.inspected = .Some(inspected(1199))
     app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
@@ -1111,7 +1458,7 @@ test "the chamber reads the particle under the pointer, and a click goes to its 
     play(mut w, mut app, [.Move { x, y }])
     assert app.workspace.reading == .Some(1203) && draws(w, "Tool · bash pytest")
     play(mut w, mut app, [.Down { x, y }, .Up { x, y }])
-    assert app.state.popover is .None && app.state.lens == .Record && app.state.rows[0].selected == .Some(1203)
+    assert app.state.popover is .None && app.state.lens == .Record && app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1203))
 }
 
 test "the kinds and the search narrow the record and nothing else of the filter" {
@@ -1254,7 +1601,7 @@ test "a line that does not read shows the start the presenter made of it, and ne
     let app = App.at(.Dark, .Record)
     let w = open(app)
     assert draws(w, UNREAD) && !draws(w, "\u{1}")
-    app.told(.Select(.Some(1196)))
+    app.told(.Select(.Some(ravine.state.LineSelection.at(1196))))
     app.told(.ToggleInspector)
     app.inspected = .Some(inspected(1196))
     show(mut w, app)
@@ -1331,6 +1678,38 @@ test "what a menu starts closes the menu" {
     assert app.state.popover == .Some(.Menu(ravine.workspace.MENU_MORE))
     play(mut w, mut app, click(key))
     assert app.state.popover is .None
+}
+
+priv const FILE_ROWS: [(str, ravine.presenter.ExportFormat); 3] = [("Export Markdown…", .Markdown), ("Export JSONL…", .Jsonl), ("Export bundle…", .Bundle)]
+
+test "a receipt goes to a file of this Mac in three formats, and to none of a server's" {
+    let app = App.at(.Dark, .Record)
+    app.told(.Span(.Receipt { from: 9, to: 12 }))
+    let w = open(app)
+    for (label, format) in FILE_ROWS {
+        press(mut w, mut app, "Export")
+        assert flags_of(w, label) & ui.DISABLED == 0 && !draws(w, "Only for computers on this Mac.")
+        press(mut w, mut app, label)
+        assert app.files.len() > 0 && app.files[app.files.len() - 1] == (format, 9, 12) && app.state.popover is .None
+    }
+    // The state asks the engine for none of them: the Mac asks where first.
+    assert app.files.len() == 3 && asked(app).is_empty()
+
+    // The engine writes on the disk of its own machine: a server's can still give the text.
+    app.fleet.hosts[0].name = .Some("build-box")
+    show(mut w, app)
+    press(mut w, mut app, "Export")
+    assert draws(w, "Only for computers on this Mac.") && flags_of(w, "Copy as Markdown") & ui.DISABLED == 0
+    for (label, _) in FILE_ROWS {
+        assert says(w, label) && flags_of(w, label) & ui.DISABLED != 0
+        press(mut w, mut app, label)
+    }
+    assert app.files.len() == 3
+
+    app.fleet.hosts[0].name = .None
+    app.fleet.hosts[0].phase = .Disconnected
+    show(mut w, app)
+    for (label, _) in FILE_ROWS { assert flags_of(w, label) & ui.DISABLED != 0 }
 }
 
 test "the command that reaches the computer and nine-digit counts are drawn with no text of the frame's own" {
@@ -1503,7 +1882,7 @@ test "a card whose record stops holding at a line of its own leads to that line"
     app.told(.Popover(.Some(.Aperture { host: 0, computer: 1 })))
     let w = open(app)
     press(mut w, mut app, "Show the damaged line")
-    assert app.state.place == .Workspace { host: 0, computer: 1 } && app.state.lens == .Record && app.state.rows[0].selected == .Some(1199)
+    assert app.state.place == .Workspace { host: 0, computer: 1 } && app.state.lens == .Record && app.state.rows[0].selected == .Some(ravine.state.LineSelection.at(1199))
     assert app.state.popover is .None
     // A computer damaged above has no line of its own to show.
     let fork = App.new(.Dark)
@@ -1552,7 +1931,7 @@ test "the letters of a computer reach the workspace: the receipt, a checkpoint, 
 
 test "a window that is resized lays the screen out again as it is: with the inspector open, and in Overview" {
     let inspecting = App.at(.Dark, .Record)
-    inspecting.told(.Select(.Some(1203)))
+    inspecting.told(.Select(.Some(ravine.state.LineSelection.at(1203))))
     inspecting.told(.ToggleInspector)
     inspecting.inspected = .Some(inspected(1203))
     let docked = App.at(.Dark, .Diff)
@@ -1580,6 +1959,111 @@ test "a window that is resized lays the screen out again as it is: with the insp
             if app.state.shows_inspector() {
                 let pane = w.rect_of(inspector()) ?? ui.Rect.zero()
                 assert pane.w == 340.0 && pane.right() == width - dock && pane.bottom() == height
+            }
+        }
+    }
+}
+
+priv fn hover_center(at: ui.Rect) -> Vec<ui.Input> { [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
+
+priv fn tip_text(w: ui.Scene<Msg>) -> str {
+    let tip = node(["work_tip", "tip", "text"])
+    if w.slab.v.decl.find(tip) is .Some(ix) { spoken(w, ix.to_u64()) } else { "" }
+}
+
+priv fn words_in(text: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for i in 0..text.len() {
+        let space = text.byte(i) == ' '
+        if !space && !inside { n += 1 }
+        inside = !space
+    }
+    n
+}
+
+test "the controls of the spine and lens bar show short tooltips while pointed at, with no layout findings or warm allocations" {
+    let app = scrolled()
+    let w = open(app)
+    assert w.rect_of(node(["work_tip"])) is .None
+    let spine = node(["spine"])
+    let bar = node(["workspace", "lensbar"])
+    let lenses = bar.child("lenses").child("names")
+    let live_targets: [(ui.Id, str); 16] = [
+        (spine.child("left"), "Inspect recent activity"),
+        (spine.child("bench"), "Drag calipers to inspect receipt"),
+        (spine.child("now"), "Right edge is now"),
+        (spine.child("cap").child("1"), "Take checkpoint (T)"),
+        (spine.child("cap").child("2"), "Pause computer"),
+        (spine.child("cap").child("4"), "Boundary (B)"),
+        (spine.child("cap").child("9"), "More actions"),
+        (lenses.index(0), "Record (1)"),
+        (lenses.index(1), "Diff (2)"),
+        (lenses.index(2), "Network (3)"),
+        (lenses.index(3), "Traffic (4)"),
+        (bar.child("newest"), "Jump to newest (G)"),
+        (bar.child("span"), "Open last receipt (R)"),
+        (bar.child("kinds"), "Filter line kinds"),
+        (bar.child("search"), "Filter rows (F)"),
+        (bar.child("inspector"), "Inspector (⌘I)"),
+    ]
+    for (id, expected) in live_targets {
+        let box = w.rect_of(id) ?? ui.Rect.zero()
+        assert box.w > 0.0
+        play(mut w, mut app, hover_center(box))
+        assert tip_text(w) == expected && words_in(expected) <= 6
+    }
+    // Warm frames stay allocation-free while a workspace tooltip is mounted.
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { show(mut w, app) }
+    warm_frames(mut w, app, mut shell)
+    assert shell.presented == 8
+
+    // Popover or overlay suppresses workspace tooltips.
+    app.told(.Popover(.Some(.Menu(ravine.workspace.MENU_KINDS))))
+    show(mut w, app)
+    assert w.rect_of(node(["work_tip"])) is .None
+    app.told(.Popover(.None))
+    app.told(.Toggle(.JumpTo))
+    show(mut w, app)
+    assert w.rect_of(node(["work_tip"])) is .None
+    app.told(.Escape)
+
+    // Receipt mode spine and span tooltips.
+    app.told(.Span(.Receipt { from: 9, to: 12 }))
+    show(mut w, app)
+    for (id, expected) in [
+        (spine.child("now"), "Back to Live (R)"),
+        (spine.child("cap").child("5"), "Copy receipt as Markdown"),
+        (spine.child("cap").child("6"), "Export receipt"),
+        (spine.child("cap").child("7"), "Fork from checkpoint"),
+        (spine.child("cap").child("8"), "Restore to checkpoint"),
+        (bar.child("span"), "Back to Live (R)"),
+    ] {
+        play(mut w, mut app, hover_center(w.rect_of(id) ?? ui.Rect.zero()))
+        assert tip_text(w) == expected && words_in(expected) <= 6
+    }
+
+    // Stopped and paused action tooltips.
+    app.told(.Span(.Live))
+    app.fleet.hosts[0].computers[0].state = .Stopped
+    show(mut w, app)
+    play(mut w, mut app, hover_center(w.rect_of(spine.child("cap").child("0")) ?? ui.Rect.zero()))
+    assert tip_text(w) == "Start computer"
+    app.fleet.hosts[0].computers[0].state = .Paused
+    show(mut w, app)
+    play(mut w, mut app, hover_center(w.rect_of(spine.child("cap").child("3")) ?? ui.Rect.zero()))
+    assert tip_text(w) == "Resume computer"
+
+    // Strict layout & contrast lint across all 4 appearances and narrow/wide widths while hovering Spine & LensBar.
+    for appearance in APPEARANCES {
+        for width in [960.0f32, 1440.0] {
+            let of = App.at(appearance, .Record)
+            of.resize(width, if width == 960.0 { 620.0 } else { 760.0 })
+            let s = open(of)
+            for id in [spine.child("left"), spine.child("bench"), spine.child("cap").child("4"), lenses.index(0), bar.child("inspector")] {
+                play(mut s, mut of, hover_center(s.rect_of(id) ?? ui.Rect.zero()))
+                assert !tip_text(s).is_empty() && findings(s, of.look) == ""
             }
         }
     }

@@ -116,8 +116,9 @@ priv struct FakePresenter {
     priv versions: Versions = Versions {}
     priv shown: str = ""
     priv acts: Vec<str> = []
-    /// Lines that came after the eight a record starts with.
+    /// Lines that came after the eight a record starts with, and whether those of its agent are one call.
     priv arrived: u64 = 0
+    priv is_call: bool = false
     /// How many times the engine of the Mac was rebuilt.
     priv rebuilds: u64 = 0
     /// The jobs asked for and not read yet.
@@ -158,8 +159,13 @@ priv fn known(host: u32, computer: u64, rebuilds: u64) fails { Error } {
     if !has { fail Error { code: if host > 1 { INVALID_ARGUMENT } else { UNKNOWN_COMPUTER } } }
 }
 
-/// A line of the fake's record.
-priv struct FakeLine { seq: u64, sub: u64 = 0, kind: LineKind, text: str }
+/// A line of the fake's record. `more` is what it stores beside its text, as members of JSON.
+priv struct FakeLine { seq: u64, sub: u64 = 0, kind: LineKind, text: str, more: str = "" }
+
+/// What a record of the fake holds: `lines` more than the eight it starts with, and whether the model's line and
+/// the tool's say which call they are of.
+@derive(Copy)
+priv struct Held { lines: u64 = 0, is_call: bool = false }
 
 /// A stored line, as much of one as the fake writes.
 @derive(std.Json)
@@ -170,20 +176,21 @@ priv struct StoredLine {
     kind: RecordKind, text: str
 }
 
-/// The record of every fake computer, newest first: the `arrived` lines that came since, over one line
-/// of each kind.
-priv fn fake_lines(arrived: u64) -> Vec<FakeLine> {
+/// The record of every fake computer, newest first: the lines that came since, over one line of each kind.
+priv fn fake_lines(held: Held) -> Vec<FakeLine> {
+    let arrived = held.lines
+    let call = "\"conversation\":\"c1\",\"request\":1"
     let lines: Vec<FakeLine> = [
         FakeLine { seq: 8 + arrived - i, kind: .Tool, text: "bash: step ${arrived - i}" } for i in 0..arrived
     ]
-    lines.push(FakeLine { seq: 8, kind: .Model, text: "I'll run the tests again." })
+    lines.push(FakeLine { seq: 8, kind: .Model, text: "I'll run the tests again.", more: if held.is_call { "$call,\"model\":\"claude-opus-5-6\"" } else { "" } })
     lines.push(FakeLine { seq: 7, kind: .Report, text: "All 42 tests pass." })
     lines.push(FakeLine { seq: 6, kind: .Denied, text: "GET registry.npmjs.org/left-pad" })
     lines.push(FakeLine { seq: 5, kind: .Gap, text: "12 lines were not recorded" })
     lines.push(FakeLine { seq: 4, sub: 1, kind: .Unreadable, text: "{\"v\":1,\"seq\":" })
     lines.push(FakeLine { seq: 4, kind: .Host, text: "GET api.github.com/repos" })
     lines.push(FakeLine { seq: 3, kind: .File, text: "src/api/routes.zig" })
-    lines.push(FakeLine { seq: 2, kind: .Tool, text: "bash: zig build test" })
+    lines.push(FakeLine { seq: 2, kind: .Tool, text: "bash: zig build test", more: if held.is_call { "$call,\"tool\":\"bash\"" } else { "" } })
     lines
 }
 
@@ -207,6 +214,7 @@ priv fn record_line(line: FakeLine, computer: Option<u64>) -> RecordLine {
         outcome: if line.kind == .Denied { .Some(.Refused) } else { .None }
     }
     let raw = std.json.encode(StoredLine { seq: line.seq, shown, kind: query, text: line.text.clone() })
+    if !line.more.is_empty() { raw = "${raw[0..raw.len() - 1]},${line.more}}" }
     RecordLine { computer, seq: line.seq, sub: line.sub, row: .Some(row), raw }
 }
 
@@ -233,14 +241,14 @@ priv fn cut_at(checkpoint: u64) -> u64 {
     match checkpoint { 1 => 2, 2 => 4, 3 => 7, _ => 0 }
 }
 
-priv fn fake_rows(q: RowsQuery, arrived: u64) -> str fails { Error } {
+priv fn fake_rows(q: RowsQuery, held: Held) -> str fails { Error } {
     let (below, above): (u64, u64) = if q.to == 0 { (0, std.u64.MAX) } else {
         let from = if q.from == 0 { q.to - 1 } else { q.from }
         if cut_at(q.to) == 0 || (from > 0 && cut_at(from) == 0) || from >= q.to { fail Error { code: UNKNOWN_RECEIPT } }
         (cut_at(from), cut_at(q.to))
     }
     let of: Option<u64> = if q.to == 0 { .None } else { .Some(q.computer) }
-    let all = fake_lines(arrived)
+    let all = fake_lines(held)
     let listed: Vec<RecordLine> = [record_line(line, of) for line in all if line.seq > below && line.seq <= above]
     listed.retain { line => lists(q.filter, line) }
     let first = std.num.min(q.first.to_u64(), listed.len())
@@ -251,8 +259,8 @@ priv fn fake_rows(q: RowsQuery, arrived: u64) -> str fails { Error } {
     }))
 }
 
-priv fn fake_line(q: LineQuery, arrived: u64) -> str fails { Error } {
-    for line in fake_lines(arrived) {
+priv fn fake_line(q: LineQuery, held: Held) -> str fails { Error } {
+    for line in fake_lines(held) {
         if line.seq == q.seq && line.sub == q.sub {
             let found = record_line(line, .None)
             return versioned(std.json.encode(InspectedLine {
@@ -300,7 +308,7 @@ priv fn fake_jobs(jobs: Vec<FakeJob>) -> str {
 }
 
 /// What the fake answers to `q`, a job's result apart.
-priv fn fake_answer(q: Query, arrived: u64, rebuilds: u64, jobs: Vec<FakeJob>) -> str fails { Error } {
+priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
         .Fleet => {
@@ -322,11 +330,11 @@ priv fn fake_answer(q: Query, arrived: u64, rebuilds: u64, jobs: Vec<FakeJob>) -
         }
         .RecordRows(rows) => {
             known(rows.host, rows.computer, rebuilds)?
-            fake_rows(rows, arrived)?
+            fake_rows(rows, held)?
         }
         .RecordInspector(line) => {
             known(line.host, line.computer, rebuilds)?
-            fake_line(line, arrived)?
+            fake_line(line, held)?
         }
         .HistoryRows(rows) => {
             if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
@@ -354,6 +362,8 @@ priv fn title(kind: u64) -> str {
 pub service PresenterApi.FakeControl {
     /// `lines` more lines come at the top of every record.
     fn arrive(lines: u64)
+    /// The model's line and the tool's of every record are those of one call to `claude-opus-5-6`.
+    fn call()
     /// The engine of the Mac is rebuilt: it has another history, in which computer 7 is another one and
     /// nothing else of the one before is left.
     fn rebuild()
@@ -376,6 +386,12 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn arrive(lines: u64) {
         state.with_mutex { s =>
             s.arrived += lines
+            s.moved(TOPIC_RECORD)
+        }
+    }
+    fn call() {
+        state.with_mutex { s =>
+            s.is_call = true
             s.moved(TOPIC_RECORD)
         }
     }
@@ -435,7 +451,15 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             .Local(_) => .Some(.Local)
             _ => .None
         }
-        let answer = if asked.do is .Local(local) { fake_local(local.op) } else { "" }
+        let answer = match asked.do {
+            .Local(local) => fake_local(local.op)
+            .ExportReceipt(export) => if export.dest_path is .Some(path) {
+                // An engine writes on the disk of its own machine, where a server's is not the person's.
+                if asked.host != 0 { fail Error { code: NOT_ALLOWED } }
+                "{\"v\":10,\"kind\":\"written\",\"data\":${std.json.encode(path)}}"
+            } else { std.json.encode("# Receipt\n") }
+            _ => ""
+        }
         let sent = if has_secret { "$action +secret" } else { action.clone() }
         state.with_mutex { s =>
             s.last_id += 1
@@ -470,10 +494,10 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (arrived, rebuilds, jobs) = state.with_mutex { s =>
-            (s.arrived, s.rebuilds, [FakeJob { id: job.id, what: job.what } for job in s.jobs])
+        let (held, rebuilds, jobs) = state.with_mutex { s =>
+            (Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds, [FakeJob { id: job.id, what: job.what } for job in s.jobs])
         }
-        out.push_str(fake_answer(q, arrived, rebuilds, jobs)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?
@@ -537,6 +561,7 @@ priv struct FakeMac {
     priv quits: u32 = 0
     priv quit_policy: ravine.state.QuitPolicy = .Ask
     priv data: str = "/fake/data"
+    priv has_fonts: bool = true
 }
 
 /// One second after the last line of the fake's records.
@@ -554,6 +579,8 @@ pub service MacShellApi.FakeControl {
     fn type_secret(text: str)
     /// The engine's data directory is `path`: "/fake/data" until told.
     fn set_data(path: str)
+    /// The app was built without fonts of its own.
+    fn leave_fonts_out()
     /// Every call that drew or changed something, in order: its name, then what it was given.
     fn calls() -> Vec<str>
     fn clipboard() -> str
@@ -570,13 +597,14 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         }
     }
     fn set_data(path: str) { state.with_mutex { s => s.data = path.clone() } }
+    fn leave_fonts_out() { state.with_mutex { s => s.has_fonts = false } }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
 
     fn register_fonts(dir: str) -> u32 {
         note(state, "register_fonts $dir")
-        6
+        if state.with_mutex({ s => s.has_fonts }) { 6 } else { 0 }
     }
     fn register_materials(host: u64) -> bool {
         note(state, "register_materials")

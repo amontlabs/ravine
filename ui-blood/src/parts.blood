@@ -17,6 +17,9 @@ pub struct Look {
     pub text_face: u8 = ui.FACE_REGULAR
     pub label_face: u8 = ui.FACE_MEDIUM
     pub mono_face: u8 = ui.FACE_MONO
+    /// `mono_face` leaning, for what a program says and nobody checked. It stands upright until a window gives
+    /// the look one that leans.
+    pub italic_face: u8 = ui.FACE_MONO
 }
 
 pub fn Look.of(appearance: ravine.theme.Appearance) -> Look { Look { appearance, palette: appearance.palette() } }
@@ -442,6 +445,14 @@ pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
     }
 }
 
+/// What a control does, floated over the window or dock without taking clicks. Mount it in a stack that fills
+/// the surface, only while the control is pointed at.
+pub fn floating_tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, at: ui.Insets, justify: ui.Justify, align: ui.Align, look: Look) {
+    v.row(key, ui.Box { h: .Fill, align, justify, pad: at, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        tooltip(mut v, "tip", text, look)
+    }
+}
+
 // Pointers
 
 /// What the pointer or the arrow keys did on a part that shows many things at once.
@@ -811,7 +822,8 @@ priv const COLUMN_GAP: u8 = 8
 @derive(Copy, Eq)
 pub struct Checkpoint { pub number: u64, pub at: f32, pub is_inherited: bool = false }
 
-/// The checkpoints a receipt runs between, `#from → #to`.
+/// The checkpoints a receipt runs between, `#from → #to`. One that ends at the first checkpoint runs from the
+/// beginning of the record: its `from` is 0, which numbers none.
 @derive(Copy, Eq, Show)
 pub struct Span { pub from: u64, pub to: u64 }
 
@@ -851,11 +863,20 @@ priv fn checkpoint_x(checkpoints: [Checkpoint], number: u64, width: f32) -> Opti
 
 /// Where the calipers of `span` stand, or nothing when the bench does not show both its checkpoints.
 priv fn Span.jaws(span: Span, checkpoints: [Checkpoint], width: f32) -> Option<(f32, f32)> {
-    .Some((checkpoint_x(checkpoints, span.from, width)?, checkpoint_x(checkpoints, span.to, width)?))
+    let from = if span.from == 0 { bench_x(0.0, width) } else { checkpoint_x(checkpoints, span.from, width)? }
+    .Some((from, checkpoint_x(checkpoints, span.to, width)?))
 }
 
-/// The receipt between the checkpoints nearest to `a` and `b`, whichever is on the left. A place past an edge of
-/// the bench counts as that edge.
+/// The receipt from the beginning of the record to the first of `checkpoints`, when it can end there. No other
+/// goes from the beginning: the engine reads one without a first checkpoint as one from the checkpoint before its
+/// last.
+priv fn Span.first(checkpoints: [Checkpoint]) -> Option<Span> {
+    if checkpoints.is_empty() || checkpoints[0].is_inherited { return .None }
+    .Some(Span { from: 0, to: checkpoints[0].number })
+}
+
+/// The receipt between the checkpoints nearest to `a` and `b`, whichever is on the left: up to the first one,
+/// from the beginning. A place past an edge of the bench counts as that edge.
 priv fn Span.snap(a: f32, b: f32, checkpoints: [Checkpoint], width: f32) -> Option<Span> {
     let from: Option<Checkpoint> = .None
     let to: Option<Checkpoint> = .None
@@ -869,7 +890,8 @@ priv fn Span.snap(a: f32, b: f32, checkpoints: [Checkpoint], width: f32) -> Opti
         if !c.is_inherited && (x - right).abs() < to_away { to = .Some(c); to_away = (x - right).abs() }
     }
     let (start, end) = (from?, to?)
-    if start.at < end.at { .Some(Span { from: start.number, to: end.number }) } else { .None }
+    if start.at < end.at { return .Some(Span { from: start.number, to: end.number }) }
+    if checkpoints[0].number == end.number && left < bench_x(end.at, width) { Span.first(checkpoints) } else { .None }
 }
 
 /// What a drag from `x0` to `x` makes of the receipt `held` when it began: a caliper under the pointer
@@ -881,8 +903,8 @@ priv fn Span.drag(held: Option<Span>, x0: f32, x: f32, checkpoints: [Checkpoint]
             if to_a <= CALIPER_REACH && to_a <= to_b { return Span.snap(x, b, checkpoints, width) }
             if to_b <= CALIPER_REACH { return Span.snap(a, x, checkpoints, width) }
             if x0 > a && x0 < b {
-                // Both stop when one of them reaches the first or the last checkpoint.
-                let first = bench_x(checkpoints[0].at, width)
+                // Both stop when one of them reaches the first or the last checkpoint, or stands at the beginning.
+                let first = if span.from == 0 { a } else { bench_x(checkpoints[0].at, width) }
                 let last = bench_x(checkpoints[checkpoints.len() - 1].at, width)
                 let by = std.num.clamp<f32>(x - x0, first - a, last - b)
                 return Span.snap(a + by, b + by, checkpoints, width)
@@ -893,11 +915,14 @@ priv fn Span.drag(held: Option<Span>, x0: f32, x: f32, checkpoints: [Checkpoint]
 }
 
 /// The receipt after an arrow key: Left and Right move its end to the checkpoint before or after, Down and Up
-/// its beginning. Nothing when there is no such checkpoint.
+/// its beginning. Nothing when there is no such checkpoint. Between the first checkpoint and the second, Left and
+/// Right also take the beginning along: to the start of the record, and back to the first checkpoint.
 priv fn Span.step(span: Span, key: ui.KeyIn, checkpoints: [Checkpoint]) -> Option<Span> {
-    let from = checkpoint_index(checkpoints, span.from)?
     let to = checkpoint_index(checkpoints, span.to)?
+    if span.from == 0 { return if key is .Right { Span.between(checkpoints, to, to + 1) } else { .None } }
+    let from = checkpoint_index(checkpoints, span.from)?
     match key {
+        .Left if to == 1 => return Span.first(checkpoints)
         .Left if to > 0 => { to -= 1 }
         .Right => { to += 1 }
         .Down if from > 0 => { from -= 1 }
@@ -948,7 +973,7 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
         }
         if jaws is .Some((a, b)) { paint_calipers(mut v, a, b, floor, look) }
         if shown is .Some(span) {
-            action_area(mut v, label, "#${span.from} → #${span.to}", send(.Hold { span }))
+            action_area(mut v, label, if span.from == 0 { "Up to #${span.to}" } else { "#${span.from} → #${span.to}" }, send(.Hold { span }))
         } else {
             action_area(mut v, label, "", send(.Release))
         }
@@ -958,6 +983,7 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             if !(pressed is .Left | .Right | .Up | .Down) { return .Pass }
             let next = match shown {
                 .Some(span) => span.step(pressed, checkpoints)
+                .None if checkpoints.len() == 1 => Span.first(checkpoints)
                 .None => Span.between(checkpoints, checkpoints.len().saturating_sub(2), checkpoints.len().saturating_sub(1))
             }
             if next is .Some(span) { .Send(send(.Preview { span })) } else { .Take }
@@ -1470,16 +1496,33 @@ pub fn popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, at: ui
     let left = ui.nonneg_f32(at.x)
     let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top: ui.nonneg_f32(at.y) } })
     defer v.end(move place)
-    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(ui.Style {
-        overlay: true, bg: .Some(look.palette.e2), radius: ravine.theme.RADIUS_POPOVER, pad: ui.Insets.all(6.0)
-        border_w: 1.0, border: .Some(look.palette.line2_on_e2)
-        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
-    }) })
+    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) })
     defer v.end(move card)
     v.describe_dialog()
     v.describe(ui.EXPANDED, label)
     v.key(.Escape, ui.Mods {}, move close)
     body(mut v)
+}
+
+priv fn card_style(look: Look) -> ui.Style {
+    ui.Style {
+        overlay: true, bg: .Some(look.palette.e2), radius: ravine.theme.RADIUS_POPOVER, pad: ui.Insets.all(6.0)
+        border_w: 1.0, border: .Some(look.palette.line2_on_e2)
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+    }
+}
+
+/// The card of a `popover` that came up by itself: only the card takes the pointer, and a press beside it goes to
+/// what is there. `met` answers what the pointer does over it. Its parts have the ids they have in a `popover`.
+@inline
+pub fn hover_card<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, look: Look, met: |move ui.InputEvent| -> ui.Reply<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let (left, top) = (ui.nonneg_f32(at.x), ui.nonneg_f32(at.y))
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) })
+    defer v.end(move over)
+    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top } })
+    defer v.end(move place)
+    v.col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) }) { mut v => body(mut v) }
+    v.on_input { move e => met(move e) }
 }
 
 /// How far the window steps back behind a card that floats over all of it.

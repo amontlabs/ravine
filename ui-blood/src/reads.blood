@@ -200,7 +200,7 @@ priv struct Looked {
     lens: ravine.presenter.Lens = .Record
     span: ravine.state.Span = .Live
     filter: ravine.presenter.Filter = ravine.presenter.Filter {}
-    selected: Option<u64> = .None
+    selected: Option<ravine.state.LineSelection> = .None
 }
 
 /// The computer shown, as its engine last answered of it.
@@ -274,10 +274,14 @@ priv fn asks_beside(s: ravine.state.State, projection: ravine.presenter.Projecti
     asks
 }
 
-/// The checkpoints Diff compares: those of the receipt shown, or of the last one while the record goes on.
+/// The checkpoints Diff compares: those of the receipt shown, or of the last one while the record goes on. None
+/// before the second checkpoint, for the engine compares two.
 priv fn diff_span(s: ravine.state.State, projection: ravine.presenter.Projection, shown: Shown, computer: u64) -> Option<ravine.parts.Span> {
     match s.span {
-        .Live => ravine.workspace.last_receipt(projection.computer(computer)?, shown.bench)
+        .Live => {
+            let last = ravine.workspace.last_receipt(projection.computer(computer)?, shown.bench)?
+            if last.from == 0 { .None } else { .Some(last) }
+        }
         .Receipt { from, to } => .Some(ravine.parts.Span { from: if from == 0 { shown.bench.before(to)? } else { from }, to })
     }
 }
@@ -386,10 +390,11 @@ priv fn read_window(s: ravine.state.State, offset: i64, count: u64, mut scratch:
     .Some(ravine.workspace.Window.of(first, whole, answer, offset))
 }
 
-/// The newest lines of the kinds `kinds` that hold what is searched for, for the lens made of them.
+/// The newest lines of the kinds `kinds`, for the lens made of them. What is searched for is found in what the
+/// lens makes of them: a line that does not hold it still counts for the host or the call that does.
 priv fn read_kinds(s: ravine.state.State, host: u32, computer: u64, kinds: u64, mut scratch: std.bytes.Bytes) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
     let (from, to) = ends(s.span)
-    let filter = ravine.presenter.Filter { kinds: .Some(kinds), search: s.filter.search.clone() }
+    let filter = ravine.presenter.Filter { kinds: .Some(kinds) }
     got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }), mut scratch) ?? no_rows()
 }
 

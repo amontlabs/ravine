@@ -1879,3 +1879,145 @@ test "an extension that is being changed is changed once, and one being removed 
     b.play(mut page, click(rect(b, keys.child("remove"))))
     assert page.effects.is_empty() && page.panel.inspected == .Some(ui.key("my-tools"))
 }
+
+// Tooltips
+
+priv fn hover(at: ui.Rect) -> Vec<ui.Input> { [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
+
+priv fn tip_words(b: Bench, root: ui.Id) -> str { spoken(b, root.child("tip").child("text")) }
+
+priv fn word_count(text: str) -> u64 {
+    let words: u64 = 0
+    let in_word = false
+    for i in 0..text.len() {
+        let space = text.byte(i) == ' '
+        if !space && !in_word { words += 1 }
+        in_word = !space
+    }
+    words
+}
+
+test "the controls of the titlebar show short tooltips while pointed at, and stay quiet over a long SSH pill or panel" {
+    let top_tip = ui.key("window").child("top_tip")
+    let over = fake()
+    let b = open(over)
+    assert !is_drawn(b, top_tip)
+    for (name, expected) in [("overview", "Overview (⌘1)"), ("new", "New computer (⌘N)"), ("jump", "Jump to (⌘K)"), ("secrets", "Secrets (⌘5)")] {
+        b.play(mut over, hover(rect(b, bar(name))))
+        assert tip_words(b, top_tip) == expected && word_count(expected) <= 6
+    }
+    // Warm frames stay allocation-free while a titlebar tooltip is mounted.
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { b.show(over) }
+    warm_frames(mut b, over, mut shell)
+    assert shell.presented == 8
+
+    // In a workspace: switcher, waiting badge and short SSH pill.
+    let ws = fake()
+    let _ = ravine.state.reduce(mut ws.s, .Open(.Workspace { host: 0, computer: 8 }))
+    let w = open(ws)
+    assert !is_drawn(w, top_tip)
+    for (name, expected) in [("switcher", "Switch computer"), ("waiting", "View waiting computers"), ("ssh", "Copy SSH command")] {
+        w.play(mut ws, hover(rect(w, bar(name))))
+        assert tip_words(w, top_tip) == expected && word_count(expected) <= 6
+    }
+    ws.ssh_enabled = false
+    w.show(ws)
+    assert tip_words(w, top_tip) == "Enable SSH in Servers"
+
+    // A long SSH pill already shows its full command inline, so the floating titlebar tooltip stays quiet.
+    ws.ssh_command = "ssh -F /Users/polar/Library/ravine/aside.conf api-refactor"
+    w.show(ws)
+    let pill = rect(w, bar("ssh"))
+    w.play(mut ws, hover(pill))
+    assert spoken(w, bar("room").child("command").child("text")) == ws.ssh_command && !is_drawn(w, top_tip)
+
+    // Any overlay or popover suppresses titlebar tooltips.
+    ws.ssh_command = "ssh api-refactor"
+    w.show(ws)
+    w.play(mut ws, hover(rect(w, bar("jump"))))
+    assert is_drawn(w, top_tip)
+    take(mut ws, [ravine.state.Msg.Toggle(.JumpTo)])
+    w.show(ws)
+    assert !is_drawn(w, top_tip)
+    take(mut ws, [ravine.state.Msg.Escape, .Popover(.Some(.Menu(1)))])
+    w.show(ws)
+    assert !is_drawn(w, top_tip)
+
+    // Strict layout and contrast lint across all four appearances and narrow/wide widths while hovered.
+    for appearance in APPEARANCES {
+        for size in [MAIN_MIN, ui.Size { w: 1440.0, h: 900.0 }] {
+            let p = dressed(sized(in_computer(), size), appearance)
+            let s = open(p)
+            for name in ["overview", "switcher", "ssh", "jump", "secrets"] {
+                s.play(mut p, hover(rect(s, bar(name))))
+                assert is_drawn(s, top_tip) && findings(s) == "" && unreadable(s, appearance) == ""
+            }
+        }
+    }
+}
+
+test "the controls of the boundary and secrets docks show short tooltips at the bottom right, with zero warm allocations" {
+    let dock_tip = dock("dock_tip")
+    let page = boundary()
+    let b = open(page)
+    assert !is_drawn(b, dock_tip)
+    let mode = part("hosts").child("mode")
+    let port = part("ports").child("port").index(2)
+    let targets: [(ui.Id, str); 10] = [
+        (mode.child("Closed"), "Reaches no host"),
+        (mode.child("Limited"), "Only listed hosts allowed"),
+        (mode.child("Open"), "Reaches every host"),
+        (part("hosts").child("head").child("key"), "Allow an outgoing host"),
+        (part("ports").child("head").child("key"), "Forward a guest port"),
+        (part("attached").child("head").child("key"), "Attach a stored secret"),
+        (part("extensions").child("head").child("key"), "Manage extensions"),
+        (port.child("preview"), "Preview in window"),
+        (port.child("copy"), "Copy local address"),
+        (port.child("close"), "Close forwarded port"),
+    ]
+    for (id, expected) in targets {
+        b.play(mut page, hover(rect(b, id)))
+        assert tip_words(b, dock_tip) == expected && word_count(expected) <= 6
+    }
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { b.show(page) }
+    warm_frames(mut b, page, mut shell)
+    assert shell.presented == 8
+
+    // Suppressed while a panel or popover is open.
+    take(mut page, [ravine.state.Msg.Toggle(.JumpTo)])
+    b.show(page)
+    assert !is_drawn(b, dock_tip)
+
+    // Secrets dock controls.
+    let sec = secrets_dock()
+    let s = open(sec)
+    assert !is_drawn(s, dock_tip)
+    s.play(mut sec, hover(rect(s, dock("secrets").child("head").child("add"))))
+    assert tip_words(s, dock_tip) == "Store a new secret"
+    s.play(mut sec, hover(rect(s, dock("secrets").child("list").child("secret").index(2).child("delete"))))
+    assert tip_words(s, dock_tip) == "Delete secret"
+    take(mut sec, [ravine.state.Msg.Form(.Some(.AddSecret))])
+    s.show(sec)
+    s.play(mut sec, hover(rect(s, dock("secrets").child("head").child("cancel"))))
+    assert tip_words(s, dock_tip) == "Close form"
+    let sec_shell = ui.FakeShell {}
+    for _ in 0..3u64 { s.show(sec) }
+    warm_frames(mut s, sec, mut sec_shell)
+    assert sec_shell.presented == 8
+
+    // Strict layout and contrast lint across all four appearances and narrow/wide widths.
+    for appearance in APPEARANCES {
+        for size in [MAIN_MIN, ui.Size { w: 1440.0, h: 900.0 }] {
+            let bd = dressed(sized(boundary(), size), appearance)
+            let db = open(bd)
+            db.play(mut bd, hover(rect(db, part("hosts").child("mode").child("Limited"))))
+            assert is_drawn(db, dock_tip) && findings(db) == "" && unreadable(db, appearance) == ""
+            let sd = dressed(sized(secrets_dock(), size), appearance)
+            let ds = open(sd)
+            ds.play(mut sd, hover(rect(ds, dock("secrets").child("head").child("add"))))
+            assert is_drawn(ds, dock_tip) && findings(ds) == "" && unreadable(ds, appearance) == ""
+        }
+    }
+}

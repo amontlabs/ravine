@@ -38,6 +38,16 @@ pub enum Popover {
 @derive(Copy, Eq, Ord, Show)
 pub enum Breakpoint { ExtraNarrow, Narrow, Medium, Wide }
 
+/// The line picked in a list, by its number. `sub` tells apart the lines of a record under one number: one that
+/// does not read stands under the number of the line it was found after.
+@derive(Copy, Eq, Show)
+pub struct LineSelection { pub seq: u64, pub sub: u64 = 0 }
+
+/// The one line, or the first of them, under `seq`.
+pub fn LineSelection.at(seq: u64) -> LineSelection { LineSelection { seq } }
+
+pub fn LineSelection.of(seq: u64, sub: u64) -> LineSelection { LineSelection { seq, sub } }
+
 /// One lens's list: where it is scrolled, and the line picked in it. Row 0 is the latest line.
 @derive(Copy, Eq, Show)
 pub struct Rows {
@@ -45,8 +55,7 @@ pub struct Rows {
     pub top: u64 = 0
     /// How far that row is scrolled above the list's edge, in points.
     pub within: f32 = 0.0
-    /// The number of the line picked.
-    pub selected: Option<u64> = .None
+    pub selected: Option<LineSelection> = .None
     pub inspector: bool
 }
 
@@ -226,7 +235,7 @@ pub enum Msg {
     /// A receipt that ends at no checkpoint, or where it starts, is none.
     Span(Span)
     Filter(ravine.presenter.Filter)
-    Select(Option<u64>)
+    Select(Option<LineSelection>)
     /// The wheel moved over the lens's list, which has `count` rows and is `height` points tall.
     Scrolled { dy: f32, count: u64, height: f32 }
     /// `lines` new lines came at the top of `lens` of `place`.
@@ -290,8 +299,8 @@ pub enum Effect {
     /// Start this action in the engine.
     Act(ravine.presenter.Action)
     Copy(str)
-    /// Copy the line with this number, in the presenter's words.
-    CopyLine(u64)
+    /// Copy this line, in the presenter's words.
+    CopyLine(LineSelection)
     /// Close the presenter this way, and leave once what comes after it here is done.
     Quit(ravine.presenter.QuitMode)
     /// Answer the quits the Mac waits on: true lets it go on, false calls off a logout.
@@ -856,7 +865,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
             s.filter = filter
             rewind(mut s)
         }
-        .Select(seq) => if in_computer { s.rows[shown].selected = seq }
+        .Select(line) => if in_computer { s.rows[shown].selected = line }
         .Scrolled { dy, count, height } => if in_computer { scroll(mut s.rows[shown], dy, count, height) }
         // Lines come at the top of the lists that follow the record as it goes on, and of no other.
         .Arrived { place, lens, lines } => {
@@ -899,7 +908,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         }
         .Escape => return unwind(mut s)
         .Copy(text) => return [.Copy(text)]
-        .CopySelection => if in_computer && s.rows[shown].selected is .Some(seq) { return [.CopyLine(seq)] }
+        .CopySelection => if in_computer && s.rows[shown].selected is .Some(line) { return [.CopyLine(line)] }
         .Act(action) => if holds(s, action) { return [.Act(action)] }
         .Fleet(hosts) => return follow(mut s, move hosts)
         .Asks { surface, rows, at_ns } => stand(mut s, surface, rows, at_ns)
@@ -962,6 +971,8 @@ pub fn State.view(s: State) -> ravine.presenter.View {
         return ravine.presenter.View { docks, poll_fleet: s.window_visible || s.deck_open }
     }
     let of = ravine.presenter.OfComputer { computer }
+    // The presenter reads the opinions of a line by its number, and has none of one that does not read.
+    let selected: Option<u64> = if s.rows[slot(s.lens)].selected is .Some(line) { .Some(line.seq) } else { .None }
     docks.push(.Checkpoints(of))
     if s.dock == .Some(.Boundary) { docks.push(.Hosts(of)) }
     ravine.presenter.View {
@@ -970,7 +981,7 @@ pub fn State.view(s: State) -> ravine.presenter.View {
             .Live => .None
             .Receipt { from, to } => .Some(ravine.presenter.Scope { from, to })
         }
-        record: s.filter.clone(), selected: s.rows[slot(s.lens)].selected, docks, poll_fleet: s.deck_open
+        record: s.filter.clone(), selected, docks, poll_fleet: s.deck_open
     }
 }
 

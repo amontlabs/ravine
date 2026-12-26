@@ -56,6 +56,8 @@ pub struct OverviewData {
     pub to_ns: i64
     pub history: [Entry]
     pub screen: view Screen
+    /// What the chamber of the card pointed at holds, once it was read.
+    pub preview_chamber: Option<view ravine.workspace.Chamber> = .None
 }
 
 priv fn OverviewData.state_of(data: OverviewData, host: u32) -> Option<view ravine.presenter.Engine> {
@@ -189,6 +191,19 @@ pub enum Event {
     Fork
     /// Neither the restore asked about nor the fork being named.
     LetGo
+    /// The pointer came over the aperture of a card, which starts at `y` in the window's points.
+    ApertureEnter { host: u32, computer: u64, y: f32, at_ns: u64 }
+    /// It left the aperture, or the chamber that opened beside it.
+    ApertureLeave { at_ns: u64 }
+    /// It reached the chamber that opened beside the aperture.
+    ApertureCardEnter
+    /// The aperture was pressed: its chamber stays open until it is let go of.
+    AperturePin { host: u32, computer: u64, y: f32 }
+    ApertureClose
+    /// A line of the chamber was read, let go of, or opened.
+    ApertureRead(ravine.parts.Pointing<u64>)
+    /// What the chamber counts of one kind is looked at in the record.
+    ApertureStratum { host: u32, computer: u64, kind: ravine.presenter.RecordKind }
 }
 
 /// The field that names a fork, to give the keyboard to once `Event.Name` was taken. `overview` is the id of
@@ -196,6 +211,17 @@ pub enum Event {
 pub fn naming_field(overview: ui.Id, fleet: ravine.presenter.Fleet, naming: Naming) -> Option<ui.Id> {
     let card = overview.child("overview").child("lanes").child("all").child("cards").index(spot_of(fleet, naming.host, naming.computer)?.lane)
     .Some(card.child("face").child("card").child("naming").child("name").child("field"))
+}
+
+/// How far the chamber of a card is open beside its aperture. It opens once the pointer has stood on the aperture
+/// a moment, and goes a moment after the pointer has left both, unless a press pinned it. `y` is where the
+/// aperture starts, in the window's points, and the times are on the window's own clock.
+@derive(Copy, Eq, Show)
+pub enum ApertureHover {
+    Idle
+    Opening { host: u32, computer: u64, y: f32, since_ns: u64 }
+    Open { host: u32, computer: u64, y: f32, pinned: bool }
+    Closing { host: u32, computer: u64, y: f32, since_ns: u64 }
 }
 
 /// What Overview keeps from one frame to the next.
@@ -217,6 +243,40 @@ pub struct Screen {
     pub categories: [bool; 5] = [false; 5]
     pub restoring: Option<Restoring> = .None
     pub naming: Option<Naming> = .None
+    pub preview: ApertureHover = .Idle
+    /// The line read in the chamber that is open.
+    pub reading: Option<u64> = .None
+}
+
+/// The computer whose chamber opens, is open or goes: what it holds is read before it shows.
+pub fn Screen.preview_target(screen: Screen) -> Option<(u32, u64)> {
+    match screen.preview {
+        .Idle => .None
+        .Opening { host, computer, .. } | .Open { host, computer, .. } | .Closing { host, computer, .. } => .Some((host, computer))
+    }
+}
+
+/// When the chamber opens or goes with nothing told, on the window's own clock.
+pub fn Screen.preview_due_ns(screen: Screen) -> Option<u64> {
+    match screen.preview {
+        .Opening { since_ns, .. } => .Some(since_ns.saturating_add(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000))
+        .Closing { since_ns, .. } => .Some(since_ns.saturating_add(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_CLOSE_GRACE * 1_000_000))
+        .Idle | .Open { .. } => .None
+    }
+}
+
+/// Opens or lets go of the chamber whose moment has come at `now_ns`. Whether it did.
+pub fn Screen.tick(mut screen: Screen, now_ns: u64) -> bool {
+    let .Some(due) = screen.preview_due_ns() else { return false }
+    if now_ns < due { return false }
+    if screen.preview is .Opening { host, computer, y, .. } { screen.preview = .Open { host, computer, y, pinned: false } } else { screen.let_go() }
+    true
+}
+
+/// Lets go of the chamber, and of the line read in it.
+priv fn Screen.let_go(mut screen: Screen) {
+    screen.preview = .Idle
+    screen.reading = .None
 }
 
 priv const CATEGORIES: [(ravine.presenter.HistoryCategory, str); 5] = [
@@ -243,9 +303,13 @@ pub fn Screen.history_query(screen: Screen, host: u32) -> ravine.presenter.Query
     })
 }
 
-/// Lets go of what Escape lets go of on Overview before anything else: the fork being named, and the restore
-/// asked about. Whether there was one: the window's own Escape is for when there was none.
+/// Lets go of what Escape lets go of on Overview before anything else: the chamber beside an aperture, then the fork
+/// being named and the restore asked about. Whether there was one: the window's own Escape is for when there was none.
 pub fn Screen.escape(mut screen: Screen) -> bool {
+    if screen.preview != .Idle {
+        screen.let_go()
+        return true
+    }
     let held = screen.naming is .Some(_) || screen.restoring is .Some(_)
     screen.naming = .None
     screen.restoring = .None
@@ -253,14 +317,19 @@ pub fn Screen.escape(mut screen: Screen) -> bool {
 }
 
 /// Keeps the screen true to the engines: call it when a state or a History was read again. What was asked
-/// about in a history its host has left is let go of, and so is a line picked that History holds no more.
-pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, hosts: [ravine.presenter.Engine]) {
+/// about in a history its host has left is let go of, and so is a line picked that History holds no more. The chamber
+/// beside an aperture goes with its card, and with whatever else comes over it.
+pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine]) {
     let is_stale = screen.naming is .Some(naming) && naming.pin != ravine.state.Pin.of(s, naming.host)
     if is_stale { screen.naming = .None }
     let is_past = screen.restoring is .Some(asked) && (asked.offer.pin != ravine.state.Pin.of(s, asked.offer.host) || row_of(hosts, asked.row) is .None)
     if is_past { screen.restoring = .None }
     let is_gone = screen.picked is .Some(row) && row_of(hosts, row) is .None
     if is_gone { screen.picked = .None }
+    if screen.preview_target() is .Some((host, computer)) {
+        let is_covered = s.place != .Overview || screen.mode == .History || s.popover is .Some(_) || s.overlay is .Some(_) || screen.naming is .Some(_)
+        if is_covered || spot_of(fleet, host, computer) is .None { screen.let_go() }
+    }
 }
 
 /// The messages of one that goes to `ravine.state.reduce`, or of none.
@@ -277,7 +346,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
         }
         .Confirm(offer) => return one(offer.confirm(s))
         .Answer(answer) => return one(answer.message(s, hosts))
-        .Show(mode) => { screen.mode = mode }
+        .Show(mode) => { screen.mode = mode; screen.let_go() }
         .Point(did) => match did {
             .Hover { at } => { screen.lit = .Some(at) }
             .Leave => { screen.lit = .None }
@@ -290,7 +359,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             screen.menu_y = y
             return [.Popover(.Some(.Aperture { host, computer }))]
         }
-        .ShowLine { host, computer, seq } => return [.Open(.Workspace { host, computer }), .Lens(.Record), .Select(.Some(seq))]
+        .ShowLine { host, computer, seq } => return [.Open(.Workspace { host, computer }), .Lens(.Record), .Select(.Some(ravine.state.LineSelection.at(seq)))]
         .Scroll { dy, most } => if std.f32.is_finite(dy) {
             screen.history_top = std.num.clamp<f32>(screen.history_top + dy, 0.0, std.num.max<f32>(most, 0.0))
         }
@@ -328,6 +397,42 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             return one(offer.act(s))
         }
         .LetGo => { screen.naming = .None; screen.restoring = .None }
+        .ApertureEnter { host, computer, y, at_ns } => match screen.preview {
+            .Opening { host: h, computer: c, .. } | .Open { host: h, computer: c, .. } if h == host && c == computer => {}
+            .Closing { host: h, computer: c, .. } if h == host && c == computer => { screen.preview = .Open { host, computer, y, pinned: false } }
+            _ => {
+                screen.preview = .Opening { host, computer, y, since_ns: at_ns }
+                screen.reading = .None
+            }
+        }
+        .ApertureLeave { at_ns } => match screen.preview {
+            .Opening { .. } => screen.let_go()
+            .Open { host, computer, y, pinned: false } => { screen.preview = .Closing { host, computer, y, since_ns: at_ns } }
+            _ => {}
+        }
+        .ApertureCardEnter => if screen.preview is .Closing { host, computer, y, .. } { screen.preview = .Open { host, computer, y, pinned: false } }
+        .AperturePin { host, computer, y } => {
+            let was_pinned = screen.preview is .Open { host: h, computer: c, pinned: true, .. } && h == host && c == computer
+            screen.reading = .None
+            screen.preview = if was_pinned { .Idle } else { .Open { host, computer, y, pinned: true } }
+        }
+        .ApertureClose => screen.let_go()
+        .ApertureRead(did) => match did {
+            .Hover { at } => { screen.reading = .Some(at) }
+            .Leave => { screen.reading = .None }
+            .Open { at } => {
+                let .Some((host, computer)) = screen.preview_target() else { return [] }
+                screen.let_go()
+                return [.Open(.Workspace { host, computer }), .Lens(.Record), .Select(.Some(ravine.state.LineSelection.at(at)))]
+            }
+        }
+        .ApertureStratum { host, computer, kind } => {
+            screen.let_go()
+            return [
+                .Open(.Workspace { host, computer }), .Lens(.Record)
+                .Filter(ravine.presenter.Filter { kinds: .Some(ravine.workspace.kind_bit(kind)) })
+            ]
+        }
     }
     []
 }
@@ -465,9 +570,85 @@ pub fn draw_overview_menus<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.
         .Some(.Aperture { host, computer }) => if spot_of(data.fleet, host, computer) is .Some(spot) && data.screen.mode != .History {
             draw_card_menu(mut v, s, data, spot, look, send)
         }
+        .None => if s.overlay is .None && data.screen.mode != .History { draw_preview(mut v, data, look, send) }
         _ => {}
     }
 }
+
+priv const PREVIEW_WIDTH: f32 = 340.0
+/// How tall the chamber beside an aperture is at most: it is kept whole over the foot of the screen.
+priv const PREVIEW_HEIGHT: f32 = 180.0
+/// Where it starts from the left of the screen, a little after the aperture ends.
+priv const PREVIEW_LEFT: f32 = 48.0
+
+/// The chamber of the card pointed at, once it is open. Only one that was pinned takes the presses beside it.
+priv fn draw_preview<Msg: std.Clone>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let (host, computer, y, pinned) = match data.screen.preview {
+        .Open { host, computer, y, pinned } => (host, computer, y, pinned)
+        .Closing { host, computer, y, .. } => (host, computer, y, false)
+        .Idle | .Opening { .. } => return
+    }
+    let .Some(spot) = spot_of(data.fleet, host, computer) else { return }
+    let top = data.frame.y + 8.0
+    let at = ui.Rect.new(data.frame.x + PREVIEW_LEFT, std.num.clamp<f32>(y - 16.0, top, std.num.max<f32>(data.frame.bottom() - PREVIEW_HEIGHT, top)), PREVIEW_WIDTH, 0.0)
+    if pinned {
+        let name = data.fleet.hosts[spot.host].computers[spot.at].name
+        ravine.parts.popover(mut v, "aperture_preview", name, at, send(.ApertureClose), look) { mut v => draw_inside(mut v, data, spot, look, send) }
+        return
+    }
+    let is_going = data.screen.preview is .Closing { .. }
+    ravine.parts.hover_card(mut v, "aperture_preview", at, look, { move e => match e.kind {
+        .Move if is_going => .Send(send(.ApertureCardEnter))
+        .Leave => .Send(send(.ApertureLeave { at_ns: e.time_ns }))
+        _ => .Pass
+    } }) { mut v => draw_inside(mut v, data, spot, look, send) }
+}
+
+/// The recent lines of the computer of `spot` as particles, and beside them the words of the one being read, or
+/// how many there are of each kind, each of which opens the record at that kind.
+priv fn draw_inside<Msg>(mut v: ui.View<Msg>, data: OverviewData, spot: Spot, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let host = data.fleet.hosts[spot.host]
+    let computer = host.computers[spot.at]
+    let (on, id) = (host.index, computer.id)
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let (word, count) = (v.style(ui.Style { color: .Some(look.palette.ink2), font }), v.style(ui.Style {
+        color: .Some(look.palette.ink), font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.mono_face, .Right)
+    }))
+    let title = v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face) })
+    // Until its lines are read, the chamber says what the card's aperture was drawn from.
+    let none: [ravine.parts.Particle; 0] = []
+    let (counts, marks): (ravine.presenter.StratumCounts, [ravine.parts.Particle]) = match data.preview_chamber {
+        .Some(chamber) => (chamber.counts, chamber.marks)
+        .None => (data.counts[spot.lane], none)
+    }
+    v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => ravine.parts.cut_text(mut v, "name", computer.name, PREVIEW_WIDTH - 28.0, title) }
+    v.row("inside", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        ravine.parts.aperture_chamber_96(mut v, "particles", computer.name, ravine.parts.aperture_of(host, computer, counts), marks, counts.overflow, data.screen.reading, look) { did =>
+            send(.ApertureRead(did))
+        }
+        v.col("words", ui.Box { h: .Fixed(ravine.copy.STRATA.len().to_f32() * STRATUM_ROW), justify: .Center }) { mut v =>
+            if data.preview_chamber is .Some(chamber) && data.screen.reading is .Some(seq) {
+                if chamber.marks.find_index({ mark => mark.seq == seq }) is .Some(i) && i < chamber.words.len() {
+                    v.text_box("line", chamber.words[i], .Fill, .Hug, word)
+                    return
+                }
+            }
+            for i in 0..ravine.copy.STRATA.len() {
+                let many = ravine.parts.grouped(ravine.workspace.stratum_count(counts, i))
+                v.stack_ix(i, ui.Box { h: .Fixed(STRATUM_ROW) }) { mut v =>
+                    ravine.parts.pick_area(mut v, ravine.copy.STRATA[i], many, .Off, send(.ApertureStratum { host: on, computer: id, kind: ravine.workspace.STRATUM_KINDS[i] }), look)
+                    v.row("shown", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        v.text_box("name", ravine.copy.STRATA[i], .Fill, .Hug, word)
+                        v.text_box("count", many, .Fixed(56.0), .Hug, count)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const STRATUM_ROW: f32 = 24.0
 
 /// Before the first computer: what to do next, and nothing else.
 priv fn draw_welcome<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -579,20 +760,27 @@ priv fn moment(data: OverviewData, ns: i64) -> str {
 priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, lane: u64, rail: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let place = ravine.state.Popover.Aperture { host: host.index, computer: computer.id }
     let is_open = s.popover == .Some(place)
-    let held: ravine.parts.Held = if is_open { .Open } else if data.screen.lit is .Some(lit) && lit.lane == lane { .On } else { .Off }
+    let is_previewed = data.screen.preview_target() == .Some((host.index, computer.id))
+    let held: ravine.parts.Held = if is_open { .Open } else if is_previewed || data.screen.lit is .Some(lit) && lit.lane == lane { .On } else { .Off }
     let ink = if computer.state == .Stopped { look.palette.ink3 } else { look.palette.ink }
     let name = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face) })
     let is_named = data.screen.naming is .Some(naming) && naming.host == host.index && naming.computer == computer.id
     let lit = v.style(ui.Style { bg: .Some(if held != .Off { look.palette.e2 } else { look.palette.e1 }) })
+    let aperture = ravine.parts.aperture_of(host, computer, data.counts[lane])
     v.row_ix(lane, ui.Box { h: .Fixed(LANE), align: .Center, style: lit }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, LANE - 1.0, rail, 1.0), look)
+        if !is_named {
+            v.row("ring", ui.Box { w: .Fixed(42.0), h: .Fixed(LANE - 1.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                draw_aperture(mut v, data, host.index, computer, lane, aperture, is_previewed, look, send)
+            }
+        }
         v.stack("face", ui.Box { h: .Fixed(LANE - 1.0) }) { mut v =>
             if !is_named {
                 ravine.parts.pick_area(mut v, computer.name, spoken_state(host, computer), held, send(.App(.Open(.Workspace { host: host.index, computer: computer.id }))), look)
             }
-            v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0 } }) { mut v =>
-                ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE, ravine.parts.aperture_of(host, computer, data.counts[lane]), look)
+            v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: if is_named { 10.0 } else { 12.0 } } }) { mut v =>
                 if is_named {
+                    ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE, aperture, look)
                     draw_naming(mut v, data, rail - 54.0 - 8.0, look, send)
                     return
                 }
@@ -624,6 +812,36 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
                 v.decorative()
             }
         }
+    }
+}
+
+/// The aperture of a card. The pointer on it opens its chamber after a moment, and a press keeps that open.
+priv fn draw_aperture<Msg>(
+    mut v: ui.View<Msg>, data: OverviewData, host: u32, computer: ravine.presenter.FleetComputer, lane: u64, aperture: ravine.parts.Aperture, is_previewed: bool
+    look: ravine.parts.Look, send: |move Event| -> Msg,
+) {
+    let (id, size) = (computer.id, ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE)
+    let is_waited = is_previewed && data.screen.preview is .Opening { .. } | .Open { .. }
+    let is_pinned = is_previewed && data.screen.preview is .Open { pinned: true, .. }
+    v.stack("aperture", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        // Pressed by VoiceOver it has no event to say where it stands: it is where it is while the lanes are not scrolled.
+        let y = data.frame.y + HEADER + AXIS + lane.to_f32() * LANE + (LANE - size) / 2.0
+        v.button_box("action", "Recent lines", .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), radius: size / 2.0, font: ravine.parts.unseen_font()
+        }), send(.AperturePin { host, computer: id, y }))
+        v.describe(if is_pinned { ui.EXPANDED } else { 0u8 }, computer.name)
+        v.on_input { move e => match e.kind {
+            // Only what changes something is told: the pointer moves on the aperture many times a second.
+            .Move if !is_waited => .Send(send(.ApertureEnter { host, computer: id, y: e.rect.y, at_ns: e.time_ns }))
+            .Leave if is_waited && !is_pinned => .Send(send(.ApertureLeave { at_ns: e.time_ns }))
+            .Down { button: .Left, .. } => .Take
+            .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                .Send(send(.AperturePin { host, computer: id, y: e.rect.y }))
+            } else { .Take }
+            .Key { key: .Enter | .Space, .. } => .Send(send(.AperturePin { host, computer: id, y: e.rect.y }))
+            _ => .Pass
+        } }
+        ravine.parts.aperture_stratum_32(mut v, "shown", size, aperture, look)
     }
 }
 

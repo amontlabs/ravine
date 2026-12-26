@@ -18,7 +18,10 @@ priv enum Purpose {
     Uninstall { host: u32 }
     /// Its answer changes nothing here.
     Forgotten
-    Receipt
+    /// A receipt as text, for the clipboard.
+    ReceiptCopy
+    /// A receipt the engine writes at `path`.
+    ReceiptFile { path: str }
     Extension
     PreviewKey { of: PreviewAsk }
 }
@@ -201,6 +204,35 @@ priv fn picked_file(options: ui.desktop.OpenFileOptions) -> Option<str> needs { 
     if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
 }
 
+/// Has the person pick the file a receipt goes to in the Mac's own panel, and the engine write it there whole. It
+/// goes to none when they pick none, or when the engine was rebuilt while the panel stood: `pin` is the history the
+/// receipt was shown in.
+priv fn export_file(mut app: App, format: ravine.presenter.ExportFormat, pin: ravine.state.Pin, host: u32, computer: u64, from: u64, to: u64) needs { Outside } {
+    // The field of a secret is the Mac's own, and would keep the keyboard from the panel.
+    ravine.presenter.MacShellApi.secret_resign(app.window)
+    let base = if from == 0 { "receipt-$to" } else { "receipt-$from-$to" }
+    let (name, title, extensions): (str, str, Vec<str>) = match format {
+        .Markdown => ("$base.md", "Export receipt as Markdown", ["md"])
+        .Jsonl => ("$base.jsonl", "Export receipt as JSONL", ["jsonl"])
+        .Bundle => (base, "Export receipt bundle", [])
+    }
+    let options = ui.desktop.SaveFileOptions { title: .Some(title), prompt: .Some("Export"), default_name: .Some(name), allowed_extensions: extensions }
+    let .Some(path) = (try ui.desktop.Host.save_file(options)).ok() ?? .None else { return }
+    catch_up(mut app)
+    let target = ravine.presenter.ReceiptTarget.of(computer, from, to)
+    let whole = ravine.presenter.ReceiptExport { target, format, include_record: true, include_diffs: true, dest_path: .Some(path) }
+    if pin.action(app.s, host, .ExportReceipt(whole)) is .Some(action) { tell(mut app, .Act(action)) }
+}
+
+/// Takes in what came while a panel of the Mac held the window, which hears of nothing then: how late it is, and
+/// what the presenter moved on.
+priv fn catch_up(mut app: App) needs { Outside } {
+    let clock = ravine.presenter.MacShellApi.clock()
+    app.host_ns = app.host_ns.saturating_add(std.num.max<i64>(clock.now_ns.saturating_sub(app.clock.now_ns), 0).to_u64())
+    app.clock = clock
+    if (try ravine.presenter.PresenterApi.poll_versions()).ok() is .Some(versions) { refresh(mut app, versions.dirty_mask) }
+}
+
 priv fn App.bundle_dir(app: App) -> str { "${app.resources}/linux_x86_64" }
 
 /// The server typed, by the first label of its address when it was given no name.
@@ -254,7 +286,10 @@ priv fn forget_server(mut app: App, host: u32) needs { Outside } {
 /// What an action the presenter took is waited for, with its number.
 priv fn follow_up(mut app: App, action: ravine.presenter.Action, id: u64) needs { Outside } {
     match action.do {
-        .ExportReceipt(_) => app.links.waited.push(Waited { id, what: .Receipt })
+        .ExportReceipt(export) => {
+            let what: Purpose = if export.dest_path is .Some(path) { .ReceiptFile { path: path.clone() } } else { .ReceiptCopy }
+            app.links.waited.push(Waited { id, what })
+        }
         .ImportExtension(_) => app.links.waited.push(Waited { id, what: .Extension })
         .UnfollowHost => forget_server(mut app, action.host)
         .Preview(of) => app.links.asked_previews.push(PreviewAsk { host: action.host, computer: of.computer, guest_port: of.guest_port, sequence: id })
@@ -339,7 +374,8 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
                 say(mut app, detail)
             }
         }
-        .Receipt => if answered<str>(code, result) is .Some(text) { copy(mut app, text) } else { say(mut app, refusal(code)) }
+        .ReceiptCopy => if answered<str>(code, result) is .Some(text) { copy(mut app, text) } else { say(mut app, refusal(code)) }
+        .ReceiptFile { path } => say(mut app, if code == 0 { "Exported ${std.path.file_name(path) ?? path}" } else { refusal(code) })
         .Extension => say(mut app, if code == 0 { ravine.copy.EXTENSIONS_IMPORTED } else { refusal(code) })
         .Forgotten | .PreviewKey { .. } => {}
     }

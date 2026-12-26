@@ -249,7 +249,7 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         assert shown.columns.len() == 240 && shown.meta.lines == 8
         assert shown.chamber.words.len() == 3
         assert w.app.workspace_data() is .Some(_)
-        send(mut r, mut w, .State(.Select(.Some(8))))
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
         send(mut r, mut w, .State(.ToggleInspector))
         assert w.app.shown.inspected is .Some(line) && line.line.seq == 8
         assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show wrap {\"v\":1,\"seq\":8") })
@@ -260,6 +260,170 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 8 })))
         assert w.app.shown.bench.stretches.len() == 2 && w.app.shown.bench.stretches[0].computer == 7 && w.app.shown.bench.damage is .Some(_)
         assert ravine.presenter.MacShellApi.FakeControl.calls().contains("text_pane_hide")
+    }
+}
+
+test "a line that does not read is inspected and copied, and not the one under the same number" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleInspector))
+        let rows = w.app.shown.window.answer.rows
+        let (unread, read) = ([row.sub for row in rows if row.seq == 4 && row.row is .None], [row.sub for row in rows if row.seq == 4 && row.row is .Some(_)])
+        assert unread == [1] && read == [0]
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.of(4, 1)))))
+        assert w.app.shown.inspected is .Some(line) && line.line.sub == 1 && line.line.row is .None
+        send(mut r, mut w, .State(.CopySelection))
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == "{\"v\":1,\"seq\":"
+        // From one to the other, the number stays and the line does not.
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(4)))))
+        assert w.app.shown.inspected is .Some(whole) && whole.line.sub == 0 && whole.line.row is .Some(_)
+        send(mut r, mut w, .State(.CopySelection))
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard().contains("api.github.com")
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"selected\":4,")
+    }
+}
+
+test "Diff asks for what came between two checkpoints, and for nothing before the second is taken" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Lens(.Diff)))
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"kind\":\"diff\",\"data\":{\"computer\":7,\"from\":2,\"to\":3}")
+        w.app.engines[0].projection.computers[0].last_checkpoint = .Some(1)
+        send(mut r, mut w, .State(.Lens(.Record)))
+        send(mut r, mut w, .State(.Lens(.Diff)))
+        assert w.app.shown.bench.before(1) is .None && !ravine.presenter.PresenterApi.FakeControl.shown().contains("\"kind\":\"diff\"")
+        assert w.app.shown.diff.value is .Some(diff) && diff.rows.is_empty()
+        send(mut r, mut w, .State(.Span(.Receipt { from: 0, to: 1 })))
+        assert !ravine.presenter.PresenterApi.FakeControl.shown().contains("\"kind\":\"diff\"")
+    }
+}
+
+test "a search for a model in Traffic finds its call with every tool it used" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.call()
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Lens(.Traffic)))
+        assert w.app.shown.exchanges.len() == 1 && w.app.shown.exchanges[0].tools == 1
+        // The tool's line does not name the model, and is still counted.
+        send(mut r, mut w, .Workspace(.Search("claude-opus")))
+        assert w.app.s.filter.search == "claude-opus" && w.app.shown.exchanges.len() == 1
+        assert w.app.shown.exchanges[0].tools == 1 && w.app.shown.exchanges[0].model == "claude-opus-5-6"
+        send(mut r, mut w, .State(.Lens(.Record)))
+        assert [row.seq for row in w.app.shown.window.answer.rows] == [8]
+    }
+}
+
+/// The receipt of computer 7 from #2 to #3 to write in a file, as a frame offers it now.
+priv fn to_file(w: ravine.Windows, format: ravine.presenter.ExportFormat) -> ravine.app.Msg {
+    .Workspace(.ExportFile { format, pin: ravine.state.Pin.of(w.app.s, 0), host: 0, computer: 7, from: 2, to: 3 })
+}
+
+/// The receipts the presenter was asked for, in order.
+priv fn exports() -> Vec<ravine.presenter.ReceiptExport> needs { ravine.presenter.PresenterApi.FakeControl } {
+    let asked: Vec<ravine.presenter.ReceiptExport> = []
+    for act in ravine.presenter.PresenterApi.FakeControl.acts() {
+        if (try std.json.decode<ravine.presenter.Action>(act)).ok() is .Some(action) && action.do is .ExportReceipt(export) { asked.push(export.clone()) }
+    }
+    asked
+}
+
+test "a receipt is written to the file picked in the Mac's panel, whole, and its name is said once it is there" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Span(.Receipt { from: 2, to: 3 })))
+        for (format, name, extension, title) in [
+            (ravine.presenter.ExportFormat.Markdown, "receipt-2-3.md", "md", "Export receipt as Markdown")
+            (.Jsonl, "receipt-2-3.jsonl", "jsonl", "Export receipt as JSONL")
+            (.Bundle, "receipt-2-3", "", "Export receipt bundle")
+        ] {
+            let path = "/Users/me/Receipts/\"$name\""
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+            send(mut r, mut w, .State(.Popover(.Some(.Menu(ravine.workspace.MENU_EXPORT)))))
+            send(mut r, mut w, to_file(w, format))
+            let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert !calls.is_empty() && calls[calls.len() - 1] == ui.desktop.SaveFileOptions {
+                title: .Some(title.clone()), prompt: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: if extension.is_empty() { [] } else { [extension.clone()] }
+            }
+            let asked = exports()
+            assert asked.len() == calls.len() && asked[asked.len() - 1] == ravine.presenter.ReceiptExport {
+                target: .Between(ravine.presenter.Between { computer: 7, from: 2, to: 3 }), format
+                include_record: true, include_diffs: true, dest_path: .Some(path)
+            }
+            assert w.app.s.popover is .None
+            send(mut r, mut w, .Woken)
+            assert w.app.toasts[w.app.toasts.len() - 1] == "Exported \"$name\""
+        }
+        // The Mac's field of a secret would keep the keyboard from the panel.
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("secret_resign")
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == ""
+
+        // The first receipt has no checkpoint to start from, and neither has its file.
+        send(mut r, mut w, .Workspace(.ExportFile { format: .Markdown, pin: ravine.state.Pin.of(w.app.s, 0), host: 0, computer: 7, from: 0, to: 1 }))
+        assert ui.desktop.MemoryDesktopCtrl.save_calls()[3].default_name == .Some("receipt-1.md")
+    }
+}
+
+test "a receipt goes to no file once the panel is cancelled, or the engine was rebuilt while it stood" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, to_file(w, .Markdown))
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 1 && exports().is_empty() && w.app.toasts.is_empty()
+
+        // The window has read nothing of the new history when the panel gives it a file.
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/receipt.md"))
+        let offered = to_file(w, .Markdown)
+        ravine.presenter.PresenterApi.FakeControl.rebuild()
+        send(mut r, mut w, move offered)
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 2 && exports().is_empty() && w.app.toasts.is_empty()
+    }
+}
+
+test "a receipt copied as text goes to the clipboard, and one an engine refuses to write says why" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        let target = ravine.presenter.ReceiptTarget.of(7, 2, 3)
+        let copy = ravine.presenter.ReceiptExport { target, format: .Markdown, include_record: false, include_diffs: false }
+        send(mut r, mut w, .Workspace(.Do(ravine.state.Offer.of(w.app.s, 0, .ExportReceipt(copy)))))
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == "# Receipt\n" && w.app.toasts == ["Copied"]
+
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/receipt.md"))
+        send(mut r, mut w, .Workspace(.ExportFile { format: .Markdown, pin: ravine.state.Pin.of(w.app.s, 1), host: 1, computer: 3, from: 0, to: 1 }))
+        assert exports().len() == 1 && w.app.toasts == ["Copied", "This action is not allowed from here."]
+    }
+}
+
+test "what nobody checked leans, with the fonts of the app or without them, whatever the window is told" {
+    for has_fonts in [true, false] {
+        provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            if !has_fonts { ravine.presenter.MacShellApi.FakeControl.leave_fonts_out() }
+            let w = fake_windows(mut r)?
+            let (mono, italic) = if has_fonts { (ui.FACE_USER + 2, ui.FACE_USER + 3) } else { (ui.FACE_MONO, ui.FACE_USER + 3) }
+            assert w.app.look.mono_face == mono && w.app.look.italic_face == italic
+            send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+            send(mut r, mut w, .State(.ToggleInspector))
+            assert w.app.look.mono_face == mono && w.app.look.italic_face == italic
+        }
     }
 }
 
@@ -281,6 +445,32 @@ test "the letters and the keys that pick a lens reach the state from the window,
         assert ui.WindowHost.post_event(r.window_handle(.Main), 7, 0, 27, 0) != 0
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
         assert w.app.s.dock is .None
+    }
+}
+
+test "pointing at a card's aperture in Overview pre-reads its chamber and opens it on the due timer" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        assert w.app.s.place == .Overview && w.app.overview_data().preview_chamber is .None
+        let past = ui.WindowHost.now_ns().saturating_sub(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000 + 5_000_000)
+        // Before the wait expires, the chamber is already read so it draws full as soon as it opens.
+        let future = ui.WindowHost.now_ns().saturating_add(5_000_000_000)
+        send(mut r, mut w, .Overview(.ApertureEnter { host: 0, computer: 7, y: 180.0, at_ns: future }))
+        assert w.app.overview.preview is .Opening { host: 0, computer: 7, .. }
+        assert w.app.overview_data().preview_chamber is .Some(chamber) && !chamber.marks.is_empty()
+        // Once the wait has elapsed, the scheduled due timer ticks Opening -> Open and keeps the chamber populated.
+        send(mut r, mut w, .Overview(.ApertureClose))
+        assert w.app.overview_data().preview_chamber is .None
+        give(mut r, mut w, .Overview(.ApertureEnter { host: 0, computer: 7, y: 180.0, at_ns: past }))
+        assert w.app.overview.preview is .Opening { host: 0, computer: 7, .. }
+        assert w.app.due_ns() <= past.saturating_add(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000)
+        assert ravine.turn(mut r, mut w)
+        assert w.app.overview.preview is .Open { host: 0, computer: 7, pinned: false, .. }
+        assert w.app.overview_data().preview_chamber is .Some(open_chamber) && !open_chamber.marks.is_empty()
+        send(mut r, mut w, .Overview(.ApertureClose))
+        assert w.app.overview.preview == .Idle && w.app.overview_data().preview_chamber is .None
     }
 }
 
@@ -349,6 +539,7 @@ test "the Mac's shim answers through the linked C, and does nothing to a window 
         // The name the web data already on a Mac is under.
         assert ravine.presenter.MacShellApi.preview_store("0000000000000000000000000000abcd", 7) == "08566743-0445-81ef-bc95-87b75daf5680"
         assert ravine.presenter.MacShellApi.register_fonts("../app/Sources/RavineAppUI/Resources/Fonts") == 3
+        assert ravine.presenter.MacShellApi.register_fonts("resources/Fonts") == 1
         assert !ravine.presenter.MacShellApi.register_materials(0) && !ravine.presenter.MacShellApi.configure_main_window(0) && !ravine.presenter.MacShellApi.configure_deck(0)
         ravine.presenter.MacShellApi.set_menus(ravine.presenter.Menus { computers: [ravine.presenter.MenuComputer { id: 0, name: "atlas" }], can_inspect: true })
         ravine.presenter.MacShellApi.preview_allow(9, [(3000u32 << 16) | 49152])

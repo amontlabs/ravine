@@ -133,12 +133,14 @@ pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRow
     Window { first, count, words, missing, has_gap, answer }
 }
 
-/// Where the line numbered `seq` is in the list. The lines follow each other, so one that is not read is as far
-/// from the first as their numbers are.
-pub fn Window.row_of(window: Window, seq: u64) -> u64 {
-    for i in 0..window.answer.rows.len() { if window.answer.rows[i].seq == seq { return window.first + i } }
+/// Where `line` is in the list. The lines follow each other, so one that is not read is as far from the first as
+/// their numbers are.
+pub fn Window.row_of(window: Window, line: ravine.state.LineSelection) -> u64 {
+    for i in 0..window.answer.rows.len() {
+        if window.answer.rows[i].seq == line.seq && window.answer.rows[i].sub == line.sub { return window.first + i }
+    }
     if window.answer.rows.is_empty() { return 0 }
-    window.first + window.answer.rows[0].seq.saturating_sub(seq)
+    window.first + window.answer.rows[0].seq.saturating_sub(line.seq)
 }
 
 /// The line the inspector shows: the fields it holds, and its text as it is stored.
@@ -165,6 +167,39 @@ pub fn Inspected.shown(inspected: Inspected) -> view str {
     if inspected.line.row is .Some(_) { return inspected.line.raw }
     if inspected.line.text is .Some(text) { return text }
     ""
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+
+/// The bytes of `query` that are searched for: from the first that is no space to after the last.
+priv fn searched(query: str) -> (u64, u64) {
+    let (start, end) = (0u64, query.len())
+    while start < end && is_space(query.byte(start)) { start += 1 }
+    while end > start && is_space(query.byte(end - 1)) { end -= 1 }
+    (start, end)
+}
+
+priv fn lowered(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `query` asks for anything: not when it is empty or all spaces.
+pub fn has_search(query: str) -> bool {
+    let (start, end) = searched(query)
+    start < end
+}
+
+/// Whether `text` holds `query`, whatever the case of its Latin letters and the spaces around it. A frame asks it of
+/// every row, so it makes no text of its own.
+pub fn contains_ci(text: str, query: str) -> bool {
+    let (start, end) = searched(query)
+    let wanted = end - start
+    if wanted == 0 { return true }
+    if wanted > text.len() { return false }
+    for at in 0..=text.len() - wanted {
+        let same: u64 = 0
+        while same < wanted && lowered(text.byte(at + same)) == lowered(query.byte(start + same)) { same += 1 }
+        if same == wanted { return true }
+    }
+    false
 }
 
 /// A host the record says a computer reached or was refused, and what passed. `last_seq` is the latest line
@@ -200,6 +235,18 @@ pub struct Exchange {
     pub status: str = ""
     pub tools: u64 = 0
     pub metric: str = ""
+    /// The tools it used and what each was asked, as their lines say it: no row shows them, and a search finds the
+    /// call by them.
+    pub tool_names: str = ""
+}
+
+/// Whether a search for `query` finds the host.
+pub fn host_matches(total: HostTotal, query: str) -> bool { contains_ci(total.host, query) }
+
+/// Whether a search for `query` finds the call.
+pub fn exchange_matches(exchange: Exchange, query: str) -> bool {
+    contains_ci(exchange.call, query) || contains_ci(exchange.model, query) || contains_ci(exchange.status, query)
+        || contains_ci(exchange.metric, query) || contains_ci(exchange.tool_names, query)
 }
 
 /// The model calls of `lines`, the latest first.
@@ -213,6 +260,8 @@ pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Ex
         if at == calls.len() { calls.push(Exchange { call: words[i].call.clone(), seq: row.seq, time_ns: row.time_ns }) }
         if kind == .Some(.Tool) {
             calls[at].tools += 1
+            if !calls[at].tool_names.is_empty() { calls[at].tool_names.push("\n") }
+            calls[at].tool_names.push(words[i].summary)
             continue
         }
         let json = parsed(lines[i].raw)
@@ -225,6 +274,12 @@ pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Ex
 
 /// The particles of the aperture's chamber, and the words of each.
 pub struct Chamber { pub counts: ravine.presenter.StratumCounts, pub marks: Vec<ravine.parts.Particle> = [], pub words: Vec<str> = [] }
+
+/// How many recent lines are of `ravine.copy.STRATA[i]`: reports come after the refused hosts in the engine's order.
+pub fn stratum_count(counts: ravine.presenter.StratumCounts, i: u64) -> u64 { counts.of_kind[if i < 4 { i } else { 5 }].to_u64() }
+
+/// What each of `ravine.copy.STRATA` is to a filter of the record.
+pub const STRATUM_KINDS: [ravine.presenter.RecordKind; 5] = [.ModelCall, .ToolCall, .FileChange, .HostReached, .Report]
 
 priv fn particle(seq: u64, kind: u32, u: f32, v: f32) -> ravine.parts.Particle {
     ravine.parts.Particle { seq, u, v, kind: ravine.presenter.LineKind.of(kind) }

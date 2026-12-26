@@ -823,6 +823,83 @@ test "the arrow keys trim a receipt, Return holds it and Escape lets it go" {
     assert page.receipt == ravine.parts.Receipt { held: .Some(ravine.parts.Span { from: 2, to: 5 }) }
 }
 
+/// A page whose bench holds `checkpoints`, and a receipt or none.
+priv fn benched(checkpoints: [ravine.parts.Checkpoint], held: Option<ravine.parts.Span>) -> Page {
+    let page = Page.new(.Dark, false)
+    page.checkpoints = [c for c in checkpoints]
+    page.receipt.held = held
+    page
+}
+
+test "a receipt that ends at the first checkpoint runs from the edge of the bench, and says how far it goes" {
+    let first = ravine.parts.Span { from: 0, to: 12 }
+    let page = benched([ravine.parts.Checkpoint { number: 12, at: 0.5 }], .Some(first))
+    let p = page.look.palette
+    let w = open(page)
+    let bench = ui.key("page").child("bench")
+    let band = [m for m in marks(w, bench) if m.fill == p.clay_wash_on_e2]
+    assert band.len() == 1 && band[0].at.x == 6.0 && band[0].at.right() == 402.0
+    let jaws = [m.at.x for m in marks(w, bench) if m.fill == p.clay && m.at.w == 2.0 && m.at.h == ravine.geometry.GRAIN_BENCH_SCALE_TOP]
+    assert jaws == [5.0, 401.0]
+    assert spoken(w, id("bench", "action")) == ("Record of atlas", "Up to #12") && findings(w) == ""
+    // Slid, moved by a caliper or by a key, it has nowhere else to go.
+    play(mut w, mut page, drag(w, 200.0, 420.0))
+    assert page.receipt.preview == .Some(first)
+    play(mut w, mut page, [.Cancel, .Focus { id: id("bench", "action") }, .Key { key: .Left }, .Key { key: .Right }, .Key { key: .Down }, .Key { key: .Up }])
+    assert page.receipt == ravine.parts.Receipt { held: .Some(first) }
+}
+
+test "a lone checkpoint is swept and stepped to from the beginning, unless it is another computer's" {
+    let own = [ravine.parts.Checkpoint { number: 12, at: 0.5 }]
+    let action = id("bench", "action")
+    // To the checkpoint from its left, whichever end is pressed first.
+    for (from, to) in [(100.0f32, 390.0f32), (390.0, 100.0), (20.0, 700.0)] {
+        let page = benched(own, .None)
+        let w = open(page)
+        play(mut w, mut page, drag(w, from, to))
+        assert page.receipt.preview == .Some(ravine.parts.Span { from: 0, to: 12 })
+    }
+    // Nothing of the record before the checkpoint is swept.
+    let after = benched(own, .None)
+    let w = open(after)
+    play(mut w, mut after, drag(w, 500.0, 700.0))
+    assert after.receipt.preview is .None
+
+    let keyed = benched(own, .None)
+    let keys = open(keyed)
+    play(mut keys, mut keyed, [.Focus { id: action }, .Key { key: .Left }])
+    assert keyed.receipt.preview == .Some(ravine.parts.Span { from: 0, to: 12 })
+    play(mut keys, mut keyed, [.Key { key: .Enter }])
+    assert keyed.receipt == ravine.parts.Receipt { held: .Some(ravine.parts.Span { from: 0, to: 12 }) }
+
+    let above = benched([ravine.parts.Checkpoint { number: 12, at: 0.5, is_inherited: true }], .None)
+    let other = open(above)
+    play(mut other, mut above, drag(other, 100.0, 390.0))
+    assert above.receipt.preview is .None
+    play(mut other, mut above, [.Cancel, .Focus { id: action }, .Key { key: .Left }])
+    assert above.receipt.preview is .None
+}
+
+test "among several checkpoints only the first one's receipt starts at the beginning, by drag and by key" {
+    let checkpoints = [ravine.parts.Checkpoint { number: 1, at: 0.3 }, ravine.parts.Checkpoint { number: 2, at: 0.6 }, ravine.parts.Checkpoint { number: 3, at: 0.9 }]
+    // The checkpoints stand at 243, 481 and 718.
+    for (from, to, expected) in [(20.0f32, 250.0f32, ravine.parts.Span { from: 0, to: 1 }), (20.0, 470.0, ravine.parts.Span { from: 1, to: 2 }), (20.0, 720.0, ravine.parts.Span { from: 1, to: 3 })] {
+        let page = benched(checkpoints, .None)
+        let w = open(page)
+        play(mut w, mut page, drag(w, from, to))
+        assert page.receipt.preview == .Some(expected)
+    }
+    let page = benched(checkpoints, .Some(ravine.parts.Span { from: 1, to: 2 }))
+    let w = open(page)
+    // The engine reads a receipt with no beginning as one from the checkpoint before its end, so none goes over a checkpoint.
+    play(mut w, mut page, [.Focus { id: id("bench", "action") }, .Key { key: .Down }])
+    assert page.receipt.preview is .None
+    play(mut w, mut page, [.Key { key: .Left }])
+    assert page.receipt.preview == .Some(ravine.parts.Span { from: 0, to: 1 }) && spoken(w, id("bench", "action")).1 == "Up to #1"
+    play(mut w, mut page, [.Key { key: .Right }])
+    assert page.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 2 })
+}
+
 test "the arrow keys walk the lanes and Return opens the moment they stand on" {
     let page = Page.new(.Dark, false)
     let w = open(page)

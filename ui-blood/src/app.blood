@@ -97,6 +97,9 @@ pub struct App {
     priv no_actions: ravine.presenter.Actions
     priv no_ports: Vec<ravine.presenter.PortRow> = []
     priv no_attachments: Vec<ravine.presenter.AttachmentRow> = []
+    /// The chamber of the Overview card whose aperture is pointed at, and which computer it is of.
+    priv overview_chamber: Option<ravine.workspace.Chamber> = .None
+    priv overview_chamber_for: Option<(u32, u64)> = .None
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -199,6 +202,7 @@ pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
     ravine.overview.OverviewData {
         frame: app.frame().stage, utc_offset_s: app.clock.utc_offset_s, fleet: app.fleet, hosts: app.engines, lanes: app.lanes.lanes
         counts: app.lanes.counts, from_ns: app.lanes.from_ns, to_ns: app.lanes.to_ns, history: app.entries, screen: app.overview
+        preview_chamber: if app.overview_chamber is .Some(chamber) { .Some(chamber) } else { .None }
     }
 }
 
@@ -246,7 +250,8 @@ pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
 pub fn App.due_ns(app: App) -> u64 {
     let next = std.num.min(app.toasts_until_ns, if app.s.place == .Overview { app.lanes.next_change_ns } else { app.shown.next_change_ns })
     next = std.num.min(next, app.clock.now_ns.saturating_add(MINUTE))
-    app.host_ns.saturating_add(std.num.max<i64>(next.saturating_sub(app.clock.now_ns), 1_000_000).to_u64())
+    let due = app.host_ns.saturating_add(std.num.max<i64>(next.saturating_sub(app.clock.now_ns), 1_000_000).to_u64())
+    if app.s.place == .Overview && app.overview.preview_due_ns() is .Some(preview) { std.num.min(due, preview) } else { due }
 }
 
 // What the window is told
@@ -312,7 +317,14 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 app.toasts.clear()
                 app.toasts_until_ns = std.i64.MAX
             }
-            if app.s.place == .Overview { look_at_lanes(mut app) } else { read_shown(mut app, READ_CHAMBER | READ_PAST) }
+            if app.s.place == .Overview {
+                let ticked = app.overview.tick(app.host_ns)
+                if !ticked || app.lanes.next_change_ns <= app.clock.now_ns || app.clock.now_ns.saturating_sub(app.lanes.to_ns) >= MINUTE { look_at_lanes(mut app) }
+                if app.overview.preview_target() is .Some((host, computer)) {
+                    app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
+                    app.overview_chamber_for = .Some((host, computer))
+                }
+            } else { read_shown(mut app, READ_CHAMBER | READ_PAST) }
         }
         .DeckFocus(has_focus) => {
             // A click anywhere else puts the deck away, once it had the keyboard to lose.
@@ -328,6 +340,10 @@ priv fn focus_jump(mut app: App) {
 }
 
 priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs { Outside } {
+    if event is .ExportFile { format, pin, host, computer, from, to } {
+        tell(mut app, .Popover(.None))
+        return export_file(mut app, format, pin, host, computer, from, to)
+    }
     let filters = event is .Shortcut(.Filter)
     let names = event is .Name(_) | .Shortcut(.Checkpoint)
     let last: Option<ravine.parts.Span> = if app.row() is .Some(row) { ravine.workspace.last_receipt(row, app.shown.bench) } else { .None }
@@ -373,8 +389,8 @@ priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outsid
             let _ = ask(mut app, action, mut none)
         }
         .Copy(text) => copy(mut app, text)
-        .CopyLine(number) => {
-            let text = picked_text(app, number)
+        .CopyLine(line) => {
+            let text = picked_text(app, line)
             if !text.is_empty() { copy(mut app, text) }
         }
         .SetLook(look) => ravine.presenter.MacShellApi.set_appearance(look)
@@ -389,17 +405,17 @@ priv fn copy(mut app: App, text: str) needs { ravine.presenter.MacShellApi } {
     say(mut app, ravine.copy.ONBOARDING_COPIED)
 }
 
-/// What ⌘C copies of the row picked, which is number `number`: the text of a line as the inspector shows it, and
-/// of a row of another lens what it is named by.
-priv fn picked_text(app: App, number: u64) -> str {
+/// What ⌘C copies of the row picked, which is `line`: the text of a line as the inspector shows it, and of a row
+/// of another lens what it is named by.
+priv fn picked_text(app: App, line: ravine.state.LineSelection) -> str {
     if app.s.lens == .Record {
-        if app.shown.inspected is .Some(inspected) && inspected.line.seq == number { return inspected.shown().to_owned() }
+        if app.shown.inspected is .Some(inspected) && ravine.state.LineSelection.of(inspected.line.seq, inspected.line.sub) == line { return inspected.shown().to_owned() }
         return ""
     }
-    for exchange in app.shown.exchanges { if app.s.lens == .Traffic && exchange.seq == number { return exchange.call.clone() } }
-    for total in app.shown.totals { if app.s.lens == .Network && ravine.workspace.number_of(total.host) == number { return total.host.clone() } }
+    for exchange in app.shown.exchanges { if app.s.lens == .Traffic && exchange.seq == line.seq { return exchange.call.clone() } }
+    for total in app.shown.totals { if app.s.lens == .Network && ravine.workspace.number_of(total.host) == line.seq { return total.host.clone() } }
     if app.s.lens == .Diff && app.shown.diff.value is .Some(diff) {
-        for change in diff.rows { if ravine.workspace.number_of(change.path) == number { return change.path.clone() } }
+        for change in diff.rows { if ravine.workspace.number_of(change.path) == line.seq { return change.path.clone() } }
     }
     ""
 }
@@ -475,7 +491,13 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     }
     if dirty & ravine.presenter.TOPIC_JOBS != 0 { finish_jobs(mut app) }
     if app.s.place == .Overview {
-        if dirty & ravine.presenter.TOPIC_ALL & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY) != 0 { look_at_lanes(mut app) }
+        if dirty & ravine.presenter.TOPIC_ALL & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY) != 0 {
+            look_at_lanes(mut app)
+            if app.overview.preview_target() is .Some((host, computer)) {
+                app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
+                app.overview_chamber_for = .Some((host, computer))
+            }
+        }
         if dirty & (ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_PROJECTION) != 0 { read_sides(mut app) }
         return
     }
@@ -560,8 +582,8 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
     }
     if parts & READ_LINE != 0 {
         app.shown.inspected = .None
-        if app.s.rows[0].selected is .Some(seq) {
-            if move got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut app.scratch) is .Some(line) {
+        if app.s.rows[0].selected is .Some(picked) {
+            if move got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq: picked.seq, sub: picked.sub }), mut app.scratch) is .Some(line) {
                 app.shown.inspected = .Some(ravine.workspace.Inspected.of(move line, offset))
             }
         }
@@ -659,7 +681,8 @@ priv fn view_of(app: App) -> ravine.presenter.View {
 priv fn settle(mut app: App) needs { Outside } {
     let now: Option<ravine.dock.Boundary> = if app.row() is .Some(row) { .Some(ravine.dock.Boundary.of(row)) } else { .None }
     app.workspace.settle(app.s)
-    app.overview.settle(app.s, app.engines)
+    app.overview.settle(app.s, app.fleet, app.engines)
+    sync_preview_chamber(mut app)
     app.dock.settle(app.s, now)
     app.panel.settle(app.s, app.fleet, app.links.uninstalling)
     look_again(mut app)
@@ -675,15 +698,25 @@ priv fn settle(mut app: App) needs { Outside } {
         app.searched = .Some(app.s.search.clone())
         app.jump = jump_items(app.s, app.fleet)
     }
-    let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face))
+    let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face))
     app.look = ravine.parts.Look {
-        materials, reduce_motion: app.s.reduced_motion, text_face: faces.0, label_face: faces.1, mono_face: faces.2
+        materials, reduce_motion: app.s.reduced_motion, text_face: faces.0, label_face: faces.1, mono_face: faces.2, italic_face: faces.3
         ..ravine.parts.Look.of(app.s.appearance())
     }
     if app.s.quit_policy != app.policy {
         app.policy = app.s.quit_policy
         ravine.presenter.MacShellApi.keep_quit_policy(app.policy)
     }
+}
+
+/// Keeps the chamber of the Overview card pointed at ready to draw, and drops it once none is pointed at.
+priv fn sync_preview_chamber(mut app: App) needs { ravine.presenter.PresenterApi } {
+    let target: Option<(u32, u64)> = if app.s.place == .Overview { app.overview.preview_target() } else { .None }
+    if target == app.overview_chamber_for { return }
+    app.overview_chamber_for = target
+    app.overview_chamber = if target is .Some((host, computer)) {
+        .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
+    } else { .None }
 }
 
 /// Reads what is looked at now and was not a moment ago.
