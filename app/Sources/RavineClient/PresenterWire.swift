@@ -205,6 +205,8 @@ public enum PresenterQuery: Hashable, Sendable {
     case actions(host: UInt32)
     case recordRows(host: UInt32, PresenterRecordWindow)
     case recordInspector(host: UInt32, computer: UInt64, seq: UInt64, sub: UInt64)
+    case sinceCheckpoint(host: UInt32, computer: UInt64)
+    case grainGaps(host: UInt32, computer: UInt64)
     /// `categories` are the words of `History`'s: none for all of them, as no computer is for every one.
     case historyRows(host: UInt32, first: UInt32, count: UInt32, computers: [UInt64], categories: [String], search: String)
     case diff(host: UInt32, computer: UInt64, from: UInt64, to: UInt64)
@@ -228,6 +230,10 @@ public enum PresenterQuery: Hashable, Sendable {
             ])
         case .recordInspector(let h, let c, let seq, let sub):
             of("record_inspector", h, ["computer": .uint(c), "seq": .uint(seq), "sub": .uint(sub)])
+        case .sinceCheckpoint(let h, let c):
+            of("since_checkpoint", h, ["computer": .uint(c)])
+        case .grainGaps(let h, let c):
+            of("grain_gaps", h, ["computer": .uint(c)])
         case .historyRows(let h, let first, let count, let computers, let categories, let search):
             of("history_rows", h, [
                 "first": .uint(UInt64(first)), "count": .uint(UInt64(count)), "computers": .array(computers.map(JSONValue.uint)),
@@ -255,6 +261,13 @@ public struct PresenterCheck: Hashable, Sendable, Decodable {
     public let checkedLines: UInt64?
     /// What it failed with, as the engine names it; nil when it ran to its end.
     public let failure: String?
+
+    public init(isUnchecked: Bool, badSeq: UInt64? = nil, checkedLines: UInt64? = nil, failure: String? = nil) {
+        self.isUnchecked = isUnchecked
+        self.badSeq = badSeq
+        self.checkedLines = checkedLines
+        self.failure = failure
+    }
 }
 
 public struct PresenterComputer: Hashable, Sendable, Decodable, Identifiable {
@@ -264,6 +277,10 @@ public struct PresenterComputer: Hashable, Sendable, Decodable, Identifiable {
     public let networkMode: NetworkMode
     public let pauseCause: PauseCause?
     public let waitingLinks: Int
+    /// Requests currently held waiting for an answer.
+    public let waitingAsks: Int
+    /// Current ask revision for answering a held request.
+    public let askRevision: UInt64
     /// What its aperture counts now; nil while nothing is held of its record.
     public let refused: Int?
     public let hasGap: Bool?
@@ -272,6 +289,49 @@ public struct PresenterComputer: Hashable, Sendable, Decodable, Identifiable {
     public let check: PresenterCheck?
     /// The computer it was forked from, near or far, whose record is damaged.
     public let damagedAbove: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, state, networkMode, pauseCause, waitingLinks, waitingAsks, askRevision
+        case refused, hasGap, recordCode, check, damagedAbove
+    }
+
+    public init(
+        id: UInt64, name: String, state: ComputerState, networkMode: NetworkMode,
+        pauseCause: PauseCause? = nil, waitingLinks: Int = 0, waitingAsks: Int = 0, askRevision: UInt64 = 0,
+        refused: Int? = nil, hasGap: Bool? = nil, recordCode: Int32? = nil, check: PresenterCheck? = nil,
+        damagedAbove: UInt64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.state = state
+        self.networkMode = networkMode
+        self.pauseCause = pauseCause
+        self.waitingLinks = waitingLinks
+        self.waitingAsks = waitingAsks
+        self.askRevision = askRevision
+        self.refused = refused
+        self.hasGap = hasGap
+        self.recordCode = recordCode
+        self.check = check
+        self.damagedAbove = damagedAbove
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        state = try c.decode(ComputerState.self, forKey: .state)
+        networkMode = try c.decode(NetworkMode.self, forKey: .networkMode)
+        pauseCause = try c.decodeIfPresent(PauseCause.self, forKey: .pauseCause)
+        waitingLinks = try c.decode(Int.self, forKey: .waitingLinks)
+        waitingAsks = try c.decodeIfPresent(Int.self, forKey: .waitingAsks) ?? 0
+        askRevision = try c.decodeIfPresent(UInt64.self, forKey: .askRevision) ?? 0
+        refused = try c.decodeIfPresent(Int.self, forKey: .refused)
+        hasGap = try c.decodeIfPresent(Bool.self, forKey: .hasGap)
+        recordCode = try c.decodeIfPresent(Int32.self, forKey: .recordCode)
+        check = try c.decodeIfPresent(PresenterCheck.self, forKey: .check)
+        damagedAbove = try c.decodeIfPresent(UInt64.self, forKey: .damagedAbove)
+    }
 }
 
 public struct PresenterHost: Hashable, Sendable, Decodable {
@@ -300,12 +360,65 @@ public struct PresenterHost: Hashable, Sendable, Decodable {
     public let history: String?
     public let secrets: Int?
     public let computers: [PresenterComputer]?
+    /// Held ask lines across all computers of this host (`[]` before the first state or when none are held).
+    public let heldAsks: [AskLineRow]
+
+    private enum CodingKeys: String, CodingKey {
+        case index, name, isFollowed, phase, reason, code, engineVersion, recorderState, recorderLag
+        case check, history, secrets, computers, heldAsks
+    }
+
+    public init(
+        index: UInt32, name: String? = nil, isFollowed: Bool = true, phase: Phase = .live,
+        reason: Reason = .none, code: Int32 = 0, engineVersion: UInt16? = nil,
+        recorderState: RecorderState? = nil, recorderLag: UInt64? = nil, check: PresenterCheck? = nil,
+        history: String? = nil, secrets: Int? = nil, computers: [PresenterComputer]? = nil,
+        heldAsks: [AskLineRow] = []
+    ) {
+        self.index = index
+        self.name = name
+        self.isFollowed = isFollowed
+        self.phase = phase
+        self.reason = reason
+        self.code = code
+        self.engineVersion = engineVersion
+        self.recorderState = recorderState
+        self.recorderLag = recorderLag
+        self.check = check
+        self.history = history
+        self.secrets = secrets
+        self.computers = computers
+        self.heldAsks = heldAsks
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = try c.decode(UInt32.self, forKey: .index)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        isFollowed = try c.decode(Bool.self, forKey: .isFollowed)
+        phase = try c.decode(Phase.self, forKey: .phase)
+        reason = try c.decode(Reason.self, forKey: .reason)
+        code = try c.decode(Int32.self, forKey: .code)
+        engineVersion = try c.decodeIfPresent(UInt16.self, forKey: .engineVersion)
+        recorderState = try c.decodeIfPresent(RecorderState.self, forKey: .recorderState)
+        recorderLag = try c.decodeIfPresent(UInt64.self, forKey: .recorderLag)
+        check = try c.decodeIfPresent(PresenterCheck.self, forKey: .check)
+        history = try c.decodeIfPresent(String.self, forKey: .history)
+        secrets = try c.decodeIfPresent(Int.self, forKey: .secrets)
+        computers = try c.decodeIfPresent([PresenterComputer].self, forKey: .computers)
+        heldAsks = try c.decodeIfPresent([AskLineRow].self, forKey: .heldAsks) ?? []
+    }
 }
 
 public struct PresenterFleet: Hashable, Sendable, Decodable {
     public let hosts: [PresenterHost]
     /// How far the Linux image is, as the engine that gets it ready says.
     public let image: JSONValue?
+
+    public init(hosts: [PresenterHost], image: JSONValue? = nil) {
+        self.hosts = hosts
+        self.image = image
+    }
 
     public static let empty = PresenterFleet(hosts: [], image: nil)
 }
@@ -490,6 +603,13 @@ public struct PresenterRecordRow: Hashable, Sendable {
     public let sub: UInt64
     public let entry: RecordEntry
 
+    public init(computer: UInt64? = nil, seq: UInt64, sub: UInt64 = 0, entry: RecordEntry) {
+        self.computer = computer
+        self.seq = seq
+        self.sub = sub
+        self.entry = entry
+    }
+
     init?(_ row: JSONValue) {
         guard let seq = row["seq"]?.uint64Value, let sub = row["sub"]?.uint64Value, let text = row["raw"]?.stringValue else { return nil }
         (self.seq, self.sub) = (seq, sub)
@@ -505,6 +625,98 @@ public struct PresenterRecordRow: Hashable, Sendable {
     }
 }
 
+/// How a receipt's lines were cut from the records held, or why they could not be (`record_rows` in `ravine_client.h`).
+public enum PresenterReceiptStatus: String, Hashable, Sendable, Decodable {
+    case cut
+    case needsRecord = "needs_record"
+    case unknown
+    case notOnTheWay = "not_on_the_way"
+}
+
+/// One computer's stretch of lines in a receipt cut, oldest first.
+public struct PresenterReceiptSegment: Hashable, Sendable {
+    public let computer: UInt64
+    public let name: String
+    /// Lines after this seq (`0` means from the start of the record).
+    public let after: UInt64
+    public let through: UInt64
+    /// Whether lines let go of may lie in this segment.
+    public let isCut: Bool
+    /// The checkpoint `computer` was forked at; nil when set up from nothing or unknown.
+    public let forkedAt: UInt64?
+
+    /// `after` as an optional seq (`nil` when `0`, meaning from the start of the record).
+    public var afterSeq: UInt64? { after == 0 ? nil : after }
+
+    public init(computer: UInt64, name: String, after: UInt64, through: UInt64, isCut: Bool, forkedAt: UInt64? = nil) {
+        self.computer = computer
+        self.name = name
+        self.after = after
+        self.through = through
+        self.isCut = isCut
+        self.forkedAt = forkedAt
+    }
+
+    init?(_ row: JSONValue) {
+        guard let computer = row["computer"]?.uint64Value,
+              let name = row["name"]?.stringValue,
+              let after = row["after"]?.uint64Value,
+              let through = row["through"]?.uint64Value
+        else { return nil }
+        self.computer = computer
+        self.name = name
+        self.after = after
+        self.through = through
+        self.isCut = row["is_cut"]?.boolValue ?? false
+        self.forkedAt = row["forked_at"]?.uint64Value
+    }
+}
+
+/// What the lines held say of a computer's files since the checkpoint its disk was last at, taken or
+/// gone back to, or the one it was forked at (`since_checkpoint` in `ravine_client.h`).
+public struct PresenterSinceCheckpoint: Hashable, Sendable {
+    public let checkpoint: UInt64?
+    /// File-change lines since `checkpoint`, oldest first.
+    public let fileChanges: [PresenterRecordRow]
+    /// All lines held that say changes of files are missing, oldest first.
+    public let fileGaps: [PresenterRecordRow]
+    /// Counts whose lines, when missing, hide no file (those of lines let go of among them).
+    public let otherCounts: [UInt64]
+    public let fileGapCount: Int
+    public let unreadableCount: Int
+    public let isCut: Bool
+
+    public init(
+        checkpoint: UInt64?, fileChanges: [PresenterRecordRow], fileGaps: [PresenterRecordRow],
+        otherCounts: [UInt64] = [], fileGapCount: Int = 0, unreadableCount: Int = 0, isCut: Bool = false
+    ) {
+        self.checkpoint = checkpoint
+        self.fileChanges = fileChanges
+        self.fileGaps = fileGaps
+        self.otherCounts = otherCounts
+        self.fileGapCount = fileGapCount
+        self.unreadableCount = unreadableCount
+        self.isCut = isCut
+    }
+
+    init(_ answer: JSONValue) {
+        checkpoint = answer["checkpoint"]?.uint64Value
+        fileChanges = (answer["file_changes"]?.items ?? []).compactMap(PresenterRecordRow.init)
+        fileGaps = (answer["file_gaps"]?.items ?? []).compactMap(PresenterRecordRow.init)
+        otherCounts = (answer["other_counts"]?.items ?? []).compactMap(\.uint64Value)
+        fileGapCount = Int(answer["file_gap_count"]?.uint64Value ?? 0)
+        unreadableCount = Int(answer["unreadable_count"]?.uint64Value ?? 0)
+        isCut = answer["is_cut"]?.boolValue ?? false
+    }
+}
+
+/// When the gaps of a computer's record were, newest 4096 at most (`grain_gaps` in `ravine_client.h`).
+public struct PresenterGrainGaps: Hashable, Sendable, Decodable {
+    public let gapTimes: [Int64]
+
+    public init(gapTimes: [Int64]) { self.gapTimes = gapTimes }
+}
+
 /// The lines of a record a window listed, newest first, and how much of it there is.
 public struct PresenterRecordPage: Hashable, Sendable {
     /// What was read of the disk for the list the window shows.
@@ -515,6 +727,18 @@ public struct PresenterRecordPage: Hashable, Sendable {
         public let searchedAll: Bool
         public let isFull: Bool
         public let isUnavailable: Bool
+
+        public init(
+            isReading: Bool = false, hasOlder: Bool = false, reachedStart: Bool = false,
+            searchedAll: Bool = false, isFull: Bool = false, isUnavailable: Bool = false
+        ) {
+            self.isReading = isReading
+            self.hasOlder = hasOlder
+            self.reachedStart = reachedStart
+            self.searchedAll = searchedAll
+            self.isFull = isFull
+            self.isUnavailable = isUnavailable
+        }
     }
 
     public let rows: [PresenterRecordRow]
@@ -528,6 +752,32 @@ public struct PresenterRecordPage: Hashable, Sendable {
     public let totalLines: UInt64
     public let totalReports: UInt64
     public let disk: Disk
+    /// For a receipt query (`to != 0`): how the receipt was cut, or why it was not. Nil for whole-record queries.
+    public let receiptStatus: PresenterReceiptStatus?
+    /// When `receiptStatus == .needsRecord`, the computer whose record must be read first.
+    public let needsComputer: UInt64?
+    /// When `receiptStatus == .cut`, the segments spanning the receipt, oldest first.
+    public let segments: [PresenterReceiptSegment]
+
+    public init(
+        rows: [PresenterRecordRow], hasMore: Bool = false, isRead: Bool = true, code: RavineErrorCode? = nil,
+        held: Int = 0, mayLackLines: Bool = false, totalLines: UInt64 = 0, totalReports: UInt64 = 0,
+        disk: Disk = Disk(), receiptStatus: PresenterReceiptStatus? = nil, needsComputer: UInt64? = nil,
+        segments: [PresenterReceiptSegment] = []
+    ) {
+        self.rows = rows
+        self.hasMore = hasMore
+        self.isRead = isRead
+        self.code = code
+        self.held = held
+        self.mayLackLines = mayLackLines
+        self.totalLines = totalLines
+        self.totalReports = totalReports
+        self.disk = disk
+        self.receiptStatus = receiptStatus
+        self.needsComputer = needsComputer
+        self.segments = segments
+    }
 
     init(_ answer: JSONValue) {
         func flag(_ of: JSONValue?, _ key: String) -> Bool { of?[key]?.boolValue ?? false }
@@ -543,6 +793,9 @@ public struct PresenterRecordPage: Hashable, Sendable {
         self.disk = Disk(
             isReading: flag(disk, "is_reading"), hasOlder: flag(disk, "has_older"), reachedStart: flag(disk, "reached_start"),
             searchedAll: flag(disk, "searched_all"), isFull: flag(disk, "is_full"), isUnavailable: flag(disk, "is_unavailable"))
+        receiptStatus = answer["receipt_status"]?.stringValue.flatMap(PresenterReceiptStatus.init(rawValue:))
+        needsComputer = answer["needs_computer"]?.uint64Value
+        segments = (answer["segments"]?.items ?? []).compactMap(PresenterReceiptSegment.init)
     }
 
     fileprivate static func code(_ said: JSONValue?) -> RavineErrorCode? {
@@ -555,6 +808,11 @@ public struct PresenterRecordPage: Hashable, Sendable {
 public struct PresenterInspectedLine: Hashable, Sendable {
     public let row: PresenterRecordRow
     public let opinion: MatcherOpinion.Verdict?
+
+    public init(row: PresenterRecordRow, opinion: MatcherOpinion.Verdict? = nil) {
+        self.row = row
+        self.opinion = opinion
+    }
 
     init?(_ answer: JSONValue) {
         guard let row = PresenterRecordRow(answer) else { return nil }
@@ -587,11 +845,31 @@ public struct PresenterHistoryRow: Hashable, Sendable {
     public let history: String?
     /// When it was written; nil while no line of a record read yet holds it.
     public let timeNs: Int64?
+    /// The line's number in its record; nil while no line of a record read yet holds it.
+    public let lineSeq: UInt64?
+    /// The computer whose record holds the line; nil for the engine's own record or a live event.
+    public let recordOf: UInt64?
     public let computer: UInt64?
     public let category: String
     public let title: String
     /// The call that takes it back, in the history shown.
     public let revert: JSONValue?
+
+    public init(
+        seq: UInt64, history: String? = nil, timeNs: Int64? = nil, lineSeq: UInt64? = nil,
+        recordOf: UInt64? = nil, computer: UInt64? = nil, category: String, title: String,
+        revert: JSONValue? = nil
+    ) {
+        self.seq = seq
+        self.history = history
+        self.timeNs = timeNs
+        self.lineSeq = lineSeq
+        self.recordOf = recordOf
+        self.computer = computer
+        self.category = category
+        self.title = title
+        self.revert = revert
+    }
 
     init?(_ row: JSONValue) {
         guard let seq = row["seq"]?.uint64Value, let category = row["category"]?.stringValue, let title = row["title"]?.stringValue
@@ -599,6 +877,8 @@ public struct PresenterHistoryRow: Hashable, Sendable {
         (self.seq, self.category, self.title) = (seq, category, title)
         history = row["history"]?.stringValue
         timeNs = row["time_ns"]?.int64Value
+        lineSeq = row["line_seq"]?.uint64Value
+        recordOf = row["record_of"]?.uint64Value
         computer = row["computer"]?.uint64Value
         revert = row["revert"]
     }
@@ -609,11 +889,27 @@ public struct PresenterHistoryPage: Hashable, Sendable {
     public let hasMore: Bool
     /// It may miss events.
     public let isPartial: Bool
+    /// Every computer of the history shown named by the state or a line read, by its id.
+    public let computerNames: [UInt64: String]
+
+    public init(rows: [PresenterHistoryRow], hasMore: Bool, isPartial: Bool, computerNames: [UInt64: String] = [:]) {
+        self.rows = rows
+        self.hasMore = hasMore
+        self.isPartial = isPartial
+        self.computerNames = computerNames
+    }
 
     init(_ answer: JSONValue) {
         rows = (answer["rows"]?.items ?? []).compactMap(PresenterHistoryRow.init)
         hasMore = answer["has_more"]?.boolValue ?? false
         isPartial = answer["is_partial"]?.boolValue ?? true
+        var names: [UInt64: String] = [:]
+        if case .object(let members)? = answer["computer_names"] {
+            for (key, value) in members {
+                if let id = UInt64(key), let name = value.stringValue { names[id] = name }
+            }
+        }
+        computerNames = names
     }
 }
 
@@ -624,6 +920,12 @@ public struct PresenterKept<Value: Sendable>: Sendable {
     /// Why the last read gave none; nil when it gave `value`, or before the first.
     public let code: RavineErrorCode?
     public let value: Value?
+
+    public init(isShown: Bool, code: RavineErrorCode? = nil, value: Value? = nil) {
+        self.isShown = isShown
+        self.code = code
+        self.value = value
+    }
 }
 
 /// An ask, with how its answer is read.
@@ -772,14 +1074,16 @@ extension ExtensionImportResult: Decodable {
 public struct PresenterNoAnswer: Decodable, Sendable {}
 
 // ---------------------------------------------------------------------------------------------
-// The handle's functions, over these
+// The handle's and client's functions, over these
 // ---------------------------------------------------------------------------------------------
 
 extension PresenterHandle {
     public static func open(hosts: [PresenterHostConfig]) throws(RavineError) -> PresenterHandle {
         try open(JSONValue.members(["hosts": .array(hosts.map(\.json))]).json())
     }
+}
 
+extension PresenterClient {
     public func show(_ view: PresenterView) throws(RavineError) { try show(viewJSON: view.json.json()) }
 
     /// Asks host `host` to do `kind`, held to `history`, that of the state the person saw.
@@ -790,6 +1094,12 @@ extension PresenterHandle {
             actionJSON: JSONValue.members([
                 "host": .uint(UInt64(host)), "history": history.map(JSONValue.string), "do": .of(kind, data),
             ]).json(), secret: secret)
+    }
+
+    /// Retries an automatic integrity check of `computer`'s record (0 for the engine's own).
+    /// Only for retrying a failed or unrun automatic check (`mac-app-design-v4`), never a manual button.
+    public func verifyRecord(host: UInt32 = 0, history: String? = nil, computer: UInt64) throws(RavineError) {
+        _ = try act(host: host, history: history, "verify_record", .members(["computer": .uint(computer)]))
     }
 
     /// The answer to `query` as `type`, decoded from the read's own memory, which is wiped after.
@@ -826,6 +1136,14 @@ extension PresenterHandle {
         let answer = try readObject(.recordInspector(host: host, computer: computer, seq: seq, sub: sub))
         guard let line = PresenterInspectedLine(answer) else { throw .decodingFailed("PresenterInspectedLine: no line") }
         return line
+    }
+
+    public func sinceCheckpoint(host: UInt32, computer: UInt64) throws(RavineError) -> PresenterSinceCheckpoint {
+        PresenterSinceCheckpoint(try readObject(.sinceCheckpoint(host: host, computer: computer)))
+    }
+
+    public func grainGaps(host: UInt32, computer: UInt64) throws(RavineError) -> PresenterGrainGaps {
+        try read(PresenterGrainGaps.self, .grainGaps(host: host, computer: computer))
     }
 
     public func historyRows(

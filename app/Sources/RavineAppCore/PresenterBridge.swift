@@ -46,7 +46,7 @@ public final class PresenterBridge {
     public private(set) var historyVersion: UInt64 = 0
     public private(set) var auxVersion: UInt64 = 0
 
-    @ObservationIgnored let handle: PresenterHandle
+    @ObservationIgnored let handle: any PresenterClient
     /// The number the presenter gave each host followed, and how it is reached. One followed again has another.
     private var followed: [HostID: (number: UInt32, config: PresenterHostConfig)]
     /// What `readError` is of: each topic whose last read failed.
@@ -63,18 +63,39 @@ public final class PresenterBridge {
     // -----------------------------------------------------------------------------------------
 
     /// Follows `hosts` from now on, each by its own connection: one listed twice by one, as it is listed first.
-    public init(hosts: [(id: HostID, config: PresenterHostConfig)]) throws(RavineError) {
+    public convenience init(hosts: [(id: HostID, config: PresenterHostConfig)]) throws(RavineError) {
+        var unique: [(id: HostID, config: PresenterHostConfig)] = []
+        var seen: Set<HostID> = []
+        for host in hosts where seen.insert(host.id).inserted { unique.append(host) }
+        let handle = try PresenterHandle.open(hosts: unique.map(\.config))
+        try self.init(client: handle, hosts: unique)
+    }
+
+    /// Runs over any `PresenterClient` (a live `PresenterHandle` or an in-memory test double),
+    /// with `hosts` numbered from `0` in order.
+    public init(client: any PresenterClient, hosts: [(id: HostID, config: PresenterHostConfig)]) throws(RavineError) {
         var followed: [HostID: (number: UInt32, config: PresenterHostConfig)] = [:]
-        var configs: [PresenterHostConfig] = []
+        var next: UInt32 = 0
         for host in hosts where followed[host.id] == nil {
-            followed[host.id] = (UInt32(configs.count), host.config)
-            configs.append(host.config)
+            followed[host.id] = (next, host.config)
+            next += 1
         }
-        handle = try PresenterHandle.open(hosts: configs)
+        handle = client
         self.followed = followed
         try handle.watch(on: .main) { [weak self] versions in
             MainActor.assumeIsolated { self?.refresh(versions) }
         }
+    }
+
+    /// Runs over any `PresenterClient`, numbering `hosts` from `0` in order.
+    public convenience init(client: any PresenterClient, hosts: [HostID] = [.local]) throws(RavineError) {
+        try self.init(client: client, hosts: hosts.map { id in
+            let config: PresenterHostConfig = switch id {
+            case .local: .local(dataDirectory: "")
+            case .remote(let name): .server(name: name, SSHEndpoint(sshTarget: name))
+            }
+            return (id, config)
+        })
     }
 
     /// Follows the engine of this Mac at `dataDirectory`, and each of `servers`.
@@ -186,9 +207,33 @@ public final class PresenterBridge {
         actions = ActionStates(activity)
     }
 
+    /// Polls `handle` for any pending dirty topics and applies them synchronously on the main actor.
+    public func sync() {
+        guard !isClosed, let versions = try? handle.pollVersions(), !versions.dirty.isEmpty else { return }
+        refresh(versions)
+    }
+
+    /// The connection state of `host`, or of the host shown.
+    public func connectionState(on host: HostID? = nil) -> ConnectionState {
+        (host ?? shownHost).flatMap { self.host($0)?.connectionState } ?? .disconnected(lastError: nil)
+    }
+
+    /// The connection state of the host shown.
+    public var connectionState: ConnectionState { connectionState(on: nil) }
+
+    /// Summary of the host shown; empty while none is followed or live.
+    public var fleetSummary: FleetSummary { shownHost.flatMap { host($0)?.summary } ?? .empty }
+
+    /// The name of `computer` on `host` (or the shown host), if currently known.
+    public func computerName(_ id: UInt64, on host: HostID? = nil) -> String? {
+        let resolved = host ?? shownHost
+        if resolved == shownHost, let name = projection?.computer(id)?.name { return name }
+        return resolved.flatMap { self.host($0)?.computers?.first(where: { $0.id == id })?.name }
+    }
+
     /// Shows what `read` gives, when it is another: a view is drawn again for no less.
     private func take<Value: Equatable>(
-        _ topic: PresenterTopics, _ path: ReferenceWritableKeyPath<PresenterBridge, Value>, _ read: (PresenterHandle) throws(RavineError) -> Value
+        _ topic: PresenterTopics, _ path: ReferenceWritableKeyPath<PresenterBridge, Value>, _ read: (any PresenterClient) throws(RavineError) -> Value
     ) {
         do throws(RavineError) {
             let next = try read(handle)
@@ -265,9 +310,158 @@ public final class PresenterBridge {
         _ = try handle.act(host: number(host), "dismiss_import", .members(["computer": .uint(computer)]))
     }
 
+    /// Retries an automatic integrity check of `computer`'s record (`nil` or `0` for the engine's own).
+    /// Only for retrying a failed or unrun automatic check (`mac-app-design-v4`), never a manual button.
+    public func verifyRecord(computer: UInt64?, on host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        let num = try number(host)
+        try handle.verifyRecord(host: num, history: history(num), computer: computer ?? 0)
+    }
+
+    /// Retries an automatic integrity check of the engine's own record.
+    public func verifyEngineRecord(on host: HostID? = nil) throws(RavineError) {
+        try verifyRecord(computer: nil, on: host)
+    }
+
     /// The copies of the host shown, by computer.
     public var importsByComputer: [UInt64: ImportStatus] {
         Dictionary(activity.imports.compactMap { of in ImportStatus(of).map { (of.computer, $0) } }, uniquingKeysWith: { $1 })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Integrity, lineage & read wording
+    // -----------------------------------------------------------------------------------------
+
+    /// What the last check of the engine's own record found on `host` (or the shown host), if any.
+    public func engineIntegrityFailure(on host: HostID? = nil) -> VerifyPin? {
+        (host ?? shownHost).flatMap { self.host($0)?.check }.map(VerifyPin.init)
+    }
+
+    /// What the last check of `computer`'s record found on `host` (or the shown host), if any.
+    public func verifyFailure(of computer: UInt64, on host: HostID? = nil) -> VerifyPin? {
+        guard let resolved = host ?? shownHost else { return nil }
+        if let check = self.host(resolved)?.computers?.first(where: { $0.id == computer })?.check {
+            return VerifyPin(check)
+        }
+        if let meta = try? feedMeta(computer: computer, on: resolved), meta.isBad || meta.isUnchecked {
+            return VerifyPin(
+                seq: meta.badSeq,
+                message: meta.isUnchecked
+                    ? "Could not verify record"
+                    : (meta.badSeq.map { "Failed at seq \($0)" } ?? "Record failed verification"),
+                checkedLines: nil,
+                couldNotCheck: meta.isUnchecked)
+        }
+        return nil
+    }
+
+    /// Fork ancestors of `computer`, nearest first, stepping through the host's projection.
+    public func forkAncestors(of computer: UInt64, on host: HostID? = nil) -> [UInt64] {
+        let p: RavineProjection?
+        if host == nil || host == shownHost {
+            p = projection
+        } else if let num = try? number(host) {
+            p = try? handle.projection(host: num)
+        } else {
+            p = nil
+        }
+        guard let p else { return [] }
+        var out: [UInt64] = []
+        var seen: Set<UInt64> = [computer]
+        var at = computer
+        while let parent = p.computer(at)?.parentComputer, seen.insert(parent).inserted {
+            out.append(parent)
+            at = parent
+        }
+        return out
+    }
+
+    /// The nearest fork ancestor of `computer` (present or dropped) whose record has a confirmed
+    /// integrity failure, if any.
+    public func damagedAncestor(of computer: UInt64, on host: HostID? = nil) -> (computer: UInt64, pin: VerifyPin)? {
+        guard let resolved = host ?? shownHost, let hostState = self.host(resolved) else { return nil }
+        if let row = hostState.computers?.first(where: { $0.id == computer }), let above = row.damagedAbove {
+            if let ancestorRow = hostState.computers?.first(where: { $0.id == above }),
+               let check = ancestorRow.check, !check.isUnchecked
+            {
+                return (above, VerifyPin(check))
+            }
+            if let meta = try? feedMeta(computer: above, on: resolved), meta.isBad {
+                return (above, VerifyPin(
+                    seq: meta.badSeq,
+                    message: meta.badSeq.map { "Failed at seq \($0)" } ?? "Record failed verification",
+                    checkedLines: nil, couldNotCheck: false))
+            }
+            return (above, VerifyPin(seq: nil, message: "Record failed verification", checkedLines: nil, couldNotCheck: false))
+        }
+        for ancestor in forkAncestors(of: computer, on: resolved) {
+            if let check = hostState.computers?.first(where: { $0.id == ancestor })?.check, !check.isUnchecked {
+                return (ancestor, VerifyPin(check))
+            }
+        }
+        return nil
+    }
+
+    /// The secrets of `host` (or the shown host) whose value the engine no longer has, as on a new Mac.
+    public func secretsWithoutValue(on host: HostID? = nil) -> [SecretRow] {
+        guard let list = try? kept(.secrets, on: host).value else { return [] }
+        let missing = Set(list.filter { $0.valueMissing == true }.map(\.id))
+        guard !missing.isEmpty else { return [] }
+        let shownSecrets: [SecretRow]
+        if host == nil || host == shownHost {
+            shownSecrets = projection?.secrets ?? []
+        } else if let num = try? number(host) {
+            shownSecrets = (try? handle.projection(host: num)?.secrets) ?? []
+        } else {
+            shownSecrets = []
+        }
+        return shownSecrets.filter { missing.contains($0.id) }
+    }
+
+    /// Why a read failed, for the person. The engine shows no text while it lacks the value of a secret, so
+    /// each such secret is named with the way out.
+    public func readText(_ error: RavineError, on host: HostID? = nil) -> String {
+        let lost = secretsWithoutValue(on: host)
+        guard error.code == .notAllowed, !lost.isEmpty else { return error.readMessage }
+        return UserText.secretValueLost(lost.map(\.name))
+    }
+
+    /// What the person reads of `ended`: nil for `done`. A sign-in refused for its port names the port, while
+    /// the state shown holds the link.
+    public func text(of ended: ActionEnded) -> String? {
+        let code: RavineErrorCode? = switch ended.end {
+        case .refused(let error): error.code
+        case .failed(let code): code
+        case .done, .unknown: nil
+        }
+        if ended.kind == .approveLink, code == .portBusy, case .link(let id) = ended.key {
+            return UserText.signInPortBusy(projection?.links.first { $0.id == id }?.callbackPort)
+        }
+        return ended.text
+    }
+
+    /// Why an action on `key` would send nothing on `host` (or the shown host) now.
+    public func blocked(_ key: ActionKey, on host: HostID? = nil) -> NotStarted? {
+        guard connectionState(on: host).isLive else { return .notConnected }
+        let resolved = host ?? shownHost
+        if resolved == shownHost {
+            guard projection != nil else { return .notConnected }
+            if let existing = actions[key] { return .alreadyUnderWay(existing.id) }
+        }
+        return nil
+    }
+
+    /// Whether computer `id` on the shown host is held by an in-flight action, operation, or transitional state.
+    public func computerIsHeld(_ id: UInt64) -> Bool {
+        if actions[.computer(id)] != nil { return true }
+        guard let computer = projection?.computer(id) else { return false }
+        return computer.op != nil || computer.state.isTransitional
+    }
+
+    /// Whether what previewing `guestPort` of `computer` needs is opening or closing now.
+    public func previewIsBusy(computer: UInt64, guestPort: UInt16) -> Bool {
+        guard let projection else { return false }
+        return PortPreview.isBusy(computer: computer, guestPort: guestPort, in: projection, actions: actions)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -282,6 +476,11 @@ public final class PresenterBridge {
         case .success(let id): return .started(ActionID(value: id))
         case .failure(let why): return .notStarted(why.why)
         }
+    }
+
+    /// Sends a revert from History, held to the history it was offered in.
+    public func submitRevert(_ revert: HistoryRevertAction, on host: HostID? = nil) throws(RavineError) -> Submission {
+        try act(revert.action, on: host, history: revert.history)
     }
 
     /// Asks for `steps`, each once the one before it is done. None adds a secret, whose value only an action
@@ -441,6 +640,18 @@ public final class PresenterBridge {
         return try handle.recordLine(host: number(host), computer: computer, seq: seq, sub: sub)
     }
 
+    /// What the lines held say of `computer`'s files since its disk was last at a checkpoint.
+    public func sinceCheckpoint(computer: UInt64, on host: HostID? = nil) throws(RavineError) -> PresenterSinceCheckpoint {
+        _ = recordVersion
+        return try handle.sinceCheckpoint(host: number(host), computer: computer)
+    }
+
+    /// When the last gaps of `computer`'s record were (nanoseconds since 1970, newest 4096 at most).
+    public func grainGaps(computer: UInt64, on host: HostID? = nil) throws(RavineError) -> PresenterGrainGaps {
+        _ = recordVersion
+        return try handle.grainGaps(host: number(host), computer: computer)
+    }
+
     public func historyRows(
         first: UInt32 = 0, count: UInt32, computers: Set<UInt64> = [], categories: Set<HistoryCategory> = [], search: String = "",
         on host: HostID? = nil
@@ -522,7 +733,7 @@ public final class PresenterBridge {
         // for ever.
         handle.beginClose(quitMode: quitMode, timeoutMs: timeoutMs)
         settleJobs(closed: true)
-        try await handle.close()
+        try await handle.close(quitMode: quitMode, timeoutMs: timeoutMs)
     }
 
     /// The failure `code` names; nil for none.

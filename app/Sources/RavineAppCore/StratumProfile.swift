@@ -1,111 +1,7 @@
 import RavineClient
 
-public enum ApertureKind: UInt8, CaseIterable, Equatable, Sendable {
-    case model, tool, file, host, denied, report, gap, unreadable
-
-    var stratum: Int? {
-        switch self {
-        case .model: 0
-        case .tool: 1
-        case .file: 2
-        case .host, .denied: 3
-        case .report: 4
-        case .gap, .unreadable: nil
-        }
-    }
-
-    var isReserved: Bool { self == .denied || self == .gap || self == .unreadable }
-
-    init?(_ line: RecordLine) {
-        switch EpistemicClassifier.classify(recordLine: line) {
-        case .report: self = .report
-        case .gap: self = .gap
-        case .fact:
-            switch line.kind {
-            case .modelCall: self = .model
-            case .toolCall: self = .tool
-            case .fileChange: self = .file
-            case .hostReached:
-                switch line.hostOutcome {
-                case .reached: self = .host
-                case .refused: self = .denied
-                case .failed: return nil
-                }
-            default: return nil
-            }
-        case .opinion, .unreadable: return nil
-        }
-    }
-
-    func position(_ x: Double, _ y: Double) -> (Double, Double) {
-        switch self {
-        case .model: (-0.62 + x * 0.92, -0.5 + (y - 0.5) * 0.14)
-        case .tool: (-0.76 + x, 0.02 + (y - 0.5) * 0.14)
-        case .file: (-0.6 + x * 1.02, 0.54 + (y - 0.5) * 0.1)
-        case .host: (0.62 + (x - 0.5) * 0.08, (y - 0.5) * 0.62)
-        case .denied: (0.34 + (x - 0.5) * 0.1, (y - 0.5) * 0.5)
-        case .report: (-0.74 + x * 0.7, -0.22 + (y - 0.5) * 0.1)
-        case .gap: (-0.52 + x * 0.4, 0.29)
-        case .unreadable: (0.02 + x * 0.2, 0.29)
-        }
-    }
-}
-
-public struct ApertureParticle: Equatable, Sendable {
-    public let seq: UInt64
-    public let computerId: UInt64
-    public let kind: ApertureKind
-    public let u: Double
-    public let v: Double
-    public let summary: String
-
-    public var isDenied: Bool { kind == .denied }
-    public var isReport: Bool { kind == .report }
-    public var isGap: Bool { kind == .gap }
-    public var isUnreadable: Bool { kind == .unreadable }
-
-    init(seq: UInt64, computerId: UInt64, kind: ApertureKind, summary: String, ordinal: Int = 0) {
-        self.seq = seq
-        self.computerId = computerId
-        self.kind = kind
-        self.summary = summary
-        let key = UInt32(truncatingIfNeeded: seq) &+ UInt32(truncatingIfNeeded: ordinal)
-        (u, v) = kind.position(Self.hashUnit(key &* 7 &+ 13), Self.hashUnit(key &* 13 &+ 5))
-    }
-
-    /// The workbench multiplies signed 32-bit values in JavaScript's Number before truncating.
-    private static func hashUnit(_ key: UInt32) -> Double {
-        func mix(_ value: UInt32) -> UInt32 {
-            let signed = Int32(bitPattern: (value >> 16) ^ value)
-            return UInt32(truncatingIfNeeded: Int64(Double(signed) * 0x45d9f3b))
-        }
-        let mixed = mix(mix(key))
-        return Double((mixed >> 16) ^ mixed) / 4_294_967_296
-    }
-}
-
-public struct StratumProfile: Equatable, Sendable {
-    public static let activityWindowNs: Int64 = 300_000_000_000
-    public static let idleWindowNs: Int64 = 120_000_000_000
+extension StratumProfile {
     public static let changeStepNs: Int64 = 1_000_000_000
-    private static let slotCount = 12
-
-    public static let empty = StratumProfile(log: RecordLog(), nowNs: 0)
-
-    public let modelCount: Int
-    public let toolCount: Int
-    public let fileCount: Int
-    public let hostCount: Int
-    public let refusedCount: Int
-    public let reportCount: Int
-    public let gapCount: Int
-    public let unreadableCount: Int
-    public let isIdle: Bool
-    public let hasRecentGap: Bool
-    public let liveParticles: [ApertureParticle]
-    public let overflowCount: Int
-    public let nextChangeNs: Int64?
-
     public init(log: RecordLog, nowNs: Int64) {
         let computerId: UInt64?
         if case .computer(let id)? = log.lines.first?.computer { computerId = id }
@@ -176,27 +72,32 @@ public struct StratumProfile: Equatable, Sendable {
             }
         }
 
-        modelCount = counts[Int(ApertureKind.model.rawValue)]
-        toolCount = counts[Int(ApertureKind.tool.rawValue)]
-        fileCount = counts[Int(ApertureKind.file.rawValue)]
-        hostCount = counts[Int(ApertureKind.host.rawValue)]
-        refusedCount = counts[Int(ApertureKind.denied.rawValue)]
-        reportCount = counts[Int(ApertureKind.report.rawValue)]
-        gapCount = counts[Int(ApertureKind.gap.rawValue)]
-        unreadableCount = counts[Int(ApertureKind.unreadable.rawValue)]
-        hasRecentGap = recentGap
         let rest = ordinary.prefix(Self.slotCount - reserved.count)
-        liveParticles = reserved + rest.map(\.particle)
+        let particles = reserved + rest.map(\.particle)
         let shown = reserved.count + rest.reduce(0) { $0 + ($1.inWindow ? 1 : 0) }
-        overflowCount = counts.reduce(0, +) - shown
+        let overflow = counts.reduce(0, +) - shown
+        let idle: Bool
         if let latestActivity {
             let idleAt = Self.expiry(of: latestActivity, window: Self.idleWindowNs)
-            isIdle = idleAt.map { nowNs >= $0 } ?? false
-            if !isIdle, let idleAt { earliestExpiry = min(earliestExpiry ?? idleAt, idleAt) }
+            idle = idleAt.map { nowNs >= $0 } ?? false
+            if !idle, let idleAt { earliestExpiry = min(earliestExpiry ?? idleAt, idleAt) }
         } else {
-            isIdle = true
+            idle = true
         }
-        nextChangeNs = earliestExpiry.flatMap(Self.coalesceChange)
+        self.init(
+            modelCount: counts[Int(ApertureKind.model.rawValue)],
+            toolCount: counts[Int(ApertureKind.tool.rawValue)],
+            fileCount: counts[Int(ApertureKind.file.rawValue)],
+            hostCount: counts[Int(ApertureKind.host.rawValue)],
+            refusedCount: counts[Int(ApertureKind.denied.rawValue)],
+            reportCount: counts[Int(ApertureKind.report.rawValue)],
+            gapCount: counts[Int(ApertureKind.gap.rawValue)],
+            unreadableCount: counts[Int(ApertureKind.unreadable.rawValue)],
+            isIdle: idle,
+            hasRecentGap: recentGap,
+            liveParticles: particles,
+            overflowCount: overflow,
+            nextChangeNs: earliestExpiry.flatMap(Self.coalesceChange))
     }
 
     /// A timestamp at the lower end of the rolling window still belongs to it.
@@ -246,21 +147,7 @@ public struct StratumProfile: Equatable, Sendable {
     }
 }
 
-/// A receipt's aperture allocates positions to kinds represented by its cut.
-public struct ReceiptApertureSlots: Equatable, Sendable {
-    public struct Slot: Equatable, Sendable {
-        public let kind: ApertureKind
-        public let u: Double
-        public let v: Double
-    }
-
-    public static let capacity = 12
-    public let slots: [Slot]
-    public let counts: [ApertureKind: Int]
-    public let total: Int
-    public var hasGap: Bool { counts[.gap, default: 0] > 0 }
-    public var overflowCount: Int { max(0, total - slots.count) }
-
+extension ReceiptApertureSlots {
     public static func compute(
         segments: [(segment: ReceiptCut.Segment, log: RecordLog)], computerId: UInt64, toCheckpoint: UInt64
     ) -> Self {

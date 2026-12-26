@@ -1,22 +1,5 @@
 import RavineClient
 
-/// Densities indexed by stratum (model, tool, file, host, report), then by time column.
-public struct GrainProjection: Equatable, Sendable {
-    public internal(set) var densities: [[UInt64]]
-    public internal(set) var denied: [Bool]
-    public internal(set) var control: [Bool]
-    public internal(set) var unreadable: [Bool]
-    public internal(set) var gap: [Bool]
-
-    init(columnCount: Int) {
-        densities = Array(repeating: Array(repeating: 0, count: columnCount), count: 5)
-        denied = Array(repeating: false, count: columnCount)
-        control = denied
-        unreadable = denied
-        gap = denied
-    }
-}
-
 /// A computer's grain through every read kept. Empty time bins take no space. The bin width
 /// doubles as adjacent pairs coalesce, preserving counts and marks through compaction.
 public struct GrainSeries: Equatable, Sendable {

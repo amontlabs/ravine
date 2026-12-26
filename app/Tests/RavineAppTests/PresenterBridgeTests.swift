@@ -340,7 +340,7 @@ import Testing
     @Test func aHostNotLetGoOfIsFollowedStill() async throws {
         let bridge = try Alone().bridge
         // The presenter goes without the bridge: every call of it fails from here on.
-        try await bridge.handle.close()
+        try await bridge.handle.close(quitMode: .detach, timeoutMs: 0)
         #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed")) { try bridge.unfollow(.local) }
         #expect(bridge.hosts == [.local] && bridge.shownHost == .local)
         try await bridge.close()
@@ -377,13 +377,14 @@ import Testing
         var saidAt: [PresenterTopics: Int32?] = [:]
         bridge.readObserver = { [unowned bridge] topic in if saidAt[topic] == nil { saidAt[topic] = .some(bridge.readError?.code?.rawCode) } }
         // The fleet alone is longer than that, and moved on together with the jobs.
-        bridge.handle.bufferMax = 70_000
+        let live = try #require(bridge.handle as? PresenterHandle)
+        live.bufferMax = 70_000
         _ = try bridge.handle.act("local", .members(["op": .string("hosts_read"), "args": .members(["data_dir": .string("/nonexistent/ravine-bridge")])]))
         try await waitUntil("both are read") { saidAt[.fleet] != nil && saidAt[.actions] != nil }
         #expect(saidAt[.fleet] == .some(1012) && saidAt[.actions] == .some(1012))
         #expect(bridge.fleet.hosts.isEmpty)
 
-        bridge.handle.bufferMax = PresenterHandle.bufferMax
+        live.bufferMax = PresenterHandle.bufferMax
         try bridge.reconnect()
         try await waitUntil("the fleet is read") { !bridge.fleet.hosts.isEmpty }
         #expect(bridge.readError == nil)
@@ -461,7 +462,7 @@ import Testing
         #expect(second !== first && second.hosts == [.local, .remote("devbox")])
 
         // One that fails while it is open is said, until another takes its place.
-        try await second.handle.close()
+        try await second.handle.close(quitMode: .detach, timeoutMs: 0)
         try await fleet.addHost(HostEntry(name: "far", sshTarget: "me@far"))
         #expect(fleet.presenterErrors.keys.sorted() == [.remote("far")])
         try await second.close()
@@ -628,7 +629,8 @@ import Testing
             try await waitUntil("the preview is open") { bridge.projection?.ports.contains { $0.kind == .preview && $0.state == .open } == true }
             let port = try #require(bridge.projection?.ports.first { $0.kind == .preview })
             #expect(try await bridge.previewKey(port: port.id) == .key(try #require(PreviewKeyText(String(repeating: "a", count: 64)))))
-            #expect(bridge.handle.withReadBuffer { !$0.isEmpty && $0.allSatisfy { $0 == 0 } })
+            let live = try #require(bridge.handle as? PresenterHandle)
+            #expect(live.withReadBuffer { !$0.isEmpty && $0.allSatisfy { $0 == 0 } })
             #expect(!String(describing: bridge.activity).contains("aaaaaaaa"))
             await #expect(throws: RavineError.failed(.unknownPort, message: "unknown_port")) { try await bridge.previewKey(port: 999) }
 
@@ -761,6 +763,257 @@ import Testing
             let client = try LiveRavineClient.open(dataDirectory: on.folders[""]!.data)
             defer { client.close() }
             #expect(try client.computersList().map(\.state) == [.stopped, .stopped, .stopped])
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Wave 0B: PresenterClient seam, Wave 0A helpers, TestPresenterBackend & WindowState
+    // -----------------------------------------------------------------------------------------
+
+    /// Exercises all Wave 0A capabilities on `PresenterBridge` through `TestPresenterBackend` and `PresenterHarness`.
+    @Test func bridgeWave0ACapabilitiesOverTestBackend() async throws {
+        let h = try PresenterHarness(hosts: [.local, .remote("devbox")])
+        let history = PresenterTestWire.historyHex(1)
+        let proj = PresenterTestWire.projection(
+            history: history, seq: 5,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "base", state: .running, networkMode: .limited, askRevision: 4),
+                PresenterTestWire.computerRow(id: 2, name: "fork", state: .running, networkMode: .limited, parentComputer: 1, parentCheckpoint: 10, askRevision: 7),
+                PresenterTestWire.computerRow(id: 3, name: "grandchild", state: .stopped, networkMode: .closed, parentComputer: 2, parentCheckpoint: 20),
+            ],
+            secrets: [PresenterTestWire.secretRow(id: 9, name: "OPENAI_KEY", hosts: ["api.openai.com"])],
+            links: [PresenterTestWire.linkRow(id: 11, computer: 1, callbackPort: 8080)],
+            askLines: [
+                PresenterTestWire.askLine(computer: 1, line: 1, host: "api.example.com", status: .held, revision: 4),
+                PresenterTestWire.askLine(computer: 2, line: 2, host: "db.example.com", status: .held, revision: 7),
+                PresenterTestWire.askLine(computer: 2, line: 3, host: "done.example.com", status: .answered, revision: 7),
+            ])
+        h.stageProjection(proj, on: .local)
+
+        // 1. Fleet summary wires waitingAsks, askRevision, heldAsks, totalWaitingAsks, totalWaitingLinks.
+        let hostSummary = try #require(h.bridge.host(.local)).summary
+        #expect(hostSummary.totalWaitingLinks == 1 && hostSummary.totalWaitingAsks == 2)
+        #expect(hostSummary.heldAsks.count == 2)
+        #expect(hostSummary.computers.first { $0.id == 1 }?.waitingAskCount == 1)
+        #expect(hostSummary.computers.first { $0.id == 1 }?.askRevision == 4)
+        #expect(hostSummary.computers.first { $0.id == 2 }?.waitingAskCount == 1)
+        #expect(hostSummary.computers.first { $0.id == 2 }?.askRevision == 7)
+        #expect(hostSummary.otherPeersWaitingCount(excluding: 1) == 1)
+
+        // 2. forkAncestors, damagedAncestor (present AND dropped via damagedAbove + feedMeta), engineIntegrityFailure.
+        #expect(h.bridge.forkAncestors(of: 3) == [2, 1])
+        #expect(h.bridge.forkAncestors(of: 1).isEmpty)
+        #expect(h.bridge.damagedAncestor(of: 3) == nil && h.bridge.engineIntegrityFailure() == nil)
+
+        h.backend.stageCheck(host: 0, computer: nil, check: PresenterCheck(isUnchecked: false, badSeq: 12, checkedLines: 20))
+        h.backend.stageCheck(host: 0, computer: 1, check: PresenterCheck(isUnchecked: false, badSeq: 55, checkedLines: 80))
+        h.backend.stageCheck(host: 0, computer: 2, check: nil, damagedAbove: 1)
+        h.sync()
+        #expect(h.bridge.engineIntegrityFailure()?.seq == 12)
+        let damaged = try #require(h.bridge.damagedAncestor(of: 2))
+        #expect(damaged.computer == 1 && damaged.pin.seq == 55 && !damaged.pin.couldNotCheck)
+        #expect(h.bridge.fleetSummary.computers.first { $0.id == 2 }?.hasVerifyFailure == true)
+
+        // Dropped ancestor referenced by damagedAbove + feedMeta.
+        h.backend.modifyRecord(host: 0, computer: 99) {
+            $0.feedMeta = PresenterFeedMeta(logVersion: 1, grainVersion: 1, lastSeq: 100, badSeq: 77, lines: 100, isBad: true)
+        }
+        h.backend.stageCheck(host: 0, computer: 3, check: nil, damagedAbove: 99)
+        h.sync()
+        let droppedDamaged = try #require(h.bridge.damagedAncestor(of: 3))
+        #expect(droppedDamaged.computer == 99 && droppedDamaged.pin.seq == 77 && !droppedDamaged.pin.couldNotCheck)
+
+        // 3. verifyRecord & verifyEngineRecord record exact wire actions and respect history pinning.
+        try h.bridge.verifyRecord(computer: 1)
+        try h.bridge.verifyEngineRecord()
+        #expect(h.backend.verifiedRecords.map(\.computer) == [1, 0])
+        #expect(h.backend.recordedActions.last?.kind == "verify_record")
+        #expect(h.backend.recordedActions.last?.history == history)
+
+        // 4. sinceCheckpoint + mayHideFiles(otherCounts).
+        let fileRow = PresenterTestWire.recordRow(seq: 10, computer: 1, kind: "file_change", fields: ["path": .string("/src/app.swift")], outside: "disk_tap")
+        let gapRow = PresenterTestWire.recordRow(seq: 11, computer: 1, kind: "disk_gap", fields: ["reason": .string("overflow")], outside: "disk_tap")
+        h.backend.stageSinceCheckpoint(.members([
+            "v": .int(10), "checkpoint": .uint(10), "file_changes": .array([fileRow]), "file_gaps": .array([gapRow]),
+            "file_gap_count": .uint(1), "unreadable_count": .uint(0), "is_cut": .bool(false), "other_counts": .array([.uint(42)]),
+        ]), computer: 1)
+        h.sync()
+        let since = try h.bridge.sinceCheckpoint(computer: 1)
+        #expect(since.checkpoint == 10 && since.fileChangeLines.count == 1 && since.fileGapLines.count == 1 && since.otherCounts == [42])
+        #expect(since.mayHideFiles(["source": .object(["outside": .string("disk_tap")])]))
+        #expect(!since.mayHideFiles(["source": .object(["outside": .string("boundary")])]))
+        #expect(!since.mayHideFiles(["count": .object(["id": .uint(42)])]))
+        #expect(since.mayHideFiles(["count": .object(["id": .uint(99)])]))
+
+        // 5. grainGaps.
+        h.backend.stageGrainGaps([1_000, 2_000, 3_000], computer: 1)
+        h.sync()
+        #expect(try h.bridge.grainGaps(computer: 1).gapTimes == [1_000, 2_000, 3_000])
+
+        // 6. historyRows with lineSeq, recordOf, computerNames, historySource, historyEntry.
+        h.backend.stageHistory(
+            rows: [
+                PresenterTestWire.historyRow(seq: 1, history: history, timeNs: 5_000_000_000, lineSeq: 19, recordOf: 1, computer: 1, category: .checkpoint, title: "Checkpoint #1"),
+                PresenterTestWire.historyRow(seq: 2, history: history, timeNs: nil, lineSeq: nil, recordOf: nil, computer: 2, category: .lifecycle, title: "Started fork"),
+            ],
+            computerNames: [1: "base", 2: "fork", 99: "dropped-base"])
+        h.sync()
+        let histPage = try h.bridge.historyRows(count: 10)
+        #expect(histPage.computerNames == [1: "base", 2: "fork", 99: "dropped-base"])
+        #expect(histPage.rows[0].historySource == .record(lineSeq: 19, of: 1))
+        #expect(histPage.rows[1].historySource == .liveEvent)
+        let entry0 = try #require(histPage.rows[0].historyEntry(in: history))
+        #expect(entry0.id == "\(history):1" && entry0.source == .record(lineSeq: 19, of: 1))
+
+        // 7. readText names secrets with missing values on .notAllowed.
+        h.backend.stageSecrets([PresenterTestWire.secretSummary(id: 9, name: "OPENAI_KEY", valueMissing: true)])
+        h.sync()
+        let notAllowedText = h.bridge.readText(.failed(.notAllowed, message: "not_allowed"))
+        #expect(notAllowedText.contains("OPENAI_KEY"))
+        #expect(h.bridge.readText(.failed(.logDamaged, message: "log_damaged")) == RavineError.failed(.logDamaged, message: "log_damaged").readMessage)
+
+        // 8. Secret bytes captured by TestPresenterBackend and wiped immediately.
+        let secret = SecretBytes(copying: Array("SECRET_PAYLOAD".utf8))
+        guard case .started = try h.bridge.act(.addSecret(name: "NEW", allowedHosts: ["a.dev"], value: secret)) else {
+            throw E2EFailure("addSecret not started")
+        }
+        #expect(secret.isWiped && secret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        #expect(h.backend.recordedActions.last?.secretBytes == Array("SECRET_PAYLOAD".utf8))
+
+        // 9. Async watcher wake via bump(notify: true).
+        let beforeAux = h.bridge.auxVersion
+        h.backend.bump(.aux, notify: true)
+        try await waitUntil("watcher wakes bridge") { h.bridge.auxVersion > beforeAux }
+
+        await h.close()
+        #expect(h.bridge.isClosed && h.backend.isClosed)
+    }
+
+    /// Exercises `WindowState` navigation, peer tab persistence, history reset, pause toasts, and `syncView`.
+    @Test func windowStateManagesNavigationTabsToastsAndViewSync() async throws {
+        let suiteName = "dev.ravine.tests.windowstate.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let h = try PresenterHarness(hosts: [.local], defaults: defaults)
+        let w = h.window
+        let h1 = PresenterTestWire.historyHex(1)
+        let h2 = PresenterTestWire.historyHex(2)
+
+        #expect(w.activeView == .overview && w.activeComputerId == nil && w.visibleDockHost == nil)
+
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "alpha", state: .running),
+                PresenterTestWire.computerRow(id: 2, name: "beta", state: .paused, pauseCause: .diskFull),
+            ]))
+
+        #expect(w.visibleDockHost == .overview)
+        #expect(w.peerTabOrder == [1, 2])
+        #expect(w.peerComputers(in: h.bridge.projection).map(\.name) == ["alpha", "beta"])
+        // Pause toast emitted once for disk-paused computer.
+        #expect(w.toasts.items.count == 1 && w.toasts.items[0].about == .paused(computer: 2))
+
+        // Reorder peer tabs and verify persistence in UserDefaults.
+        w.movePeerTab(id: 2, before: 1)
+        #expect(w.peerTabOrder == [2, 1])
+        #expect(w.peerComputers(in: h.bridge.projection).map(\.name) == ["beta", "alpha"])
+
+        // Navigation, lens, receipt scope & syncView.
+        w.openComputer(1, in: h.bridge.projection)
+        #expect(w.activeComputerId == 1 && w.visibleDockHost == .computer(1) && w.scope(of: 1) == .live)
+        w.selectLens(.diff, for: 1, in: h.bridge.projection)
+        #expect(w.lens(of: 1) == .diff)
+        #expect(!w.openReceipt(for: 1, from: 5, to: 5, in: h.bridge.projection), "same checkpoint span is invalid")
+        #expect(!w.openReceipt(for: 99, to: 5, in: h.bridge.projection), "absent computer refused")
+        #expect(w.openReceipt(for: 1, from: 2, to: 5, in: h.bridge.projection))
+        #expect(w.scope(of: 1) == .receipt(ReceiptSpan(from: 2, to: 5)))
+
+        let filter = PresenterRecordFilter(shows: .reports, search: "needle")
+        try w.syncView(to: h.bridge, record: filter, selected: 42, docks: [.secrets], visiblePanels: [.init(extension: "ext", panel: "p")], pollsFleet: true)
+        #expect(h.bridge.view.computer == 1 && h.bridge.view.lens == .diff)
+        #expect(h.bridge.view.scope == PresenterView.Scope(from: 2, to: 5))
+        #expect(h.bridge.view.record == filter && h.bridge.view.selected == 42)
+        #expect(h.bridge.view.docks == [.secrets] && h.bridge.view.pollsFleet)
+        #expect(h.backend.lastShownView?["computer"]?.uint64Value == 1)
+
+        w.returnToLive(for: 1)
+        #expect(w.scope(of: 1) == .live)
+
+        // Retries, history filters & toast dismissal.
+        let beforeTry = w.triesAgain
+        w.tryAgain()
+        #expect(w.triesAgain == beforeTry + 1)
+        w.historyKinds = ["Network"]
+        w.historyComputers = [1]
+        w.historySearch = "api"
+        let toastId = w.pushToast(.info, "Hello")
+        w.dismissToast(toastId)
+        #expect(!w.toasts.items.contains { $0.id == toastId })
+
+        // Unpausing clears pause toast; dropping active computer returns to overview.
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: 2, name: "beta", state: .running)]))
+        #expect(w.activeView == .overview && w.toasts.items.isEmpty)
+
+        // History change resets history-scoped UI state and loads new history's tab order.
+        w.openComputer(2, in: h.bridge.projection)
+        h.stageProjection(PresenterTestWire.projection(
+            history: h2, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "fresh", state: .stopped)]))
+        #expect(w.activeView == .overview && w.historyComputers.isEmpty && w.peerTabOrder == [1])
+
+        // Re-entering history 1 restores saved tab order [2, 1].
+        let w2 = WindowState(host: .local, defaults: defaults)
+        w2.reconcile(with: try RavineJSON.decode(RavineProjection.self, from: PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "alpha"),
+                PresenterTestWire.computerRow(id: 2, name: "beta"),
+            ]).json()))
+        #expect(w2.peerTabOrder == [2, 1])
+
+        await h.close()
+    }
+
+    /// Verifies `PresenterBridge` Wave 0A methods end-to-end against a real engine process.
+    @Test func aBridgeReadsWave0AFieldsFromAnEngine() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            let main = try #require(try await on.done(.setUpComputer(name: "main", networkMode: .limited)).computer)
+            _ = try await on.done(.start(computer: main))
+            let cp1 = try #require(try await on.done(.createCheckpoint(computer: main, name: "one")).checkpoint)
+            #expect(try on.engines[""]?.command(#"record \#(main) fact file_change {"path":"/work/a.txt","op":"write"}"#) == "ok")
+            #expect(try on.engines[""]?.command(#"record \#(main) fact gap {"reason":"dropped"}"#) == "ok")
+            let cp2 = try #require(try await on.done(.createCheckpoint(computer: main, name: "two")).checkpoint)
+            #expect(try on.engines[""]?.command(#"record \#(main) fact file_change {"path":"/work/b.txt","op":"write"}"#) == "ok")
+
+            let window = WindowState(host: .local)
+            window.reconcile(with: bridge.projection)
+            #expect(window.openReceipt(for: main, from: cp1, to: cp2, in: bridge.projection))
+            try window.syncView(to: bridge, pollsFleet: true)
+
+            try await waitUntil("sinceCheckpoint and grainGaps reflect recorded lines") {
+                (try? bridge.sinceCheckpoint(computer: main).fileChangeLines.count) == 1
+                    && (try? bridge.grainGaps(computer: main).gapTimes.count) == 1
+            }
+            let since = try bridge.sinceCheckpoint(computer: main)
+            #expect(since.checkpoint == cp2 && since.fileChangeLines.first?.fields["path"]?.stringValue == "/work/b.txt")
+            #expect(try bridge.grainGaps(computer: main).gapTimes.count == 1)
+
+            let receiptPage = try bridge.recordRows(PresenterRecordWindow(computer: main, scope: .init(from: cp1, to: cp2), count: 50))
+            #expect(receiptPage.receiptStatus == .cut && receiptPage.segments.count == 1 && receiptPage.segments[0].name == "main")
+
+            try await waitUntil("history carries computer_names and record_of") {
+                let h = try? bridge.historyRows(count: 20)
+                return h?.computerNames[main] == "main" && h?.rows.contains { $0.recordOf == main && $0.lineSeq != nil } == true
+            }
+
+            try bridge.verifyRecord(computer: main)
+            try bridge.verifyEngineRecord()
+            #expect(bridge.engineIntegrityFailure() == nil && bridge.damagedAncestor(of: main) == nil)
         }
     }
 }
