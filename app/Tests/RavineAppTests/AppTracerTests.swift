@@ -569,18 +569,22 @@ func scratchFolder() throws -> URL {
             sink: lines.sink)
 
         let engineFolder = try E2EFolder()
+        defer { try? engineFolder.remove() }
         let engine = try EngineProcess(.mock, dataDirectory: engineFolder.data)
+        defer { engine.terminate() }
         let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: engineFolder.data))])
         var failure: (any Error)?
         do {
             #expect(bridge.handle is PresenterHandle, "secret-never-written-down trace check runs through real PresenterHandle")
             try await waitUntil("real engine bridge is live") {
-                bridge.connectionState == .live && bridge.projection != nil
+                bridge.sync()
+                return bridge.connectionState == .live && bridge.projection != nil
             }
             guard case .started(let setupId) = try bridge.act(.setUpComputer(name: "dev-box", networkMode: .open)) else {
                 throw E2EFailure("setUpComputer not started")
             }
             try await waitUntil("dev-box set up") {
+                bridge.sync()
                 if case .ended? = bridge.actions[setupId] { return bridge.projection?.computers.first?.state == .stopped }
                 return false
             }
@@ -602,6 +606,7 @@ func scratchFolder() throws -> URL {
             }
             #expect(value.isWiped)
             try await waitUntil("secret added in real engine") {
+                bridge.sync()
                 if case .ended? = bridge.actions[addId] {
                     return bridge.projection?.secrets.contains { $0.name == "github" } == true
                 }
@@ -623,7 +628,7 @@ func scratchFolder() throws -> URL {
             #expect(snapshot?.contains(#""overviewMode":"history""#) == true)
             #expect(snapshot?.contains(#""secrets":"1""#) == true)
 
-            // Nowhere the tracer writes holds the value.
+            // Nowhere the tracer or engine writes holds the value in any encoding (UTF-8, hex, UTF-16LE, base64, base64url).
             let file = try String(contentsOfFile: path, encoding: .utf8)
             #expect(!file.isEmpty)
             for text in [file, lines.all.joined(), tracer.ringBuffer.prettyPrint(), tracer.dumpSnapshot(reason: "after")] {
@@ -633,13 +638,18 @@ func scratchFolder() throws -> URL {
             for e in tracer.capturedEvents {
                 #expect(!e.fields.values.contains { $0.contains("PLANTED") })
             }
+            let scan = try engineFolder.scan(
+                for: planted,
+                extra: [("engine output", engine.output), ("trace.jsonl", Data(file.utf8))])
+            #expect(scan.filesRead.contains { $0.hasPrefix("d/") }, "scan read no engine data files")
+            #expect(scan.found.isEmpty, "planted secret leaked in \(scan.found)")
+            let control = try engineFolder.scan(for: "github")
+            #expect(control.found.contains { $0.hasPrefix("d/") }, "positive control did not find secret name in engine data")
             #expect(tracer.failedChecks == 0)
         } catch {
             failure = error
         }
         try? await bridge.close()
-        engine.terminate()
-        try engineFolder.remove()
         if let failure { throw failure }
     }
 

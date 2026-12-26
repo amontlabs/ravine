@@ -26,45 +26,57 @@ import Testing
             _ = try await s.done(.allowHost(computer: c, host: host))
             try bridge.show(PresenterView(computer: c, lens: .network, docks: [.hosts(computer: c)], pollsFleet: true))
             try await waitUntil("host list read from engine") {
-                (try? bridge.network(computer: c).value?.allowed) == [host]
+                bridge.sync()
+                return (try? bridge.network(computer: c).value?.allowed) == [host]
             }
 
             // Stop the engine, move its data aside so the presenter stays disconnected while the
             // same history revokes `host` and advances past it, then bring the engine back.
             let historyBefore = try #require(bridge.projection?.history)
+            let seqBefore = try #require(bridge.projection?.seq)
             s.stopEngine()
-            try await waitUntil("bridge notices engine disconnected") { !bridge.connectionState.isLive }
+            try await waitUntil("bridge notices engine disconnected") {
+                bridge.sync()
+                return !bridge.connectionState.isLive
+            }
 
             try FileManager.default.moveItem(atPath: s.folder.data, toPath: s.folder.staging)
-            let stagingEngine = try EngineProcess(.mock, dataDirectory: s.folder.staging)
-            let stagingBridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: s.folder.staging))])
-            var stagingError: (any Error)?
-            do {
-                try await waitUntil("staging bridge live") {
-                    stagingBridge.connectionState == .live && stagingBridge.projection != nil
-                }
-                #expect(stagingBridge.projection?.history == historyBefore)
-                let revoke = try stagingBridge.act(.revokeHost(computer: c, host: host))
-                guard case .started(let revokeId) = revoke else { throw E2EFailure("revoke not started: \(revoke)") }
-                try await waitUntil("revoke ended in staging") {
-                    if case .ended? = stagingBridge.actions[revokeId] { return true }
-                    return false
-                }
-                for n in 0..<3 {
-                    let add = try stagingBridge.act(.addSecret(
-                        name: "burst-\(n)", allowedHosts: [], value: SecretBytes(copying: Array("burst-\(n)-val".utf8))))
-                    guard case .started(let addId) = add else { throw E2EFailure("burst secret not started") }
-                    try await waitUntil("burst secret \(n) ended") {
-                        if case .ended? = stagingBridge.actions[addId] { return true }
-                        return false
+            try await { @MainActor in
+                let stagingEngine = try EngineProcess(.mock, dataDirectory: s.folder.staging)
+                defer { stagingEngine.terminate() }
+                let stagingBridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: s.folder.staging))])
+                var stagingError: (any Error)?
+                do {
+                    @MainActor func doneStaging(_ action: UserAction) async throws {
+                        let asked = try stagingBridge.act(action)
+                        guard case .started(let id) = asked else {
+                            throw E2EFailure("staging \(action.kind) not started: \(asked)")
+                        }
+                        try await waitUntil("staging \(action.kind) ended") {
+                            stagingBridge.sync()
+                            if case .ended? = stagingBridge.actions[id] { return true }
+                            return false
+                        }
+                        guard case .ended(let ended)? = stagingBridge.actions[id], case .done = ended.end else {
+                            throw E2EFailure("staging \(action.kind) did not succeed: \(String(describing: stagingBridge.actions[id]))")
+                        }
                     }
+
+                    try await waitUntil("staging bridge live") {
+                        stagingBridge.sync()
+                        return stagingBridge.connectionState == .live && stagingBridge.projection != nil
+                    }
+                    #expect(stagingBridge.projection?.history == historyBefore)
+                    try await doneStaging(.revokeHost(computer: c, host: host))
+                    for n in 0..<3 {
+                        try await doneStaging(.createCheckpoint(computer: c, name: "burst-\(n)"))
+                    }
+                } catch {
+                    stagingError = error
                 }
-            } catch {
-                stagingError = error
-            }
-            try? await stagingBridge.close()
-            stagingEngine.terminate()
-            if let stagingError { throw stagingError }
+                try? await stagingBridge.close()
+                if let stagingError { throw stagingError }
+            }()
 
             try FileManager.default.moveItem(atPath: s.folder.staging, toPath: s.folder.data)
             try s.startEngine()
@@ -72,11 +84,14 @@ import Testing
 
             // The presenter reconnects to the same history, resyncs whole state, and refreshes kept host lists.
             try await waitUntil("bridge resyncs state and refreshes allowed hosts") {
-                bridge.connectionState == .live
+                bridge.sync()
+                return bridge.connectionState == .live
                     && bridge.projection?.history == historyBefore
+                    && (bridge.projection?.seq ?? 0) > seqBefore
                     && bridge.projection?.computer(c)?.hosts == []
                     && (try? bridge.network(computer: c).value?.allowed) == []
             }
+            #expect(try #require(bridge.projection?.seq) > seqBefore)
             #expect(bridge.projection?.computer(c)?.hosts == [])
             #expect(
                 try bridge.network(computer: c).value?.allowed == [],
@@ -92,43 +107,70 @@ import Testing
         try await RealEngineSession.run { s in
             let bridge = s.bridge
             #expect(bridge.handle is PresenterHandle)
-            let c1 = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            let c1 = try #require(try await s.done(.setUpComputer(name: "h1-web", networkMode: .limited)).computer)
             let cp1 = try #require(try await s.done(.createCheckpoint(computer: c1, name: "h1-cp")).checkpoint)
             let shownIn = try #require(bridge.projection?.history)
 
-            // Rebuild the engine into a fresh history reusing computer id 1 and checkpoint id 1.
+            // Open the Save panel on `SpineView` BEFORE the rebuild while still showing history 1,
+            // leaving its completion suspended across the rebuild.
+            let window = WindowState(host: .local, defaults: nil)
+            window.reconcile(with: bridge.projection)
+            let spine = SpineView(bridge, window, ShellState(), c1)
+            var pendingSave: ((URL?) -> Void)?
+            var chosen: [String] = []
+            spine.chooseFile = { name, _, _, then in
+                chosen.append(name)
+                pendingSave = then
+            }
+            var copied: [String] = []
+            spine.copyText = { copied.append($0) }
+
+            spine.saveExport(.markdown, ReceiptSpan(endingAt: cp1), shownIn)
+            let suspendedSave = try #require(pendingSave, "Save panel did not open while in shownIn")
+            #expect(chosen == ["receipt-\(cp1).md"])
+
+            // Rebuild the engine into a fresh history reusing computer id 1 and checkpoint id 1
+            // while the Save panel from history 1 is still open.
             s.stopEngine()
-            try await waitUntil("bridge loses first history") { !bridge.connectionState.isLive }
+            try await waitUntil("bridge loses first history") {
+                bridge.sync()
+                return !bridge.connectionState.isLive
+            }
             try s.folder.wipeData()
             try s.startEngine()
             try bridge.reconnect()
             try await waitUntil("bridge converges to rebuilt history") {
-                bridge.connectionState == .live
+                bridge.sync()
+                return bridge.connectionState == .live
                     && bridge.projection != nil
                     && bridge.projection?.history != shownIn
             }
             let now = try #require(bridge.projection?.history)
             #expect(now != shownIn)
-            let c2 = try #require(try await s.done(.setUpComputer(name: "web", networkMode: .limited)).computer)
+            let c2 = try #require(try await s.done(.setUpComputer(name: "h2-web", networkMode: .limited)).computer)
             let cp2 = try #require(try await s.done(.createCheckpoint(computer: c2, name: "h2-cp")).checkpoint)
             #expect(c2 == c1 && cp2 == cp1)
-
-            let window = WindowState(host: .local, defaults: nil)
             window.reconcile(with: bridge.projection)
-            let spine = SpineView(bridge, window, ShellState(), c2)
-            var chosen: [String] = []
+
+            // Completing the open H1 Save panel after the rebuild must dismiss without writing or starting a job.
+            let staleDest = s.folder.exports + "/stale-h1.md"
+            suspendedSave(URL(fileURLWithPath: staleDest))
+            for _ in 0..<20 { await Task.yield() }
+            bridge.sync()
+            #expect(!FileManager.default.fileExists(atPath: staleDest))
+            #expect(bridge.activity.jobs.isEmpty)
+
+            // Post-rebuild stale-history copy and file export also do nothing and start no export job.
+            chosen.removeAll()
             spine.chooseFile = { name, _, _, then in
                 chosen.append(name)
-                then(URL(fileURLWithPath: "/tmp/wave2f-\(name)"))
+                then(URL(fileURLWithPath: s.folder.exports + "/unexpected-\(name)"))
             }
-            var copied: [String] = []
-            spine.copyText = { copied.append($0) }
-
-            // Stale-history copy and file export do nothing and start no export job.
             spine.copyReceipt(ReceiptSpan(endingAt: cp1), shownIn)
             spine.saveExport(.markdown, ReceiptSpan(endingAt: cp1), shownIn)
             spine.saveExport(.markdown, ReceiptSpan(from: cp1, to: cp1 + 1), shownIn)
             for _ in 0..<10 { await Task.yield() }
+            bridge.sync()
             #expect(chosen.isEmpty && copied.isEmpty && bridge.activity.jobs.isEmpty)
 
             // Real PresenterHandle also rejects an export_receipt job pinned to the old history.
@@ -143,13 +185,27 @@ import Testing
                     ]))
             }
 
-            // Current-history export succeeds through real PresenterBridge + real engine.
+            // Positive contrast: `SpineView.saveExport` in the current history writes H2's real receipt to disk.
+            let liveDest = s.folder.exports + "/live-h2.md"
+            spine.chooseFile = { name, _, _, then in
+                chosen.append(name)
+                then(URL(fileURLWithPath: liveDest))
+            }
+            spine.saveExport(.markdown, ReceiptSpan(endingAt: cp2), now)
+            try await waitUntil("SpineView writes current-history receipt export to disk") {
+                bridge.sync()
+                return FileManager.default.fileExists(atPath: liveDest)
+            }
+            let writtenMarkdown = try String(contentsOfFile: liveDest, encoding: .utf8)
+            #expect(chosen == ["receipt-\(cp2).md"])
+            #expect(writtenMarkdown.contains("h2-web") && !writtenMarkdown.contains("h1-web"))
+
+            // Current-history inline export through real PresenterBridge + real engine carries H2 alone.
             let exported = try await bridge.exportReceipt(.receipt(cp2), format: .markdown, includeRecord: false, includeDiffs: false)
             guard case .inlineText(let markdown) = exported else {
-                Issue.record("expected inline markdown receipt, got \(exported)")
-                return
+                throw E2EFailure("expected inline markdown receipt, got \(exported)")
             }
-            #expect(markdown.contains("h2-cp") || markdown.contains("# "))
+            #expect(markdown.contains("h2-web") && !markdown.contains("h1-web"))
         }
     }
 
@@ -314,6 +370,7 @@ import Testing
 
             try bridge.show(PresenterView(computer: c, pollsFleet: true))
             try await waitUntil("presenter reads all counted record lines from real engine") {
+                bridge.sync()
                 guard let page = try? bridge.recordRows(PresenterRecordWindow(computer: c, count: 100)), page.isRead else {
                     return false
                 }
@@ -404,17 +461,24 @@ import Testing
             // (`record.opinions` over the engine socket -> `opinion_log.zig` -> `presenter_read.zig`).
             try bridge.show(PresenterView(computer: c, selected: mismatchLine.seq, pollsFleet: true))
             try await waitUntil("real PresenterHandle fetches and joins opinions from engine") {
-                (try? bridge.recordLine(computer: c, seq: factLine.seq).opinion) != nil
+                bridge.sync()
+                return (try? bridge.recordLine(computer: c, seq: factLine.seq).opinion) != nil
                     && (try? bridge.recordLine(computer: c, seq: matchedLine.seq).opinion) != nil
                     && (try? bridge.recordLine(computer: c, seq: mismatchLine.seq).opinion) != nil
                     && (try? bridge.recordLine(computer: c, seq: unverifiedLine.seq).opinion) != nil
             }
 
-            // `opinion-stored-apart`: record rows and on-disk hash-chained segments are untouched.
+            // `opinion-stored-apart`: record rows and on-disk hash-chained segments are untouched,
+            // and an async `record.verify` runs to completion with zero integrity failures.
             let rowsAfter = try bridge.recordRows(PresenterRecordWindow(computer: c, count: 100)).rows
             #expect(rowsAfter == rowsBefore)
             #expect(try snapshotRecordFiles() == diskRecordBefore)
+            let rvBefore = bridge.recordVersion
             try bridge.verifyRecord(computer: c)
+            try await waitUntil("real PresenterHandle completes async record.verify") {
+                bridge.sync()
+                return bridge.recordVersion > rvBefore
+            }
             #expect(bridge.verifyFailure(of: c) == nil)
 
             // Inspect each line through the real C-ABI `record_inspector` path.
@@ -530,27 +594,34 @@ import Testing
     let bridge: PresenterBridge
     private(set) var engine: EngineProcess?
 
-    private init() throws {
-        folder = try E2EFolder()
-        engine = try EngineProcess(.mock, dataDirectory: folder.data)
-        bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+    private init(folder: E2EFolder) throws {
+        self.folder = folder
+        let started = try EngineProcess(.mock, dataDirectory: folder.data)
+        do {
+            bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: folder.data))])
+        } catch {
+            started.terminate()
+            throw error
+        }
+        engine = started
     }
 
-    static func run(_ body: (RealEngineSession) async throws -> Void) async throws {
-        let session = try RealEngineSession()
+    static func run(_ body: @MainActor (RealEngineSession) async throws -> Void) async throws {
+        let folder = try E2EFolder()
+        defer { try? folder.remove() }
+        let session = try RealEngineSession(folder: folder)
+        defer { session.stopEngine() }
         var failure: (any Error)?
         do {
             try await waitUntil("real engine session is live") {
-                session.bridge.connectionState == .live && session.bridge.projection != nil
+                session.bridge.sync()
+                return session.bridge.connectionState == .live && session.bridge.projection != nil
             }
             try await body(session)
         } catch {
             failure = error
         }
         try? await session.bridge.close()
-        session.engine?.terminate()
-        session.engine = nil
-        try session.folder.remove()
         if let failure { throw failure }
     }
 
@@ -572,6 +643,7 @@ import Testing
         let asked = try bridge.act(action, history: history)
         guard case .started(let id) = asked else { throw E2EFailure("\(action.kind) was not started: \(asked)") }
         try await waitUntil("\(action.kind) ended") {
+            bridge.sync()
             if case .ended? = bridge.actions[id] { return true }
             return false
         }
