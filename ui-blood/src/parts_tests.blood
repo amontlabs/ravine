@@ -8,7 +8,7 @@ priv enum Msg {
     CopyAddress
     Chamber { did: ravine.parts.Pointing<u64> }
     Trim { caliper: ravine.parts.Caliper }
-    Overview { did: ravine.parts.Pointing<ravine.parts.Place> }
+    Overview { did: ravine.parts.OverviewAction }
 }
 
 priv struct Page {
@@ -26,6 +26,8 @@ priv struct Page {
     opened_line: Option<u64> = Option.None
     place: Option<ravine.parts.Place> = Option.None
     picked: Option<ravine.parts.Place> = Option.None
+    sweep: Option<ravine.parts.LaneSpan> = Option.None
+    opened_receipt: Option<ravine.parts.LaneSpan> = Option.None
     is_controlled: bool = false
     tip: str = "Copy the address"
     copies: u64 = 0
@@ -37,10 +39,10 @@ priv const WIDTH: f32 = 800.0
 
 /// The bench is 791 points between its margins, so these stand at 85, 243, 402 and 718.
 priv const CHECKPOINTS: [ravine.parts.Checkpoint; 4] = [
-    ravine.parts.Checkpoint { number: 2, at: 0.1, is_inherited: true },
-    ravine.parts.Checkpoint { number: 5, at: 0.3 },
-    ravine.parts.Checkpoint { number: 6, at: 0.5 },
-    ravine.parts.Checkpoint { number: 9, at: 0.9 },
+    ravine.parts.Checkpoint { number: 2, at: 0.1, is_inherited: true, parent: .None },
+    ravine.parts.Checkpoint { number: 5, at: 0.3, parent: .Some(2) },
+    ravine.parts.Checkpoint { number: 6, at: 0.5, parent: .Some(5) },
+    ravine.parts.Checkpoint { number: 9, at: 0.9, parent: .Some(6) },
 ]
 
 priv const PARTICLES: [ravine.parts.Particle; 8] = [
@@ -115,7 +117,7 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
         ravine.parts.grain_bench(mut v, "bench", "Record of atlas", WIDTH, page.columns, page.checkpoints, page.receipt, page.damage, look) { caliper =>
             .Trim { caliper }
         }
-        ravine.parts.overview_ridge(mut v, "overview", "Computers", WIDTH, page.lanes, page.place, page.picked, look) { did =>
+        ravine.parts.overview_ridge(mut v, "overview", "Computers", WIDTH, page.lanes, page.place, page.picked, page.sweep, look) { did =>
             .Overview { did }
         }
         v.stack("tip", ui.Box {}) { mut v => ravine.parts.tooltip(mut v, "text", page.tip, look) }
@@ -142,6 +144,8 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             .Hover { at } => { page.place = .Some(at) }
             .Leave => { page.place = .None }
             .Open { at } => { page.picked = .Some(at) }
+            .Sweep(span) => { page.sweep = span }
+            .OpenReceipt(span) => { page.sweep = .None; page.opened_receipt = .Some(span) }
         }
     }
     cmds
@@ -766,7 +770,10 @@ test "a fork from its own lane or from one that is not there is not drawn" {
 test "the first drag past an edge of the bench reaches its last checkpoint" {
     for (places, from, to) in [([0.9f32, 1.0f32], 797.0f32, -90.0f32), ([0.0, 0.1], 6.0, 890.0)] {
         let page = Page.new(.Dark, false)
-        page.checkpoints = [ravine.parts.Checkpoint { number: i + 1, at: places[i] } for i in 0..2u64]
+        page.checkpoints = [
+            ravine.parts.Checkpoint { number: 1, at: places[0], parent: .None },
+            ravine.parts.Checkpoint { number: 2, at: places[1], parent: .Some(1) },
+        ]
         let w = open(page)
         play(mut w, mut page, drag(w, from, to))
         let bench = rect(w, ui.key("page").child("bench"))
@@ -881,7 +888,11 @@ test "a lone checkpoint is swept and stepped to from the beginning, unless it is
 }
 
 test "among several checkpoints only the first one's receipt starts at the beginning, by drag and by key" {
-    let checkpoints = [ravine.parts.Checkpoint { number: 1, at: 0.3 }, ravine.parts.Checkpoint { number: 2, at: 0.6 }, ravine.parts.Checkpoint { number: 3, at: 0.9 }]
+    let checkpoints = [
+        ravine.parts.Checkpoint { number: 1, at: 0.3, parent: .None },
+        ravine.parts.Checkpoint { number: 2, at: 0.6, parent: .Some(1) },
+        ravine.parts.Checkpoint { number: 3, at: 0.9, parent: .Some(2) },
+    ]
     // The checkpoints stand at 243, 481 and 718.
     for (from, to, expected) in [(20.0f32, 250.0f32, ravine.parts.Span { from: 0, to: 1 }), (20.0, 470.0, ravine.parts.Span { from: 1, to: 2 }), (20.0, 720.0, ravine.parts.Span { from: 1, to: 3 })] {
         let page = benched(checkpoints, .None)
@@ -1285,4 +1296,91 @@ test "a computer is one aperture and one word wherever it is drawn, and a host t
     assert ravine.parts.state_word(ravine.presenter.FleetComputer { state: .Paused, pause_cause: .Some(.DiskFull), ..computer.clone() }) == ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
     assert ravine.parts.grouped(1_234_567) == "1,234,567" && ravine.parts.grouped(1_000) == "1,000" && ravine.parts.grouped(999) == "999"
     assert ravine.parts.clock(1_798_106_400_000_000_000 + 3_723_000_000_000, 0) == "11:02:03"
+}
+
+test "overview ridge draws checkpoints and amber gap ticks, clicks open receipts, and drag sweeps causally" {
+    let page = Page.new(.Dark, false)
+    page.lanes[0].checkpoints = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, parent: .None },
+        ravine.parts.Checkpoint { number: 2, at: 0.4, parent: .Some(1) },
+        ravine.parts.Checkpoint { number: 3, at: 0.6, parent: .Some(2) },
+        ravine.parts.Checkpoint { number: 4, at: 0.8, parent: .Some(1) },
+    ]
+    page.lanes[0].gap_ats = [0.5]
+    let w = open(page)
+    let ov = ui.key("page").child("overview")
+    let p = page.look.palette
+    // Checkpoints (4 own 2x10 ticks) and amber gap dashes are painted.
+    assert [m for m in marks(w, ov) if m.fill == p.ink && m.at.w == 2.0 && m.at.h == 10.0].len() == 4
+    assert [m for m in marks(w, ov) if m.fill == p.amber && m.at.w == 1.0 && m.at.h == 2.0].len() >= 1
+    assert findings(w) == ""
+
+    // Clicking checkpoint #4 opens causal receipt #1 -> #4 (NOT #3 -> #4!).
+    let r = rect(w, ov)
+    let lane0_y = r.y + 20.0
+    let cp4_x = r.x + 0.8 * WIDTH
+    play(mut w, mut page, [.Move { x: cp4_x, y: lane0_y }, .Down { x: cp4_x, y: lane0_y }, .Up { x: cp4_x, y: lane0_y }])
+    assert page.opened_receipt == .Some(ravine.parts.LaneSpan { lane: 0, from: 1, to: 4 })
+
+    // Clicking away from any checkpoint opens the lane normally.
+    page.opened_receipt = .None
+    page.picked = .None
+    let away_x = r.x + 0.05 * WIDTH
+    play(mut w, mut page, [.Move { x: away_x, y: lane0_y }, .Down { x: away_x, y: lane0_y }, .Up { x: away_x, y: lane0_y }])
+    assert page.opened_receipt is .None && page.picked is .Some(picked) && picked.lane == 0
+
+    // Drag-sweeping from abandoned branch #3 (0.6) to #4 (0.8) previews and opens causal span #1 -> #4!
+    let cp3_x = r.x + 0.6 * WIDTH
+    play(mut w, mut page, [.Move { x: cp3_x, y: lane0_y }, .Down { x: cp3_x, y: lane0_y }, .Move { x: (cp3_x + cp4_x) / 2.0, y: lane0_y }, .Move { x: cp4_x, y: lane0_y }])
+    assert page.sweep == .Some(ravine.parts.LaneSpan { lane: 0, from: 1, to: 4 })
+    // Live sweep renders Clay wash band + 2 Clay ticks.
+    assert [m for m in marks(w, ov) if m.fill == p.clay_wash_on_e2].len() == 1
+    assert [m for m in marks(w, ov) if m.fill == p.clay && m.at.w == 2.0].len() == 2
+    // Warm frames remain 0-alloc while checkpoints, amber gap ticks, and Clay sweep band are drawn.
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { show(mut w, page) }
+    warm_frames(mut w, page, mut shell)
+    assert shell.presented == 8
+    play(mut w, mut page, [.Up { x: cp4_x, y: lane0_y }])
+    assert page.sweep is .None && page.opened_receipt == .Some(ravine.parts.LaneSpan { lane: 0, from: 1, to: 4 })
+}
+
+test "grain bench snap and step never cross abandoned restore branches" {
+    // Restore history: #1 -> #2 -> #3(before_restore), restored to #1, then #4(parent: 1).
+    let restored = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, parent: .None },
+        ravine.parts.Checkpoint { number: 2, at: 0.4, parent: .Some(1) },
+        ravine.parts.Checkpoint { number: 3, at: 0.6, parent: .Some(2) },
+        ravine.parts.Checkpoint { number: 4, at: 0.8, parent: .Some(1) },
+    ]
+    assert ravine.parts.is_ancestor(restored, 1, 4) && !ravine.parts.is_ancestor(restored, 3, 4) && !ravine.parts.is_ancestor(restored, 2, 4)
+    // Cycle-safe guard: malformed cycle never loops infinitely.
+    let cycle = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, parent: .Some(2) },
+        ravine.parts.Checkpoint { number: 2, at: 0.6, parent: .Some(1) },
+    ]
+    assert !ravine.parts.is_ancestor(cycle, 3, 2)
+
+    // Drag from #3 (at 0.6 -> ~480) to #4 (at 0.8 -> ~639): snaps `from` to causal ancestor #1, NEVER #3!
+    let page = benched(restored, .None)
+    let w = open(page)
+    play(mut w, mut page, drag(w, 480.0, 639.0))
+    assert page.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 4 })
+
+    // Initial keyboard press on empty bench selects causal latest #1 -> #4 (NOT #3 -> #4!).
+    let keyed = benched(restored, .None)
+    let kw = open(keyed)
+    let action = id("bench", "action")
+    play(mut kw, mut keyed, [.Focus { id: action }, .Key { key: .Left }])
+    assert keyed.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 4 })
+
+    // Stepping Down/Up from #1 -> #4 never jumps onto abandoned #2 or #3!
+    play(mut kw, mut keyed, [.Key { key: .Down }, .Key { key: .Up }])
+    assert keyed.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 4 })
+
+    // Stepping Right from #2 -> #3 onto #4 snaps `from` to #4's causal parent #1!
+    let branch = benched(restored, .Some(ravine.parts.Span { from: 2, to: 3 }))
+    let bw = open(branch)
+    play(mut bw, mut branch, [.Focus { id: action }, .Key { key: .Right }])
+    assert branch.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 4 })
 }

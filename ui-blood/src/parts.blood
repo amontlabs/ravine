@@ -818,9 +818,21 @@ priv const COLUMN_REFUSAL: u8 = 1
 priv const COLUMN_GAP: u8 = 8
 
 /// `is_inherited` is true for a checkpoint of a computer this one was forked from. A receipt can begin
-/// there and cannot end there.
+/// there and cannot end there. `parent` is the checkpoint before it on the causal chain.
 @derive(Copy, Eq)
-pub struct Checkpoint { pub number: u64, pub at: f32, pub is_inherited: bool = false }
+pub struct Checkpoint { pub number: u64, pub at: f32, pub is_inherited: bool = false, pub parent: Option<u64> = .None }
+
+/// Whether `from` is a strict ancestor of `to` along `.parent` links (with cycle guard).
+pub fn is_ancestor(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
+    let cur = to
+    for _ in 0..checkpoints.len() {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else { return false }
+        let .Some(p) = checkpoints[ix].parent else { return false }
+        if p == from { return true }
+        cur = p
+    }
+    false
+}
 
 /// The checkpoints a receipt runs between, `#from → #to`. One that ends at the first checkpoint runs from the
 /// beginning of the record: its `from` is 0, which numbers none.
@@ -875,23 +887,59 @@ priv fn Span.first(checkpoints: [Checkpoint]) -> Option<Span> {
     .Some(Span { from: 0, to: checkpoints[0].number })
 }
 
+/// The latest non-inherited checkpoint's causal receipt, for an initial arrow-key press on the bench.
+priv fn Span.latest(checkpoints: [Checkpoint]) -> Option<Span> {
+    let i = checkpoints.len()
+    while i > 0 {
+        i -= 1
+        if checkpoints[i].is_inherited { continue }
+        let to = checkpoints[i]
+        return .Some(Span { from: to.parent ?? 0, to: to.number })
+    }
+    .None
+}
+
+priv fn snap_x(at: f32, start_x: f32, end_x: f32) -> f32 {
+    std.f32.round(start_x + at * (end_x - start_x))
+}
+
+/// The causal receipt between checkpoints nearest to `a` and `b` across `[start_x, end_x]`: picks the closest
+/// non-inherited `to` to the right edge, then picks `from` strictly among causal ancestors of `to` closest to
+/// the left edge (never crossing an abandoned restore branch).
+priv fn Span.snap_in(a: f32, b: f32, checkpoints: [Checkpoint], start_x: f32, end_x: f32) -> Option<Span> {
+    let left = std.num.clamp<f32>(std.num.min<f32>(a, b), start_x, end_x)
+    let right = std.num.clamp<f32>(std.num.max<f32>(a, b), start_x, end_x)
+    let to: Option<Checkpoint> = .None
+    let to_away = std.f32.INFINITY
+    for c in checkpoints {
+        if c.is_inherited { continue }
+        let d = (snap_x(c.at, start_x, end_x) - right).abs()
+        if d < to_away { to = .Some(c); to_away = d }
+    }
+    let end = to?
+    let end_pos = snap_x(end.at, start_x, end_x)
+    if left >= end_pos { return .None }
+    let from: Option<Checkpoint> = .None
+    let from_away = std.f32.INFINITY
+    for c in checkpoints {
+        if !is_ancestor(checkpoints, c.number, end.number) { continue }
+        let d = (snap_x(c.at, start_x, end_x) - left).abs()
+        if d < from_away { from = .Some(c); from_away = d }
+    }
+    if from is .Some(start) {
+        if start.at < end.at { return .Some(Span { from: start.number, to: end.number }) }
+        return .None
+    }
+    match end.parent {
+        .None => .Some(Span { from: 0, to: end.number })
+        .Some(p) => if checkpoint_index(checkpoints, p) is .None { .Some(Span { from: p, to: end.number }) } else { .None }
+    }
+}
+
 /// The receipt between the checkpoints nearest to `a` and `b`, whichever is on the left: up to the first one,
 /// from the beginning. A place past an edge of the bench counts as that edge.
 priv fn Span.snap(a: f32, b: f32, checkpoints: [Checkpoint], width: f32) -> Option<Span> {
-    let from: Option<Checkpoint> = .None
-    let to: Option<Checkpoint> = .None
-    let (start_x, end_x) = (bench_x(0.0, width), bench_x(1.0, width))
-    let left = std.num.clamp<f32>(std.num.min<f32>(a, b), start_x, end_x)
-    let right = std.num.clamp<f32>(std.num.max<f32>(a, b), start_x, end_x)
-    let (from_away, to_away) = (std.f32.INFINITY, std.f32.INFINITY)
-    for c in checkpoints {
-        let x = bench_x(c.at, width)
-        if (x - left).abs() < from_away { from = .Some(c); from_away = (x - left).abs() }
-        if !c.is_inherited && (x - right).abs() < to_away { to = .Some(c); to_away = (x - right).abs() }
-    }
-    let (start, end) = (from?, to?)
-    if start.at < end.at { return .Some(Span { from: start.number, to: end.number }) }
-    if checkpoints[0].number == end.number && left < bench_x(end.at, width) { Span.first(checkpoints) } else { .None }
+    Span.snap_in(a, b, checkpoints, bench_x(0.0, width), bench_x(1.0, width))
 }
 
 /// What a drag from `x0` to `x` makes of the receipt `held` when it began: a caliper under the pointer
@@ -914,28 +962,81 @@ priv fn Span.drag(held: Option<Span>, x0: f32, x: f32, checkpoints: [Checkpoint]
     Span.snap(x0, x, checkpoints, width)
 }
 
-/// The receipt after an arrow key: Left and Right move its end to the checkpoint before or after, Down and Up
-/// its beginning. Nothing when there is no such checkpoint. Between the first checkpoint and the second, Left and
-/// Right also take the beginning along: to the start of the record, and back to the first checkpoint.
-priv fn Span.step(span: Span, key: ui.KeyIn, checkpoints: [Checkpoint]) -> Option<Span> {
-    let to = checkpoint_index(checkpoints, span.to)?
-    if span.from == 0 { return if key is .Right { Span.between(checkpoints, to, to + 1) } else { .None } }
-    let from = checkpoint_index(checkpoints, span.from)?
-    match key {
-        .Left if to == 1 => return Span.first(checkpoints)
-        .Left if to > 0 => { to -= 1 }
-        .Right => { to += 1 }
-        .Down if from > 0 => { from -= 1 }
-        .Up => { from += 1 }
-        _ => return .None
+/// The immediate child of `from` on the causal chain toward `to`, strictly before `to`.
+priv fn child_towards(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<u64> {
+    let cur = to
+    for _ in 0..checkpoints.len() {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else { return .None }
+        let .Some(p) = checkpoints[ix].parent else { return .None }
+        if p == from { return if cur != to { .Some(cur) } else { .None } }
+        cur = p
     }
-    Span.between(checkpoints, from, to)
+    .None
 }
 
-/// The receipt from one of `checkpoints` to a later one, when it can end there.
+/// The receipt after an arrow key: Left and Right move its end to the previous or next non-inherited checkpoint
+/// (snapping `from` to the new end's causal parent if `from` is not an ancestor), and Down/Up walk `from` along
+/// the causal ancestor chain of `to` without crossing abandoned restore branches.
+priv fn Span.step(span: Span, key: ui.KeyIn, checkpoints: [Checkpoint]) -> Option<Span> {
+    let to = checkpoint_index(checkpoints, span.to)?
+    if span.from == 0 {
+        if !(key is .Right) { return .None }
+        for i in to + 1..checkpoints.len() {
+            if checkpoints[i].is_inherited { continue }
+            let next = checkpoints[i]
+            let from = if is_ancestor(checkpoints, span.to, next.number) { span.to } else { next.parent ?? 0 }
+            return .Some(Span { from, to: next.number })
+        }
+        return .None
+    }
+    match key {
+        .Left => {
+            let i = to
+            while i > 0 {
+                i -= 1
+                if checkpoints[i].is_inherited { continue }
+                let prev = checkpoints[i]
+                if is_ancestor(checkpoints, span.from, prev.number) {
+                    return .Some(Span { from: span.from, to: prev.number })
+                }
+                if prev.parent is .Some(p) { return .Some(Span { from: p, to: prev.number }) }
+                return .Some(Span { from: 0, to: prev.number })
+            }
+            .None
+        }
+        .Right => {
+            for i in to + 1..checkpoints.len() {
+                if checkpoints[i].is_inherited { continue }
+                let next = checkpoints[i]
+                if is_ancestor(checkpoints, span.from, next.number) {
+                    return .Some(Span { from: span.from, to: next.number })
+                }
+                if next.parent is .Some(p) { return .Some(Span { from: p, to: next.number }) }
+                return .Some(Span { from: 0, to: next.number })
+            }
+            .None
+        }
+        .Down => {
+            let from_ix = checkpoint_index(checkpoints, span.from)?
+            let p = checkpoints[from_ix].parent?
+            let p_ix = checkpoint_index(checkpoints, p)?
+            Span.between(checkpoints, p_ix, to)
+        }
+        .Up => {
+            let child = child_towards(checkpoints, span.from, span.to)?
+            let child_ix = checkpoint_index(checkpoints, child)?
+            Span.between(checkpoints, child_ix, to)
+        }
+        _ => .None
+    }
+}
+
+/// The receipt from one of `checkpoints` to a causal descendant, when it can end there.
 priv fn Span.between(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<Span> {
-    if from >= to || to >= checkpoints.len() || checkpoints[to].is_inherited { return .None }
-    .Some(Span { from: checkpoints[from].number, to: checkpoints[to].number })
+    if from >= checkpoints.len() || to >= checkpoints.len() || checkpoints[to].is_inherited { return .None }
+    let (a, b) = (checkpoints[from].number, checkpoints[to].number)
+    if !is_ancestor(checkpoints, a, b) { return .None }
+    .Some(Span { from: a, to: b })
 }
 
 /// A computer's whole record across the window: `checkpoints` in the order they were taken on a rail, a row of
@@ -983,8 +1084,7 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             if !(pressed is .Left | .Right | .Up | .Down) { return .Pass }
             let next = match shown {
                 .Some(span) => span.step(pressed, checkpoints)
-                .None if checkpoints.len() == 1 => Span.first(checkpoints)
-                .None => Span.between(checkpoints, checkpoints.len().saturating_sub(2), checkpoints.len().saturating_sub(1))
+                .None => Span.latest(checkpoints)
             }
             if next is .Some(span) { .Send(send(.Preview { span })) } else { .Take }
         }
@@ -1064,6 +1164,10 @@ pub struct Lane {
     pub crest: Vec<f32> = []
     pub lifecycle: Lifecycle = .Running
     pub fork: Option<Fork> = Option.None
+    /// Checkpoints on this lane's rail, in chronological order.
+    pub checkpoints: Vec<Checkpoint> = []
+    /// Record gap moments along the shared axis (`0.0..=1.0`), from `Query.GrainGaps`.
+    pub gap_ats: Vec<f32> = []
 }
 
 /// Where a computer left the one it was forked from, which is lane number `parent`. A fork from itself or from a
@@ -1074,6 +1178,20 @@ pub struct Fork { pub parent: u64, pub at: f32 }
 /// A moment on a lane.
 @derive(Copy, Eq)
 pub struct Place { pub lane: u64, pub at: f32 }
+
+/// A receipt span (or Shift+click anchor when `from == to`) on one lane of Overview.
+@derive(Copy, Eq, Show)
+pub struct LaneSpan { pub lane: u64, pub from: u64, pub to: u64 }
+
+/// What the pointer or keyboard did on Overview's lanes.
+@derive(Copy, Eq)
+pub enum OverviewAction {
+    Hover { at: Place }
+    Leave
+    Open { at: Place }
+    Sweep(Option<LaneSpan>)
+    OpenReceipt(LaneSpan)
+}
 
 priv fn Lifecycle.strength(lifecycle: Lifecycle) -> f32 {
     match lifecycle {
@@ -1122,11 +1240,32 @@ priv fn fork_of(lanes: [Lane], i: u64) -> Option<Fork> {
 
 /// How far the Left and Right arrows move along a lane, in points.
 priv const PLACE_STEP: f32 = 8.0
+/// How far from a checkpoint tick on Overview a click still hits that checkpoint.
+priv const CHECKPOINT_REACH: f32 = 8.0
 
-/// Every computer on one axis of time: each lane's activity as a ridge on its rail, and the forks between
-/// lanes. `hover` follows the pointer or the arrow keys, and `selected` holds the moment the person picked. A click or
-/// Return opens a lane. `label` names the whole for VoiceOver.
-pub fn overview_ridge<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, lanes: [Lane], hover: Option<Place>, selected: Option<Place>, look: Look, send: |Pointing<Place>| -> Msg) {
+priv fn hit_checkpoint(checkpoints: [Checkpoint], x: f32, width: f32) -> Option<Checkpoint> {
+    let best: Option<Checkpoint> = .None
+    let dist = CHECKPOINT_REACH
+    for c in checkpoints {
+        let d = (std.f32.round(ui.clamp01(c.at) * width) - x).abs()
+        if d <= dist {
+            best = .Some(c)
+            dist = d
+        }
+    }
+    best
+}
+
+/// Every computer on one axis of time: each lane's activity as a ridge on its rail, checkpoint ticks,
+/// amber record-gap ticks, live Clay sweep preview, and forks between lanes. `hover` follows the pointer
+/// or arrow keys, `selected` holds the moment picked in History, and `sweep` holds a dragged span or
+/// Shift+click anchor. Clicking a checkpoint or sweeping across checkpoints opens that receipt; clicking
+/// elsewhere or pressing Return opens the lane. `label` names the whole for VoiceOver.
+pub fn overview_ridge<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, width: f32, lanes: [Lane],
+    hover: Option<Place>, selected: Option<Place>, sweep: Option<LaneSpan>,
+    look: Look, send: |OverviewAction| -> Msg,
+) {
     let pitch = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
     let height = lanes.len().to_f32() * pitch
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
@@ -1145,6 +1284,51 @@ pub fn overview_ridge<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32
             let rail = ravine.geometry.OVERVIEW_TIMELINE_RAIL_STROKE_WIDTH
             fill(mut v, start, rail_y(i) - rail / 2.0, lanes[i].to * width - start, rail, look.palette.ink2)
         }
+        // Batched amber gap ticks across all lanes.
+        for i in 0..lanes.len() {
+            let top = i.to_f32() * pitch + 2.0
+            let dashes = ((pitch - 4.0) / 4.0).to_u64()
+            for g in lanes[i].gap_ats {
+                let x = std.f32.round(ui.clamp01(g) * width)
+                for d in 0..dashes { fill(mut v, x, top + d.to_f32() * 4.0, 1.0, 2.0, look.palette.amber) }
+            }
+        }
+        // Batched checkpoint ticks across all lanes (own vs inherited).
+        for i in 0..lanes.len() {
+            let ry = rail_y(i)
+            for c in lanes[i].checkpoints {
+                let x = std.f32.round(ui.clamp01(c.at) * width)
+                if c.is_inherited {
+                    fill(mut v, x, ry - 3.0, 1.0, 6.0, look.palette.ink2)
+                } else {
+                    fill(mut v, x - 1.0, ry - 5.0, 2.0, 10.0, look.palette.ink)
+                }
+            }
+        }
+        // Live drag-sweep Clay receipt band or Shift+click anchor tick.
+        if sweep is .Some(span) && span.lane < lanes.len() {
+            let lane_cps = lanes[span.lane].checkpoints
+            if checkpoint_index(lane_cps, span.to) is .Some(to_ix) {
+                let sy = span.lane.to_f32() * pitch
+                let b = std.f32.round(ui.clamp01(lane_cps[to_ix].at) * width)
+                if span.from == span.to {
+                    fill(mut v, b - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                } else {
+                    let a = if span.from == 0 {
+                        std.f32.round(ui.clamp01(lanes[span.lane].from) * width)
+                    } else if checkpoint_index(lane_cps, span.from) is .Some(from_ix) {
+                        std.f32.round(ui.clamp01(lane_cps[from_ix].at) * width)
+                    } else {
+                        std.f32.round(ui.clamp01(lanes[span.lane].from) * width)
+                    }
+                    if a < b {
+                        fill(mut v, a, sy, b - a, pitch - 1.0, look.palette.clay_wash_on_e2)
+                        fill(mut v, a - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                        fill(mut v, b - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                    }
+                }
+            }
+        }
         if lanes.len() > 0 {
             let place = hover ?? selected ?? Place { lane: 0, at: 1.0 }
             let lane = std.num.min(place.lane, lanes.len() - 1)
@@ -1153,8 +1337,26 @@ pub fn overview_ridge<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32
             v.on_input { move e =>
                 let under = Place { lane: std.num.min((ui.nonneg_f32(e.y) / pitch).to_u64(), lanes.len() - 1), at: ui.clamp01(e.x / width) }
                 match e.kind {
-                    .Down { button: .Left, .. } => .Take
-                    .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, width, height).contains(e.x, e.y) { .Send(send(.Open { at: under })) } else { .Take }
+                    .Down { button: .Left, .. } if e.mods.shift => {
+                        let lane_cps = lanes[under.lane].checkpoints
+                        if hit_checkpoint(lane_cps, e.x, width) is .Some(c) && !c.is_inherited {
+                            if sweep is .Some(prev) && prev.lane == under.lane && prev.from == prev.to {
+                                if is_ancestor(lane_cps, prev.from, c.number) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: prev.from, to: c.number })))
+                                }
+                                if is_ancestor(lane_cps, c.number, prev.from) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: c.number, to: prev.from })))
+                                }
+                            }
+                            if selected is .Some(sel) && sel.lane == under.lane {
+                                if hit_checkpoint(lane_cps, sel.at * width, width) is .Some(anchor) && is_ancestor(lane_cps, anchor.number, c.number) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: anchor.number, to: c.number })))
+                                }
+                            }
+                            return .Send(send(.Sweep(.Some(LaneSpan { lane: under.lane, from: c.number, to: c.number }))))
+                        }
+                        .Pass
+                    }
                     .Move => if hover is .Some(last) && last.is_beside(under, width) { .Pass } else { .Send(send(.Hover { at: under })) }
                     .Leave if hover is .Some(_) => .Send(send(.Leave))
                     .Key { key: .Up, .. } => .Send(send(.Hover { at: Place { lane: lane.saturating_sub(1), ..place } }))
@@ -1162,6 +1364,40 @@ pub fn overview_ridge<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32
                     .Key { key: .Left, .. } => .Send(send(.Hover { at: Place { lane, at: ui.clamp01(place.at - PLACE_STEP / width) } }))
                     .Key { key: .Right, .. } => .Send(send(.Hover { at: Place { lane, at: ui.clamp01(place.at + PLACE_STEP / width) } }))
                     _ => .Pass
+                }
+            }
+            v.on_drag { ev =>
+                let start_lane = std.num.min((ui.nonneg_f32(ev.start_y - ev.rect.y) / pitch).to_u64(), lanes.len() - 1)
+                let is_drag = ev.dx.abs() > DRAG_SLOP
+                let dragged: Option<LaneSpan> = if is_drag {
+                    match Span.snap_in(ev.start_x - ev.rect.x, ev.x - ev.rect.x, lanes[start_lane].checkpoints, 0.0, width) {
+                        .Some(span) => .Some(LaneSpan { lane: start_lane, from: span.from, to: span.to })
+                        .None => .None
+                    }
+                } else { .None }
+                match ev.kind {
+                    .Start => .None
+                    .Move => match dragged {
+                        .Some(next) => if sweep == .Some(next) { .None } else { .Some(send(.Sweep(.Some(next)))) }
+                        .None => if sweep is .Some(cur) && cur.from != cur.to { .Some(send(.Sweep(.None))) } else { .None }
+                    }
+                    .End => if is_drag {
+                        if dragged is .Some(span) { .Some(send(.OpenReceipt(span))) }
+                        else if sweep is .Some(_) { .Some(send(.Sweep(.None))) }
+                        else { .None }
+                    } else {
+                        let (lx, ly) = (ev.x - ev.rect.x, ev.y - ev.rect.y)
+                        if !ui.Rect.new(0.0, 0.0, width, height).contains(lx, ly) {
+                            return if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
+                        }
+                        let under = Place { lane: std.num.min((ui.nonneg_f32(ly) / pitch).to_u64(), lanes.len() - 1), at: ui.clamp01(lx / width) }
+                        if hit_checkpoint(lanes[under.lane].checkpoints, lx, width) is .Some(c) && !c.is_inherited {
+                            .Some(send(.OpenReceipt(LaneSpan { lane: under.lane, from: c.parent ?? 0, to: c.number })))
+                        } else {
+                            .Some(send(.Open { at: under }))
+                        }
+                    }
+                    .Cancel => if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
                 }
             }
         }

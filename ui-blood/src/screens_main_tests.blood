@@ -33,6 +33,8 @@ priv struct App {
     window: ravine.workspace.Window
     inspected: Option<ravine.workspace.Inspected> = Option.None
     diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    diff_gaps: Vec<ravine.workspace.DiffGap> = []
+    since: Option<ravine.workspace.Since> = Option.None
     totals: Vec<ravine.workspace.HostTotal> = []
     exchanges: Vec<ravine.workspace.Exchange> = []
     panels: Vec<ravine.workspace.Panel> = []
@@ -130,16 +132,21 @@ priv fn taken(id: u64, minute: i64) -> ravine.presenter.CheckpointRow {
     ravine.presenter.CheckpointRow { id, created_at_ns: T0 + minute * MINUTE, trigger: .Asked }
 }
 
+priv fn taken_of(id: u64, minute: i64, parent: Option<u64>) -> ravine.presenter.CheckpointRow {
+    ravine.presenter.CheckpointRow { id, created_at_ns: T0 + minute * MINUTE, trigger: .Asked, parent }
+}
+
 /// atlas was forked from atlas-base at #5, and has the checkpoints #9 and #12 of its own.
 priv fn bench(base: Option<ravine.workspace.Damage>, own: Option<ravine.workspace.Damage>) -> ravine.workspace.Bench {
     ravine.workspace.Bench.of([
         ravine.workspace.Stretch {
             computer: 7, name: "atlas-base", from_ns: T0, to_ns: T0 + 20 * MINUTE, damage: base
-            checkpoints: [taken(3, 10), taken(5, 20), taken(6, 40)]
+            checkpoints: [taken_of(3, 10, .None), taken_of(5, 20, .Some(3)), taken_of(6, 40, .Some(5))]
         },
         ravine.workspace.Stretch {
             computer: 1, name: "atlas", from_ns: T0 + 20 * MINUTE, to_ns: T0 + 60 * MINUTE, damage: own
-            checkpoints: [taken(9, 35), taken(12, 55)]
+            checkpoints: [taken_of(9, 35, .Some(5)), taken_of(12, 55, .Some(9))]
+            parent_checkpoint: .Some(5)
         },
     ], .None)
 }
@@ -263,7 +270,9 @@ priv fn workspace_data(app: App) -> ravine.workspace.WorkspaceData {
         host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.hosts[0].projection.computers[0]
         actions: app.hosts[0].actions, meta: app.meta, chamber: app.chamber, bench: app.bench, columns: app.columns, window: app.window
         inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }
-        diff: app.diff, hosts: app.totals, exchanges: app.exchanges, panels: app.panels, ssh: app.ssh, screen: app.workspace
+        diff: app.diff, diff_gaps: app.diff_gaps
+        since: if app.since is .Some(since) { .Some(since) } else { .None }
+        hosts: app.totals, exchanges: app.exchanges, panels: app.panels, ssh: app.ssh, screen: app.workspace
     }
 }
 
@@ -303,6 +312,8 @@ priv fn App.take(mut app: App, move msg: Msg) {
             let reads = ravine.workspace.Reads {
                 window: app.window, inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }, ssh: app.ssh
                 host: 0, computer: 1, last
+                diff: if app.diff.value is .Some(d) { .Some(d) } else { .None }
+                hosts: app.totals
             }
             if event is .ExportFile { format, pin, host, computer, from, to } {
                 assert pin == ravine.state.Pin.of(app.state, 0) && host == 0 && computer == 1
@@ -1075,7 +1086,7 @@ test "the filter narrows the hosts of Network, however they are written, and a r
     search(mut w, mut app, " TELEMETRY ")
     assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 0 && draws(w, "≥ 6")
     press(mut w, mut app, "telemetry.example.com")
-    assert app.state.rows[2].selected == .Some(ravine.state.LineSelection.at(ravine.workspace.number_of("telemetry.example.com")))
+    assert app.workspace.selected_host == .Some("telemetry.example.com") && app.state.rows[2].selected is .Some(_)
     search(mut w, mut app, "nowhere")
     assert drawn(w, "No hosts match") == 1 && !draws(w, "No hosts yet")
     app.totals = []
@@ -1106,8 +1117,7 @@ test "the filter narrows the calls of Traffic by model, tool and reply, and leav
 }
 
 test "a receipt with no checkpoint before it says how far it goes" {
-    let app = App.at(.Dark, .Record)
-    app.bench.checkpoints = [c for c in app.bench.checkpoints if c.number == 12]
+    let app = first_taken(.Dark)
     app.told(.Span(.Receipt { from: 0, to: 12 }))
     let w = open(app)
     assert draws(w, "RECEIPT") && draws(w, "Up to #12") && says(w, "Restore #12…")
@@ -1666,7 +1676,9 @@ test "what a menu starts closes the menu" {
     assert asked(app).len() == 1 && asked(app)[0].0 == HISTORY && app.state.popover is .None
     assert asked(app)[0].1 is .ExportReceipt(export) && export.format == .Jsonl && export.target == .Between(ravine.presenter.Between { computer: 1, from: 9, to: 12 })
     // A receipt with no first checkpoint is asked for by its last: none is asked for from checkpoint 0.
-    app.bench.checkpoints = [c for c in app.bench.checkpoints if c.number == 12]
+    app.bench = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T0, to_ns: T0 + 60 * MINUTE, checkpoints: [taken(12, 40)] }
+    ], .None)
     app.told(.Span(.Live))
     app.told(.Span(.Receipt { from: 0, to: 12 }))
     show(mut w, app)
@@ -1822,16 +1834,21 @@ test "a past the engine found damaged above is never drawn whole, and only a lin
     assert rail_marks(w, "write /home/ravine/src/app/server/routes.py")[0].fill == app.look.palette.bad
 }
 
-test "the files, the hosts and the calls read from a record that no longer holds say so, as its lines do" {
-    for lens in [ravine.presenter.Lens.Diff, .Network, .Traffic] {
+test "the hosts and the calls read from a record that no longer holds say so, while snapshot Diff rows stay whole" {
+    for lens in [ravine.presenter.Lens.Network, .Traffic] {
         let app = App.at(.Dark, lens)
-        let label = match lens { .Diff => "src/app/server/routes.py", .Network => "pypi.org", _ => "c1 · 0" }
+        let label = match lens { .Network => "pypi.org", _ => "c1 · 0" }
         let w = open(app)
         assert rail_marks(w, label)[0].fill != app.look.palette.bad && value_of(w, label) == ""
         app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
         show(mut w, app)
         assert rail_marks(w, label)[0].fill == app.look.palette.bad && value_of(w, label) == "record damaged"
     }
+    // Snapshot Diff rows compare disk state, not record lines, so damage never paints carmine on them.
+    let diff = App.at(.Dark, .Diff)
+    diff.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
+    let dw = open(diff)
+    assert rail_marks(dw, "src/app/server/routes.py")[0].fill != diff.look.palette.bad && value_of(dw, "src/app/server/routes.py") == ""
     // A host whose every line came before the break is still whole.
     let early = App.at(.Dark, .Network)
     early.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1204, at_ns: T0 + 55 * MINUTE }))
@@ -2066,5 +2083,195 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
                 assert !tip_text(s).is_empty() && findings(s, of.look) == ""
             }
         }
+    }
+}
+
+test "diff snapshot rows never paint carmine when damage exists elsewhere in the record" {
+    let app = App.at(.Dark, .Diff)
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1190, at_ns: T0 + 50 * MINUTE }))
+    let w = open(app)
+    assert rail_marks(w, "src/app/server/routes.py")[0].fill != app.look.palette.bad
+    assert value_of(w, "src/app/server/routes.py") == ""
+}
+
+test "bench before follows causal parent across a restore instead of chronological order" {
+    let restored = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch {
+            computer: 1, name: "atlas", from_ns: T0, to_ns: T0 + 60 * MINUTE
+            checkpoints: [
+                ravine.presenter.CheckpointRow { id: 1, created_at_ns: T0 + 10 * MINUTE, trigger: .Asked, parent: .None },
+                ravine.presenter.CheckpointRow { id: 2, created_at_ns: T0 + 20 * MINUTE, trigger: .Asked, parent: .Some(1) },
+                ravine.presenter.CheckpointRow { id: 3, created_at_ns: T0 + 30 * MINUTE, trigger: .BeforeRestore, parent: .Some(2) },
+                ravine.presenter.CheckpointRow { id: 4, created_at_ns: T0 + 40 * MINUTE, trigger: .Asked, parent: .Some(1) },
+            ]
+        }
+    ], .None)
+    assert restored.before(4) == .Some(1)
+    assert restored.is_on_way(1, 4) && !restored.is_on_way(3, 4) && !restored.is_on_way(2, 4)
+    // Fork boundary bridging: child root checkpoint with `parent: None` links to `Stretch.parent_checkpoint`.
+    let forked = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch {
+            computer: 7, name: "base", from_ns: T0, to_ns: T0 + 20 * MINUTE
+            checkpoints: [taken_of(10, 20, .None)]
+        },
+        ravine.workspace.Stretch {
+            computer: 1, name: "child", from_ns: T0 + 20 * MINUTE, to_ns: T0 + 60 * MINUTE
+            checkpoints: [taken_of(11, 40, .None)], parent_checkpoint: .Some(10)
+        },
+    ], .None)
+    assert forked.before(11) == .Some(10) && forked.is_on_way(10, 11)
+}
+
+test "overview OpenReceipt transitions cleanly to workspace receipt span" {
+    let app = App.new(.Dark)
+    let msgs = app.overview.apply(app.state, app.fleet, app.hosts, .Point(.OpenReceipt(ravine.parts.LaneSpan { lane: 0, from: 9, to: 12 })))
+    assert msgs.len() == 2 && msgs[0] is .Open(.Workspace { host: 0, computer: 1 }) && msgs[1] is .Span(.Receipt { from: 9, to: 12 })
+    for msg in move msgs { app.told(move msg) }
+    assert app.state.place == .Workspace { host: 0, computer: 1 } && app.state.span == .Receipt { from: 9, to: 12 }
+}
+
+test "diff lens scopes carmine strictly at bad_seq on Since #N rows and inline gaps, filtering other_counts" {
+    // Non-disk count IDs and non-disk sources are excluded by `may_hide_files`.
+    let disk_gap = line(40, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":2,\"source\":{\"outside\":\"disk_tap\"}")
+    let boundary_gap = line(45, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":1,\"source\":{\"outside\":\"boundary\"}")
+    let other_count_gap = line(46, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":4,\"count\":{\"id\":8,\"n\":2}")
+    let post_gap = line(55, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":5,\"count\":{\"id\":9,\"n\":1}")
+    assert ravine.workspace.may_hide_files(disk_gap.raw, [8])
+    assert !ravine.workspace.may_hide_files(boundary_gap.raw, [8])
+    assert !ravine.workspace.may_hide_files(other_count_gap.raw, [8])
+    assert ravine.workspace.may_hide_files(post_gap.raw, [8])
+
+    let filtered = ravine.workspace.diff_gaps_of([disk_gap.clone(), boundary_gap.clone(), other_count_gap.clone(), post_gap.clone()], [8], 0)
+    assert filtered.len() == 2 && filtered[0].seq == .Some(40) && filtered[1].seq == .Some(55)
+
+    // Live "Since #12" with pre-damage (seq 40), break (seq 50), and post-damage (seq 55) lines.
+    let early_file = line(40, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/early.zig\"")
+    let break_file = line(50, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/break.zig\"")
+    let late_file = line(55, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/late.zig\"")
+    let since_wire = ravine.presenter.SinceCheckpoint {
+        checkpoint: .Some(12), file_changes: [early_file, break_file, late_file]
+        file_gaps: [disk_gap, other_count_gap, post_gap]
+        file_gap_count: 2, unreadable_count: 0, is_cut: false, other_counts: [8]
+    }
+    let app = App.at(.Dark, .Diff)
+    app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 50, at_ns: T0 + 50 * MINUTE }))
+    app.since = ravine.workspace.Since.of(since_wire, 0)
+    app.diff_gaps = filtered
+    let w = open(app)
+    let bad = app.look.palette.bad
+    let amber = app.look.palette.amber
+    assert draws(w, "Since #12, from the record") && draws(w, "≥ 3 files") && draws(w, "VERIFY FAILED")
+    // Pre-damage Since file (seq 40) is whole; break (seq 50) and post-damage (seq 55) are carmine!
+    assert rail_marks(w, "write src/early.zig")[0].fill != bad
+    assert rail_marks(w, "write src/break.zig")[0].fill == bad
+    assert rail_marks(w, "write src/late.zig")[0].fill == bad
+    // Pre-damage gap (seq 40 -> "2 lines missing") is amber; post-damage gap (seq 55 -> "5 lines missing") is carmine!
+    assert rail_marks(w, "2 lines missing")[0].fill == amber
+    assert rail_marks(w, "5 lines missing")[0].fill == bad
+    // Excluded non-disk count gap ("4 lines missing") is NOT rendered!
+    assert !draws(w, "4 lines missing")
+    // Snapshot DiffRow stays whole (never carmine).
+    assert rail_marks(w, "src/app/server/routes.py")[0].fill != bad
+
+    // Zero layout/contrast findings across all 4 appearances at 960/1280/1440 widths and 0 warm-frame allocs!
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { show(mut w, app) }
+    warm_frames(mut w, app, mut shell)
+    assert shell.presented == 8
+    for appearance in APPEARANCES {
+        for width in [960.0f32, 1280.0, 1440.0] {
+            let of = App.at(appearance, .Diff)
+            of.resize(width, 640.0)
+            of.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 50, at_ns: T0 + 50 * MINUTE }))
+            of.since = app.since.clone()
+            of.diff_gaps = app.diff_gaps.clone()
+            assert findings(open(of), of.look) == ""
+        }
+    }
+}
+
+test "workspace renders Wave 0A receipt_status notices and multi-segment fork strip with 0 warm allocs and 0 lint findings" {
+    // 1. NeedsRecord: notice + empty Record copy.
+    let needs = App.at(.Dark, .Record)
+    needs.told(.Span(.Receipt { from: 5, to: 12 }))
+    let empty_needs = ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false
+        total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+        receipt_status: .Some(.NeedsRecord), needs_computer: .Some(7), segments: []
+    }
+    needs.window = ravine.workspace.Window.of(0, 0, empty_needs, 0)
+    needs.window.set_receipt_notice(needs.state.span, needs.bench)
+    let nw = open(needs)
+    assert draws(nw, "Reading ancestor computer's record…") && !draws(nw, "No lines yet")
+
+    // 2. NotOnTheWay: amber notice + "Use #9 → #12" button + "Live" button, and clicking Use repairs span!
+    let off = App.at(.Dark, .Record)
+    off.told(.Span(.Receipt { from: 6, to: 12 }))
+    let off_rows = ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false
+        total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+        receipt_status: .Some(.NotOnTheWay), segments: []
+    }
+    off.window = ravine.workspace.Window.of(0, 0, off_rows, 0)
+    off.window.set_receipt_notice(off.state.span, off.bench)
+    let ow = open(off)
+    assert draws(ow, "#6 is not on the way to #12") && says(ow, "Use #9 → #12") && says(ow, "Live")
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { show(mut ow, off) }
+    warm_frames(mut ow, off, mut shell)
+    assert shell.presented == 8
+    press(mut ow, mut off, "Use #9 → #12")
+    assert off.state.span == .Receipt { from: 9, to: 12 }
+
+    // 3. Multi-segment cross-fork strip (complete and incomplete/cut) + Unknown across all 4 appearances & widths.
+    for is_cut in [false, true] {
+        for appearance in APPEARANCES {
+            for width in [960.0f32, 1280.0, 1440.0] {
+                let cross = App.at(appearance, .Record)
+                cross.resize(width, 640.0)
+                cross.told(.Span(.Receipt { from: 5, to: 12 }))
+                let seg_rows = ravine.presenter.RecordRows {
+                    receipt_status: .Some(.Cut)
+                    segments: [
+                        ravine.presenter.ReceiptSegment { computer: 7, name: "atlas-base", after: 1, through: 5, is_cut, forked_at: .None },
+                        ravine.presenter.ReceiptSegment { computer: 1, name: "atlas", after: 5, through: 12, is_cut: false, forked_at: .Some(5) },
+                    ]
+                    ..record_rows(20)
+                }
+                cross.window = ravine.workspace.Window.of(0, 20, seg_rows, 0)
+                cross.window.set_receipt_notice(cross.state.span, cross.bench)
+                let cw = open(cross)
+                let expected = if is_cut { "Crosses fork from atlas-base · ancestor record incomplete" } else { "Crosses fork from atlas-base" }
+                assert draws(cw, expected) && findings(cw, cross.look) == ""
+            }
+        }
+    }
+}
+
+test "workspace diff and network selection uses exact string equality and survives row reordering" {
+    let app = App.at(.Dark, .Diff)
+    let w = open(app)
+    press(mut w, mut app, "src/app/server/legacy.py")
+    assert app.workspace.selected_diff == .Some("src/app/server/legacy.py")
+    assert draws(w, "removed")
+    // Reorder diff rows so legacy.py moves from index 1 to index 0: exact selection follows legacy.py!
+    if app.diff.value is .Some(d) {
+        let reordered: Vec<ravine.presenter.DiffRow> = [d.rows[1].clone(), d.rows[0].clone(), d.rows[2].clone()]
+        app.diff.value = .Some(ravine.presenter.Diff { gaps: d.gaps.clone(), omitted_gaps: d.omitted_gaps, rows: reordered })
+    }
+    show(mut w, app)
+    assert picked_rows(w) == ["src/app/server/legacy.py"] && draws(w, "removed")
+
+    // Exact string selection in Network survives reordering too.
+    app.told(.Lens(.Network))
+    show(mut w, app)
+    press(mut w, mut app, "pypi.org")
+    assert app.workspace.selected_host == .Some("pypi.org")
+    assert picked_rows(w) == ["pypi.org"]
+    if app.totals.len() >= 2 {
+        let swapped: Vec<ravine.workspace.HostTotal> = [app.totals[1].clone(), app.totals[0].clone()]
+        app.totals = swapped
+        show(mut w, app)
+        assert picked_rows(w) == ["pypi.org"]
     }
 }

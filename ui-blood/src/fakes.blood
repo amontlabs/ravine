@@ -17,17 +17,23 @@ priv const FAKE_KEY: str = "5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d
 
 priv const HOST_MAC: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"none","code":0,"engine_version":10,
 "recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":2,"computers":[
-{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","waiting_links":1,"refused":1,"has_gap":true,
-"record_code":0},
-{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","waiting_links":0,"refused":1,
-"has_gap":true,"record_code":0,"check":{"is_unchecked":false,"bad_seq":5,"checked_lines":8},"damaged_above":7}]}"#
+{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","waiting_links":1,"waiting_asks":1,
+"ask_revision":4,"refused":1,"has_gap":true,"record_code":0},
+{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","waiting_links":0,"waiting_asks":0,
+"ask_revision":0,"refused":1,"has_gap":true,"record_code":0,
+"check":{"is_unchecked":false,"bad_seq":5,"checked_lines":8},"damaged_above":7}],
+"held_asks":[{"computer":7,"fingerprint":"9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f","line":6,
+"host":"registry.npmjs.org","port":443,"method":"GET","path":"/left-pad","body_sha256":null,"rule_version":2,
+"status":"held","answer":null,"copies":1,"revision":4,"rule":"","tool":"","service":0}]}"#
 priv const HOST_MAC_REBUILT: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"history_changed","code":0,
 "engine_version":10,"recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":0,"computers":[
-{"id":7,"name":"fresh-start","state":"stopped","network_mode":"open","waiting_links":0}]}"#
+{"id":7,"name":"fresh-start","state":"stopped","network_mode":"open","waiting_links":0,"waiting_asks":0,
+"ask_revision":0}],"held_asks":[]}"#
 priv const HOST_SERVER: str = r#"{"index":1,"name":"build-box","is_followed":true,"phase":"live","reason":"none",
 "code":0,"engine_version":10,"recorder_state":"running","recorder_lag":0,
 "history":"000000000000000000000000000000b1","secrets":0,
-"computers":[{"id":3,"name":"docs-site","state":"stopped","network_mode":"open","waiting_links":0}]}"#
+"computers":[{"id":3,"name":"docs-site","state":"stopped","network_mode":"open","waiting_links":0,"waiting_asks":0,
+"ask_revision":0}],"held_asks":[]}"#
 
 priv const PROJECTION_MAC: str = r#"{"v":10,"history":"MAC_HISTORY","seq":41,"computers":[
 {"id":7,"name":"api-refactor","state":"running","network_mode":"limited","last_checkpoint":3,"parent_computer":null,
@@ -84,6 +90,9 @@ priv const CHECKPOINTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v"
 {"id":3,"created_at_ns":7000000000,"trigger":"scheduled","label":null,"parent":2}]}}"#
 priv const CHECKPOINTS_8: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
 {"id":4,"created_at_ns":9000000000,"trigger":"asked","label":"other way","parent":2}]}}"#
+priv const CHECKPOINTS_3: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":10,"created_at_ns":2000000000,"trigger":"asked","label":"docs","parent":null},
+{"id":11,"created_at_ns":6000000000,"trigger":"asked","label":"release","parent":10}]}}"#
 priv const HOSTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"allowed":["api.github.com"],"read":[],
 "seen":["api.github.com","registry.npmjs.org"],"denied":["registry.npmjs.org"],"services":[],"seen_left_out":0,
 "denied_left_out":0}}"#
@@ -241,15 +250,45 @@ priv fn cut_at(checkpoint: u64) -> u64 {
     match checkpoint { 1 => 2, 2 => 4, 3 => 7, _ => 0 }
 }
 
+priv fn fake_computer_name(host: u32, computer: u64) -> str {
+    if host == 1 && computer == 3 { "docs-site" } else if computer == DAMAGED { "api-refactor-try" } else { "api-refactor" }
+}
+
 priv fn fake_rows(q: RowsQuery, held: Held) -> str fails { Error } {
-    let (below, above): (u64, u64) = if q.to == 0 { (0, std.u64.MAX) } else {
-        let from = if q.from == 0 { q.to - 1 } else { q.from }
-        if cut_at(q.to) == 0 || (from > 0 && cut_at(from) == 0) || from >= q.to { fail Error { code: UNKNOWN_RECEIPT } }
-        (cut_at(from), cut_at(q.to))
-    }
-    let of: Option<u64> = if q.to == 0 { .None } else { .Some(q.computer) }
+    if q.to == 0 && q.from != 0 { fail Error { code: UNKNOWN_RECEIPT } }
     let all = fake_lines(held)
-    let listed: Vec<RecordLine> = [record_line(line, of) for line in all if line.seq > below && line.seq <= above]
+    if q.to != 0 {
+        let from = if q.from == 0 { q.to - 1 } else { q.from }
+        if cut_at(q.to) == 0 || (from > 0 && cut_at(from) == 0) {
+            return versioned(std.json.encode(RecordRows {
+                rows: [], has_more: false, is_read: true, code: 0, held: all.len(), may_lack_lines: false
+                total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+                receipt_status: .Some(.Unknown), segments: []
+            }))
+        }
+        if from >= q.to {
+            return versioned(std.json.encode(RecordRows {
+                rows: [], has_more: false, is_read: true, code: 0, held: all.len(), may_lack_lines: false
+                total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+                receipt_status: .Some(.NotOnTheWay), segments: []
+            }))
+        }
+        let (below, above) = (cut_at(from), cut_at(q.to))
+        let listed: Vec<RecordLine> = [record_line(line, .Some(q.computer)) for line in all if line.seq > below && line.seq <= above]
+        listed.retain { line => lists(q.filter, line) }
+        let first = std.num.min(q.first.to_u64(), listed.len())
+        let end = std.num.min(first + q.count.to_u64(), listed.len())
+        let seg = ReceiptSegment {
+            computer: q.computer, name: fake_computer_name(q.host, q.computer), after: below, through: above, is_cut: false
+            forked_at: if q.computer == DAMAGED { .Some(2) } else { .None }
+        }
+        return versioned(std.json.encode(RecordRows {
+            has_more: listed.len() > end, rows: listed.slice(first, end), is_read: true, code: 0, held: all.len()
+            may_lack_lines: false, total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+            receipt_status: .Some(.Cut), segments: [seg]
+        }))
+    }
+    let listed: Vec<RecordLine> = [record_line(line, .None) for line in all]
     listed.retain { line => lists(q.filter, line) }
     let first = std.num.min(q.first.to_u64(), listed.len())
     let end = std.num.min(first + q.count.to_u64(), listed.len())
@@ -257,6 +296,38 @@ priv fn fake_rows(q: RowsQuery, held: Held) -> str fails { Error } {
         has_more: listed.len() > end, rows: listed.slice(first, end), is_read: true, code: 0, held: all.len()
         may_lack_lines: false, total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
     }))
+}
+
+priv fn fake_since(of: OfComputerHost, held: Held, rebuilds: u64) -> str fails { Error } {
+    if of.computer == 0 { fail Error { code: UNKNOWN_COMPUTER } }
+    known(of.host, of.computer, rebuilds)?
+    let file_changes: Vec<RecordLine> = []
+    let file_gaps: Vec<RecordLine> = []
+    // `SinceCheckpoint` returns oldest-first lines.
+    let all = fake_lines(held)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let item = all[i]
+        if item.kind == .File {
+            let line = record_line(item, .None)
+            line.raw = "{\"v\":1,\"seq\":${item.seq},\"is\":\"fact\",\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"${item.text}\"}"
+            file_changes.push(move line)
+        } else if item.kind == .Gap {
+            let line = record_line(item, .None)
+            line.raw = "{\"v\":1,\"seq\":${item.seq},\"is\":\"gap\",\"kind\":\"gap\",\"missing\":12,\"source\":{\"outside\":\"disk_tap\"}}"
+            file_gaps.push(move line)
+        }
+    }
+    let gap_count = file_gaps.len()
+    versioned(std.json.encode(SinceCheckpoint {
+        checkpoint: .Some(3), file_changes, file_gaps, file_gap_count: gap_count, unreadable_count: 0, is_cut: false, other_counts: [8]
+    }))
+}
+
+priv fn fake_grain_gaps(of: OfComputerHost, rebuilds: u64) -> str fails { Error } {
+    known(of.host, of.computer, rebuilds)?
+    versioned(std.json.encode(GrainGaps { gap_times: [5_000_000_000] }))
 }
 
 priv fn fake_line(q: LineQuery, held: Held) -> str fails { Error } {
@@ -287,7 +358,13 @@ priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad
     versioned(std.json.encode(HistoryRows { has_more, rows: listed.slice(first, end), is_partial: false }))
 }
 
-priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64) -> str {
+priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool) -> str {
+    if host == 1 {
+        return match ask {
+            .Checkpoints(of) if poll_fleet && of.computer == 3 => CHECKPOINTS_3
+            _ => NOT_SHOWN
+        }
+    }
     if host != 0 || rebuilds > 0 { return NOT_SHOWN }
     match ask {
         .Checkpoints(of) => match of.computer {
@@ -308,7 +385,7 @@ priv fn fake_jobs(jobs: Vec<FakeJob>) -> str {
 }
 
 /// What the fake answers to `q`, a job's result apart.
-priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>) -> str fails { Error } {
+priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
         .Fleet => {
@@ -336,14 +413,16 @@ priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>) -> 
             known(line.host, line.computer, rebuilds)?
             fake_line(line, held)?
         }
+        .SinceCheckpoint(of) => fake_since(of, held, rebuilds)?
+        .GrainGaps(of) => fake_grain_gaps(of, rebuilds)?
         .HistoryRows(rows) => {
             if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
             fake_history(rows, rebuilds) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
         }
-        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds)
-        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds)
+        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet)
+        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet)
         .Traffic(_) => NOT_SHOWN
-        .Aux(of) => fake_kept(of.host, of.ask, rebuilds)
+        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet)
         .JobResult(_) => fail Error { code: INVALID_ARGUMENT }
     }
 }
@@ -494,10 +573,14 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs) = state.with_mutex { s =>
-            (Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds, [FakeJob { id: job.id, what: job.what } for job in s.jobs])
+        let (held, rebuilds, jobs, poll_fleet) = state.with_mutex { s =>
+            (
+                Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
+                [FakeJob { id: job.id, what: job.what } for job in s.jobs],
+                s.shown.contains("\"poll_fleet\":true"),
+            )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?

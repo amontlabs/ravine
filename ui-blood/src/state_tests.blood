@@ -157,6 +157,22 @@ test "an answer longer than the first room is read whole, and the next read has 
     assert long_read(mut out) == 0 && out.len() == 5000 && out.cap() == room
 }
 
+test "a slightly longer second read uses the full kept capacity without spurious BUFFER_TOO_SMALL" {
+    let out = std.bytes.Bytes.new()
+    assert long_read(mut out) == 0 && out.len() == 5000
+    let room = out.cap()
+    assert room >= 8192
+    let calls: u64 = 0
+    let code = read_growing(mut out) { buf, len =>
+        calls += 1
+        len = 5005
+        if buf.len() < 5005 { return BUFFER_TOO_SMALL }
+        for i in 0..5005 { buf[i] = 'y' }
+        0
+    }
+    assert code == 0 && calls == 1 && out.len() == 5005 && out.cap() == room
+}
+
 /// Reads an answer of 5000 bytes.
 priv fn long_read(mut out: std.bytes.Bytes) -> i32 {
     read_growing(mut out) { room, len =>
@@ -467,7 +483,9 @@ test "the fake's fleet has a Mac and a server, each in its history, and says wha
         assert mac.history == .Some(MAC) && mac.secrets == .Some(2) && mac.recorder_state == .Some(.Running)
         assert [c.id for c in mac.computers] == [7, 8]
         assert mac.computers[0].state == .Running && mac.computers[0].network_mode == .Limited
-        assert mac.computers[0].waiting_links == 1 && mac.computers[0].refused == .Some(1) && mac.computers[0].check is .None
+        assert mac.computers[0].waiting_links == 1 && mac.computers[0].waiting_asks == 1 && mac.computers[0].ask_revision == 4
+        assert mac.computers[0].refused == .Some(1) && mac.computers[0].check is .None
+        assert mac.held_asks.len() == 1 && mac.held_asks[0].computer == 7 && mac.held_asks[0].host == "registry.npmjs.org"
         assert mac.computers[1].state == .Paused && mac.computers[1].damaged_above == .Some(7)
         assert mac.computers[1].check == .Some(RecordCheck { is_unchecked: false, bad_seq: .Some(5), checked_lines: .Some(8) })
         let server = fleet.hosts[1]
@@ -541,10 +559,23 @@ test "the fake lists the lines a filter asks for, and the lines of a receipt wit
         assert [row.seq for row in tools.rows] == [3, 2]
         let receipt = read<RecordRows>(.RecordRows(RowsQuery { computer: 7, from: 1, to: 3, count: 50 }), mut scratch)?
         assert [row.seq for row in receipt.rows] == [7, 6, 5, 4, 4, 3] && receipt.rows[0].computer == .Some(7)
+        assert receipt.receipt_status == .Some(.Cut) && receipt.segments.len() == 1 && receipt.segments[0].computer == 7
         let last = read<RecordRows>(.RecordRows(RowsQuery { computer: 7, to: 2, count: 50 }), mut scratch)?
-        assert [row.seq for row in last.rows] == [4, 4, 3]
-        assert (try read<RecordRows>(.RecordRows(RowsQuery { computer: 7, to: 9, count: 50 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_RECEIPT })
+        assert [row.seq for row in last.rows] == [4, 4, 3] && last.receipt_status == .Some(.Cut)
+        let unknown = read<RecordRows>(.RecordRows(RowsQuery { computer: 7, to: 9, count: 50 }), mut scratch)?
+        assert unknown.receipt_status == .Some(.Unknown) && unknown.rows.is_empty() && unknown.segments.is_empty()
+        let off_path = read<RecordRows>(.RecordRows(RowsQuery { computer: 7, from: 3, to: 1, count: 50 }), mut scratch)?
+        assert off_path.receipt_status == .Some(.NotOnTheWay) && off_path.rows.is_empty()
+        assert (try read<RecordRows>(.RecordRows(RowsQuery { computer: 7, from: 1, to: 0, count: 50 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_RECEIPT })
         assert (try read<RecordRows>(.RecordRows(RowsQuery { computer: 4, count: 50 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_COMPUTER })
+
+        // Wave 0A SinceCheckpoint and GrainGaps queries decode cleanly.
+        let since = read<SinceCheckpoint>(.SinceCheckpoint(OfComputerHost { computer: 7 }), mut scratch)?
+        assert since.checkpoint == .Some(3) && since.file_changes.len() == 1 && since.file_gaps.len() == 1
+        assert since.file_gap_count == 1 && since.unreadable_count == 0 && !since.is_cut && since.other_counts == [8]
+        assert (try read<SinceCheckpoint>(.SinceCheckpoint(OfComputerHost { computer: 0 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_COMPUTER })
+        let gaps = read<GrainGaps>(.GrainGaps(OfComputerHost { computer: 7 }), mut scratch)?
+        assert gaps.gap_times == [5_000_000_000]
     }
 }
 

@@ -162,13 +162,14 @@ priv fn checked(code: i32) fails { Error } {
     if code != 0 { fail Error { code } }
 }
 
-/// Calls `read` with room for an answer as long as the one `out` last held, and with more for as long as
-/// it answers `BUFFER_TOO_SMALL` with a length that is longer and no longer than any answer. `out` ends
+/// Calls `read` with the full kept room of `out`, and with more for as long as it answers
+/// `BUFFER_TOO_SMALL` with a length that is longer and no longer than any answer. `out` ends
 /// as the answer, or empty; the code of the last call is returned.
 priv fn read_growing(mut out: std.bytes.Bytes, read: (mut [u8], mut u64) -> i32) -> i32 {
     // Memory that one long answer took is neither filled again for each short one nor kept.
     if out.cap() > KEPT_ROOM && out.len() <= KEPT_ROOM { out = std.bytes.Bytes.new() }
-    out.resize(std.num.clamp(out.len(), FIRST_ROOM, MAX_ANSWER), 0)
+    let initial = if out.cap() > KEPT_ROOM { out.len() } else { out.cap() }
+    out.resize(std.num.clamp(initial, FIRST_ROOM, MAX_ANSWER), 0)
     loop {
         let len: u64 = 0
         let room: [u8] = out.slice_mut(0, out.len())
@@ -935,6 +936,9 @@ pub struct RowsQuery {
 }
 
 @derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct OfComputerHost { pub host: u32 = 0, pub computer: u64 }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
 pub struct LineQuery { pub host: u32 = 0, pub computer: u64, pub seq: u64, pub sub: u64 = 0 }
 
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
@@ -972,6 +976,10 @@ pub enum Query {
     RecordRows { data: RowsQuery }
     /// `InspectedLine`.
     RecordInspector { data: LineQuery }
+    /// `SinceCheckpoint`: recorded file changes and disk gaps since the last checkpoint.
+    SinceCheckpoint { data: OfComputerHost }
+    /// `GrainGaps`: timestamps of gaps recorded for a computer.
+    GrainGaps { data: OfComputerHost }
     /// `HistoryRows`: Overview's History, each entry with the call that takes it back, if one does.
     HistoryRows { data: HistoryQuery }
     /// `Kept<Diff>`.
@@ -1030,13 +1038,14 @@ pub fn integrity(check: Option<RecordCheck>) -> Integrity {
     if found.bad_seq is .Some(_) { .Damaged } else if found.failure is .Some(_) { .Unchecked } else { .Whole }
 }
 
-/// A computer as the fleet tells it. `waiting_links` are its sign-ins that wait for an answer, `refused`
-/// the connections its aperture shows refused, and `damaged_above` the computer it was forked from whose
-/// record was found damaged.
+/// A computer as the fleet tells it. `waiting_links` are its sign-ins that wait for an answer, `waiting_asks`
+/// its held ask lines, `ask_revision` its current ask revision, `refused` the connections its aperture shows
+/// refused, and `damaged_above` the computer it was forked from whose record was found damaged.
 @derive(std.Json)
 pub struct FleetComputer {
     pub id: u64, pub name: str, pub state: ComputerState, pub network_mode: NetworkMode
     pub pause_cause: Option<PauseCause> = .None, pub waiting_links: u64 = 0
+    pub waiting_asks: u64 = 0, pub ask_revision: u64 = 0
     pub refused: Option<u32> = .None, pub has_gap: Option<bool> = .None, pub record_code: Option<i32> = .None
     pub check: Option<RecordCheck> = .None, pub damaged_above: Option<u64> = .None
 }
@@ -1047,7 +1056,7 @@ pub fn FleetComputer.integrity(c: FleetComputer) -> Integrity {
 }
 
 /// A host as the fleet tells it. `name` is a server's, and none for the engine of this Mac. `history`,
-/// `secrets` and `computers` are of the state its engine last showed: there is none before the first.
+/// `secrets`, `computers` and `held_asks` are of the state its engine last showed: there is none before the first.
 /// `check` is of the engine's own record.
 @derive(std.Json)
 pub struct FleetHost {
@@ -1056,6 +1065,7 @@ pub struct FleetHost {
     pub engine_version: Option<u16> = .None, pub recorder_state: Option<RecorderState> = .None
     pub recorder_lag: Option<u64> = .None, pub check: Option<RecordCheck> = .None
     pub history: Option<str> = .None, pub secrets: Option<u64> = .None, pub computers: Vec<FleetComputer> = []
+    pub held_asks: Vec<AskLineRow> = []
 }
 
 /// What `Query.Fleet` answers. `image` is what the engine says of the Linux image it gets ready while a
@@ -1451,6 +1461,37 @@ pub struct DiskReading {
     pub searched_all: bool = false, pub is_full: bool = false, pub is_unavailable: bool = false
 }
 
+/// How a receipt's lines were cut from the records held, or why they were not.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum ReceiptStatus { Cut, NeedsRecord, Unknown, NotOnTheWay }
+
+/// One computer's stretch of a receipt that was cut, oldest first.
+@derive(std.Json, Eq, Show)
+pub struct ReceiptSegment {
+    pub computer: u64, pub name: str, pub after: u64, pub through: u64, pub is_cut: bool
+    @std.Json(omit_empty: true)
+    pub forked_at: Option<u64> = .None
+}
+
+/// What `Query.SinceCheckpoint` answers: recorded file changes and disk gaps since the last checkpoint,
+/// oldest first, plus `other_counts` (non-disk count IDs whose gaps hide no files).
+@derive(std.Json)
+pub struct SinceCheckpoint {
+    pub checkpoint: Option<u64> = .None
+    pub file_changes: Vec<RecordLine> = []
+    pub file_gaps: Vec<RecordLine> = []
+    pub file_gap_count: u64 = 0
+    pub unreadable_count: u64 = 0
+    pub is_cut: bool = false
+    pub other_counts: Vec<u64> = []
+}
+
+/// What `Query.GrainGaps` answers: when the gaps of a record were, in nanoseconds since 1970.
+@derive(std.Json)
+pub struct GrainGaps {
+    pub gap_times: Vec<i64> = []
+}
+
 /// What `Query.RecordRows` answers. `has_more` when lines come after those asked for, `code` why the
 /// last read of the record gave none, `held` how many lines are held, and `total_lines` how many the
 /// disk has.
@@ -1458,6 +1499,11 @@ pub struct DiskReading {
 pub struct RecordRows {
     pub rows: Vec<RecordLine>, pub has_more: bool, pub is_read: bool, pub code: i32, pub held: u64
     pub may_lack_lines: bool, pub total_lines: u64, pub total_reports: u64, pub disk: DiskReading
+    @std.Json(omit_empty: true)
+    pub receipt_status: Option<ReceiptStatus> = .None
+    @std.Json(omit_empty: true)
+    pub needs_computer: Option<u64> = .None
+    pub segments: Vec<ReceiptSegment> = []
 }
 
 /// What `Query.RecordInspector` answers: one line, and the matcher's opinion of it, as JSON, or empty. One

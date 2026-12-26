@@ -119,6 +119,41 @@ pub struct Window {
     /// Lines the gaps read say are lost. A gap that does not say makes it at least this.
     pub missing: u64 = 0
     pub has_gap: bool = false
+    /// Pre-formatted cross-fork summary strip when `answer.segments.len() > 1`, empty otherwise.
+    pub fork_notice: str = ""
+    pub fork_is_cut: bool = false
+    /// Pre-formatted receipt diagnostic notice for `NeedsRecord` / `NotOnTheWay` / `Unknown`.
+    pub receipt_notice: str = ""
+    /// Pre-formatted `"Use #P → #T"` label and span when `NotOnTheWay` has a causal parent `P`.
+    pub receipt_fix_label: str = ""
+    pub receipt_fix_span: Option<ravine.parts.Span> = .None
+}
+
+priv fn fork_notice_of(segments: [ravine.presenter.ReceiptSegment]) -> (str, bool) {
+    if segments.len() <= 1 { return ("", false) }
+    let names: Vec<str> = []
+    let any_cut = false
+    for i in 0..segments.len() - 1 {
+        let seg = segments[i]
+        if !names.contains(seg.name) { names.push(seg.name.clone()) }
+        if seg.is_cut { any_cut = true }
+    }
+    let from_names = std.text.join(names, ", ")
+    let text = if any_cut {
+        "Crosses fork from $from_names · ancestor record incomplete"
+    } else {
+        "Crosses fork from $from_names"
+    }
+    (text, any_cut)
+}
+
+priv fn default_receipt_notice(status: Option<ravine.presenter.ReceiptStatus>) -> str {
+    match status {
+        .Some(.NeedsRecord) => "Reading ancestor computer's record…"
+        .Some(.NotOnTheWay) => "Selected checkpoints are not on the same path"
+        .Some(.Unknown) => "Receipt checkpoints could not be resolved"
+        .Some(.Cut) | .None => ""
+    }
 }
 
 pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRows, utc_offset_s: i64) -> Window {
@@ -130,7 +165,32 @@ pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRow
         missing += missing_in(parsed(line.raw)) ?? 0
     }
     let words = [Words.of(line, utc_offset_s) for line in answer.rows]
-    Window { first, count, words, missing, has_gap, answer }
+    let (fork_notice, fork_is_cut) = fork_notice_of(answer.segments)
+    let receipt_notice = default_receipt_notice(answer.receipt_status)
+    Window { first, count, words, missing, has_gap, fork_notice, fork_is_cut, receipt_notice, answer }
+}
+
+/// Pre-formats the receipt diagnostic notice and optional causal parent fix for `span` and `bench`, once on read,
+/// so warm frames allocate nothing.
+pub fn Window.set_receipt_notice(mut window: Window, span: ravine.state.Span, bench: Bench) {
+    window.receipt_fix_label = ""
+    window.receipt_fix_span = .None
+    let .Receipt { from, to } = span else {
+        window.receipt_notice = ""
+        return
+    }
+    window.receipt_notice = match window.answer.receipt_status {
+        .Some(.NeedsRecord) => "Reading ancestor computer's record…"
+        .Some(.NotOnTheWay) => {
+            if bench.before(to) is .Some(p) {
+                window.receipt_fix_label = "Use #$p → #$to"
+                window.receipt_fix_span = .Some(ravine.parts.Span { from: p, to })
+            }
+            if from > 0 { "#$from is not on the way to #$to" } else { "Selected checkpoints are not on the same path" }
+        }
+        .Some(.Unknown) => "Receipt checkpoints could not be resolved"
+        .Some(.Cut) | .None => ""
+    }
 }
 
 /// Where `line` is in the list. The lines follow each other, so one that is not read is as far from the first as
@@ -302,6 +362,145 @@ pub fn Chamber.receipt(counts: ravine.presenter.StratumCounts, slots: [ravine.pr
 @derive(Copy, Eq, Show)
 pub struct Damage { pub seq: u64, pub at_ns: i64 }
 
+/// Looks up nested object `name` in `json`.
+priv fn object_field(json: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = json else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+/// Whether what a gap line with stored JSON `raw` lacks may hide a file change: matches
+/// `engine/src/appcore/line_places.zig:mayHide` and Swift `LinePlaces.mayHideFiles` using `other_counts`.
+pub fn may_hide_files(raw: str, other_counts: [u64]) -> bool {
+    let json = parsed(raw)
+    if object_field(json, "source") is .Some(source) {
+        let outside = field(source, "outside")
+        if outside == "disk_tap" { return true }
+        if outside == "boundary" { return false }
+        let inside = field(source, "inside")
+        if inside == "kernel_ring" || inside == "cli_report" { return false }
+    }
+    if object_field(json, "count") is .Some(count) {
+        if number(count, ["id"]) is .Some(id) {
+            for other in other_counts { if other == id { return false } }
+            return true
+        }
+    }
+    true
+}
+
+/// One gap line shown in Diff, pre-formatted when read so warm frames allocate nothing.
+@derive(Eq, Show)
+pub struct DiffGap {
+    pub computer: Option<u64> = .None
+    pub seq: Option<u64> = .None
+    pub summary: str
+    pub time: str = ""
+    pub spoken: str = ""
+    pub spoken_damaged: str = ""
+    pub spoken_failed: str = ""
+}
+
+pub fn DiffGap.of_line(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> DiffGap {
+    let words = Words.of(line, utc_offset_s)
+    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+    DiffGap {
+        computer: line.computer, seq: .Some(line.seq), summary: words.summary, time
+        spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
+    }
+}
+
+/// Filters `lines` to gap lines that may hide disk changes (excluding non-disk sources and `other_counts`),
+/// pre-formatting each line for zero-alloc rendering.
+pub fn diff_gaps_of(lines: [ravine.presenter.RecordLine], other_counts: [u64], utc_offset_s: i64) -> Vec<DiffGap> {
+    let out: Vec<DiffGap> = []
+    for line in lines {
+        if line.kind() != .Some(.Gap) { continue }
+        if !may_hide_files(line.raw, other_counts) { continue }
+        out.push(DiffGap.of_line(line, utc_offset_s))
+    }
+    out
+}
+
+/// One row of the Live "Since #N" section (a recorded file change or inline disk gap), pre-formatted on read.
+@derive(Eq, Show)
+pub struct SinceRow {
+    pub computer: Option<u64> = .None
+    pub seq: u64
+    pub is_gap: bool = false
+    pub path: str
+    pub summary: str
+    pub time: str = ""
+    pub spoken: str = ""
+    pub spoken_damaged: str = ""
+    pub spoken_failed: str = ""
+}
+
+/// What the record says changed on disk since the last checkpoint, pre-formatted when read so warm frames
+/// allocate nothing.
+@derive(Eq, Show)
+pub struct Since {
+    pub checkpoint: u64
+    pub heading: str
+    pub count_words: str
+    pub empty_words: str
+    pub may_lack_lines: bool = false
+    pub gaps: Vec<SinceRow> = []
+    pub files: Vec<SinceRow> = []
+}
+
+pub fn Since.of(since: ravine.presenter.SinceCheckpoint, utc_offset_s: i64) -> Option<Since> {
+    let cp = since.checkpoint?
+    let files: Vec<SinceRow> = []
+    let seen: Vec<str> = []
+    // `SinceCheckpoint` returns oldest first; show newest first and deduplicate by path.
+    let i = since.file_changes.len()
+    while i > 0 {
+        i -= 1
+        let line = since.file_changes[i]
+        let json = parsed(line.raw)
+        let path = field(json, "path")
+        if !path.is_empty() {
+            if seen.contains(path) { continue }
+            seen.push(path.clone())
+        }
+        let words = Words.of(line, utc_offset_s)
+        let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+        let filter_path = if path.is_empty() { words.summary.clone() } else { path }
+        files.push(SinceRow {
+            computer: line.computer, seq: line.seq, is_gap: false, path: filter_path, summary: words.summary, time
+            spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
+        })
+    }
+    let gaps: Vec<SinceRow> = []
+    let g = since.file_gaps.len()
+    while g > 0 {
+        g -= 1
+        let line = since.file_gaps[g]
+        if !may_hide_files(line.raw, since.other_counts) { continue }
+        let words = Words.of(line, utc_offset_s)
+        let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+        gaps.push(SinceRow {
+            computer: line.computer, seq: line.seq, is_gap: true, path: "", summary: words.summary, time
+            spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
+        })
+    }
+    let may_lack = since.file_gap_count > 0 || since.unreadable_count > 0 || since.is_cut
+    let cp_word = ravine.parts.grouped(cp)
+    let heading = "Since #$cp_word, from the record"
+    let n = files.len()
+    let prefix = if may_lack && n > 0 { "≥ " } else { "" }
+    let count_words = "$prefix${if n == 1 { "1 file" } else { "${ravine.parts.grouped(n)} files" }}"
+    let empty_words = if may_lack {
+        "No file change recorded since #$cp_word, but lines may be missing."
+    } else {
+        "No file change recorded since #$cp_word."
+    }
+    .Some(Since { checkpoint: cp, heading, count_words, empty_words, may_lack_lines: may_lack, gaps, files })
+}
+
 /// The part of the past that one computer adds: up to now for the one shown, up to the fork for one it came from.
 pub struct Stretch {
     pub computer: u64
@@ -310,6 +509,8 @@ pub struct Stretch {
     pub to_ns: i64
     pub checkpoints: Vec<ravine.presenter.CheckpointRow> = []
     pub damage: Option<Damage> = .None
+    /// The checkpoint of the parent computer this stretch was forked from, if any.
+    pub parent_checkpoint: Option<u64> = .None
 }
 
 /// The past of a computer as the spine draws it: its own stretch last, after those of the computers it was forked
@@ -338,7 +539,9 @@ pub fn Bench.of(move stretches: Vec<Stretch>, damaged_above: Option<u64>) -> Ben
         for row in stretches[i].checkpoints {
             if i < own && row.created_at_ns > stretches[i].to_ns { continue }
             let at = ui.clamp01(((row.created_at_ns.to_f64() - start) / span).to_f32())
-            checkpoints.push(ravine.parts.Checkpoint { number: row.id, at, is_inherited: i < own })
+            // Bridge a fork's root checkpoint (whose own `parent` may be null) to `stretches[i].parent_checkpoint`.
+            let parent: Option<u64> = if row.parent is .Some(p) { .Some(p) } else { stretches[i].parent_checkpoint }
+            checkpoints.push(ravine.parts.Checkpoint { number: row.id, at, is_inherited: i < own, parent })
         }
         if stretches[i].damage is .Some(damage) && first is .None && (i == own || damage.at_ns <= stretches[i].to_ns) {
             first = .Some((ui.clamp01(((damage.at_ns.to_f64() - start) / span).to_f32()), i, damage.seq))
@@ -375,6 +578,16 @@ pub fn Bench.is_damaged(bench: Bench, computer: Option<u64>, seq: u64) -> bool {
     at > stretch || (at == stretch && seq >= bad)
 }
 
+/// Whether a span ending at `to_checkpoint` reaches or passes the record's damage point.
+pub fn Bench.span_reaches_damage(bench: Bench, to_checkpoint: u64) -> bool {
+    if bench.broken is .None { return false }
+    let .Some(dmg_at) = bench.damage else { return false }
+    for c in bench.checkpoints {
+        if c.number == to_checkpoint { return c.at >= dmg_at }
+    }
+    true
+}
+
 /// The line of the computer shown where its own record stops holding, when the check named one.
 pub fn Bench.own_break(bench: Bench) -> Option<u64> {
     let .Some((stretch, seq)) = bench.broken else { return .None }
@@ -387,14 +600,17 @@ pub fn Bench.is_break(bench: Bench, computer: Option<u64>, seq: u64) -> bool {
     bad == seq && bad > 0 && (computer ?? bench.stretches[bench.stretches.len() - 1].computer) == bench.stretches[stretch].computer
 }
 
-/// The checkpoint before `number` on the way to it.
+/// The causal parent checkpoint before `number` on the way to it (follows `parent` across restores and forks).
 pub fn Bench.before(bench: Bench, number: u64) -> Option<u64> {
-    let before: Option<u64> = .None
     for checkpoint in bench.checkpoints {
-        if checkpoint.number == number { return before }
-        before = .Some(checkpoint.number)
+        if checkpoint.number == number { return checkpoint.parent }
     }
     .None
+}
+
+/// Whether `from` is a causal ancestor of `to` along checkpoint parent links.
+pub fn Bench.is_on_way(bench: Bench, from: u64, to: u64) -> bool {
+    ravine.parts.is_ancestor(bench.checkpoints, from, to)
 }
 
 /// A panel an extension adds over Traffic, as one title and one figure.

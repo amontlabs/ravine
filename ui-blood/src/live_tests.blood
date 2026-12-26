@@ -263,6 +263,46 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
     }
 }
 
+test "Overview reads local and remote checkpoints plus grain_gaps, and Live Diff populates Since #N and exact CopySelection" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        // After show(poll_fleet: true) settles and TOPIC_AUX / lanes refresh: local (host 0) AND remote SSH (host 1) lanes carry checkpoints + grain_gaps!
+        send(mut r, mut w, .Due)
+        assert w.app.lanes.lanes.len() == 3
+        assert [c.number for c in w.app.lanes.lanes[0].checkpoints] == [1, 2, 3]
+        assert [c.number for c in w.app.lanes.lanes[1].checkpoints] == [4]
+        assert [c.number for c in w.app.lanes.lanes[2].checkpoints] == [10, 11]
+        assert w.app.lanes.lanes[0].gap_ats.len() == 1 && w.app.lanes.lanes[2].gap_ats.len() == 1
+
+        // Clicking a checkpoint on Overview opens the workspace directly at its receipt span.
+        send(mut r, mut w, .Overview(.Point(.OpenReceipt(ravine.parts.LaneSpan { lane: 0, from: 2, to: 3 }))))
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 } && w.app.s.span == .Receipt { from: 2, to: 3 }
+        assert w.app.shown.window.answer.receipt_status == .Some(.Cut) && w.app.shown.window.answer.segments.len() == 1
+
+        // Live Diff populates `Since #3` from Query.SinceCheckpoint, and exact selection copies the selected path without xxh64.
+        send(mut r, mut w, .State(.Span(.Live)))
+        send(mut r, mut w, .State(.Lens(.Diff)))
+        assert w.app.shown.since is .Some(since) && since.checkpoint == 3 && since.files.len() == 1 && since.gaps.len() == 1
+        send(mut r, mut w, .Workspace(.PickDiff(1)))
+        assert w.app.workspace.selected_diff == .Some("src/api/auth.zig")
+        send(mut r, mut w, .State(.CopySelection))
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == "src/api/auth.zig"
+
+        // Exact selection on Network copies exact host without xxh64.
+        send(mut r, mut w, .State(.Lens(.Network)))
+        w.app.shown.totals = [
+            ravine.workspace.HostTotal { host: "api.github.com", reached: 2, last_seq: 4 },
+            ravine.workspace.HostTotal { host: "registry.npmjs.org", refused: 1, last_seq: 6 },
+        ]
+        give(mut r, mut w, .Workspace(.PickHost(1)))
+        assert w.app.workspace.selected_host == .Some("registry.npmjs.org")
+        give(mut r, mut w, .State(.CopySelection))
+        assert ravine.presenter.MacShellApi.FakeControl.clipboard() == "registry.npmjs.org"
+    }
+}
+
 test "a line that does not read is inspected and copied, and not the one under the same number" {
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)

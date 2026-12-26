@@ -219,7 +219,9 @@ pub fn App.workspace_data(app: App) -> Option<ravine.workspace.WorkspaceData> {
                 frame: app.frame().stage, width: app.size.w, utc_offset_s: app.clock.utc_offset_s, host, computer, row, actions: engine.actions
                 meta: app.shown.meta, chamber: app.shown.chamber, bench: app.shown.bench, columns: app.shown.columns, window: app.shown.window
                 inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
-                diff: app.shown.diff, hosts: app.shown.totals, exchanges: app.shown.exchanges, panels: app.shown.panels
+                diff: app.shown.diff, diff_gaps: app.shown.diff_gaps
+                since: if app.shown.since is .Some(since) { .Some(since) } else { .None }
+                hosts: app.shown.totals, exchanges: app.shown.exchanges, panels: app.shown.panels
                 ssh: app.shown.ssh_command, screen: app.workspace
             })
         }
@@ -350,6 +352,8 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
     let reads = ravine.workspace.Reads {
         window: app.shown.window, inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
         ssh: app.shown.ssh_command, host: app.host(), computer: app.computer() ?? 0, last
+        diff: if app.shown.diff.value is .Some(diff) { .Some(diff) } else { .None }
+        hosts: app.shown.totals
     }
     for told in move app.workspace.apply(app.s, reads, move event) { tell(mut app, move told) }
     if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
@@ -413,9 +417,21 @@ priv fn picked_text(app: App, line: ravine.state.LineSelection) -> str {
         return ""
     }
     for exchange in app.shown.exchanges { if app.s.lens == .Traffic && exchange.seq == line.seq { return exchange.call.clone() } }
-    for total in app.shown.totals { if app.s.lens == .Network && ravine.workspace.number_of(total.host) == line.seq { return total.host.clone() } }
+    if app.s.lens == .Network {
+        if app.workspace.selected_host is .Some(sel) {
+            for total in app.shown.totals { if total.host == sel { return total.host.clone() } }
+            return ""
+        }
+        if line.seq < app.shown.totals.len() { return app.shown.totals[line.seq].host.clone() }
+        return ""
+    }
     if app.s.lens == .Diff && app.shown.diff.value is .Some(diff) {
-        for change in diff.rows { if ravine.workspace.number_of(change.path) == line.seq { return change.path.clone() } }
+        if app.workspace.selected_diff is .Some(sel) {
+            for change in diff.rows { if change.path == sel { return change.path.clone() } }
+            return ""
+        }
+        if line.seq < diff.rows.len() { return diff.rows[line.seq].path.clone() }
+        return ""
     }
     ""
 }
@@ -491,7 +507,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     }
     if dirty & ravine.presenter.TOPIC_JOBS != 0 { finish_jobs(mut app) }
     if app.s.place == .Overview {
-        if dirty & ravine.presenter.TOPIC_ALL & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY) != 0 {
+        if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_AUX) != 0 {
             look_at_lanes(mut app)
             if app.overview.preview_target() is .Some((host, computer)) {
                 app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
@@ -580,6 +596,9 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
         if move read_window(app.s, offset, app.shown.window.count, mut app.scratch) is .Some(window) { app.shown.window = move window }
         let _ = read_older(app.s, app.shown.window, host)
     }
+    if parts & (READ_WINDOW | READ_PAST) != 0 {
+        app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
+    }
     if parts & READ_LINE != 0 {
         app.shown.inspected = .None
         if app.s.rows[0].selected is .Some(picked) {
@@ -607,7 +626,20 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
     match app.s.lens {
         .Record => {}
         .Diff => {
+            let other_counts: Vec<u64> = []
+            if move got<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut app.scratch) is .Some(since) {
+                other_counts = since.other_counts.clone()
+                app.shown.since = if app.s.span == .Live { ravine.workspace.Since.of(since, app.clock.utc_offset_s) } else { .None }
+            } else {
+                app.shown.since = .None
+            }
             let span: Option<ravine.parts.Span> = if app.engine() is .Some(engine) { diff_span(app.s, engine.projection, app.shown, computer) } else { .None }
+            app.shown.diff_gaps = match app.s.span {
+                .Receipt { from, to } => ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, from, to, GAP_LINES, mut app.scratch).rows, other_counts, app.clock.utc_offset_s)
+                .Live => if span is .Some(of) {
+                    ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, of.from, of.to, GAP_LINES, mut app.scratch).rows, other_counts, app.clock.utc_offset_s)
+                } else { [] }
+            }
             app.shown.diff = if span is .Some(of) {
                 got<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: of.from, to: of.to }), mut app.scratch)
                     ?? ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true }
@@ -759,7 +791,7 @@ pub fn after_frame(mut app: App, is_deck_placed: bool, at_ns: u64) needs { Outsi
     tell(mut app, .Asks { surface: .CardMenu, rows: move card, at_ns })
     place_natives(mut app)
     let menus = app.s.menus()
-    let (waits, is_connected) = (waiting(app.engines), app.s.is_connected)
+    let (waits, is_connected) = (waiting(app.fleet, app.engines), app.s.is_connected)
     if app.told.is_first || menus != app.told.menus { ravine.presenter.MacShellApi.set_menus(menus) }
     if app.told.is_first || waits != app.told.waiting || is_connected != app.told.is_connected { ravine.presenter.MacShellApi.set_status_item(waits, is_connected) }
     app.told = Told { menus, waiting: waits, is_connected, is_first: false }

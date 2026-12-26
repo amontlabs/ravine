@@ -166,8 +166,8 @@ pub enum Event {
     Confirm(ravine.state.Offer)
     Answer(Answer)
     Show(Mode)
-    /// The pointer moved over the lanes, left them, or opened one.
-    Point(ravine.parts.Pointing<ravine.parts.Place>)
+    /// The pointer moved over the lanes, left them, clicked a checkpoint, swept a receipt, or opened a lane.
+    Point(ravine.parts.OverviewAction)
     /// The menu of a computer was asked for by a button that ends at `y`, in the window's points.
     Menu { host: u32, computer: u64, y: f32 }
     /// The line `seq` of a computer's record, where it stops holding, is looked at in its workspace.
@@ -229,6 +229,8 @@ pub struct Screen {
     pub mode: Mode = .Timeline
     /// The place on the lanes under the pointer.
     pub lit: Option<ravine.parts.Place> = .None
+    /// The receipt span swept on a lane, or Shift+click anchor when `from == to`.
+    pub sweep: Option<ravine.parts.LaneSpan> = .None
     pub picked: Option<RowId> = .None
     /// Where the button of the open menu ends, in the window's points from its top.
     pub menu_y: f32 = 0.0
@@ -310,6 +312,10 @@ pub fn Screen.escape(mut screen: Screen) -> bool {
         screen.let_go()
         return true
     }
+    if screen.sweep is .Some(_) {
+        screen.sweep = .None
+        return true
+    }
     let held = screen.naming is .Some(_) || screen.restoring is .Some(_)
     screen.naming = .None
     screen.restoring = .None
@@ -329,6 +335,10 @@ pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, fleet: ravine.pr
     if screen.preview_target() is .Some((host, computer)) {
         let is_covered = s.place != .Overview || screen.mode == .History || s.popover is .Some(_) || s.overlay is .Some(_) || screen.naming is .Some(_)
         if is_covered || spot_of(fleet, host, computer) is .None { screen.let_go() }
+    }
+    if screen.sweep is .Some(span) {
+        let is_covered = s.place != .Overview || screen.mode == .History || s.popover is .Some(_) || s.overlay is .Some(_)
+        if is_covered || find(fleet, { lane, _, _ => lane == span.lane }) is .None { screen.sweep = .None }
     }
 }
 
@@ -351,8 +361,18 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             .Hover { at } => { screen.lit = .Some(at) }
             .Leave => { screen.lit = .None }
             .Open { at } => {
+                screen.sweep = .None
                 let .Some(spot) = find(fleet, { lane, _, _ => lane == at.lane }) else { return [] }
                 return [.Open(.Workspace { host: fleet.hosts[spot.host].index, computer: fleet.hosts[spot.host].computers[spot.at].id })]
+            }
+            .Sweep(span) => { screen.sweep = span }
+            .OpenReceipt(span) => {
+                screen.sweep = .None
+                let .Some(spot) = find(fleet, { lane, _, _ => lane == span.lane }) else { return [] }
+                return [
+                    .Open(.Workspace { host: fleet.hosts[spot.host].index, computer: fleet.hosts[spot.host].computers[spot.at].id })
+                    .Span(.Receipt { from: span.from, to: span.to })
+                ]
             }
         }
         .Menu { host, computer, y } => {
@@ -466,6 +486,7 @@ priv fn alerts_of(data: OverviewData, host: ravine.presenter.FleetHost, computer
     if data.state_of(host.index) is .Some(state) {
         for line in state.projection.ask_lines { if line.computer == computer.id && line.status == .Held { held += 1 } }
     }
+    held = std.num.max(held, computer.waiting_asks)
     let integrity = computer.integrity()
     Alerts {
         state: if host.phase != .Live { .Some(.Quiet) } else if computer.pause_cause is .Some(_) { .Some(.Waiting) }
@@ -720,7 +741,7 @@ priv fn draw_lanes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
                     }
                 }
             }
-            ravine.parts.overview_ridge(mut v, "ridge", "Computers over time", ui.nonneg_f32(width - rail), data.lanes, data.screen.lit, data.picked(), look) { did =>
+            ravine.parts.overview_ridge(mut v, "ridge", "Computers over time", ui.nonneg_f32(width - rail), data.lanes, data.screen.lit, data.picked(), data.screen.sweep, look) { did =>
                 send(.Point(did))
             }
         }
