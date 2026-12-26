@@ -53,6 +53,9 @@ public enum PresenterHostConfig: Hashable, Sendable {
 
 /// Which lines of a record a window lists.
 public struct PresenterRecordFilter: Hashable, Sendable {
+    /// Maximum UTF-8 byte length accepted by Zig's `RecordSearchText` (`api.RecordSearchText.capacity`).
+    public static let maxSearchBytes = 256
+
     public var kinds: Set<RecordQueryKind>?
     public var shows: RecordFilter
     public var search: String
@@ -67,6 +70,42 @@ public struct PresenterRecordFilter: Hashable, Sendable {
         self.search = search
         self.sinceNs = sinceNs
         self.untilNs = untilNs
+    }
+
+    /// Returns the longest prefix of `text` whose UTF-8 encoding is at most `maxSearchBytes` bytes,
+    /// cutting cleanly on a grapheme-cluster boundary (falling back to a Unicode scalar boundary).
+    public static func clampedSearch(_ text: String) -> String {
+        guard text.utf8.count > maxSearchBytes else { return text }
+        var end = text.startIndex
+        var bytes = 0
+        while end < text.endIndex {
+            let next = text.index(after: end)
+            let step = text.utf8.distance(from: end, to: next)
+            if bytes + step > maxSearchBytes { break }
+            bytes += step
+            end = next
+        }
+        if end == text.startIndex {
+            let scalars = text.unicodeScalars
+            var scalarEnd = scalars.startIndex
+            var scalarBytes = 0
+            while scalarEnd < scalars.endIndex {
+                let next = scalars.index(after: scalarEnd)
+                let step = text.utf8.distance(from: scalarEnd, to: next)
+                if scalarBytes + step > maxSearchBytes { break }
+                scalarBytes += step
+                scalarEnd = next
+            }
+            return String(scalars[..<scalarEnd])
+        }
+        return String(text[..<end])
+    }
+
+    /// Returns a copy whose `search` fits within `maxSearchBytes` UTF-8 bytes.
+    public func clamped() -> Self {
+        let bounded = Self.clampedSearch(search)
+        guard bounded != search else { return self }
+        return Self(kinds: kinds, shows: shows, search: bounded, sinceNs: sinceNs, untilNs: untilNs)
     }
 
     var json: JSONValue {

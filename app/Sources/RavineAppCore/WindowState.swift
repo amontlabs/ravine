@@ -29,6 +29,7 @@ public final class WindowState {
         didSet {
             guard activeView != oldValue else { return }
             if selectedRecordSeq != nil { selectedRecordSeq = nil }
+            if recordFilter != PresenterRecordFilter() { recordFilter = PresenterRecordFilter() }
             tracer?.record(category: .store, name: "window.activeView", fields: ["view": Self.traceName(activeView)])
         }
     }
@@ -147,6 +148,7 @@ public final class WindowState {
             historyFilter = nil
             historyComputers = []
             activeView = .overview
+            recordFilter = PresenterRecordFilter()
             selectedRecordSeq = nil
             activeDocks = []
             visiblePanels = []
@@ -475,13 +477,14 @@ public final class WindowState {
             computer: computer,
             lens: lens,
             scope: scope,
-            record: record ?? recordFilter,
+            record: computer == nil ? PresenterRecordFilter() : (record ?? recordFilter).clamped(),
             selected: computer == nil ? nil : resolvedSelected,
             docks: docks ?? activeDocks,
             visiblePanels: visiblePanels ?? self.visiblePanels)
     }
 
     /// Updates any supplied view parameters and pushes the resulting `PresenterView` into `bridge`.
+    /// Leaves local window state unchanged if `bridge.show` fails.
     public func syncView(
         to bridge: PresenterBridge,
         host: HostID? = nil,
@@ -490,7 +493,19 @@ public final class WindowState {
         docks: [PresenterAsk]? = nil,
         visiblePanels: [PresenterView.Panel]? = nil
     ) throws(RavineError) {
-        if let record { recordFilter = record }
+        let nextRecord = record?.clamped()
+        let view = presenterView(
+            record: nextRecord,
+            selected: selected,
+            docks: docks,
+            visiblePanels: visiblePanels)
+        try bridge.show(view, on: host ?? self.host)
+        if let nextRecord {
+            recordFilter = nextRecord
+        } else if activeComputerId != nil {
+            let bounded = recordFilter.clamped()
+            if bounded != recordFilter { recordFilter = bounded }
+        }
         switch selected {
         case .unchanged: break
         case .none: selectedRecordSeq = nil
@@ -498,7 +513,6 @@ public final class WindowState {
         }
         if let docks { activeDocks = docks }
         if let visiblePanels { self.visiblePanels = visiblePanels }
-        try bridge.show(presenterView(), on: host ?? self.host)
     }
 
     private static func traceName(_ view: ActiveView) -> String {

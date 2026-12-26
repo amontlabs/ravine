@@ -1890,6 +1890,36 @@ private final class Desk {
         await desk.close()
     }
 
+    @Test func pastingAnOversizedFilterClampsSafelyAndNeverPoisonsWorkspaceOrHostSwitch() async throws {
+        let desk = try await Desk()
+        let longPath = "/" + String(repeating: "dir/", count: 60) + "🔥漢-" + String(repeating: "segment", count: 10) + ".json"
+        #expect(longPath.utf8.count > 256)
+        let id = try await desk.computer { c in
+            [Desk.host(1000, c, "api.example"),
+             Desk.line(1001, c, "file_change", ["path": .string(longPath), "op": .string("write")])]
+        }
+        // Paste >256 UTF-8 bytes with multi-byte emoji/CJK into the Workspace filter.
+        desk.view.filter.text = longPath
+        let clamped = desk.view.filter.presenterFilter.search
+        #expect(clamped.utf8.count <= 256 && !clamped.isEmpty && longPath.hasPrefix(clamped))
+        try await desk.shows("oversized pasted search still matches without failing record_rows or syncView") {
+            desk.view.record.isCurrent && desk.rows.count == 1
+        }
+        #expect((desk.backend.lastShownView?["record"]?["search"]?.stringValue?.utf8.count ?? 999) <= 256)
+
+        // Switching lenses, returning to Overview, and re-syncing WindowState remain unpoisoned.
+        desk.selectLens(.diff, of: id)
+        desk.draw()
+        try desk.h.window.syncView(to: desk.bridge, host: .local)
+        desk.selectLens(.record, of: id)
+        desk.draw()
+        desk.h.window.showOverview()
+        #expect(desk.h.window.recordFilter == PresenterRecordFilter())
+        try desk.h.window.syncView(to: desk.bridge, host: .local)
+        #expect(desk.backend.lastShownView?["record"]?["search"]?.stringValue == "")
+        await desk.close()
+    }
+
     @Test func theWorkspaceNeedsNoSwiftUINoMonitorAndNoNativeMenu() throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/RavineAppUI/AppKit/Workspace")

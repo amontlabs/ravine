@@ -888,6 +888,11 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
             guard !closed else { throw Self.closedError }
             return showHandler
         }
+        if let search = parsed["record"]?["search"]?.stringValue,
+           search.utf8.count > PresenterRecordFilter.maxSearchBytes
+        {
+            throw .failed(.invalidArgument, message: "invalid_argument")
+        }
         try handler?(parsed)
         try withLocked { () throws(RavineError) in
             guard !closed else { throw Self.closedError }
@@ -1125,6 +1130,11 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
                 return try hostLocked(data).actions
 
             case "record_rows":
+                if let search = data?["filter"]?["search"]?.stringValue,
+                   search.utf8.count > PresenterRecordFilter.maxSearchBytes
+                {
+                    throw .failed(.invalidArgument, message: "invalid_argument")
+                }
                 let h = try hostLocked(data)
                 let computer = data?["computer"]?.uint64Value ?? 0
                 let from = data?["from"]?.uint64Value ?? 0

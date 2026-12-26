@@ -1236,6 +1236,121 @@ import Testing
             #expect(bridge.engineIntegrityFailure() == nil && bridge.damagedAncestor(of: main) == nil)
         }
     }
+
+    /// Raw presenter wire calls refuse `search` longer than 256 UTF-8 bytes in both `TestPresenterBackend`
+    /// and the real Zig `PresenterHandle`, while `WindowState` clamps cleanly on UTF-8 boundaries,
+    /// clears `recordFilter` on navigation and history changes, and never mutates state on a failed `show`.
+    @Test func oversizedRecordSearchRefusedByWireAndClampedAndClearedByWindowState() async throws {
+        let exact256 = String(repeating: "a", count: 256)
+        let over257 = String(repeating: "a", count: 257)
+        let emojiBoundary = String(repeating: "a", count: 254) + "🔥漢" + String(repeating: "z", count: 40)
+        let cjkExact = String(repeating: "b", count: 253) + "漢🔥" + String(repeating: "q", count: 20)
+        let remote = HostID.remote("studio")
+
+        // 1. TestPresenterBackend enforces 256-byte cap on raw show and record_rows.
+        let h = try PresenterHarness(hosts: [.local, remote])
+        let h1 = PresenterTestWire.historyHex(1)
+        let h2 = PresenterTestWire.historyHex(2)
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "alpha", state: .running),
+                PresenterTestWire.computerRow(id: 2, name: "beta", state: .running),
+            ]), on: .local)
+        h.stageProjection(PresenterTestWire.projection(
+            history: h1, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 10, name: "remote-box", state: .running)]), on: remote)
+        h.backend.modifyRecord(host: 0, computer: 1) { rec in
+            rec.rows = [PresenterTestWire.recordRow(seq: 1, computer: 1, timeNs: 1_000, kind: "model_call", fields: ["model": .string("m1")])]
+        }
+
+        try h.bridge.show(PresenterView(computer: 1, record: PresenterRecordFilter(search: exact256)), on: .local)
+        _ = try h.bridge.recordRows(PresenterRecordWindow(computer: 1, filter: PresenterRecordFilter(search: exact256), count: 10), on: .local)
+        #expect(throws: RavineError.failed(.invalidArgument, message: "invalid_argument")) {
+            try h.bridge.show(PresenterView(computer: 1, record: PresenterRecordFilter(search: over257)), on: .local)
+        }
+        #expect(throws: RavineError.failed(.invalidArgument, message: "invalid_argument")) {
+            _ = try h.bridge.recordRows(PresenterRecordWindow(computer: 1, filter: PresenterRecordFilter(search: over257), count: 10), on: .local)
+        }
+
+        // 2. WindowState clamps multi-byte UTF-8 cleanly and never poisons host switching.
+        let wLocal = h.window
+        let wRemote = h.window(for: remote)
+        wLocal.openComputer(1, in: h.bridge.projection(of: .local))
+        try wLocal.syncView(to: h.bridge, host: .local, record: PresenterRecordFilter(search: emojiBoundary))
+        #expect(wLocal.recordFilter.search == String(repeating: "a", count: 254))
+        #expect(wLocal.recordFilter.search.utf8.count == 254)
+        #expect(h.backend.lastShownView?["record"]?["search"]?.stringValue == String(repeating: "a", count: 254))
+
+        try wLocal.syncView(to: h.bridge, host: .local, record: PresenterRecordFilter(search: cjkExact))
+        #expect(wLocal.recordFilter.search == String(repeating: "b", count: 253) + "漢")
+        #expect(wLocal.recordFilter.search.utf8.count == 256)
+
+        // ZWJ grapheme cluster straddling 256 stays intact; pathological >256-byte single cluster falls back to scalars.
+        let zwjStraddle = String(repeating: "x", count: 240) + "👨‍👩‍👧‍👦" + "tail"
+        #expect(PresenterRecordFilter.clampedSearch(zwjStraddle) == String(repeating: "x", count: 240))
+        let singleHugeCluster = "a" + String(repeating: "\u{0301}", count: 160)
+        let clampedCluster = PresenterRecordFilter.clampedSearch(singleHugeCluster)
+        #expect(!clampedCluster.isEmpty && clampedCluster.utf8.count <= 256 && singleHugeCluster.unicodeScalars.starts(with: clampedCluster.unicodeScalars))
+
+        // Direct mutation with oversized search still clamps before wire show & multi-host round-trip.
+        wLocal.recordFilter = PresenterRecordFilter(search: emojiBoundary)
+        try wRemote.syncView(to: h.bridge, host: remote)
+        try wLocal.syncView(to: h.bridge, host: .local)
+        #expect((h.backend.lastShownView?["record"]?["search"]?.stringValue?.utf8.count ?? 999) <= 256)
+
+        // Failed bridge.show does not poison WindowState properties.
+        try wLocal.syncView(to: h.bridge, host: .local, record: PresenterRecordFilter(search: "clean"), selected: .line(7), docks: [PresenterAsk.secrets])
+        h.backend.setShowHandler { _ throws(RavineError) in throw .failed(.invalidArgument, message: "injected") }
+        #expect(throws: RavineError.failed(.invalidArgument, message: "injected")) {
+            try wLocal.syncView(
+                to: h.bridge, host: .local,
+                record: PresenterRecordFilter(search: "rejected"), selected: .line(99), docks: [PresenterAsk.extensions])
+        }
+        h.backend.setShowHandler(nil)
+        #expect(wLocal.recordFilter.search == "clean")
+        #expect(wLocal.selectedRecordSeq == 7)
+        #expect(wLocal.activeDocks == [PresenterAsk.secrets])
+
+        // Leaving computer (switching computer, Overview, or history reset) clears recordFilter.
+        wLocal.openComputer(2, in: h.bridge.projection(of: .local))
+        #expect(wLocal.recordFilter == PresenterRecordFilter())
+        try wLocal.syncView(to: h.bridge, host: .local, record: PresenterRecordFilter(search: "beta-needle"))
+        #expect(wLocal.recordFilter.search == "beta-needle")
+        wLocal.showOverview()
+        #expect(wLocal.recordFilter == PresenterRecordFilter())
+        #expect(wLocal.presenterView().record == PresenterRecordFilter())
+        wLocal.recordFilter = PresenterRecordFilter(search: emojiBoundary)
+        #expect(wLocal.presenterView().record == PresenterRecordFilter(), "Overview never embeds a record filter")
+        try wLocal.syncView(to: h.bridge, host: .local)
+
+        wLocal.openComputer(1, in: h.bridge.projection(of: .local))
+        try wLocal.syncView(to: h.bridge, host: .local, record: PresenterRecordFilter(search: "old-history"))
+        h.stageProjection(PresenterTestWire.projection(
+            history: h2, seq: 1,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "alpha", state: .running)]), on: .local)
+        #expect(wLocal.recordFilter == PresenterRecordFilter(), "history reset clears recordFilter")
+        await h.close()
+
+        // 3. Real Zig PresenterHandle + ravine-e2e-engine agrees 1:1 on raw 256 vs 257 bytes.
+        try await Engines.run(["local": .local]) { on in
+            let cid = try #require(try await on.done(.setUpComputer(name: "cap-box", networkMode: .limited)).computer)
+            try on.bridge.show(PresenterView(computer: cid, record: PresenterRecordFilter(search: exact256)))
+            _ = try on.bridge.recordRows(PresenterRecordWindow(computer: cid, filter: PresenterRecordFilter(search: exact256), count: 10))
+            do {
+                try on.bridge.show(PresenterView(computer: cid, record: PresenterRecordFilter(search: over257)))
+                Issue.record("expected real PresenterHandle.show to refuse >256-byte search")
+            } catch let error as RavineError {
+                #expect(error.code == .invalidArgument)
+            }
+            do {
+                _ = try on.bridge.recordRows(PresenterRecordWindow(computer: cid, filter: PresenterRecordFilter(search: over257), count: 10))
+                Issue.record("expected real PresenterHandle.recordRows to refuse >256-byte search")
+            } catch let error as RavineError {
+                #expect(error.code == .invalidArgument)
+            }
+        }
+    }
 }
 
 /// Engine programs, each on data of its own, followed by one bridge.

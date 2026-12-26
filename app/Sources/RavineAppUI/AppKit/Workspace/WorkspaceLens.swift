@@ -17,7 +17,7 @@ final class LensFilter {
     var presenterFilter: PresenterRecordFilter {
         let selected = kinds == RecordKindFilter.allKinds ? nil : kinds
         let (shows, queryKinds) = RecordKindFilter.diskFilter(for: selected)
-        return PresenterRecordFilter(kinds: queryKinds, shows: shows, search: search)
+        return PresenterRecordFilter(kinds: queryKinds, shows: shows, search: PresenterRecordFilter.clampedSearch(search))
     }
 
     func reset() {
