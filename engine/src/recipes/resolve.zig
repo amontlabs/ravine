@@ -973,7 +973,7 @@ fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u
         error.WriteFailed => {},
     };
 
-    try copyBaseDisk(s, base, disk_path);
+    try copyBaseDisk(s, base, disk_path, cfg.stopping);
     defer s.unlink(disk_path) catch |err| switch (err) {
         error.WriteFailed => {},
     };
@@ -1075,9 +1075,10 @@ fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const 
 
 const store = @import("store.zig");
 
-fn copyBaseDisk(s: *const Sys, from: [:0]const u8, to: [:0]const u8) Error!void {
-    sys.cloneOrCopy(s, from, to, null) catch |err| return switch (err) {
+fn copyBaseDisk(s: *const Sys, from: [:0]const u8, to: [:0]const u8, stopping: ?*const std.atomic.Value(bool)) Error!void {
+    sys.cloneOrCopyCancelable(s, from, to, null, stopping) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => error.Cancelled,
         error.NoSpace, error.AlreadyExists, error.IoFailed => error.IoFailed,
     };
 }

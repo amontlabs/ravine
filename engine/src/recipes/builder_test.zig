@@ -1728,3 +1728,184 @@ test "a kept disk is still there after a restart gave the volume another device 
         try testing.expect(!try store.published(&sys.real, gpa, h.dataDir(), &first.key, id, small_disk));
     }
 }
+
+test "non-CoW fallback copy aborts promptly on stopping and unlinks destination" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var ts: TestSys = .{};
+    defer ts.deinit();
+    const s = ts.ops();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    var plan = (try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64)).*;
+    plan.disk_mib = 3; // 3 MiB kept disk -> 3 fallback 1 MiB chunks.
+    const cfg_build = h.config(&s, &fake);
+    var build: builder.Report = .{};
+    const entry = try builder.ensureBuilt(gpa, &cfg_build, &plan, &fixtures.packages_only_resolved, &build);
+
+    var comp_buf: sys.PathBuf = undefined;
+    const comp_dir = try h.computer(&comp_buf, "cancel-copy");
+
+    const CancelHook = struct {
+        ts: *TestSys,
+        stopping: *std.atomic.Value(bool),
+        chunks: usize = 0,
+
+        fn writeAll(ctx: *anyopaque, fd: sys.Fd, bytes: []const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try sys.real.writeAll(fd, bytes);
+            if (bytes.len == 1024 * 1024) {
+                self.chunks += 1;
+                self.stopping.store(true, .release);
+            }
+        }
+        fn open(ctx: *anyopaque, path: [:0]const u8, mode: sys.OpenMode) sys.OpenError!sys.Fd {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.open(self.ts, path, mode);
+        }
+        fn openDir(ctx: *anyopaque, path: [:0]const u8) sys.OpenError!sys.Fd {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.openDir(self.ts, path);
+        }
+        fn close(ctx: *anyopaque, fd: sys.Fd) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            TestSys.vtable.close(self.ts, fd);
+        }
+        fn pwriteAll(ctx: *anyopaque, fd: sys.Fd, bytes: []const u8, offset: u64) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.pwriteAll(self.ts, fd, bytes, offset);
+        }
+        fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.readFull(self.ts, fd, buf);
+        }
+        fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.preadFull(self.ts, fd, buf, offset);
+        }
+        fn flush(ctx: *anyopaque, fd: sys.Fd) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.flush(self.ts, fd);
+        }
+        fn flushDir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.flushDir(self.ts, path);
+        }
+        fn truncate(ctx: *anyopaque, fd: sys.Fd, len: u64) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.truncate(self.ts, fd, len);
+        }
+        fn unlink(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.unlink(self.ts, path);
+        }
+        fn rmdir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.rmdir(self.ts, path);
+        }
+        fn rename(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.rename(self.ts, from, to);
+        }
+        fn renameOrSwap(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!sys.Placed {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.renameOrSwap(self.ts, from, to);
+        }
+        fn mkdirPrivate(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.mkdirPrivate(self.ts, path);
+        }
+        fn mkdirExclusive(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.mkdirExclusive(self.ts, path);
+        }
+        fn stat(ctx: *anyopaque, path: [:0]const u8) sys.OpenError!sys.Info {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.stat(self.ts, path);
+        }
+        fn fstat(ctx: *anyopaque, fd: sys.Fd) sys.ReadError!sys.Info {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.fstat(self.ts, fd);
+        }
+        fn listDir(ctx: *anyopaque, a: std.mem.Allocator, path: [:0]const u8) (sys.OpenError || error{OutOfMemory})![][]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.listDir(self.ts, a, path);
+        }
+        fn filesAmong(ctx: *anyopaque, path: [:0]const u8, names: []const []const u8) sys.OpenError!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.filesAmong(self.ts, path, names);
+        }
+        fn lockExclusive(ctx: *anyopaque, fd: sys.Fd) sys.LockError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.lockExclusive(self.ts, fd);
+        }
+        fn realpath(ctx: *anyopaque, path: [:0]const u8, out: *[sys.path_max]u8) sys.OpenError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.realpath(self.ts, path, out);
+        }
+        fn geteuid(ctx: *anyopaque) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.geteuid(self.ts);
+        }
+        fn wallNs(ctx: *anyopaque) sys.ClockError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.wallNs(self.ts);
+        }
+        fn awakeNs(ctx: *anyopaque) sys.ClockError!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.awakeNs(self.ts);
+        }
+        fn randomBytes(ctx: *anyopaque, buf: []u8) sys.EntropyError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return TestSys.vtable.randomBytes(self.ts, buf);
+        }
+        const vtable: sys.Sys.VTable = .{
+            .open = open,
+            .openDir = openDir,
+            .close = close,
+            .writeAll = writeAll,
+            .pwriteAll = pwriteAll,
+            .readFull = readFull,
+            .preadFull = preadFull,
+            .flush = flush,
+            .flushDir = flushDir,
+            .truncate = truncate,
+            .unlink = unlink,
+            .rmdir = rmdir,
+            .rename = rename,
+            .renameOrSwap = renameOrSwap,
+            .mkdirPrivate = mkdirPrivate,
+            .mkdirExclusive = mkdirExclusive,
+            .stat = stat,
+            .fstat = fstat,
+            .listDir = listDir,
+            .filesAmong = filesAmong,
+            .lockExclusive = lockExclusive,
+            .realpath = realpath,
+            .geteuid = geteuid,
+            .wallNs = wallNs,
+            .awakeNs = awakeNs,
+            .randomBytes = randomBytes,
+        };
+    };
+
+    var stopping: std.atomic.Value(bool) = .init(false);
+    var hook: CancelHook = .{ .ts = &ts, .stopping = &stopping };
+    const cancel_sys: sys.Sys = .{ .ctx = &hook, .vtable = &CancelHook.vtable };
+    var cfg_stamp = h.config(&cancel_sys, &fake);
+    cfg_stamp.stopping = &stopping;
+
+    var asked = builder.Asked.of(plan.recipe);
+    asked.disk_mib = 3;
+    try testing.expectError(error.Cancelled, builder.stamp(gpa, &cfg_stamp, &entry.key, comp_dir, asked));
+    try testing.expectEqual(@as(usize, 1), hook.chunks);
+
+    // Neither destination disk.raw nor any stamp-* temp file remains.
+    var disk_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&disk_buf, "{s}/{s}", .{ comp_dir, store.disk_file })));
+    const entry_names = try h.entryNames(&entry.key);
+    defer gpa.free(entry_names);
+    try testing.expect(std.mem.indexOf(u8, entry_names, "stamp-") == null);
+}

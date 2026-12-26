@@ -354,9 +354,14 @@ fn alarmExit(line_open: bool, for_copy: bool) c_int {
 }
 
 /// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
-/// `engine follow` runs.
+/// `engine follow` runs. While a recipe build runs, sets `stop` so the build cleans up its
+/// helper instead of exiting immediately and orphaning the build VM.
 fn onPipe(_: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
+    if (building_recipe.load(.acquire)) {
+        stop.store(true, .release);
+        return;
+    }
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.PIPE))));
 }
 
@@ -525,6 +530,35 @@ test "early failures before argument parsing exit 2 in text and JSON" {
         const want = try std.fmt.bufPrint(&want_buf, "\"error\":\"{s}\",\"exit\":2", .{failure.nameOf(f)});
         try testing.expect(std.mem.indexOf(u8, json_w.buffered(), want) != null);
     }
+}
+
+test "onPipe sets stop instead of exiting 141 while building_recipe is active" {
+    const testing = std.testing;
+    const runChild = struct {
+        fn go(is_building: bool) !u8 {
+            const pid = std.c.fork();
+            if (pid < 0) return error.ForkFailed;
+            if (pid == 0) {
+                building_recipe.store(is_building, .release);
+                stop.store(false, .release);
+                onPipe(.PIPE);
+                // Reached only when onPipe returned instead of calling _exit(141).
+                std.c._exit(if (stop.load(.acquire)) 0 else 2);
+            }
+            var status: c_int = 0;
+            while (std.c.waitpid(pid, &status, 0) < 0) {
+                if (std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
+            }
+            const ustatus: u32 = @bitCast(status);
+            try testing.expect(std.c.W.IFEXITED(ustatus));
+            return std.c.W.EXITSTATUS(ustatus);
+        }
+    }.go;
+
+    // While a recipe build is running, SIGPIPE sets stop=true and returns so cleanup runs.
+    try testing.expectEqual(@as(u8, 0), try runChild(true));
+    // Contrast: outside a recipe build, SIGPIPE exits immediately with 141 (128 + SIGPIPE).
+    try testing.expectEqual(@as(u8, 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.PIPE)))), try runChild(false));
 }
 
 test {

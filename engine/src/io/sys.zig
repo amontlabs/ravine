@@ -670,12 +670,33 @@ pub fn sharePath(from: [:0]const u8, to: [:0]const u8) ShareError!void {
 }
 
 pub const CloneError = error{ NoSpace, AlreadyExists, OutOfMemory, IoFailed };
+pub const CloneCancelableError = CloneError || error{Cancelled};
 
 /// Copies `from` to `to` (which must not exist): tries a block-sharing clone (`clonefile` on
 /// Darwin, `FICLONE` on Linux) when `s == &real`, else falls back to a 1 MiB buffered copy
 /// through `s`, flushed. When `mode` is non-null and `s == &real`, applies `chmod(to, mode.?)`. A
 /// copy of a locked file is not locked, and whatever fails, `to` is removed again.
 pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c.mode_t) CloneError!void {
+    cloneOrCopyCancelable(s, from, to, mode, null) catch |err| return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.AlreadyExists => error.AlreadyExists,
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
+        // `stopping` is null, so cancellation cannot occur.
+        error.Cancelled => error.IoFailed,
+    };
+}
+
+/// As `cloneOrCopy`, checking `stopping` between chunks of the non-CoW fallback copy loop. When
+/// `stopping` becomes true, closes and unlinks `to` and returns `error.Cancelled`.
+pub fn cloneOrCopyCancelable(
+    s: *const Sys,
+    from: [:0]const u8,
+    to: [:0]const u8,
+    mode: ?c.mode_t,
+    stopping: ?*const std.atomic.Value(bool),
+) CloneCancelableError!void {
+    if (stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
     if (s == &real) {
         if (sharePath(from, to)) |_| {
             errdefer unlink(to) catch |err| switch (err) {
@@ -707,11 +728,14 @@ pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c
     const buf = std.heap.page_allocator.alloc(u8, 1024 * 1024) catch return error.OutOfMemory;
     defer std.heap.page_allocator.free(buf);
     while (true) {
+        if (stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
         const n = s.readFull(src, buf) catch return error.IoFailed;
         if (n == 0) break;
+        if (stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
         if (s == &real) {
             var done: usize = 0;
             while (done < n) {
+                if (stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
                 const rc = c.write(dst, buf[done..n].ptr, n - done);
                 if (rc < 0) switch (errnoOf(rc)) {
                     .INTR => continue,
@@ -726,6 +750,7 @@ pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c
         }
         if (n < buf.len) break;
     }
+    if (stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
     s.flush(dst) catch return error.IoFailed;
     if (mode) |m| if (s == &real) {
         chmod(to, m) catch return error.IoFailed;
@@ -2080,6 +2105,55 @@ test "a copy of a file reached through a link is a file of its own, or none" {
     try std.testing.expectEqual(@as(c_int, 0), c.symlink(target.ptr, from.ptr));
     try std.testing.expectError(error.IoFailed, cloneOrCopy(&real, from, to, 0o600));
     try std.testing.expectError(error.NotFound, stat(to));
+}
+
+test "cloneOrCopyCancelable aborts on stopping and removes partial destination" {
+    var td = try testdir.make();
+    defer td.remove();
+    const size: usize = 3 * 1024 * 1024;
+    const payload = try std.testing.allocator.alloc(u8, size);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 0x3c);
+    var from_buf: PathBuf = undefined;
+    const from = try pathZ(&from_buf, "{s}/src.raw", .{td.path()});
+    {
+        const fd = try open(from, .write_create);
+        defer close(fd);
+        try writeAll(fd, payload);
+    }
+    var to_buf: PathBuf = undefined;
+    const to = try pathZ(&to_buf, "{s}/dst.raw", .{td.path()});
+
+    const Wrapper = struct {
+        stopping: *std.atomic.Value(bool),
+        chunks: usize = 0,
+        cancel_after: ?usize = null,
+
+        fn writeAllHook(ctx: *anyopaque, fd: Fd, bytes: []const u8) WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try real.writeAll(fd, bytes);
+            self.chunks += 1;
+            if (self.cancel_after) |n| if (self.chunks >= n) self.stopping.store(true, .release);
+        }
+    };
+    var vt = real.vtable.*;
+    vt.writeAll = Wrapper.writeAllHook;
+
+    // 1. Cancel after first 1 MiB chunk -> error.Cancelled, only 1 chunk written, dst unlinked.
+    var stopping: std.atomic.Value(bool) = .init(false);
+    var w: Wrapper = .{ .stopping = &stopping, .cancel_after = 1 };
+    const s: Sys = .{ .ctx = &w, .vtable = &vt };
+    try std.testing.expectError(error.Cancelled, cloneOrCopyCancelable(&s, from, to, null, &stopping));
+    try std.testing.expectEqual(@as(usize, 1), w.chunks);
+    try std.testing.expectError(error.NotFound, stat(to));
+
+    // 2. Contrast: without cancellation, all 3 chunks copy cleanly.
+    stopping.store(false, .release);
+    w.chunks = 0;
+    w.cancel_after = null;
+    try cloneOrCopyCancelable(&s, from, to, null, &stopping);
+    try std.testing.expectEqual(@as(usize, 3), w.chunks);
+    try std.testing.expectEqual(@as(u64, size), (try stat(to)).size);
 }
 
 test "removing a tree that is a link removes the link, and nothing of what it leads to" {
