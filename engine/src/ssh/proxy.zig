@@ -210,7 +210,10 @@ pub fn check(gpa: std.mem.Allocator, parent: Parent, policy: guard.Policy) Check
     while (true) : (depth += 1) {
         if (depth >= chain_max) return .{ .failed = .stdio_without_outer };
         var level_policy = policy;
-        if (depth > 0) level_policy.computer = null;
+        if (depth > 0) {
+            level_policy.computer = null;
+            level_policy.host = null;
+        }
         switch (checkOne(gpa, level, level_policy)) {
             .allowed => |f| if (depth == 0) {
                 facts = f;

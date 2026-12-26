@@ -319,8 +319,8 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     if (policy.computer) |computer| {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
         if (!runsProxyOf(command, computer, policy.host)) return refuse(.other_computer, "proxycommand", command);
+        if (policy.host != null and facts.fdpass) return refuse(.proxy_fdpass, "proxyusefdpass", fdpass_val);
     }
-    if (policy.host != null and facts.fdpass) return refuse(.proxy_fdpass, "proxyusefdpass", fdpass_val);
     return .{ .allowed = facts };
 }
 
@@ -1321,6 +1321,12 @@ test "ProxyUseFdpass=yes is refused when policy.host is set and allowed for loca
     }
     // Contrast: local computer (policy.host == null) with ProxyUseFdpass=yes is allowed.
     switch (judge(plain, .{ .computer = 1 })) {
+        .allowed => |f| try testing.expect(f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
+    // Contrast: outer ProxyJump hop (policy.computer == null) with ProxyUseFdpass=yes is allowed
+    // even if policy.host is still set.
+    switch (judge(plain, .{ .computer = null, .host = "devbox" })) {
         .allowed => |f| try testing.expect(f.fdpass),
         .refused => return error.TestUnexpectedResult,
     }
