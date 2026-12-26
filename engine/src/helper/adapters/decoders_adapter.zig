@@ -1335,6 +1335,79 @@ test "HIGH-1: model route path normalization across all readings and ambiguous c
     try testing.expect(std.mem.find(u8, split_model.record, "\"why\":\"ambiguous-model-route\"") != null);
 }
 
+test "JUDGE HIGH-1: routeOf fails closed on null readings, path-override headers, and null vs non-null model" {
+    const gpa = testing.allocator;
+    var rb: [16384]u8 = undefined;
+
+    // 1. `..` above root fails normalizePath -> must fail closed with 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        const up = try callOnce(mode, "api.anthropic.com", "/../v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!up.sent);
+        try testing.expectEqualStrings("400", &up.status);
+        try testing.expect(std.mem.find(u8, up.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 2. >4096-byte slash-padded path fails normalizePath -> must fail closed with 400.
+    {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const body = "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}";
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(gpa);
+        try req.appendSlice(gpa, "POST ");
+        try req.appendNTimes(gpa, '/', 4100);
+        try req.print(gpa, "v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        const cfg = try boundary.config.parse(gpa, modelPolicy("open", "api.anthropic.com"));
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req.items, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 3. Mixed readings where one fails normalizePath (`..` above root) and another resolves to a route -> 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        const mixed = try callOnce(mode, "api.anthropic.com", "/a%2fb/../../v1/messages;x=%2fresponses", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!mixed.sent);
+        try testing.expectEqualStrings("400", &mixed.status);
+        try testing.expect(std.mem.find(u8, mixed.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 4. Path-override header (`X-Original-URL`) on a model host -> must fail closed with 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const req = "POST /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Original-URL: /v1/messages\r\nContent-Length: 2\r\n\r\n{}";
+        const cfg = try boundary.config.parse(gpa, modelPolicy(mode, "api.anthropic.com"));
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 5. Same format where one reading extracts null model and another extracts non-null model -> 400.
+    const semi_models = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta/models;x/gemini-2.5-pro:generateContent", "{\"contents\":[]}", &rb);
+    try testing.expect(!semi_models.sent);
+    try testing.expectEqualStrings("400", &semi_models.status);
+    try testing.expect(std.mem.find(u8, semi_models.record, "\"why\":\"ambiguous-model-route\"") != null);
+
+    // 6. Explicit policy deny rule on a model host still records its policy refusal first.
+    {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const denied_policy =
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.anthropic.com"],"read":["api.anthropic.com"],"model_hosts":["api.anthropic.com"],"roots":"r","secrets":[],"rules":[{"id":"no-ant-post","action":"deny","host":"api.anthropic.com","method":"POST"}]}
+        ;
+        const req = "POST /../v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n{}";
+        const cfg = try boundary.config.parse(gpa, denied_policy);
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"denied-by-rule\",\"rule\":\"no-ant-post\"") != null);
+    }
+}
+
 test "MEDIUM-1: zlib/raw-deflate polyglot and raw-deflate held model requests are refused" {
     const gpa = testing.allocator;
     var adapter = Adapter.init(gpa);

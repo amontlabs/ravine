@@ -145,8 +145,8 @@ request {
   # object's `url`, and `file_data` that is no bytes. Bytes inline (`data:`, or `file_data` in
   # base64) and a file of the account (`file_id`) are sent with the request. The addresses a
   # reply's citations name are history, not fetched.
-  on string begin number bool input.content.annotations.url { }
-  on string input.(content|output).*, input.(content|output).*.*
+  on string begin number bool input.content.annotations.url, input.tools.server_url { }
+  on string input.(content|output).*, input.(content|output).*.*, input.*, input.*.*
       if key ends "_url" or key == "url" "file_data" {
     if first { unset bad_data }
     if not base64 { set bad_data }
@@ -156,20 +156,31 @@ request {
       }
     }
   }
-  on number bool input.(content|output).*, input.(content|output).*.*
+  on number bool input.(content|output).*, input.(content|output).*.*, input.*, input.*.*
       if key ends "_url" or key == "url" "file_data" {
     declare unknown "url_source"
   }
-  on begin input.(content|output).* if key == "url" "file_data" {
+  on begin input.(content|output).(image_url|video_url|audio_url|file_url) { }
+  on begin input.(content|output).*, input.*
+      if key == "url" "file_data" or (key ends "_url" and not key == "image_url" "video_url" "audio_url" "file_url") {
     declare unknown "url_source"
   }
-  on begin input.(content|output).*.* if key ends "_url" or key == "url" "file_data" {
+  on begin input.(content|output).*.*, input.*.*
+      if key ends "_url" or key == "url" "file_data" {
     declare unknown "url_source"
   }
-  on string input.* if key ends "_url" {
-    whole { if not text starts_ci "data:" { declare provider "url_source" } }
+  on string input.(content|output).(image_url|video_url|audio_url|file_url).*,
+      input.(image_url|video_url|audio_url|file_url).*
+      if last and not key == "url" "detail" {
+    declare unknown "url_source"
   }
-  on begin number bool input.* if key ends "_url" {
+  on begin input.(content|output).(image_url|video_url|audio_url|file_url).*,
+      input.(image_url|video_url|audio_url|file_url).* {
+    declare unknown "url_source"
+  }
+  on number bool input.(content|output).(image_url|video_url|audio_url|file_url).*,
+      input.(image_url|video_url|audio_url|file_url).*
+      if not key == "url" "detail" {
     declare unknown "url_source"
   }
 

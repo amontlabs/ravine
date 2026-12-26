@@ -131,7 +131,7 @@ ended.
 |---|---|
 | `object`, `array` | The container that begins or ends is one. |
 | `first`, `last`, `empty` | The piece of the string is its first, its last, or is empty. |
-| `base64` | Every byte of the string piece is a base64 / base64url character (`A-Za-z0-9+/_-=`). |
+| `base64` | Every byte of the string piece is a base64 / base64url character (`A-Za-z0-9+/_-=`) or line wrap (`\r`/`\n`). |
 | `cut` | Inside `whole`: the string did not fit. |
 | `wrapped` | The path starts with the envelope. |
 | `key` | The text of the key was short enough to keep (48 bytes). |

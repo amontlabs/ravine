@@ -2492,8 +2492,10 @@ const HostFrames = struct {
         if (f.comp_dec) |*d| {
             try d.endMessage(sc, &sink);
         }
+        if (f.raw) |d| d.finish();
         try f.refuseFound();
         if (sink.failed) |err| return err;
+        if (f.raw) |d| d.reset();
         f.comp_active = false;
         f.taken = 0;
         if (f.r) |r| {
@@ -3068,30 +3070,31 @@ const Exchange = struct {
     /// Evaluates every triggered `rules.Reading` normalization of `path` (mirroring `rules.zig`)
     /// instead of matching raw `path` directly, so percent-encoded segments normalize before
     /// extracting model names and `keep_empty_for_dots` / semicolon-stripping paths cannot slip past
-    /// model inspection. Refuses with `error.AmbiguousRoute` when two readings match different
-    /// formats or different non-null model names.
-    fn routeOf(self: *Exchange, path: []const u8) error{AmbiguousRoute}!?model.Route {
+    /// model inspection. Refuses with `error.AmbiguousRoute` on path-override headers, if any
+    /// triggered reading fails to normalize, or if two readings match different formats or
+    /// incompatible model names (including null vs non-null).
+    fn routeOf(self: *Exchange, path: []const u8, path_overridden: bool) error{AmbiguousRoute}!?model.Route {
         if (!self.isModelHost()) return null;
         const d = self.conn.shared.decoders orelse return null;
+        if (path_overridden) return error.AmbiguousRoute;
         const differing: rules.Reading.Flags = @bitCast(rules.Reading.triggeredBy(path));
         var norm_buf: [rules.request_path_max]u8 = undefined;
         var matched: ?model.Route = null;
         for (0..rules.readings_max) |i| {
             const flags: rules.Reading.Flags = @intCast(i);
             if (flags & ~differing != 0) continue;
-            const read = rules.normalizePath(path, &norm_buf, @bitCast(flags)) orelse continue;
+            const read = rules.normalizePath(path, &norm_buf, @bitCast(flags)) orelse return error.AmbiguousRoute;
             const r = d.route(std.mem.trimEnd(u8, read, "/")) orelse continue;
             if (matched) |*prev| {
                 if (prev.format != r.format or !std.mem.eql(u8, prev.name, r.name)) {
                     return error.AmbiguousRoute;
                 }
+                if ((prev.model == null) != (r.model == null)) {
+                    return error.AmbiguousRoute;
+                }
                 if (r.model) |m| {
                     if (prev.model) |pm| {
                         if (!std.mem.eql(u8, pm, m)) return error.AmbiguousRoute;
-                    } else {
-                        if (m.len > self.route_path.len) return error.AmbiguousRoute;
-                        @memcpy(self.route_path[0..m.len], m);
-                        prev.model = self.route_path[0..m.len];
                     }
                 }
             } else {
@@ -3514,15 +3517,19 @@ const Exchange = struct {
         var mode = try self.modeNow();
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
-        const route: ?model.Route = self.routeOf(path) catch |err| switch (err) {
+        const route_res = self.routeOf(path, request.overrides(head).path);
+        const route_for_refusal: ?model.Route = route_res catch |err| switch (err) {
+            error.AmbiguousRoute => null,
+        };
+        var rule_text: policy.RuleText = undefined;
+        var allowed = self.askRules(head, &request, route_for_refusal, &rule_text) orelse return false;
+        const route: ?model.Route = route_res catch |err| switch (err) {
             error.AmbiguousRoute => {
                 self.note("\"request-refused\",\"why\":\"ambiguous-model-route\"", .{});
-                self.answer("400 Bad Request", "request path matches more than one model route");
+                self.answer("400 Bad Request", "request path is invalid or matches more than one model route");
                 return false;
             },
         };
-        var rule_text: policy.RuleText = undefined;
-        var allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
         // A request the rules let go now, whose host was never reached: reaching it takes as long as
         // its resolver and the host do, so it is decided again after. One held is reached once your
         // yes lets it go, and decided again there (`readyAfterHold`).
@@ -13282,4 +13289,30 @@ test "HIGH-2: relayHeldWhole strips hex secret hidden in gzip FCOMMENT" {
     // The rewritten gzip body must NOT contain the hex secret from FCOMMENT.
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, got, &hex_secret));
     try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"reply-rewritten\",\"why\":\"value-in-a-compressed-reply\"") != null);
+}
+
+test "JUDGE LOW-4: HostFrames.finishCompressed flushes pending escaped raw bytes before releasing a live message" {
+    const gpa = testing.allocator;
+    const secret = "VAL-k-0123456789abcdef";
+    const mask: [secret.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = secret, .mask = &mask }}, .{ .mode = .whole });
+    defer set.deinit(gpa);
+    // Trailing semicolon-less HTML numeric entity `&#102` ('f') completes `secret` only when flushed.
+    const payload = "VAL-k-0123456789abcde&#102";
+    var blocks: std.ArrayList(u8) = .empty;
+    defer blocks.deinit(gpa);
+    var hdr: [5]u8 = .{ 0x00, 0, 0, 0, 0 };
+    std.mem.writeInt(u16, hdr[1..3], @intCast(payload.len), .little);
+    std.mem.writeInt(u16, hdr[3..5], ~@as(u16, @intCast(payload.len)), .little);
+    try blocks.appendSlice(gpa, &hdr);
+    try blocks.appendSlice(gpa, payload);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try ws.writeFrame(&wire, gpa, .binary, true, true, null, blocks.items);
+
+    // Must fail on `feed` (during `finishCompressed`), BEFORE connection close / `frames.finish()`!
+    var frames: HostFrames = .{ .r = null, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+    defer frames.deinit();
+    try testing.expectError(error.ValueInCompressedFrame, frames.feed(wire.items, 1000));
+    try testing.expectEqual(@as(usize, 0), frames.outgoing().len);
 }

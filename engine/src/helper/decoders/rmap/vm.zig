@@ -35,7 +35,7 @@ fn keyHash(text: []const u8) u8 {
 
 fn isBase64Byte(b: u8) bool {
     return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or
-        b == '+' or b == '/' or b == '-' or b == '_' or b == '=';
+        b == '+' or b == '/' or b == '-' or b == '_' or b == '=' or b == '\r' or b == '\n';
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

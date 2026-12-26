@@ -120,10 +120,22 @@ request {
       if key ends "_url" or key == "url" "file_data" {
     declare unknown "url_source"
   }
-  on begin messages.content.* if key == "url" "file_data" {
+  on begin messages.content.*
+      if key == "url" "file_data" or (key ends "_url" and not key == "image_url" "video_url" "audio_url" "file_url") {
     declare unknown "url_source"
   }
   on begin messages.content.*.* if key ends "_url" or key == "url" "file_data" {
+    declare unknown "url_source"
+  }
+  on string messages.content.(image_url|video_url|audio_url|file_url).*
+      if last and not key == "url" "detail" {
+    declare unknown "url_source"
+  }
+  on begin messages.content.(image_url|video_url|audio_url|file_url).* {
+    declare unknown "url_source"
+  }
+  on number bool messages.content.(image_url|video_url|audio_url|file_url).*
+      if not key == "url" "detail" {
     declare unknown "url_source"
   }
 
