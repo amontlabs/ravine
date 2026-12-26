@@ -1,5 +1,6 @@
 internal import CRavineClient
 import Foundation
+import RavineClient
 
 /// One `RavineClient` handle of `libravine_client`, closed at most once: by `close()`, by
 /// `RavineLibrary.shutdown()`, or when the object goes away.
@@ -33,7 +34,7 @@ public final class RavineClientHandle: @unchecked Sendable {
 
     /// The registered handle of a raw id: one the library issued, or in tests of its refusals one
     /// it never did.
-    static func wrapping(raw: UInt64) -> RavineClientHandle {
+    package static func wrapping(raw: UInt64) -> RavineClientHandle {
         let handle = RavineClientHandle(raw: raw)
         RavineLibrary.register(handle, raw: raw)
         return handle
@@ -80,7 +81,7 @@ public final class RavineClientHandle: @unchecked Sendable {
     }
 
     /// The raw id to pass to the library, or `handleClosed` once the handle is closing.
-    func openRaw() throws(RavineError) -> UInt64 {
+    package func openRaw() throws(RavineError) -> UInt64 {
         cond.lock()
         defer { cond.unlock() }
         guard case .open(let raw) = state else { throw .failed(.handleClosed, message: "handle_closed") }
@@ -179,77 +180,5 @@ public final class RavineClientHandle: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         if resyncMarks == generation { owesResync = false }
-    }
-}
-
-/// Calls `body` with `text` as a borrowed `RavineStr`, valid during the call only. Its pointer is
-/// never NULL, even for empty text: `{NULL, 0}` means "none" to some calls.
-func withRavineStr<R>(_ text: String, _ body: (RavineStr) throws -> R) rethrows -> R {
-    var copy = text
-    return try copy.withUTF8 { buf in
-        guard let base = buf.baseAddress else {
-            var zero: CChar = 0
-            return try withUnsafePointer(to: &zero) { try body(RavineStr(ptr: $0, len: 0)) }
-        }
-        return try base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
-            try body(RavineStr(ptr: ptr, len: buf.count))
-        }
-    }
-}
-
-/// Calls `body` with `bytes` as a borrowed `RavineStr`, as `withRavineStr` does with a text.
-func withRavineStr<R>(_ bytes: Data, _ body: (RavineStr) -> R) -> R {
-    bytes.withUnsafeBytes { raw in
-        withUnsafePointer(to: CChar(0)) { none in
-            body(RavineStr(ptr: raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none, len: raw.count))
-        }
-    }
-}
-
-/// Calls `body` with `text` as `withRavineStr` does, or with `{NULL, 0}` when there is none.
-func withOptionalRavineStr<R>(_ text: String?, _ body: (RavineStr) throws -> R) rethrows -> R {
-    if let text { return try withRavineStr(text, body) }
-    return try body(RavineStr(ptr: nil, len: 0))
-}
-
-/// Calls `body` with `texts` as borrowed `RavineStr`s, all valid during the call only.
-func withRavineStrs<R>(_ texts: [String], _ body: (UnsafeBufferPointer<RavineStr>) throws -> R) rethrows -> R {
-    let totalBytes = texts.reduce(1) { $0 + $1.utf8.count }
-    var bytes: [CChar] = []
-    bytes.reserveCapacity(totalBytes)
-    var ranges: [Range<Int>] = []
-    ranges.reserveCapacity(texts.count)
-    for t in texts {
-        let start = bytes.count
-        var copy = t
-        copy.withUTF8 { buf in
-            if let base = buf.baseAddress, buf.count > 0 {
-                base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
-                    bytes.append(contentsOf: UnsafeBufferPointer(start: ptr, count: buf.count))
-                }
-            }
-        }
-        ranges.append(start..<bytes.count)
-    }
-    // One byte more, so the pointer of every text, even an empty one, points into the buffer.
-    bytes.append(0)
-    return try bytes.withUnsafeBufferPointer { all in
-        var strs: [RavineStr] = []
-        strs.reserveCapacity(ranges.count)
-        let base = all.baseAddress!
-        for r in ranges {
-            strs.append(RavineStr(ptr: base + r.lowerBound, len: r.count))
-        }
-        return try strs.withUnsafeBufferPointer { try body($0) }
-    }
-}
-
-/// Calls `body` with `spec` as a borrowed `RavineImportSpec`, its paths valid during the call only.
-func withImportSpec<R>(_ spec: ImportSpec, _ body: (UnsafePointer<RavineImportSpec>) throws -> R) rethrows -> R {
-    try withRavineStrs([spec.source, spec.dest]) { s in
-        var c = RavineImportSpec(
-            source: s[0], dest: s[1],
-            include_ignored: spec.includeIgnored, include_env: spec.includeEnv, https_remotes: spec.httpsRemotes)
-        return try withUnsafePointer(to: &c) { try body($0) }
     }
 }

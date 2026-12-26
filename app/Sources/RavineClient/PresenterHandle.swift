@@ -319,8 +319,8 @@ public protocol PresenterClient: AnyObject, Sendable {
 
 /// One presenter of `libravine_client`: its eleven functions, and nothing decided about what they say.
 ///
-/// Every call but `close` returns at once and may come from any thread. It needs no `RavineLibrary`: a
-/// presenter is no handle of that library's table.
+/// Every call but `close` returns at once and may come from any thread. It needs no global client
+/// initialization: a presenter owns its own lifecycle.
 ///
 /// `watch` is the one way to wait for what moved on. The presenter owns the descriptor it waits on and
 /// closes it with itself, and a descriptor closed while a dispatch source still watches it is a crash, or

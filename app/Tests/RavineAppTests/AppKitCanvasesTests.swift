@@ -619,12 +619,10 @@ import Testing
 
     @Test func theFocusRingShowsOnlyForTheKeyboard() {
         let bench = Bench()
+        let keys = KeyboardFocusTracker()
+        bench.canvas.focusTracker = keys
         let stage = Stage(bench.canvas)
-        let keys = KeyboardFocusTracker.shared
-        defer {
-            stage.close()
-            keys.note(type: .leftMouseDown, keyCode: nil)
-        }
+        defer { stage.close() }
         keys.note(type: .leftMouseDown, keyCode: nil)
         #expect(stage.makeFirstResponder(bench.canvas))
         #expect(bench.shape(.focusRing, stroked: true) == nil)

@@ -40,12 +40,18 @@ let package = Package(
         ),
         // The program alone: its `@main` type shows the scenes of `RavineAppUI`.
         .executableTarget(name: "RavineApp", dependencies: ["RavineClient", "RavineAppCore", "RavineAppUI"]),
+        // Legacy handle-based FFI client and transport wrappers: test-only (0 bytes shipped in `Ravine.app`).
+        .target(
+            name: "RavineLegacyFFI",
+            dependencies: ["CRavineClient", "RavineClient"],
+            path: "Tests/RavineLegacyFFI"
+        ),
         // What test targets share: the gate that runs one suite at a time on `libravine_client`, and the
         // engine programs a test runs.
         .target(name: "RavineTestSupport", path: "Tests/RavineTestSupport"),
         .testTarget(
             name: "RavineClientTests",
-            dependencies: ["RavineClient", "CRavineClient", "RavineTestSupport"],
+            dependencies: ["RavineClient", "RavineLegacyFFI", "CRavineClient", "RavineTestSupport"],
             resources: [.copy("Fixtures")]
         ),
         .testTarget(
@@ -53,9 +59,12 @@ let package = Package(
             dependencies: ["RavineAppCore", "RavineClient", "RavineAppUI", "RavineTestSupport"],
             resources: [.copy("Fixtures")]
         ),
-        // End to end: the store, the client and the library against real engine programs, which
-        // `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
-        .testTarget(name: "RavineE2ETests", dependencies: ["RavineAppCore", "RavineClient", "RavineTestSupport"]),
+        // End to end: the presenter bridge, window state and engine library against real engine programs,
+        // which `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
+        .testTarget(
+            name: "RavineE2ETests",
+            dependencies: ["RavineAppCore", "RavineClient", "RavineLegacyFFI", "RavineTestSupport"]
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

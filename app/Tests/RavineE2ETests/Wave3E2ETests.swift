@@ -5,10 +5,11 @@ import Testing
 
 @testable import RavineAppCore
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 // ---------------------------------------------------------------------------------------------
-// Wave 3: the store, the client and the library against `ravine-e2e-engine`, attacked through
-// rebuilt and killed engines and through a secret's whole way out
+// Wave 3: the presenter bridge, window state and library against `ravine-e2e-engine`, attacked
+// through rebuilt and killed engines and through a secret's whole way out
 // ---------------------------------------------------------------------------------------------
 
 extension RavineE2ETests {
@@ -29,36 +30,34 @@ extension RavineE2ETests {
         }
 
         /// W3-1. A view draws a link and a computer in one history, and its click reaches the
-        /// store once the store shows the engine's next history, whose link and computer have the
-        /// same numbers. The view passes the history it drew in, as the links' rows and the
-        /// workspace's forms already keep it: the store must refuse to send the call. Before the
-        /// fix the store sent it on the new history's connection, which approved a link the owner
-        /// never saw, and dropped a computer the owner never picked.
+        /// presenter bridge once the bridge shows the engine's next history, whose link and computer
+        /// have the same numbers. The view passes the history it drew in: the bridge must refuse to
+        /// send the call with `.otherHistory`, never approving the unseen link or dropping the
+        /// unseen computer.
         @MainActor @Test func wave3_1_anActionAskedInAHistoryBeforeIsNotSentInTheNextOne() async throws {
             try await E2EEnvironment.run(.mock) { env in
-                let store = env.store
+                let bridge = env.bridge
                 let main = try await env.setUp("e2e-main")
                 try await env.act(.start(computer: main), "start") { env.computer(main)?.state == .running }
                 #expect(try env.command("link \(main) https://auth.example.com/seen") == "ok")
-                try await env.waitUntil("the link to show") { store.projection?.links.count == 1 }
+                try await env.waitUntil("the link to show") { bridge.projection?.links.count == 1 }
                 // What the row and the workspace hold when the owner clicks.
                 let drawnIn = try env.projection.history
                 let link = try #require(try env.projection.links.first).id
 
                 let (newHistory, rebuilt) = try Self.rebuild(env, linkURL: "https://never-shown.example/oauth")
                 #expect(rebuilt == main)
-                try await env.waitUntil("the store to show the new history and its link") {
-                    store.connectionState == .live && store.projection?.history == newHistory
-                        && store.projection?.links.count == 1
+                try await env.waitUntil("the bridge to show the new history and its link") {
+                    bridge.connectionState == .live && bridge.projection?.history == newHistory
+                        && bridge.projection?.links.count == 1
                 }
                 let newLink = try #require(try env.projection.links.first)
                 #expect(newLink.id == link, "the new history's link has another number")
 
-                let approved = await store.submitAnswered(.approveLink(link: link), history: drawnIn)
-                let dropped = await store.submitAnswered(.drop(computer: main), history: drawnIn)
-                #expect(approved == nil, "an approval given in the history before was sent in the new one")
-                #expect(dropped == nil, "a drop asked in the history before was sent in the new one")
-                #expect(store.toasts.items.contains { $0.message == UserText.otherHistory }, "\(store.toasts.items.map(\.message))")
+                let approved = try bridge.act(.approveLink(link: link), history: drawnIn)
+                let dropped = try bridge.act(.drop(computer: main), history: drawnIn)
+                #expect(approved == .notStarted(.otherHistory), "an approval given in the history before was sent in the new one: \(approved)")
+                #expect(dropped == .notStarted(.otherHistory), "a drop asked in the history before was sent in the new one: \(dropped)")
 
                 // The engine still holds the new history's link, waiting, and its computer.
                 try await Task.sleep(for: .milliseconds(50))
@@ -68,19 +67,22 @@ extension RavineE2ETests {
                 #expect(engineNow.computer(rebuilt) != nil, "the new history's computer was dropped")
 
                 // The same calls, asked in the history shown, are sent.
-                try await env.act(.denyLink(link: newLink.id), "deny the new link") { store.projection?.links.isEmpty == true }
-                #expect(await store.submitAnswered(.stop(computer: rebuilt), history: newHistory) != nil)
+                try await env.act(.denyLink(link: newLink.id), "deny the new link") { bridge.projection?.links.isEmpty == true }
+                guard case .started = try bridge.act(.stop(computer: rebuilt), history: newHistory) else {
+                    Issue.record("stop in the current history was not sent")
+                    return
+                }
             }
         }
 
         /// The engine is killed with SIGKILL and started again on new data, three times, while
-        /// the store follows it and another task reads records, hosts and receipts, exports and
-        /// acts without pause. The process never crashes, every action resolves, the store ends
-        /// on the engine's own state with nothing read in an older history, and the library
-        /// stops with nothing left open (`E2EEnvironment.run`).
+        /// the presenter bridge follows it and another task reads records, hosts and receipts,
+        /// exports and acts without pause. The process never crashes, every action resolves, the
+        /// bridge ends on the engine's own state with nothing read in an older history, and the
+        /// library stops with nothing left open (`E2EEnvironment.run`).
         @MainActor @Test func killedAndRebuiltWhileTheStoreWorks() async throws {
             try await E2EEnvironment.run(.mock) { env in
-                let store = env.store
+                let bridge = env.bridge
                 let first = try await env.setUp("e2e-main")
                 _ = try await env.checkpoint(first, label: "first")
                 let histories = HistoryLog()
@@ -97,21 +99,27 @@ extension RavineE2ETests {
                         defer { work.busy = false }
                         work.rounds += 1
                         let rounds = work.rounds
-                        guard let c = store.projection?.computers.first?.id else {
+                        guard let c = bridge.projection?.computers.first?.id else {
                             try? await Task.sleep(for: .milliseconds(10))
                             continue
                         }
-                        let history = store.projection?.history
+                        let history = bridge.projection?.history
                         switch rounds % 6 {
-                        case 0: _ = await store.loadRecords(computer: c, full: true)
-                        case 1: _ = await store.loadHosts(computer: c)
-                        case 2: _ = await store.loadReceipts(ReceiptQueryKey(computer: c))
+                        case 0:
+                            try? bridge.show(PresenterView(computer: c, docks: [.hosts(computer: c), .receipts(computer: c)], pollsFleet: true))
+                            _ = try? bridge.recordRows(PresenterRecordWindow(computer: c, count: 200))
+                        case 1:
+                            _ = try? bridge.kept(.hosts(computer: c))
+                        case 2:
+                            _ = try? bridge.kept(.receipts(computer: c))
                         case 3:
-                            if let cp = store.projection?.computer(c)?.lastCheckpoint {
-                                _ = await store.exportReceipt(cp, format: .jsonl)
+                            if let cp = bridge.projection?.computer(c)?.lastCheckpoint {
+                                _ = try? await bridge.exportReceipt(.receipt(cp), format: .jsonl, includeRecord: true, includeDiffs: true)
                             }
-                        case 4: _ = await store.submitAnswered(.createCheckpoint(computer: c, name: "w\(rounds)"), history: history)
-                        default: _ = await store.submitAnswered(.allowHost(computer: c, host: "h\(rounds).example.com"), history: history)
+                        case 4:
+                            _ = try? bridge.act(.createCheckpoint(computer: c, name: "w\(rounds)"), history: history)
+                        default:
+                            _ = try? bridge.act(.allowHost(computer: c, host: "h\(rounds).example.com"), history: history)
                         }
                         await Task.yield()
                     }
@@ -126,9 +134,9 @@ extension RavineE2ETests {
                     try env.folder.wipeData()
                     try env.startEngine()
                     let before = histories.all
-                    try await env.waitUntil("the store to follow the engine's new history \(round)") {
-                        store.connectionState == .live
-                            && store.projection.map { !before.contains($0.history) } == true
+                    try await env.waitUntil("the bridge to follow the engine's new history \(round)") {
+                        bridge.connectionState == .live
+                            && bridge.projection.map { !before.contains($0.history) } == true
                     }
                     histories.add(try env.projection.history)
                     // The test's own actions check what they made: the worker waits meanwhile.
@@ -142,37 +150,37 @@ extension RavineE2ETests {
                 await worker.value
                 #expect(work.rounds > 20, "the worker barely ran: \(work.rounds) rounds")
 
-                try await env.waitUntil("every action to resolve") { store.actions.isEmpty }
+                try await env.waitUntil("every action to resolve") { bridge.actions.isEmpty }
                 let engineState = try env.withOwnClient { try $0.snapshot() }
-                try await env.waitUntil("the store to show the engine's state") {
-                    store.projection?.history == engineState.history && store.projection?.seq ?? 0 >= engineState.seq
+                try await env.waitUntil("the bridge to show the engine's state") {
+                    bridge.projection?.history == engineState.history && bridge.projection?.seq ?? 0 >= engineState.seq
                 }
                 let now = try env.projection
-                let present = Set(now.computers.map(\.id))
-                #expect(Set(store.checkpointsByComputer.keys).isSubset(of: present))
-                #expect(Set(store.hostsByComputer.keys).isSubset(of: present))
-                for (c, state) in store.checkpointsByComputer {
-                    guard let rows = state.value else { continue }
-                    let engineRows = try env.withOwnClient { try $0.checkpointsList(computer: c) }
-                    #expect(Set(rows.map(\.id)).isSubset(of: Set(engineRows.map(\.id))), "checkpoints of another history are kept")
-                }
-                for (_, state) in store.recordsByComputer {
-                    for line in state.value?.lines ?? [] {
+                for c in now.computers.map(\.id) {
+                    let keptCps = try await env.loadKept(.checkpoints(computer: c))
+                    if let rows = keptCps.value {
+                        let engineRows = try env.withOwnClient { try $0.checkpointsList(computer: c) }
+                        #expect(Set(rows.map(\.id)).isSubset(of: Set(engineRows.map(\.id))), "checkpoints of another history are kept")
+                    }
+                    let page = try await env.loadRecordPage(computer: c)
+                    for line in E2EEnvironment.linesOldestFirst(from: page) {
                         if case .engineEvent(_, let h) = line.source { #expect(h == now.history, "a line of an older history is shown") }
                     }
                 }
-                #expect(store.historyEntries.allSatisfy { $0.id.hasPrefix(now.history + ":") }, "History holds an older history")
+                let historyPage = try bridge.historyRows(count: 500)
+                #expect(historyPage.rows.allSatisfy { $0.history == nil || $0.history == now.history }, "History holds an older history")
                 let broken = [RavineErrorCode.protocolViolation, .invalidBuffer, .invalidArgument, .leftOpen].map(\.userMessage)
-                #expect(!store.toasts.items.contains { broken.contains($0.message) }, "\(store.toasts.items.map(\.message))")
+                #expect(!env.window.toasts.items.contains { broken.contains($0.message) }, "\(env.window.toasts.items.map(\.message))")
             }
         }
 
-        /// A secret sent by the store, taken and then refused as a name already used: once each
-        /// call ends, no copy of its value is left anywhere in this process's writable memory, and
-        /// none is in the engine's files or output. The search first finds the value where it is.
+        /// A secret sent by the presenter bridge, taken and then refused as a name already used:
+        /// once each call ends, no copy of its value is left anywhere in this process's writable
+        /// memory, and none is in the engine's files or output. The search first finds the value
+        /// where it is.
         @MainActor @Test(.disabled(if: underASanitizer, "a sanitizer's shadow memory makes the search too slow")) func noCopyOfASecretIsLeftAfterTheStoreSendsIt() async throws {
             try await E2EEnvironment.run(.mock) { env in
-                let store = env.store
+                let bridge = env.bridge
                 for (n, name) in ["scan-token", "scan-token"].enumerated() {
                     // Generate printable-ASCII bytes (accepted by boundary secret validation) without
                     // leaving a plaintext copy on the Swift heap.
@@ -191,13 +199,18 @@ extension RavineE2ETests {
                         return copiesInOwnMemory(of: UnsafeRawBufferPointer(needle), excluding: extra + [UnsafeRawBufferPointer(needle)])
                     }
                     #expect(copies(excluding: []) == 1, "the search did not find the value where it is")
-                    let id = await store.submitAnswered(.addSecret(name: name, allowedHosts: ["api.example.com"], value: value))
-                    #expect(id != nil)
-                    try await env.waitUntil("the add to resolve") { !store.actions.underWay.contains { $0.id == id } }
+                    let submission = try bridge.act(.addSecret(name: name, allowedHosts: ["api.example.com"], value: value))
+                    guard case .started(let id) = submission else {
+                        throw E2EFailure("addSecret was not sent: \(submission)")
+                    }
+                    try await env.waitUntil("the add to resolve") {
+                        if case .ended? = bridge.actions[id] { return true }
+                        return false
+                    }
                     #expect(value.isWiped)
                     #expect(copies(excluding: [held]) == 0, "a copy of the value is left in the process (call \(n))")
                 }
-                #expect(env.store.projection?.secrets.count == 1)
+                #expect(env.bridge.projection?.secrets.count == 1)
             }
         }
     }

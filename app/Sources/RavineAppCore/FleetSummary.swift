@@ -74,28 +74,3 @@ public struct FleetSummary: Equatable, Sendable {
         }
     }
 }
-
-@MainActor
-struct FleetRecordFollower {
-    private(set) var isPolling = false
-
-    mutating func begin() -> Bool {
-        guard !isPolling else { return false }
-        isPolling = true
-        return true
-    }
-
-    mutating func end() { isPolling = false }
-
-    /// The client uses one queue for reads. Spacing starts leaves room for other work between
-    /// computers, and a caller cancelling its view task ends the pass.
-    static func poll(_ computers: [UInt64], read: (UInt64) async -> Bool) async {
-        for (index, computer) in computers.enumerated() {
-            if index > 0 {
-                do { try await Task.sleep(for: .milliseconds(30)) }
-                catch { return }
-            }
-            guard !Task.isCancelled, await read(computer) else { return }
-        }
-    }
-}

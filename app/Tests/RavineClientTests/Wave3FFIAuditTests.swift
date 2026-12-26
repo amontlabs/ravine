@@ -4,6 +4,7 @@ import RavineTestSupport
 import Testing
 
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 /// The protocol version the engine and this library speak (`RAVINE_PROTOCOL_VERSION`): a
 /// hostile engine answers in it, so that what it gets wrong is not its version.

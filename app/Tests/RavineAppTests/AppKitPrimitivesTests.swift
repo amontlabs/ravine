@@ -394,8 +394,10 @@ private struct Row: Identifiable, Equatable {
     /// The ring follows the person's last key or click with nothing else to tell the button so.
     @Test func theFocusRingShowsOnlyForTheKeyboard() async throws {
         let bench = Bench()
-        let button = bench.add(OpticalButton("Fork"))
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
+        let control = OpticalButton("Fork")
+        control.focusTracker = tracker
+        let button = bench.add(control)
         func ring(is shown: Bool) async throws -> Bool {
             for _ in 0..<100 where button.plate.isRinged != shown {
                 try await Task.sleep(for: .milliseconds(5))
@@ -404,7 +406,7 @@ private struct Row: Identifiable, Equatable {
             return button.plate.isRinged == shown
         }
         tracker.note(type: .leftMouseDown, keyCode: nil)
-        bench.window.makeFirstResponder(button)
+        #expect(bench.window.makeFirstResponder(button))
         bench.show()
         #expect(!button.plate.isRinged)
         tracker.note(type: .keyDown, keyCode: 48)
@@ -413,9 +415,8 @@ private struct Row: Identifiable, Equatable {
         #expect(try await ring(is: false))
         tracker.note(type: .keyDown, keyCode: 48)
         #expect(try await ring(is: true))
-        bench.window.makeFirstResponder(nil)
+        #expect(bench.window.makeFirstResponder(nil))
         #expect(try await ring(is: false))
-        tracker.note(type: .leftMouseDown, keyCode: nil)
     }
 
     @Test func everyStyleHasItsPlateAndASymbolAloneIsSquare() {

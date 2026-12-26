@@ -12,6 +12,7 @@ class Pressable: NSControl {
     /// Where on the screen the pointer came over the control; nil while it is not over it.
     private(set) final var pointer: NSPoint? { didSet { onHover?() } }
     let plate: PlateView
+    var focusTracker: KeyboardFocusTracker = .shared { didSet { if focusTracker !== oldValue { needsDisplay = true } } }
 
     private(set) var isHovering = false { didSet { if isHovering != oldValue { needsDisplay = true } } }
     private(set) var isPressed = false { didSet { if isPressed != oldValue { needsDisplay = true } } }
@@ -69,7 +70,7 @@ class Pressable: NSControl {
     /// Called again when the pointer, a press, focus or anything `@Observable` it reads changes.
     override func updateLayer() {
         plate.phase = phase
-        plate.isRinged = isEnabled && KeyboardFocusTracker.shared.rings(self)
+        plate.isRinged = isEnabled && focusTracker.rings(self)
         alphaValue = isEnabled ? 1 : Metrics.disabledOpacity
     }
 

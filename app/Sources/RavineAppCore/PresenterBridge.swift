@@ -572,7 +572,7 @@ public final class PresenterBridge {
         return try await job("import_extension", .members(["manifest": .string(text)]), host, as: ExtensionImportResult.self)
     }
 
-    /// Asks an engine to stop, as `RavineClientProtocol.engineStop` does.
+    /// Asks an engine to stop.
     public func stopEngine(force: Bool, appManagedOnly: Bool, on host: HostID? = nil) async throws(RavineError) {
         let answer = try await answer(
             "stop_engine", .members(["force": .bool(force), "app_managed_only": .bool(appManagedOnly)]), host, as: PresenterNoAnswer.self)

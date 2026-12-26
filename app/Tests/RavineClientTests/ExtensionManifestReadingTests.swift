@@ -45,7 +45,7 @@ import Testing
 
     /// Many reads at once, from many threads, each answered whole, and every buffer taken back.
     @Test func readsFromManyThreadsAtOnceAreEachAnsweredWhole() async throws {
-        let before = RavineLibrary.refusedFrees.load(ordering: .relaxed)
+        let before = RavineBuffers.refusedFrees.load(ordering: .relaxed)
         let acme = Self.acme
         let answers = try await withThrowingTaskGroup(of: ExtensionManifestReading.self) { group in
             for _ in 0..<64 { group.addTask { try readExtensionManifest(acme) } }
@@ -53,6 +53,6 @@ import Testing
         }
         #expect(answers.count == 64)
         #expect(Set(answers.map { "\($0)" }).count == 1)
-        #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == before)
+        #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == before)
     }
 }

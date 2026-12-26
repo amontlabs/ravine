@@ -94,7 +94,7 @@ public final class SecretBytes: @unchecked Sendable {
     /// them between the call and the wipe. The value is spent after, whatever `body` does. A
     /// value not filled is refused with `invalidArgument` and `body` never runs: zeros are never
     /// handed on as a secret.
-    func consumeAndWipe<R>(_ body: (UnsafeMutableRawBufferPointer) throws(RavineError) -> R) throws(RavineError) -> R {
+    package func consumeAndWipe<R>(_ body: (UnsafeMutableRawBufferPointer) throws(RavineError) -> R) throws(RavineError) -> R {
         lock.lock()
         defer {
             Self.zero(storage)

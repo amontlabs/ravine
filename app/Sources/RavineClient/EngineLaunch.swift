@@ -4,6 +4,20 @@ import Foundation
 // How the app finds the engine it starts beside itself, and starts it (`engine/src/appcore/launch.zig`). None
 // of it needs a started library.
 
+/// Where the engine keeps its data, as `ravine-engine` finds it without `--data`.
+public enum RavinePaths {
+    /// `$RAVINE_DATA` when it is set and not empty. Otherwise `Library/Application Support/Ravine`
+    /// under `$HOME`, as `ravine-engine` finds it; an app opened from the Finder may have no
+    /// `$HOME`, and then the user's home folder (`NSHomeDirectory()`) stands in for it.
+    public static func defaultDataDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let data = environment["RAVINE_DATA"], !data.isEmpty { return data }
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+        return (home as NSString).appendingPathComponent("Library/Application Support/Ravine")
+    }
+}
+
 /// What starts the engine.
 public struct EngineLaunchPlan: Sendable, Equatable, Codable {
     public let executable: String

@@ -101,14 +101,14 @@ import Testing
     @Test func aHeldCommandReturnReachesNoShortcut() {
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
-        defer { KeyboardFocusTracker.shared.note(type: .leftMouseDown, keyCode: nil) }
+        let tracker = KeyboardFocusTracker()
         func goesOn(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
-            KeyboardFocusTracker.shared.passes(Self.press(code, "", modifiers, held: held), in: window)
+            tracker.passes(Self.press(code, "", modifiers, held: held), in: window)
         }
         #expect(goesOn(held: false))
         #expect(!goesOn(held: true))
         #expect(goesOn(held: true, 125, []), "an arrow goes on moving")
-        #expect(KeyboardFocusTracker.shared.passes(nil, in: window), "a press of the mouse")
+        #expect(tracker.passes(nil, in: window), "a press of the mouse")
     }
 
     static func key(_ code: UInt16, _ text: String) -> NSEvent {
@@ -126,7 +126,7 @@ import Testing
     }
 
     @Test func tabAndArrowsTurnTheRingsOnAndAPressTurnsThemOff() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         tracker.note(type: .leftMouseDown, keyCode: nil)
         #expect(!tracker.isKeyboardNavigating)
         tracker.note(type: .keyDown, keyCode: 0)
@@ -147,12 +147,11 @@ import Testing
     }
 
     @Test func escapeFromAnOverlayKeepsKeyboardNavigationForTheDock() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         let shell = ShellState()
         shell.toggleSecrets(for: .overview)
         shell.open(.jumpTo)
         tracker.note(type: .keyDown, keyCode: 48)
-        defer { tracker.note(type: .leftMouseDown, keyCode: nil) }
 
         tracker.note(type: .keyDown, keyCode: 53)
         shell.close(.jumpTo)
@@ -163,7 +162,7 @@ import Testing
     }
 
     @Test func installingTwiceKeepsOneMonitor() throws {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         // The tracker shows no one its monitor: it is read by its name.
         func monitor() throws -> AnyObject {
             try #require(Mirror(reflecting: tracker).descendant("monitor", "some")) as AnyObject
@@ -176,13 +175,13 @@ import Testing
 
     /// A change is posted for the AppKit views that draw their own ring.
     @Test func aChangeIsPosted() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         tracker.note(type: .leftMouseDown, keyCode: nil)
         // Posted on this thread, so the observer runs before `note` returns.
         final class Count: @unchecked Sendable { var value = 0 }
         let posted = Count()
         let token = NotificationCenter.default.addObserver(
-            forName: KeyboardFocusTracker.didChangeNotification, object: nil, queue: nil) { _ in posted.value += 1 }
+            forName: KeyboardFocusTracker.didChangeNotification, object: tracker, queue: nil) { _ in posted.value += 1 }
         defer { NotificationCenter.default.removeObserver(token) }
         tracker.note(type: .keyDown, keyCode: 48)
         tracker.note(type: .keyDown, keyCode: 48)
@@ -192,10 +191,9 @@ import Testing
 
     /// The rows of a lens ring only with the focus, no line selected, and the keyboard moving.
     @Test func theRowsRingOnlyForTheKeyboardWithNothingSelected() throws {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         tracker.note(type: .leftMouseDown, keyCode: nil)
-        defer { tracker.note(type: .leftMouseDown, keyCode: nil) }
-        let table = RowTable(label: "Record"), hosted = HostedView(table, width: 400, height: 200)
+        let table = RowTable(label: "Record", focusTracker: tracker), hosted = HostedView(table, width: 400, height: 200)
         defer { hosted.close() }
         table.show(LatestFirstPage(oldestFirst: (1...3).map { (id: RowID($0), row: RowContent(kind: .fact, spoken: "\($0)")) }))
         func ringed() -> Bool {

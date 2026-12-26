@@ -129,13 +129,9 @@ import Testing
         #expect(summary.totalWaitingLinks == 2 && summary.secretCount == 2 && summary.recorderLag == 3)
         #expect(summary.computers.map(\.hasVerifyFailure) == [true, false])
         #expect(summary.computers.first?.recentRefusedCount == 4 && summary.computers.first?.pauseCause == .diskFull)
-        // In the words `ComputerFeed` says them.
-        let feed = ComputerFeed(id: 1)
-        feed.settleVerify(.success(RecordVerify(ok: false, checkedLines: 9, firstBadSeq: 7)))
-        #expect(VerifyPin(try #require(shown.computers?[0].check)) == feed.verifyFailure)
-        let unchecked = ComputerFeed(id: 2)
-        unchecked.settleVerify(.failure(.failed(.recordBehind, message: "")))
-        #expect(VerifyPin(try #require(shown.computers?[1].check)) == unchecked.verifyFailure)
+        #expect(VerifyPin(try #require(shown.computers?[0].check)) == VerifyPin(seq: 7, message: "Failed at seq 7", checkedLines: 9))
+        #expect(VerifyPin(try #require(shown.computers?[1].check))
+            == VerifyPin(seq: nil, message: RavineErrorCode.recordBehind.userMessage, checkedLines: nil, couldNotCheck: true))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -475,20 +471,22 @@ import Testing
     /// What a quit does through a presenter follows `QuitPlan.decide`: computers that may run are stopped or
     /// said not to be, and an engine known to be idle is waited for by nobody.
     @Test func aQuitOutOfReachEndsAsTheStoresDoes() async throws {
-        func projection(_ states: [ComputerState]) -> RavineProjection {
-            Wire.projection(FakeState(
-                history: Wire.historyHex(1), seq: 1,
-                computers: states.enumerated().map { FakeState.Computer(id: UInt64($0.offset + 1), name: "c\($0.offset)", state: $0.element, networkMode: .limited) }))
+        func projection(_ states: [ComputerState]) throws -> RavineProjection {
+            try RavineJSON.decoder().decode(RavineProjection.self, from: PresenterTestWire.projection(
+                history: PresenterTestWire.historyHex(1), seq: 1,
+                computers: states.enumerated().map {
+                    PresenterTestWire.computerRow(id: UInt64($0.offset + 1), name: "c\($0.offset)", state: $0.element, networkMode: .limited)
+                }).json())
         }
         let cases: [(QuitPlan, PresenterQuitMode?)] = [
             (.decide(isLive: false, projection: nil, savedBehavior: .stopComputers), .stopAll),
-            (.decide(isLive: false, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
-            (.decide(isLive: false, projection: projection([.stopped]), savedBehavior: .stopComputers), .stopIdle),
-            (.decide(isLive: false, projection: projection([.running]), savedBehavior: .keepRunning), .stopIdle),
-            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .keepRunning), .detach),
-            (.decide(isLive: true, projection: projection([.stopped]), savedBehavior: .ask), .stopIdle),
-            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
-            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .ask), nil),
+            (try .decide(isLive: false, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
+            (try .decide(isLive: false, projection: projection([.stopped]), savedBehavior: .stopComputers), .stopIdle),
+            (try .decide(isLive: false, projection: projection([.running]), savedBehavior: .keepRunning), .stopIdle),
+            (try .decide(isLive: true, projection: projection([.running]), savedBehavior: .keepRunning), .detach),
+            (try .decide(isLive: true, projection: projection([.stopped]), savedBehavior: .ask), .stopIdle),
+            (try .decide(isLive: true, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
+            (try .decide(isLive: true, projection: projection([.running]), savedBehavior: .ask), nil),
         ]
         for (plan, mode) in cases { #expect(plan.presenterQuitMode == mode, "\(plan)") }
 
@@ -503,8 +501,8 @@ import Testing
         for plan in [QuitPlan.quitUnconnected, .keepRunningAndQuit] {
             #expect(try await Alone().bridge.close(carryingOut: plan, within: .seconds(60)) == .allStopped)
         }
-        let kept = try Alone().bridge
-        #expect(await kept.close(carryingOut: .prompt(ActiveComputersSummary(projection: projection([.running]))), within: .seconds(1)) == .cancelled)
+        let kept = try Alone().bridge, running = try projection([.running])
+        #expect(await kept.close(carryingOut: .prompt(ActiveComputersSummary(projection: running)), within: .seconds(1)) == .cancelled)
         #expect(!kept.isClosed)
         try await kept.close()
     }
@@ -699,13 +697,15 @@ import Testing
         }
     }
 
-    /// What the presenter draws of a record is what the app's own reading of the same lines draws.
-    @Test func whatIsDrawnIsWhatTheAppDrewItself() async throws {
+    /// What the presenter draws of a record is what the record holds: every line written counts once, in its
+    /// own kind, on the bench, in the aperture and in the list.
+    @Test func whatIsDrawnIsWhatTheRecordHolds() async throws {
         try await Engines.run(["": .local]) { on in
             let bridge = on.bridge
             let main = try #require(try await on.done(.setUpComputer(name: "drawn", networkMode: .limited)).computer)
             _ = try await on.done(.start(computer: main))
-            for i in 0..<9 {
+            let rounds = 9, refused = 5, reached = 4
+            for i in 0..<rounds {
                 for line in [
                     #"fact model_call {"model":"claude-\#(i)\u001b"}"#, #"fact tool_call {"tool":"bash"}"#, #"fact file_change {"path":"/a/\#(i)","op":"write"}"#,
                     #"fact host_reached {"host":"h\#(i).dev","way":"\#(i.isMultiple(of: 2) ? "refused" : "sni")"}"#, #"report agent_note {"text":"x"}"#,
@@ -714,31 +714,47 @@ import Testing
             let cp = try #require(try await on.done(.createCheckpoint(computer: main)).checkpoint)
             let scope = PresenterView.Scope(from: nil, to: cp)
             try bridge.show(PresenterView(computer: main, scope: scope, pollsFleet: true))
-            try await waitUntil("the receipt is cut") { (try? bridge.receiptAperture(computer: main, scope: scope).counts[.report]) == 9 }
+            try await waitUntil("the receipt is cut") { (try? bridge.receiptAperture(computer: main, scope: scope).counts[.report]) == rounds }
 
-            // The same lines, read by the app's own client.
-            try RavineLibrary.ensureInitialized()
-            let client = try LiveRavineClient.open(dataDirectory: on.folders[""]!.data)
-            let entries = try client.recordEntries(RecordQuery(computer: main))
-            client.close()
-            let log = RecordLog(entries: entries)
+            // The list: each line once, newest first, as the engine numbers them.
+            let entries = try bridge.recordRows(PresenterRecordWindow(computer: main, count: 200)).rows.map(\.entry)
+            let lines = entries.compactMap { if case .line(let line) = $0 { line } else { nil } }
+            #expect(lines.count == entries.count, "a line does not read")
+            #expect(zip(lines, lines.dropFirst()).allSatisfy { $0.seq == $1.seq + 1 }, "a line is missing or out of its place")
+            func count(_ kind: ApertureKind) -> Int { lines.count { ApertureKind($0) == kind } }
+            #expect(ApertureKind.allCases.map(count) == [rounds, rounds, rounds, reached, refused, rounds, 0, 0])
+
             let meta = try bridge.feedMeta(computer: main)
-            #expect(meta.lastSeq == log.lastSeq && meta.lines == log.lines.count && meta.reports == log.heldReportCount)
-
-            var series = GrainSeries()
-            for line in log.lines { series.append(line) }
-            let t0 = try #require(series.firstNs), t1 = try #require(log.lines.last?.timeNs)
+            #expect(meta.lastSeq == lines.first?.seq && meta.lines == lines.count && meta.reports == rounds)
+            let t0 = try #require(lines.map(\.timeNs).min()), t1 = try #require(lines.map(\.timeNs).max())
             #expect(meta.firstNs == t0)
-            for (columns, from, to, keepsLater) in [(1, t0, t1, false), (64, t0, t1, false), (7, t0 + (t1 - t0) / 3, t1 - (t1 - t0) / 3, true), (320, t0 - 1_000_000_000, t1, false)] {
-                let drawn = try bridge.grainProject(computer: main, columnCount: columns, t0: from, t1: to, keepsLater: keepsLater)
-                #expect(drawn == series.project(columnCount: columns, t0: from, t1: to, keepsLater: keepsLater), "\(columns) columns")
+
+            // The bench: whatever its width, no line is lost or counted twice, and refusals are marked.
+            for columns in [1, 7, 64, 320] {
+                let drawn = try bridge.grainProject(computer: main, columnCount: columns, t0: t0, t1: t1)
+                #expect(drawn.densities.map { $0.reduce(0, +) } == [rounds, rounds, rounds, reached, rounds].map(UInt64.init), "\(columns) columns")
+                #expect(drawn.densities.allSatisfy { $0.count == columns } && drawn.denied.contains(true), "\(columns) columns")
+                #expect(!drawn.gap.contains(true) && !drawn.unreadable.contains(true), "\(columns) columns")
             }
-            for later in [0, 60, 121, 299, 301, 4_000] as [Int64] {
-                let now = t1 + later * 1_000_000_000
-                #expect(try bridge.stratumCounts(computer: main, nowNs: now) == StratumProfile(log: log, nowNs: now), "\(later) s later")
+            // A window that ends before the first line is empty, and `keepsLater` puts what comes after in its last column.
+            let before = (t0 - 2_000_000_000, t0 - 1_000_000_000)
+            let empty = try bridge.grainProject(computer: main, columnCount: 4, t0: before.0, t1: before.1)
+            #expect(empty == GrainProjection(columnCount: 4))
+            let later = try bridge.grainProject(computer: main, columnCount: 4, t0: before.0, t1: before.1, keepsLater: true)
+            #expect(later.densities[0] == [0, 0, 0, UInt64(rounds)] && later.denied == [false, false, false, true])
+
+            // The aperture: what happened within its window, and still for two minutes after the last of it.
+            let kinds = [rounds, rounds, rounds, reached, refused, rounds]
+            for (seconds, isIdle, isPast) in [(0, false, false), (60, false, false), (121, true, false), (290, true, false), (4_000, true, true)] as [(Int64, Bool, Bool)] {
+                let shown = try bridge.stratumCounts(computer: main, nowNs: t1 + seconds * 1_000_000_000)
+                #expect([shown.modelCount, shown.toolCount, shown.fileCount, shown.hostCount, shown.refusedCount, shown.reportCount]
+                    == (isPast ? kinds.map { _ in 0 } : kinds), "\(seconds) s later")
+                #expect(shown.isIdle == isIdle && !shown.hasRecentGap && shown.gapCount == 0 && shown.unreadableCount == 0, "\(seconds) s later")
+                // Its twelve places stay taken by the newest lines, two of them refusals while those are recent.
+                #expect(shown.liveParticles.count == 12 && shown.liveParticles.count(where: \.isDenied) == (isPast ? 0 : 2), "\(seconds) s later")
+                #expect(shown.overflowCount == (isPast ? 0 : kinds.reduce(0, +) - 12), "\(seconds) s later")
+                #expect((shown.nextChangeNs == nil) == isPast, "\(seconds) s later")
             }
-            let rows = try bridge.recordRows(PresenterRecordWindow(computer: main, count: 200)).rows
-            #expect(rows.map(\.entry) == entries.reversed())
         }
     }
 
@@ -751,10 +767,11 @@ import Testing
             _ = try await on.done(.pause(computer: 2))
             #expect(await on.bridge.close(carryingOut: .stopComputersAndQuit, within: .seconds(20)) == .allStopped)
             #expect(on.bridge.isClosed)
-            try RavineLibrary.ensureInitialized()
-            let client = try LiveRavineClient.open(dataDirectory: on.folders[""]!.data)
-            defer { client.close() }
-            #expect(try client.computersList().map(\.state) == [.stopped, .stopped, .stopped])
+            // The engine says so to whoever asks it next.
+            let next = try PresenterBridge(hosts: [(.local, .local(dataDirectory: on.folders[""]!.data))])
+            try await waitUntil("the engine is followed again") { next.connectionState == .live && next.projection != nil }
+            #expect(next.projection?.computers.map(\.state) == [.stopped, .stopped, .stopped])
+            try await next.close()
         }
     }
 

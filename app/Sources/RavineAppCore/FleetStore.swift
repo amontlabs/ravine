@@ -1279,7 +1279,8 @@ public final class FleetStore {
                 win.pushToast(notSent ? .warning : .error, host.placed(bridge.text(of: finished) ?? error.userMessage))
             case .failed(let code):
                 let fallback = host.placed(bridge.text(of: finished) ?? UserText.operationFailed(code))
-                if finished.kind == .setUpComputer, code == .driverFailed, host == .local,
+                if (finished.kind == .setUpComputer || finished.kind == .setUpComputerWithCopyIn),
+                   code == .driverFailed, host == .local,
                    let diagnostic = bridge.fleet.baseImageStatus?.failureDiagnostic
                 {
                     win.pushToast(.error, diagnostic)

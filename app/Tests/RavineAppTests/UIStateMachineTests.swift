@@ -213,6 +213,46 @@ struct ShellStateTests {
         await h.close()
     }
 
+    /// A set-up the engine could not do says what the Linux image's own state says is wrong. An image that
+    /// says nothing is wrong, another reason to fail and another action each leave the failure's own words.
+    @Test func aSetUpThatFailedForWantOfTheImageSaysWhy() async throws {
+        let h = try PresenterHarness()
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped)]))
+        fleet.sync()
+
+        let missing = "No internet connection. Ravine needs to download Ubuntu 26.04 LTS arm64."
+        let setUp = UserAction.setUpComputer(name: "first", networkMode: .limited)
+        let setUpWithCopyIn = UserAction.setUpComputerWithCopyIn(
+            name: "copied", networkMode: .limited, copyIn: ImportSpec(source: "/tmp/app", dest: "app"))
+        let cases: [(image: String, action: UserAction, code: RavineErrorCode, said: String)] = [
+            ("offline", setUp, .driverFailed, missing),
+            ("downloading", setUp, .driverFailed, RavineErrorCode.driverFailed.userMessage),
+            ("failed", setUp, .driverFailed, missing),
+            ("offline", setUp, .diskTooSmall, RavineErrorCode.diskTooSmall.userMessage),
+            ("offline", setUpWithCopyIn, .driverFailed, missing),
+            ("downloading", setUpWithCopyIn, .driverFailed, RavineErrorCode.driverFailed.userMessage),
+            ("failed", setUpWithCopyIn, .driverFailed, missing),
+            ("offline", setUpWithCopyIn, .diskTooSmall, RavineErrorCode.diskTooSmall.userMessage),
+            ("offline", .start(computer: 1), .driverFailed, RavineErrorCode.driverFailed.userMessage),
+        ]
+        var ended: [JSONValue] = []
+        for (i, c) in cases.enumerated() {
+            h.backend.setFleetImage(.members([
+                "state": .string(c.image), "downloaded_bytes": .uint(0), "total_bytes": .uint(943_232_000),
+                "image": .string("Ubuntu 26.04 LTS arm64"), "message": .string(missing),
+            ]))
+            h.backend.bump(.fleet, notify: false)
+            ended.append(Self.actionJSON(id: 30 + UInt64(i), action: c.action, end: "failed", code: c.code))
+            h.backend.stageActions(Self.actionsEnvelope(ended: ended))
+            fleet.sync()
+            #expect(fleet.window(for: .local).toasts.items.last?.message == c.said, "\(c.image), \(c.action), \(c.code)")
+        }
+        await fleet.stopRemoteHosts()
+        await h.close()
+    }
+
     /// A secret's attach, detach and delete are busy for as long as the presenter holds
     /// them under way, on the keys the rows read, whatever row or panel sent them.
     @Test func aSecretRowReadsItsBusyStateFromTheStore() async throws {

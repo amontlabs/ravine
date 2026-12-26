@@ -11,7 +11,6 @@ import Foundation
 // ---------------------------------------------------------------------------------------------
 
 /// Protocol-v10 JSON builders for `TestPresenterBackend` and `PresenterBridge` tests.
-/// Self-contained so Wave 3A can delete `FakeEngine.swift` without affecting any test using this.
 enum PresenterTestWire {
     static func historyHex(_ n: UInt64) -> String {
         String(format: "%016llx%016llx", UInt64(0), n)
@@ -487,7 +486,7 @@ enum PresenterTestWire {
 // In-memory PresenterClient test double
 // ---------------------------------------------------------------------------------------------
 
-/// In-memory `PresenterClient` test double replacing `FakeEngine` for Waves 1–3 tests.
+/// In-memory `PresenterClient` test double.
 /// Every staged read serializes to real protocol-v10 JSON so `PresenterWire` decoders run unchanged.
 final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
     struct RecordedAction: Equatable, Sendable {
@@ -1371,7 +1370,7 @@ final class TestPresenterBackend: PresenterClient, @unchecked Sendable {
 // PresenterHarness — MainActor test fixture pairing TestPresenterBackend + PresenterBridge + WindowState
 // ---------------------------------------------------------------------------------------------
 
-/// Ergonomic `@MainActor` harness replacing legacy `Harness` (`FakeEngine` + `RavineStore`) across Waves 1–3.
+/// A backend, the bridge over it, and the state of a window on each host.
 @MainActor
 final class PresenterHarness {
     let backend: TestPresenterBackend

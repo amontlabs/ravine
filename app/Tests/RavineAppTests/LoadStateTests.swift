@@ -1,17 +1,15 @@
-import Foundation
 import RavineClient
-import Synchronization
 import Testing
 
 @testable import RavineAppCore
 
-// The rules of one read entry, as the protocol model of the store's reads states them, checked
+// The rules of one read entry, as the protocol model of the reads states them, checked
 // on `LoadState` alone: one read under way and one asked after it (`OneLiveReadPerKey`), only
 // the answer of the read under way kept (`NoOlderAnswerKept`), a whole read never undone by a
 // read asked after it (`FullReadNeverUndone`), and every read dropped named so its waiters are
 // told (`EveryAskSettles`).
 struct LoadStateTests {
-    /// Gives numbers in order, as the store does.
+    /// Gives numbers in order.
     final class Numbers {
         var last: UInt64 = 0
         func next() -> ReadNumber {
@@ -94,75 +92,5 @@ struct LoadStateTests {
         #expect(state.value == nil && state.error == nil)
         _ = state.settle(state.ask(full: false, number: numbers.next).number, .success(2))
         #expect(state.answer == .value(2) && state.error == nil && state.unsupportedReason == nil)
-    }
-
-    /// An entry being read is never evicted from a cache, and what is evicted or removed is
-    /// handed back, so the reads it held are dropped and their waiters told.
-    @Test func aCacheNeverEvictsAnEntryBeingReadAndHandsBackWhatGoes() {
-        var cache = LRUCache<Int, LoadState<Int>>(capacity: 2)
-        var reading = LoadState<Int>()
-        _ = reading.ask(full: false) { ReadNumber(value: 1) }
-        #expect(cache.set(1, reading, protecting: \.isLoading).isEmpty)
-        #expect(cache.set(2, LoadState(value: 2), protecting: \.isLoading).isEmpty)
-        let evicted = cache.set(3, LoadState(value: 3), protecting: \.isLoading)
-        #expect(evicted == [LoadState(value: 2)], "the entry being read was evicted")
-        #expect(cache.keys == [1, 3])
-        // Every entry protected: the cache holds more than its capacity until one is not.
-        var other = reading
-        _ = other.abandon()
-        _ = other.ask(full: false) { ReadNumber(value: 2) }
-        #expect(cache.set(4, other, protecting: \.isLoading) == [LoadState(value: 3)])
-        #expect(cache.count == 2)
-        let removed = cache.removeAll { $0 == 1 }
-        #expect(removed == [reading])
-    }
-
-    /// Actions queued on a connection go before the reads queued before them; within a kind,
-    /// first come first served.
-    @Test func aQueuedActionGoesBeforeQueuedReads() async {
-        let queue = CallQueue()
-        let order = Log()
-        let gate = DispatchSemaphore(value: 0)
-        let started = DispatchSemaphore(value: 0)
-        async let first = queue.submit(.read) { () throws(RavineError) -> Void in
-            started.signal()
-            gate.wait()
-            order.lines.withLock { $0.append("read 1") }
-        }
-        // The first read is being carried out: everything below waits behind it.
-        await withCheckedContinuation { c in
-            DispatchQueue.global().async {
-                started.wait()
-                c.resume()
-            }
-        }
-        let calls = Task {
-            async let r2 = queue.submit(.read) { () throws(RavineError) -> Void in order.lines.withLock { $0.append("read 2") } }
-            async let r3 = queue.submit(.read) { () throws(RavineError) -> Void in order.lines.withLock { $0.append("read 3") } }
-            async let a1 = queue.submit(.action) { () throws(RavineError) -> Void in order.lines.withLock { $0.append("action 1") } }
-            async let a2 = queue.submit(.action) { () throws(RavineError) -> Void in order.lines.withLock { $0.append("action 2") } }
-            _ = await (r2, r3, a1, a2)
-        }
-        // `async let` children join the queue in an order of their own: wait until all four
-        // are in it before the first read ends.
-        await queuedEventually(queue, 4)
-        gate.signal()
-        _ = await first
-        await calls.value
-        let done = order.lines.withLock { $0 }
-        #expect(done.first == "read 1")
-        #expect(Array(done.dropFirst().prefix(2)).allSatisfy { $0.hasPrefix("action") }, "\(done)")
-        #expect(Array(done.suffix(2)).allSatisfy { $0.hasPrefix("read") }, "\(done)")
-    }
-
-    final class Log: Sendable {
-        let lines = Mutex<[String]>([])
-    }
-
-    private func queuedEventually(_ queue: CallQueue, _ n: Int) async {
-        for _ in 0..<5_000 where queue.waitingCount < n {
-            try? await Task.sleep(for: .milliseconds(1))
-        }
-        #expect(queue.waitingCount == n)
     }
 }

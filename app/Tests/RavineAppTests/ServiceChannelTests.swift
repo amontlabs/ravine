@@ -240,64 +240,18 @@ import Testing
         #expect(ghosts.allowing.isEmpty && ghosts.revoking.isEmpty)
     }
 
-    /// History tells a grant, and offers to revoke it while the grant is still in the row.
-    @Test func historyTellsAGrantAndARevokeAndOffersToTakeTheGrantBack() throws {
-        func record(_ seq: UInt64, _ kind: RavineEventKind, _ data: JSONValue) throws -> EventRecord {
-            let raw = JSONValue.members([
-                "seq": .uint(seq), "ends_input": .bool(true),
-                "event": .members(["kind": .string(kind.rawValue), "data": data]),
-            ])
-            return try RavineJSON.decoder().decode(EventRecord.self, from: raw.json())
-        }
-        func projection(history: String, services: [ServiceGrant]) throws -> RavineProjection {
-            let raw = PresenterTestWire.projection(
-                history: history, seq: 4,
-                computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .closed, services: services)])
-            return try RavineJSON.decoder().decode(RavineProjection.self, from: raw.json())
-        }
+    /// History offers to take a grant back by revoking its port, and nothing for a revoke.
+    @Test func historyOffersToTakeAGrantBack() throws {
         let h = PresenterTestWire.historyHex(1)
-        let baseRecords = [
-            try record(1, .computerAdded, .members([
-                "computer": .uint(1), "name": .string("dev-box"),
-                "state": .string(ComputerState.stopped.rawValue), "network_mode": .string(NetworkMode.closed.rawValue),
-            ])),
-            try record(2, .serviceGranted, .members([
-                "computer": .uint(1),
-                "grant": .members(["port": .uint(11434), "name": .string("ollama"), "grant": .uint(5)]),
-            ])),
-            try record(3, .serviceRevoked, .members(["computer": .uint(1), "port": .uint(1234)])),
-            try record(4, .ruleAdded, PresenterTestWire.ruleRow(
-                computer: 1,
-                rule: Rule(id: "service-11434-1", action: .allow, host: "", method: "GET", path: "/api/tags", service: 11434))),
-        ]
-        let p = try projection(history: h, services: [ServiceGrant(port: 11434, name: "ollama", grant: 5)])
-        let entries = Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: p, names: [:]).reversed())
-        #expect(entries[1].title == "Let dev-box reach port 11434 on this Mac, as ollama")
-        #expect(entries[1].revert == HistoryRevertAction(history: h, call: .revokeService(computer: 1, port: 11434)))
-        #expect(entries[1].revert?.action.kind == .revokeService)
-        #expect(entries[2].title == "Took back port 1234 of this Mac from dev-box" && entries[2].revert == nil)
-        #expect(entries[3].title == "Added a rule that allows GET /api/tags of port 11434 on this Mac for dev-box")
-        // A server's computer reaches the server's ports, and is copied the server's files.
-        func ask(_ seq: UInt64, _ status: AskLineStatus, _ answer: AskAction?) throws -> EventRecord {
-            try record(seq, .askLine, PresenterTestWire.askLine(
-                computer: 1, fingerprint: String(repeating: "0", count: 64), line: 3, host: "", port: 0,
-                method: "POST", path: "/api/chat", status: status, answer: answer, service: 11434))
-        }
-        let serverRecords = baseRecords + [try ask(5, .held, nil), try ask(6, .answered, .allowOnce)]
-        let onServer = Array(HistoryBuilder.build(recordItems: [], liveEvents: serverRecords, projection: p, names: [:], host: .remote("devbox")).reversed())
-        #expect(onServer.dropFirst().map(\.title) == [
-            "Let dev-box reach port 11434 on devbox, as ollama",
-            "Took back port 1234 of devbox from dev-box",
-            "Added a rule that allows GET /api/tags of port 11434 on devbox for dev-box",
-            "Held a call to port 11434 on devbox for dev-box for your answer",
-            "Allow once for a call to port 11434 on devbox for dev-box",
-        ])
-        // Once the grant is gone from the row, the entry offers nothing.
-        let none = try projection(history: h, services: [])
-        #expect(Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: none, names: [:]).reversed())[1].revert == nil)
-        // A grant of the same port under another id is not the one the entry made.
-        let other = try projection(history: h, services: [ServiceGrant(port: 11434, name: "ollama", grant: 9)])
-        #expect(Array(HistoryBuilder.build(recordItems: [], liveEvents: baseRecords, projection: other, names: [:]).reversed())[1].revert == nil)
+        let granted = PresenterHistoryRow(
+            seq: 2, history: h, computer: 1, category: "boundary", title: "Let dev-box reach port 11434 on this Mac, as ollama",
+            revert: UserAction.revokeService(computer: 1, port: 11434).engineCall)
+        let entry = try #require(granted.historyEntry(in: h))
+        #expect(entry.title == granted.title)
+        #expect(entry.revert == HistoryRevertAction(history: h, call: .revokeService(computer: 1, port: 11434)))
+        #expect(entry.revert?.action.kind == .revokeService)
+        let revoked = PresenterHistoryRow(seq: 3, history: h, computer: 1, category: "boundary", title: "Took back port 1234 of this Mac from dev-box")
+        #expect(try #require(revoked.historyEntry(in: h)).revert == nil)
     }
 }
 

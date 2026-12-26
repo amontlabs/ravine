@@ -430,7 +430,7 @@ private final class Shell {
 
     @Test func aHeldKeyMovesAndTypesButActsOnce() async throws {
         let s = try await Shell()
-        let keys = KeyboardFocusTracker.shared
+        let keys = KeyboardFocusTracker()
         func passes(_ code: UInt16, _ typed: String, _ modifiers: NSEvent.ModifierFlags = [], repeats: Bool = true) -> Bool {
             keys.passes(KeyRepeat.Press(s.key(code, typed, modifiers, repeats: repeats)), in: s.window)
         }

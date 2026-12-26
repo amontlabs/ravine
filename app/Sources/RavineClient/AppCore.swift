@@ -62,21 +62,6 @@ public func checkPreview<Answer: Decodable>(_ type: Answer.Type, request: Data) 
     return try decodeLooseJSON(type, status: status, out: &out, failureMessage: "unreadable answer to a preview's check")
 }
 
-/// What the lines held of a record say of its computer's files, asked and answered as `ravine_line_places`
-/// does.
-public func askLinePlaces<Answer: Decodable>(_ type: Answer.Type, request: Data) throws(RavineError) -> Answer {
-    var out = emptyBuf
-    let status = withRavineStr(request) { ravine_line_places($0, &out) }
-    return try decodeLooseJSON(type, status: status, out: &out, failureMessage: "unreadable places of a record's lines")
-}
-
-/// Where the lines of a receipt lie, asked and answered as `ravine_receipt_cut` does.
-public func cutReceipt<Answer: Decodable>(_ type: Answer.Type, request: Data) throws(RavineError) -> Answer {
-    var out = emptyBuf
-    let status = withRavineStr(request) { ravine_receipt_cut($0, &out) }
-    return try decodeLooseJSON(type, status: status, out: &out, failureMessage: "unreadable cut of a receipt")
-}
-
 /// The message of `status`, freed: the word a check refuses with. Nil when the status is `RAVINE_OK`.
 private func refusedWord(_ status: RavineStatus) -> String? {
     var message = status.message

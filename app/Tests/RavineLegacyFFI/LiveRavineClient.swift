@@ -1,5 +1,6 @@
 internal import CRavineClient
 import Foundation
+import RavineClient
 
 /// The client that calls the engine through `libravine_client`.
 ///
@@ -137,7 +138,7 @@ public final class LiveRavineClient: RavineClientProtocol {
         return try finishSnapshot(data, generationBefore: generation)
     }
 
-    func finishSnapshot(_ data: Data, generationBefore: UInt64) throws(RavineError) -> RavineProjection {
+    package func finishSnapshot(_ data: Data, generationBefore: UInt64) throws(RavineError) -> RavineProjection {
         let projection: RavineProjection
         do {
             projection = try RavineJSON.decode(RavineProjection.self, from: data)
@@ -175,7 +176,7 @@ public final class LiveRavineClient: RavineClientProtocol {
     /// What one follow of the library says. When the library handed out events this client
     /// cannot read whole, or a kind it does not know, the library has already moved its state
     /// past them: the next `follow` says `resync`, until a `snapshot` succeeds.
-    func interpretFollow(kind: Int32, history: HistoryId, seq: UInt64, announced: UInt32, eventsJSON: Data) throws(RavineError) -> FollowResult {
+    package func interpretFollow(kind: Int32, history: HistoryId, seq: UInt64, announced: UInt32, eventsJSON: Data) throws(RavineError) -> FollowResult {
         let at = FollowPosition(history: history, seq: seq)
         handle.noteFollow(at)
         switch kind {

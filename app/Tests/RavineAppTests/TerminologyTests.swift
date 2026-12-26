@@ -12,7 +12,7 @@ import Testing
     static let repository = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
-    /// Every text the store and the client can put in front of a person.
+    /// Every text the core and the client can put in front of a person.
     @MainActor
     static func userFacingTexts() -> [String] {
         var texts: [String] = []
@@ -36,7 +36,6 @@ import Testing
             .setNetworkMode(computer: 1, mode: .open), .detachSecret(secret: 1, computer: 1),
         ]
         texts += calls.map { HistoryRevertAction(history: Wire.historyHex(1), call: $0).title }
-        texts += sampleHistory().map(\.title)
         let baseStatuses = [
             BaseImageStatus(state: .downloading, downloadedBytes: 412_000_000, totalBytes: 928_380_928, image: "Ubuntu 26.04 LTS arm64", message: ""),
             BaseImageStatus(state: .converting, downloadedBytes: 1_200_000_000, totalBytes: 2_684_354_560, image: "Ubuntu 26.04 LTS arm64", message: ""),
@@ -49,50 +48,9 @@ import Testing
         return texts
     }
 
-    /// One History entry for every engine event that makes one.
-    static func sampleHistory() -> [HistoryEntry] {
-        let h = Wire.historyHex(1)
-        var seq: UInt64 = 0
-        func r(_ kind: RavineEventKind, _ data: [String: Any]) -> EventRecord {
-            seq += 1
-            return Wire.record(seq, ends: true, kind, data)
-        }
-        let events = [
-            r(.computerAdded, ["computer": 1, "name": "dev-box", "state": "setting_up", "network_mode": "open", "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull()]),
-            r(.computerState, ["computer": 1, "state": "stopped"]),
-            r(.computerState, ["computer": 1, "state": "running"]),
-            r(.computerState, ["computer": 1, "state": "paused"]),
-            r(.computerState, ["computer": 1, "state": "resuming"]),
-            r(.computerState, ["computer": 1, "state": "running"]),
-            r(.computerState, ["computer": 1, "state": "stopped"]),
-            r(.computerCheckpoint, ["computer": 1, "checkpoint": 3, "parent": NSNull(), "taken": true, "label": NSNull()]),
-            r(.computerCheckpoint, ["computer": 1, "checkpoint": 2, "parent": 3, "taken": false, "label": NSNull()]),
-            r(.computerAdded, ["computer": 2, "name": "try-bun", "state": "setting_up", "network_mode": "open", "parent_computer": 1, "parent_checkpoint": 3, "op": NSNull()]),
-            r(.networkMode, ["computer": 1, "mode": "closed"]),
-            r(.hostAllowed, ["computer": 1, "host": "api.github.com"]),
-            r(.hostRevoked, ["computer": 1, "host": "api.github.com"]),
-            r(.hostRead, ["computer": 1, "host": "api.github.com"]),
-            r(.hostUnread, ["computer": 1, "host": "api.github.com"]),
-            r(.secretAdded, ["secret": 4, "name": "github"]),
-            r(.secretAttached, ["secret": 4, "computer": 1, "env_var": "GITHUB_TOKEN"]),
-            r(.secretDetached, ["secret": 4, "computer": 1]),
-            r(.secretDeleted, ["secret": 4]),
-            r(.linkResolved, ["link": 5, "outcome": "approved", "computer": 1]),
-            r(.linkResolved, ["link": 5, "outcome": "denied", "computer": 1]),
-            r(.linkResolved, ["link": 5, "outcome": "expired", "computer": 1]),
-            r(.portOpening, ["id": 6, "computer": 1, "guest_port": 3000, "host_port": 41000, "kind": "forward", "state": "opening"]),
-            r(.portClosed, ["port": 6, "computer": 1]),
-            r(.portClosed, ["port": 7, "computer": 1]),
-            r(.computerDropped, ["computer": 2]),
-        ]
-        return HistoryBuilder.build(
-            recordItems: [], liveEvents: events, projection: Wire.projection(FakeState(history: h, seq: seq)), names: [:])
-    }
-
     @Test @MainActor func everyHistoryCategoryAndUserTextIsCovered() {
         let texts = Self.userFacingTexts()
         #expect(texts.count > 100)
-        // Every kind of History entry the sample names is there.
-        #expect(Set(Self.sampleHistory().map(\.category)) == Set(HistoryCategory.allCases))
+        #expect(HistoryCategory.allCases.allSatisfy { texts.contains($0.title) })
     }
 }

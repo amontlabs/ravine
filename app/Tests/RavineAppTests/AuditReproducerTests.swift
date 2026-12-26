@@ -15,18 +15,26 @@ import Testing
     /// AUDIT-B. An answer the app cannot decode is the read's own failure, shown as one: it is
     /// not a failure of the connection, which a new connection would mend.
     @Test func auditB_anAnswerThatCannotBeDecodedShowsAsTheReadsFailure() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        h.engine.locked { h.engine.unreadableCheckpoints = true }
-        let kept = await h.store.loadCheckpoints(computer: c)
-        let state = h.store.checkpointsByComputer[c]
-        #expect(state?.isLoading == false)
-        #expect(kept, "the answer was dropped as if its connection had failed")
-        #expect(
-            state?.error != nil,
-            "no failure is shown: the view reads \"Reading the checkpoints of this computer\" for as long as the engine answers so")
-        await h.stop()
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.h, computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .running)]))
+        func row(_ id: UInt64) -> JSONValue { PresenterTestWire.checkpointRow(id: id) }
+        // The library could not read the engine's answer: the read ended, with why.
+        h.backend.stageCheckpoints([row(1)], computer: 1, code: .protocolViolation)
+        h.sync()
+        let state = try h.bridge.kept(.checkpoints(computer: 1))
+        #expect(!state.isLoading, "it reads as under way for as long as the engine answers so")
+        #expect(state.error?.code == .protocolViolation && state.value == nil)
+        // The app could not read the library's: that read alone fails, whatever else is read.
+        h.backend.stageAux(.checkpoints(computer: 1), value: .members(["rows": .array([.members(["id": .string("one")])])]))
+        h.sync()
+        #expect(throws: RavineError.self) { try h.bridge.kept(.checkpoints(computer: 1)) }
+        #expect(h.bridge.connectionState == .live && h.bridge.projection?.computers.map(\.id) == [1])
+        // Read again whole, it is shown.
+        h.backend.stageCheckpoints([row(1)], computer: 1)
+        h.sync()
+        #expect(try h.bridge.kept(.checkpoints(computer: 1)).value?.map(\.id) == [1])
+        await h.close()
     }
 
     private static let h = Wire.historyHex(1)

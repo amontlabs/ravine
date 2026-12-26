@@ -114,8 +114,10 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
     var takesClicks: Bool { standing.takesClicks(now: now()) }
 
     var isAtNewest: Bool { contentView.bounds.minY + contentInsets.top <= 4 }
+    private let focusTracker: KeyboardFocusTracker
 
-    init(label: String, identifier: String? = nil) {
+    init(label: String, identifier: String? = nil, focusTracker: KeyboardFocusTracker = .shared) {
+        self.focusTracker = focusTracker
         super.init(over: table)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("row"))
         column.resizingMask = .autoresizingMask
@@ -145,7 +147,7 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
             self, selector: #selector(liveScrollEnded), name: NSScrollView.didEndLiveScrollNotification, object: self)
         wantsLayer = true
         center.addObserver(
-            self, selector: #selector(focusMayHaveMoved), name: KeyboardFocusTracker.didChangeNotification, object: nil)
+            self, selector: #selector(focusMayHaveMoved), name: KeyboardFocusTracker.didChangeNotification, object: focusTracker)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(viewDidChangeEffectiveAppearance),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
@@ -169,7 +171,7 @@ final class RowTable: OpticalScroll, NSTableViewDataSource, NSTableViewDelegate,
 
     /// `hasKeyboard` is given while AppKit moves the keyboard: the window says who has it only after.
     fileprivate func showRing(hasKeyboard: Bool? = nil) {
-        isRinged = selection == nil && window?.isKeyWindow == true && KeyboardFocusTracker.shared.isKeyboardNavigating
+        isRinged = selection == nil && window?.isKeyWindow == true && focusTracker.isKeyboardNavigating
             && hasKeyboard ?? (window?.firstResponder === table)
     }
 

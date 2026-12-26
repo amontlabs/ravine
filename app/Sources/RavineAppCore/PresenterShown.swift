@@ -1,8 +1,7 @@
 import Foundation
 import RavineClient
 
-// What a presenter says, as the types the views draw: a view shows the same whether a store or a presenter read
-// it.
+// What a presenter says, as the types the views draw.
 
 extension PresenterHost {
     public var connectionState: ConnectionState {
@@ -50,7 +49,7 @@ extension PresenterFleet {
 }
 
 extension VerifyPin {
-    /// What the last check of a record found, in the words `ComputerFeed` says it.
+    /// What the last check of a record found, in words a person reads.
     public init(_ check: PresenterCheck) {
         let failure = check.failure.flatMap(RavineErrorCode.init(engineName:))
         self.init(
@@ -221,7 +220,7 @@ extension PresenterHistoryRow {
         revert.flatMap { HistoryRevertAction(engineCall: $0, history: history) }
     }
 
-    /// Converts this wire row into a `HistoryEntry` matching `HistoryBuilder`'s shape.
+    /// This row as the `HistoryEntry` the views list; nil for a category this build does not know.
     public func historyEntry(in currentHistory: String?) -> HistoryEntry? {
         guard let category = historyCategory else { return nil }
         let revert: HistoryRevertAction? = if let history, history == currentHistory {

@@ -1,4 +1,5 @@
 import Foundation
+import RavineClient
 
 /// Every call the app makes to the engine. `LiveRavineClient` makes them through
 /// `libravine_client`; tests of the app's store and views pass a client of their own.
@@ -163,20 +164,6 @@ public protocol RavineClientProtocol: Sendable {
 
     /// Closes the connection. Every later call fails with `handleClosed`.
     func close()
-}
-
-/// Where the engine keeps its data, as `ravine-engine` finds it without `--data`.
-public enum RavinePaths {
-    /// `$RAVINE_DATA` when it is set and not empty. Otherwise `Library/Application Support/Ravine`
-    /// under `$HOME`, as `ravine-engine` finds it; an app opened from the Finder may have no
-    /// `$HOME`, and then the user's home folder (`NSHomeDirectory()`) stands in for it.
-    public static func defaultDataDirectory(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
-        if let data = environment["RAVINE_DATA"], !data.isEmpty { return data }
-        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
-        return (home as NSString).appendingPathComponent("Library/Application Support/Ravine")
-    }
 }
 
 extension RavineClientProtocol {

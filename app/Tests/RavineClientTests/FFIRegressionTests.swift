@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 /// Counts what a hook saw, from any thread.
 final class Counter: @unchecked Sendable {
@@ -69,7 +70,7 @@ extension FFI {
             }
             #expect(callError.get() == .failed(.invalidHandle, message: "invalid_handle"))
             #expect(stopResult.get() == "ok")
-            #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+            #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == 0)
             #expect(!RavineLibrary.isInitialized)
         }
 
@@ -277,7 +278,7 @@ extension FFI {
             // One close in the library: the stop's.
             #expect(closes.value == 1)
             #expect(!RavineLibrary.isInitialized)
-            #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+            #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == 0)
         }
 
         /// A `close()` already under way when a stop begins finishes it; the stop waits for it.
@@ -315,7 +316,7 @@ extension FFI {
             #expect(closeDone.wait(timeout: .now() + 5) == .success)
             #expect(stopDone.wait(timeout: .now() + 5) == .success)
             #expect(closes.value == 1)
-            #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+            #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == 0)
         }
 
         /// The library counts a snapshot as handed out once it returned its bytes: one this

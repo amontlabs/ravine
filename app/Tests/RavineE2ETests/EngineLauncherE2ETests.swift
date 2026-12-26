@@ -12,7 +12,6 @@ extension RavineE2ETests {
         /// connects live via `PresenterBridge`, leaves the detached engine running after detaching,
         /// and lets a second launch reconnect to the same history without spawning a second engine.
         @MainActor @Test func autoStartsEngineDetachedAndReusesAcrossReconnect() async throws {
-            if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
             let folder = try E2EFolder()
             let enginePath = try EngineKind.local.path()
             let binDir = (enginePath as NSString).deletingLastPathComponent
@@ -113,9 +112,6 @@ extension RavineE2ETests {
                     _ = Darwin.kill(pid, SIGKILL)
                 }
             }
-            if RavineLibrary.isInitialized {
-                #expect(throws: Never.self) { try RavineLibrary.shutdown() }
-            }
             #expect(throws: Never.self) { try folder.remove() }
             if let failure { throw failure }
         }
@@ -123,7 +119,6 @@ extension RavineE2ETests {
         /// Quitting as soon as the app has spawned its engine, before it is connected, leaves no
         /// engine running.
         @MainActor @Test func quittingWhileTheEngineStartsLeavesNoneRunning() async throws {
-            if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
             let folder = try E2EFolder()
             let launcher = EngineLauncher(config: EngineLaunchConfig(
                 dataDirectory: folder.data,
@@ -143,16 +138,13 @@ extension RavineE2ETests {
             await startTask.value
             #expect(launcher.runningChildPid == nil && isEngineLockFree(dataDirectory: folder.data))
             if let pid, launcher.runningChildPid != nil { kill(pid, SIGKILL) }
-            if RavineLibrary.isInitialized { #expect(throws: Never.self) { try RavineLibrary.shutdown() } }
             #expect(throws: Never.self) { try folder.remove() }
         }
 
         /// With `RAVINE_NO_AUTOSTART_ENGINE=1`, `EngineLauncher` never starts `ravine-engine`.
         @Test func optOutNeverSpawnsEngine() throws {
-            if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
             let folder = try E2EFolder()
             defer {
-                if RavineLibrary.isInitialized { try? RavineLibrary.shutdown() }
                 try? folder.remove()
             }
             let binDir = (try EngineKind.local.path() as NSString).deletingLastPathComponent

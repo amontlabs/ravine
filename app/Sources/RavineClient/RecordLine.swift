@@ -14,7 +14,7 @@ public enum RecordFilter: Hashable, Sendable {
     case facts
     case reports
 
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .all: 1
         case .facts: 2
@@ -75,7 +75,7 @@ public struct RecordQuery: Hashable, Sendable {
         self.afterSeq = afterSeq
     }
 
-    var kindBits: UInt64? {
+    package var kindBits: UInt64? {
         kinds.map { $0.reduce(0) { $0 | $1.bit } }
     }
 }
@@ -109,7 +109,7 @@ public struct RecordBrowseQuery: Hashable, Sendable {
         self.search = search
     }
 
-    var kindBits: UInt64? {
+    package var kindBits: UInt64? {
         kinds.map { $0.reduce(0) { $0 | $1.bit } }
     }
 }
@@ -391,7 +391,7 @@ extension RecordLine {
     }
 
     /// The kind a query asks for this line by, as the engine sorts it.
-    var queryKind: RecordQueryKind { reading.query }
+    package var queryKind: RecordQueryKind { reading.query }
 
     /// How the connection of a `host_reached` line went.
     public var hostOutcome: HostOutcome {

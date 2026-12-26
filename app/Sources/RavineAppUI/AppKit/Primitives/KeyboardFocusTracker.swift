@@ -47,10 +47,15 @@ final class KeyboardFocusTracker {
     }
     @ObservationIgnored private var monitor: Any?
 
-    private init() {
+    init() {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(keyWindowChanged), name: name, object: nil)
         }
+    }
+
+    isolated deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let monitor { NSEvent.removeMonitor(monitor) }
     }
 
     @objc private func keyWindowChanged() { keyWindows += 1 }
@@ -67,11 +72,12 @@ final class KeyboardFocusTracker {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { event in
+        ) { [weak self] event in
             // Only plain values leave the event: it is not Sendable.
             let press = Self.press(of: event)
             return MainActor.assumeIsolated {
-                KeyboardFocusTracker.shared.passes(press, in: press.flatMap { NSApp.window(withWindowNumber: $0.windowNumber) })
+                guard let self else { return true }
+                return self.passes(press, in: press.flatMap { NSApp.window(withWindowNumber: $0.windowNumber) })
             } ? event : nil
         }
     }

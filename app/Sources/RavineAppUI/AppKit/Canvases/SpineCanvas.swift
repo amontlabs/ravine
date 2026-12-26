@@ -41,6 +41,15 @@ final class SpineCanvas: DrawnView {
     private var readout: OpticalSpineReadout?
     /// Whether the bench has the keyboard.
     private var hasKeys = false { didSet { placeOverlays() } }
+    var focusTracker: KeyboardFocusTracker = .shared {
+        didSet {
+            guard focusTracker !== oldValue else { return }
+            NotificationCenter.default.removeObserver(self, name: KeyboardFocusTracker.didChangeNotification, object: oldValue)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(focusShownChanged), name: KeyboardFocusTracker.didChangeNotification, object: focusTracker)
+            placeOverlays()
+        }
+    }
 
     private let ancestryLayer = CAShapeLayer()
     private let scaleLayer = CALayer()
@@ -89,7 +98,7 @@ final class SpineCanvas: DrawnView {
 
         followPointer(.mouseMoved)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(focusShownChanged), name: KeyboardFocusTracker.didChangeNotification, object: nil)
+            self, selector: #selector(focusShownChanged), name: KeyboardFocusTracker.didChangeNotification, object: focusTracker)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Timeline bench")
@@ -202,7 +211,7 @@ final class SpineCanvas: DrawnView {
             model.lineage.contains { $0.computerId == line.computerId } ? Self.needle(of: line, on: axis) : nil
         }
         let sweep = drag.flatMap { $0.moved && $0.grip == .sweep ? GrainCaliper(a: $0.start.x, b: $0.x) : nil }
-        let showsFocus = hasKeys && window?.isKeyWindow == true && KeyboardFocusTracker.shared.isKeyboardNavigating
+        let showsFocus = hasKeys && window?.isKeyWindow == true && focusTracker.isKeyboardNavigating
 
         func fill(_ layer: CAShapeLayer, _ swatch: Swatch, _ path: CGPath?) {
             layer.path = path

@@ -8,18 +8,19 @@ and let an agent drive it.
 | Where | Holds |
 |---|---|
 | `Sources/CRavineClient` | The C interface to the engine's client library, `libravine_client.a` |
-| `Sources/RavineClient` | The Swift client that talks to the engine through that library |
-| `Sources/RavineAppCore` | The store, the view models, `PresenterBridge` over the library's presenter, and `AppTracer` |
-| `Sources/RavineAppUI` | The AppKit views, `AppKitTracer` and the accessibility identifiers |
+| `Sources/RavineClient` | `PresenterHandle`, server setup, CLI linking and the Swift wire models over `libravine_client.a` |
+| `Sources/RavineAppCore` | `PresenterBridge`, `FleetStore`, `WindowState`, the view models and `AppTracer` |
+| `Sources/RavineAppUI` | Pure AppKit views (no SwiftUI), `AppKitTracer` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
 | `Scripts/stage-linux-server.sh` | Cross-compiles the Linux x86_64 server binaries and stages the 6-file Linux payload into `app/.linux-x86_64-out` |
 | `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` (ad hoc by default, or Developer ID signed) |
 | `Scripts/release-dmg.sh` | Builds a Developer ID signed, notarized and stapled release DMG |
 | `Scripts/launch-traced.sh` | Starts `Ravine.app` with tracing on and data of its own |
-| `Tests/RavineClientTests` | Tests of the Swift client |
-| `Tests/RavineAppTests` | Tests of the store and the view models |
-| `Tests/RavineE2ETests` | Tests that run the app's client against a real engine program |
+| `Tests/RavineLegacyFFI` | Test-only handle client (`LiveRavineClient`, `RavineClientHandle`, `RavineLibrary`) kept out of `Ravine.app` |
+| `Tests/RavineClientTests` | Tests of `RavineClient` and the C library |
+| `Tests/RavineAppTests` | Tests of `PresenterBridge`, `FleetStore`, `WindowState`, the view models and the AppKit views |
+| `Tests/RavineE2ETests` | Tests that run `PresenterBridge` and `WindowState` against a real engine program |
 | `Tests/RavineTestSupport` | Helpers the test targets share |
 
 ## Build and test

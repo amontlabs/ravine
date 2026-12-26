@@ -88,37 +88,19 @@ private func decodeEventRecord(_ seq: UInt64, _ kind: RavineEventKind, _ data: J
         #expect(ghosts.allowing.isEmpty)
     }
 
-    /// Turning reading on is reverted by turning it off, and the other way round, while the
-    /// state shown still has what the entry did.
+    /// Turning reading on is reverted by turning it off, and the other way round.
     @Test func historyRevertsReadingBothWays() throws {
         let h = PresenterTestWire.historyHex(1)
-        let records = [
-            try decodeEventRecord(1, .computerAdded, .members([
-                "computer": .uint(1), "name": .string("dev-box"),
-                "state": .string(ComputerState.stopped.rawValue), "network_mode": .string(NetworkMode.open.rawValue),
-            ])),
-            try decodeEventRecord(2, .hostRead, .members(["computer": .uint(1), "host": .string("a.example")])),
-            try decodeEventRecord(3, .hostUnread, .members(["computer": .uint(1), "host": .string("b.example")])),
-        ]
-        let proj = try RavineJSON.decoder().decode(RavineProjection.self, from: PresenterTestWire.projection(
-            history: h, seq: 3,
-            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .open, readHosts: ["a.example"])]
-        ).json())
-        let entries = HistoryBuilder.build(recordItems: [], liveEvents: records, projection: proj, names: [:]).reversed()
-        let list = Array(entries)
-        #expect(list[1].title == "Turned reading on for a.example on dev-box")
-        #expect(list[1].revert == HistoryRevertAction(history: h, call: .unreadHost(computer: 1, host: "a.example")))
-        #expect(list[2].title == "Turned reading off for b.example on dev-box")
-        #expect(list[2].revert == HistoryRevertAction(history: h, call: .readHost(computer: 1, host: "b.example")))
-        #expect(list[1].revert?.action.kind == .unreadHost && list[2].revert?.action.kind == .readHost)
-
-        // Once the state no longer has what an entry did, it offers nothing.
-        let movedProj = try RavineJSON.decoder().decode(RavineProjection.self, from: PresenterTestWire.projection(
-            history: h, seq: 4,
-            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .stopped, networkMode: .open, readHosts: ["b.example"])]
-        ).json())
-        let moved = Array(HistoryBuilder.build(recordItems: [], liveEvents: records, projection: movedProj, names: [:]).reversed())
-        #expect(moved[1].revert == nil && moved[2].revert == nil)
+        func revert(_ title: String, _ back: UserAction?) throws -> HistoryRevertAction? {
+            let row = PresenterHistoryRow(seq: 2, history: h, computer: 1, category: "boundary", title: title, revert: back?.engineCall)
+            return try #require(row.historyEntry(in: h)).revert
+        }
+        let on = try revert("Turned reading on for a.example on dev-box", .unreadHost(computer: 1, host: "a.example"))
+        #expect(on == HistoryRevertAction(history: h, call: .unreadHost(computer: 1, host: "a.example")))
+        let off = try revert("Turned reading off for b.example on dev-box", .readHost(computer: 1, host: "b.example"))
+        #expect(off == HistoryRevertAction(history: h, call: .readHost(computer: 1, host: "b.example")))
+        #expect(on?.action.kind == .unreadHost && off?.action.kind == .readHost)
+        #expect(try revert("Turned reading on for a.example on dev-box", nil) == nil)
     }
 }
 

@@ -10,7 +10,7 @@ public enum NetworkMode: String, Codable, Sendable, CaseIterable {
     case closed
 
     /// Its number in `ravine_client.h`.
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .open: 1
         case .limited: 2
@@ -74,7 +74,7 @@ public enum PortKind: String, Codable, Sendable, CaseIterable {
     /// port is the loopback port of the proxy the preview browser sends every request through.
     case preview
 
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .oneshotCallback: 1
         case .forward: 2
@@ -445,7 +445,7 @@ public enum RuleAction: String, Codable, Sendable, CaseIterable {
     case hold
     case deny
 
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .allow: 1
         case .hold: 2
@@ -470,7 +470,7 @@ public enum ToolMatch: Hashable, Sendable, Decodable {
     case versionedPrefix(String)
 
     /// Its number in `ravine_client.h` (`RavineToolMatch`).
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .none: 1
         case .any: 2
@@ -508,7 +508,7 @@ public enum FieldOp: String, Codable, Sendable, CaseIterable {
     case suffix
 
     /// Its number in `ravine_client.h`.
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .equals: 1
         case .prefix: 2
@@ -611,7 +611,7 @@ public enum AskAction: String, Codable, Sendable, CaseIterable {
     case deny
     case alwaysDeny = "always_deny"
 
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .allowOnce: 1
         case .allowAndAdd: 2
@@ -1015,7 +1015,7 @@ public enum ExportFormat: String, Sendable, CaseIterable {
     case jsonl
     case bundle
 
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .markdown: 1
         case .jsonl: 2
@@ -1031,7 +1031,7 @@ public enum ExportOutput: Hashable, Sendable {
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
     /// text; with one it is `{"v":10,"kind":"written","data":"<path>"}`.
-    static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
+    package static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {
                 throw .decodingFailed("ExportOutput: text is not UTF-8")

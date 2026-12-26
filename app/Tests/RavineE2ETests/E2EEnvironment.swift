@@ -5,67 +5,77 @@ import Testing
 
 @testable import RavineAppCore
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 // ---------------------------------------------------------------------------------------------
-// A store following a real engine
+// A presenter bridge and fleet store following a real engine
 // ---------------------------------------------------------------------------------------------
 
-/// A test's folder, engine and store. `run` sets them up and always tears them down.
+/// A test's folder, engine, presenter bridge and fleet store. `run` sets them up and always tears
+/// them down.
 @MainActor
 final class E2EEnvironment {
     let kind: EngineKind
     let folder: E2EFolder
     private(set) var engine: EngineProcess?
-    let store: RavineStore
+    let bridge: PresenterBridge
+    let fleet: FleetStore
+    var window: WindowState { fleet.selectedWindow }
     /// What every engine of this test that has stopped wrote on its standard output and error.
     private var pastOutput = Data()
 
-    private init(kind: EngineKind, folder: E2EFolder) {
+    private init(kind: EngineKind, folder: E2EFolder) throws {
         self.kind = kind
         self.folder = folder
-        store = Self.makeStore(data: folder.data)
+        let made = try Self.makeStack(data: folder.data)
+        bridge = made.bridge
+        fleet = made.fleet
     }
 
-    private static func makeStore(data: String) -> RavineStore {
-        RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-                try LiveRavineClient.open(dataDirectory: data)
-            },
-            followTimeoutMs: 100,
-            reconnectBackoff: ReconnectPolicy(initial: .milliseconds(5), maximum: .milliseconds(25)),
-            defaults: nil)
+    private static func makeStack(data: String) throws -> (bridge: PresenterBridge, fleet: FleetStore) {
+        let bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: data))])
+        let fleet = FleetStore(
+            bridge: bridge,
+            registry: nil,
+            defaults: nil,
+            sshIncludeReader: { .installed(dataDirectory: data) },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: false) })
+        return (bridge, fleet)
     }
 
-    /// Another store on the test's engine, not started, as the app has once it starts again.
-    /// The test stops it before it ends.
-    func newStore() -> RavineStore {
-        Self.makeStore(data: folder.data)
+    /// Another bridge and fleet store on the test's engine, as the app has once it starts again.
+    /// The test closes `bridge` before it ends.
+    func newStack() throws -> (bridge: PresenterBridge, fleet: FleetStore) {
+        try Self.makeStack(data: folder.data)
     }
 
-    /// Runs `body` against a fresh engine of `kind` with a store following it live. Whatever
-    /// `body` does, the store is stopped, the engine stopped and waited for, the library stopped
-    /// with nothing left open and no free refused meanwhile, and the folder removed.
+    /// Runs `body` against a fresh engine of `kind` with a presenter bridge following it live.
+    /// Whatever `body` does, the bridge is closed, the engine stopped and waited for, any legacy
+    /// client library started by raw verification checks is stopped with nothing left open and no
+    /// free refused meanwhile, and the folder removed.
     static func run(_ kind: EngineKind, _ body: (E2EEnvironment) async throws -> Void) async throws {
         if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
-        let refusedBefore = RavineLibrary.refusedFrees.load(ordering: .relaxed)
+        let refusedBefore = RavineBuffers.refusedFrees.load(ordering: .relaxed)
         let folder = try E2EFolder()
-        let env = E2EEnvironment(kind: kind, folder: folder)
+        let env = try E2EEnvironment(kind: kind, folder: folder)
         var failure: (any Error)?
         do {
             try env.startEngine()
-            env.store.start()
             try await env.waitLive()
             try await body(env)
         } catch {
             failure = error
         }
-        await env.store.stop()
+        await env.fleet.firstLocalSetupRead.value
+        if !env.bridge.isClosed {
+            try? await env.bridge.close()
+        }
         env.engine?.terminate()
         env.engine = nil
         if RavineLibrary.isInitialized {
             #expect(throws: Never.self, "the library found a handle or a buffer left open") { try RavineLibrary.shutdown() }
         }
-        #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == refusedBefore, "the library refused a free")
+        #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == refusedBefore, "the library refused a free")
         #expect(throws: Never.self, "the test folder was not removed") { try folder.remove() }
         if let failure { throw failure }
     }
@@ -121,10 +131,11 @@ final class E2EEnvironment {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Waiting on the store
+    // Waiting on the presenter bridge & fleet store
     // -----------------------------------------------------------------------------------------
 
-    /// Waits until `condition` holds of the store, checking it with adaptive backoff for at most `timeout`.
+    /// Waits until `condition` holds, syncing the fleet store and bridge with adaptive backoff for
+    /// at most `timeout`.
     func waitUntil(
         _ what: String, timeout: Duration = .seconds(30), sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool
@@ -132,13 +143,15 @@ final class E2EEnvironment {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         var delayMs = 1
-        while !condition() {
+        while true {
+            if !bridge.isClosed { fleet.sync() }
+            if condition() { return }
             guard clock.now < deadline else {
-                let p = store.projection
+                let p = bridge.projection
                 throw E2EFailure(
                     "timed out after \(timeout) waiting for \(what) (\(sourceLocation.fileName):\(sourceLocation.line)); "
-                        + "connection \(store.connectionState), computers \(p?.computers.map { "\($0.name)=\($0.state.rawValue)" } ?? []), "
-                        + "pending \(store.actions.underWay.map(\.kind.rawValue)), toasts \(store.toasts.items.map(\.message))")
+                        + "connection \(bridge.connectionState), computers \(p?.computers.map { "\($0.name)=\($0.state.rawValue)" } ?? []), "
+                        + "pending \(bridge.actions.underWay.map(\.kind.rawValue)), toasts \(window.toasts.items.map(\.message))")
             }
             try await Task.sleep(for: .milliseconds(delayMs))
             delayMs = min(delayMs * 2, 15)
@@ -146,28 +159,28 @@ final class E2EEnvironment {
     }
 
     func waitLive(sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await waitUntil("the store to be live", sourceLocation: sourceLocation) {
-            store.connectionState == .live && store.projection != nil
+        try await waitUntil("the bridge to be live", sourceLocation: sourceLocation) {
+            bridge.connectionState == .live && bridge.projection != nil
         }
     }
 
     var projection: RavineProjection {
         get throws {
-            guard let p = store.projection else { throw E2EFailure("no state is shown") }
+            guard let p = bridge.projection else { throw E2EFailure("no state is shown") }
             return p
         }
     }
 
     func computer(named name: String) -> ComputerRow? {
-        store.projection?.computers.first { $0.name == name }
+        bridge.projection?.computers.first { $0.name == name }
     }
 
     func computer(_ id: UInt64) -> ComputerRow? {
-        store.projection?.computer(id)
+        bridge.projection?.computer(id)
     }
 
-    /// A client of its own on the engine, apart from the store's, for what a test checks the
-    /// store against: on the test's data, or on `dataDirectory`. It is closed before this returns.
+    /// A raw client of its own on the engine, apart from the presenter bridge, for what a test
+    /// checks the presenter against: on the test's data, or on `dataDirectory`. Closed before return.
     func withOwnClient<T>(dataDirectory: String? = nil, _ body: (LiveRavineClient) throws -> T) throws -> T {
         let client = try LiveRavineClient.open(dataDirectory: dataDirectory ?? folder.data)
         defer { client.close() }
@@ -212,27 +225,96 @@ final class E2EEnvironment {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Reads driven through PresenterView
+    // -----------------------------------------------------------------------------------------
+
+    /// Adds `ask` to the window's active docks (syncing `PresenterView` into Zig) and waits until
+    /// `ready` holds on the kept `LoadState`.
+    @discardableResult
+    func loadKept<Value: Equatable>(
+        _ ask: PresenterKeptAsk<Value>,
+        timeout: Duration = .seconds(15),
+        sourceLocation: SourceLocation = #_sourceLocation,
+        until ready: (LoadState<Value>) -> Bool = { $0.value != nil || $0.error != nil || $0.unsupportedReason != nil }
+    ) async throws -> LoadState<Value> {
+        var docks = window.activeDocks
+        if !docks.contains(ask.ask) {
+            docks.append(ask.ask)
+            try window.syncView(to: bridge, docks: docks)
+        } else {
+            try window.syncView(to: bridge)
+            try? bridge.readAgain()
+        }
+        var latest = LoadState<Value>()
+        try await waitUntil("kept \(ask.ask)", timeout: timeout, sourceLocation: sourceLocation) {
+            guard let state = try? bridge.kept(ask) else { return false }
+            latest = state
+            return ready(state)
+        }
+        return latest
+    }
+
+    /// Ensures the presenter is reading `computer`'s record (and optionally cutting `scope`), and
+    /// waits until `ready` holds on `bridge.recordRows(...)`.
+    func loadRecordPage(
+        computer: UInt64,
+        scope: PresenterView.Scope? = nil,
+        count: UInt32 = 4_000,
+        timeout: Duration = .seconds(15),
+        sourceLocation: SourceLocation = #_sourceLocation,
+        until ready: (PresenterRecordPage) -> Bool = { $0.isRead }
+    ) async throws -> PresenterRecordPage {
+        try bridge.show(PresenterView(
+            computer: computer,
+            scope: scope,
+            docks: window.activeDocks,
+            pollsFleet: true))
+        var latest = PresenterRecordPage(rows: [], isRead: false)
+        try await waitUntil("record rows of computer \(computer)", timeout: timeout, sourceLocation: sourceLocation) {
+            guard let page = try? bridge.recordRows(PresenterRecordWindow(computer: computer, scope: scope, count: count)) else {
+                return false
+            }
+            latest = page
+            return ready(page)
+        }
+        return latest
+    }
+
+    /// Oldest-first decoded `RecordLine`s from a newest-first `PresenterRecordPage`.
+    static func linesOldestFirst(from page: PresenterRecordPage) -> [RecordLine] {
+        page.rows.reversed().compactMap { if case .line(let line) = $0.entry { line } else { nil } }
+    }
+
+    /// History entries currently read by the presenter for the shown host.
+    func historyEntries(count: UInt32 = 500) -> [HistoryEntry] {
+        guard let page = try? bridge.historyRows(count: count) else { return [] }
+        let history = bridge.projection?.history
+        return page.rows.compactMap { $0.historyEntry(in: history) }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Actions
     // -----------------------------------------------------------------------------------------
 
-    /// Sends `action` and waits until it ended and `settled` holds. It must end done, and raise
-    /// no error notice.
+    /// Sends `action` through `bridge` and waits until it ended and `settled` holds. It must end
+    /// done, and raise no error notice.
     func act(
-        _ action: UserAction, _ what: String, sourceLocation: SourceLocation = #_sourceLocation,
+        _ action: UserAction, _ what: String, history: String? = nil, sourceLocation: SourceLocation = #_sourceLocation,
         until settled: () -> Bool = { true }
     ) async throws {
-        let toastIdsBefore = Set(store.toasts.items.map(\.id))
-        guard let id = await store.submitAnswered(action) else {
-            throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
+        let toastIdsBefore = Set(window.toasts.items.map(\.id))
+        let submission = try bridge.act(action, history: history)
+        guard case .started(let id) = submission else {
+            throw E2EFailure("\(what) was not sent: \(submission) (\(sourceLocation.fileName):\(sourceLocation.line))")
         }
         try await waitUntil(what, sourceLocation: sourceLocation) {
-            if case .ended? = store.actions[id] { return settled() }
+            if case .ended? = bridge.actions[id] { return settled() }
             return false
         }
-        if case .ended(let ended)? = store.actions[id], case .done = ended.end {} else {
-            Issue.record("\(what) ended \(String(describing: store.actions[id]))", sourceLocation: sourceLocation)
+        if case .ended(let ended)? = bridge.actions[id], case .done = ended.end {} else {
+            Issue.record("\(what) ended \(String(describing: bridge.actions[id]))", sourceLocation: sourceLocation)
         }
-        let newErrors = store.toasts.items.filter { $0.kind == .error && !toastIdsBefore.contains($0.id) }
+        let newErrors = window.toasts.items.filter { $0.kind == .error && !toastIdsBefore.contains($0.id) }
         #expect(newErrors.isEmpty, "\(what) raised \(newErrors.map(\.message))", sourceLocation: sourceLocation)
     }
 
@@ -242,17 +324,20 @@ final class E2EEnvironment {
         _ action: UserAction, with code: RavineErrorCode, _ what: String,
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
-        let before = Set(store.toasts.items.map(\.id))
-        guard let id = await store.submitAnswered(action) else {
-            throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
+        let before = Set(window.toasts.items.map(\.id))
+        let submission = try bridge.act(action)
+        guard case .started(let id) = submission else {
+            throw E2EFailure("\(what) was not sent: \(submission) (\(sourceLocation.fileName):\(sourceLocation.line))")
         }
         try await waitUntil("\(what) to fail with \(code)", sourceLocation: sourceLocation) {
-            !store.actions.underWay.contains { $0.id == id }
-                && store.toasts.items.contains { $0.kind == .error && !before.contains($0.id) && $0.message == code.userMessage }
+            if case .ended? = bridge.actions[id] {
+                return window.toasts.items.contains { $0.kind == .error && !before.contains($0.id) && $0.message == code.userMessage }
+            }
+            return false
         }
     }
 
-    var errorToasts: [ToastItem] { store.toasts.items.filter { $0.kind == .error } }
+    var errorToasts: [ToastItem] { window.toasts.items.filter { $0.kind == .error } }
 
     /// Sets up a computer and waits until it is stopped.
     func setUp(_ name: String, mode: NetworkMode = .limited) async throws -> UInt64 {
@@ -263,47 +348,21 @@ final class E2EEnvironment {
         return id
     }
 
-    /// Takes a checkpoint and returns its number, read back from the engine's list.
+    /// Takes a checkpoint and returns its number, read back from the presenter's checkpoint list.
     func checkpoint(_ computer: UInt64, label: String) async throws -> UInt64 {
         let before = self.computer(computer)?.lastCheckpoint
         try await act(.createCheckpoint(computer: computer, name: label), "checkpoint \(label)") {
             let last = self.computer(computer)?.lastCheckpoint
             return last != nil && last != before
         }
-        #expect(await store.loadCheckpoints(computer: computer))
-        guard let row = store.checkpointsByComputer[computer]?.value?.first(where: { $0.label == label }) else {
+        let listed = try await loadKept(.checkpoints(computer: computer)) { state in
+            state.value?.contains { $0.label == label } == true
+        }
+        guard let row = listed.value?.first(where: { $0.label == label }) else {
             throw E2EFailure("checkpoint \(label) is not listed")
         }
         #expect(row.trigger == .asked)
         #expect(self.computer(computer)?.lastCheckpoint == row.id)
         return row.id
-    }
-}
-
-extension RavineStore {
-    /// `submit`, then waits until the engine answered the call, or the action ended without its
-    /// answer: for a test that needs the call taken before it goes on. Nil when it was not
-    /// started.
-    @discardableResult
-    func submitAnswered(_ action: UserAction, history: String? = nil) async -> ActionID? {
-        await answered(submit(action, history: history))
-    }
-
-    /// `submitRevert`, then waits as `submitAnswered` does.
-    @discardableResult
-    func submitRevertAnswered(_ revert: HistoryRevertAction) async -> ActionID? {
-        await answered(submitRevert(revert))
-    }
-
-    private func answered(_ submission: Submission) async -> ActionID? {
-        guard case .started(let id) = submission else { return nil }
-        // Woken by each change of `actions`, so the call's answer is seen in the turn after the
-        // one that took it, before the session can do anything more.
-        while case .underWay(let action)? = actions[id], action.phase == .sending {
-            await withCheckedContinuation { (woken: CheckedContinuation<Void, Never>) in
-                withObservationTracking { _ = self.actions } onChange: { woken.resume() }
-            }
-        }
-        return id
     }
 }
