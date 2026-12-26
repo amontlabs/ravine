@@ -2854,3 +2854,132 @@ test "MEDIUM 3: Jump to keyboard-scrolls overflowing rows into the visible viewp
     let sec_after = rect(ob, items_id.child("sec").index(0))
     assert sec_after.y >= vp.y - 0.5 && first_after.y + first_after.h <= vp.y + vp.h + 0.5
 }
+
+priv fn packed_ax_ids(w: ui.Scene<Msg>) -> Vec<str> {
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(256u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(4096u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let out: Vec<str> = []
+    for n in nodes {
+        if n.id_len == 0u16 { continue }
+        let from = n.id_at.to_u64()
+        let end = from + n.id_len.to_u64()
+        if end <= bytes.len() {
+            let s = ""
+            for i in from..end { s.push_char(std.text.Char(bytes[i].to_u32())) }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn has_ax_id(ids: [str], want: str) -> bool { ids.any { id => id == want } }
+
+test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree across chrome, docks, panels, deck, and settings" {
+    assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
+
+    // 1. Overview chrome + host sidebar + toast overlay.
+    let ov = fake()
+    ov.toasts = ["Saved"]
+    let ov_b = open(ov)
+    let ov_ids = packed_ax_ids(ov_b.w)
+    for want in [
+        "ravine.topBar", "ravine.topBar.overview", "ravine.topBar.newComputer",
+        "ravine.topBar.jumpTo", "ravine.topBar.secrets", "ravine.hosts.sidebar",
+        "ravine.toast.overlay",
+    ] { assert has_ax_id(ov_ids, want) }
+
+    // 2. Workspace chrome + Boundary dock.
+    let ws = in_computer()
+    let _ = ravine.state.reduce(mut ws.s, .ToggleBoundary)
+    let ws_b = open(ws)
+    let ws_ids = packed_ax_ids(ws_b.w)
+    for want in [
+        "ravine.topBar", "ravine.topBar.switcher", "ravine.topBar.sshCopy",
+        "ravine.dock.boundary", "ravine.dock.boundary.extensions",
+    ] { assert has_ax_id(ws_ids, want) }
+    let _ = ravine.state.reduce(mut ws.s, .Form(.Some(.ForwardPort)))
+    ws_b.show(ws)
+    assert has_ax_id(packed_ax_ids(ws_b.w), "ravine.dock.boundary.ports.grantField")
+
+    // 3. Secrets dock (idle + add form + root disclosure).
+    let sec = in_computer()
+    sec.stored = ravine.dock.stored_words("build-box")
+    let _ = ravine.state.reduce(mut sec.s, .ToggleSecrets)
+    let sec_b = open(sec)
+    let sec_ids = packed_ax_ids(sec_b.w)
+    for want in [
+        "ravine.dock.secrets", "ravine.panel.secrets.add", "ravine.panel.secrets.close",
+        "ravine.dock.secrets.rootDisclosure",
+    ] { assert has_ax_id(sec_ids, want) }
+    let _ = ravine.state.reduce(mut sec.s, .Form(.Some(.AddSecret)))
+    sec_b.show(sec)
+    let sec_form_ids = packed_ax_ids(sec_b.w)
+    for want in [
+        "ravine.panel.secrets.cancelAdd", "ravine.panel.secrets.nameField",
+        "ravine.panel.secrets.hostsField", "ravine.panel.secrets.valueField",
+        "ravine.panel.secrets.submitAdd",
+    ] { assert has_ax_id(sec_form_ids, want) }
+
+    // 4. JumpTo, Switcher, NewComputer, Servers, Extensions, Import overlays.
+    let jp = in_computer()
+    let _ = ravine.state.reduce(mut jp.s, .Toggle(.JumpTo))
+    let jp_ids = packed_ax_ids(open(jp).w)
+    assert has_ax_id(jp_ids, "ravine.panel.jumpTo") && has_ax_id(jp_ids, "ravine.panel.jumpTo.field")
+
+    let sw = in_computer()
+    let _ = ravine.state.reduce(mut sw.s, .Toggle(.Switcher))
+    assert has_ax_id(packed_ax_ids(open(sw).w), "ravine.switcher.list")
+
+    let nc = fake()
+    nc.image = .Some(ravine.panels.Progress { sent: 50, total: 100 })
+    let _ = ravine.state.reduce(mut nc.s, .Toggle(.NewComputer))
+    let nc_ids = packed_ax_ids(open(nc).w)
+    for want in [
+        "ravine.panel.newComputer", "ravine.panel.newComputer.close",
+        "ravine.panel.newComputer.nameField", "ravine.panel.newComputer.hostPicker",
+        "ravine.panel.newComputer.copyIn", "ravine.panel.newComputer.copyIn.choose",
+        "ravine.panel.newComputer.progress", "ravine.panel.newComputer.cancel",
+        "ravine.panel.newComputer.create",
+    ] { assert has_ax_id(nc_ids, want) }
+
+    let sv = fake()
+    let _ = ravine.state.reduce(mut sv.s, .Toggle(.Servers))
+    let sv_b = open(sv)
+    let sv_ids = packed_ax_ids(sv_b.w)
+    for want in [
+        "ravine.panel.hosts", "ravine.panel.hosts.close",
+        "ravine.panel.hosts.enableSsh", "ravine.panel.hosts.installCli",
+        "ravine.panel.hosts.addServer",
+    ] { assert has_ax_id(sv_ids, want) }
+    sv.panel.servers = .Adding
+    sv_b.show(sv)
+    let sv_add_ids = packed_ax_ids(sv_b.w)
+    for want in [
+        "ravine.panel.hosts.targetField", "ravine.panel.hosts.nameField",
+        "ravine.panel.hosts.dataDirField", "ravine.panel.hosts.back",
+        "ravine.panel.hosts.checkAgain",
+    ] { assert has_ax_id(sv_add_ids, want) }
+
+    let ex = fake()
+    let _ = ravine.state.reduce(mut ex.s, .Toggle(.Extensions))
+    let ex_ids = packed_ax_ids(open(ex).w)
+    for want in ["ravine.panel.extensions", "ravine.panel.extensions.import", "ravine.panel.extensions.close"] {
+        assert has_ax_id(ex_ids, want)
+    }
+
+    let im = in_computer()
+    let _ = ravine.state.reduce(mut im.s, .Toggle(.Import))
+    let im_ids = packed_ax_ids(open(im).w)
+    for want in [
+        "ravine.panel.import", "ravine.panel.import.choose", "ravine.panel.import.destField",
+        "ravine.panel.import.includeIgnored", "ravine.panel.import.includeEnv",
+        "ravine.panel.import.httpsRemotes", "ravine.panel.import.submit",
+    ] { assert has_ax_id(im_ids, want) }
+
+    // 5. Menu Bar Deck and Settings windows.
+    assert has_ax_id(packed_ax_ids(open(deck()).w), "ravine.menuBar.deck")
+    let st = Page { shown: .Settings, size: SETTINGS, ..fake() }
+    assert has_ax_id(packed_ax_ids(open(st).w), "ravine.settings")
+}

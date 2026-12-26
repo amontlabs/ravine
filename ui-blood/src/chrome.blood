@@ -227,8 +227,10 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
     }
     v.col("top", ui.Box {}) { mut v =>
         v.row("bar", bar) { mut v =>
+            v.landmark("ravine.topBar", "Top bar")
             v.stack("overview", ui.Box { w: .Hug, h: .Fixed(KEY_HEIGHT) }) { mut v =>
                 v.button_box("action", "Overview", .Fill, .Fill, v.style(ui.Style { font: ravine.parts.unseen_font(), ..flat_style(look, look.label_face) }), send(.State(.Open(.Overview))))
+                v.identify("ravine.topBar.overview")
                 v.row("shown", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                     v.decorative()
                     ravine.parts.brand_mark_18(mut v, "mark", look)
@@ -262,6 +264,7 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 v.stack("switcher", ui.Box { w: .Hug, h: .Fixed(KEY_HEIGHT) }) { mut v =>
                     v.button_box("action", name, .Fill, .Fill, v.style(ui.Style { font: ravine.parts.unseen_font(), ..flat_style(look, look.label_face) }), send(.State(.Toggle(.Switcher))))
                     v.describe(if s.overlay == .Some(.Switcher) { ui.EXPANDED } else { 0u8 }, if status.is_empty() { "Switch computer" } else { status })
+                    v.identify("ravine.topBar.switcher")
                     v.row("shown", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.decorative()
                         if host_of(data.fleet, host) is .Some(h) {
@@ -281,6 +284,7 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                             bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ravine.parts.unseen_font()
                         }), send(.State(.Open(.Overview))))
                         v.describe_u64(0u8, waiting)
+                        v.identify("ravine.topBar.waiting")
                         v.row("shown", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
                             v.decorative()
                             ravine.parts.optical_badge(mut v, "count", if waiting == 1 { "1 waiting" } else { "$waiting waiting" }, .Waiting, look)
@@ -290,9 +294,9 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 if !data.ssh_command.is_empty() {
                     let copy: Event = if data.ssh_enabled { .CopySsh } else { .State(.Toggle(.Servers)) }
                     if ravine.parts.pill_width(mut v, data.ssh_command, look) <= SSH_MAX {
-                        ravine.parts.optical_pill(mut v, "ssh", data.ssh_command, send(move copy), look)
+                        ravine.parts.optical_pill_id(mut v, "ssh", data.ssh_command, "ravine.topBar.sshCopy", send(move copy), look)
                     } else {
-                        ravine.parts.optical_pill(mut v, "ssh", "ssh", send(move copy), look)
+                        ravine.parts.optical_pill_id(mut v, "ssh", "ssh", "ravine.topBar.sshCopy", send(move copy), look)
                         // Pointed at, the pill says beside it what it copies.
                         says_command = v.hover_within(v.scope_id().child("ssh"))
                     }
@@ -302,11 +306,11 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 v.row("room", ui.Box { h: .Fixed(KEY_HEIGHT), align: .Center }) { mut v => ravine.parts.tooltip(mut v, "command", data.ssh_command, look) }
             } else { v.spacer("room", .Fill, .Fixed(0.0)) }
             if s.place == .Overview {
-                ravine.parts.optical_button(mut v, "new", "New computer", .Raised, .Ready, send(.State(.Toggle(.NewComputer))), look)
+                ravine.parts.optical_button_id(mut v, "new", "New computer", .Raised, .Ready, "ravine.topBar.newComputer", send(.State(.Toggle(.NewComputer))), look)
             }
-            ravine.parts.optical_key(mut v, "jump", jump, "Jump to", send(.State(.Toggle(.JumpTo))), look)
+            ravine.parts.optical_key_id(mut v, "jump", jump, "Jump to", 0u8, "", "ravine.topBar.jumpTo", send(.State(.Toggle(.JumpTo))), look)
             let secrets_flags: u8 = if s.dock is .Some(.Secrets { .. }) { ui.CHECKED } else { 0u8 }
-            ravine.parts.optical_key_flags(mut v, "secrets", "Secrets ⌘5", "Secrets", secrets_flags, "", send(.State(.ToggleSecrets)), look)
+            ravine.parts.optical_key_id(mut v, "secrets", "Secrets ⌘5", "Secrets", secrets_flags, "", "ravine.topBar.secrets", send(.State(.ToggleSecrets)), look)
         }
         ravine.parts.rule(mut v, "edge", p.line_on_e2)
     }
@@ -858,6 +862,7 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
     if width == 0.0 { return }
     let p = look.palette
     v.scroll("hosts", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets.xy(8.0, 10.0), style: v.style(ui.Style { bg: .Some(p.e0) }) }) { mut v =>
+        v.landmark("ravine.hosts.sidebar", ravine.copy.ONBOARDING_HOSTS_TITLE)
         let heading = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.label_face)
         let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
         let lane = v.style(ui.Style {
@@ -895,6 +900,7 @@ priv fn draw_toasts<Msg>(mut v: ui.View<Msg>, data: ChromeData, look: ravine.par
         style: v.style(ui.Style { overlay: true, blocks_input: false })
     }
     v.col("toasts", room) { mut v =>
+        v.landmark("ravine.toast.overlay", "Notices")
         let words = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let card = v.style(ui.Style {
             pad: ui.Insets.xy(12.0, 8.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e3), border_w: 1.0
@@ -954,6 +960,7 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
         .None => (p.bad, "Disconnected")
     }
     v.col("deck", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+        v.landmark("ravine.menuBar.deck", "Ravine")
         v.row("head", ui.Box { h: .Fixed(DECK_HEAD), align: .Center, pad: ui.Insets.xy(DECK_PAD, 0.0) }) { mut v =>
             ravine.parts.hairline(mut v, ui.Rect.new(0.0, DECK_HEAD - 1.0, DECK_WIDTH, 1.0), look)
             ravine.parts.small_caps_label(mut v, "title", "Ravine", look)
@@ -1190,6 +1197,7 @@ pub const SETTINGS_SIZE: ui.Size = ui.Size { w: 440.0, h: 280.0 }
 pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     v.col("settings", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+        v.landmark("ravine.settings", "Settings")
         let why = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         ravine.parts.small_caps_label(mut v, "appearance", "Appearance", look)
         v.row("looks", ui.Box { gap: 8.0 }) { mut v =>

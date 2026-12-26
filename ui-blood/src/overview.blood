@@ -791,7 +791,7 @@ priv fn draw_welcome<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.
     v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
         ravine.parts.aperture_stratum_32(mut v, "mark", ravine.geometry.APERTURE_SIZES_SPINE_CAP, ravine.parts.Aperture { boundary: .Closed, lifecycle: .Stopped }, look)
         v.text("title", if is_read { "No computers yet" } else { "Reading Ravine's state" }, title)
-        if is_read { ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.App(.Toggle(.NewComputer))), look) }
+        if is_read { ravine.parts.optical_button_id(mut v, "new", "New computer", .Primary, .Ready, "ravine.overview.newComputer", send(.App(.Toggle(.NewComputer))), look) }
     }
 }
 
@@ -804,6 +804,7 @@ priv fn draw_header<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, lo
         ravine.parts.optical_segments(mut v, "mode", ["Timeline", "History"], on, .None, look) { i =>
             send(.Show(if i == 0 { .Timeline } else { .History }))
         }
+        v.landmark("ravine.overview.mode", "Overview mode")
         let (computers, servers) = (data.lanes.len(), 0u64)
         // The host with no name is this Mac.
         for host in data.fleet.hosts { if host.name is .Some(_) { servers += 1 } }
@@ -989,7 +990,7 @@ priv fn draw_aperture<Msg>(
 priv fn draw_naming<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let .Some(naming) = data.screen.naming else { return }
     v.row("naming", ui.Box { w: .Fixed(width), align: .Center, gap: 6.0 }) { mut v =>
-        ravine.parts.text_input(mut v, "name", "New computer name", naming.name, width - 58.0, .Some(send(.Fork)), .Some(send(.LetGo)), look) { move name => send(.Named(name)) }
+        ravine.parts.text_input_id(mut v, "name", "New computer name", naming.name, width - 58.0, "ravine.overview.fork.name", .Some(send(.Fork)), .Some(send(.LetGo)), look) { move name => send(.Named(name)) }
         v.key(.Escape, ui.Mods {}, send(.LetGo))
         ravine.parts.flat_button(mut v, "fork", "Fork", .On, send(.Fork), look)
     }
@@ -1153,7 +1154,7 @@ priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
         }
         v.row("bar", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             if !is_whole {
-                ravine.parts.flat_button(mut v, "fold", if data.screen.is_folded { "Show" } else { "Hide" }, .Off, send(.Fold), look)
+                ravine.parts.flat_button_id(mut v, "fold", if data.screen.is_folded { "Show" } else { "Hide" }, .Off, "ravine.overview.history.fold", send(.Fold), look)
             }
             ravine.parts.small_caps_label(mut v, "title", "History", look)
             v.text("count", ravine.parts.grouped(data.history.len()), count)
@@ -1161,12 +1162,13 @@ priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
                 ravine.parts.optical_badge(mut v, "partial", "May be incomplete", .Waiting, look)
             }
             v.space()
-            ravine.parts.text_input(mut v, "search", "Search History", data.screen.search, 220.0, .None, .None, look) { move text => send(.Search(text)) }
+            ravine.parts.text_input_id(mut v, "search", "Search History", data.screen.search, 220.0, "ravine.overview.history.search", .None, .None, look) { move text => send(.Search(text)) }
             let filters = data.screen.filters()
             let is_open = s.popover == .Some(.Menu(MENU_FILTERS))
-            ravine.parts.flat_button(
+            ravine.parts.flat_button_id(
                 mut v, "filters", if filters == 0 { "Filters" } else { "Filters · $filters" }
                 if is_open { .Open } else if filters > 0 { .On } else { .Off }
+                "ravine.overview.history.filter"
                 send(.App(.Popover(if is_open { .None } else { .Some(.Menu(MENU_FILTERS)) }))), look,
             )
         }
@@ -1197,6 +1199,7 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
     let count = data.history.len()
     if count == 0 {
         v.col("history", ui.Box { h: tall, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            v.landmark("ravine.overview.history", "History")
             v.text("none", if data.screen.is_filtered() { "Nothing in History matches" } else { "Nothing in History yet" }, inks.quiet)
             if data.screen.is_filtered() { ravine.parts.flat_button(mut v, "clear", "Clear filters", .On, send(.ClearFilters), look) }
         }
@@ -1207,6 +1210,7 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
     let top = (y / row).to_u64()
     let at = ravine.state.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, count)
     v.col("history", ui.Box { h: tall }) { mut v =>
+        v.landmark("ravine.overview.history", "History")
         v.list("list", ui.Box.fill(), at) { mut v =>
             for i in at.first..at.end {
                 let state = data.hosts[data.history[i].host]

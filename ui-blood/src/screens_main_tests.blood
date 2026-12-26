@@ -2740,3 +2740,64 @@ test "VoiceOver accessibility hygiene on Workspace and Overview: lens CHECKED + 
     assert value_of(ow, "Undo") == "Allowed files.pythonhosted.org"
     assert value_of(ow, "Restore…") == "Checkpoint #11 taken"
 }
+
+priv fn packed_ax_ids(w: ui.Scene<Msg>) -> Vec<str> {
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(256u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(4096u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let out: Vec<str> = []
+    for n in nodes {
+        if n.id_len == 0u16 { continue }
+        let from = n.id_at.to_u64()
+        let end = from + n.id_len.to_u64()
+        if end <= bytes.len() {
+            let s = ""
+            for i in from..end { s.push_char(std.text.Char(bytes[i].to_u32())) }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn has_ax_id(ids: [str], want: str) -> bool { ids.any { id => id == want } }
+
+test "explicit ravine.* AXIdentifiers emit on Overview and Workspace (Spine, LensBar, Inspector, History, Fork field)" {
+    // Overview: mode switch, history bar + fold/search/filter + history landmark + fork naming field.
+    let ov = App.new(.Dark)
+    let ow = open(ov)
+    let ov_ids = packed_ax_ids(ow)
+    for want in [
+        "ravine.overview.mode", "ravine.overview.history",
+        "ravine.overview.history.fold", "ravine.overview.history.search",
+        "ravine.overview.history.filter",
+    ] { assert has_ax_id(ov_ids, want) }
+
+    ov.overview.naming = .Some(ravine.overview.Naming {
+        host: 0, pin: ravine.state.Pin.of(ov.state, 0), computer: 1, checkpoint: .Some(12), name: "fork-1"
+    })
+    show(mut ow, ov)
+    assert has_ax_id(packed_ax_ids(ow), "ravine.overview.fork.name")
+
+    // Empty Overview welcome screen exposes ravine.overview.newComputer.
+    let empty = App.new(.Dark)
+    empty.fleet.hosts[0].computers.clear()
+    empty.fleet.hosts[1].computers.clear()
+    empty.lanes.clear()
+    empty.counts.clear()
+    assert has_ax_id(packed_ax_ids(open(empty)), "ravine.overview.newComputer")
+
+    // Workspace: Spine, LensBar, Inspector, and SSH popover.
+    let ws = App.at(.Dark, .Record)
+    ws.told(.Select(.Some(ravine.state.LineSelection.at(1204))))
+    ws.told(.ToggleInspector)
+    let ww = open(ws)
+    let ws_ids = packed_ax_ids(ww)
+    for want in [
+        "ravine.workspace.spine", "ravine.workspace.lensBar", "ravine.workspace.inspector",
+    ] { assert has_ax_id(ws_ids, want) }
+
+    ws.told(.Popover(.Some(.Menu(ravine.workspace.MENU_SSH))))
+    show(mut ww, ws)
+    assert has_ax_id(packed_ax_ids(ww), "ravine.topBar.sshPopover")
+}

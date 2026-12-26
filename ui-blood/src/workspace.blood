@@ -591,6 +591,7 @@ pub fn draw_spine<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
     let micro = ui.Font.aligned(ravine.theme.FONT_SIZE_MICRO, look.label_face, .Center)
     let edge = v.style(ui.Style { color: .Some(look.palette.ink2), font: micro })
     v.row("spine", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.landmark("ravine.workspace.spine", "Spine")
         ravine.parts.plate_well(mut v, ui.Rect.new(0.0, 0.0, data.width, SPINE), 0.0, look)
         draw_left_cap(mut v, s, data, left, look, send)
         let receipt = ravine.parts.Receipt { held: receipt_of(s, data.bench, data.window.answer.receipt_status), preview: data.screen.preview }
@@ -744,6 +745,7 @@ pub fn draw_workspace_menus<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state
             let is_short = ravine.parts.pill_width(mut v, data.ssh, look) <= MENU_WIDTH - 24.0
             let mono = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face) })
             ravine.parts.popover(mut v, "ssh", "SSH", at, send(.App(.Popover(.None))), look) { mut v =>
+                v.identify("ravine.topBar.sshPopover")
                 ravine.parts.menu_title(mut v, "title", "Copy the command", look)
                 if is_short {
                     v.row("line", ui.Box { pad: ui.Insets { left: 6.0, bottom: 6.0 } }) { mut v =>
@@ -925,6 +927,7 @@ priv fn draw_kinds<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, a
 priv fn draw_lensbar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, room: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_record = s.lens == .Record
     v.row("lensbar", ui.Box { h: .Fixed(LENSBAR), align: .Center, gap: BAR_GAP, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.landmark("ravine.workspace.lensBar", "Lens bar")
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, LENSBAR - 1.0, room, 1.0), look)
         let alert: Option<u64> = if data.bench.damage is .Some(_) { .Some(0) } else { .None }
         ravine.parts.optical_segments_keys(mut v, "lenses", LENSES, LENS_SHORTCUTS, lens_index(s.lens), alert, look) { i => send(.App(.Lens(LENS_KINDS[i]))) }
@@ -1475,6 +1478,7 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
     let selected = s.rows[lens_index(s.lens)].selected
     let pad = ui.Insets { left: INSPECTOR_PAD, right: INSPECTOR_PAD, top: 10.0, bottom: INSPECTOR_PAD }
     v.col("inspector", ui.Box { w: .Fixed(INSPECTOR), h: .Fill, pad, gap: 8.0 }) { mut v =>
+        v.landmark("ravine.workspace.inspector", "Inspector")
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, 1.0, ui.nonneg_f32(data.frame.h - LENSBAR)), look)
         let .Some(picked) = selected else {
             draw_inspector_head(mut v, "Inspector", look, send)

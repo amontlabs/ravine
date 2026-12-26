@@ -439,10 +439,14 @@ priv const FORM_GAP: f32 = 8.0
 
 /// The heading of a part of the dock, with one key at its right when `key` is not empty.
 priv fn heading<Msg>(mut v: ui.View<Msg>, title: str, key: str, state: ravine.parts.ButtonState, look: ravine.parts.Look, move msg: Msg) {
+    heading_id(mut v, title, key, state, "", look, move msg)
+}
+
+priv fn heading_id<Msg>(mut v: ui.View<Msg>, title: str, key: str, state: ravine.parts.ButtonState, ax_id: str, look: ravine.parts.Look, move msg: Msg) {
     v.row("head", ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center }) { mut v =>
         ravine.parts.small_caps_label(mut v, "title", title, look)
         v.spacer("room", .Fill, .Fixed(0.0))
-        if !key.is_empty() { ravine.parts.optical_button(mut v, "key", key, .Raised, state, move msg, look) }
+        if !key.is_empty() { ravine.parts.optical_button_id(mut v, "key", key, .Raised, state, ax_id, move msg, look) }
     }
 }
 
@@ -488,6 +492,7 @@ pub fn draw_boundary_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
     let .Some(c) = data.computer else { return }
     let pin = ravine.state.Pin.of(s, data.host)
     v.col("boundary", frame(mut v, look)) { mut v =>
+        v.landmark("ravine.dock.boundary", "Boundary")
         v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             ravine.parts.small_caps_label(mut v, "title", "Boundary", look)
             let name_ink = ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.label_face)
@@ -708,7 +713,7 @@ priv fn draw_listeners<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.prese
 }
 
 priv fn draw_port_form<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.state.Pin, is_opening: bool, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    ravine.parts.field(mut v, "port", ravine.copy.PORTS_RANGE_PLACEHOLDER, data.drafts.port, look) { move text => send(.Text { field: .Port, text }) }
+    ravine.parts.field_id(mut v, "port", ravine.copy.PORTS_RANGE_PLACEHOLDER, data.drafts.port, look, "ravine.dock.boundary.ports.grantField") { move text => send(.Text { field: .Port, text }) }
     let typed = typed_port_input(data.drafts)
     let is_busy = match typed {
         .Some(.Range { first, last }) => data.actions.is_under_way(.PortGrant, c.id, port_grant_key(first, last))
@@ -919,7 +924,7 @@ priv fn draw_attach_form<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.pre
 
 priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.state.Pin, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     v.col("extensions", part()) { mut v =>
-        heading(mut v, ravine.copy.EXTENSIONS_TITLE, ravine.copy.EXTENSIONS_OPEN_ALL, .Ready, look, send(.State(.Toggle(.Extensions))))
+        heading_id(mut v, ravine.copy.EXTENSIONS_TITLE, ravine.copy.EXTENSIONS_OPEN_ALL, .Ready, "ravine.dock.boundary.extensions", look, send(.State(.Toggle(.Extensions))))
         if data.extensions.is_empty() { v.text("none", ravine.copy.EXTENSIONS_EMPTY, inks.quiet) }
         for i in 0..data.extensions.len() {
             let extension = data.extensions[i]
@@ -958,21 +963,22 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
     let is_adding = s.dock_form == .Some(.AddSecret)
     let is_sending = data.actions.under_way.any { a => a.key.what == .NewSecret }
     v.col("secrets", frame(mut v, look)) { mut v =>
+        v.landmark("ravine.dock.secrets", ravine.copy.ONBOARDING_ROW_SECRETS)
         v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 6.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             ravine.parts.small_caps_label(mut v, "title", ravine.copy.ONBOARDING_ROW_SECRETS, look)
             v.text("count", ravine.parts.grouped(data.secrets.len()), ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
             v.spacer("room", .Fill, .Fixed(0.0))
             if is_adding {
-                ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Form(.None))), look)
+                ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.secrets.cancelAdd", send(.State(.Form(.None))), look)
             } else {
-                ravine.parts.optical_button(mut v, "add", "Add secret", .Raised, .Ready, send(.State(.Form(.Some(.AddSecret)))), look)
+                ravine.parts.optical_button_id(mut v, "add", "Add secret", .Raised, .Ready, "ravine.panel.secrets.add", send(.State(.Form(.Some(.AddSecret)))), look)
             }
-            ravine.parts.close_button(mut v, "close", "Close secrets", send(.State(.ToggleSecrets)), look)
+            ravine.parts.close_button_id(mut v, "close", "Close secrets", "ravine.panel.secrets.close", send(.State(.ToggleSecrets)), look)
         }
         if is_adding {
             v.col("form", ui.Box { gap: FORM_GAP, pad: ui.Insets { left: PAD, right: PAD, bottom: PAD } }) { mut v =>
-                ravine.parts.field(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.secret_name, look) { move text => send(.Text { field: .SecretName, text }) }
-                ravine.parts.field(mut v, "hosts", ravine.copy.HOSTS_TITLE, data.drafts.secret_hosts, look) { move text => send(.Text { field: .SecretHosts, text }) }
+                ravine.parts.field_id(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.secret_name, look, "ravine.panel.secrets.nameField") { move text => send(.Text { field: .SecretName, text }) }
+                ravine.parts.field_id(mut v, "hosts", ravine.copy.HOSTS_TITLE, data.drafts.secret_hosts, look, "ravine.panel.secrets.hostsField") { move text => send(.Text { field: .SecretHosts, text }) }
                 v.col("value", ui.Box { gap: 2.0 }) { mut v =>
                     v.row("caption_row", ui.Box { h: .Fixed(CAPTION), align: .Center }) { mut v =>
                         let micro = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face)
@@ -982,19 +988,23 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
                     }
                     // The well the Mac's field stands in: the field itself draws no surface.
                     v.row("well", ui.Box { h: .Fixed(FIELD), pad: ui.Insets.xy(SLOT_INSET, 0.0) }) { mut v =>
+                        v.landmark("ravine.panel.secrets.valueField", "Secret value")
                         ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INNER, FIELD), ravine.theme.RADIUS_CONTROL, look)
                         v.spacer("slot", .Fill, .Fixed(FIELD))
                     }
                 }
                 v.row("keys", ui.Box { justify: .End }) { mut v =>
-                    ravine.parts.optical_button(mut v, "add", "Add", .Primary, ask_state(is_sending, !data.drafts.secret_name.trim().is_empty()), send(.Ask { pin, ask: .AddSecret }), look)
+                    ravine.parts.optical_button_id(mut v, "add", "Add", .Primary, ask_state(is_sending, !data.drafts.secret_name.trim().is_empty()), "ravine.panel.secrets.submitAdd", send(.Ask { pin, ask: .AddSecret }), look)
                 }
             }
         }
         ravine.parts.rule(mut v, "edge", p.line)
         let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
         if !data.stored.is_empty() {
-            v.row("root", ui.Box { pad: ui.Insets.xy(PAD, 8.0) }) { mut v => v.text_box("words", data.stored, .Fill, .Hug, quiet) }
+            v.row("root", ui.Box { pad: ui.Insets.xy(PAD, 8.0) }) { mut v =>
+                v.landmark("ravine.dock.secrets.rootDisclosure", "Secret storage")
+                v.text_box("words", data.stored, .Fill, .Hug, quiet)
+            }
         }
         v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
             let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)

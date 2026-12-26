@@ -207,6 +207,11 @@ priv const TOGGLE_KNOB: f32 = 16.0
 /// only a switch's label and whether it is on, so meanwhile it is a dimmed button whose value is `progress`:
 /// what is under way is read after its name, and no frame joins the two into a text of its own.
 pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, move msg: Msg, look: Look) {
+    optical_toggle_id(mut v, key, label, progress, width, setting, "", move msg, look)
+}
+
+/// Like `optical_toggle`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the interactive control.
+pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, ax_id: str, move msg: Msg, look: Look) {
     let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
     let radius = TOGGLE_KNOB / 2.0
     let label_w = ui.nonneg_f32(width - TOGGLE_WIDTH - 8.0)
@@ -223,6 +228,7 @@ pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: 
         if setting.in_flight() {
             action_area(mut v, label, progress, move msg)
             v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, "")
+            if !ax_id.is_empty() { v.identify(ax_id) }
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
                 cut_text(mut v, "text", label, label_w, text_style)
@@ -231,6 +237,7 @@ pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: 
         } else {
             action_area(mut v, label, "", move msg)
             v.describe_switch(setting.done)
+            if !ax_id.is_empty() { v.identify(ax_id) }
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
                 cut_text(mut v, "text", label, label_w, text_style)
@@ -279,13 +286,23 @@ priv fn film(from: ui.Color, to: ui.Color) -> ui.Color {
 /// A button as wide as its label. A main or a dangerous action is a solid fill under its label, and any
 /// other button a raised key.
 pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, move msg: Msg, look: Look) {
-    button(mut v, key, label, tone, state, 0u8, "", move msg, look)
+    button(mut v, key, label, tone, state, 0u8, "", "", move msg, look)
+}
+
+/// Like `optical_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn optical_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, ax_id: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, 0u8, "", ax_id, move msg, look)
 }
 
 /// Like `optical_button`, attaching VoiceOver `flags` (such as `ui.CHECKED`) and/or a target `value` directly
 /// onto the button node so VoiceOver's Buttons rotor disambiguates repeated row actions.
 pub fn optical_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, move msg: Msg, look: Look) {
-    button(mut v, key, label, tone, state, flags, value, move msg, look)
+    button(mut v, key, label, tone, state, flags, value, "", move msg, look)
+}
+
+/// Like `optical_button_described`, also attaching an explicit macOS `AXIdentifier` (`ax_id`).
+pub fn optical_button_described_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, flags, value, ax_id, move msg, look)
 }
 
 /// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
@@ -338,6 +355,11 @@ pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked:
 
 /// A compact 24pt close key (`×`) for docks, inspector and modals. VoiceOver reads `label`.
 pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, look: Look) {
+    close_button_id(mut v, key, label, "", move msg, look)
+}
+
+/// Like `close_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn close_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
     let p = look.palette
     let size: f32 = 24.0
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
@@ -345,6 +367,7 @@ pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Ms
             bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
             pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: unseen_font()
         }), move msg)
+        if !ax_id.is_empty() { v.identify(ax_id) }
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.text_box("glyph", "×", .Fill, .Hug, v.style(ui.Style {
@@ -384,11 +407,12 @@ pub fn unseen_font() -> ui.Font { ui.Font.aligned(0.0, ui.FACE_REGULAR, .Center)
 
 /// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`.
 pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
-    optical_key_flags(mut v, key, shown, label, 0u8, "", move msg, look)
+    optical_key_id(mut v, key, shown, label, 0u8, "", "", move msg, look)
 }
 
-/// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`) and optional `value`.
-pub fn optical_key_flags<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, move msg: Msg, look: Look) {
+/// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`), optional `value`, and
+/// an optional explicit macOS `AXIdentifier` (`ax_id`).
+pub fn optical_key_id<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, shown, font)
@@ -400,6 +424,7 @@ pub fn optical_key_flags<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: 
             radius, font: unseen_font()
         }), move msg)
         if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.text_box("words", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
@@ -408,7 +433,7 @@ pub fn optical_key_flags<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: 
 }
 
 /// `flags` and `value` say more of the button to VoiceOver, such as that it is checked or which target it acts on.
-priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, move msg: Msg, look: Look) {
+priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, label, font)
@@ -427,6 +452,7 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             radius, font
         }), move msg)
         if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
         return
     }
     let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
@@ -443,10 +469,17 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             radius, font
         }), move msg)
         match state {
-            .Ready => if flags != 0 || !value.is_empty() { v.describe(flags, value) }
-            .Disabled => v.describe(ui.DISABLED | flags, value)
+            .Ready => {
+                if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+                if !ax_id.is_empty() { v.identify(ax_id) }
+            }
+            .Disabled => {
+                v.describe(ui.DISABLED | flags, value)
+                if !ax_id.is_empty() { v.identify(ax_id) }
+            }
             .InFlight => {
                 v.describe(ui.DISABLED | flags, "In progress")
+                if !ax_id.is_empty() { v.identify(ax_id) }
                 ghost_knob(mut v, "sent", at, radius, look)
             }
         }
@@ -460,6 +493,11 @@ pub fn pill_width<Msg>(mut v: ui.View<Msg>, text: str, look: Look) -> f32 {
 
 /// A recessed capsule in mono that copies or opens what it names, such as `ssh atlas`.
 pub fn optical_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg, look: Look) {
+    optical_pill_id(mut v, key, text, "", move msg, look)
+}
+
+/// Like `optical_pill`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn optical_pill_id<Msg>(mut v: ui.View<Msg>, key: str, text: str, ax_id: str, move msg: Msg, look: Look) {
     let radius = CONTROL_HEIGHT / 2.0
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center)
     let width = control_width(mut v, text, font)
@@ -475,6 +513,7 @@ pub fn optical_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg
             color: .Some(look.palette.ink)
             radius, font
         }), move msg)
+        if !ax_id.is_empty() { v.identify(ax_id) }
     }
 }
 
@@ -1909,11 +1948,20 @@ priv const SEGMENT_DOT: f32 = 14.0
 
 /// A button that is words alone until the pointer is on it, or a raised key while it is held.
 pub fn flat_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, move msg: Msg, look: Look) {
-    flat_button_described(mut v, key, label, held, "", move msg, look)
+    flat_button_inner(mut v, key, label, held, "", "", move msg, look)
+}
+
+/// Like `flat_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn flat_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, ax_id: str, move msg: Msg, look: Look) {
+    flat_button_inner(mut v, key, label, held, "", ax_id, move msg, look)
 }
 
 /// Like `flat_button`, attaching an optional target description for VoiceOver's Buttons rotor.
 pub fn flat_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, target: str, move msg: Msg, look: Look) {
+    flat_button_inner(mut v, key, label, held, target, "", move msg, look)
+}
+
+priv fn flat_button_inner<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, target: str, ax_id: str, move msg: Msg, look: Look) {
     let width = button_width(mut v, label, look)
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
         if held != .Off { plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look) }
@@ -1924,6 +1972,7 @@ pub fn flat_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, hel
             .Open => ui.EXPANDED | ui.CHECKED
         }
         if flags != 0 || !target.is_empty() { v.describe(flags, target) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
     }
 }
 
@@ -1958,13 +2007,19 @@ pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, m
 /// A line of text to type in, cut into its surface. `label` stands in it until something is typed, Return sends
 /// `enter` and Escape `escape`, each while the field has the keyboard.
 pub fn text_input<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
+    text_input_id(mut v, key, label, value, width, "", move enter, move escape, look) { move text => send(move text) }
+}
+
+/// Like `text_input`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+pub fn text_input_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, ax_id: str, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
     let style = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
         color: .Some(if value.is_empty() { look.palette.ink3 } else { look.palette.ink }), caret_ink: .Some(look.palette.ink)
     })
     v.stack(key, ui.Box { w: .Fixed(ui.nonneg_f32(width)), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
         plate_recess(mut v, ui.Rect.new(0.0, 0.0, ui.nonneg_f32(width), CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
-        v.field("field", label, value, ui.FieldSpec { h: .Fill, style }) { move text => send(text) }
+        v.field("field", label, value, ui.FieldSpec { h: .Fill, style }) { move text => send(move text) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
         if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
         if move escape is .Some(msg) { v.on_key(.Escape, ui.Mods {}, move msg) }
     }
@@ -1977,6 +2032,12 @@ pub const FIELD_HEIGHT: f32 = 28.0
 /// A caption over a recessed field as wide as its column, which holds `value` and sends each change of it.
 @inline
 pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, send: |move str| -> Msg) {
+    field_id(mut v, key, caption, value, look, "") { move text => send(move text) }
+}
+
+/// Like `field`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+@inline
+pub fn field_id<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, ax_id: str, send: |move str| -> Msg) {
     let p = look.palette
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
@@ -1988,6 +2049,7 @@ pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look:
             font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         })
         v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
     }
 }
 
