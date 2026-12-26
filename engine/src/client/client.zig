@@ -532,6 +532,7 @@ pub const ReadClient = struct {
         return switch (ans) {
             .bytes => |b| .{ .bytes = b },
             .reply => |r| {
+                defer wipeReadReplyPreviewKey(r);
                 const moved = try self.gpa.create(api.ReadReply);
                 @memcpy(std.mem.asBytes(moved), std.mem.asBytes(r));
                 return .{ .reply = moved };
@@ -613,6 +614,7 @@ pub const ReadClient = struct {
     /// A read answered with one reply, which the caller destroys.
     pub fn readReply(self: *ReadClient, c: *const api.ReadCall) Error!*api.ReadReply {
         const r = try self.expectReplyBorrowed(try self.readBorrowed(c));
+        defer wipeReadReplyPreviewKey(r);
         const moved = try self.gpa.create(api.ReadReply);
         // Copied byte for byte: an assignment would go through the stack in a debug build.
         @memcpy(std.mem.asBytes(moved), std.mem.asBytes(r));
@@ -987,6 +989,7 @@ pub const Client = struct {
                     .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
                 },
                 .closed, .bad => {
+                    std.crypto.secureZero(u8, conn.buf);
                     conn.close();
                     continue;
                 },
@@ -1089,7 +1092,7 @@ pub const BorrowedAnswer = union(enum) {
 
     pub fn deinit(self: BorrowedAnswer, gpa: std.mem.Allocator) void {
         switch (self) {
-            .reply => {},
+            .reply => |r| wipeReadReplyPreviewKey(r),
             .bytes => |b| gpa.free(b),
         }
     }
@@ -1897,6 +1900,7 @@ pub const Follower = struct {
 
     /// Reads the answer to `askForLife`, from an engine that sends no events meanwhile.
     fn takeAnswer(self: *Follower) Error!void {
+        errdefer std.crypto.secureZero(u8, self.conn.buf);
         var count: u64 = 0;
         switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
@@ -1966,6 +1970,7 @@ pub const Follower = struct {
     /// The engine sent what this follower cannot follow. It keeps the last whole state it
     /// showed and drops the connection: its next `poll` starts again from the whole state.
     fn lost(self: *Follower) Error {
+        std.crypto.secureZero(u8, self.conn.buf);
         self.conn.close();
         return error.ProtocolViolation;
     }
@@ -2017,10 +2022,12 @@ pub const Follower = struct {
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.
+                    std.crypto.secureZero(u8, self.conn.buf);
                     self.conn.close();
                     break;
                 },
                 .refuse => |code| {
+                    std.crypto.secureZero(u8, self.conn.buf);
                     self.conn.close();
                     return refuseToError(code);
                 },
@@ -4002,5 +4009,115 @@ test "rogue ports_preview_key replies are rejected and wiped across readBodyOn, 
         try testing.expectError(error.ProtocolViolation, f.resync());
         try testing.expect(!watch.leaked_on_free);
         try testing.expect(std.mem.indexOf(u8, f.conn.buf, key[0..16]) == null);
+    }
+}
+
+test "H-1a/H-1b: preview key wiped from borrowed reply and truncated/bad follower/sendReply buffers" {
+    const gpa = testing.allocator;
+    const key = "H1AB-PREVIEW-CANARY-7741-" ++ @as([39]u8, @splat('z'));
+    const frame = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(frame);
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    reply.* = .{ .read = .{ .ports_preview_key = .{ .key = try .init(key) } } };
+    const body = try api.encodeToBuffer(api.ReplyBody, reply, frame[api.header_size..]);
+    const raw_reply = socket.encodeRawVersioned(frame, api.version, .reply, 0, 1, &socket.no_nonce, body.len);
+
+    // 1. ReadClient.readAction(.ports, .preview_key, ...) -> cloneBorrowed must wipe borrowed self.reply.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const c = try Client.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer c.close();
+        c.reads.conn.fd = ends[0];
+        c.reads.pinned = @fromBackingInt(1);
+        const ans = try c.reads.readAction(.ports, .preview_key, &.{ .port = @fromBackingInt(3) });
+        defer ans.deinit(gpa);
+        try testing.expect(std.mem.indexOf(u8, c.reads.conn.buf, key[0..16]) == null);
+        try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(c.reads.reply.?), key[0..16]) == null);
+    }
+
+    // 2. ReadClient.readReply on preview_key must wipe borrowed self.reply after cloning.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const c = try Client.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer c.close();
+        c.reads.conn.fd = ends[0];
+        c.reads.pinned = @fromBackingInt(1);
+        const call_req = try gpa.create(api.ReadCall);
+        defer gpa.destroy(call_req);
+        call_req.* = .{ .ports = .{ .preview_key = .{ .port = @fromBackingInt(3) } } };
+        const owned = try c.reads.readReply(call_req);
+        defer {
+            wipeReadReplyPreviewKey(owned);
+            gpa.destroy(owned);
+        }
+        try testing.expect(std.mem.indexOf(u8, c.reads.conn.buf, key[0..16]) == null);
+        try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(c.reads.reply.?), key[0..16]) == null);
+    }
+
+    // 3. BorrowedAnswer.deinit must wipe borrowed self.reply when holding ports_preview_key.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len));
+        const c = try Client.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer c.close();
+        c.reads.conn.fd = ends[0];
+        c.reads.pinned = @fromBackingInt(1);
+        const borrowed = try c.reads.readActionBorrowed(.ports, .preview_key, &.{ .port = @fromBackingInt(3) });
+        borrowed.deinit(gpa);
+        try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(c.reads.reply.?), key[0..16]) == null);
+    }
+
+    // 4. Follower.takeAnswer on truncated preview-key frame (.closed) must wipe conn.buf.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len - 2)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len - 2));
+        sys.close(ends[1]);
+        const f = try Follower.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer f.close();
+        f.conn.fd = ends[0];
+        try testing.expectError(error.EngineUnreachable, f.takeAnswer());
+        try testing.expect(std.mem.indexOf(u8, f.conn.buf, key[0..16]) == null);
+    }
+
+    // 5. Follower.poll on truncated preview-key frame (.closed -> Ok(.none)) must wipe conn.buf.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len - 2)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len - 2));
+        sys.close(ends[1]);
+        const f = try Follower.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer f.close();
+        f.conn.fd = ends[0];
+        const upd = try f.poll(50);
+        try testing.expectEqual(Update.none, upd);
+        try testing.expect(std.mem.indexOf(u8, f.conn.buf, key[0..16]) == null);
+    }
+
+    // 6. Client.sendReply on truncated preview-key frame (.closed) must wipe conn.buf.
+    {
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        try testing.expectEqual(@as(isize, @intCast(raw_reply.len - 2)), std.c.write(ends[1], raw_reply.ptr, raw_reply.len - 2));
+        try testing.expectEqual(@as(c_int, 0), std.c.shutdown(ends[1], std.c.SHUT.WR));
+        const c = try Client.createAt(gpa, .{ .local = "/nowhere" }, .{ .retries = 0 });
+        defer c.close();
+        c.reads.conn.fd = ends[0];
+        c.session = @fromBackingInt(1);
+        c.reads.pinned = @fromBackingInt(1);
+        const call_req: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
+        const req_body = try c.encodeRequest(&call_req);
+        try testing.expectError(error.OutcomeUnknown, c.sendReply(req_body, 1));
+        try testing.expect(std.mem.indexOf(u8, c.reads.conn.buf, key[0..16]) == null);
     }
 }
