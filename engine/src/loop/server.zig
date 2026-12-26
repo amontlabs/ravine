@@ -600,12 +600,12 @@ pub const Engine = struct {
         }
     }
 
-    /// When `c` is due to be closed for taking too long: a frame begun and not finished, or a
-    /// connection that neither calls nor follows.
+    /// When `c` is due to be closed for taking too long: a frame begun and not finished, output
+    /// stalled without the peer taking it, or a connection that neither calls nor follows.
     fn deadlineOf(self: *const Engine, c: *const Conn) u64 {
         if (c.frame_started_ns) |t| return t + ms(self.opts.io_timeout_ms);
-        // A peer that ended its side and takes nothing more of what it is owed is gone.
-        if (c.draining) return c.last_active_ns + ms(self.opts.io_timeout_ms);
+        // A peer that ended its side, or takes nothing of what it is owed, is gone.
+        if (c.draining or c.pending() > 0 or c.rest != null) return c.last_active_ns + ms(self.opts.io_timeout_ms);
         if (c.follow != null) return std.math.maxInt(u64);
         return c.last_active_ns + ms(self.opts.idle_timeout_ms);
     }
@@ -761,6 +761,7 @@ pub const Engine = struct {
 
     fn enqueue(self: *Engine, c: *Conn, bytes: []const u8) void {
         if (!c.live()) return;
+        const was_idle_out = c.pending() == 0 and c.rest == null;
         if (c.pending() + bytes.len > self.opts.out_queue_max) {
             self.stats.add(.closed_slow, 1);
             return self.closeConn(c);
@@ -769,6 +770,7 @@ pub const Engine = struct {
             // Not a slow peer: the engine had no memory for its bytes.
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
+        if (was_idle_out and self.now_ns > c.last_active_ns) c.last_active_ns = self.now_ns;
     }
 
     /// Sends what waits for `c`, and the rest of a long answer as the peer takes it.
@@ -1798,16 +1800,43 @@ pub const Engine = struct {
     }
 
     /// Sends the text of an export, which it takes, a chunk at a time as the peer takes them. A
-    /// follower's events would come between them: it gets only what its queue holds at once.
+    /// follower's events cannot come between two chunks: every chunk joins its queue at once, and
+    /// nothing waits in `c.rest`.
     fn sendExport(self: *Engine, c: *Conn, msg: *const socket.Message, text: []u8) void {
         var held: usize = text.len;
         for (&self.conns) |*other| held += if (other.rest) |rest| rest.text.len else 0;
-        const most = if (c.follow == null) self.opts.export_text_max else self.opts.out_queue_max / 2;
         const count = std.math.cast(u16, @max(1, std.math.divCeil(usize, text.len, chunk_size) catch 1));
-        if (held > most or count == null) {
+        if (c.follow != null) {
+            const most = @min(self.opts.export_text_max, self.opts.out_queue_max / 2);
+            if (text.len > most or held > self.opts.export_text_max or count == null) {
+                std.crypto.secureZero(u8, text);
+                self.gpa.free(text);
+                return self.readRefused(c, msg, .source_full);
+            }
+            defer {
+                std.crypto.secureZero(u8, text);
+                self.gpa.free(text);
+            }
+            var i: u16 = 0;
+            while (i < count.?) : (i += 1) {
+                const from = @as(usize, i) * chunk_size;
+                const bytes = api.ChunkBytes.init(text[from..@min(text.len, from + chunk_size)]) catch |err| switch (err) {
+                    error.TooLong => return self.closeConn(c),
+                };
+                self.reply.* = .{ .read = .{ .receipts_export = .{ .text = .{ .index = i, .count = count.?, .bytes = bytes } } } };
+                const message = self.encodeReply(c, msg.header.session, msg.header.number) orelse return self.closeConn(c);
+                self.enqueue(c, message);
+                if (!c.live()) return;
+            }
+            self.flushOut(c);
+            return;
+        }
+        if (held > self.opts.export_text_max or count == null) {
+            std.crypto.secureZero(u8, text);
             self.gpa.free(text);
             return self.readRefused(c, msg, .source_full);
         }
+        if (c.pending() == 0 and c.rest == null and self.now_ns > c.last_active_ns) c.last_active_ns = self.now_ns;
         c.rest = .{ .text = text, .session = msg.header.session, .number = msg.header.number, .index = 0, .count = count.? };
         self.flushOut(c);
     }
@@ -2021,10 +2050,10 @@ pub const Engine = struct {
                     return .reply;
                 },
                 .verify => |v| {
-                    const scope = if (v.computer) |id|
-                        self.rt.recording.existingScope(@backingInt(id)) orelse return self.refuse(.unknown_computer)
-                    else
-                        &self.rt.recording.engine_scope;
+                    const scope = if (v.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
+                        if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
+                        return self.refuse(.record_behind);
+                    } else &self.rt.recording.engine_scope;
                     // Through the scope's writer: its files must end at the line it last wrote, so
                     // a segment or a head taken away while the directory stays shows too.
                     const rep = try scope.verify();
@@ -7133,6 +7162,200 @@ test "the receipt of a computer's first boot is handed back whole as text, past 
     try std.testing.expect(c.live());
 }
 
+test "follower receipts.export enqueues all chunks without interleaving events" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.read_request = try gpa.create(api.Read);
+    defer gpa.destroy(e.read_request);
+    e.batch = try gpa.create(core.events.Batch);
+    defer gpa.destroy(e.batch);
+    defer for (&e.conns) |*c| e.closeConn(c);
+
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    // Enough lines for multiple 60 KiB export chunks (> AF_UNIX SO_SNDBUF), while fitting in out_queue_max / 2.
+    try writeBoot(e, 1, 1_200, 300);
+    try host.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("snap") } } });
+
+    var fds: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    const c = &e.conns[0];
+    const peer = try connOf(c, fds);
+    defer sys.close(peer);
+    c.follow = .{ .history = e.rt.state().history, .after = @backingInt(e.rt.state().lastEvent()) };
+
+    // Issue the export read without draining peer yet so the socket buffer fills mid-export.
+    const body = try gpa.create([api.body_size_max]u8);
+    defer gpa.destroy(body);
+    const request: api.Read = .{ .history = e.rt.state().history, .call = .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } } };
+    const req_bytes = try api.encodeToBuffer(api.Read, &request, body);
+    const msg: socket.Message = .{ .header = HostCalls.header(.read, 0, 1, req_bytes), .body = req_bytes };
+    e.read(c, &msg);
+    try std.testing.expect(c.live());
+    try std.testing.expect(c.rest == null);
+    try std.testing.expect(c.pending() > 0);
+
+    // Emit a new event and push to the follower while export chunks are still pending in c.out.
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("second"), .network_mode = .limited } } });
+    e.pushEvents(c);
+    try std.testing.expect(c.live());
+
+    const sent = try sentTo(e, c, peer);
+    defer gpa.free(sent);
+
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    var at: usize = 0;
+    var expected_index: u16 = 0;
+    var total_chunks: ?u16 = null;
+    var events_seen: usize = 0;
+    while (at < sent.len) {
+        const header = try api.decodeHeader(sent[at..][0..api.header_size]);
+        const payload = sent[at + api.header_size ..][0..header.body_size];
+        at += api.header_size + header.body_size;
+        switch (header.kind) {
+            .reply => {
+                // No .events frame may appear before the final chunk of the export reply.
+                try std.testing.expectEqual(@as(usize, 0), events_seen);
+                try api.decodeAll(api.ReplyBody, payload, reply);
+                const x = reply.read.receipts_export.text;
+                try std.testing.expectEqual(expected_index, x.index);
+                total_chunks = x.count;
+                expected_index += 1;
+            },
+            .events => {
+                // Events may only arrive once every chunk of the export reply has been sent.
+                try std.testing.expect(total_chunks != null);
+                try std.testing.expectEqual(total_chunks.?, expected_index);
+                events_seen += 1;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(total_chunks.? >= 2);
+    try std.testing.expectEqual(total_chunks.?, expected_index);
+    try std.testing.expect(events_seen >= 1);
+}
+
+test "stalled export holder and stalled follower expire at io_timeout_ms and release export budget" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.read_request = try gpa.create(api.Read);
+    defer gpa.destroy(e.read_request);
+    e.batch = try gpa.create(core.events.Batch);
+    defer gpa.destroy(e.batch);
+    e.opts.io_timeout_ms = 500;
+    e.opts.idle_timeout_ms = 600_000;
+    defer for (&e.conns) |*c| e.closeConn(c);
+
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try writeBoot(e, 1, 1_200, 300);
+    try host.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("snap") } } });
+
+    // 1. Non-follower holds c.rest without reading from peer0.
+    var fds0: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds0));
+    const c0 = &e.conns[0];
+    const peer0 = try connOf(c0, fds0);
+    defer sys.close(peer0);
+    e.now_ns = 10 * std.time.ns_per_s;
+    c0.last_active_ns = e.now_ns;
+
+    const body = try gpa.create([api.body_size_max]u8);
+    defer gpa.destroy(body);
+    const export_call: api.ReadCall = .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } };
+    const request: api.Read = .{ .history = e.rt.state().history, .call = export_call };
+    const req_bytes = try api.encodeToBuffer(api.Read, &request, body);
+    const msg: socket.Message = .{ .header = HostCalls.header(.read, 0, 1, req_bytes), .body = req_bytes };
+    e.read(c0, &msg);
+    try std.testing.expect(c0.live());
+    try std.testing.expect(c0.rest != null);
+    const held_len = c0.rest.?.text.len;
+    e.opts.export_text_max = held_len;
+
+    // A second client is blocked by source_full while c0 holds the export budget.
+    var fds1: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds1));
+    const c1 = &e.conns[1];
+    const peer1 = try connOf(c1, fds1);
+    defer sys.close(peer1);
+    c1.last_active_ns = e.now_ns;
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    {
+        const refused = try readFrom(e, c1, peer1, export_call);
+        defer gpa.free(refused);
+        try api.decodeAll(api.ReplyBody, refused[api.header_size..], reply);
+        try std.testing.expectEqual(api.ErrorCode.source_full, reply.read.refused);
+    }
+
+    // c0 must expire at io_timeout_ms (500ms), not idle_timeout_ms (600s).
+    const due0 = c0.last_active_ns + Engine.ms(e.opts.io_timeout_ms);
+    try std.testing.expectEqual(due0, e.deadlineOf(c0));
+    e.expireConns(due0 - 1);
+    try std.testing.expect(c0.live());
+    e.expireConns(due0);
+    try std.testing.expect(!c0.live());
+    try std.testing.expect(c0.rest == null);
+
+    // Budget is released: c1's export now succeeds.
+    {
+        const ok_bytes = try readFrom(e, c1, peer1, export_call);
+        defer gpa.free(ok_bytes);
+        const h = try api.decodeHeader(ok_bytes[0..api.header_size]);
+        try api.decodeAll(api.ReplyBody, ok_bytes[api.header_size..][0..h.body_size], reply);
+        try std.testing.expectEqual(@as(u16, 0), reply.read.receipts_export.text.index);
+    }
+
+    // 2. Follower with pending bytes also expires at io_timeout_ms (whereas an idle follower does not).
+    var fds2: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds2));
+    const c2 = &e.conns[2];
+    const peer2 = try connOf(c2, fds2);
+    defer sys.close(peer2);
+    c2.last_active_ns = 1 * std.time.ns_per_s;
+    c2.follow = .{ .history = e.rt.state().history, .after = @backingInt(e.rt.state().lastEvent()) };
+    try std.testing.expectEqual(std.math.maxInt(u64), e.deadlineOf(c2));
+
+    e.now_ns = 20 * std.time.ns_per_s;
+    e.read(c2, &msg);
+    try std.testing.expect(c2.live());
+    try std.testing.expect(c2.pending() > 0);
+    const due2 = c2.last_active_ns + Engine.ms(e.opts.io_timeout_ms);
+    try std.testing.expectEqual(due2, e.deadlineOf(c2));
+    e.expireConns(due2 - 1);
+    try std.testing.expect(c2.live());
+    e.expireConns(due2);
+    try std.testing.expect(!c2.live());
+}
+
 test "record.browse pages newest-first, searches case-insensitively, reports exact report_count, and refuses secret leaks" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -7656,6 +7879,38 @@ test "the engine's record verifies whole while the line of who calls waits for a
     try e.rt.recording.recordCaller(try ops.wallNs(), 1, &caller);
     try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = null } } }, api.version));
     try std.testing.expect(e.reply.read.record_verify.ok);
+}
+
+test "record.verify returns record_behind when a live computer has no scope yet and unknown_computer otherwise" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+
+    // Absent computer -> unknown_computer for both head and verify.
+    try expectReply(try e.answerFor(&.{ .record = .{ .head = .{ .computer = @fromBackingInt(99) } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.unknown_computer, e.reply.read.refused);
+    try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = @fromBackingInt(99) } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.unknown_computer, e.reply.read.refused);
+
+    // Live computer whose scope has not been written yet (record_behind) -> record_behind for both.
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    if (e.rt.recording.computers.fetchSwapRemove(1)) |kv| {
+        kv.value.close();
+        gpa.destroy(kv.value);
+    }
+    try expectReply(try e.answerFor(&.{ .record = .{ .head = .{ .computer = @fromBackingInt(1) } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.record_behind, e.reply.read.refused);
+    try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = @fromBackingInt(1) } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.record_behind, e.reply.read.refused);
 }
 
 test "a source is called silent once its interval passed since the engine began to listen to it, never before, and never after its computer is dropped" {
