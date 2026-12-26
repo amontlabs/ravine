@@ -1564,6 +1564,146 @@ static void test_recipe_group(void) {
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
+static volatile sig_atomic_t g_fork_race_term;
+static int g_fork_race_pipe_w = -1;
+
+static void fork_race_on_term(int sig) {
+    (void)sig;
+    g_fork_race_term = 1;
+    if (g_fork_race_pipe_w >= 0) {
+        char b = 1;
+        ssize_t n = write(g_fork_race_pipe_w, &b, 1);
+        (void)n;
+    }
+}
+
+static void fork_race_record_pid(int fd, pid_t pid) {
+    char buf[32];
+    int len = snprintf(buf, sizeof buf, "%d\n", (int)pid);
+    if (len > 0) {
+        ssize_t n = write(fd, buf, (size_t)len);
+        (void)n;
+    }
+}
+
+// The other half of test_recipe_fork_race, running as NSTask's process-group leader: spawns a SIGTERM-ignoring
+// grandchild that forks rapid SIGTERM-ignoring sub-children right as SIGTERM arrives (covering both a leader that
+// exits on SIGTERM and one that ignores termination until SIGKILL).
+static int fork_race(const char *folder, int keep_leader_alive) {
+    char pids_path[1024], begun_path[1024];
+    snprintf(pids_path, sizeof pids_path, "%s/pids", folder);
+    snprintf(begun_path, sizeof begun_path, "%s/begun", folder);
+    int pids_fd = open(pids_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (pids_fd < 0) return 2;
+
+    int notify[2];
+    if (pipe(notify) != 0) {
+        close(pids_fd);
+        return 2;
+    }
+    (void)fcntl(notify[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(notify[1], F_SETFD, FD_CLOEXEC);
+
+    // Record leader PID first (equals process group ID).
+    fork_race_record_pid(pids_fd, getpid());
+
+    g_fork_race_term = 0;
+    g_fork_race_pipe_w = notify[1];
+    struct sigaction sa = { .sa_handler = fork_race_on_term };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+
+    pid_t gc = fork();
+    if (gc < 0) return 2;
+    if (gc == 0) {
+        signal(SIGTERM, SIG_IGN);
+        close(notify[1]);
+        fork_race_record_pid(pids_fd, getpid());
+        int bfd = open(begun_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (bfd >= 0) close(bfd);
+        char b = 0;
+        while (read(notify[0], &b, 1) < 0 && errno == EINTR) {}
+        close(notify[0]);
+        // Fork rapid SIGTERM-ignoring sub-children across the stop -> SIGKILL window (capped at 30).
+        for (int i = 0; i < 30; i++) {
+            pid_t sub = fork();
+            if (sub == 0) {
+                signal(SIGTERM, SIG_IGN);
+                fork_race_record_pid(pids_fd, getpid());
+                close(pids_fd);
+                for (int s = 0; s < 300; s++) usleep(100 * 1000);
+                _exit(0);
+            }
+            if (sub > 0) fork_race_record_pid(pids_fd, sub);
+            usleep(15 * 1000);
+        }
+        close(pids_fd);
+        for (int s = 0; s < 300; s++) usleep(100 * 1000);
+        _exit(0);
+    }
+
+    close(notify[0]);
+    if (!keep_leader_alive) {
+        while (!g_fork_race_term) usleep(5 * 1000);
+        close(notify[1]);
+        close(pids_fd);
+        _exit(0);
+    }
+    for (int s = 0; s < 300; s++) usleep(100 * 1000);
+    close(notify[1]);
+    close(pids_fd);
+    _exit(0);
+}
+
+// Regression test for repeated-SIGKILL cleanup of fork-racing descendants (shell_shim.m:run_bounded):
+// spawns a leader + SIGTERM-ignoring grandchild that forks rapid SIGTERM-ignoring sub-children right as
+// SIGTERM arrives, and proves 0 survivors remain after run_bounded returns AND stop time stays bounded.
+static void test_recipe_fork_race(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *exe = NSBundle.mainBundle.executableURL.path;
+    NSString *pidsFile = [folder stringByAppendingPathComponent:@"pids"];
+
+    for (int keep_leader_alive = 0; keep_leader_alive <= 1; keep_leader_alive++) {
+        [NSFileManager.defaultManager removeItemAtPath:pidsFile error:nil];
+        bool ok = false;
+        g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        NSString *body = [NSString stringWithFormat:@"exec '%@' --fork-race '%@' %d\n", exe, folder, keep_leader_alive];
+        CHECK(begun_recipe(folder, "300", body));
+        NSDate *released = NSDate.now;
+        g_held_ns = 0;
+        CHECK(recipe_ends(4, &ok) && !ok && [recipe_said() isEqualToString:@"ravine had not finished after 0.3 seconds, and was stopped."]);
+        double elapsed = -released.timeIntervalSinceNow;
+        // 300ms timeout + 300ms stop grace + <=250ms repeated-SIGKILL drain must finish well under 2.0s.
+        CHECK(elapsed >= 0.3 && elapsed < 2.0);
+
+        NSString *raw = [NSString stringWithContentsOfFile:pidsFile encoding:NSUTF8StringEncoding error:nil];
+        NSMutableOrderedSet<NSNumber *> *pids = [NSMutableOrderedSet new];
+        for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
+            int p = line.intValue;
+            if (p > 1) [pids addObject:@(p)];
+        }
+        // Leader + grandchild + multiple sub-children forked on SIGTERM.
+        CHECK(pids.count >= 4);
+        pid_t pgid = pids.count > 0 ? (pid_t)pids.firstObject.intValue : -1;
+        CHECK(pgid > 1 && pgid != getpgrp());
+        bool group_gone = pgid > 1 && wait_up_to(0.25, ^bool { return kill(-pgid, 0) != 0 && errno == ESRCH; });
+        CHECK(group_gone);
+        int survivors = 0;
+        for (NSNumber *num in pids) {
+            pid_t p = (pid_t)num.intValue;
+            if (kill(p, 0) == 0) survivors++;
+        }
+        if (survivors > 0) printf("  keep_leader_alive=%d: %d survivor(s) in pgrp %d\n", keep_leader_alive, survivors, pgid);
+        CHECK(survivors == 0);
+        if (pgid > 1 && (!group_gone || survivors > 0)) kill(-pgid, SIGKILL);
+    }
+
+    unsetenv("RAVINE_CLI_BIN");
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
 // The usual limit is past what `ravine` itself allows a setup on a server, two steps of 80 minutes, and what the recipe
 // said until then is told with it.
 static void test_recipe_limit(void) {
@@ -1591,8 +1731,11 @@ static void test_recipe_limit(void) {
     }
     g_ahead_ms = 0;
 
-    // Singular "1 second" and INT_MAX ms (no scientific notation).
+    // Singular "1 second" and INT_MAX ms (no scientific notation). Hold the shim's clock while /bin/sh starts
+    // so a busy Mac cannot expire the 1000 ms budget before `touch begun` runs (as in test_recipe_group).
+    g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CHECK(begun_recipe(folder, "1000", @"touch begun\nwhile :; do echo; sleep 0.05; done\n"));
+    g_held_ns = 0;
     g_ahead_ms = 1000;
     CHECK(recipe_ends(3, &ok) && !ok);
     CHECK([recipe_said() isEqualToString:@"ravine had not finished after 1 second, and was stopped."]);
@@ -2027,6 +2170,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
         if (argc == 4 && !strcmp(argv[1], "--starve")) return starve(atoi(argv[2]), argv[3]);
+        if (argc == 4 && !strcmp(argv[1], "--fork-race")) return fork_race(argv[2], atoi(argv[3]));
         if (argc < 2) return printf("usage: shim_tests <folder of fonts> [materials.png]\n"), 2;
         // Windows are ordered in and out for the checks, and never drawn over what the person does.
         method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)),
@@ -2062,6 +2206,7 @@ int main(int argc, char **argv) {
         RUN(test_recipe());
         RUN(test_recipe_ends());
         RUN(test_recipe_group());
+        RUN(test_recipe_fork_race());
         RUN(test_recipe_limit());
         RUN(test_recipe_starved());
         RUN(test_recipe_says_why());

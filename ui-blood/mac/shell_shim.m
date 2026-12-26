@@ -1105,10 +1105,15 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
                 deadline = now + (uint64_t)(is_gone ? stop_ms : RECIPE_DRAIN_MS);
                 if (is_ending) continue;
             }
-            if (stage == RUNNING) [task terminate];
-            else kill(-pid, SIGKILL);
+            if (stage == RUNNING) {
+                [task terminate];
+                kill_at = now + (uint64_t)stop_ms;
+            } else {
+                kill(-pid, SIGKILL);
+                kill_at = now;
+            }
             stage++;
-            deadline = kill_at = now + (uint64_t)stop_ms;
+            deadline = now + (uint64_t)stop_ms;
             continue;
         }
         if (poll(on, 2, (int)(deadline - now)) <= 0) continue;
