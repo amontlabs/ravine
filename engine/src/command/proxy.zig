@@ -35,7 +35,7 @@ pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs
         },
     };
     defer chain.deinit();
-    const policy: ssh.guard.Policy = .{ .extra_env = computer.allowed() };
+    const policy: ssh.guard.Policy = .{ .extra_env = computer.allowed(), .data_dir = data };
     if (computer.host) |name| {
         // A computer of another machine: where that machine is comes from this machine's own
         // list. Nothing of it is reached until the check of the ssh that started this proxy has
@@ -76,7 +76,7 @@ fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => .refused,
         .unreachable_computer, .unreachable_host, .silent_host => .engine_unreachable,
-        .not_ssh, .parent_unreadable, .check_failed, .refused_by_helper, .handoff_failed, .relay_failed, .out_of_memory, .stdio_without_outer, .binary_untrusted, .server_session => .failed,
+        .not_ssh, .parent_unreadable, .check_failed, .refused_by_helper, .handoff_failed, .relay_failed, .out_of_memory, .stdio_without_outer, .relative_config, .binary_untrusted, .server_session => .failed,
     };
 }
 
@@ -91,10 +91,10 @@ test "every failure of the proxy has an exit code and a sentence" {
     var buf: [1024]u8 = undefined;
     const held = ssh.proxy.Held{ .reason = .remote_forward, .key = @splat(0), .key_len = 0, .value = @splat(0), .value_len = 0 };
     const all = [_]Failure{
-        .not_ssh,              .parent_unreadable,   .check_failed,     .{ .refused = held },
-        .unreachable_computer, .refused_by_helper,   .handoff_failed,   .relay_failed,
-        .out_of_memory,        .stdio_without_outer, .binary_untrusted, .unreachable_host,
-        .server_session,       .silent_host,
+        .not_ssh,              .parent_unreadable,   .check_failed,    .{ .refused = held },
+        .unreachable_computer, .refused_by_helper,   .handoff_failed,  .relay_failed,
+        .out_of_memory,        .stdio_without_outer, .relative_config, .binary_untrusted,
+        .unreachable_host,     .server_session,      .silent_host,
     };
     for (all) |f| {
         var w: std.Io.Writer = .fixed(&buf);

@@ -82,16 +82,20 @@ pub const header = include.managed_header;
 /// ssh reads every block of its settings for every host, and stops at a name it does not know: an
 /// option here that some ssh has not got would end `ssh` and `git push` to each of the user's other
 /// hosts. So only those the oldest ssh Ravine runs beside knows are here: OpenSSH 8.9 on Linux, and on
-/// a Mac one that has `EnableEscapeCommandline` (9.2) too. `IgnoreUnknown` cannot let a newer one pass:
-/// it counts only in a block that applies, and there it takes the place of the user's own. On Linux the
-/// escape command line is off unless the user's settings or a command line turn it on, which `guard.zig`
-/// refuses.
+/// a Mac the macOS OpenSSH options (`EnableEscapeCommandline` and `NoHostAuthenticationForProxyCommand`)
+/// too. `IgnoreUnknown` cannot let a newer one pass: it counts only in a block that applies, and there
+/// it takes the place of the user's own. On Linux, `EnableEscapeCommandline` and
+/// `NoHostAuthenticationForProxyCommand` are off by default unless the user's settings or a command
+/// line turn them on, which `guard.zig` refuses whenever ssh prints them.
 pub const fixed_options = [_][]const u8{
     "IdentitiesOnly yes",
     "StrictHostKeyChecking yes",
+    "NoHostAuthenticationForLocalhost no",
     "PreferredAuthentications publickey",
     "PasswordAuthentication no",
     "KbdInteractiveAuthentication no",
+    "PermitLocalCommand no",
+    "PKCS11Provider none",
     "ForwardAgent no",
     "ForwardX11 no",
     "ForwardX11Trusted no",
@@ -104,7 +108,10 @@ pub const fixed_options = [_][]const u8{
     "GSSAPIDelegateCredentials no",
     "Tunnel no",
     "KnownHostsCommand none",
-} ++ (if (builtin.os.tag == .macos) [_][]const u8{"EnableEscapeCommandline no"} else [_][]const u8{});
+} ++ (if (builtin.os.tag == .macos) [_][]const u8{
+    "EnableEscapeCommandline no",
+    "NoHostAuthenticationForProxyCommand no",
+} else [_][]const u8{});
 
 /// What every block is written with.
 pub const Options = struct {
@@ -238,16 +245,19 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
 }
 
 /// The options of a block that the oldest ssh the entries are read by knows: OpenSSH 8.9 on Linux, and
-/// on a Mac one of 9.2 or later.
+/// on a Mac the macOS OpenSSH options too.
 const known_to_old_ssh = [_][]const u8{
-    "User",               "HostKeyAlias",              "IdentityFile",                 "CertificateFile",
-    "UserKnownHostsFile", "IdentitiesOnly",            "StrictHostKeyChecking",        "PreferredAuthentications",
-    "ProxyCommand",       "PasswordAuthentication",    "KbdInteractiveAuthentication", "ForwardAgent",
-    "ForwardX11",         "ForwardX11Trusted",         "ControlMaster",                "ControlPath",
-    "ControlPersist",     "IdentityAgent",             "AddKeysToAgent",               "UpdateHostKeys",
-    "ProxyUseFdpass",     "GSSAPIDelegateCredentials", "Tunnel",                       "ServerAliveInterval",
-    "KnownHostsCommand",
-} ++ (if (builtin.os.tag == .macos) [_][]const u8{"EnableEscapeCommandline"} else [_][]const u8{});
+    "User",                      "HostKeyAlias",   "IdentityFile",           "CertificateFile",
+    "UserKnownHostsFile",        "IdentitiesOnly", "StrictHostKeyChecking",  "NoHostAuthenticationForLocalhost",
+    "PreferredAuthentications",  "ProxyCommand",   "PasswordAuthentication", "KbdInteractiveAuthentication",
+    "PermitLocalCommand",        "PKCS11Provider", "ForwardAgent",           "ForwardX11",
+    "ForwardX11Trusted",         "ControlMaster",  "ControlPath",            "ControlPersist",
+    "IdentityAgent",             "AddKeysToAgent", "UpdateHostKeys",         "ProxyUseFdpass",
+    "GSSAPIDelegateCredentials", "Tunnel",         "ServerAliveInterval",    "KnownHostsCommand",
+} ++ (if (builtin.os.tag == .macos) [_][]const u8{
+    "EnableEscapeCommandline",
+    "NoHostAuthenticationForProxyCommand",
+} else [_][]const u8{});
 
 test "a block holds no option an older ssh stops at, for whatever host it is asked" {
     var buf: [8192]u8 = undefined;
