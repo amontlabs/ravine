@@ -310,7 +310,8 @@ uint32_t ravine_mac_register_materials(uint64_t host) {
 
 static NSString *const LOOK_KEY = @"ravine.appearance";
 static NSArray<NSString *> *g_look_names;
-static uint32_t g_look, g_menu_state;
+static uint32_t g_look, g_menu_state, g_status_waiting;
+static bool g_status_connected;
 static NSMenu *g_go;
 static NSStatusItem *g_status;
 static __weak NSWindow *g_main, *g_deck, *g_status_click_window;
@@ -509,11 +510,18 @@ static void dump(void) {
     uint32_t events = g_count;
     os_unfair_lock_unlock(&g_lock);
     uint64_t looks = appearance();
+    NSMutableArray<NSString *> *computers = [NSMutableArray new];
+    for (NSMenuItem *item in g_go.itemArray) {
+        if (item.tag == RAVINE_MAC_COMPUTER && !item.isSeparatorItem) {
+            [computers addObject:item.title ?: @""];
+        }
+    }
     NSMutableData *line NS_VALID_UNTIL_END_OF_SCOPE = [[NSJSONSerialization dataWithJSONObject:@{
         @"event": @"ravine_mac.sigusr1", @"pid": @(getpid()), @"main": place_of(g_main), @"deck": place_of(g_deck),
         @"previews": @(rv_preview_count()), @"events": @(events), @"look": g_look_names[g_look],
         @"dark": @((looks & RAVINE_MAC_DARK) != 0), @"more_contrast": @((looks & RAVINE_MAC_MORE_CONTRAST) != 0),
         @"less_motion": @((looks & RAVINE_MAC_LESS_MOTION) != 0),
+        @"connected": @((BOOL)g_status_connected), @"waiting": @(g_status_waiting), @"computers": computers,
     } options:NSJSONWritingSortedKeys error:nil] mutableCopy];
     if (!line) {
         close(fd);
@@ -743,6 +751,8 @@ static NSImage *brand_mark(void) {
 
 void ravine_mac_set_status_item(uint32_t waiting_count, bool connected) {
     @autoreleasepool {
+        g_status_waiting = waiting_count;
+        g_status_connected = connected;
         if (!g_status) {
             g_status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
             g_status.button.image = brand_mark();

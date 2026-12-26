@@ -1937,6 +1937,10 @@ static void test_signal(void) {
 
     ravine_mac_configure_main_window(g_host);
     ravine_mac_set_appearance(RAVINE_MAC_LOOK_DARK);
+    const uint64_t comp_ids[2] = { 1, 2 };
+    const char *comp_names = "alpha-box\nbeta-box";
+    ravine_mac_set_menus(comp_ids, 2, (const uint8_t *)comp_names, strlen(comp_names), RAVINE_MAC_CAN_INSPECT);
+    ravine_mac_set_status_item(2, true);
     uint8_t masked[20];
     for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
     ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
@@ -1951,6 +1955,10 @@ static void test_signal(void) {
     CHECK([said[@"dark"] isEqual:@YES] && [said[@"look"] isEqual:@"dark"]);
     CHECK([said[@"more_contrast"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast)]);
     CHECK([said[@"less_motion"] isEqual:@(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)]);
+    CHECK([said[@"connected"] isEqual:@YES] && [said[@"waiting"] isEqual:@2]);
+    CHECK([said[@"computers"] isEqual:@[@"alpha-box", @"beta-box"]]);
+    ravine_mac_set_menus(NULL, 0, NULL, 0, 0);
+    ravine_mac_set_status_item(0, false);
     NSData *line NS_VALID_UNTIL_END_OF_SCOPE = [lines_of(file).lastObject dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t clear[sizeof masked];
     for (size_t i = 0; i < sizeof masked; i++) clear[i] = (uint8_t)~masked[i];

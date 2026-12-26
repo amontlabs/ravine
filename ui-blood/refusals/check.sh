@@ -46,9 +46,10 @@ trap 'cleanup; trap - EXIT; exit 143' TERM
 # copied: no fixture reads them.
 ws="$tmp/ravine"
 probe="$ws/src/zz_refusal_probe.blood"
-mkdir -p -- "$ws/src" "$ws/refusals" || exit 1
+mkdir -p -- "$ws/src" "$ws/refusals" "$ws/e2e" || exit 1
 cp -- "$pkg/package.blood" "$pkg/package.lock" "$ws/" || exit 1
 cp -- "$here"/*.blood "$ws/refusals/" || exit 1
+cp -- "$pkg/e2e"/*.blood "$ws/e2e/" || exit 1
 for f in "$pkg"/src/*.blood; do
     case "$f" in
         *_tests.blood | */zz_refusal_probe.blood) continue ;;
@@ -180,7 +181,7 @@ sub broken {
     my @found;
     for my $rule (@rules) {
         my ($name, $what, $tests_may, @may) = @$rule;
-        next if ($tests_may && $path =~ /_tests\.blood\z/) || grep { $_ eq $path } @may;
+        next if ($tests_may && ($path =~ /_tests\.blood\z/ || $path =~ m{\Ae2e/})) || grep { $_ eq $path } @may;
         while ($text =~ /$what/g) {
             my ($from, $to) = ($-[0], $+[0]);
             if ($name eq 'secret of an action' && $no_secret{$path} && $text !~ $other_none) {

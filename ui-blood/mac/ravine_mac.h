@@ -65,9 +65,9 @@ uint32_t ravine_mac_configure_main_window(uint64_t host);
 // RAVINE_MAC_APPEARANCE. Call it once Blood has opened a window. `wake_fd` is the write end of a pipe; it
 // is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none). It
 // answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated. From then on SIGUSR1 ends
-// the app no more: when RAVINE_TRACE enables tracing, it adds one line of JSON on the windows and the events
-// to the file RAVINE_TRACE_FILE names (or to standard error when RAVINE_TRACE_FILE is unset), at most once
-// per second.
+// the app no more: when RAVINE_TRACE enables tracing, it adds one line of JSON on the windows, live host
+// connection/waiting state, Go-menu computer names and queued events to the file RAVINE_TRACE_FILE names (or
+// to standard error when RAVINE_TRACE_FILE is unset), at most once per second.
 uint32_t ravine_mac_install_menus(int32_t wake_fd);
 
 // What the menus show: the computers of the Go menu in their order, by id and by name (one name a

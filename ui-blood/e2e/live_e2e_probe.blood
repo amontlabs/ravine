@@ -1,0 +1,880 @@
+/// Real-engine live FFI integration probe for RavineBlood.
+///
+/// Links the REAL `ravine.presenter.PresenterApi.Live` + `PresenterSys` + `libravine_client.a`
+/// plus the REAL `ravine.app.App` + `ravine.state` + `ravine.main` against a REAL running Zig
+/// `ravine-e2e-engine` over its real Unix socket (`/run/engine.sock`). Zero mock presenters.
+///
+/// Built standalone by `ui-blood/Scripts/e2e-live.sh` so `ui-blood/src/` and `RavineBlood.app`
+/// remain zero-bloat, and executed under `BLOOD_RT_NOCACHE=1 /usr/bin/leaks --atExit`.
+namespace ravine.e2e
+
+priv const PATIENCE: u64 = 400
+priv const MAC: ravine.presenter.OfHost = ravine.presenter.OfHost { host: 0 }
+priv const ENGINE_SELF: u64 = 0
+priv const COMPUTER_RUNNING: i32 = 19
+priv const UNKNOWN_PORT: i32 = 28
+
+priv struct ProbeFail { reason: str }
+
+priv struct Opts {
+    data: str = ""
+    cmd_helper: str = ""
+    export_dir: str = ""
+    mode: str = "full"
+}
+
+bundle ProbeEnv = {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi,
+    ravine.presenter.MacShellApi.FakeControl, ui.desktop.Host,
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+}
+
+priv fn log(msg: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out("$msg\n") {
+        .Ok(_) => {}
+        .Err(_) => std.sys.Stdio.eprintln(msg)
+    }
+}
+
+priv fn check(cond: bool, msg: str) fails { ProbeFail } {
+    if !cond { fail ProbeFail { reason: msg.clone() } }
+}
+
+priv fn fail_code(ctx: str, err: ravine.presenter.Error) -> ProbeFail {
+    ProbeFail { reason: "$ctx (presenter error code ${err.code})" }
+}
+
+priv fn rest() needs { std.sys.Clock } { std.time.sleep(std.time.millis(20)) }
+
+@inline
+priv fn until(is_so: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..PATIENCE {
+        if is_so() { return true }
+        rest()
+    }
+    false
+}
+
+priv fn read_opt<T: std.Json>(query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi } {
+    let scratch = std.bytes.Bytes.new()
+    match try ravine.presenter.read<T>(query, mut scratch) {
+        .Ok(val) => .Some(val)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_req<T: std.Json>(query: ravine.presenter.Query, what: str) -> T needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    let scratch = std.bytes.Bytes.new()
+    match try ravine.presenter.read<T>(query, mut scratch) {
+        .Ok(val) => val
+        .Err(err) => fail fail_code("read $what", err)
+    }
+}
+
+priv fn open_presenter(data: str) needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    let cfg = std.json.encode(ravine.presenter.Config {
+        hosts: [ravine.presenter.HostConfig { data_dir: .Some(data.clone()) }]
+    })
+    match try ravine.presenter.PresenterApi.open(cfg) {
+        .Ok(_) => {}
+        .Err(err) => fail fail_code("open presenter on $data", err)
+    }
+}
+
+priv fn close_presenter(mode: ravine.presenter.QuitMode, timeout_ms: u32) needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    match try ravine.presenter.PresenterApi.close(mode, timeout_ms) {
+        .Ok(_) => {}
+        .Err(err) => fail fail_code("close presenter", err)
+    }
+}
+
+priv fn show_view(view: ravine.presenter.View) needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    match try ravine.presenter.show(view) {
+        .Ok(_) => {}
+        .Err(err) => fail fail_code("show view", err)
+    }
+}
+
+priv fn act_plain(history: str, move do: ravine.presenter.Do, what: str) -> u64 needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    let none: [u8; 0] = []
+    let action = ravine.presenter.Action { history: .Some(history.clone()), do }
+    match try ravine.presenter.act(action, mut none) {
+        .Ok(id) => id
+        .Err(err) => fail fail_code("act $what", err)
+    }
+}
+
+priv fn act_hostless(move do: ravine.presenter.Do, what: str) -> u64 needs { ravine.presenter.PresenterApi } fails { ProbeFail } {
+    let none: [u8; 0] = []
+    let action = ravine.presenter.Action { do }
+    match try ravine.presenter.act(action, mut none) {
+        .Ok(id) => id
+        .Err(err) => fail fail_code("act $what", err)
+    }
+}
+
+priv fn wait_action_done(id: u64, what: str) needs { ravine.presenter.PresenterApi, std.sys.Clock } fails { ProbeFail } {
+    let done = until { =>
+        read_opt<ravine.presenter.Actions>(.Actions(MAC)) is .Some(actions)
+            && actions.ended.any { row => row.id == id && row.end == .Some(.Done) }
+    }
+    check(done, "timed out waiting for action #$id ($what) to end Done")?
+}
+
+priv fn wait_action_refused(id: u64, want_code: i32, what: str) needs { ravine.presenter.PresenterApi, std.sys.Clock } fails { ProbeFail } {
+    let refused = until { =>
+        read_opt<ravine.presenter.Actions>(.Actions(MAC)) is .Some(actions)
+            && actions.ended.any { row => row.id == id && row.end == .Some(.Refused) && row.code == want_code }
+    }
+    check(refused, "timed out waiting for action #$id ($what) to end Refused($want_code)")?
+}
+
+priv fn wait_job_ended(id: u64, what: str) needs { ravine.presenter.PresenterApi, std.sys.Clock } fails { ProbeFail } {
+    let ended = until { =>
+        read_opt<ravine.presenter.Actions>(.Actions(MAC)) is .Some(actions)
+            && actions.jobs.any { job => job.id == id && job.state == .Ended }
+    }
+    check(ended, "timed out waiting for job #$id ($what) to end")?
+}
+
+priv fn is_live_fleet() -> bool needs { ravine.presenter.PresenterApi } {
+    read_opt<ravine.presenter.Fleet>(.Fleet) is .Some(fleet)
+        && fleet.hosts.len() == 1
+        && fleet.hosts[0].phase == .Live
+        && fleet.hosts[0].history is .Some(_)
+}
+
+priv fn engine_cmd(helper: str, line: str) needs { std.sys.Process } fails { ProbeFail } {
+    check(!helper.is_empty(), "engine control helper path is empty for command: $line")?
+    let cmd = std.sys.command(helper)
+    std.sys.arg(mut cmd, line)
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { fail ProbeFail { reason: "failed running helper for '$line'" } }
+    let reply = out.stdout.trim()
+    check(reply == "ok", "engine helper rejected '$line' with '$reply' (stderr: ${out.stderr.trim()})")?
+}
+
+priv fn computer_state(id: u64) -> Option<ravine.presenter.ComputerState> needs { ravine.presenter.PresenterApi } {
+    let .Some(proj) = read_opt<ravine.presenter.Projection>(.Projection(MAC)) else { return .None }
+    if proj.computer(id) is .Some(c) { .Some(c.state) } else { .None }
+}
+
+priv fn computer_id_named(name: str) -> Option<u64> needs { ravine.presenter.PresenterApi } {
+    let .Some(proj) = read_opt<ravine.presenter.Projection>(.Projection(MAC)) else { return .None }
+    for c in proj.computers {
+        if c.name == name { return .Some(c.id) }
+    }
+    .None
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Helper to send a message into `App` and run one headless turn on `Runner`.
+priv fn app_send(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut w: ravine.Windows,
+    move msg: ravine.app.Msg,
+) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} fails { ProbeFail } {
+    let sent = r.send(mut w, .Main, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+    check(sent, "headless Runner.send failed")?
+    check(ravine.turn(mut r, mut w), "ravine.turn returned false unexpectedly")?
+}
+
+/// Runs the real-FFI headless `ravine.app.App` + `ravine.turn` integration phase against the live engine.
+priv fn run_app_live_phase(data: str, computer_id: u64) needs { ProbeEnv } fails { ProbeFail } {
+    ravine.presenter.MacShellApi.FakeControl.set_data(data)
+    let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(20)
+    let w = ravine.Windows.new()
+    match try ravine.open(mut r, mut w) {
+        .Ok(_) => {}
+        .Err(err) => fail fail_code("ravine.open", err)
+    }
+    check(w.presenter_fd >= 0, "ravine.open did not obtain valid presenter_fd")?
+
+    // Wake purely from real presenter_fd events until connected and fleet/engines decoded.
+    for _ in 0..PATIENCE {
+        if w.app.s.is_connected && !w.app.engines.is_empty() && !w.app.lanes.lanes.is_empty() { break }
+        check(ravine.turn(mut r, mut w), "ravine.turn exited early while waiting for live connection")?
+    }
+    check(w.app.s.is_connected, "App did not become connected via real PresenterApi.Live")?
+    check(w.app.fleet.hosts.len() == 1 && w.app.engines.len() == 1, "App did not decode real Fleet + Engine")?
+    check(w.app.lanes.lanes.any({ lane => lane.name == "e2e-alpha" }), "Overview lanes missing real computer e2e-alpha")?
+    log("[PASS] App.open + live presenter_fd wakeup decoded Overview lanes & fleet")
+
+    // Navigate into the real computer's workspace and exercise all 4 lenses + inspector + docks.
+    app_send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: computer_id })))?
+    for _ in 0..PATIENCE {
+        if w.app.workspace_data() is .Some(_) && w.app.shown.window.answer.is_read && w.app.shown.window.count > 0 { break }
+        check(ravine.turn(mut r, mut w), "ravine.turn exited while loading workspace record")?
+    }
+    check(w.app.workspace_data() is .Some(_), "App.workspace_data() returned None for live computer")?
+    check(w.app.shown.window.count > 0 && !w.app.shown.window.words.is_empty(), "Workspace record rows empty on real engine")?
+    check(w.app.shown.columns.len() == 240, "Workspace bench did not project 240 grain columns")?
+
+    // Select first line and inspect it through real Query.RecordInspector.
+    let first_seq = w.app.shown.window.answer.rows[0].seq
+    app_send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(first_seq)))))?
+    app_send(mut r, mut w, .State(.ToggleInspector))?
+    check(w.app.shown.inspected is .Some(insp) && insp.line.seq == first_seq, "Workspace RecordInspector did not load selected real line")?
+    app_send(mut r, mut w, .State(.ToggleInspector))?
+
+    // Exercise Diff, Network, Traffic, and back to Record against real engine reads.
+    app_send(mut r, mut w, .State(.Lens(.Diff)))?
+    check(w.app.s.lens == .Diff, "App failed to switch to Diff lens")?
+    app_send(mut r, mut w, .State(.Lens(.Network)))?
+    check(w.app.s.lens == .Network && w.app.shown.totals.any({ t => t.host == "api.example.com" }), "Network lens missing real host api.example.com")?
+    app_send(mut r, mut w, .State(.Lens(.Traffic)))?
+    check(w.app.s.lens == .Traffic && w.app.shown.exchanges.any({ e => e.model == "e2e-model" }), "Traffic lens missing real model_call e2e-model")?
+    app_send(mut r, mut w, .State(.Lens(.Record)))?
+    log("[PASS] App Workspace lenses (Record, Diff, Network, Traffic) & RecordInspector verified on real engine")
+
+    // Open Boundary dock and confirm real host lists decoded via Ask.Hosts.
+    app_send(mut r, mut w, .State(.ToggleBoundary))?
+    for _ in 0..PATIENCE {
+        if w.app.shown.hosts is .Some(_) { break }
+        check(ravine.turn(mut r, mut w), "ravine.turn exited waiting for Ask.Hosts")?
+    }
+    check(w.app.shown.hosts is .Some(_), "Boundary dock did not receive real Ask.Hosts")?
+
+    // Open Secrets dock and add a real secret through linear SecretBytes -> real engine -> live follower update.
+    app_send(mut r, mut w, .State(.ToggleSecrets))?
+    app_send(mut r, mut w, .State(.Form(.Some(.AddSecret))))?
+    app_send(mut r, mut w, .Dock(.Text { field: .SecretName, text: "APP_LIVE_SECRET" }))?
+    app_send(mut r, mut w, .Dock(.Text { field: .SecretHosts, text: "api.example.com" }))?
+    ravine.presenter.MacShellApi.FakeControl.type_secret("app_secret_live_value_0123")
+    ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
+    app_send(mut r, mut w, .Woken)?
+    for _ in 0..PATIENCE {
+        if w.app.secrets.any({ sec => sec.name == "APP_LIVE_SECRET" }) { break }
+        check(ravine.turn(mut r, mut w), "ravine.turn exited waiting for APP_LIVE_SECRET")?
+    }
+    check(w.app.secrets.any({ sec => sec.name == "APP_LIVE_SECRET" }), "Real engine did not reflect APP_LIVE_SECRET in App.secrets")?
+    app_send(mut r, mut w, .State(.Escape))?
+    log("[PASS] App Boundary & Secrets docks + linear SecretBytes submission verified on real engine")
+
+    // Open JumpTo overlay and verify real computer appears in jump items.
+    app_send(mut r, mut w, .State(.Toggle(.JumpTo)))?
+    check(w.app.jump.any({ item => item.title == "e2e-alpha" }), "JumpTo items missing real computer e2e-alpha")?
+    app_send(mut r, mut w, .State(.Escape))?
+
+    // Quit with KeepRunning policy so App cleanly detaches without stopping engine yet.
+    app_send(mut r, mut w, .State(.QuitPolicy(.KeepRunning)))?
+    let sent_quit = r.send(mut w, .Main, .State(.Quit), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+    check(sent_quit, "failed to send Quit to App")?
+    check(w.app.leaving == .Some(.Detach), "App did not enter leaving=.Detach under KeepRunning")?
+    check(!ravine.turn(mut r, mut w), "final quit turn did not terminate App loop")?
+    check(ravine.presenter.PresenterApi.wake_fd() == -1, "presenter wake_fd remained open after App quit")?
+    log("[PASS] App JumpTo + clean Quit (.Detach) closed real presenter cleanly")
+}
+
+/// Runs the full Phase A real-FFI contract suite against a live `ravine-e2e-engine`.
+priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
+    // 1. Open real PresenterApi.Live over Unix socket & wait for connected live snapshot.
+    open_presenter(opts.data)?
+    check(ravine.presenter.PresenterApi.wake_fd() >= 0, "wake_fd < 0 after open")?
+    check(until { => is_live_fleet() }, "timed out waiting for Fleet phase=Live")?
+
+    let v0 = match try ravine.presenter.PresenterApi.poll_versions() {
+        .Ok(v) => v
+        .Err(err) => fail fail_code("poll_versions", err)
+    }
+    check(v0.total > 0 && v0.fleet > 0 && v0.projection > 0, "initial versions did not advance")?
+    check(v0.dirty_mask & ravine.presenter.TOPIC_FLEET != 0, "dirty_mask missing TOPIC_FLEET")?
+
+    show_view(ravine.presenter.View {
+        computer: .Some(ENGINE_SELF)
+        docks: [.Secrets, .Extensions, .Panels]
+        poll_fleet: true
+    })?
+
+    let fleet = read_req<ravine.presenter.Fleet>(.Fleet, "Fleet")?
+    check(fleet.hosts.len() == 1 && fleet.hosts[0].phase == .Live, "Fleet host 0 not Live")?
+    let proj0 = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection")?
+    let history = proj0.history.clone()
+    check(history.len() == 32 && proj0.computers.is_empty(), "initial Projection unexpected")?
+    let _ = read_req<ravine.presenter.Actions>(.Actions(MAC), "Actions")?
+    let _ = read_req<ravine.presenter.HistoryRows>(.HistoryRows(ravine.presenter.HistoryQuery { count: 20 }), "HistoryRows")?
+
+    // Confirm shipped extensions & panels decode cleanly over real Aux queries.
+    check(until { =>
+        read_opt<ravine.presenter.Kept<ravine.presenter.ExtensionList>>(.Aux(ravine.presenter.AuxQuery { ask: .Extensions })) is .Some(kept)
+            && kept.value is .Some(list) && !list.extensions.is_empty()
+    }, "timed out waiting for shipped extensions via Ask.Extensions")?
+    check(until { =>
+        read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Aux(ravine.presenter.AuxQuery { ask: .Panels })) is .Some(kept)
+            && kept.value is .Some(_)
+    }, "timed out waiting for panels via Ask.Panels")?
+    log("[PASS] Connect + live Fleet/Projection/Actions/History/Extensions/Panels decode (0 JSON errors)")
+
+    // 2. Real refusals: wrong history, secret on non-secret call (with buffer wipe), invalid computer ID.
+    let del_call = ravine.presenter.Do.Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret: 1 })))
+    let empty_sec: [u8; 0] = []
+    let bad_hist = ravine.presenter.Action { history: .Some("0123456789abcdef0123456789abcdef"), do: del_call.clone() }
+    check((try ravine.presenter.act(bad_hist, mut empty_sec)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.HISTORY_CHANGED }),
+        "expected HISTORY_CHANGED on wrong history")?
+
+    let refused_buf: [u8; 10] = b"must-wipe!"
+    let bad_sec = ravine.presenter.Action { history: .Some(history.clone()), do: del_call }
+    check((try ravine.presenter.act(bad_sec, mut refused_buf)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT }),
+        "expected INVALID_ARGUMENT when secret passed to non-secret action")?
+    check(refused_buf == [0; 10], "secret buffer was NOT zeroed on refused act()")?
+
+    let bad_start = act_plain(history, .Call(.Computers(.Start(ravine.presenter.OfComputer { computer: 999_999 }))), "start unknown computer")?
+    wait_action_refused(bad_start, ravine.presenter.UNKNOWN_COMPUTER, "start unknown computer")?
+    check((try ravine.presenter.PresenterApi.feed_meta(0, 999_999)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.UNKNOWN_COMPUTER }),
+        "expected UNKNOWN_COMPUTER from feed_meta(0, 999999)")?
+    log("[PASS] Real refusals (HISTORY_CHANGED, INVALID_ARGUMENT + secret wipe, UNKNOWN_COMPUTER)")
+
+    // 3. Computer lifecycle: setup -> start -> pause -> resume -> stop -> start.
+    let setup_id = act_plain(history, .Call(.Computers(.Setup(ravine.presenter.Setup { name: "e2e-alpha", network_mode: .Limited }))), "setup e2e-alpha")?
+    wait_action_done(setup_id, "setup e2e-alpha")?
+    check(until { => computer_id_named("e2e-alpha") is .Some(_) }, "e2e-alpha did not appear in Projection")?
+    let .Some(c1) = computer_id_named("e2e-alpha") else { fail ProbeFail { reason: "missing e2e-alpha id" } }
+    check(computer_state(c1) == .Some(.Stopped), "newly setup e2e-alpha not Stopped")?
+
+    let start_id = act_plain(history, .Call(.Computers(.Start(ravine.presenter.OfComputer { computer: c1 }))), "start c1")?
+    wait_action_done(start_id, "start c1")?
+    check(until { => computer_state(c1) == .Some(.Running) }, "c1 did not reach Running")?
+
+    let pause_id = act_plain(history, .Call(.Computers(.Pause(ravine.presenter.OfComputer { computer: c1 }))), "pause c1")?
+    wait_action_done(pause_id, "pause c1")?
+    check(until { => computer_state(c1) == .Some(.Paused) }, "c1 did not reach Paused")?
+
+    let resume_id = act_plain(history, .Call(.Computers(.Resume(ravine.presenter.OfComputer { computer: c1 }))), "resume c1")?
+    wait_action_done(resume_id, "resume c1")?
+    check(until { => computer_state(c1) == .Some(.Running) }, "c1 did not resume to Running")?
+
+    let stop_id = act_plain(history, .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: c1 }))), "stop c1")?
+    wait_action_done(stop_id, "stop c1")?
+    check(until { => computer_state(c1) == .Some(.Stopped) }, "c1 did not reach Stopped")?
+
+    let start2_id = act_plain(history, .Call(.Computers(.Start(ravine.presenter.OfComputer { computer: c1 }))), "restart c1")?
+    wait_action_done(start2_id, "restart c1")?
+    check(until { => computer_state(c1) == .Some(.Running) }, "c1 did not restart to Running")?
+    log("[PASS] Computer lifecycle RPCs (setup -> start -> pause -> resume -> stop -> start)")
+
+    // 4. Network mode, boundary hosts, read hosts, ask_unlisted, and local service grants.
+    for mode in [ravine.presenter.NetworkMode.Open, .Closed, .Limited] {
+        let mid = act_plain(history, .Call(.Network(.SetMode(ravine.presenter.SetMode { computer: c1, mode }))), "set mode")?
+        wait_action_done(mid, "set mode")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.computer(c1) is .Some(row) && row.network_mode == mode
+        }, "network mode did not transition")?
+    }
+    let allow_id = act_plain(history, .Call(.Network(.AllowHost(ravine.presenter.HostChange { computer: c1, host: "api.example.com" }))), "allow host")?
+    wait_action_done(allow_id, "allow host")?
+    let read_host_id = act_plain(history, .Call(.Network(.ReadHost(ravine.presenter.HostChange { computer: c1, host: "api.example.com" }))), "read host")?
+    wait_action_done(read_host_id, "read host")?
+    let ask_on_id = act_plain(history, .Call(.Network(.AskUnlisted(ravine.presenter.AskUnlisted { computer: c1, on: true }))), "ask_unlisted on")?
+    wait_action_done(ask_on_id, "ask_unlisted on")?
+    let grant_svc_id = act_plain(history, .Call(.Network(.GrantService(ravine.presenter.ServiceGrant { computer: c1, port: 11434, name: "ollama" }))), "grant service")?
+    wait_action_done(grant_svc_id, "grant service")?
+
+    show_view(ravine.presenter.View {
+        computer: .Some(c1)
+        docks: [.Secrets, .Hosts(ravine.presenter.OfComputer { computer: c1 }), .Checkpoints(ravine.presenter.OfComputer { computer: c1 })]
+        poll_fleet: true
+    })?
+    check(until { =>
+        read_opt<ravine.presenter.Kept<ravine.presenter.HostLists>>(.Network(ravine.presenter.NetworkQuery { computer: c1 })) is .Some(k)
+            && k.value is .Some(hl) && hl.allowed.contains("api.example.com") && hl.read.contains("api.example.com")
+    }, "Query.Network did not reflect allowed + read host")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.computer(c1) is .Some(row) && row.ask_unlisted && row.services.any({ s => s.port == 11434 && s.name == "ollama" })
+    }, "Projection did not reflect ask_unlisted + service grant")?
+
+    let revoke_svc_id = act_plain(history, .Call(.Network(.RevokeService(ravine.presenter.ServiceRef { computer: c1, port: 11434 }))), "revoke service")?
+    wait_action_done(revoke_svc_id, "revoke service")?
+    let unread_id = act_plain(history, .Call(.Network(.UnreadHost(ravine.presenter.HostChange { computer: c1, host: "api.example.com" }))), "unread host")?
+    wait_action_done(unread_id, "unread host")?
+    let revoke_host_id = act_plain(history, .Call(.Network(.RevokeHost(ravine.presenter.HostChange { computer: c1, host: "api.example.com" }))), "revoke host")?
+    wait_action_done(revoke_host_id, "revoke host")?
+    log("[PASS] Network mode, allow/read/unread/revoke host, ask_unlisted, grant/revoke service")
+
+    // 5. Secrets add (verifying C-ABI buffer wipe), Do.Attach (with allows_hosts), detach, delete.
+    let sec_bytes: [u8; 20] = b"e2e_secret_tok_98765"
+    let sec_action = ravine.presenter.Action {
+        history: .Some(history.clone())
+        do: .Call(.Secrets(.Add(ravine.presenter.SecretAdd { name: "E2E_API_KEY", allowed_hosts: ["api.example.com"] })))
+    }
+    let add_sec_id = match try ravine.presenter.act(sec_action, mut sec_bytes) {
+        .Ok(id) => id
+        .Err(err) => fail fail_code("add secret", err)
+    }
+    check(sec_bytes == [0; 20], "secret buffer was NOT zeroed by ravine_presenter_act")?
+    wait_action_done(add_sec_id, "add secret")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.secrets.any({ s => s.name == "E2E_API_KEY" })
+    }, "secret E2E_API_KEY missing from Projection")?
+    let proj_sec = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection after secret add")?
+    let sec_id: u64 = 0
+    for s in proj_sec.secrets { if s.name == "E2E_API_KEY" { sec_id = s.id } }
+    check(sec_id > 0, "could not find secret id for E2E_API_KEY")?
+
+    let attach_id = act_plain(history, .Attach(ravine.presenter.AttachSecret {
+        secret: sec_id, computer: c1, env_var: "E2E_API_KEY", allows_hosts: true, reads_hosts: false
+    }), "attach secret")?
+    check(attach_id > 0, "attach returned 0")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.attachments.any({ a => a.secret == sec_id && a.computer == c1 && a.env_var == "E2E_API_KEY" })
+            && p.computer(c1) is .Some(row) && row.hosts.contains("api.example.com")
+    }, "Do.Attach sequence did not attach secret and allow host")?
+
+    let detach_id = act_plain(history, .Call(.Secrets(.Detach(ravine.presenter.Detachment { secret: sec_id, computer: c1 }))), "detach secret")?
+    wait_action_done(detach_id, "detach secret")?
+    let del_sec_id = act_plain(history, .Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret: sec_id }))), "delete secret")?
+    wait_action_done(del_sec_id, "delete secret")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p) && p.secrets.is_empty() && p.attachments.is_empty()
+    }, "secret detach + delete did not clear Projection")?
+    log("[PASS] Secrets add (+ 100% C-ABI wipe) -> Do.Attach sequence -> detach -> delete")
+
+    // 6. Checkpoints, outside record lines, receipt cut/export, fork, restore, drop.
+    let cp1_act = act_plain(history, .Call(.Checkpoints(.Create(ravine.presenter.CheckpointCreate { computer: c1, label: .Some("before-work") }))), "checkpoint 1")?
+    wait_action_done(cp1_act, "checkpoint 1")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.computer(c1) is .Some(row) && row.last_checkpoint is .Some(_)
+    }, "cp1 did not populate last_checkpoint")?
+    let proj_cp1 = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection cp1")?
+    let cp1 = if proj_cp1.computer(c1) is .Some(row) { row.last_checkpoint ?? 0 } else { 0 }
+    check(cp1 > 0, "cp1 id is 0")?
+
+    // Inject real outside facts (model_call, tool_call, file_change, host_reached, gap) + inside report.
+    if !opts.cmd_helper.is_empty() {
+        engine_cmd(opts.cmd_helper, "record $c1 fact model_call {\"model\":\"e2e-model\",\"tokens_in\":12,\"tokens_out\":34,\"request\":\"r1\",\"conversation\":\"c1\"}")?
+        engine_cmd(opts.cmd_helper, "record $c1 fact tool_call {\"tool\":\"bash\",\"command\":\"ls\",\"request\":\"r1\",\"conversation\":\"c1\"}")?
+        engine_cmd(opts.cmd_helper, "record $c1 fact file_change {\"op\":\"write\",\"path\":\"/work/e2e.txt\",\"bytes\":5}")?
+        engine_cmd(opts.cmd_helper, "record $c1 fact host_reached {\"host\":\"api.example.com\",\"bytes_out\":10,\"bytes_in\":20}")?
+        engine_cmd(opts.cmd_helper, "record $c1 fact gap {\"text\":\"e2e-gap\"}")?
+        engine_cmd(opts.cmd_helper, "record $c1 report agent_note {\"text\":\"e2e-report-done\"}")?
+    }
+
+    let cp2_act = act_plain(history, .Call(.Checkpoints(.Create(ravine.presenter.CheckpointCreate { computer: c1, label: .Some("after-work") }))), "checkpoint 2")?
+    wait_action_done(cp2_act, "checkpoint 2")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.computer(c1) is .Some(row) && (row.last_checkpoint ?? 0) > cp1
+    }, "cp2 did not advance last_checkpoint")?
+    let proj_cp2 = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection cp2")?
+    let cp2 = if proj_cp2.computer(c1) is .Some(row) { row.last_checkpoint ?? 0 } else { 0 }
+    check(cp2 > cp1, "cp2 <= cp1")?
+
+    // Verify record feed_meta, RecordRows, RecordInspector, SinceCheckpoint, GrainGaps, grain_project, stratum_counts, receipt_aperture, ReadOlder.
+    check(until { =>
+        (try ravine.presenter.PresenterApi.feed_meta(0, c1)).ok() is .Some(m) && m.lines >= 6
+    }, "feed_meta for c1 did not observe injected record lines")?
+    let meta = match try ravine.presenter.PresenterApi.feed_meta(0, c1) {
+        .Ok(m) => m
+        .Err(err) => fail fail_code("feed_meta(0, c1)", err)
+    }
+    check(meta.last_seq > 0 && meta.first_ns != std.i64.MIN && !meta.is_bad, "feed_meta invalid")?
+
+    let rec_rows = read_req<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { computer: c1, count: 50 }), "RecordRows")?
+    check(rec_rows.is_read && !rec_rows.rows.is_empty(), "RecordRows empty")?
+    let first_row_seq = rec_rows.rows[0].seq
+    let inspected = read_req<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { computer: c1, seq: first_row_seq }), "RecordInspector")?
+    check(inspected.seq == first_row_seq && !inspected.raw.is_empty(), "RecordInspector mismatch")?
+
+    let _ = read_req<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { computer: c1 }), "SinceCheckpoint")?
+    let grain_gaps = read_req<ravine.presenter.GrainGaps>(.GrainGaps(ravine.presenter.OfComputerHost { computer: c1 }), "GrainGaps")?
+    if !opts.cmd_helper.is_empty() {
+        check(!grain_gaps.gap_times.is_empty(), "GrainGaps missing injected gap line")?
+    }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let cols: Vec<ravine.presenter.GrainColumn> = Vec.filled(16, ravine.presenter.GrainColumn {})
+    let greq = ravine.presenter.GrainRequest { computer: c1, host: 0, t0_ns: meta.first_ns, t1_ns: std.num.max(now_ns, meta.first_ns + 1), keeps_later: true }
+    match try ravine.presenter.PresenterApi.grain_project(greq, mut cols) {
+        .Ok(_) => {}
+        .Err(err) => fail fail_code("grain_project", err)
+    }
+    let particles: Vec<ravine.presenter.ApertureParticle> = [ravine.presenter.ApertureParticle {} for _ in 0..12]
+    let (counts, shown) = match try ravine.presenter.PresenterApi.stratum_counts(0, c1, now_ns, mut particles) {
+        .Ok(res) => res
+        .Err(err) => fail fail_code("stratum_counts", err)
+    }
+    check(shown <= 12 && counts.total > 0, "stratum_counts returned 0 total lines")?
+
+    let slots: [ravine.presenter.ReceiptSlot; 12] = [ravine.presenter.ReceiptSlot {}; 12]
+    match try ravine.presenter.PresenterApi.receipt_aperture(0, c1, cp1, cp2, mut slots) {
+        .Ok((rc, rn)) => check(rn <= 12 && rc.total > 0, "receipt_aperture empty for cp1..cp2")?
+        .Err(err) => fail fail_code("receipt_aperture(cp1..cp2)", err)
+    }
+    check((try ravine.presenter.PresenterApi.receipt_aperture(0, c1, 0, 999_999, mut slots)).err() == .Some(ravine.presenter.Error { code: ravine.presenter.UNKNOWN_RECEIPT }),
+        "expected UNKNOWN_RECEIPT for bogus checkpoint")?
+
+    // Exercise ReadOlder and ReadAgain non-tracked presenter actions (succeed with code 0, out_id == 0).
+    let older_id = act_hostless(.ReadOlder(ravine.presenter.Lines { lines: 100 }), "read_older")?
+    check(older_id == 0, "ReadOlder expected out_id == 0")?
+    let again_id = act_hostless(.ReadAgain, "read_again")?
+    check(again_id == 0, "ReadAgain expected out_id == 0")?
+
+    // Export receipt to Markdown text (in-memory) and to file when export_dir provided.
+    let exp_text_id = act_plain(history, .ExportReceipt(ravine.presenter.ReceiptExport {
+        target: .Between(ravine.presenter.Between { computer: c1, from: cp1, to: cp2 })
+        format: .Markdown, include_record: true, include_diffs: false
+    }), "export receipt markdown")?
+    wait_job_ended(exp_text_id, "export receipt markdown")?
+    let exp_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: exp_text_id }), "JobResult(export)")?
+    check(exp_res.job.code == 0 && !exp_res.result.is_empty(), "ExportReceipt markdown job failed")?
+    if !opts.export_dir.is_empty() {
+        let dest = "${opts.export_dir}/e2e-receipt.md"
+        let exp_file_id = act_plain(history, .ExportReceipt(ravine.presenter.ReceiptExport {
+            target: .Between(ravine.presenter.Between { computer: c1, from: cp1, to: cp2 })
+            format: .Markdown, include_record: true, include_diffs: false, dest_path: .Some(dest.clone())
+        }), "export receipt file")?
+        wait_job_ended(exp_file_id, "export receipt file")?
+        let file_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: exp_file_id }), "JobResult(export file)")?
+        check(file_res.job.code == 0 && file_res.result.contains("\"written\""), "ExportReceipt to file failed")?
+        let exp_opt: Option<str> = try std.sys.Fs.read_text(dest)
+        let .Some(exported) = exp_opt else { fail ProbeFail { reason: "could not read exported receipt file: $dest" } }
+        check(!exported.is_empty(), "exported receipt file is empty")?
+    }
+    log("[PASS] Checkpoints, injected records, feed_meta, grain/aperture/receipt reads, ReadOlder & ExportReceipt")
+
+    // Fork at cp1 -> verify lineage -> drop fork -> restore c1 to cp1 -> verify History revert -> restart c1.
+    let fork_act = act_plain(history, .Call(.Checkpoints(.Fork(ravine.presenter.Fork { computer: c1, checkpoint: cp1, name: "e2e-fork" }))), "fork c1")?
+    wait_action_done(fork_act, "fork c1")?
+    check(until { => computer_id_named("e2e-fork") is .Some(_) }, "e2e-fork missing from Projection")?
+    let .Some(fork_id) = computer_id_named("e2e-fork") else { fail ProbeFail { reason: "missing e2e-fork id" } }
+    let proj_fork = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection fork")?
+    check(proj_fork.computer(fork_id) is .Some(fr) && fr.parent_computer == .Some(c1) && fr.parent_checkpoint == .Some(cp1),
+        "fork lineage mismatch")?
+
+    let drop_fork = act_plain(history, .Call(.Computers(.Drop(ravine.presenter.OfComputer { computer: fork_id }))), "drop fork")?
+    wait_action_done(drop_fork, "drop fork")?
+    check(until { => computer_id_named("e2e-fork") is .None }, "e2e-fork not dropped")?
+
+    // Restore requires stopped computer.
+    let stop_for_restore = act_plain(history, .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: c1 }))), "stop before restore")?
+    wait_action_done(stop_for_restore, "stop before restore")?
+    let restore_act = act_plain(history, .Call(.Checkpoints(.Restore(ravine.presenter.Restore { computer: c1, checkpoint: cp1 }))), "restore cp1")?
+    wait_action_done(restore_act, "restore cp1")?
+    check(until { =>
+        read_opt<ravine.presenter.HistoryRows>(.HistoryRows(ravine.presenter.HistoryQuery { count: 40 })) is .Some(hr)
+            && hr.rows.any({ r => r.category == .Restore && r.computer == .Some(c1) && r.revert is .Some(_) })
+    }, "HistoryRows missing Restore entry with revert")?
+    let restart_c1 = act_plain(history, .Call(.Computers(.Start(ravine.presenter.OfComputer { computer: c1 }))), "start after restore")?
+    wait_action_done(restart_c1, "start after restore")?
+    log("[PASS] Fork lineage, drop fork, restore checkpoint & History revert decoded")
+
+    // 7. Ports grant/revoke, Do.Preview sequence, real Do.PreviewKey (linear key + NOT_ALLOWED guard on generic read), close ports.
+    let pgrant = act_plain(history, .Call(.Ports(.Grant(ravine.presenter.PortRange { computer: c1, first: 3100, last: 3105 }))), "grant port range")?
+    wait_action_done(pgrant, "grant port range")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.port_grants.any({ g => g.computer == c1 && g.first == 3100 && g.last == 3105 })
+    }, "port grant missing")?
+    let prevoke = act_plain(history, .Call(.Ports(.Revoke(ravine.presenter.PortRange { computer: c1, first: 3100, last: 3105 }))), "revoke port range")?
+    wait_action_done(prevoke, "revoke port range")?
+
+    let prev_seq = act_plain(history, .Preview(ravine.presenter.PreviewPort { computer: c1, guest_port: 3000 }), "preview 3000")?
+    check(prev_seq > 0, "Do.Preview returned 0")?
+    check(until { =>
+        read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+            && p.ports.any({ pr => pr.computer == c1 && pr.kind == .Forward && pr.guest_port == 3000 && pr.state == .Open })
+            && p.ports.any({ pr => pr.computer == c1 && pr.kind == .Preview && pr.state == .Open })
+    }, "Do.Preview did not open both Forward and Preview ports")?
+    let proj_ports = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection ports")?
+    let (fwd_id, proxy_id): (u64, u64) = (0, 0)
+    for pr in proj_ports.ports {
+        if pr.computer == c1 && pr.kind == .Forward && pr.guest_port == 3000 { fwd_id = pr.id }
+        if pr.computer == c1 && pr.kind == .Preview { proxy_id = pr.id }
+    }
+    check(fwd_id > 0 && proxy_id > 0, "missing forward or proxy port id")?
+
+    // 1) Generic `read<JobResult>` MUST refuse a preview_key job with NOT_ALLOWED (12) and wipe scratch
+    // (and the presenter forgets the one-shot job once read, so a follow-up read returns INVALID_ARGUMENT).
+    let key_job_guard = act_plain(history, .PreviewKey(ravine.presenter.PortRef { port: proxy_id }), "preview_key guard")?
+    wait_job_ended(key_job_guard, "preview_key guard")?
+    let guard_scratch = std.bytes.Bytes.new()
+    let refused_generic = (try ravine.presenter.read<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: key_job_guard }), mut guard_scratch)).err()
+    check(refused_generic == .Some(ravine.presenter.Error { code: ravine.presenter.NOT_ALLOWED }),
+        "generic read<JobResult> did NOT refuse preview_key job with NOT_ALLOWED")?
+    check(guard_scratch.is_empty(), "scratch buffer was not truncated/zeroed after preview_key refusal")?
+
+    // 2) Real `read_preview_key` reads the 64-hex-byte key directly from the real engine & wipes scratch.
+    let key_job = act_plain(history, .PreviewKey(ravine.presenter.PortRef { port: proxy_id }), "preview_key")?
+    wait_job_ended(key_job, "preview_key")?
+    let key_buf: [u8; 64] = [0; 64]
+    let key_scratch = std.bytes.Bytes.new()
+    let got_key = match try ravine.presenter.read_preview_key(key_job, mut key_buf, mut key_scratch) {
+        .Ok(k) => k
+        .Err(err) => fail fail_code("read_preview_key", err)
+    }
+    check(got_key == .Key(64), "read_preview_key did not return Key(64)")?
+    for i in 0..64u64 { check(is_hex_byte(key_buf[i]), "preview key byte is not hex")? }
+    std.mem.volatile_zero(mut key_buf)
+    check(key_buf == [0; 64] && key_scratch.is_empty(), "preview key buffers not zeroed")?
+
+    // 3) PreviewKey via linear `SecretBytes.from_preview_key` + `wipe` also works end-to-end.
+    let key_job2 = act_plain(history, .PreviewKey(ravine.presenter.PortRef { port: proxy_id }), "preview_key linear")?
+    wait_job_ended(key_job2, "preview_key linear")?
+    let lin_scratch = std.bytes.Bytes.new()
+    let lin_ans = match try ravine.secret.SecretBytes.from_preview_key(key_job2, mut lin_scratch) {
+        .Ok(ans) => ans
+        .Err(err) => fail fail_code("SecretBytes.from_preview_key", err)
+    }
+    match move lin_ans {
+        .Key(s) => ravine.secret.SecretBytes.wipe(move s)
+        .Waiting | .Forgotten => fail ProbeFail { reason: "SecretBytes.from_preview_key did not return .Key" }
+    }
+
+    // PreviewKey on a forward port MUST end with UNKNOWN_PORT (28).
+    let bad_key_job = act_plain(history, .PreviewKey(ravine.presenter.PortRef { port: fwd_id }), "preview_key on forward")?
+    wait_job_ended(bad_key_job, "preview_key on forward")?
+    let bad_key_res = try ravine.presenter.read_preview_key(bad_key_job, mut key_buf, mut key_scratch)
+    check(bad_key_res.err() == .Some(ravine.presenter.Error { code: UNKNOWN_PORT }),
+        "expected UNKNOWN_PORT on preview_key for forward port")?
+
+    let close_proxy = act_plain(history, .Call(.Ports(.Close(ravine.presenter.PortRef { port: proxy_id }))), "close proxy")?
+    let close_fwd = act_plain(history, .Call(.Ports(.Close(ravine.presenter.PortRef { port: fwd_id }))), "close forward")?
+    wait_action_done(close_proxy, "close proxy")?
+    wait_action_done(close_fwd, "close forward")?
+    check(until { => read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p) && p.ports.is_empty() }, "ports did not close")?
+    log("[PASS] Ports grant/revoke, Do.Preview, real PreviewKey (+ NOT_ALLOWED guard + linear SecretBytes) & close")
+
+    // 8. Live outside observations (held ask + pending link + disk_full pause) & answering/dismissing them.
+    if !opts.cmd_helper.is_empty() {
+        engine_cmd(opts.cmd_helper, "held $c1 api.unlisted.example 443 POST /v1/chat")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.ask_lines.any({ l => l.computer == c1 && l.host == "api.unlisted.example" && l.status == .Held })
+        }, "held ask line did not appear in Projection")?
+        let proj_ask = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection held ask")?
+        let ask_line: u32 = 0
+        let ask_rev: u64 = 0
+        for row in proj_ask.ask_lines {
+            if row.computer == c1 && row.host == "api.unlisted.example" {
+                ask_line = row.line
+                ask_rev = proj_ask.ask_revision(row)
+            }
+        }
+        let .Some(ans_call) = proj_ask.answer(c1, ask_line, .AllowOnce, ask_rev) else {
+            fail ProbeFail { reason: "Projection.answer returned None for held ask" }
+        }
+        let ans_id = act_plain(history, .Call(ans_call), "answer held ask")?
+        wait_action_done(ans_id, "answer held ask")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.ask_lines.any({ l => l.computer == c1 && l.line == ask_line && l.status == .Answered && l.answer == .Some(.AllowOnce) })
+        }, "answered ask did not transition to Answered(AllowOnce)")?
+        let proj_answered = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection answered ask")?
+        let .Some(dismiss_call) = proj_answered.set_aside(c1, ask_line) else {
+            fail ProbeFail { reason: "Projection.set_aside returned None for answered ask" }
+        }
+        let dis_id = act_plain(history, .Call(dismiss_call), "dismiss ask")?
+        wait_action_done(dis_id, "dismiss ask")?
+        // Setting aside an AllowOnce line withdraws its yes as Deny in the engine's live state.
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.ask_lines.any({ l => l.computer == c1 && l.line == ask_line && l.status == .Answered && l.answer == .Some(.Deny) })
+        }, "dismissed ask did not withdraw AllowOnce to Deny")?
+
+        // Pending link approve + callback port close + second link deny.
+        engine_cmd(opts.cmd_helper, "link $c1 https://auth.example.com/oauth?redirect_uri=http://localhost:8484/cb")?
+        check(until { => read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p) && p.links.len() == 1 }, "pending link did not appear")?
+        let proj_link = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection link")?
+        let link1 = proj_link.links[0].id
+        check(proj_link.links[0].callback_port == .Some(8484), "link callback_port != 8484")?
+        let app_link = act_plain(history, .Call(.Links(.Approve(ravine.presenter.LinkRef { link: link1 }))), "approve link")?
+        wait_action_done(app_link, "approve link")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.links.is_empty() && p.ports.any({ pr => pr.guest_port == 8484 && pr.kind == .OneshotCallback })
+        }, "approved link did not open oneshot callback port")?
+        let proj_cb = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection callback port")?
+        let cb_port = proj_cb.ports[0].id
+        let close_cb = act_plain(history, .Call(.Ports(.Close(ravine.presenter.PortRef { port: cb_port }))), "close callback port")?
+        wait_action_done(close_cb, "close callback port")?
+
+        engine_cmd(opts.cmd_helper, "link $c1 https://auth.example.com/deny-me")?
+        check(until { => read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p) && p.links.len() == 1 }, "second link did not appear")?
+        let link2 = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection link2")?.links[0].id
+        let deny_link = act_plain(history, .Call(.Links(.Deny(ravine.presenter.LinkRef { link: link2 }))), "deny link")?
+        wait_action_done(deny_link, "deny link")?
+        check(until { => read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p) && p.links.is_empty() }, "denied link did not clear")?
+
+        // Disk-full pause observation & resume.
+        engine_cmd(opts.cmd_helper, "pause $c1 disk_full")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.computer(c1) is .Some(row) && row.state == .Paused && row.pause_cause == .Some(.DiskFull)
+        }, "disk_full pause not observed")?
+        let res_disk = act_plain(history, .Call(.Computers(.Resume(ravine.presenter.OfComputer { computer: c1 }))), "resume after disk_full")?
+        wait_action_done(res_disk, "resume after disk_full")?
+        log("[PASS] Live observations: held ask (answer + dismiss), OAuth link (approve + callback + deny), disk_full pause")
+    }
+
+    // 9. Local jobs (`recipes_list`, `hosts_read`) through real PresenterApi.
+    let data_json = std.json.encode(opts.data)
+    let recipes_job = act_hostless(.Local(ravine.presenter.LocalJob { op: "recipes_list", args: "{\"data_dir\":$data_json}" }), "local recipes_list")?
+    wait_job_ended(recipes_job, "local recipes_list")?
+    let rec_job_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: recipes_job }), "JobResult(recipes_list)")?
+    check(rec_job_res.job.code == 0 && rec_job_res.result.contains("\"recipes\""), "recipes_list job failed")?
+
+    let hosts_job = act_hostless(.Local(ravine.presenter.LocalJob { op: "hosts_read", args: "{\"data_dir\":$data_json}" }), "local hosts_read")?
+    wait_job_ended(hosts_job, "local hosts_read")?
+    let hosts_job_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: hosts_job }), "JobResult(hosts_read)")?
+    check(hosts_job_res.job.code == 0 && hosts_job_res.result.contains("\"hosts\""), "hosts_read job failed")?
+    log("[PASS] Local presenter jobs (recipes_list, hosts_read) verified")
+
+    // 10. Detach cleanly, then exercise FULL headless `ravine.app.App` + `ravine.turn` on the SAME live engine.
+    close_presenter(.Detach, 0)?
+    check(ravine.presenter.PresenterApi.wake_fd() == -1, "wake_fd != -1 after Detach")?
+    run_app_live_phase(opts.data, c1)?
+
+    // 11. Reopen presenter, verify StopEngine refusals (app_managed_only & computer_running), then clean StopEngine.
+    open_presenter(opts.data)?
+    check(until { => is_live_fleet() }, "reopen after App phase did not reach Live")?
+    let proj_end = read_req<ravine.presenter.Projection>(.Projection(MAC), "Projection before stop")?
+
+    // Clean up APP_LIVE_SECRET added by App phase so engine stops tidy.
+    for sec in proj_end.secrets {
+        let did = act_plain(history, .Call(.Secrets(.Delete(ravine.presenter.SecretRef { secret: sec.id }))), "cleanup secret")?
+        wait_action_done(did, "cleanup secret")?
+    }
+
+    // app_managed_only=true must be refused with NOT_ALLOWED (12) on non-managed ravine-e2e-engine.
+    let stop_managed = act_plain(history, .StopEngine(ravine.presenter.EngineStop { force: false, app_managed_only: true }), "stop app_managed_only")?
+    wait_job_ended(stop_managed, "stop app_managed_only")?
+    let stop_managed_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: stop_managed }), "JobResult(stop_managed)")?
+    check(stop_managed_res.job.code == ravine.presenter.NOT_ALLOWED, "expected NOT_ALLOWED for stop app_managed_only")?
+
+    // force=false while c1 is still running must be refused with COMPUTER_RUNNING (19).
+    let stop_busy = act_plain(history, .StopEngine(ravine.presenter.EngineStop { force: false, app_managed_only: false }), "stop while running")?
+    wait_job_ended(stop_busy, "stop while running")?
+    let stop_busy_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: stop_busy }), "JobResult(stop_busy)")?
+    check(stop_busy_res.job.code == COMPUTER_RUNNING, "expected COMPUTER_RUNNING for stop while running")?
+
+    // Stop c1, then cleanly stop the live engine via Do.StopEngine(force: false, app_managed_only: false).
+    let stop_final_c1 = act_plain(history, .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: c1 }))), "stop c1 final")?
+    wait_action_done(stop_final_c1, "stop c1 final")?
+    check(until { => computer_state(c1) == .Some(.Stopped) }, "c1 did not stop before stop_engine")?
+
+    let stop_ok = act_plain(history, .StopEngine(ravine.presenter.EngineStop { force: false, app_managed_only: false }), "stop engine cleanly")?
+    wait_job_ended(stop_ok, "stop engine cleanly")?
+    let stop_ok_res = read_req<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id: stop_ok }), "JobResult(stop_ok)")?
+    check(stop_ok_res.job.code == 0, "clean stop_engine returned code ${stop_ok_res.job.code}")?
+    close_presenter(.Detach, 0)?
+    log("[PASS] StopEngine refusals (NOT_ALLOWED, COMPUTER_RUNNING) + clean StopEngine + close")
+    log("[PASS] ALL PHASE A PROBE CHECKS PASSED")
+}
+
+/// Seeds a live `ravine-e2e-engine` with real computers, secret, record lines, and a held ask for Phase B (`RavineBlood.app`).
+priv fn run_seed_mode(opts: Opts) needs {
+    ravine.presenter.PresenterApi, std.sys.Process, std.sys.Clock, std.sys.Stdio
+} fails { ProbeFail } {
+    open_presenter(opts.data)?
+    check(until { => is_live_fleet() }, "seed: engine did not reach Live")?
+    let history = read_req<ravine.presenter.Projection>(.Projection(MAC), "seed Projection")?.history
+
+    let s1 = act_plain(history, .Call(.Computers(.Setup(ravine.presenter.Setup { name: "e2e-alpha", network_mode: .Limited }))), "seed e2e-alpha")?
+    let s2 = act_plain(history, .Call(.Computers(.Setup(ravine.presenter.Setup { name: "e2e-beta", network_mode: .Closed }))), "seed e2e-beta")?
+    wait_action_done(s1, "seed e2e-alpha")?
+    wait_action_done(s2, "seed e2e-beta")?
+    check(until { => computer_id_named("e2e-alpha") is .Some(_) && computer_id_named("e2e-beta") is .Some(_) }, "seeded computers missing")?
+    let .Some(c1) = computer_id_named("e2e-alpha") else { fail ProbeFail { reason: "seed missing e2e-alpha" } }
+
+    let start1 = act_plain(history, .Call(.Computers(.Start(ravine.presenter.OfComputer { computer: c1 }))), "seed start e2e-alpha")?
+    wait_action_done(start1, "seed start e2e-alpha")?
+    let ask_on = act_plain(history, .Call(.Network(.AskUnlisted(ravine.presenter.AskUnlisted { computer: c1, on: true }))), "seed ask_unlisted")?
+    wait_action_done(ask_on, "seed ask_unlisted")?
+    let allow_h = act_plain(history, .Call(.Network(.AllowHost(ravine.presenter.HostChange { computer: c1, host: "api.example.com" }))), "seed allow host")?
+    wait_action_done(allow_h, "seed allow host")?
+
+    let sec_bytes: [u8; 16] = b"e2e_phase_b_tok!"
+    let sec_act = ravine.presenter.Action {
+        history: .Some(history.clone())
+        do: .Call(.Secrets(.Add(ravine.presenter.SecretAdd { name: "E2E_LIVE_SECRET", allowed_hosts: ["api.example.com"] })))
+    }
+    let add_s = match try ravine.presenter.act(sec_act, mut sec_bytes) {
+        .Ok(id) => id
+        .Err(err) => fail fail_code("seed add secret", err)
+    }
+    check(sec_bytes == [0; 16], "seed secret bytes not wiped")?
+    wait_action_done(add_s, "seed add secret")?
+
+    if !opts.cmd_helper.is_empty() {
+        engine_cmd(opts.cmd_helper, "record $c1 fact model_call {\"model\":\"claude-sonnet\",\"tokens_in\":100,\"tokens_out\":200}")?
+        engine_cmd(opts.cmd_helper, "record $c1 fact file_change {\"op\":\"write\",\"path\":\"/work/app.blood\",\"bytes\":42}")?
+        engine_cmd(opts.cmd_helper, "record $c1 report agent_note {\"text\":\"seeded for RavineBlood.app live E2E\"}")?
+        engine_cmd(opts.cmd_helper, "held $c1 api.waiting.example 443 GET /v1/models")?
+        check(until { =>
+            read_opt<ravine.presenter.Projection>(.Projection(MAC)) is .Some(p)
+                && p.ask_lines.any({ l => l.computer == c1 && l.status == .Held })
+        }, "seed held ask did not appear")?
+    }
+
+    close_presenter(.Detach, 0)?
+    log("[PASS] Seeded live engine with e2e-alpha (running + held ask), e2e-beta (stopped), E2E_LIVE_SECRET")
+}
+
+priv fn parse_opts() -> Opts needs { std.sys.Env } fails { ProbeFail } {
+    let args = std.os.args()
+    let opts = Opts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--data" && i + 1 < args.len() {
+            opts.data = args[i + 1].clone()
+            i += 2
+        } else if arg == "--cmd" && i + 1 < args.len() {
+            opts.cmd_helper = args[i + 1].clone()
+            i += 2
+        } else if arg == "--export-dir" && i + 1 < args.len() {
+            opts.export_dir = args[i + 1].clone()
+            i += 2
+        } else if arg == "--mode" && i + 1 < args.len() {
+            opts.mode = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if opts.data.is_empty() {
+        if std.sys.Env.var("RAVINE_DATA") is .Some(d) { opts.data = d }
+    }
+    check(!opts.data.is_empty(), "usage: live_e2e_probe --data <dir> [--cmd <helper>] [--export-dir <dir>] [--mode full|seed]")?
+    opts
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterSys, ravine.presenter.PresenterApi.Live,
+        ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory,
+        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs
+    } {
+        let res = try {
+            let opts = parse_opts()?
+            if opts.mode == "seed" {
+                run_seed_mode(opts)?
+            } else {
+                run_full_probe(opts)?
+            }
+        }
+        match res {
+            .Ok(_) => 0
+            .Err(ProbeFail { reason }) => {
+                if ravine.presenter.PresenterApi.wake_fd() >= 0 {
+                    match try ravine.presenter.PresenterApi.close(.Detach, 0) {
+                        .Ok(_) | .Err(_) => {}
+                    }
+                }
+                std.sys.Stdio.eprintln("[FAIL] $reason")
+                1
+            }
+        }
+    }
+}
