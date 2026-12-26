@@ -2012,8 +2012,9 @@ test "a host is made with nothing locked, and one followed no more gives back wh
     for ([_][]const u8{ "{\"do\":{\"kind\":\"unfollow_host\"}}", "{\"host\":1,\"do\":{\"kind\":\"unfollow_host\"}}" }) |text| try testing.expectEqual(0, p.act(text, &.{}, &id));
     for (0..5_000) |_| {
         p.mu.lock();
-        defer p.mu.unlock();
-        if (h.records.count() == 0) break;
+        const is_empty = h.records.count() == 0;
+        p.mu.unlock();
+        if (is_empty) break;
         sys.sleepMs(1);
     } else return error.NeverGivenBack;
     p.mu.lock();
