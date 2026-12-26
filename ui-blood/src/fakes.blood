@@ -258,8 +258,8 @@ priv fn lists(filter: Filter, line: RecordLine) -> bool {
         if filter.kinds is .Some(kinds) && kinds & bit == 0 { return false }
         let is_report = row.query == .Report
         if (filter.shown == .Fact && is_report) || (filter.shown == .Report && !is_report) { return false }
-        let (since, until) = (filter.since_ns ?? std.i64.MIN, filter.until_ns ?? std.i64.MAX)
-        if row.time_ns < since || row.time_ns > until { return false }
+        if filter.since_ns is .Some(since) && row.time_ns < since { return false }
+        if filter.until_ns is .Some(until) && row.time_ns >= until { return false }
     } else if filter.kinds is .Some(_) || filter.shown != .All {
         return false
     }
@@ -276,6 +276,7 @@ priv fn fake_computer_name(host: u32, computer: u64) -> str {
 }
 
 priv fn fake_rows(q: RowsQuery, held: Held) -> str fails { Error } {
+    if q.filter.search.len() > 256 { fail Error { code: INVALID_ARGUMENT } }
     if q.to == 0 && q.from != 0 { fail Error { code: UNKNOWN_RECEIPT } }
     let all = fake_lines(held)
     if q.to != 0 {

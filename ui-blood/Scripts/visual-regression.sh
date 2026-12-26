@@ -166,7 +166,41 @@ perl -0777 -e '
 
 echo "visual-regression: building headless Metal golden renderer..."
 bin="$work/visual_golden"
-(cd "$pkg" && BLOOD_DAEMON=0 "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin")
+build_env=()
+fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
+fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
+fork_src=""
+if [ -n "${BLOOD_FORK_SRC:-}" ]; then
+  fork_src="$BLOOD_FORK_SRC"
+else
+  cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
+  if [ -d "$cached_fork" ]; then
+    fork_src="$cached_fork"
+  fi
+fi
+if [ -n "$fork_src" ]; then
+  [ -d "$fork_src" ] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
+  [ -f "$fork_src/std/package.blood" ] || die "Blood fork checkout $fork_src is missing std/package.blood"
+  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
+    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
+  if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
+    mkdir -p "$work/std-src"
+    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
+    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
+    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store")
+    [ -s "$work/std-store/sysroot.k2" ] || die "failed to seal std-store from $fork_src ($fork_commit)"
+    build_env+=("BLOOD_STD_STORE=$work/std-store")
+  fi
+  if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
+    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+    mkdir -p "$work/pkg-cache/git"
+    git clone --bare --quiet "$fork_src" "$mirror"
+    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
+    (cd "$pkg" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" --color never pkg fetch --offline >/dev/null)
+    build_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
+  fi
+fi
+(cd "$pkg" && env BLOOD_DAEMON=0 ${build_env[@]+"${build_env[@]}"} "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin")
 
 report_jsonl="$work/blood-frames.jsonl"
 echo "visual-regression: rendering 20 2x Retina frames (10 screens x Dark/Light) -> $out_dir"
