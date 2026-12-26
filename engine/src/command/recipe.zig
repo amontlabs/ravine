@@ -1357,48 +1357,22 @@ const PinnedStampDir = union(enum) {
     failed: Failure,
 };
 
-/// Validates `dir` and returns a pinned `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor for it,
-/// refusing symlinks in any ancestor or leaf component and refusing `<ravine-data>` or any path
-/// inside `<ravine-data>` by `(dev, ino)` on every opened descriptor.
-fn pinStampDir(data_dir: []const u8, dir: []const u8) PinnedStampDir {
-    if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, 0) != null) return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    var data_z_buf: sys.PathBuf = undefined;
-    const data_z = sys.pathZ(&data_z_buf, "{s}", .{data_dir}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    var data_real_buf: [sys.path_max]u8 = undefined;
-    const data_real = sys.realpath(data_z, &data_real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    var data_real_z_buf: sys.PathBuf = undefined;
-    const data_real_z = sys.pathZ(&data_real_z_buf, "{s}", .{data_real}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    const data_info = sys.stat(data_real_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-
-    var abs_buf: sys.PathBuf = undefined;
-    const raw_abs: []const u8 = if (dir[0] == '/')
-        dir
-    else blk: {
-        var rel = dir;
-        while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
-        var cwd_buf: [sys.path_max]u8 = undefined;
-        const cwd = sys.realpath(".", &cwd_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-        const joined = sys.pathZ(&abs_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rel }) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-        break :blk joined;
-    };
-    const trimmed = std.mem.trimEnd(u8, raw_abs, "/");
-    if (trimmed.len < 2 or trimmed[0] != '/') return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    var parts = std.mem.splitScalar(u8, trimmed[1..], '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    }
-    const last_slash = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    var leaf_buf: sys.PathBuf = undefined;
-    const leaf_z = sys.pathZ(&leaf_buf, "{s}", .{trimmed[last_slash + 1 ..]}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-
+/// Walks every component of a canonical absolute directory path from `/` with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, checking `fstat(fd) != data_info` on every opened
+/// descriptor (including `/`). Returns the pinned descriptor on success.
+fn walkCanonicalDir(canonical: []const u8, data_info: sys.Info) PinnedStampDir {
+    if (canonical.len == 0 or canonical[0] != '/') return .{ .failed = .{ .recipe = .recipe_io_failed } };
     var cur_fd = sys.openDir("/") catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-    defer sys.close(cur_fd);
+    var keep_fd = false;
+    defer if (!keep_fd) sys.close(cur_fd);
     const root_info = sys.fstat(cur_fd) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
     if (root_info.sameFile(data_info)) return .{ .failed = .{ .recipe = .recipe_io_failed } };
-
-    if (last_slash > 0) {
-        var anc = std.mem.splitScalar(u8, trimmed[1..last_slash], '/');
-        while (anc.next()) |part| {
+    if (canonical.len > 1) {
+        var parts = std.mem.splitScalar(u8, canonical[1..], '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+                return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            }
             var part_buf: sys.PathBuf = undefined;
             const part_z = sys.pathZ(&part_buf, "{s}", .{part}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
             const next_fd = sys.openDirAt(cur_fd, part_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
@@ -1408,12 +1382,62 @@ fn pinStampDir(data_dir: []const u8, dir: []const u8) PinnedStampDir {
             if (info.sameFile(data_info)) return .{ .failed = .{ .recipe = .recipe_io_failed } };
         }
     }
+    keep_fd = true;
+    return .{ .ok = cur_fd };
+}
 
-    const dest_fd = sys.openDirAt(cur_fd, leaf_z) catch |err| switch (err) {
+/// Validates `dir` (relative to `cwd orelse "."`) and returns a pinned
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor for it. Canonicalizes the parent directory
+/// (or whole path when basename is `.` or `..`) so OS root symlinks like macOS `/tmp` ->
+/// `/private/tmp` and `/var` -> `/private/var`, `..`, and `//` work cleanly, while walking every
+/// component of the canonical path with `O_DIRECTORY | O_NOFOLLOW`, rejecting `<ravine-data>` or
+/// any path inside `<ravine-data>` by `(dev, ino)` on every opened descriptor, and opening or
+/// creating the leaf component without following symlinks.
+fn pinStampDir(cwd: ?[]const u8, data_dir: []const u8, dir: []const u8) PinnedStampDir {
+    if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, 0) != null) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_z_buf: sys.PathBuf = undefined;
+    const data_z = sys.pathZ(&data_z_buf, "{s}", .{data_dir}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_real_buf: [sys.path_max]u8 = undefined;
+    const data_real = sys.realpath(data_z, &data_real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var data_real_z_buf: sys.PathBuf = undefined;
+    const data_real_z = sys.pathZ(&data_real_z_buf, "{s}", .{data_real}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const data_info = sys.stat(data_real_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+
+    var joined_buf: sys.PathBuf = undefined;
+    const joined = (if (dir[0] == '/')
+        sys.pathZ(&joined_buf, "{s}", .{dir})
+    else
+        sys.pathZ(&joined_buf, "{s}/{s}", .{ cwd orelse ".", dir })) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var path: []const u8 = joined;
+    while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+    if (std.mem.eql(u8, path, "/")) return .{ .failed = .{ .recipe = .recipe_io_failed } };
+
+    const base = std.fs.path.basename(path);
+    var real_buf: [sys.path_max]u8 = undefined;
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) {
+        var whole_buf: sys.PathBuf = undefined;
+        const whole = sys.pathZ(&whole_buf, "{s}", .{path}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        const real = sys.realpath(whole, &real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        if (real.len < 2 or real[0] != '/') return .{ .failed = .{ .recipe = .recipe_io_failed } };
+        return walkCanonicalDir(real, data_info);
+    }
+
+    var parent_buf: sys.PathBuf = undefined;
+    const parent = sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirname(path) orelse "/"}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const real_parent = sys.realpath(parent, &real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const parent_fd = switch (walkCanonicalDir(real_parent, data_info)) {
+        .ok => |fd| fd,
+        .failed => |f| return .{ .failed = f },
+    };
+    defer sys.close(parent_fd);
+
+    var leaf_buf: sys.PathBuf = undefined;
+    const leaf_z = sys.pathZ(&leaf_buf, "{s}", .{base}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const dest_fd = sys.openDirAt(parent_fd, leaf_z) catch |err| switch (err) {
         error.NotFound => blk: {
-            sys.mkdirExclusiveAt(cur_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-            const made = sys.openDirAt(cur_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
-            sys.flushDirFd(cur_fd) catch {
+            sys.mkdirExclusiveAt(parent_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            const made = sys.openDirAt(parent_fd, leaf_z) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+            sys.flushDirFd(parent_fd) catch {
                 sys.close(made);
                 return .{ .failed = .{ .recipe = .recipe_io_failed } };
             };
@@ -1447,7 +1471,7 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     }
-    const dest_fd = switch (pinStampDir(registry.data_dir, dir)) {
+    const dest_fd = switch (pinStampDir(world.cwd, registry.data_dir, dir)) {
         .ok => |fd| fd,
         .failed => |f| return f,
     };
@@ -2290,4 +2314,84 @@ test "HIGH-2: recipe stamp refuses data dir targets and pre-existing machine.jso
     try std.testing.expectEqualStrings("original-token", t_after);
     try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{has_t})));
     try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/machine.json", .{has_t})));
+}
+
+test "pinStampDir accepts /tmp prefix, ../sibling, ., and extra slashes while refusing ancestor and leaf symlinks to data" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    var real_data_buf: [sys.path_max]u8 = undefined;
+    const data_real = try sys.realpath(l.dir, &real_data_buf);
+    var data_z_buf: sys.PathBuf = undefined;
+    const data_z = try sys.pathZ(&data_z_buf, "{s}", .{data_real});
+
+    const registry: Registry = .{ .s = &sys.real, .data_dir = data_z };
+    var diag: toml.Diagnostic = .{};
+    const reg = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    const key: store.CacheKey = .{ .arch = native_arch, .content_hash = reg.content_hash };
+    var cache_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&cache_root_buf, "{s}/recipes/cache", .{data_z}));
+    var cache_buf: sys.PathBuf = undefined;
+    const cache = try store.cachePath(&cache_buf, data_z, &key, "");
+    try sys.mkdirPrivate(cache);
+    const disk_bytes = "cached recipe disk";
+    try sys.writeFileAtomic(cache, store.disk_file, disk_bytes);
+    const meta = try store.Meta.init(key, reg.pin, "base-1", disk_bytes.len);
+    try store.writeMeta(&sys.real, cache, &meta);
+
+    var eng_buf: sys.PathBuf = undefined;
+    const eng_dir = try sys.pathZ(&eng_buf, "{s}/engine", .{data_z});
+    try sys.mkdirPrivate(eng_dir);
+
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var raw_out_buf: sys.PathBuf = undefined;
+    // Deliberately keep `/tmp/...` unresolved (symlink on macOS).
+    const raw_out = try sys.pathZ(&raw_out_buf, "/tmp/ravine-stamp-ux-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(raw_out);
+    defer sys.removeTreeQuiet(gpa, raw_out, 6);
+
+    var world = l.world();
+    var p_buf: sys.PathBuf = undefined;
+
+    // 1. `/tmp/<out>/via-tmp` succeeds even when `/tmp` is a symlink on macOS.
+    var via_tmp_buf: sys.PathBuf = undefined;
+    const via_tmp = try sys.pathZ(&via_tmp_buf, "{s}/via-tmp", .{raw_out});
+    try std.testing.expectEqual(@as(?Failure, null), try stamp(&world, &registry, "demo", via_tmp, 1));
+    _ = try sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{via_tmp}));
+
+    // 2. Extra slash `{raw_out}//dup-slash` succeeds.
+    var dup_buf: sys.PathBuf = undefined;
+    const dup_slash = try sys.pathZ(&dup_buf, "{s}//dup-slash", .{raw_out});
+    try std.testing.expectEqual(@as(?Failure, null), try stamp(&world, &registry, "demo", dup_slash, 1));
+    _ = try sys.stat(try sys.pathZ(&p_buf, "{s}/dup-slash/disk.raw", .{raw_out}));
+
+    // 3. Relative `../sibling` and `.` honor `world.cwd`.
+    var sub_buf: sys.PathBuf = undefined;
+    const sub = try sys.pathZ(&sub_buf, "{s}/sub", .{raw_out});
+    try sys.mkdirExclusive(sub);
+    world.cwd = sub;
+    try std.testing.expectEqual(@as(?Failure, null), try stamp(&world, &registry, "demo", "../sibling", 1));
+    _ = try sys.stat(try sys.pathZ(&p_buf, "{s}/sibling/disk.raw", .{raw_out}));
+
+    var dot_buf: sys.PathBuf = undefined;
+    const dot_dir = try sys.pathZ(&dot_buf, "{s}/dot-dir", .{raw_out});
+    try sys.mkdirExclusive(dot_dir);
+    world.cwd = dot_dir;
+    try std.testing.expectEqual(@as(?Failure, null), try stamp(&world, &registry, "demo", ".", 1));
+    _ = try sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{dot_dir}));
+
+    // 4. Symlinks into `<ravine-data>` via `/tmp` (both ancestor and leaf) and `.` inside `<data>/engine` are refused.
+    world.cwd = null;
+    var link_buf: sys.PathBuf = undefined;
+    const link_to_data = try sys.pathZ(&link_buf, "{s}/link-to-data", .{raw_out});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(data_z.ptr, link_to_data.ptr));
+    var link_eng_buf: sys.PathBuf = undefined;
+    const link_eng = try sys.pathZ(&link_eng_buf, "{s}/engine", .{link_to_data});
+    try std.testing.expect((try stamp(&world, &registry, "demo", link_eng, 1)) != null);
+    try std.testing.expect((try stamp(&world, &registry, "demo", link_to_data, 1)) != null);
+    world.cwd = eng_dir;
+    try std.testing.expect((try stamp(&world, &registry, "demo", ".", 1)) != null);
+    try std.testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/disk.raw", .{eng_dir})));
 }
