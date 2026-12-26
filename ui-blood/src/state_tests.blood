@@ -571,10 +571,10 @@ test "the fake lists the lines a filter asks for, and the lines of a receipt wit
         assert (try read<RecordRows>(.RecordRows(RowsQuery { computer: 7, from: 1, to: 0, count: 50 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_RECEIPT })
         assert (try read<RecordRows>(.RecordRows(RowsQuery { computer: 4, count: 50 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_COMPUTER })
 
-        // Wave 0A SinceCheckpoint and GrainGaps queries decode cleanly.
+        // Wave 0A SinceCheckpoint and GrainGaps queries decode cleanly (`file_gaps` is lifetime, `file_gap_count` is post-checkpoint).
         let since = read<SinceCheckpoint>(.SinceCheckpoint(OfComputerHost { computer: 7 }), mut scratch)?
         assert since.checkpoint == .Some(3) && since.file_changes.len() == 1 && since.file_gaps.len() == 1
-        assert since.file_gap_count == 1 && since.unreadable_count == 0 && !since.is_cut && since.other_counts == [8]
+        assert since.file_gap_count == 0 && since.unreadable_count == 0 && !since.is_cut && since.other_counts == [8]
         assert (try read<SinceCheckpoint>(.SinceCheckpoint(OfComputerHost { computer: 0 }), mut scratch)).err() == .Some(Error { code: UNKNOWN_COMPUTER })
         let gaps = read<GrainGaps>(.GrainGaps(OfComputerHost { computer: 7 }), mut scratch)?
         assert gaps.gap_times == [5_000_000_000]

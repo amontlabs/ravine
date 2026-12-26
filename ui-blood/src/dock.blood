@@ -177,7 +177,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: DockData) -> Vec<ravine
         .State(msg) => [msg.clone()]
         .Text { .. } | .Tick(_) | .Pick(_) | .Granting(_) => []
         .CopyPort { guest_port, computer, host_port } => {
-            if data.remote_host is .Some(_) { return [] }
+            if data.remote_host is .Some(_) || guest_port == 0 { return [] }
             [.Copy("http://$guest_port.c$computer.localhost:$host_port")]
         }
         .Ask { pin, ask } => {
@@ -258,6 +258,9 @@ priv fn parse_port(s: str) -> Option<u16> {
     let port = (try std.num.parse_u64(s.trim())).ok() ?? 0
     if port >= 1024 && port <= 65535 { .Some(port.to_u16()) } else { .None }
 }
+
+/// Matches `engine/src/appcore/presenter_actions.zig:62` (`@as(u64, x.first) << 16 | x.last`).
+priv fn port_grant_key(first: u16, last: u16) -> u64 { (first.to_u64() << 16) | last.to_u64() }
 
 /// The port or inclusive range (`5170-5180` / `5170–5180`) typed, when each end is in 1024..=65535.
 priv fn typed_port_input(d: Drafts) -> Option<PortInput> {
@@ -357,10 +360,15 @@ priv fn Ask.to_do(ask: Ask, data: DockData) -> Option<ravine.presenter.Do> {
             .RevokeService(ravine.presenter.ServiceRef { computer, port })
         }
         .OpenTyped => {
-            if data.actions.under_way.any({ a => a.key.what == .NewPort && a.key.computer == computer }) { return .None }
             return match typed_port_input(d)? {
-                .Single(guest_port) => .Some(.Call(.Ports(.Open(ravine.presenter.PortOpen { computer, guest_port, kind: .Forward }))))
-                .Range { first, last } => .Some(.Call(.Ports(.Grant(ravine.presenter.PortRange { computer, first, last }))))
+                .Single(guest_port) => {
+                    if data.actions.under_way.any({ a => a.key.what == .NewPort && a.key.computer == computer }) { return .None }
+                    .Some(.Call(.Ports(.Open(ravine.presenter.PortOpen { computer, guest_port, kind: .Forward }))))
+                }
+                .Range { first, last } => {
+                    if data.actions.is_under_way(.PortGrant, computer, port_grant_key(first, last)) { return .None }
+                    .Some(.Call(.Ports(.Grant(ravine.presenter.PortRange { computer, first, last }))))
+                }
             }
         }
         .OpenListener(guest_port) => {
@@ -370,7 +378,7 @@ priv fn Ask.to_do(ask: Ask, data: DockData) -> Option<ravine.presenter.Do> {
         .RevokePortGrant(index) => {
             if index >= data.port_grants.len() { return .None }
             let grant = data.port_grants[index]
-            if grant.computer != computer || data.actions.is_under_way(.PortGrant, computer, grant.first.to_u64()) { return .None }
+            if grant.computer != computer || data.actions.is_under_way(.PortGrant, computer, port_grant_key(grant.first, grant.last)) { return .None }
             return .Some(.Call(.Ports(.Revoke(grant))))
         }
         .ClosePort(port) => {
@@ -400,7 +408,7 @@ priv fn Ask.to_do(ask: Ask, data: DockData) -> Option<ravine.presenter.Do> {
         .Extension { index, on } => {
             if index >= data.extensions.len() { return .None }
             let extension = data.extensions[index]
-            if data.actions.is_named_under_way(.ExtensionOn, computer, extension.id) || data.actions.is_named_under_way(.Extension, computer, extension.id) { return .None }
+            if data.actions.is_named_under_way(.ExtensionOn, computer, extension.id) || data.actions.is_named_under_way(.Extension, 0, extension.id) { return .None }
             let install = ravine.presenter.ExtensionInstall { computer, id: extension.id.clone(), shown_digest: extension.digest.clone() }
             let off = ravine.presenter.ExtensionOn { computer, id: extension.id.clone() }
             return .Some(.Call(.Extensions(if on { .Enable(move install) } else { .Disable(move off) })))
@@ -508,7 +516,7 @@ priv fn port_tooltip<Msg>(mut v: ui.View<Msg>, ports: ui.Id, data: DockData, c: 
         if port.computer != c.id || port.state != .Open || data.actions.touches(.Port, port.id) { continue }
         let row = ports.child("port").index(port.id)
         if data.remote_host is .None && port.kind == .Forward && v.hover_within(row.child("preview")) { return "Preview in window" }
-        if data.remote_host is .None && v.hover_within(row.child("copy")) { return "Copy local address" }
+        if data.remote_host is .None && port.kind == .Forward && v.hover_within(row.child("copy")) { return "Copy local address" }
         if v.hover_within(row.child("close")) { return "Close forwarded port" }
     }
     ""
@@ -650,7 +658,7 @@ priv fn draw_port_grants<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.pre
         let g = data.port_grants[i]
         if g.computer != c.id { continue }
         listed += 1
-        let is_busy = data.actions.is_under_way(.PortGrant, c.id, g.first.to_u64())
+        let is_busy = data.actions.is_under_way(.PortGrant, c.id, port_grant_key(g.first, g.last))
         let range_text = if g.first == g.last { "${g.first}" } else { "${g.first}–${g.last}" }
         v.row_at("grant", i, line()) { mut v =>
             v.text("range", range_text, inks.mono)
@@ -676,10 +684,15 @@ priv fn draw_listeners<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.prese
     listed
 }
 
-priv fn draw_port_form<Msg>(mut v: ui.View<Msg>, data: DockData, pin: ravine.state.Pin, is_opening: bool, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_port_form<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presenter.ComputerRow, pin: ravine.state.Pin, is_opening: bool, look: ravine.parts.Look, send: |move Event| -> Msg) {
     ravine.parts.field(mut v, "port", ravine.copy.PORTS_RANGE_PLACEHOLDER, data.drafts.port, look) { move text => send(.Text { field: .Port, text }) }
+    let typed = typed_port_input(data.drafts)
+    let is_busy = match typed {
+        .Some(.Range { first, last }) => data.actions.is_under_way(.PortGrant, c.id, port_grant_key(first, last))
+        .Some(.Single(_)) | .None => is_opening
+    }
     v.row("open", ui.Box { justify: .End }) { mut v =>
-        ravine.parts.optical_button(mut v, "key", ravine.copy.PORTS_OPEN, .Primary, ask_state(is_opening, typed_port_input(data.drafts) is .Some(_)), send(.Ask { pin, ask: .OpenTyped }), look)
+        ravine.parts.optical_button(mut v, "key", ravine.copy.PORTS_OPEN, .Primary, ask_state(is_busy, typed is .Some(_)), send(.Ask { pin, ask: .OpenTyped }), look)
     }
 }
 
@@ -725,8 +738,8 @@ priv fn draw_ports<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                     v.text_box("kind", kind, .Fill, .Hug, inks.quiet)
                     if port.kind == .Forward {
                         ravine.parts.optical_button(mut v, "preview", "Preview", .Raised, .Ready, send(.Ask { pin, ask: .Preview(port.guest_port) }), look)
+                        ravine.parts.optical_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready, send(.CopyPort { guest_port: port.guest_port, computer: port.computer, host_port: port.host_port }), look)
                     }
-                    ravine.parts.optical_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready, send(.CopyPort { guest_port: port.guest_port, computer: port.computer, host_port: port.host_port }), look)
                 }
                 ravine.parts.optical_button(mut v, "close", "Close", .Raised, .Ready, send(.Ask { pin, ask: .ClosePort(port.id) }), look)
             }
@@ -736,7 +749,7 @@ priv fn draw_ports<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
         listed += draw_listeners(mut v, data, c, pin, is_opening, inks, look, send)
         if is_opening { ravine.parts.ghost_row(mut v, "opening", ravine.copy.PROGRESS_OPEN_PORT, INNER, look) }
         if listed == 0 && !is_opening { v.text("none", ravine.copy.PORTS_NONE, inks.quiet) }
-        if s.dock_form == .Some(.ForwardPort) { draw_port_form(mut v, data, pin, is_opening, look, send) }
+        if s.dock_form == .Some(.ForwardPort) { draw_port_form(mut v, data, c, pin, is_opening, look, send) }
     }
 }
 
@@ -843,7 +856,7 @@ priv fn draw_named_hosts<Msg>(mut v: ui.View<Msg>, key: str, hosts: [str], but: 
             if has(but, hosts[i]) { continue }
             if shown == HOSTS_NAMED { left += 1; continue }
             shown += 1
-            v.row_ix(i, ui.Box {}) { mut v => v.text_box("host", hosts[i], .Fill, .Hug, inks.mono) }
+            v.row_ix(i, ui.Box {}) { mut v => ravine.parts.cut_text(mut v, "host", hosts[i], INNER - 8.0, inks.mono) }
         }
         if left > 0 { v.text("more", "and $left more", inks.quiet) }
     }
@@ -887,7 +900,7 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.pres
         if data.extensions.is_empty() { v.text("none", ravine.copy.EXTENSIONS_EMPTY, inks.quiet) }
         for i in 0..data.extensions.len() {
             let extension = data.extensions[i]
-            let is_busy = data.actions.is_named_under_way(.ExtensionOn, c.id, extension.id) || data.actions.is_named_under_way(.Extension, c.id, extension.id)
+            let is_busy = data.actions.is_named_under_way(.ExtensionOn, c.id, extension.id) || data.actions.is_named_under_way(.Extension, 0, extension.id)
             let progress = if extension.is_enabled { ravine.copy.PROGRESS_DISABLE } else { ravine.copy.PROGRESS_ENABLE }
             let flip = Event.Ask { pin, ask: .Extension { index: i, on: !extension.is_enabled } }
             // An extension that is on decides part of the boundary from outside Ravine: its knob is Clay.
@@ -954,16 +967,28 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
             v.row("root", ui.Box { pad: ui.Insets.xy(PAD, 8.0) }) { mut v => v.text_box("words", data.stored, .Fill, .Hug, quiet) }
         }
         v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+            let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
+            let quiet_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
             let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face)
+            let delete_w = ravine.parts.button_width(mut v, "Delete", look)
+            let cancel_w = ravine.parts.button_width(mut v, "Cancel", look)
+            let missing_badge_w = badge_width(mut v, ravine.copy.EXTENSIONS_MISSING, look)
+            let busy_w = std.f32.ceil(v.measure_text(ravine.copy.PROGRESS_DELETE_SECRET, quiet_font))
             if data.secrets.is_empty() { v.text("none", ravine.copy.HOSTS_EMPTY, quiet) }
             for secret in data.secrets {
                 // A secret is of its host, not of a computer.
                 let is_leaving = data.actions.touches(.Secret, secret.id)
+                let is_asking = delete_is_asked(s, data.host, secret.id)
+                let raw_name_w = std.f32.ceil(v.measure_text(secret.name, name_font))
+                let right_w = if is_asking { cancel_w + 6.0 + delete_w } else if is_leaving { busy_w } else { delete_w }
+                let missing_w = if secret.value_missing { missing_badge_w + 6.0 } else { 0.0 }
+                let name_w = std.num.min<f32>(raw_name_w, ui.nonneg_f32(INNER - right_w - missing_w - 12.0))
+                let hosts_w = ui.nonneg_f32(INNER - name_w - missing_w - right_w - 12.0)
                 v.row_at("secret", secret.id, ui.Box { h: .Fixed(HEAD), gap: 6.0, align: .Center }) { mut v =>
-                    v.text("name", secret.name, name)
+                    ravine.parts.cut_text(mut v, "name", secret.name, name_w, name)
                     if secret.value_missing { ravine.parts.optical_badge(mut v, "missing", ravine.copy.EXTENSIONS_MISSING, .Damaged, look) }
-                    v.text_box("hosts", if secret.allowed_hosts.is_empty() { "" } else { secret.allowed_hosts[0] }, .Fill, .Hug, quiet)
-                    if delete_is_asked(s, data.host, secret.id) {
+                    ravine.parts.cut_text(mut v, "hosts", if secret.allowed_hosts.is_empty() { "" } else { secret.allowed_hosts[0] }, hosts_w, quiet)
+                    if is_asking {
                         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Confirm(.None))), look)
                         ravine.parts.optical_button(mut v, "delete", "Delete", .Danger, .Ready, send(.State(.Confirmed)), look)
                     } else if is_leaving {

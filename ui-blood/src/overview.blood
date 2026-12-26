@@ -379,7 +379,10 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             screen.menu_y = y
             return [.Popover(.Some(.Aperture { host, computer }))]
         }
-        .ShowLine { host, computer, seq } => return [.Open(.Workspace { host, computer }), .Lens(.Record), .Select(.Some(ravine.state.LineSelection.at(seq)))]
+        .ShowLine { host, computer, seq } => return [
+            .Open(.Workspace { host, computer }), .Span(.Live), .Lens(.Record)
+            .Filter(ravine.presenter.Filter {}), .Select(.Some(ravine.state.LineSelection.at(seq)))
+        ]
         .Scroll { dy, most } => if std.f32.is_finite(dy) {
             screen.history_top = std.num.clamp<f32>(screen.history_top + dy, 0.0, std.num.max<f32>(most, 0.0))
         }
@@ -488,8 +491,9 @@ priv fn alerts_of(data: OverviewData, host: ravine.presenter.FleetHost, computer
     let held: u64 = 0
     if data.state_of(host.index) is .Some(state) {
         for line in state.projection.ask_lines { if line.computer == computer.id && line.status == .Held { held += 1 } }
+    } else {
+        held = computer.waiting_asks
     }
-    held = std.num.max(held, computer.waiting_asks)
     let integrity = computer.integrity()
     Alerts {
         state: if host.phase != .Live { .Some(.Quiet) } else if computer.pause_cause is .Some(_) { .Some(.Waiting) }

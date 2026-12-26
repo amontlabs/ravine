@@ -60,6 +60,7 @@ pub struct App {
     pub recipes: Vec<ravine.panels.Recipe> = []
     pub recipe_busy: bool = false
     pub recipes_error: str = ""
+    pub earlier_recipes_notice: str = ""
     pub image: Option<ravine.panels.Progress> = .None
     pub catalog: Vec<ravine.panels.Entry> = []
     pub detail: Option<ravine.panels.Detail> = .None
@@ -255,6 +256,7 @@ pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
         fleet: app.fleet, host: app.host(), computer: app.computer(), actions: app.actions(), jump: app.jump
         recipes: app.recipes, recipe_busy: app.recipe_busy, recipes_error: app.recipes_error
+        earlier_recipes_notice: app.earlier_recipes_notice
         image: app.image, ssh: app.links.ssh, cli: app.links.cli, adding: app.links.adding, add_says: app.links.says
         uninstalling: app.links.uninstalling, catalog: app.catalog
         detail: if app.detail is .Some(detail) { .Some(detail) } else { .None }, drafts: app.panel
@@ -678,9 +680,9 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
             }
             let span: Option<ravine.parts.Span> = if app.engine() is .Some(engine) { diff_span(app.s, engine.projection, app.shown, computer) } else { .None }
             app.shown.diff_gaps = match app.s.span {
-                .Receipt { from, to } => ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, from, to, GAP_LINES, mut app.scratch).rows, other_counts, app.clock.utc_offset_s)
+                .Receipt { from, to } => ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, from, to, GAP_LINES, mut app.scratch).rows, computer, other_counts, app.clock.utc_offset_s)
                 .Live => if span is .Some(of) {
-                    ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, of.from, of.to, GAP_LINES, mut app.scratch).rows, other_counts, app.clock.utc_offset_s)
+                    ravine.workspace.diff_gaps_of(read_kinds_in(host, computer, of.from, of.to, GAP_LINES, mut app.scratch).rows, computer, other_counts, app.clock.utc_offset_s)
                 } else { [] }
             }
             app.shown.diff = if span is .Some(of) {
@@ -785,7 +787,7 @@ priv fn settle(mut app: App) needs { Outside } {
     if app.scroll_to_line is .Some(target) {
         if app.s.place == .Overview || app.s.lens != .Record || app.s.rows[0].selected != .Some(target) {
             app.scroll_to_line = .None
-        } else if app.shown.window.answer.is_read {
+        } else if app.shown.window.answer.is_read && app.shown.window.count > 0 {
             let row = app.shown.window.row_of(target)
             let dy = (row.to_f32() - app.s.rows[0].top.to_f32()) * ravine.theme.LAYOUT_ROW_HEIGHT - app.s.rows[0].within
             tell(mut app, .Scrolled { dy, count: app.shown.window.count, height: 0.0 })

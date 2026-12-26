@@ -1383,4 +1383,19 @@ test "grain bench snap and step never cross abandoned restore branches" {
     let bw = open(branch)
     play(mut bw, mut branch, [.Focus { id: action }, .Key { key: .Right }])
     assert branch.receipt.preview == .Some(ravine.parts.Span { from: 1, to: 4 })
+
+    // Pass 2A LOW #5: is_ancestor(x, x) returns false even on cyclic checkpoint graphs.
+    assert !ravine.parts.is_ancestor(cycle, 2, 2)
+    assert !ravine.parts.is_ancestor(restored, 1, 1)
+
+    // Pass 2A LOW #5: Vertical drag across Overview lanes clears sweep without opening another lane.
+    let ov_page = Page.new(.Dark, false)
+    ov_page.sweep = .Some(ravine.parts.LaneSpan { lane: 0, from: 1, to: 1 })
+    let ow = open(ov_page)
+    let ov_rect = rect(ow, ui.key("page").child("overview"))
+    let x = ov_rect.x + 0.1 * WIDTH
+    let y0 = ov_rect.y + 12.0
+    let y1 = ov_rect.y + 72.0
+    play(mut ow, mut ov_page, [.Move { x, y: y0 }, .Down { x, y: y0 }, .Move { x, y: y1 }, .Up { x, y: y1 }])
+    assert ov_page.picked is .None && ov_page.opened_receipt is .None && ov_page.sweep is .None
 }

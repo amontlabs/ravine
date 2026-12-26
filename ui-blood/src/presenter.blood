@@ -1514,8 +1514,8 @@ pub struct ReceiptSegment {
     pub forked_at: Option<u64> = .None
 }
 
-/// What `Query.SinceCheckpoint` answers: recorded file changes and disk gaps since the last checkpoint,
-/// oldest first, plus `other_counts` (non-disk count IDs whose gaps hide no files).
+/// What `Query.SinceCheckpoint` answers: recorded file changes since the last checkpoint, oldest first,
+/// lifetime `file_gaps`, post-checkpoint `file_gap_count`, plus `other_counts` (non-disk count IDs whose gaps hide no files).
 @derive(std.Json)
 pub struct SinceCheckpoint {
     pub checkpoint: Option<u64> = .None

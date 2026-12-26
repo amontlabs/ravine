@@ -228,7 +228,10 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
             if picked_file(options) is .Some(path) {
                 app.panel.copy_source = path.clone()
-                if app.panel.copy_dest.is_empty() { app.panel.copy_dest = std.path.file_name(path) ?? "" }
+                if !app.panel.copy_dest_edited || app.panel.copy_dest.is_empty() {
+                    app.panel.copy_dest = std.path.file_name(path) ?? ""
+                    app.panel.copy_dest_edited = false
+                }
             }
         }
         .ClearCopyIn => {}
@@ -240,10 +243,16 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             if name.is_empty() { return }
             let recipe = app.recipes[i].name.clone()
             let mode = match app.panel.mode { .Limited => "limited", .Open => "open", .Closed => "closed" }
+            let found = false
             let server = ""
             for h in app.fleet.hosts {
-                if h.index == app.panel.server { if h.name is .Some(n) { server = n.clone() } }
+                if h.index == app.panel.server && h.is_followed {
+                    found = true
+                    if h.name is .Some(n) { server = n.clone() }
+                    break
+                }
             }
+            if !found { return }
             let ravine_path = helpers_ravine_path(app.programs)
             if ravine.presenter.MacShellApi.run_recipe(ravine_path, app.data, recipe, server, name, mode) {
                 app.recipe_busy = true
@@ -255,7 +264,10 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
             if picked_file(options) is .Some(path) {
                 app.panel.source = path.clone()
-                if app.panel.dest.is_empty() { app.panel.dest = std.path.file_name(path) ?? "" }
+                if !app.panel.dest_edited || app.panel.dest.is_empty() {
+                    app.panel.dest = std.path.file_name(path) ?? ""
+                    app.panel.dest_edited = false
+                }
             }
         }
         .ImportExtension => {
@@ -411,6 +423,26 @@ priv fn recipe_says(r: RecipeWire) -> str {
     std.text.join(parts, " · ")
 }
 
+priv fn packages_text(pkgs: [RecipePkg]) -> str {
+    if pkgs.is_empty() { return "None" }
+    let parts: Vec<str> = [if p.version.is_empty() { p.name.clone() } else { "${p.name} ${p.version}" } for p in pkgs]
+    std.text.join(parts, ", ")
+}
+
+priv fn list_or_none(items: [str]) -> str {
+    if items.is_empty() { return "None" }
+    std.text.join(std.slice.to_vec(items), ", ")
+}
+
+priv fn earlier_ravine_notice(names: [str]) -> str {
+    if names.is_empty() { return "" }
+    if names.len() == 1 {
+        return "${names[0]} was registered by an earlier Ravine. Its text is kept: run ravine recipe list in Terminal to see how to register it again."
+    }
+    let head = std.text.join(std.slice.to_vec(names[0..names.len() - 1]), ", ")
+    "$head and ${names[names.len() - 1]} were registered by an earlier Ravine. Their text is kept: run ravine recipe list in Terminal to see how to register them again."
+}
+
 priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs { Outside } {
     match move what {
         .SshLink => if answered<SshState>(code, result) is .Some(found) {
@@ -427,15 +459,23 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
             if list.error is .Some(_) {
                 app.recipes_error = "Recipes could not be read."
             } else {
+                let selected_name: Option<str> = if app.panel.recipe is .Some(i) && i < app.recipes.len() {
+                    .Some(app.recipes[i].name.clone())
+                } else { .None }
                 app.recipes_error = ""
+                app.earlier_recipes_notice = earlier_ravine_notice(list.earlier_ravine)
                 app.recipes = [
                     ravine.panels.Recipe {
                         name: r.name.clone(), system: r.system.clone(), says: recipe_says(r)
-                        allowed_hosts: r.allowed_hosts.clone(), required_secrets: r.required_secrets.clone()
+                        packages_text: packages_text(r.packages)
+                        hosts_text: list_or_none(r.allowed_hosts)
+                        secrets_text: list_or_none(r.required_secrets)
                     }
                     for r in list.recipes
                 ]
-                if app.panel.recipe is .Some(i) && i >= app.recipes.len() { app.panel.recipe = .None }
+                app.panel.recipe = if selected_name is .Some(name) {
+                    app.recipes.find_index { r => r.name == name }
+                } else { .None }
             }
         } else {
             app.recipes_error = "Recipes could not be read."

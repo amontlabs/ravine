@@ -17,6 +17,20 @@ priv fn aux(host: u32, move ask: ravine.presenter.Ask) -> ravine.presenter.Query
 
 // The engines
 
+/// Keeps each computer's `ask_revision` at least as fresh as what `Fleet` reported, only within the same engine history.
+priv fn sync_ask_revisions(mut projection: ravine.presenter.Projection, fleet: ravine.presenter.Fleet, host: u32) {
+    for fh in fleet.hosts {
+        if fh.index != host { continue }
+        let .Some(fh_history) = fh.history else { continue }
+        if fh_history != projection.history { continue }
+        for fc in fh.computers {
+            for pc in mut projection.computers {
+                if pc.id == fc.id && fc.ask_revision > pc.ask_revision { pc.ask_revision = fc.ask_revision }
+            }
+        }
+    }
+}
+
 /// Reads again what `dirty` says moved on of each host followed, and all of one that was not read yet. A host whose
 /// engine shows no state keeps what was read of it.
 priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi } {
@@ -35,18 +49,11 @@ priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.pr
             if dirty & ravine.presenter.TOPIC_HISTORY != 0 {
                 if move got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) is .Some(next) { engines[i].history = move next }
             }
-            // Keep each computer's `ask_revision` at least as fresh as what `Fleet` reported.
-            for fh in fleet.hosts {
-                if fh.index != host { continue }
-                for fc in fh.computers {
-                    for pc in mut engines[i].projection.computers {
-                        if pc.id == fc.id && fc.ask_revision > pc.ask_revision { pc.ask_revision = fc.ask_revision }
-                    }
-                }
-            }
+            sync_ask_revisions(mut engines[i].projection, fleet, host)
             continue
         }
         let .Some(projection) = got<ravine.presenter.Projection>(.Projection(of), mut scratch) else { continue }
+        sync_ask_revisions(mut projection, fleet, host)
         let .Some(actions) = got<ravine.presenter.Actions>(.Actions(of), mut scratch) else { continue }
         let history = got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) ?? ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
         engines.push(ravine.presenter.Engine { host, projection, actions, history })
@@ -569,11 +576,17 @@ pub fn valid_ssh_alias(s: str) -> bool {
 }
 
 priv fn valid_conf_path(path: str) -> bool {
-    if path.is_empty() { return false }
+    if path.is_empty() || path.byte(0) != '/' { return false }
+    let seg_start: u64 = 1
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b < 0x20 || b == '"' || b == '`' || b == '$' || b == '\\' { return false }
+        if b < 0x20 || b == 0x7f || b == '"' || b == '`' || b == '$' || b == '\\' || b == '!' { return false }
+        if b == '/' && i > 0 {
+            if i - seg_start == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' { return false }
+            seg_start = i + 1
+        }
     }
+    if path.len() - seg_start == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' { return false }
     true
 }
 
@@ -582,13 +595,19 @@ priv fn valid_conf_path(path: str) -> bool {
 pub fn safe_ssh_command(host: ravine.presenter.FleetHost, ssh: ravine.presenter.SshInfo, ssh_link: ravine.panels.Link, conf_path: str, data_dir: str) -> str {
     let alias = ssh.ssh_alias.trim()
     if !valid_ssh_alias(alias) { return "" }
-    let fallback_conf = if !conf_path.is_empty() { conf_path.clone() } else { "$data_dir/ssh/ravine.conf" }
+    let fallback_conf = if !conf_path.is_empty() { conf_path.clone() } else if !data_dir.is_empty() { "$data_dir/ssh/ravine.conf" } else { "" }
     if host.name is .Some(server_name) {
         if !valid_ssh_alias(server_name) || server_name == "local" { return "" }
         let qualified = "$alias.$server_name"
         if ssh_link == .On { return "ssh $qualified" }
         if !valid_conf_path(fallback_conf) { return "" }
         return "ssh -F \"$fallback_conf\" $qualified"
+    }
+    if !ssh.config_installed && ssh.ssh_command.contains("/ssh/aside.conf\"") {
+        if data_dir.is_empty() { return "" }
+        let aside_conf = "$data_dir/ssh/aside.conf"
+        if !valid_conf_path(aside_conf) { return "" }
+        return "ssh -F \"$aside_conf\" $alias"
     }
     if ssh_link == .On && ssh.config_installed { return "ssh $alias" }
     if !valid_conf_path(fallback_conf) { return "" }

@@ -40,6 +40,8 @@ pub enum Event {
     Power { host: u32, computer: u64, pin: ravine.state.Pin, to: Power, origin: ravine.state.Origin }
     /// Open Overview in the main window from the menu bar deck.
     DeckOverview
+    /// Bring the main window forward and close the menu bar deck.
+    DeckOpen
     /// Open New computer in the main window from the menu bar deck.
     DeckNewComputer
 }
@@ -70,6 +72,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             [ravine.state.confirm_msg(s, move action, origin)]
         }
         .DeckOverview => [.Deck(false), .Mac(.Reopen), .Open(.Overview)]
+        .DeckOpen => [.Deck(false), .Mac(.Reopen)]
         .DeckNewComputer => {
             let msgs: Vec<ravine.state.Msg> = [.Deck(false), .Mac(.Reopen)]
             if s.overlay != .Some(.NewComputer) { msgs.push(.Toggle(.NewComputer)) }
@@ -908,7 +911,7 @@ priv fn deck_asks_top(data: ChromeData) -> f32 {
 }
 
 priv fn host_is_live(fleet: ravine.presenter.Fleet, host: u32) -> bool {
-    fleet.hosts.any { h => h.index == host && h.phase == .Live }
+    fleet.hosts.any { h => h.index == host && h.is_followed && h.phase == .Live }
 }
 
 /// The window under the menu bar's item: connection status, what waits for an answer on live hosts, then every
@@ -1001,7 +1004,7 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
         v.row("foot", ui.Box { h: .Fixed(DECK_FOOT), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, DECK_WIDTH, 1.0), look)
             ravine.parts.flat_button(mut v, "overview", "Overview", .Off, send(.DeckOverview), look)
-            ravine.parts.flat_button(mut v, "open", "Open Ravine", .Off, send(.State(.Mac(.Reopen))), look)
+            ravine.parts.flat_button(mut v, "open", "Open Ravine", .Off, send(.DeckOpen), look)
             v.spacer("room", .Fill, .Fixed(0.0))
             ravine.parts.flat_button(mut v, "quit", "Quit Ravine", .Off, send(.State(.Quit)), look)
         }

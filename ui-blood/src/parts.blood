@@ -824,6 +824,7 @@ pub struct Checkpoint { pub number: u64, pub at: f32, pub is_inherited: bool = f
 
 /// Whether `from` is a strict ancestor of `to` along `.parent` links (with cycle guard).
 pub fn is_ancestor(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
+    if from == to { return false }
     let cur = to
     for _ in 0..checkpoints.len() {
         let .Some(ix) = checkpoint_index(checkpoints, cur) else { return false }
@@ -832,6 +833,25 @@ pub fn is_ancestor(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
         cur = p
     }
     false
+}
+
+/// Whether `from` is proven NOT to be a causal ancestor of `to` from `checkpoints` alone.
+/// Returns `false` for `from == 0`, when `from` is a strict ancestor of `to`, or when walking `.parent`
+/// from `to` reaches an unloaded parent ID not in `checkpoints` and `from` itself is not loaded locally
+/// (deferring cross-fork validation to the engine's `ReceiptStatus.NotOnTheWay`).
+pub fn is_proven_off_path(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
+    if from == 0 { return false }
+    if from == to { return true }
+    let cur = to
+    for _ in 0..checkpoints.len() + 1 {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else {
+            return cur != to && checkpoint_index(checkpoints, from) is .Some(_)
+        }
+        let .Some(p) = checkpoints[ix].parent else { return true }
+        if p == from { return false }
+        cur = p
+    }
+    true
 }
 
 /// The checkpoints a receipt runs between, `#from → #to`. One that ends at the first checkpoint runs from the
@@ -873,18 +893,19 @@ priv fn checkpoint_x(checkpoints: [Checkpoint], number: u64, width: f32) -> Opti
     .Some(bench_x(checkpoints[checkpoint_index(checkpoints, number)?].at, width))
 }
 
-/// Where the calipers of `span` stand, or nothing when the bench does not show both its checkpoints.
+/// Where the calipers of `span` stand, or nothing when `to` is not on the bench or `span.from` is proven off-path.
+/// When `span.from` is an unloaded ancestor (e.g. a dropped parent computer), the left caliper pins to the start of the bench.
 priv fn Span.jaws(span: Span, checkpoints: [Checkpoint], width: f32) -> Option<(f32, f32)> {
-    let from = if span.from == 0 { bench_x(0.0, width) } else { checkpoint_x(checkpoints, span.from, width)? }
-    .Some((from, checkpoint_x(checkpoints, span.to, width)?))
-}
-
-/// The receipt from the beginning of the record to the first of `checkpoints`, when it can end there. No other
-/// goes from the beginning: the engine reads one without a first checkpoint as one from the checkpoint before its
-/// last.
-priv fn Span.first(checkpoints: [Checkpoint]) -> Option<Span> {
-    if checkpoints.is_empty() || checkpoints[0].is_inherited { return .None }
-    .Some(Span { from: 0, to: checkpoints[0].number })
+    if is_proven_off_path(checkpoints, span.from, span.to) { return .None }
+    let to = checkpoint_x(checkpoints, span.to, width)?
+    let from = if span.from == 0 {
+        bench_x(0.0, width)
+    } else if checkpoint_x(checkpoints, span.from, width) is .Some(x) {
+        x
+    } else {
+        bench_x(0.0, width)
+    }
+    .Some((from, to))
 }
 
 /// The latest non-inherited checkpoint's causal receipt, for an initial arrow-key press on the bench.
@@ -952,7 +973,7 @@ priv fn Span.drag(held: Option<Span>, x0: f32, x: f32, checkpoints: [Checkpoint]
             if to_b <= CALIPER_REACH { return Span.snap(a, x, checkpoints, width) }
             if x0 > a && x0 < b {
                 // Both stop when one of them reaches the first or the last checkpoint, or stands at the beginning.
-                let first = if span.from == 0 { a } else { bench_x(checkpoints[0].at, width) }
+                let first = if span.from == 0 || checkpoint_index(checkpoints, span.from) is .None { a } else { bench_x(checkpoints[0].at, width) }
                 let last = bench_x(checkpoints[checkpoints.len() - 1].at, width)
                 let by = std.num.clamp<f32>(x - x0, first - a, last - b)
                 return Span.snap(a + by, b + by, checkpoints, width)
@@ -1385,6 +1406,8 @@ pub fn overview_ridge<Msg>(
                         if dragged is .Some(span) { .Some(send(.OpenReceipt(span))) }
                         else if sweep is .Some(_) { .Some(send(.Sweep(.None))) }
                         else { .None }
+                    } else if ev.dy.abs() > DRAG_SLOP {
+                        if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
                     } else {
                         let (lx, ly) = (ev.x - ev.rect.x, ev.y - ev.rect.y)
                         if !ui.Rect.new(0.0, 0.0, width, height).contains(lx, ly) {

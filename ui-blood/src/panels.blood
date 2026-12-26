@@ -13,14 +13,17 @@ pub enum Jump { Place(ravine.state.Place), Panel(ravine.state.Overlay) }
 /// One thing Jump to offers.
 pub struct JumpItem { pub title: str, pub detail: str, pub go: Jump }
 
-/// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs.
+/// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs
+/// (pre-formatted on decode so warm frames allocate nothing, `recipe-names-its-needs`).
 pub struct Recipe {
     pub name: str
     pub system: str = ""
     /// Pre-formatted single-line summary (e.g., "ubuntu-26.04 · 2 packages · 1 host"), built on decode.
     pub says: str = ""
-    pub allowed_hosts: Vec<str> = []
-    pub required_secrets: Vec<str> = []
+    /// Pre-formatted detail strings shown when selected ("None" when empty).
+    pub packages_text: str = "None"
+    pub hosts_text: str = "None"
+    pub secrets_text: str = "None"
 }
 
 /// How far something that takes a while is.
@@ -61,6 +64,7 @@ pub struct Drafts {
     pub recipe: Option<u64> = .None
     pub copy_source: str = ""
     pub copy_dest: str = ""
+    pub copy_dest_edited: bool = false
     pub copy_ignored: bool = false
     pub copy_env: bool = false
     pub copy_https: bool = false
@@ -75,6 +79,7 @@ pub struct Drafts {
     /// that Git ignores and no env file until ticked, each time Import opens.
     pub source: str = ""
     pub dest: str = ""
+    pub dest_edited: bool = false
     pub include_ignored: bool = false
     pub include_env: bool = false
     pub https_remotes: bool = false
@@ -97,6 +102,7 @@ pub struct PanelsData {
     pub recipes: [Recipe]
     pub recipe_busy: bool
     pub recipes_error: view str
+    pub earlier_recipes_notice: view str
     /// The Linux image an engine fetches before it sets its first computer up.
     pub image: Option<Progress>
     pub ssh: Link
@@ -179,8 +185,8 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
             let .Some(call) = ask.call(data) else { return [] }
             let .Some(action) = pin.action(s, host, .Call(move call)) else { return [] }
             match ask {
-                .Setup => [.Act(action), .Toggle(.NewComputer)]
                 // The panel closes only when it is the one open: a message never opens it again.
+                .Setup => if s.overlay == .Some(.NewComputer) { [.Act(action), .Toggle(.NewComputer)] } else { [.Act(action)] }
                 .ImportFiles => if s.overlay == .Some(.Import) { [.Act(action), .Toggle(.Import)] } else { [.Act(action)] }
                 .Install(_) | .Enable(_) | .Disable(_) | .Remove(_) => [.Act(action)]
             }
@@ -246,6 +252,7 @@ priv fn Ask.call(ask: Ask, data: PanelsData) -> Option<ravine.presenter.Call> {
 priv fn clear_copy_in(mut d: Drafts) {
     d.copy_source = ""
     d.copy_dest = ""
+    d.copy_dest_edited = false
     d.copy_ignored = false
     d.copy_env = false
     d.copy_https = false
@@ -263,11 +270,11 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
     match move e {
         .Text { field, text } => match field {
             .Name => d.name = text
-            .CopyDest => d.copy_dest = text
+            .CopyDest => { d.copy_dest = text; d.copy_dest_edited = !d.copy_dest.is_empty() }
             .Target => d.target = text
             .Label => d.label = text
             .Folder => d.folder = text
-            .Dest => d.dest = text
+            .Dest => { d.dest = text; d.dest_edited = !d.dest.is_empty() }
         }
         .Tick(.CopyIgnored) => d.copy_ignored = !d.copy_ignored
         .Tick(.CopyEnv) => d.copy_env = !d.copy_env
@@ -279,8 +286,10 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
         // What is typed in Jump to lists other things: Return opens the first of them.
         .State(.Search(_)) | .Go(_) => d.cursor = 0
         .Server(host) => {
-            d.server = host
-            if host != 0 { clear_copy_in(mut d) }
+            if d.server != host {
+                d.server = host
+                clear_copy_in(mut d)
+            }
         }
         .Mode(mode) => d.mode = mode
         .Recipe(at) => {
@@ -295,7 +304,7 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
             d.name = ""
             clear_copy_in(mut d)
         }
-        .Ask { ask: .ImportFiles, .. } => if sent { d = Drafts { source: "", dest: "", ..move d } }
+        .Ask { ask: .ImportFiles, .. } => if sent { d = Drafts { source: "", dest: "", dest_edited: false, ..move d } }
         .Ask { ask: .Remove(_), .. } => if sent { d.inspected = .None }
         .Ask { .. } | .State(_) | .Local(_) => {}
     }
@@ -462,6 +471,13 @@ priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pan
     }
 }
 
+priv fn draw_recipe_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: view str, quiet: ui.StyleId, mono: ui.StyleId) {
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("title", label, .Fixed(104.0), .Hug, quiet)
+        v.text_box("value", value, .Fill, .Hug, if value == "None" { quiet } else { mono })
+    }
+}
+
 priv const NEW_MODES: [(ravine.presenter.NetworkMode, str); 3] = [(.Limited, "Limited"), (.Open, "Open"), (.Closed, "Closed")]
 
 priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -508,6 +524,23 @@ priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsDa
                 ravine.parts.optical_choice(mut v, "pick", data.recipes[i].name, picked_recipe == .Some(i), key_state(!data.recipe_busy), send(.Recipe(.Some(i))), look)
                 v.text_box("says", data.recipes[i].says, .Fill, .Hug, quiet)
             }
+        }
+        if picked_recipe is .Some(i) {
+            let r = data.recipes[i]
+            let box_style = v.style(ui.Style {
+                pad: ui.Insets.all(10.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e1)
+                border_w: 1.0, border: .Some(p.line)
+            })
+            let sys: view str = if r.system.is_empty() { "None" } else { r.system }
+            v.col("recipe_details", ui.Box { gap: 4.0, style: box_style }) { mut v =>
+                draw_recipe_row(mut v, "system", "System", sys, quiet, mono)
+                draw_recipe_row(mut v, "packages", "Packages", r.packages_text, quiet, mono)
+                draw_recipe_row(mut v, "hosts", "Allowed hosts", r.hosts_text, quiet, mono)
+                draw_recipe_row(mut v, "secrets", "Secrets needed", r.secrets_text, quiet, mono)
+            }
+        }
+        if !data.earlier_recipes_notice.is_empty() {
+            v.text_box("earlier_recipes", data.earlier_recipes_notice, .Fill, .Hug, quiet)
         }
         if !data.recipes_error.is_empty() {
             v.text_box("recipes_error", data.recipes_error, .Fill, .Hug, quiet)

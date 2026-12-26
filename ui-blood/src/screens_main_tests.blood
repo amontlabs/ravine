@@ -2142,7 +2142,7 @@ test "diff lens scopes carmine strictly at bad_seq on Since #N rows and inline g
     assert !ravine.workspace.may_hide_files(other_count_gap.raw, [8])
     assert ravine.workspace.may_hide_files(post_gap.raw, [8])
 
-    let filtered = ravine.workspace.diff_gaps_of([disk_gap.clone(), boundary_gap.clone(), other_count_gap.clone(), post_gap.clone()], [8], 0)
+    let filtered = ravine.workspace.diff_gaps_of([disk_gap.clone(), boundary_gap.clone(), other_count_gap.clone(), post_gap.clone()], 1, [8], 0)
     assert filtered.len() == 2 && filtered[0].seq == .Some(40) && filtered[1].seq == .Some(55)
 
     // Live "Since #12" with pre-damage (seq 40), break (seq 50), and post-damage (seq 55) lines.
@@ -2349,4 +2349,163 @@ test "chamber hover caption uses italic face for Report particles in Overview an
     work.workspace.reading = .Some(1199)
     let ww = open(work)
     assert leaning(ww).contains("Report · All 214 tests pass")
+}
+
+test "Pass 2A HIGH #1: fork_notice_of skips same-computer segments on restore or eviction" {
+    let same_rows = ravine.presenter.RecordRows {
+        receipt_status: .Some(.Cut)
+        segments: [
+            ravine.presenter.ReceiptSegment { computer: 1, name: "atlas", after: 0, through: 4, is_cut: true, forked_at: .None },
+            ravine.presenter.ReceiptSegment { computer: 1, name: "atlas", after: 6, through: 12, is_cut: false, forked_at: .None },
+        ]
+        ..record_rows(20)
+    }
+    let same_win = ravine.workspace.Window.of(0, 20, same_rows, 0)
+    assert same_win.fork_notice == "" && !same_win.fork_is_cut
+
+    let mixed_rows = ravine.presenter.RecordRows {
+        receipt_status: .Some(.Cut)
+        segments: [
+            ravine.presenter.ReceiptSegment { computer: 7, name: "atlas-base", after: 1, through: 5, is_cut: false, forked_at: .None },
+            ravine.presenter.ReceiptSegment { computer: 1, name: "atlas", after: 5, through: 8, is_cut: true, forked_at: .Some(5) },
+            ravine.presenter.ReceiptSegment { computer: 1, name: "atlas", after: 9, through: 12, is_cut: false, forked_at: .None },
+        ]
+        ..record_rows(20)
+    }
+    let mixed_win = ravine.workspace.Window.of(0, 20, mixed_rows, 0)
+    assert mixed_win.fork_notice == "Crosses fork from atlas-base" && !mixed_win.fork_is_cut
+}
+
+test "Pass 2A HIGH #2: Since.of does not leak lifetime file_gaps into Since #N" {
+    let old_gap = line(10, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":2,\"source\":{\"outside\":\"disk_tap\"}")
+    let new_file = line(40, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/new.zig\"")
+    let hist_since = ravine.presenter.SinceCheckpoint {
+        checkpoint: .Some(12), file_changes: [new_file.clone()], file_gaps: [old_gap.clone()]
+        file_gap_count: 0, unreadable_count: 0, is_cut: false, other_counts: []
+    }
+    let app = App.at(.Dark, .Diff)
+    app.since = ravine.workspace.Since.of(hist_since, 0)
+    app.diff_gaps = []
+    let w = open(app)
+    assert app.since is .Some(since) && !since.may_lack_lines && since.count_words == "1 file"
+    assert !draws(w, "2 lines missing")
+
+    // With post-checkpoint file_gap_count > 0 and diff_gaps present, Since #12 communicates gaps via header GAP badge
+    // + "≥ 1 file" without duplicating the diff_gaps row.
+    let live_gap_since = ravine.presenter.SinceCheckpoint {
+        checkpoint: .Some(12), file_changes: [new_file], file_gaps: [old_gap.clone()]
+        file_gap_count: 1, unreadable_count: 0, is_cut: false, other_counts: []
+    }
+    app.since = ravine.workspace.Since.of(live_gap_since, 0)
+    app.diff_gaps = ravine.workspace.diff_gaps_of([old_gap], 1, [], 0)
+    show(mut w, app)
+    assert app.since is .Some(s2) && s2.may_lack_lines && s2.count_words == "≥ 1 file"
+    assert draws(w, "≥ 1 file")
+    let gap_rows: u64 = 0
+    for ix in 0..w.slab.v.decl.len() {
+        if w.slab.v.decl.kind[ix] is .Button && spoken(w, ix) == "2 lines missing" { gap_rows += 1 }
+    }
+    assert gap_rows == 1
+}
+
+test "Pass 2A MEDIUM #3: cross-fork diff_gaps does not apply child other_counts to ancestor gaps" {
+    let parent_gap = ravine.presenter.RecordLine {
+        computer: .Some(7), seq: 5
+        row: .Some(ravine.presenter.RecordRow { seq: 5, time_ns: T0 + 5 * MINUTE, shown: .Gap, query: .Gap })
+        raw: "{\"v\":1,\"seq\":5,\"is\":\"gap\",\"kind\":\"gap\",\"missing\":3,\"count\":{\"id\":8,\"n\":1}}"
+    }
+    let child_gap = ravine.presenter.RecordLine {
+        computer: .Some(8), seq: 6
+        row: .Some(ravine.presenter.RecordRow { seq: 6, time_ns: T0 + 6 * MINUTE, shown: .Gap, query: .Gap })
+        raw: "{\"v\":1,\"seq\":6,\"is\":\"gap\",\"kind\":\"gap\",\"missing\":4,\"count\":{\"id\":8,\"n\":1}}"
+    }
+    let kept = ravine.workspace.diff_gaps_of([parent_gap.clone(), child_gap], 8, [8], 0)
+    assert kept.len() == 1 && kept[0].computer == .Some(7) && kept[0].seq == .Some(5)
+    // On computer 7 itself, computer 7's own other_counts ([8]) DOES exclude computer 7's non-disk count 8.
+    assert ravine.workspace.diff_gaps_of([parent_gap], 7, [8], 0).is_empty()
+}
+
+test "Pass 2A MEDIUM #4: dropped parent allows 2-hop cross-fork receipt calipers and rejects local sibling and NotOnTheWay" {
+    let dropped_fork = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch {
+            computer: 8, name: "child", from_ns: T0 + 20 * MINUTE, to_ns: T0 + 60 * MINUTE
+            checkpoints: [
+                taken_of(3, 30, .Some(2)),
+                taken_of(4, 50, .Some(2)),
+            ]
+            parent_checkpoint: .Some(2)
+        }
+    ], .None)
+    assert dropped_fork.is_on_way(1, 4) && dropped_fork.is_on_way(2, 4) && !dropped_fork.is_on_way(3, 4) && !dropped_fork.is_on_way(4, 4)
+    let fork_app = App.at(.Dark, .Record)
+    fork_app.bench = dropped_fork
+    fork_app.told(.Span(.Receipt { from: 1, to: 4 }))
+    let fw = open(fork_app)
+    let clay_wash = fork_app.look.palette.clay_wash_on_e2
+    assert [p for p in fw.slab.v.decl.paints if p.mark.fill == clay_wash].len() >= 1
+
+    // When engine answers NotOnTheWay, receipt_of rejects the span and hides calipers.
+    let rejected = ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false
+        total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+        receipt_status: .Some(.NotOnTheWay), segments: []
+    }
+    fork_app.window = ravine.workspace.Window.of(0, 0, rejected, 0)
+    fork_app.window.set_receipt_notice(fork_app.state.span, fork_app.bench)
+    show(mut fw, fork_app)
+    assert [p for p in fw.slab.v.decl.paints if p.mark.fill == clay_wash].is_empty()
+}
+
+test "Pass 2A LOW #5: alerts_of prefers Projection over stale waiting_asks, inspector shows Nothing picked when gone, index-only PickDiff/PickHost toggles off" {
+    // 1. Overview alerts_of does not show stale "held" badge when Projection cleared ask_lines, and falls back when Projection is absent.
+    let ov = App.new(.Dark)
+    ov.fleet.hosts[0].computers[0].waiting_asks = 2
+    ov.hosts[0].projection.ask_lines.clear()
+    let ow = open(ov)
+    assert !draws(ow, "2 held")
+    ov.hosts.clear()
+    ov.entries.clear()
+    show(mut ow, ov)
+    assert draws(ow, "2 held")
+
+    // 2. Inspector emits "Nothing picked" when selected Diff file or Network host disappears on live refresh.
+    let diff_app = App.at(.Dark, .Diff)
+    assert diff_app.state.shows_inspector()
+    let dw = open(diff_app)
+    press(mut dw, mut diff_app, "src/app/server/legacy.py")
+    assert draws(dw, "removed")
+    diff_app.diff.value = .Some(ravine.presenter.Diff { rows: [] })
+    show(mut dw, diff_app)
+    assert draws(dw, "Nothing picked")
+
+    let net_app = App.at(.Dark, .Network)
+    assert net_app.state.shows_inspector()
+    let nw = open(net_app)
+    press(mut nw, mut net_app, "pypi.org")
+    assert says(nw, "Boundary")
+    net_app.totals = []
+    show(mut nw, net_app)
+    assert draws(nw, "Nothing picked") && !says(nw, "Boundary")
+
+    // 3. Index-only selections (selected_diff/selected_host == None) toggle off cleanly on a single click.
+    let idx_diff = App.at(.Dark, .Diff)
+    idx_diff.told(.Select(.Some(ravine.state.LineSelection.at(0))))
+    assert idx_diff.workspace.selected_diff is .None && idx_diff.state.rows[1].selected == .Some(ravine.state.LineSelection.at(0))
+    let idw = open(idx_diff)
+    press(mut idw, mut idx_diff, "src/app/server/routes.py")
+    assert idx_diff.state.rows[1].selected is .None && idx_diff.workspace.selected_diff is .None
+
+    let idx_net = App.at(.Dark, .Network)
+    idx_net.told(.Select(.Some(ravine.state.LineSelection.at(0))))
+    assert idx_net.workspace.selected_host is .None && idx_net.state.rows[2].selected == .Some(ravine.state.LineSelection.at(0))
+    let inw = open(idx_net)
+    press(mut inw, mut idx_net, "pypi.org")
+    assert idx_net.state.rows[2].selected is .None && idx_net.workspace.selected_host is .None
+}
+
+test "Pass 2B MEDIUM #8: Overview ShowLine resets Span to Live and clears Filter" {
+    let ov = App.new(.Dark)
+    let show_msgs = ov.overview.apply(ov.state, ov.fleet, ov.hosts, .ShowLine { host: 0, computer: 1, seq: 1199 })
+    assert show_msgs.any { m => m is .Span(.Live) }
+    assert show_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter {} }
 }

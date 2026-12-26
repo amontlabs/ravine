@@ -131,13 +131,16 @@ pub struct Window {
 
 priv fn fork_notice_of(segments: [ravine.presenter.ReceiptSegment]) -> (str, bool) {
     if segments.len() <= 1 { return ("", false) }
+    let own = segments[segments.len() - 1].computer
     let names: Vec<str> = []
     let any_cut = false
     for i in 0..segments.len() - 1 {
         let seg = segments[i]
+        if seg.computer == own { continue }
         if !names.contains(seg.name) { names.push(seg.name.clone()) }
         if seg.is_cut { any_cut = true }
     }
+    if names.is_empty() { return ("", false) }
     let from_names = std.text.join(names, ", ")
     let text = if any_cut {
         "Crosses fork from $from_names · ancestor record incomplete"
@@ -412,24 +415,31 @@ pub fn DiffGap.of_line(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> 
     }
 }
 
-/// Filters `lines` to gap lines that may hide disk changes (excluding non-disk sources and `other_counts`),
-/// pre-formatting each line for zero-alloc rendering.
-pub fn diff_gaps_of(lines: [ravine.presenter.RecordLine], other_counts: [u64], utc_offset_s: i64) -> Vec<DiffGap> {
+/// Filters `lines` to gap lines that may hide disk changes (excluding non-disk sources and `computer`'s own
+/// `other_counts`), pre-formatting each line for zero-alloc rendering. Ancestor gap lines (`line.computer == .Some(id)`
+/// where `id != computer`) never apply `computer`'s count IDs (each computer numbers counts independently from 1),
+/// conservatively keeping ancestor gaps so real parent disk gaps are never hidden.
+pub fn diff_gaps_of(lines: [ravine.presenter.RecordLine], computer: u64, other_counts: [u64], utc_offset_s: i64) -> Vec<DiffGap> {
+    let none: [u64; 0] = []
     let out: Vec<DiffGap> = []
     for line in lines {
         if line.kind() != .Some(.Gap) { continue }
-        if !may_hide_files(line.raw, other_counts) { continue }
+        let hides = if line.computer is .None || line.computer == .Some(computer) {
+            may_hide_files(line.raw, other_counts)
+        } else {
+            may_hide_files(line.raw, none)
+        }
+        if !hides { continue }
         out.push(DiffGap.of_line(line, utc_offset_s))
     }
     out
 }
 
-/// One row of the Live "Since #N" section (a recorded file change or inline disk gap), pre-formatted on read.
+/// One row of the Live "Since #N" section (a recorded file change), pre-formatted on read.
 @derive(Eq, Show)
 pub struct SinceRow {
     pub computer: Option<u64> = .None
     pub seq: u64
-    pub is_gap: bool = false
     pub path: str
     pub summary: str
     pub time: str = ""
@@ -447,7 +457,6 @@ pub struct Since {
     pub count_words: str
     pub empty_words: str
     pub may_lack_lines: bool = false
-    pub gaps: Vec<SinceRow> = []
     pub files: Vec<SinceRow> = []
 }
 
@@ -470,20 +479,7 @@ pub fn Since.of(since: ravine.presenter.SinceCheckpoint, utc_offset_s: i64) -> O
         let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
         let filter_path = if path.is_empty() { words.summary.clone() } else { path }
         files.push(SinceRow {
-            computer: line.computer, seq: line.seq, is_gap: false, path: filter_path, summary: words.summary, time
-            spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
-        })
-    }
-    let gaps: Vec<SinceRow> = []
-    let g = since.file_gaps.len()
-    while g > 0 {
-        g -= 1
-        let line = since.file_gaps[g]
-        if !may_hide_files(line.raw, since.other_counts) { continue }
-        let words = Words.of(line, utc_offset_s)
-        let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
-        gaps.push(SinceRow {
-            computer: line.computer, seq: line.seq, is_gap: true, path: "", summary: words.summary, time
+            computer: line.computer, seq: line.seq, path: filter_path, summary: words.summary, time
             spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
         })
     }
@@ -498,7 +494,7 @@ pub fn Since.of(since: ravine.presenter.SinceCheckpoint, utc_offset_s: i64) -> O
     } else {
         "No file change recorded since #$cp_word."
     }
-    .Some(Since { checkpoint: cp, heading, count_words, empty_words, may_lack_lines: may_lack, gaps, files })
+    .Some(Since { checkpoint: cp, heading, count_words, empty_words, may_lack_lines: may_lack, files })
 }
 
 /// The part of the past that one computer adds: up to now for the one shown, up to the fork for one it came from.
@@ -608,9 +604,10 @@ pub fn Bench.before(bench: Bench, number: u64) -> Option<u64> {
     .None
 }
 
-/// Whether `from` is a causal ancestor of `to` along checkpoint parent links.
+/// Whether `from` is not proven off the causal path to `to` along loaded checkpoint parent links
+/// (deferring unloaded cross-fork ancestors to the engine's `ReceiptStatus.NotOnTheWay`).
 pub fn Bench.is_on_way(bench: Bench, from: u64, to: u64) -> bool {
-    ravine.parts.is_ancestor(bench.checkpoints, from, to)
+    !ravine.parts.is_proven_off_path(bench.checkpoints, from, to)
 }
 
 /// A panel an extension adds over Traffic, as one title and one figure.

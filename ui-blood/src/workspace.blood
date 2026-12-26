@@ -223,7 +223,11 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
             let .Some(diff) = reads.diff else { return [] }
             if index >= diff.rows.len() { return [] }
             let path = diff.rows[index].path
-            if screen.selected_diff == .Some(path.clone()) {
+            let is_already = match screen.selected_diff {
+                .Some(sel) => sel == path
+                .None => s.rows[1].selected == .Some(ravine.state.LineSelection.at(index))
+            }
+            if is_already {
                 screen.selected_diff = .None
                 .Some(.Select(.None))
             } else {
@@ -234,7 +238,11 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
         .PickHost(index) => {
             if index >= reads.hosts.len() { return [] }
             let host = reads.hosts[index].host
-            if screen.selected_host == .Some(host.clone()) {
+            let is_already = match screen.selected_host {
+                .Some(sel) => sel == host
+                .None => s.rows[2].selected == .Some(ravine.state.LineSelection.at(index))
+            }
+            if is_already {
                 screen.selected_host = .None
                 .Some(.Select(.None))
             } else {
@@ -423,8 +431,9 @@ priv fn is_under_way(data: WorkspaceData, what: ravine.presenter.KeyWhat) -> boo
 /// Whether the engine would take an operation on the computer now: it takes one at a time.
 priv fn is_free(data: WorkspaceData) -> bool { data.host.phase == .Live && data.row.op is .None && !is_under_way(data, .Computer) }
 
-priv fn receipt_of(s: ravine.state.State, bench: Bench) -> Option<ravine.parts.Span> {
+priv fn receipt_of(s: ravine.state.State, bench: Bench, status: Option<ravine.presenter.ReceiptStatus>) -> Option<ravine.parts.Span> {
     let .Receipt { from, to } = s.span else { return .None }
+    if status == .Some(.NotOnTheWay) { return .None }
     let resolved = if from == 0 { bench.before(to) ?? 0 } else { from }
     if resolved != 0 && !bench.checkpoints.is_empty() && !bench.is_on_way(resolved, to) {
         return .None
@@ -433,9 +442,9 @@ priv fn receipt_of(s: ravine.state.State, bench: Bench) -> Option<ravine.parts.S
 }
 
 /// The receipt shown, by its ends. One with no checkpoint before it goes from the beginning.
-priv fn span_words(s: ravine.state.State, bench: Bench) -> str {
+priv fn span_words(s: ravine.state.State, bench: Bench, status: Option<ravine.presenter.ReceiptStatus>) -> str {
     let .Receipt { from, to } = s.span else { return "Live" }
-    if receipt_of(s, bench) is .Some(span) {
+    if receipt_of(s, bench, status) is .Some(span) {
         if span.from > 0 { "#${span.from} → #${span.to}" } else { "Up to #${span.to}" }
     } else if from > 0 {
         "#$from → #$to"
@@ -459,7 +468,7 @@ pub fn draw_spine<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
     v.row("spine", ui.Box { h: .Fill, align: .Center }) { mut v =>
         ravine.parts.plate_well(mut v, ui.Rect.new(0.0, 0.0, data.width, SPINE), 0.0, look)
         draw_left_cap(mut v, s, data, left, look, send)
-        let receipt = ravine.parts.Receipt { held: receipt_of(s, data.bench), preview: data.screen.preview }
+        let receipt = ravine.parts.Receipt { held: receipt_of(s, data.bench, data.window.answer.receipt_status), preview: data.screen.preview }
         ravine.parts.grain_bench(mut v, "bench", "Record over time", ui.nonneg_f32(data.width - left - now - cap), data.columns, data.bench.checkpoints, receipt, data.bench.damage, look) { caliper =>
             send(.Trim(caliper))
         }
@@ -503,7 +512,7 @@ priv fn draw_left_cap<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wor
             ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_SPINE_CAP, aperture, look)
             v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                 v.text("caption", if is_live { "LIVE" } else { "RECEIPT" }, caption)
-                ravine.parts.cut_text(mut v, "word", if !is_live { span_words(s, data.bench) }
+                ravine.parts.cut_text(mut v, "word", if !is_live { span_words(s, data.bench, data.window.answer.receipt_status) }
                     else if data.computer.state == .Running { "${ravine.parts.grouped(data.meta.lines.to_u64())} lines" }
                     // Why it paused stands in a notice of its own.
                     else if data.computer.state == .Paused { ravine.copy.STATE_WORDS_PAUSED }
@@ -807,7 +816,7 @@ priv fn lens_index(lens: ravine.presenter.Lens) -> u64 { match lens { .Record =>
 /// The span the lenses are held to. A press holds them to the last receipt, or lets go of the one shown.
 priv fn draw_span<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if s.span != .Live {
-        ravine.parts.flat_button(mut v, "span", span_words(s, data.bench), .On, send(.App(.Span(.Live))), look)
+        ravine.parts.flat_button(mut v, "span", span_words(s, data.bench, data.window.answer.receipt_status), .On, send(.App(.Span(.Live))), look)
     } else if last_receipt(data.row, data.bench) is .Some(last) {
         ravine.parts.flat_button(mut v, "span", "Live", .Off, send(.App(.Span(.Receipt { from: last.from, to: last.to }))), look)
     }
@@ -895,8 +904,8 @@ priv fn since_row_count(s: ravine.state.State, data: WorkspaceData) -> u64 {
     let .Some(since) = data.since else { return 0 }
     let matching: u64 = 0
     for f in since.files { if contains_ci(f.path, s.filter.search) { matching += 1 } }
-    let empty_row: u64 = if matching == 0 && since.gaps.is_empty() { 1 } else { 0 }
-    1 + since.gaps.len() + matching + empty_row
+    let empty_row: u64 = if matching == 0 { 1 } else { 0 }
+    1 + matching + empty_row
 }
 
 /// How many rows the lens has, and what stands in their place when it has none.
@@ -1091,10 +1100,6 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             }
         }
         i += 1
-        for k in 0..since.gaps.len() {
-            if i >= at.first && i < at.end { draw_since_row(mut v, data, since.gaps[k], 1_000_000 + k, i, width, inks, look, send) }
-            i += 1
-        }
         let matched: u64 = 0
         for k in 0..since.files.len() {
             if !contains_ci(since.files[k].path, search) { continue }
@@ -1102,7 +1107,7 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             i += 1
             matched += 1
         }
-        if matched == 0 && since.gaps.is_empty() {
+        if matched == 0 {
             if i >= at.first && i < at.end {
                 let words: view str = if has_search(search) && !since.files.is_empty() { "No files match" } else { since.empty_words }
                 v.row("since_empty", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 } }) { mut v =>
@@ -1148,13 +1153,11 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
 priv fn draw_since_row<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, row: SinceRow, key: u64, i: u64, width: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let whole: Holds = if data.bench.is_damaged(row.computer, row.seq) { .Damaged } else { .Whole }
     let is_break = data.bench.is_break(row.computer, row.seq)
-    let rail: ravine.parts.Rail = if row.is_gap { .Gap } else { .Fact }
     let said: view str = if is_break { row.spoken_failed } else if whole == .Damaged { row.spoken_damaged } else { row.spoken }
-    draw_row(mut v, key, row.summary, said, i, rail, whole, .Off, send(.Read(.Open { at: row.seq })), send(.App(.CopySelection)), look) { mut v =>
+    draw_row(mut v, key, row.summary, said, i, .Fact, whole, .Off, send(.Read(.Open { at: row.seq })), send(.App(.CopySelection)), look) { mut v =>
         let left = width - 116.0
-        if row.is_gap { left -= draw_tag(mut v, "tag", ravine.copy.EPISTEMIC_BADGES_GAP, .Waiting, look) }
         if is_break { left -= draw_tag(mut v, "failed", ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, .Damaged, look) }
-        ravine.parts.cut_text(mut v, "summary", row.summary, ui.nonneg_f32(left), if row.is_gap { inks.word } else { inks.mono })
+        ravine.parts.cut_text(mut v, "summary", row.summary, ui.nonneg_f32(left), inks.mono)
         v.text_box("time", row.time, .Fixed(64.0), .Fixed(LINE), inks.soft)
     }
 }
@@ -1289,6 +1292,7 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
         match s.lens {
             .Record => if data.inspected is .Some(inspected) { draw_inspected(mut v, data, inspected, inks, look, send) } else { v.text("reading", "Reading the line", inks.quiet) }
             .Diff => if data.diff.value is .Some(diff) {
+                let shown = false
                 for idx in 0..diff.rows.len() {
                     let change = diff.rows[idx]
                     let matches = match data.screen.selected_diff {
@@ -1296,35 +1300,50 @@ priv fn draw_inspector<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wo
                         .None => idx == picked.seq
                     }
                     if !matches { continue }
+                    shown = true
                     draw_field(mut v, 0, "path", change.path, inks)
                     draw_field(mut v, 1, "change", match change.kind { .Added => "added", .Changed => "changed", .Removed => "removed" }, inks)
                     draw_field(mut v, 2, "before", if change.size_before is .Some(n) { size_words(n) } else { "—" }, inks)
                     draw_field(mut v, 3, "after", if change.size_after is .Some(n) { size_words(n) } else { "—" }, inks)
                     break
                 }
+                if !shown { v.text("none", "Nothing picked", inks.quiet) }
+            } else {
+                v.text("none", "Nothing picked", inks.quiet)
             }
-            .Network => for idx in 0..data.hosts.len() {
-                let total = data.hosts[idx]
-                let matches = match data.screen.selected_host {
-                    .Some(sel) => sel == total.host
-                    .None => idx == picked.seq
+            .Network => {
+                let shown = false
+                for idx in 0..data.hosts.len() {
+                    let total = data.hosts[idx]
+                    let matches = match data.screen.selected_host {
+                        .Some(sel) => sel == total.host
+                        .None => idx == picked.seq
+                    }
+                    if !matches { continue }
+                    shown = true
+                    draw_field(mut v, 0, "host", total.host, inks)
+                    draw_field(mut v, 1, "reached", at_least(data, ravine.parts.grouped(total.reached)), inks)
+                    draw_field(mut v, 2, "refused", at_least(data, ravine.parts.grouped(total.refused)), inks)
+                    draw_field(mut v, 3, "↑ out", at_least(data, size_words(total.sent)), inks)
+                    draw_field(mut v, 4, "↓ in", at_least(data, size_words(total.received)), inks)
+                    ravine.parts.flat_button(mut v, "boundary", "Boundary", .On, send(.App(.ToggleBoundary)), look)
+                    break
                 }
-                if !matches { continue }
-                draw_field(mut v, 0, "host", total.host, inks)
-                draw_field(mut v, 1, "reached", at_least(data, ravine.parts.grouped(total.reached)), inks)
-                draw_field(mut v, 2, "refused", at_least(data, ravine.parts.grouped(total.refused)), inks)
-                draw_field(mut v, 3, "↑ out", at_least(data, size_words(total.sent)), inks)
-                draw_field(mut v, 4, "↓ in", at_least(data, size_words(total.received)), inks)
-                ravine.parts.flat_button(mut v, "boundary", "Boundary", .On, send(.App(.ToggleBoundary)), look)
-                break
+                if !shown { v.text("none", "Nothing picked", inks.quiet) }
             }
-            .Traffic => for exchange in data.exchanges {
-                if exchange.seq != picked.seq { continue }
-                draw_field(mut v, 0, "call", exchange.call, inks)
-                draw_field(mut v, 1, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, inks)
-                draw_field(mut v, 2, "status", if exchange.status.is_empty() { "—" } else { exchange.status }, inks)
-                draw_field(mut v, 3, "took", if exchange.metric.is_empty() { "—" } else { exchange.metric }, inks)
-                draw_links(mut v, data, exchange.call, .None, inks, look, send)
+            .Traffic => {
+                let shown = false
+                for exchange in data.exchanges {
+                    if exchange.seq != picked.seq { continue }
+                    shown = true
+                    draw_field(mut v, 0, "call", exchange.call, inks)
+                    draw_field(mut v, 1, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, inks)
+                    draw_field(mut v, 2, "status", if exchange.status.is_empty() { "—" } else { exchange.status }, inks)
+                    draw_field(mut v, 3, "took", if exchange.metric.is_empty() { "—" } else { exchange.metric }, inks)
+                    draw_links(mut v, data, exchange.call, .None, inks, look, send)
+                    break
+                }
+                if !shown { v.text("none", "Nothing picked", inks.quiet) }
             }
         }
     }

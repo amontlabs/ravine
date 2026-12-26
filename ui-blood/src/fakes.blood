@@ -134,6 +134,8 @@ priv struct FakePresenter {
     priv rebuilds: u64 = 0
     /// When set, `ExportReceipt` with `dest_path` returns this raw JSON result instead of valid `written`.
     priv export_file_override: Option<str> = .None
+    /// When set, `recipes_list` local job returns this raw JSON result instead of the default fixture.
+    priv recipes_override: Option<str> = .None
     /// The jobs asked for and not read yet.
     priv jobs: Vec<FakeJob> = []
     priv last_id: u64 = 0
@@ -307,7 +309,10 @@ priv fn fake_since(of: OfComputerHost, held: Held, rebuilds: u64) -> str fails {
     known(of.host, of.computer, rebuilds)?
     let file_changes: Vec<RecordLine> = []
     let file_gaps: Vec<RecordLine> = []
-    // `SinceCheckpoint` returns oldest-first lines.
+    let file_gap_count: u64 = 0
+    // `SinceCheckpoint` returns oldest-first lines; `file_gaps` covers the whole lifetime while
+    // `file_gap_count` counts only gaps strictly after checkpoint #3 (`cut_at(3)`).
+    let cp_cut = cut_at(3)
     let all = fake_lines(held)
     let i = all.len()
     while i > 0 {
@@ -321,11 +326,11 @@ priv fn fake_since(of: OfComputerHost, held: Held, rebuilds: u64) -> str fails {
             let line = record_line(item, .None)
             line.raw = "{\"v\":1,\"seq\":${item.seq},\"is\":\"gap\",\"kind\":\"gap\",\"missing\":12,\"source\":{\"outside\":\"disk_tap\"}}"
             file_gaps.push(move line)
+            if item.seq > cp_cut { file_gap_count += 1 }
         }
     }
-    let gap_count = file_gaps.len()
     versioned(std.json.encode(SinceCheckpoint {
-        checkpoint: .Some(3), file_changes, file_gaps, file_gap_count: gap_count, unreadable_count: 0, is_cut: false, other_counts: [8]
+        checkpoint: .Some(3), file_changes, file_gaps, file_gap_count, unreadable_count: 0, is_cut: false, other_counts: [8]
     }))
 }
 
@@ -459,6 +464,8 @@ pub service PresenterApi.FakeControl {
     fn clear_reads()
     /// Overrides the JSON result returned for a file `ExportReceipt` job.
     fn set_export_file_result(raw: Option<str>)
+    /// Overrides the JSON result returned for a `recipes_list` local job.
+    fn set_recipes_result(raw: Option<str>)
 }
 
 /// A presenter in memory, the same at each `provide`, which answers once opened and refuses what the
@@ -496,6 +503,7 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn reads() -> Vec<str> { state.with_mutex { s => s.reads.clone() } }
     fn clear_reads() { state.with_mutex { s => s.reads.clear() } }
     fn set_export_file_result(raw: Option<str>) { state.with_mutex { s => s.export_file_override = raw.clone() } }
+    fn set_recipes_result(raw: Option<str>) { state.with_mutex { s => s.recipes_override = raw.clone() } }
 
     fn open(config: str) fails { Error } {
         if (state.with_mutex { s => s.is_open }) { fail Error { code: ALREADY_INITIALIZED } }
@@ -543,7 +551,10 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             _ => .None
         }
         let answer = match asked.do {
-            .Local(local) => fake_local(local.op)
+            .Local(local) => if local.op == "recipes_list" {
+                let over = state.with_mutex { s => s.recipes_override.clone() }
+                over ?? fake_local(local.op)
+            } else { fake_local(local.op) }
             .ExportReceipt(export) => if export.dest_path is .Some(path) {
                 // An engine writes on the disk of its own machine, where a server's is not the person's.
                 if asked.host != 0 { fail Error { code: NOT_ALLOWED } }
