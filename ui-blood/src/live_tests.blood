@@ -1057,6 +1057,54 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         assert w.app.toasts.is_empty()
     }
 
+    // Subcase A3 (concurrent stale + fresh PreviewKey across rebuild):
+    // User requests Preview(3000) again on rebuilt history h1 while stale PreviewKey job1 (h0) is still
+    // UnderWay -> releasing both jobs MUST drain & wipe job1 silently, open exactly 1 preview on h1 using
+    // job2, leave zero leaked jobs, and produce zero error toasts!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        let ports = r#"[{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,"granted_by":"you"},{"id":9,"computer":7,"guest_port":0,"host_port":49152,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"}]"#
+        ravine.presenter.PresenterApi.FakeControl.set_preview_ports(.Some(ports), true)
+        ravine.presenter.PresenterApi.FakeControl.hold_preview_key(true)
+        ravine.presenter.MacShellApi.FakeControl.expect_preview_key(ravine.presenter.FAKE_PREVIEW_KEY)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleBoundary))
+
+        // 1. First Preview(3000) on initial history h0 -> job1 held UnderWay.
+        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .Woken)
+        let job1 = ravine.presenter.PresenterApi.FakeControl.acts().len()
+        assert ravine.presenter.PresenterApi.FakeControl.has_job(job1)
+
+        // 2. Rebuild to h1 while job1 is still UnderWay, re-enter computer 7 on h1, and click Preview(3000) -> job2 also UnderWay!
+        ravine.presenter.PresenterApi.FakeControl.rebuild_keeping_jobs()
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .Woken)
+        let job2 = ravine.presenter.PresenterApi.FakeControl.acts().len()
+        assert job2 > job1
+        assert ravine.presenter.PresenterApi.FakeControl.has_job(job1)
+        assert ravine.presenter.PresenterApi.FakeControl.has_job(job2)
+
+        // 3. Release both jobs -> job1 drained & wiped silently, job2 opens exactly 1 window on h1!
+        ravine.presenter.PresenterApi.FakeControl.release_preview_key()
+        send(mut r, mut w, .Woken)
+        let opens = ravine.presenter.MacShellApi.FakeControl.preview_opens()
+        assert opens.len() == 1
+        assert opens[0].id == 9 && opens[0].computer == 7 && opens[0].proxy_port == 49152
+        assert opens[0].store == "000000000000000000000000000000a2/7"
+        assert opens[0].key_len == 64 && opens[0].key_matched && opens[0].key_wiped
+        assert !ravine.presenter.PresenterApi.FakeControl.has_job(job1)
+        assert !ravine.presenter.PresenterApi.FakeControl.has_job(job2)
+        assert w.app.toasts.is_empty()
+    }
+
     // Subcase B: Proxy port ID changes (9 -> 10) while PreviewKey(9) is in flight -> dropped, key wiped, NOT opened on proxy 10.
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)

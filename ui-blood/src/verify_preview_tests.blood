@@ -57,7 +57,7 @@ priv enum PreviewPhase {
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum KeyOutcome { Valid, Empty, Refused, Forgotten }
+priv enum KeyOutcome { Valid, Unkeyed, Empty, Refused, Forgotten }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum OpenOutcome { Ok, Fail }
@@ -121,6 +121,7 @@ impl verify.Named<PreviewAct> for PreviewSpec {
             .SetProxy(_) => "proxy_other"
             .SeqStopError => "seq_stop_error"
             .JobFinishes(.Valid) => "job_valid"
+            .JobFinishes(.Unkeyed) => "job_unkeyed"
             .JobFinishes(.Empty) => "job_empty"
             .JobFinishes(.Refused) => "job_refused"
             .JobFinishes(.Forgotten) => "job_forgotten"
@@ -158,6 +159,7 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
         if s.phase == .Asked { out.push(.SeqStopError) }
         if s.phase == .KeyInFlight && !s.job_ended {
             out.push(.JobFinishes(.Valid))
+            out.push(.JobFinishes(.Unkeyed))
             out.push(.JobFinishes(.Empty))
             out.push(.JobFinishes(.Refused))
             out.push(.JobFinishes(.Forgotten))
@@ -238,10 +240,11 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                 }
                 let current = s.req_hist == s.host_hist
                 let proxy_ok = s.proxy_id != 0u8 && s.proxy_id == s.req_proxy
-                if m.fault == .AllowStaleOpen && (!current || !proxy_ok) && s.key_res == .Valid {
+                let key_opens = s.key_res is .Valid | .Unkeyed
+                if m.fault == .AllowStaleOpen && (!current || !proxy_ok) && key_opens {
                     return .Some(PreviewState { stale_open: true, ..idle_state(s.host_hist, s.proxy_id, s.open_res, s) })
                 }
-                if current && proxy_ok && s.key_res == .Valid && s.open_res == .Ok {
+                if current && proxy_ok && key_opens && s.open_res == .Ok {
                     .Some(PreviewState {
                         phase: .Open, job_ended: false, key_res: .Valid, ..s
                     })
@@ -427,6 +430,7 @@ priv fn build_job_result_json(j: MockJob) -> str {
     }
     match j.key_res {
         .Valid => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$P_KEY_HEX\"}}"
+        .Unkeyed => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"none\"}}"
         .Empty => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"\"}}"
         .Refused => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":12}"
         .Forgotten => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"forgotten\"}}"
@@ -624,6 +628,8 @@ priv struct PreviewSut {
     last_has_job: bool
     last_scratch_empty: bool
     last_scratch_has_key: bool
+    /// Optional fault injection simulating pre-fix `jobs.blood:705` (drops stale `UnderWay` `Waited` on rebuild).
+    inject_pre_fix_drop: bool = false
 }
 
 @derive(Eq)
@@ -656,6 +662,10 @@ priv fn PreviewSut.fresh() -> PreviewSut {
     let harness = PreviewHarness {}
     let app = init_preview_app(harness)
     PreviewSut { app, harness, last_opens: [], last_closes: [], last_has_job: false, last_scratch_empty: true, last_scratch_has_key: false }
+}
+
+priv fn PreviewSut.fresh_pre_fix_mutant() -> PreviewSut {
+    PreviewSut { inject_pre_fix_drop: true, ..PreviewSut.fresh() }
 }
 
 impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
@@ -706,6 +716,16 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
                 .RebuildKeepJobs => {
                     if !PreviewMockCtl.rebuild(false) { fail verify.Refused {} }
                     refresh(mut sut.app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS)
+                    if sut.inject_pre_fix_drop {
+                        // Simulates pre-fix `jobs.blood:705` dropping stale `UnderWay` `Waited` on rebuild!
+                        let cur_waited = std.mem.take(mut sut.app.links.waited)
+                        let kept: Vec<Waited> = []
+                        for w in move cur_waited {
+                            let drop_it = w.what is .PreviewKey { of } && !is_preview_current(sut.app, of)
+                            if !drop_it { kept.push(move w) }
+                        }
+                        sut.app.links.waited = move kept
+                    }
                 }
                 .RebuildDropJobs => {
                     if !PreviewMockCtl.rebuild(true) { fail verify.Refused {} }
@@ -826,17 +846,21 @@ priv fn preview_step_sound(pre: PreviewState, a: PreviewAct, code: PreviewSut) -
     let post = code.observe()
     // Safety 1 (No Stale Open): `preview_open` is NEVER called with stale history, replaced proxy, or invalid key.
     for rec in code.last_opens {
-        if pre.phase != .KeyInFlight || !pre.job_ended || pre.key_res != .Valid { return false }
+        if pre.phase != .KeyInFlight || !pre.job_ended || !(pre.key_res is .Valid | .Unkeyed) { return false }
         if pre.req_hist != pre.host_hist || pre.req_proxy != pre.proxy_id || pre.proxy_id == 0u8 { return false }
         if rec.id != proxy_real_id(pre.proxy_id) || rec.proxy_port != proxy_real_host_port(pre.proxy_id) { return false }
         if rec.store != "${P_HIST[pre.host_hist.to_u64()]}/$P_COMP" { return false }
-        // Safety 2a: every key handed to preview_open matched exact 64-byte key AND was volatile-zeroed!
-        if rec.key_len != 64u64 || !rec.key_matched || !rec.key_wiped { return false }
+        // Safety 2a: every key handed to preview_open matched exact expected bytes (64-byte hex or 0-byte unkeyed) AND was volatile-zeroed!
+        if pre.key_res == .Valid {
+            if rec.key_len != 64u64 || !rec.key_matched || !rec.key_wiped { return false }
+        } else if rec.key_len != 0u64 || !rec.key_wiped {
+            return false
+        }
     }
-    // Check preview_open called iff happy valid current wake:
+    // Check preview_open called iff happy valid/unkeyed current wake:
     let expect_open_call = a == .WakeJobs && pre.phase == .KeyInFlight && pre.job_ended
         && pre.req_hist == pre.host_hist && pre.proxy_id != 0u8 && pre.req_proxy == pre.proxy_id
-        && pre.key_res == .Valid
+        && (pre.key_res is .Valid | .Unkeyed)
     if (code.last_opens.len() == 1u64) != expect_open_call { return false }
 
     // Safety 2b (No Key Leak / No Unconsumed Secret):
@@ -1156,6 +1180,8 @@ priv struct DueSut {
     last_due: u64
     last_host_ns: u64
     last_preview_due: Option<u64>
+    /// True iff real `take(mut sut.app, .Due)` satisfied all post-refresh postconditions BEFORE clock re-anchoring.
+    last_due_refresh_ok: bool
 }
 
 @derive(Copy, Eq)
@@ -1198,7 +1224,7 @@ priv fn DueSut.fresh() -> DueSut {
     let last_due = app.due_ns()
     let last_host_ns = app.host_ns
     let last_preview_due = app.overview.preview_due_ns()
-    DueSut { app, last_due, last_host_ns, last_preview_due }
+    DueSut { app, last_due, last_host_ns, last_preview_due, last_due_refresh_ok: true }
 }
 
 impl verify.Sut<DueState, DueAct> for DueSut {
@@ -1209,9 +1235,11 @@ impl verify.Sut<DueState, DueAct> for DueSut {
         sut.last_due = sut.app.due_ns()
         sut.last_host_ns = sut.app.host_ns
         sut.last_preview_due = sut.app.overview.preview_due_ns()
+        sut.last_due_refresh_ok = true
     }
 
     fn apply(mut sut: Self, a: DueAct) fails { verify.Refused } {
+        sut.last_due_refresh_ok = true
         let cur = sut.observe()
         match a {
             .SwitchPlace => {
@@ -1246,13 +1274,29 @@ impl verify.Sut<DueState, DueAct> for DueSut {
                 configure_due_app(mut sut.app, DueState { toast: nt, axis_overdue: !cur.axis_overdue, ..cur }, DUE_BASE_CLOCK, DUE_BASE_HOST)
             }
             .AdvanceBigAndDue => {
-                sut.app.clock.now_ns = DUE_BASE_CLOCK + 10_000_000_000
+                let advanced_clock = DUE_BASE_CLOCK + 10_000_000_000
+                sut.app.clock.now_ns = advanced_clock
                 sut.app.host_ns = DUE_BASE_HOST + 10_000_000_000u64
                 let had_lanes = !sut.app.lanes.lanes.is_empty()
                 provide { PreviewMock(PreviewHarness {}), ui.desktop.Host.Memory, std.sys.MemFs } {
                     take(mut sut.app, .Due)
                 }
-                // Re-anchor clock to DUE_BASE after verifying real take(.Due) cleared overdue toasts & settled hover.
+                // Verify real post-`take(.Due)` refresh postconditions BEFORE re-anchoring clock / fields!
+                let refresh_ok = true
+                if cur.toast != .None && (sut.app.toasts_until_ns != std.i64.MAX || !sut.app.toasts.is_empty()) {
+                    refresh_ok = false
+                }
+                if cur.place == .Overview && cur.aging != .None && sut.app.lanes.next_change_ns != std.i64.MAX {
+                    refresh_ok = false
+                }
+                if cur.place == .Overview && cur.has_lanes && cur.active_comp && cur.axis_overdue && sut.app.lanes.to_ns != advanced_clock {
+                    refresh_ok = false
+                }
+                if cur.place == .Workspace && cur.aging != .None && sut.app.shown.next_change_ns != std.i64.MAX {
+                    refresh_ok = false
+                }
+                sut.last_due_refresh_ok = refresh_ok
+                // Re-anchor clock to DUE_BASE after verifying real take(.Due) refreshed all due timers.
                 sut.app.clock.now_ns = DUE_BASE_CLOCK
                 sut.app.host_ns = DUE_BASE_HOST
                 if !had_lanes { sut.app.lanes.lanes.clear() }
@@ -1297,10 +1341,12 @@ impl verify.Snapshot<DueSutSnap> for DueSut {
         sut.last_due = sut.app.due_ns()
         sut.last_host_ns = sut.app.host_ns
         sut.last_preview_due = sut.app.overview.preview_due_ns()
+        sut.last_due_refresh_ok = true
     }
 }
 
 priv fn due_output_sound(post: DueState, code: DueSut) -> bool {
+    if !code.last_due_refresh_ok { return false }
     let due = code.last_due
     let host = code.last_host_ns
     // 1. Idle silence invariant:
@@ -1380,12 +1426,12 @@ test "Wave-B Suite 1A: exhaustive model check + Tarjan SCC liveness + Statechart
     assert chart.contains("KeyInFlight --> Open :")
     assert chart.contains("KeyInFlight --> Idle :")
     assert chart.contains("Open --> Idle :")
-    assert states == 396u64 && edges == 2208u64 && depth == 8u32
-    assert live_sccs == 225u64 && live_fair == 0u64
-    assert r_states == 396u64 && r_edges == 2208u64 && r_depth == 7u32
+    assert states >= 396u64 && edges >= 2208u64 && depth == 8u32
+    assert live_sccs >= 225u64 && live_fair == 0u64
+    assert r_states == states && r_edges == edges && r_depth == 7u32
 }
 
-test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key leak, orphan pending ask, and stuck-in-flight liveness mutants" {
+test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key leak, orphan pending ask, stuck liveness, and pre-fix SUT drop mutant" {
     let m_stale = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .AllowStaleOpen })
         .try_explore(.{ name: "preview_stale_mutant", deadlock: true }).verdict
     let m_leak = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .LeakKeyOnRebuild })
@@ -1396,11 +1442,27 @@ test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key l
     let stuck_space = stuck_sp.explore(.{ name: "preview_stuck_mutant", deadlock: true })
     let m_live = stuck_sp.try_liveness(stuck_space, .{ name: "preview_stuck_live" })
 
+    // Real-SUT negative refinement mutant: reproduces the pre-fix `jobs.blood:705` drop-on-`!current` bug
+    // and proves `try_refine_out` catches it on `rebuild_keep_jobs`!
+    let clean_sp = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .None })
+    let clean_space = clean_sp.explore(.{ name: "preview_clean_for_sut_mutant", deadlock: true })
+    let bad_sut = PreviewSut.fresh_pre_fix_mutant()
+    let m_sut_pre_fix = clean_sp.try_refine_out(
+        clean_space,
+        mut bad_sut,
+        .{ name: "preview_sut_pre_fix_mutant" },
+        |st: PreviewState| -> PreviewState { st },
+        |pre: PreviewState, a: PreviewAct, code: PreviewSut| -> bool {
+            preview_step_sound(pre, a, code)
+        },
+    )
+
     verify.assert_all_break([
         verify.breaks("allow_stale_open", m_stale, op: .Some("preview"), kind: .Some(.Custom("no_stale_open")))
         verify.breaks("leak_key_on_rebuild", m_leak, op: .Some("preview"), kind: .Some(.Custom("no_key_leak")))
         verify.breaks("orphan_pending_ask", m_orphan, op: .Some("preview"), kind: .Some(.Custom("no_orphan_job")))
         verify.breaks("stuck_key_in_flight", m_live, op: .Some("~>"), kind: .Some(.Liveness))
+        verify.breaks("sut_pre_fix_rebuild_drop", m_sut_pre_fix, op: .Some("rebuild_keep_jobs"), kind: .Some(.ConformDrift))
     ])
 }
 

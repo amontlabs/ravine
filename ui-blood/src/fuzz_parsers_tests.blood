@@ -588,12 +588,12 @@ priv fn is_utf8_boundary(text: str, pos: u64) -> bool {
 }
 
 /// Draws rich adversarial strings for `fit_prefix`: ASCII, 2/3/4-byte UTF-8, combining marks,
-/// emoji ZWJ sequences, URL separators (`?`, `&`, `/`), and raw malformed UTF-8 bytes!
-priv fn draw_fit_text(mut t: std.Tape) -> (str, bool) {
+/// emoji ZWJ sequences, URL separators (`?`, `&`, `/`), and lossy-decoded malformed UTF-8 (`U+FFFD`).
+priv fn draw_fit_text(mut t: std.Tape) -> str {
     match t.pick(7u64) {
-        0 => ("", true)
-        1 => (t.ascii(96u64), true)
-        2 => (t.utf8(96u64), true)
+        0 => ""
+        1 => t.ascii(96u64)
+        2 => t.utf8(96u64)
         3 => {
             // Combining marks, accented Latin, CJK, 4-byte emoji, ZWJ families, skin tones, flags.
             let pieces: [str; 14] = [
@@ -603,7 +603,7 @@ priv fn draw_fit_text(mut t: std.Tape) -> (str, bool) {
             let count = t.uint_span(1u64, 24u64)
             let out = ""
             for _ in 0..count { out.push(pieces[t.pick(pieces.len())]) }
-            (out, true)
+            out
         }
         4 => {
             // Realistic + adversarial URLs with `?`, `&`, `/` around wrap boundaries.
@@ -614,12 +614,12 @@ priv fn draw_fit_text(mut t: std.Tape) -> (str, bool) {
             let count = t.uint_span(1u64, 10u64)
             let out = ""
             for _ in 0..count { out.push(segs[t.pick(segs.len())]) }
-            (out, true)
+            out
         }
         5 => {
             // Lossy-decoded malformed UTF-8 (lone continuations, overlongs, surrogates, truncated multibyte -> U+FFFD).
             let raw = t.bytes(48u64)
-            (std.text.from_utf8_lossy(raw.view_of()), true)
+            std.text.from_utf8_lossy(raw.view_of())
         }
         _ => {
             // Mixed valid UTF-8, U+FFFD from malformed bytes, emoji ZWJ, combining marks, and URL separators.
@@ -636,14 +636,15 @@ priv fn draw_fit_text(mut t: std.Tape) -> (str, bool) {
                     _ => out.push("a\u{0301}\u{0302}")
                 }
             }
-            (out, true)
+            out
         }
     }
 }
 
 /// Verifies `ui.snap_utf8_cluster` and `ui.next_utf8_cluster` directly on raw malformed byte streams
 /// (lone continuation bytes, overlong leads, truncated 2/3/4-byte prefixes, surrogates, 0xFE/0xFF):
-/// zero traps, valid bounds, monotonic progress, and full termination!
+/// zero heap allocations, zero traps, valid bounds, monotonic progress, and full termination!
+@budget(max_heap_allocs: 0)
 priv fn verify_raw_malformed_utf8_clusters(raw: [u8], at: u64) {
     let n = raw.len()
     let snapped = ui.snap_utf8_cluster(raw, 0u64, n, at)
@@ -682,9 +683,6 @@ priv fn draw_fit_width(mut t: std.Tape) -> f32 {
 priv struct FitProbe {
     text: str
     width: f32
-    valid_utf8: bool
-    ok: bool = true
-    err: str = ""
 }
 
 @budget(max_heap_allocs: 0)
@@ -699,15 +697,13 @@ priv fn draw_fit_probe(probe: FitProbe, mut v: ui.View<u8>) {
     let split = ravine.parts.fit_prefix(mut v, text, font, width)
     // 1. Never returns len > input.len.
     assert split <= text.len()
-    // 2. Valid UTF-8 input -> ALWAYS a valid UTF-8 boundary AND a valid UAX #29 grapheme cluster boundary!
-    if probe.valid_utf8 {
-        assert is_utf8_boundary(text, split)
-        assert ui.snap_utf8_cluster(text, 0, text.len(), split) == split
-        let head: view str = text[0..split]
-        let tail: view str = text[split..text.len()]
-        assert is_valid_utf8_bytes(head)
-        assert is_valid_utf8_bytes(tail)
-    }
+    // 2. Always a valid UTF-8 boundary AND a valid UAX #29 grapheme cluster boundary!
+    assert is_utf8_boundary(text, split)
+    assert ui.snap_utf8_cluster(text, 0, text.len(), split) == split
+    let head: view str = text[0..split]
+    let tail: view str = text[split..text.len()]
+    assert is_valid_utf8_bytes(head)
+    assert is_valid_utf8_bytes(tail)
     // 3. Positive progress on non-empty input with non-zero positive width!
     let room = ui.nonneg_f32(width)
     if !text.is_empty() && room > 0.0 {
@@ -726,9 +722,7 @@ priv fn draw_fit_probe(probe: FitProbe, mut v: ui.View<u8>) {
             let rem: view str = text[pos..text.len()]
             let take = ravine.parts.fit_prefix(mut v, rem, font, width)
             assert take > 0u64 && take <= rem.len()
-            if probe.valid_utf8 {
-                assert is_utf8_boundary(rem, take)
-            }
+            assert is_utf8_boundary(rem, take)
             pos += take
             steps += 1
             assert steps <= text.len()
@@ -1002,9 +996,9 @@ test "Wave-B Suite 4A: BIR VM fuzzer for ravine.parts.fit_prefix UTF-8 cluster w
     let outline_items: Vec<FitProbe> = []
     let frac_items: Vec<FitProbe> = []
     for i in 0..8u64 {
-        let (text, valid_utf8) = draw_fit_text(mut t)
+        let text = draw_fit_text(mut t)
         let width = draw_fit_width(mut t)
-        let probe = FitProbe { text, width, valid_utf8 }
+        let probe = FitProbe { text, width }
         if i < 4u64 { outline_items.push(move probe) } else { frac_items.push(move probe) }
     }
     let w = ui.Scene.open<u8>(4, 400.0, 40.0)
@@ -1015,18 +1009,24 @@ test "Wave-B Suite 4A: BIR VM fuzzer for ravine.parts.fit_prefix UTF-8 cluster w
     let _ = w.step_with(FitBatch { items: frac_items }, mut shell, ui.TestText.default_fractional(), draw_fit_batch)
 }
 
-test "Wave-B Suite 4B: @budget(max_heap_allocs: 0) proves fit_prefix makes zero heap allocations across ASCII, emoji ZWJ, URLs, and malformed UTF-8" {
-    let samples: [(str, f32); 6] = [
+test "Wave-B Suite 4B: @budget(max_heap_allocs: 0) proves fit_prefix and raw malformed UTF-8 cluster stepping allocate zero heap memory" {
+    let raw_malformed: [u8; 10] = [0xFFu8, 0x80u8, 0xC0u8, 0xAFu8, 0x2Fu8, 0xEDu8, 0xA0u8, 0x80u8, 0xF0u8, 0x9Fu8]
+    for at in 0..=12u64 {
+        verify_raw_malformed_utf8_clusters(raw_malformed, at)
+    }
+    let lossy_malformed = std.text.from_utf8_lossy(raw_malformed)
+    let samples: [(str, f32); 7] = [
         ("", 100.0)
         ("https://auth.example.com/oauth/authorize?client_id=abc&redirect_uri=http://127.0.0.1:49152/cb", 180.0)
         ("https://example.com/🚀/👨‍👩‍👧‍👦/e\u{0301}/medium/path?a=1&b=2", 120.0)
         ("https://example.com/\u{0301}combining/path", 145.0)
+        ("https://example.com/$lossy_malformed/end?k=v", 130.0)
         ("single", 1.0)
         ("a", 0.0)
     ]
     let checked: u64 = 0
     for (text, width) in samples {
-        let probe = FitProbe { text: text.clone(), width, valid_utf8: true }
+        let probe = FitProbe { text: text.clone(), width }
         let w = ui.Scene.open<u8>(16, 400.0, 40.0)
         w.prefer(.Instant)
         let shell = ui.FakeShell {}
@@ -1034,7 +1034,7 @@ test "Wave-B Suite 4B: @budget(max_heap_allocs: 0) proves fit_prefix makes zero 
         assert shell.presented == 1u64
         checked += 1
     }
-    assert checked == 6u64
+    assert checked == 7u64
 }
 
 test "Wave-B Suite 4C: BIR VM fuzzer for Diff row invariants (Since.of, diff_gaps_of, contains_ci, u64 size deltas, row counts & separator predicate)" (seed: u64, mut t: std.Tape) {
