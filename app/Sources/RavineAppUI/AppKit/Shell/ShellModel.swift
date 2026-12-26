@@ -1,5 +1,6 @@
 import AppKit
 import RavineAppCore
+import RavineClient
 
 /// What every part of the window reads: the servers followed, the one shown and what floats.
 @MainActor
@@ -12,18 +13,23 @@ final class ShellModel {
         self.shell = shell
     }
 
-    /// The store of the server the window shows.
-    var store: RavineStore { fleet.selectedStore }
+    /// The presenter bridge following every host.
+    var bridge: PresenterBridge { fleet.bridge }
+    /// The server the window currently shows.
     var host: HostID { fleet.selectedHost }
+    /// The per-host window state of the server currently shown.
+    var window: WindowState { fleet.selectedWindow }
+    /// The presenter's fleet summary for the server currently shown.
+    var hostState: PresenterHost? { fleet.hostState(for: host) }
 
     /// Closes the topmost thing Escape closes. Whether there was one.
     func unwind() -> Bool {
-        let host = shell.currentDockHost(for: store), before = shell.overlay
-        let isOpened = store.activeComputerId.map { id in
-            shell.isInspectorOpen(computer: id, lens: store.lens(of: id)) || !store.scope(of: id).isLive
+        let dockHost = shell.currentDockHost(for: window), before = shell.overlay
+        let isOpened = window.activeComputerId.map { id in
+            shell.isInspectorOpen(computer: id, lens: window.lens(of: id)) || !window.scope(of: id).isLive
         } ?? false
-        guard before != .none || shell.pendingConfirmation != nil || shell.dock(for: host) != nil || isOpened else { return false }
-        shell.unwindEscape(in: store)
+        guard before != .none || shell.pendingConfirmation != nil || shell.dock(for: dockHost) != nil || isOpened else { return false }
+        shell.unwindEscape(bridge: bridge, window: window, host: host)
         AppKitTracer.shared.noteEscape(before: before, after: shell.overlay)
         return true
     }
@@ -39,26 +45,43 @@ class ModelPane: FollowingPane {
     }
 }
 
-/// Reads what is new in the records of the computers of `store` while `isShown`, and lets their apertures
-/// age.
+/// Keeps the presenter polling records across the fleet while `isShown` holds, and advances
+/// `FleetFollow.clock` when the next computer aperture on `host()` ages.
 @MainActor
 func followRecords(
-    _ store: @escaping @MainActor () -> RavineStore, isShown: @escaping @MainActor () -> Bool
+    bridge: @escaping @MainActor () -> PresenterBridge,
+    window: @escaping @MainActor () -> WindowState,
+    host: @escaping @MainActor () -> HostID = { .local },
+    isShown: @escaping @MainActor () -> Bool
 ) -> [Task<Void, Never>] {
-    struct Read: Equatable { let store: ObjectIdentifier, epoch: UInt64, isLive: Bool }
+    struct Read: Equatable {
+        let bridge: ObjectIdentifier
+        let host: HostID
+        let isLive: Bool
+    }
+    struct ClockRead: Equatable {
+        let bridge: ObjectIdentifier
+        let entries: [FleetFollow.ClockEntry]
+    }
     return [
-        followTask { Read(store: ObjectIdentifier(store()), epoch: store().epoch, isLive: store().connectionState.isLive) } _: { _ in
-            await FleetFollow.follow(store: store(), while: isShown)
+        followTask {
+            let current = bridge(), h = host()
+            return Read(bridge: ObjectIdentifier(current), host: h, isLive: current.connectionState(on: h).isLive)
+        } _: { read in
+            let current = bridge()
+            await FleetFollow.follow(bridge: current, window: window(), host: read.host, while: isShown)
         },
-        followTask { FleetFollow.apertureClockKey(store: store()) } _: { _ in
-            let store = store()
-            guard let next = FleetFollow.nextApertureChange(store: store) else { return }
+        followTask {
+            let current = bridge()
+            return ClockRead(
+                bridge: ObjectIdentifier(current),
+                entries: FleetFollow.apertureClockKey(bridge: current, on: host()))
+        } _: { _ in
+            let current = bridge()
+            guard let next = FleetFollow.nextApertureChange(bridge: current, on: host()) else { return }
             let wait = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
             guard (try? await Task.sleep(for: .seconds(wait + 0.01))) != nil else { return }
-            let now = GrainBenchClock.nowNs()
-            for computer in store.fleetSummary.computers where store.feed(computer.id).aperture.nextChangeNs.map({ $0 <= now }) == true {
-                store.refreshApertureClock(computer: computer.id, nowNs: now)
-            }
+            FleetFollow.clock.advance()
         },
     ]
 }
@@ -77,15 +100,17 @@ final class PeerMarks: Pane {
 
     /// Returns the marks in words.
     @discardableResult
-    func show(_ computer: FleetComputerSummary?, in store: RavineStore) -> [String] {
-        let held = computer.map { store.heldRequests[$0.id, default: 0] } ?? 0, links = computer?.waitingLinkCount ?? 0
+    func show(_ computer: FleetComputerSummary?, in bridge: PresenterBridge, on host: HostID? = nil) -> [String] {
+        let held = computer.map { bridge.heldRequests(on: host)[$0.id, default: $0.waitingAskCount] } ?? 0
+        let links = computer?.waitingLinkCount ?? 0
         waiting.text = "\(held + links)"
         waiting.isHidden = held + links == 0
         gap.isHidden = computer?.hasRecentGap != true
         damaged.isHidden = computer?.hasVerifyFailure != true
         isHidden = waiting.isHidden && gap.isHidden && damaged.isHidden
         return [
-            waiting.isHidden ? nil : WaitingWords.of(held: held, links: links), gap.isHidden ? nil : "Record gap near the end",
+            waiting.isHidden ? nil : WaitingWords.of(held: held, links: links),
+            gap.isHidden ? nil : "Record gap near the end",
             damaged.isHidden ? nil : "Record damaged",
         ].compactMap { $0 }
     }

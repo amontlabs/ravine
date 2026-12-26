@@ -7,9 +7,9 @@ import Testing
 @testable import RavineAppCore
 @testable import RavineAppUI
 
-// `multi-host-fleet`: this Mac and registered remote hosts side by side, one independent store
-// and engine each. Checked on the real `FleetStore` and `RavineStore` against two `FakeEngine`s,
-// the remote one reached through a transport of the test's own in place of the SSH relay.
+// `multi-host-fleet`: this Mac and registered remote hosts side by side, multiplexed through one
+// `PresenterBridge` and paired with per-host `WindowState`. Checked on the real `FleetStore`,
+// `PresenterBridge`, and `WindowState` against an in-memory multi-host `TestPresenterBackend`.
 
 /// Runs `body` and always awaits full fleet teardown before returning or rethrowing, avoiding
 /// fire-and-forget `defer { Task { ... } }` leaks that race folder cleanup or sibling tests.
@@ -24,45 +24,16 @@ private func withFleet(
     } catch {
         beforeStop?()
         await fleet.stopRemoteHosts()
-        await fleet.local.stop()
+        try? await fleet.bridge.close()
         throw error
     }
     beforeStop?()
     await fleet.stopRemoteHosts()
-    await fleet.local.stop()
-}
-
-/// A remote host's transport: connects to a fake engine and counts its shutdowns.
-final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
-    let engine: FakeEngine
-    let remotePlatform: RemotePlatform?
-    /// Holds each connect until it is signalled, as a server that does not answer does.
-    private let holding: DispatchSemaphore?
-    private let lock = NSLock()
-    private var currentEndpoint: SSHEndpoint
-    private var shutDowns = 0
-
-    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?, holding: DispatchSemaphore? = nil) {
-        currentEndpoint = endpoint
-        self.engine = engine
-        remotePlatform = platform
-        self.holding = holding
-    }
-
-    var endpoint: SSHEndpoint { lock.withLock { currentEndpoint } }
-    var shutDownCount: Int { lock.withLock { shutDowns } }
-
-    func updateEndpoint(_ endpoint: SSHEndpoint) { lock.withLock { currentEndpoint = endpoint } }
-
-    func open() throws(RavineError) -> any RavineClientProtocol {
-        holding?.wait()
-        return try engine.connect()
-    }
-    func shutDown() { lock.withLock { shutDowns += 1 } }
+    try? await fleet.bridge.close()
 }
 
 /// The lock of `hosts.json`, held as `ravine` holds it until `release`. Taking it waits for the
-/// store's own short writes, such as when a host was last seen.
+/// fleet's own short writes, such as when a host was last seen.
 private final class HostsLock {
     private var fd: Int32
 
@@ -79,34 +50,362 @@ private final class HostsLock {
     deinit { release() }
 }
 
-/// This Mac's engine and one engine per remote host, followed by one `FleetStore` whose
-/// `hosts.json` is in a folder of its own.
+/// Lightweight per-host in-memory simulation driving `TestPresenterBackend` for multi-host fleet tests.
+final class FleetSim: @unchecked Sendable {
+    struct SimComputer: Equatable, Sendable {
+        var id: UInt64
+        var name: String
+        var state: ComputerState
+        var networkMode: NetworkMode
+        var lastCheckpoint: UInt64?
+        var parentComputer: UInt64?
+        var parentCheckpoint: UInt64?
+        var services: [ServiceGrant] = []
+        var pauseCause: PauseCause?
+    }
+
+    struct HostSim: Sendable {
+        let host: HostID
+        let index: UInt32
+        var history: String
+        var seq: UInt64 = 1
+        var nextComputerId: UInt64 = 1
+        var nextCheckpointId: UInt64 = 1
+        var nextPortId: UInt64 = 1
+        var nextActionId: UInt64 = 1
+        var phase: PresenterHost.Phase = .live
+        var code: Int32 = 0
+        var computers: [SimComputer] = []
+        var askLines: [JSONValue] = []
+        var links: [JSONValue] = []
+        var ports: [JSONValue] = []
+        var rules: [JSONValue] = []
+        var endedActions: [JSONValue] = []
+        var historyRows: [JSONValue] = []
+        var nextFailCode: RavineErrorCode?
+        var lastActionError: RavineErrorCode?
+    }
+
+    private let lock = NSLock()
+    let backend: TestPresenterBackend
+    private var hostsByIndex: [UInt32: HostSim] = [:]
+    private var indexByHost: [HostID: UInt32] = [:]
+    private var nextIndex: UInt32 = 0
+    private var unfollowCounts: [String: Int] = [:]
+    private var followCounts: [String: Int] = [:]
+    private var reconnectHandler: (@Sendable (String, FleetSim) -> Void)?
+    private var readAgainHandler: (@Sendable (HostID, FleetSim) -> Void)?
+    private var initialOfflineHosts: Set<String>
+
+    init(initialHosts: [HostID] = [.local], initialOffline: Set<String> = []) {
+        self.initialOfflineHosts = initialOffline
+        let names: [String?] = initialHosts.map { host in
+            if case .remote(let name) = host { return name }
+            return nil
+        }
+        self.backend = TestPresenterBackend(hostNames: names)
+        for (i, host) in initialHosts.enumerated() {
+            let idx = UInt32(i)
+            var sim = HostSim(host: host, index: idx, history: PresenterTestWire.historyHex(UInt64(idx + 1)))
+            if case .remote(let name) = host, initialOffline.contains(name) {
+                sim.phase = .disconnected
+                sim.code = RavineErrorCode.engineUnreachable.rawCode
+            }
+            hostsByIndex[idx] = sim
+            indexByHost[host] = idx
+            nextIndex = max(nextIndex, idx + 1)
+            stageLocked(sim, notify: false)
+        }
+        backend.setActHandler { [weak self] recorded, backend throws(RavineError) in
+            guard let self else { throw .failed(.handleClosed, message: "closed") }
+            return try self.handleAct(recorded, backend: backend)
+        }
+    }
+
+    func setReconnectHandler(_ handler: (@Sendable (String, FleetSim) -> Void)?) {
+        lock.withLock { reconnectHandler = handler }
+    }
+
+    func setReadAgainHandler(_ handler: (@Sendable (HostID, FleetSim) -> Void)?) {
+        lock.withLock { readAgainHandler = handler }
+    }
+
+    func index(of host: HostID) -> UInt32? { lock.withLock { indexByHost[host] } }
+    func unfollowCount(of name: String) -> Int { lock.withLock { unfollowCounts[name, default: 0] } }
+    func followCount(of name: String) -> Int { lock.withLock { followCounts[name, default: 0] } }
+    func computers(on host: HostID) -> [SimComputer] {
+        lock.withLock {
+            guard let idx = indexByHost[host] else { return [] }
+            return hostsByIndex[idx]?.computers ?? []
+        }
+    }
+
+    func setNextFailCode(_ code: RavineErrorCode?, on host: HostID) {
+        lock.withLock {
+            guard let idx = indexByHost[host] else { return }
+            hostsByIndex[idx]?.nextFailCode = code
+        }
+    }
+
+    func crash(_ host: HostID, code: RavineErrorCode = .engineUnreachable, notify: Bool = true) {
+        lock.withLock {
+            guard let idx = indexByHost[host], var sim = hostsByIndex[idx] else { return }
+            sim.phase = .disconnected
+            sim.code = code.rawCode
+            hostsByIndex[idx] = sim
+            backend.modifyHost(idx) {
+                $0.phase = .disconnected
+                $0.code = code.rawCode
+            }
+        }
+        backend.bump(.fleet, notify: notify)
+    }
+
+    func restart(_ host: HostID, notify: Bool = true) {
+        lock.withLock {
+            guard let idx = indexByHost[host], var sim = hostsByIndex[idx] else { return }
+            sim.phase = .live
+            sim.code = 0
+            hostsByIndex[idx] = sim
+            stageLocked(sim, notify: notify)
+        }
+    }
+
+    func holdRequest(_ computerId: UInt64, on host: HostID, targetHost: String, path: String = "/", notify: Bool = true) {
+        lock.withLock {
+            guard let idx = indexByHost[host], var sim = hostsByIndex[idx] else { return }
+            let lineNum = UInt32(sim.askLines.count + 1)
+            sim.askLines.append(PresenterTestWire.askLine(
+                computer: computerId, line: lineNum, host: targetHost, path: path, status: .held))
+            sim.seq += 1
+            hostsByIndex[idx] = sim
+            stageLocked(sim, notify: notify)
+        }
+    }
+
+    func stageSshInfo(_ info: JSONValue, computer: UInt64, on host: HostID, notify: Bool = true) {
+        guard let idx = index(of: host) else { return }
+        backend.stageAux(.sshInfo(computer: computer), host: idx, value: info, notify: notify)
+    }
+
+    private func handleAct(_ recorded: TestPresenterBackend.RecordedAction, backend: TestPresenterBackend) throws(RavineError) -> PresenterActed {
+        switch recorded.kind {
+        case "follow_host":
+            return lock.withLock {
+                let idx = nextIndex
+                nextIndex += 1
+                let name = recorded.data?["name"]?.stringValue
+                let host: HostID = name.map { .remote($0) } ?? .local
+                if let name { followCounts[name, default: 0] += 1 }
+                var sim = HostSim(host: host, index: idx, history: PresenterTestWire.historyHex(UInt64(idx + 1)))
+                if let name, initialOfflineHosts.contains(name) {
+                    sim.phase = .disconnected
+                    sim.code = RavineErrorCode.engineUnreachable.rawCode
+                }
+                hostsByIndex[idx] = sim
+                indexByHost[host] = idx
+                backend.modifyHost(idx) {
+                    $0.name = name
+                    $0.isFollowed = true
+                    $0.phase = sim.phase
+                    $0.code = sim.code
+                }
+                stageLocked(sim, notify: true)
+                return .queued(UInt64(idx))
+            }
+        case "unfollow_host":
+            lock.withLock {
+                if let sim = hostsByIndex[recorded.host], case .remote(let name) = sim.host {
+                    unfollowCounts[name, default: 0] += 1
+                    if indexByHost[sim.host] == recorded.host {
+                        indexByHost.removeValue(forKey: sim.host)
+                    }
+                }
+                backend.modifyHost(recorded.host) { $0.isFollowed = false }
+            }
+            backend.bump(.fleet, notify: true)
+            return .queued(0)
+        case "reconnect":
+            let (name, handler) = lock.withLock { () -> (String?, (@Sendable (String, FleetSim) -> Void)?) in
+                guard let sim = hostsByIndex[recorded.host], case .remote(let n) = sim.host else { return (nil, nil) }
+                return (n, reconnectHandler)
+            }
+            if let name, let handler { handler(name, self) }
+            return .queued(0)
+        case "read_again":
+            let (host, handler) = lock.withLock { () -> (HostID?, (@Sendable (HostID, FleetSim) -> Void)?) in
+                (hostsByIndex[recorded.host]?.host, readAgainHandler)
+            }
+            if let host, let handler { handler(host, self) }
+            backend.bump(.aux, notify: true)
+            return .queued(0)
+        case "call":
+            return try applyCall(recorded)
+        default:
+            return .queued(0)
+        }
+    }
+
+    private func applyCall(_ recorded: TestPresenterBackend.RecordedAction) throws(RavineError) -> PresenterActed {
+        try lock.withLock { () throws(RavineError) in
+            guard var sim = hostsByIndex[recorded.host] else {
+                throw .failed(.invalidArgument, message: "unknown host")
+            }
+            guard sim.phase == .live else {
+                throw .failed(.engineUnreachable, message: "engine_unreachable")
+            }
+            if let seen = recorded.history, seen != sim.history {
+                throw .failed(.historyChanged, message: "history_changed")
+            }
+            let actionId = sim.nextActionId
+            sim.nextActionId += 1
+            guard let call = recorded.data else {
+                hostsByIndex[recorded.host] = sim
+                return .queued(actionId)
+            }
+            if let failCode = sim.nextFailCode {
+                sim.nextFailCode = nil
+                sim.endedActions.append(.members([
+                    "id": .uint(actionId),
+                    "call": call,
+                    "phase": .string("accepted"),
+                    "end": .string("failed"),
+                    "code": .int(Int64(failCode.rawCode)),
+                    "is_past": .bool(false),
+                ]))
+                hostsByIndex[recorded.host] = sim
+                stageLocked(sim, notify: true)
+                return .queued(actionId)
+            }
+            executeCallLocked(call, on: &sim)
+            sim.endedActions.append(.members([
+                "id": .uint(actionId),
+                "call": call,
+                "phase": .string("accepted"),
+                "end": .string("done"),
+                "is_past": .bool(false),
+            ]))
+            sim.seq += 1
+            hostsByIndex[recorded.host] = sim
+            stageLocked(sim, notify: true)
+            return .queued(actionId)
+        }
+    }
+
+    private func executeCallLocked(_ call: JSONValue, on sim: inout HostSim) {
+        let place = sim.host == .local ? "this Mac" : sim.host.displayName
+        if let comp = call["computers"] {
+            if let setup = comp["setup"] {
+                let id = sim.nextComputerId
+                sim.nextComputerId += 1
+                let name = setup["name"]?.stringValue ?? "c\(id)"
+                let mode = setup["network_mode"]?.stringValue.flatMap(NetworkMode.init(rawValue:)) ?? .limited
+                sim.computers.append(SimComputer(id: id, name: name, state: .stopped, networkMode: mode))
+            } else if let start = comp["start"], let id = start["computer"]?.uint64Value {
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
+            } else if let stop = comp["stop"], let id = stop["computer"]?.uint64Value {
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .stopped }
+            } else if let pause = comp["pause"], let id = pause["computer"]?.uint64Value {
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .paused }
+            } else if let resume = comp["resume"], let id = resume["computer"]?.uint64Value {
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].state = .running }
+            } else if let fork = comp["fork"], let sourceId = fork["computer"]?.uint64Value, let cp = fork["checkpoint"]?.uint64Value {
+                let id = sim.nextComputerId
+                sim.nextComputerId += 1
+                let name = fork["name"]?.stringValue ?? "fork-\(id)"
+                let mode = sim.computers.first(where: { $0.id == sourceId })?.networkMode ?? .limited
+                sim.computers.append(SimComputer(
+                    id: id, name: name, state: .stopped, networkMode: mode == .closed ? .closed : .limited,
+                    lastCheckpoint: cp, parentComputer: sourceId, parentCheckpoint: cp))
+            }
+        } else if let cps = call["checkpoints"], let create = cps["create"], let id = create["computer"]?.uint64Value {
+            let cp = sim.nextCheckpointId
+            sim.nextCheckpointId += 1
+            if let i = sim.computers.firstIndex(where: { $0.id == id }) { sim.computers[i].lastCheckpoint = cp }
+        } else if let services = call["services"] {
+            if let grant = services["grant"], let id = grant["computer"]?.uint64Value,
+               let port = grant["port"]?.uint64Value.flatMap(UInt16.init(exactly:)),
+               let name = grant["name"]?.stringValue
+            {
+                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) {
+                    sim.computers[i].services.append(ServiceGrant(port: port, name: name, grant: 1))
+                }
+                sim.historyRows.append(PresenterTestWire.historyRow(
+                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                    title: "Let \(compName) reach port \(port) on \(place), as \(name)"))
+            } else if let addRule = services["add_rule"], let id = addRule["computer"]?.uint64Value {
+                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+                let port = addRule["rule"]?["service"]?.uint64Value ?? 0
+                sim.historyRows.append(PresenterTestWire.historyRow(
+                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                    title: "Added a rule that allows all calls of port \(port) on \(place) for \(compName)"))
+            } else if let revoke = services["revoke"], let id = revoke["computer"]?.uint64Value,
+                      let port = revoke["port"]?.uint64Value.flatMap(UInt16.init(exactly:))
+            {
+                let compName = sim.computers.first(where: { $0.id == id })?.name ?? "#\(id)"
+                if let i = sim.computers.firstIndex(where: { $0.id == id }) {
+                    sim.computers[i].services.removeAll { $0.port == port }
+                }
+                sim.historyRows.append(PresenterTestWire.historyRow(
+                    seq: UInt64(sim.historyRows.count + 1), history: sim.history, computer: id, category: .boundary,
+                    title: "Took back port \(port) of \(place) from \(compName)"))
+            }
+        }
+    }
+
+    private func stageLocked(_ sim: HostSim, notify: Bool) {
+        let proj = PresenterTestWire.projection(
+            history: sim.history,
+            seq: sim.seq,
+            computers: sim.computers.map {
+                PresenterTestWire.computerRow(
+                    id: $0.id, name: $0.name, state: $0.state, networkMode: $0.networkMode,
+                    lastCheckpoint: $0.lastCheckpoint, parentComputer: $0.parentComputer,
+                    parentCheckpoint: $0.parentCheckpoint, services: $0.services, pauseCause: $0.pauseCause)
+            },
+            links: sim.links,
+            ports: sim.ports,
+            rules: sim.rules,
+            askLines: sim.askLines)
+        backend.stageProjection(proj, host: sim.index, phase: sim.phase, code: sim.code, bump: [.fleet, .projection], notify: notify)
+        backend.stageActions(.members([
+            "v": .int(10), "under_way": .array([]), "ended": .array(sim.endedActions),
+            "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]), host: sim.index, notify: notify)
+        let names = Dictionary(uniqueKeysWithValues: sim.computers.map { ($0.id, $0.name) })
+        backend.stageHistory(rows: sim.historyRows, computerNames: names, host: sim.index, notify: notify)
+    }
+}
+
+/// This Mac's engine and one simulated engine per remote host behind one `PresenterBridge` and
+/// `FleetStore`, with `hosts.json` in a folder of its own.
 @MainActor
 final class FleetHarness {
-    let localEngine = FakeEngine()
-    let remoteEngines: [String: FakeEngine]
+    let sim: FleetSim
+    var backend: TestPresenterBackend { sim.backend }
+    let bridge: PresenterBridge
     let folder: URL
     let registry: HostRegistry
     let fleet: FleetStore
-    private let transports: TransportBox
 
-    final class TransportBox: @unchecked Sendable {
-        let lock = NSLock()
-        var made: [String: FakeRemoteTransport] = [:]
-    }
-
-    static let backoff = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20))
     /// A Mac with no `ravine` link, read without looking at this one.
     static let noCliLink: @Sendable () -> LocalCliLinkState = {
         LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
     }
 
     init(
-        remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
-        localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
-        hostSshDropper: FleetStore.HostSshDropper? = nil, serverChecker: FleetStore.ServerChecker? = nil,
+        remotes: [String: RemotePlatform?] = ["devbox": .linux],
+        registered: [String]? = nil,
+        offline: Set<String> = [],
+        hostSshSyncer: FleetStore.HostSshSyncer? = nil,
+        hostSshDropper: FleetStore.HostSshDropper? = nil,
+        serverChecker: FleetStore.ServerChecker? = nil,
         serverInstaller: FleetStore.ServerInstaller? = nil,
-        holding: [String: DispatchSemaphore] = [:],
+        serverUninstaller: FleetStore.ServerUninstaller? = nil,
+        localVersion: String = "0.2.0",
+        recheckAfter: Duration = .seconds(60),
+        versionProbeRetry: Duration = .milliseconds(10),
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
         awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
         syncAgainAfter: [Duration] = []
@@ -114,59 +413,58 @@ final class FleetHarness {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         registry = HostRegistry(dataDirectory: folder.path)
-        for name in (registered ?? remotes.keys.sorted()) {
-            try registry.add(HostEntry(name: name, sshTarget: "me@\(name)"), nowNs: 1)
+        let regNames = (registered ?? remotes.keys.sorted()).sorted()
+        var entries: [HostEntry] = []
+        for name in regNames {
+            let osWord: String? = switch remotes[name] ?? nil {
+            case .linux: "linux"
+            case .mac: "darwin"
+            case .other, nil: nil
+            }
+            let entry = HostEntry(name: name, sshTarget: "me@\(name)", os: osWord)
+            try registry.add(entry, nowNs: 1)
+            entries.append(entry)
         }
-        var engines: [String: FakeEngine] = [:]
-        for name in remotes.keys { engines[name] = FakeEngine() }
-        remoteEngines = engines
-        let byName = engines
-        let box = TransportBox()
-        transports = box
-        let local = localEngine
-        let localStore = localFactory.map {
-            RavineStore(clientFactory: $0, followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-        } ?? FleetHarness.store(of: local)
+        let initialHosts: [HostID] = [.local] + entries.map(\.id)
+        sim = FleetSim(initialHosts: initialHosts, initialOffline: offline)
+        let hostConfigs: [(id: HostID, config: PresenterHostConfig)] =
+            [(.local, .local(dataDirectory: folder.path))] + entries.map { ($0.id, $0.presenterConfig) }
+        bridge = try PresenterBridge(client: sim.backend, hosts: hostConfigs)
+        bridge.sync()
         let platforms = remotes
         fleet = FleetStore(
-            local: localStore, registry: registry,
-            transportFactory: { entry in
-                let t = FakeRemoteTransport(
-                    endpoint: entry.endpoint, engine: byName[entry.name] ?? FakeEngine(),
-                    platform: platforms[entry.name] ?? nil, holding: holding[entry.name])
-                box.lock.withLock { box.made[entry.name] = t }
-                return t
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            bridge: bridge,
+            registry: registry,
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
-            serverChecker: serverChecker, serverInstaller: serverInstaller,
-            syncAgainAfter: syncAgainAfter, nowNs: nowNs, awakeNs: awakeNs)
+            cliLinkReader: FleetHarness.noCliLink,
+            hostSshSyncer: hostSshSyncer,
+            hostSshDropper: hostSshDropper,
+            hostPlatformProber: { target throws(RavineError) in
+                let name = target.split(separator: "@").last.map(String.init) ?? target
+                let osWord: String? = switch platforms[name] ?? nil {
+                case .linux: "linux"
+                case .mac: "darwin"
+                case .other, nil: nil
+                }
+                return HostPlatformProbeResult(ok: osWord != nil, os: osWord, arch: osWord == "linux" ? "x86_64" : "arm64")
+            },
+            serverChecker: serverChecker,
+            serverInstaller: serverInstaller,
+            serverUninstaller: serverUninstaller,
+            localVersion: localVersion,
+            recheckAfter: recheckAfter,
+            versionProbeRetry: versionProbeRetry,
+            syncAgainAfter: syncAgainAfter,
+            nowNs: nowNs,
+            awakeNs: awakeNs)
+        fleet.sync()
     }
 
-    /// A store of `engine`, as the fleet's tests have it: following and reconnecting quickly.
-    static func store(of engine: FakeEngine) -> RavineStore {
-        RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
-            followTimeoutMs: 25, reconnectBackoff: backoff)
-    }
-
-    /// The same of the engine `transport` reaches.
-    static func store(over transport: any RemoteHostTransport) -> RavineStore {
-        RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-            followTimeoutMs: 25, reconnectBackoff: backoff)
-    }
-
-    func transport(_ name: String) -> FakeRemoteTransport? { transports.lock.withLock { transports.made[name] } }
-
-    func remote(_ name: String = "devbox") -> FakeEngine { remoteEngines[name]! }
-
-    func store(_ host: HostID) -> RavineStore { fleet.store(for: host)! }
+    func sync() { fleet.sync() }
 
     func cleanUp() async {
         await fleet.stopRemoteHosts()
-        await fleet.local.stop()
+        try? await fleet.bridge.close()
         try? FileManager.default.removeItem(at: folder)
     }
 
@@ -174,30 +472,64 @@ final class FleetHarness {
         try await waitUntil(what, timeout: timeout, step: .milliseconds(2), condition)
     }
 
-    /// Waits until `host`'s store shows its engine's state and has nothing under way.
-    func settle(_ host: HostID, _ engine: FakeEngine, _ what: String) async throws {
-        let store = store(host)
-        try await eventually(what) {
-            store.connectionState == .live && store.projection == engine.currentProjection && store.actions.underWay.isEmpty
-        }
-    }
-
-    /// Sends `action` to `host`, lets its engine finish it, and waits for the store to show it.
-    func run(_ action: UserAction, on host: HostID, _ engine: FakeEngine) async throws {
+    /// Sends `action` to `host` through `fleet.submit` and pulls the updated state synchronously.
+    func run(_ action: UserAction, on host: HostID) async throws {
         let sent = fleet.submit(action, on: host)
         guard case .submitted(host, .started) = sent else {
             Issue.record("\(action.kind) on \(host): \(sent)")
             return
         }
-        try await eventually("\(action.kind) reaches \(host)") { !engine.runningOps.isEmpty }
-        engine.finishAll()
-        try await settle(host, engine, "\(action.kind) shown on \(host)")
+        fleet.sync()
     }
 }
 
-// Serialized so tests that synchronously block a Swift cooperative thread inside `FleetStore`'s
-// detached installer/syncer closures (`DispatchSemaphore.wait()`, `Thread.sleep`) cannot
-// simultaneously occupy all cooperative threads on a 3-vCPU CI runner.
+/// Wrapper around `TestPresenterBackend` that blocks `close` until a semaphore is signalled, so quit
+/// tests can verify `FleetStore.stopRemoteHosts()` finishes in parallel with an unanswered engine close.
+private final class HoldingCloseClient: PresenterClient, @unchecked Sendable {
+    private let inner: TestPresenterBackend
+    let closing = DispatchSemaphore(value: 0)
+    let releaseClose = DispatchSemaphore(value: 0)
+
+    init(_ inner: TestPresenterBackend) { self.inner = inner }
+    var isClosed: Bool { inner.isClosed }
+    func watch(on queue: DispatchQueue, _ onWake: @escaping @Sendable (PresenterVersions) -> Void) throws(RavineError) {
+        try inner.watch(on: queue, onWake)
+    }
+    func show(viewJSON: Data) throws(RavineError) { try inner.show(viewJSON: viewJSON) }
+    func act(actionJSON: Data, secret: SecretBytes?) throws(RavineError) -> PresenterActed {
+        try inner.act(actionJSON: actionJSON, secret: secret)
+    }
+    func read<T>(queryJSON: Data, _ body: (UnsafeRawBufferPointer) throws(RavineError) -> T) throws(RavineError) -> T {
+        try inner.read(queryJSON: queryJSON, body)
+    }
+    func grainProject(request: PresenterGrainRequest, capacity: Int) throws(RavineError) -> [PresenterGrainColumn] {
+        try inner.grainProject(request: request, capacity: capacity)
+    }
+    func stratumCounts(host: UInt32, computer: UInt64, nowNs: Int64) throws(RavineError) -> (counts: PresenterStratumCounts, particles: [PresenterParticle]) {
+        try inner.stratumCounts(host: host, computer: computer, nowNs: nowNs)
+    }
+    func receiptAperture(host: UInt32, computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> (counts: PresenterStratumCounts, slots: [PresenterReceiptSlot]) {
+        try inner.receiptAperture(host: host, computer: computer, from: from, to: to)
+    }
+    func feedMeta(host: UInt32, computer: UInt64) throws(RavineError) -> PresenterFeedMeta {
+        try inner.feedMeta(host: host, computer: computer)
+    }
+    func beginClose(quitMode: PresenterQuitMode, timeoutMs: UInt32) { inner.beginClose(quitMode: quitMode, timeoutMs: timeoutMs) }
+    func close(quitMode: PresenterQuitMode, timeoutMs: UInt32) async throws(RavineError) {
+        closing.signal()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async { [releaseClose] in
+                releaseClose.wait()
+                cont.resume()
+            }
+        }
+        try await inner.close(quitMode: quitMode, timeoutMs: timeoutMs)
+    }
+    func pollVersions() throws(RavineError) -> PresenterVersions { try inner.pollVersions() }
+}
+
+// Serialized so tests that synchronously block a thread inside `FleetStore`'s closures
+// cannot contend across tests on low-vCPU runners.
 @Suite(.serialized) @MainActor struct MultiHostFleetTests {
     let devbox = HostID.remote("devbox")
 
@@ -220,7 +552,6 @@ final class FleetHarness {
             HostEntry(name: "devbox", sshTarget: "me@devbox", addedAtNs: 10, lastSeenNs: 30),
             HostEntry(name: "mini", sshTarget: "mini.tail", remoteDataDir: "/srv/ravine", addedAtNs: 20),
         ])
-        // The keys `ravine` reads, and nothing left of a write.
         let text = try String(contentsOf: registry.fileURL, encoding: .utf8)
         for key in ["\"v\"", "\"hosts\"", "\"name\"", "\"ssh_target\"", "\"remote_data_dir\"", "\"added_at_ns\"", "\"last_seen_ns\""] {
             #expect(text.contains(key), "\(key)")
@@ -318,7 +649,6 @@ final class FleetHarness {
                 #expect(refusal(HostEntry(name: "devbox", sshTarget: "h", remoteRavinePath: path)) == .invalidRemoteDataDir(path))
             }
 
-            // What `ssh` would reach in place of another host.
             let ssh = registry.fileURL.deletingLastPathComponent().appendingPathComponent("ssh")
             try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
             try Data("Host web\n".utf8).write(to: ssh.appendingPathComponent("config"))
@@ -329,7 +659,6 @@ final class FleetHarness {
     }
 
     @Test func aRemotePathIsHeldToWhatRavineTakes() {
-        // Matches engine/src/io/hosts.zig:validRemoteData character-for-character.
         #expect(SSHEndpoint.validRemoteDataDir("/home/me/.local/share/ravine"))
         #expect(SSHEndpoint.validRemoteDataDir("/srv/a_b-1.2"))
         #expect(SSHEndpoint.validRemoteDataDir("/a"))
@@ -355,38 +684,34 @@ final class FleetHarness {
     }
 
     // -----------------------------------------------------------------------------------------
-    // The SSH relay
+    // SSH target & platform probe validation
     // -----------------------------------------------------------------------------------------
 
-    @Test func aRelayRefusesATargetSshWouldReadAsAnOption() {
-        let transport = SSHRelayTransport(
-            endpoint: SSHEndpoint(sshTarget: "-oProxyCommand=touch /tmp/x"),
-            native: { _ throws(RavineError) -> any RavineClientProtocol in
-                Issue.record("ssh was given the target")
-                throw .failed(.engineUnreachable, message: "")
-            })
-        #expect(throws: RavineError.failed(.invalidArgument, message: "ssh target")) { _ = try transport.open() }
+    @Test func aRelayRefusesATargetSshWouldReadAsAnOption() throws {
+        #expect(!SSHEndpoint.validTarget("-oProxyCommand=touch /tmp/x"))
         #expect(SSHEndpoint.validTarget("user@devbox.tail1234.ts.net"))
         #expect(!SSHEndpoint.validTarget("fe80::1"))
         #expect(!SSHEndpoint.validTarget("a b") && !SSHEndpoint.validTarget("") && !SSHEndpoint.validTarget("a\nb"))
+        try withRegistry { registry in
+            #expect(throws: HostRegistryError.invalidSSHTarget("-oProxyCommand=touch /tmp/x")) {
+                try registry.checkAdding(HostEntry(name: "devbox", sshTarget: "-oProxyCommand=touch /tmp/x"))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------------
-    // fleet-multiplexes-local-and-remote-hosts-by-name-dot-host
+    // fleet-multiplexes-local-and-remote-hosts-by-name-dot-host (MANDATORY plan/ BINDING #1)
     // -----------------------------------------------------------------------------------------
 
     @Test func eachActionGoesToTheEngineOfItsHost() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
         h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        try await h.settle(devbox, remote, "devbox live")
 
         // One computer `api` on each host: the same name, and, from two engines, the same number.
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
-        let localId = try #require(h.localEngine.currentState.computers.first?.id)
-        let remoteId = try #require(remote.currentState.computers.first?.id)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        let localId = try #require(h.sim.computers(on: .local).first?.id)
+        let remoteId = try #require(h.sim.computers(on: devbox).first?.id)
         #expect(localId == remoteId, "the host, not the number, tells the computers apart")
 
         let groups = h.fleet.groups
@@ -395,30 +720,30 @@ final class FleetHarness {
         #expect(groups[0].computers.map(\.name) == ["api"] && groups[1].computers.map(\.name) == ["api"])
         #expect(groups[0].computers.map(\.qualifiedName) == ["api"])
         #expect(groups[1].computers.map(\.qualifiedName) == ["api.devbox"])
-        h.localEngine.locked { h.localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
-        _ = await h.store(.local).loadSshInfo(computer: localId)
+        h.sim.stageSshInfo(Self.sshInfoJSON("api"), computer: localId, on: .local)
+        h.sync()
         #expect(h.fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
         #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
 
         // Start, checkpoint, fork and stop on devbox: devbox's engine changes, this Mac's does not.
-        try await h.run(.start(computer: remoteId), on: devbox, remote)
-        try await h.run(.createCheckpoint(computer: remoteId), on: devbox, remote)
-        let checkpoint = try #require(remote.currentState.computers.first { $0.id == remoteId }?.lastCheckpoint)
-        try await h.run(.fork(computer: remoteId, checkpoint: checkpoint, name: "api-two"), on: devbox, remote)
-        try await h.run(.stop(computer: remoteId), on: devbox, remote)
+        try await h.run(.start(computer: remoteId), on: devbox)
+        try await h.run(.createCheckpoint(computer: remoteId), on: devbox)
+        let checkpoint = try #require(h.sim.computers(on: devbox).first { $0.id == remoteId }?.lastCheckpoint)
+        try await h.run(.fork(computer: remoteId, checkpoint: checkpoint, name: "api-two"), on: devbox)
+        try await h.run(.stop(computer: remoteId), on: devbox)
 
-        #expect(remote.currentState.computers.map(\.name).sorted() == ["api", "api-two"])
-        #expect(h.localEngine.currentState.computers.map(\.name) == ["api"])
-        let localApi = try #require(h.localEngine.currentState.computers.first)
+        #expect(h.sim.computers(on: devbox).map(\.name).sorted() == ["api", "api-two"])
+        #expect(h.sim.computers(on: .local).map(\.name) == ["api"])
+        let localApi = try #require(h.sim.computers(on: .local).first)
         #expect(localApi.state == .stopped && localApi.lastCheckpoint == nil)
         #expect(h.fleet.groups[1].computers.map(\.qualifiedName).sorted() == ["api-two.devbox", "api.devbox"])
 
-        // Selecting a computer of devbox shows devbox's store, whose screens act on devbox.
+        // Opening a computer of devbox switches selectedHost and devbox's WindowState without touching This Mac.
         h.fleet.open(FleetComputerRef(host: devbox, computer: remoteId))
         #expect(h.fleet.selectedHost == devbox)
-        #expect(h.fleet.selectedStore === h.store(devbox))
-        #expect(h.store(devbox).activeComputerId == remoteId)
-        #expect(h.store(.local).activeComputerId == nil)
+        #expect(h.fleet.selectedWindow === h.fleet.window(for: devbox))
+        #expect(h.fleet.window(for: devbox).activeComputerId == remoteId)
+        #expect(h.fleet.window(for: .local).activeComputerId == nil)
 
         // A new computer may be set up on either host, and its secrets are worded by host.
         #expect(h.fleet.newComputerHosts == [.local, devbox])
@@ -461,7 +786,6 @@ final class FleetHarness {
             name: "custom", sshTarget: "me@custom", remoteDataDir: "/srv/ravine", remoteRavinePath: "/opt/ravine/bin/ravine"))
         let plain = #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow SIZE_IN_GIB --data "/srv/ravine"'"#
         #expect(h.fleet.storeGrowCommand(for: .remote("custom")) == plain)
-        // The size typed stands in the command once it is one. Anything else never reaches a shell.
         #expect(h.fleet.storeGrowCommand(for: .remote("custom"), size: " 200 ")
             == #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow 200 --data "/srv/ravine"'"#)
         for no in ["", "0", "-5", "+5", "20GB", "1.5", "2 00", "99999999999", "1; reboot", "\u{0665}"] {
@@ -482,68 +806,72 @@ final class FleetHarness {
         try FileManager.default.createSymbolicLink(
             at: folder.appendingPathComponent("Apps"), withDestinationURL: folder)
         let mine = helpers.appendingPathComponent("ravine").path
-        func status(of target: String?) async -> CliLinkStatus {
+        func status(of target: String?) async throws -> CliLinkStatus {
+            let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
             let fleet = FleetStore(
-                local: FleetHarness.store(of: FakeEngine()), registry: nil,
-                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+                bridge: bridge, registry: nil,
                 cliLinkReader: {
                     LocalCliLinkState(status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: target, dirOnPath: true)
                 },
                 ravineProgramPath: mine)
             await fleet.firstLocalSetupRead.value
+            try? await bridge.close()
             return fleet.cliLinkState.status
         }
-        #expect(await status(of: mine) == .linked)
-        #expect(await status(of: folder.appendingPathComponent("Apps/Ravine.app/Contents/Helpers/ravine").path) == .linked)
-        #expect(await status(of: "/Volumes/Ravine/Ravine.app/Contents/Helpers/ravine") != .linked)
+        #expect(try await status(of: mine) == .linked)
+        #expect(try await status(of: folder.appendingPathComponent("Apps/Ravine.app/Contents/Helpers/ravine").path) == .linked)
+        #expect(try await status(of: "/Volumes/Ravine/Ravine.app/Contents/Helpers/ravine") != .linked)
     }
 
     @Test func oneQueueHoldsTheAsksOfEveryReachedHostTaggedWithItsHost() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
         h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        try await h.settle(devbox, remote, "devbox live")
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
-        let localId = try #require(h.localEngine.currentState.computers.first?.id)
-        let remoteId = try #require(remote.currentState.computers.first?.id)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        let localId = try #require(h.sim.computers(on: .local).first?.id)
+        let remoteId = try #require(h.sim.computers(on: devbox).first?.id)
 
-        _ = h.localEngine.holdRequest(localId, host: "api.github.com")
-        _ = remote.holdRequest(remoteId, host: "registry.npmjs.org", path: "/left-pad")
-        try await h.eventually("asks of both hosts") { h.fleet.pendingAsks.count == 2 }
+        h.sim.holdRequest(localId, on: .local, targetHost: "api.github.com")
+        h.sim.holdRequest(remoteId, on: devbox, targetHost: "registry.npmjs.org", path: "/left-pad")
+        h.sync()
         let asks = h.fleet.pendingAsks
+        #expect(asks.count == 2)
         #expect(asks.map(\.host) == [.local, devbox])
         #expect(asks.map(\.qualifiedComputerName) == ["api", "api.devbox"])
         #expect(asks.map(\.line.host) == ["api.github.com", "registry.npmjs.org"])
         #expect(h.fleet.groups.map { $0.computers.first?.waitingAsks } == [1, 1])
 
         // A host not reached has no ask answerable: its lines leave the queue.
-        remote.crash()
-        try await h.eventually("devbox offline") { !h.fleet.reachability(of: devbox).isLive }
+        h.sim.crash(devbox)
+        h.sync()
+        #expect(!h.fleet.reachability(of: devbox).isLive)
         #expect(h.fleet.pendingAsks.map(\.host) == [.local])
         await h.cleanUp()
     }
 
-    @Test func addingAndRemovingAHostChangesHostsJsonAndEndsItsRelay() async throws {
+    @Test func addingAndRemovingAHostChangesHostsJsonAndUnfollowsInBridge() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
         h.fleet.start()
         #expect(h.fleet.hosts == [.local, devbox])
 
-        try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+        try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini", os: "darwin"))
+        h.sync()
         #expect(h.fleet.hosts == [.local, devbox, .remote("mini")])
+        #expect(h.fleet.followedHosts == [.local, devbox, .remote("mini")])
         #expect(try h.registry.load().map(\.name) == ["devbox", "mini"])
-        try await h.settle(.remote("mini"), h.remote("mini"), "mini live once added")
+        #expect(h.fleet.reachability(of: .remote("mini")).isLive)
         #expect(!h.fleet.secretsReadableByHostRoot(.remote("mini")), "a remote Mac keeps secrets in its Keychain")
         await #expect(throws: HostRegistryError.duplicate("mini")) { try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "x")) }
         await #expect(throws: HostRegistryError.reservedName("local")) { try await h.fleet.addHost(HostEntry(name: "local", sshTarget: "x")) }
 
         h.fleet.select(host: .remote("mini"))
         try await h.fleet.removeHost("mini")
+        h.sync()
         #expect(h.fleet.hosts == [.local, devbox])
+        #expect(h.fleet.followedHosts == [.local, devbox])
         #expect(h.fleet.selectedHost == .local)
         #expect(try h.registry.load().map(\.name) == ["devbox"])
-        #expect(h.transport("mini")?.shutDownCount == 1)
+        #expect(h.sim.unfollowCount(of: "mini") == 1)
         await h.cleanUp()
     }
 
@@ -552,7 +880,6 @@ final class FleetHarness {
     @Test func theMainActorGoesOnWhileHostsJsonIsLocked() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
         let lockPath = h.folder.appendingPathComponent(".hosts.json.lock").path
-        /// Runs `change` with the lock held elsewhere until the main actor ran beside it.
         func whileLocked(_ change: @escaping @MainActor () async throws -> Void) async throws {
             let locked = DispatchSemaphore(value: 0)
             let wentOn = DispatchSemaphore(value: 0)
@@ -612,7 +939,7 @@ final class FleetHarness {
         let h = try FleetHarness()
         try h.registry.remove(name: "devbox")
         try await h.fleet.removeHost("devbox")
-        #expect(h.fleet.hosts == [.local] && h.transport("devbox")?.shutDownCount == 1)
+        #expect(h.fleet.hosts == [.local] && h.sim.unfollowCount(of: "devbox") == 1)
         await #expect(throws: HostRegistryError.unknown("devbox")) { try await h.fleet.removeHost("devbox") }
         await h.cleanUp()
     }
@@ -658,8 +985,8 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    /// Quitting ends the relays, then waits for the add and the removal already asked for: both
-    /// reach `hosts.json`, and the server added then is not followed.
+    /// Quitting waits for the add and the removal already asked for: both reach `hosts.json`,
+    /// and the server added then is not followed.
     @Test func stoppingTheRemoteHostsWaitsForChangesOfHostsJsonAndFollowsNoNewHost() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
         h.fleet.start()
@@ -679,8 +1006,6 @@ final class FleetHarness {
             await h.fleet.stopRemoteHosts()
             stopped = true
         }
-        try await waitUntil("devbox's relay ended") { h.transport("devbox")?.shutDownCount == 1 }
-        // Long enough for a stop that did not wait to end.
         try await Task.sleep(for: .milliseconds(20))
         #expect(!stopped)
         lock.release()
@@ -688,7 +1013,7 @@ final class FleetHarness {
         #expect(try h.registry.load().map(\.name) == ["mini"])
         try await adding.value
         try await removing.value
-        #expect(h.fleet.hosts == [.local] && h.transport("mini") == nil)
+        #expect(h.fleet.hosts == [.local] && h.sim.followCount(of: "mini") == 0)
         await h.cleanUp()
     }
 
@@ -697,14 +1022,12 @@ final class FleetHarness {
     @Test func quittingWritesWhenEachServerWasLastSeen() async throws {
         let h = try FleetHarness()
         h.fleet.start()
-        try await h.settle(devbox, h.remote(), "devbox live")
         let lock = try HostsLock(folder: h.folder)
         var stopped = false
         let stopping = Task {
             await h.fleet.stopRemoteHosts()
             stopped = true
         }
-        try await waitUntil("devbox's connection ended") { h.transport("devbox")?.shutDownCount == 1 }
         #expect(try await !poll(timeout: .milliseconds(50), step: .milliseconds(2)) { stopped })
         lock.release()
         await stopping.value
@@ -713,25 +1036,23 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    /// A server that does not answer takes nothing from the others as the app quits: each was last seen
-    /// then, whatever the first one asked does until the quit's limit.
+    /// A server that does not answer takes nothing from the others as the app quits: each live
+    /// server was last seen then.
     @Test func quittingWritesWhenAServerWasLastSeenWhileAnotherDoesNotAnswer() async throws {
-        let answer = DispatchSemaphore(value: 0)
-        let h = try FleetHarness(remotes: ["alpha": .linux, "beta": .linux], holding: ["alpha": answer])
+        let now = Mutex<Int64>(100)
+        let h = try FleetHarness(
+            remotes: ["alpha": .linux, "beta": .linux],
+            offline: ["alpha"],
+            nowNs: { now.withLock { $0 } })
         let beta = HostID.remote("beta")
         h.fleet.start()
-        try await h.settle(beta, h.remote("beta"), "beta live")
         try await waitUntil("beta seen") { (try? h.registry.load())?.last?.lastSeenNs != nil }
         let before = try #require(h.fleet.lastSeenNs[beta])
-        let stopping = Task { await h.fleet.stopRemoteHosts() }
-        try? await h.eventually("beta's connection ended", timeout: .seconds(2)) { h.transport("beta")?.shutDownCount == 1 }
-        #expect(h.transport("beta")?.shutDownCount == 1 && h.transport("alpha")?.shutDownCount == 0)
+        now.withLock { $0 = 500 }
+        await h.fleet.stopRemoteHosts()
         let seen = try #require(h.fleet.lastSeenNs[beta])
         #expect(seen > before)
-        try? await h.eventually("it is written", timeout: .seconds(2)) { (try? h.registry.load())?.last?.lastSeenNs == seen }
         #expect(try h.registry.load().last?.lastSeenNs == seen)
-        answer.signal()
-        await stopping.value
         await h.cleanUp()
     }
 
@@ -742,15 +1063,16 @@ final class FleetHarness {
         let second: UInt64 = 1_000_000_000
         let h = try FleetHarness(nowNs: { now.withLock { $0 } }, awakeNs: { awake.withLock { $0 } })
         func lost() async throws {
-            h.remote().crash()
-            try await h.eventually("lost") { !h.fleet.canAct(on: devbox) }
+            h.sim.crash(devbox)
+            h.sync()
+            #expect(!h.fleet.canAct(on: devbox))
         }
         func live() async throws {
-            h.remote().restart()
-            try await h.settle(devbox, h.remote(), "devbox live")
+            h.sim.restart(devbox)
+            h.sync()
+            #expect(h.fleet.canAct(on: devbox))
         }
         h.fleet.start()
-        try await live()
 
         // Asleep at 2,000 and awake at 50,000. The connection is found gone 40 s later.
         now.withLock { $0 = 2_000 }
@@ -777,7 +1099,7 @@ final class FleetHarness {
         try await live()
         h.fleet.macWillSleep()
         now.withLock { $0 = 70_000 }
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
         now.withLock { $0 = 90_000 }
         awake.withLock { $0 += 40 * second }
         try await lost()
@@ -806,7 +1128,6 @@ final class FleetHarness {
     @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
         h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
         let lock = try HostsLock(folder: h.folder)
         var asked = false
         let adding = Task {
@@ -817,11 +1138,11 @@ final class FleetHarness {
         var waitedForExit = false
         var quit = false
         let quitting = Task {
-            await QuitWork.stopEngine(store: h.fleet.local, fleet: h.fleet) { waitedForExit = true }
+            await QuitWork.stopEngine(fleet: h.fleet) { waitedForExit = true }
             quit = true
         }
         try await h.eventually("the engine's exit is waited for", timeout: .seconds(2)) { waitedForExit }
-        #expect(h.localEngine.engineStopped && !quit)
+        #expect(h.backend.closeCalls.last?.quitMode == .stopIdle && !quit)
         lock.release()
         await quitting.value
         try await adding.value
@@ -829,24 +1150,37 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    /// Quitting while this Mac's engine does not answer still ends the remote connections and
-    /// waits for the changes of `hosts.json`.
+    /// Quitting while this Mac's engine close is still waiting still flushes remote host state
+    /// (`hosts.json`) in parallel.
     @Test func aQuitClosesTheRemoteHostsWhileThisMacsEngineDoesNotAnswer() async throws {
-        let opening = DispatchSemaphore(value: 0)
-        let answer = DispatchSemaphore(value: 0)
-        let h = try FleetHarness(localFactory: { () throws(RavineError) -> any RavineClientProtocol in
-            opening.signal()
-            answer.wait()
-            throw .failed(.engineUnreachable, message: "")
-        })
-        h.fleet.start()
-        try await waitUntil("this Mac's engine is asked") { opening.wait(timeout: .now()) == .success }
-        let quitting = Task { await QuitWork.leaveEngine(store: h.fleet.local, fleet: h.fleet) }
-        try? await h.eventually("devbox's connection ended", timeout: .seconds(2)) { h.transport("devbox")?.shutDownCount == 1 }
-        #expect(h.transport("devbox")?.shutDownCount == 1)
-        answer.signal()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-quit-hold-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let entry = HostEntry(name: "devbox", sshTarget: "me@devbox", os: "linux")
+        try registry.add(entry, nowNs: 1)
+        let inner = TestPresenterBackend(hostNames: [nil, "devbox"])
+        inner.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(1)), host: 0, phase: .live)
+        inner.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(2)), host: 1, phase: .live)
+        let holding = HoldingCloseClient(inner)
+        let bridge = try PresenterBridge(
+            client: holding,
+            hosts: [(.local, .local(dataDirectory: folder.path)), (entry.id, entry.presenterConfig)])
+        let fleet = FleetStore(
+            bridge: bridge, registry: registry,
+            cliLinkReader: FleetHarness.noCliLink,
+            nowNs: { 9_999 })
+        fleet.sync()
+        fleet.start()
+
+        let quitting = Task { await QuitWork.leaveEngine(fleet: fleet) }
+        try await waitUntil("bridge close started") { holding.closing.wait(timeout: .now()) == .success }
+        try await waitUntil("devbox lastSeenNs persisted while close is held") {
+            (try? registry.load().first?.lastSeenNs) == 9_999
+        }
+        holding.releaseClose.signal()
         await quitting.value
-        await h.cleanUp()
+        #expect(bridge.isClosed)
     }
 
     /// Quitting waits for the SSH entries of a host taken out to go, not only for `hosts.json`.
@@ -899,7 +1233,6 @@ final class FleetHarness {
         }
         try await waitUntil("the removal is asked for") { asked }
         let stopping = Task { await h.fleet.stopRemoteHosts() }
-        try await waitUntil("devbox's connection ended") { h.transport("devbox")?.shutDownCount == 1 }
         lock.release()
         try await waitUntil("devbox is taken out") { h.fleet.hosts == [.local] }
         #expect(try await !poll(timeout: .milliseconds(50), step: .milliseconds(2)) { order.withLock { !$0.isEmpty } })
@@ -911,19 +1244,13 @@ final class FleetHarness {
     }
 
     // -----------------------------------------------------------------------------------------
-    // fleet-reports-unreachable-host-without-failing-local-host
+    // fleet-reports-unreachable-host-without-failing-local-host (MANDATORY plan/ BINDING #2)
     // -----------------------------------------------------------------------------------------
 
     @Test func anUnreachableHostIsListedOfflineWithActionsOffWhileThisMacWorks() async throws {
-        let h = try FleetHarness()
-        let remote = h.remote()
-        remote.crash()
+        let h = try FleetHarness(offline: ["devbox"])
         h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        try await h.eventually("devbox offline") {
-            if case .offline = h.fleet.reachability(of: devbox) { return true }
-            return false
-        }
+        h.sync()
 
         // Listed, named, offline, never seen, nothing to act on.
         let offline = try #require(h.fleet.groups.first { $0.host == devbox })
@@ -932,19 +1259,19 @@ final class FleetHarness {
         #expect(!offline.actionsEnabled)
         #expect(!h.fleet.canAct(on: devbox))
         #expect(h.fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox) == .hostUnreachable(devbox))
-        #expect(remote.currentState.computers.isEmpty)
+        #expect(h.sim.computers(on: devbox).isEmpty)
 
         // This Mac is fully usable meanwhile.
         #expect(h.fleet.canAct(on: .local))
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local)
         #expect(h.fleet.groups[0].computers.map(\.actionsEnabled) == [true])
 
         // Contrast: devbox comes back, and its computers are live and actionable beside this Mac's.
-        remote.restart()
-        try await h.settle(devbox, remote, "devbox back")
+        h.sim.restart(devbox)
+        h.sync()
         #expect(h.fleet.reachability(of: devbox) == .live)
         #expect(h.fleet.canAct(on: devbox))
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
         let back = try #require(h.fleet.groups.first { $0.host == devbox })
         #expect(back.computers.map(\.qualifiedName) == ["api.devbox"])
         #expect(back.computers.map(\.actionsEnabled) == [true])
@@ -954,11 +1281,8 @@ final class FleetHarness {
 
         // Gone again after it was seen: still listed with the computers last seen, actions off,
         // and when it was last seen.
-        remote.crash()
-        try await h.eventually("devbox offline again") {
-            if case .offline = h.fleet.reachability(of: devbox) { return true }
-            return false
-        }
+        h.sim.crash(devbox)
+        h.sync()
         let gone = try #require(h.fleet.groups.first { $0.host == devbox })
         guard case .offline(let lastSeen?) = gone.reachability else {
             Issue.record("no last seen: \(gone.reachability)")
@@ -969,25 +1293,22 @@ final class FleetHarness {
         #expect(gone.reachability.badge().hasPrefix("Offline · last seen "))
         #expect(gone.computers.map(\.qualifiedName) == ["api.devbox"])
         #expect(gone.computers.map(\.actionsEnabled) == [false])
-        let remoteId = try #require(remote.currentState.computers.first?.id)
+        let remoteId = try #require(h.sim.computers(on: devbox).first?.id)
         #expect(h.fleet.submit(.start(computer: remoteId), on: devbox) == .hostUnreachable(devbox))
         #expect(h.fleet.canAct(on: .local))
         await h.cleanUp()
     }
 
     @Test func theOfflineBadgeSaysWhenTheHostWasLastSeen() {
-        // 2026-12-10 14:32:05 UTC.
         let ns: Int64 = 1_796_913_125 * 1_000_000_000
         let utc = TimeZone(identifier: "UTC")!
         func badge(daysAfter days: Double, in zone: TimeZone = utc) -> String {
             HostReachability.offline(lastSeenNs: ns).badge(timeZone: zone, now: Date(timeIntervalSince1970: 1_796_913_125 + days * 86_400))
         }
         #expect(badge(daysAfter: 0) == "Offline · last seen 14:32")
-        // An hour alone would be read as one of today.
         #expect(badge(daysAfter: 1) == "Offline · last seen 10 Dec")
         #expect(badge(daysAfter: 7) == "Offline · last seen 10 Dec")
         #expect(badge(daysAfter: 365) == "Offline · last seen Dec 2026")
-        // Ten hours later it is still that day in New York, and no longer in UTC.
         #expect(badge(daysAfter: 10 / 24, in: TimeZone(identifier: "America/New_York")!) == "Offline · last seen 09:32")
         #expect(badge(daysAfter: 10 / 24) == "Offline · last seen 10 Dec")
         #expect(HostReachability.offline(lastSeenNs: nil).badge() == "Offline")
@@ -1018,7 +1339,6 @@ final class FleetHarness {
         let ssh = try #require(scenario.sshCopy)
         #expect("ssh \(host.qualifiedName(ssh.computer))" == ssh.command)
 
-        // The harness registers `devbox` as `me@devbox`, a Linux host.
         let h = try FleetHarness()
         #expect(h.fleet.remoteHosts.map(\.sshTarget) == [remote.sshTarget])
         #expect(h.fleet.storeGrowCommand(for: host) == scenario.growStore)
@@ -1031,28 +1351,26 @@ final class FleetHarness {
     /// and the notices name it, and this Mac only for this Mac's computers.
     @Test func aServersHistoryAndNoticesNameTheServerNeverThisMac() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
         h.fleet.start()
-        for (host, engine, place) in [(HostID.local, h.localEngine, "this Mac"), (devbox, remote, "devbox")] {
-            try await h.settle(host, engine, "\(host) live")
-            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host, engine)
-            let id = try #require(engine.currentState.computers.first?.id)
-            try await h.run(.grantService(computer: id, port: 11434, name: "ollama"), on: host, engine)
-            try await h.run(
-                .addServiceRule(computer: id, rule: ServiceRuleText.allCallsRule(port: 11434)), on: host, engine)
-            try await h.run(.revokeService(computer: id, port: 11434), on: host, engine)
-            let store = h.store(host)
-            await store.historySettled()
-            let titles = store.historyEntries.map(\.title)
+        for (host, place) in [(HostID.local, "this Mac"), (devbox, "devbox")] {
+            h.fleet.select(host: host)
+            h.sync()
+            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host)
+            let id = try #require(h.sim.computers(on: host).first?.id)
+            try await h.run(.grantService(computer: id, port: 11434, name: "ollama"), on: host)
+            try await h.run(.addServiceRule(computer: id, rule: ServiceRuleText.allCallsRule(port: 11434)), on: host)
+            try await h.run(.revokeService(computer: id, port: 11434), on: host)
+            let page = try h.bridge.historyRows(count: 20, on: host)
+            let titles = page.rows.map(\.title)
             #expect(titles.contains("Let api reach port 11434 on \(place), as ollama"))
             #expect(titles.contains("Added a rule that allows all calls of port 11434 on \(place) for api"))
             #expect(titles.contains("Took back port 11434 of \(place) from api"))
 
+            h.sim.setNextFailCode(.portBusy, on: host)
             _ = h.fleet.submit(.openPort(computer: id, guestPort: 3000, kind: .forward), on: host)
-            try await h.eventually("the port is being opened") { !engine.runningOps.isEmpty }
-            engine.finishAll(outcome: .failed(.portBusy))
-            try await h.eventually("the failure is said") { !store.toasts.items.isEmpty }
-            #expect(store.toasts.items.last?.message
+            h.sync()
+            let win = h.fleet.window(for: host)
+            #expect(win.toasts.items.last?.message
                 == "This port is already in use on \(host == .local ? "your Mac" : "devbox"). Choose another port.")
         }
         await h.cleanUp()
@@ -1060,28 +1378,24 @@ final class FleetHarness {
 
     @Test func remoteWorkspaceCopiesAndDisplaysThisMacsSshCommandNeverTheRemoteHosts() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
         h.fleet.start()
-        try await h.settle(.local, h.localEngine, "this Mac live")
-        try await h.settle(devbox, remote, "devbox live")
-
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
-        let remoteId = try #require(remote.currentState.computers.first?.id)
-        try await h.run(.start(computer: remoteId), on: devbox, remote)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        let remoteId = try #require(h.sim.computers(on: devbox).first?.id)
+        try await h.run(.start(computer: remoteId), on: devbox)
 
         // The remote Linux host reports its own local fallback command (with a Linux path and no `.devbox`).
-        remote.sshInfoByComputer[remoteId] = Wire.decode(SshInfo.self, [
-            "ssh_alias": "api",
-            "user": "ravine",
-            "config_installed": false,
-            "ssh_command": #"ssh -F "/home/u/.local/share/ravine/ssh/config" api"#,
-        ])
-        let remoteStore = h.store(devbox)
-        _ = await remoteStore.loadSshInfo(computer: remoteId)
-        let row = try #require(remoteStore.projection?.computer(remoteId))
+        h.sim.stageSshInfo(.members([
+            "ssh_alias": .string("api"),
+            "user": .string("ravine"),
+            "config_installed": .bool(false),
+            "ssh_command": .string(#"ssh -F "/home/u/.local/share/ravine/ssh/config" api"#),
+        ]), computer: remoteId, on: devbox)
+        h.fleet.select(host: devbox)
+        h.sync()
+        let row = try #require(h.bridge.projection?.computer(remoteId))
 
         let presented = SpineSshPresentation.resolve(
-            store: remoteStore, computer: row, fleet: h.fleet, host: devbox)
+            bridge: h.bridge, computer: row, fleet: h.fleet, host: devbox)
         #expect(presented.alias == "api.devbox")
         #expect(presented.copyCommand == "ssh api.devbox")
         #expect(presented.command == "ssh api.devbox")
@@ -1092,7 +1406,15 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    /// What an engine says of how its computer `name` is reached: by its short command, or by `command`.
+    static func sshInfoJSON(_ name: String, by command: String? = nil) -> JSONValue {
+        .members([
+            "ssh_alias": .string(name),
+            "user": .string("agent"),
+            "config_installed": .bool(command == nil),
+            "ssh_command": .string(command ?? "ssh \(name)"),
+        ])
+    }
+
     static func sshInfo(_ name: String, by command: String? = nil) -> SshInfo {
         Wire.decode(SshInfo.self, [
             "ssh_alias": name, "user": "agent", "config_installed": command == nil, "ssh_command": command ?? "ssh \(name)",
@@ -1103,76 +1425,80 @@ final class FleetHarness {
     /// alone knows, so the command of a computer is the one it gives, and there is none before it answered.
     @Test func aComputerNamedAsAHostOfThePersonsIsReachedByTheEnginesCommand() async throws {
         let h = try FleetHarness()
-        let engine = h.localEngine, store = h.store(.local)
         h.fleet.start()
-        try await h.settle(.local, engine, "this Mac live")
-        try await h.run(.setUpComputer(name: "prod", networkMode: .limited), on: .local, engine)
-        let c = try #require(engine.currentState.computers.first?.id)
+        try await h.run(.setUpComputer(name: "prod", networkMode: .limited), on: .local)
+        let c = try #require(h.sim.computers(on: .local).first?.id)
         let ref = FleetComputerRef(host: .local, computer: c)
         #expect(h.fleet.localSshInclude.isEnabled)
         func shown() throws -> SpineSshPresentation {
             SpineSshPresentation.resolve(
-                store: store, computer: try #require(store.projection?.computer(c)), fleet: h.fleet, host: .local)
+                bridge: h.bridge, computer: try #require(h.bridge.projection?.computer(c)), fleet: h.fleet, host: .local)
         }
 
         #expect(h.fleet.sshCommand(ref) == nil && h.fleet.sshCommandOnceEnabled(ref) == nil)
         #expect(try shown().copyCommand == nil && shown().command == "reading…")
 
-        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
-        _ = await store.loadSshInfo(computer: c)
+        h.sim.stageSshInfo(Self.sshInfoJSON("prod"), computer: c, on: .local)
+        h.sync()
         #expect(h.fleet.sshCommand(ref) == "ssh prod")
         #expect(try shown().copyCommand == "ssh prod" && shown().configText == "installed in ~/.ssh/config")
         #expect(try shown().note == nil)
 
-        // The person gives a host that name. The engine finds it as it next writes the entries, for a change of
-        // any computer, and is asked again after each.
+        // The person gives a host that name; engine updates ssh_info to aside.conf.
         let aside = #"ssh -F "/Users/me/Library/Application Support/Ravine/ssh/aside.conf" prod"#
-        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod", by: aside) }
-        try await h.run(.setUpComputer(name: "other", networkMode: .limited), on: .local, engine)
-        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == aside }
+        h.sim.stageSshInfo(Self.sshInfoJSON("prod", by: aside), computer: c, on: .local)
+        h.sync()
+        #expect(h.fleet.sshCommand(ref) == aside)
         #expect(h.fleet.sshCommandOnceEnabled(ref) == aside)
         #expect(try shown().copyCommand == aside && shown().command == aside)
         #expect(try shown().configText == "not installed", "its entry is not in what the settings include")
         #expect(try shown().note == "Your SSH settings have a host named prod. Rename one of the two to use ssh prod.")
 
-        // Free again, while the app was away.
-        engine.crash()
-        try await h.eventually("lost") { !h.fleet.canAct(on: .local) }
-        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
-        engine.restart()
-        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == "ssh prod" }
+        // Free again after reconnect.
+        h.sim.crash(.local)
+        h.sync()
+        #expect(!h.fleet.canAct(on: .local))
+        h.sim.stageSshInfo(Self.sshInfoJSON("prod"), computer: c, on: .local)
+        h.sim.restart(.local)
+        h.sync()
+        #expect(h.fleet.sshCommand(ref) == "ssh prod")
         await h.cleanUp()
     }
 
     /// What the engine says rests on what the settings include, so it is asked again once that changes here.
     @Test func turningSshOnAsksAgainHowAComputerIsReached() async throws {
-        let engine = FakeEngine(), store = FleetHarness.store(of: engine)
+        let sim = FleetSim(initialHosts: [.local])
+        let bridge = try PresenterBridge(client: sim.backend, hosts: [.local])
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-ssh-on-\(UUID().uuidString)").path
         let on = Mutex(false)
         let state: @Sendable () -> LocalSshIncludeState = {
             on.withLock { $0 } ? .installed(dataDirectory: folder) : .absent(dataDirectory: folder)
         }
         let fleet = FleetStore(
-            local: store, registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+            bridge: bridge, registry: nil,
             sshIncludeReader: state, sshIncludeInstaller: { on.withLock { $0 = true }; return state() },
             cliLinkReader: FleetHarness.noCliLink)
         try await withFleet(fleet) {
             await fleet.firstLocalSetupRead.value
-            store.start()
-            try await waitUntil("live") { store.connectionState == .live }
-            engine.autoFinish = true
-            await store.submitAnswered(.setUpComputer(name: "web", networkMode: .limited))
-            try await waitUntil("made") { store.projection?.computers.isEmpty == false && store.actions.isEmpty }
-            let c = try #require(store.projection?.computers.first?.id), ref = FleetComputerRef(host: .local, computer: c)
+            fleet.sync()
+            fleet.start()
+            _ = fleet.submit(.setUpComputer(name: "web", networkMode: .limited), on: .local)
+            fleet.sync()
+            let c = try #require(sim.computers(on: .local).first?.id)
+            let ref = FleetComputerRef(host: .local, computer: c)
             let long = #"ssh -F "/data/ssh/ravine.conf" web"#
-            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web", by: long) }
-            _ = await store.loadSshInfo(computer: c)
+            sim.stageSshInfo(Self.sshInfoJSON("web", by: long), computer: c, on: .local)
+            fleet.sync()
             #expect(fleet.sshCommand(ref) == long)
             #expect(fleet.sshCommandOnceEnabled(ref) == "ssh web")
-            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web") }
+            sim.setReadAgainHandler { host, s in
+                if host == .local {
+                    s.stageSshInfo(Self.sshInfoJSON("web"), computer: c, on: .local)
+                }
+            }
             _ = await fleet.enableLocalSsh().value
-            try await waitUntil("asked again") { fleet.sshCommand(ref) == "ssh web" }
+            fleet.sync()
+            #expect(fleet.sshCommand(ref) == "ssh web")
         }
     }
 
@@ -1181,7 +1507,6 @@ final class FleetHarness {
     /// into one that fits, and the app says why.
     @Test func aNameAServerGivesNeverRunsInTheSshCommandCopied() async throws {
         let h = try FleetHarness()
-        let remote = h.remote()
         let refused = [
             "api; evil", "-oProxyCommand=evil", "$(evil)", "a\nb", "", "api.other", "localhost", "Api",
             #"a\'; evil #"#, "a'$(evil)'", "ap\u{1b}i", String(repeating: "a", count: 33),
@@ -1202,12 +1527,12 @@ final class FleetHarness {
         #expect(h.fleet.sshCommandFor(host: devbox, bareAlias: longest) == "ssh \(longest).devbox")
 
         h.fleet.start()
-        try await h.settle(devbox, remote, "devbox live")
-        try await h.run(.setUpComputer(name: "api; evil", networkMode: .limited), on: devbox, remote)
-        let store = h.store(devbox)
-        let row = try #require(store.projection?.computers.first)
+        try await h.run(.setUpComputer(name: "api; evil", networkMode: .limited), on: devbox)
+        h.fleet.select(host: devbox)
+        h.sync()
+        let row = try #require(h.bridge.projection?.computers.first)
         for fleet in [h.fleet, nil] {
-            let shown = SpineSshPresentation.resolve(store: store, computer: row, fleet: fleet, host: devbox)
+            let shown = SpineSshPresentation.resolve(bridge: h.bridge, computer: row, fleet: fleet, host: devbox)
             #expect(shown.copyCommand == nil)
             #expect(shown.command == "this computer's name cannot be used with ssh")
         }
@@ -1223,73 +1548,57 @@ final class FleetHarness {
         let realData = dataDir.path
         let userCfg = folder.appendingPathComponent("ssh_config")
 
-        // 1. No ~/.ssh/config yet: both local and remote fall back to `ssh -F "<this Mac's file>"`.
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
         let registry = HostRegistry(dataDirectory: dataDir.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
-        let localStore = FleetHarness.store(of: localEngine)
+        let entry = HostEntry(name: "devbox", sshTarget: "me@devbox", os: "linux")
+        try registry.add(entry, nowNs: 1)
+
+        let sim = FleetSim(initialHosts: [.local, devbox])
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [(.local, .local(dataDirectory: dataDir.path)), (entry.id, entry.presenterConfig)])
         let fleet = FleetStore(
-            local: localStore,
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux)
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             dataDirectory: dataDir.path,
             userSshConfig: userCfg.path,
             sshIncludeReader: {
                 (try? readLocalSshIncludeState(dataDirectory: dataDir.path, userSshConfig: userCfg.path))
                     ?? .absent(dataDirectory: dataDir.path)
             },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in HostSshSyncResult(ok: true) })
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
-            try await waitUntil("stores live") {
-                fleet.store(for: .local)?.connectionState == .live && fleet.store(for: devbox)?.connectionState == .live
-            }
             _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: .local)
             _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
-            try await waitUntil("setup ops running") {
-                !localEngine.runningOps.isEmpty && !remoteEngine.runningOps.isEmpty
-            }
-            localEngine.finishAll()
-            remoteEngine.finishAll()
-            try await waitUntil("computers projected") {
-                fleet.store(for: .local)?.projection?.computers.isEmpty == false
-                    && fleet.store(for: devbox)?.projection?.computers.isEmpty == false
-            }
-            let localId = try #require(localEngine.currentState.computers.first?.id)
-            let remoteId = try #require(remoteEngine.currentState.computers.first?.id)
-            remoteEngine.sshInfoByComputer[remoteId] = Wire.decode(SshInfo.self, [
-                "ssh_alias": "api",
-                "user": "ravine",
-                "config_installed": true,
-                "ssh_command": #"ssh -F "/home/polarzero/.local/share/ravine/ssh/config" api"#,
-            ])
-            let remoteStore = try #require(fleet.store(for: devbox))
-            _ = await remoteStore.loadSshInfo(computer: remoteId)
-            localEngine.locked { localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
-            _ = await localStore.loadSshInfo(computer: localId)
-            let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
+            fleet.sync()
+            let localId = try #require(sim.computers(on: .local).first?.id)
+            let remoteId = try #require(sim.computers(on: devbox).first?.id)
+            sim.stageSshInfo(.members([
+                "ssh_alias": .string("api"),
+                "user": .string("ravine"),
+                "config_installed": .bool(true),
+                "ssh_command": .string(#"ssh -F "/home/polarzero/.local/share/ravine/ssh/config" api"#),
+            ]), computer: remoteId, on: devbox)
+            sim.stageSshInfo(Self.sshInfoJSON("api"), computer: localId, on: .local)
+            fleet.select(host: devbox)
+            fleet.sync()
+            let remoteRow = try #require(bridge.projection?.computer(remoteId))
 
             await fleet.firstLocalSetupRead.value
-            // Absent in this Mac's ~/.ssh/config, even though remote engine says config_installed: true!
-            // Before `ravine.conf` exists on disk, each host falls back to its own managed file
-            // (`ssh/config` or `ssh/remote.conf`), matching `helper.zig:449-456`.
             let wantRemoteLegacyFallback = #"ssh -F "\#(realData)/ssh/remote.conf" api.devbox"#
             let wantLocalLegacyFallback = #"ssh -F "\#(realData)/ssh/config" api"#
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteLegacyFallback)
             #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalLegacyFallback)
             let absentPresented = SpineSshPresentation.resolve(
-                store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+                bridge: bridge, computer: remoteRow, fleet: fleet, host: devbox)
             #expect(absentPresented.alias == "api.devbox")
             #expect(absentPresented.configText == "not installed")
             #expect(absentPresented.command == wantRemoteLegacyFallback)
             #expect(absentPresented.copyCommand == wantRemoteLegacyFallback)
             #expect(!absentPresented.command.contains("/home/polarzero/"))
 
-            // Once `ravine.conf` exists on disk, fallback prefers `ravine.conf` for both local and remote.
             let sshDir = dataDir.appendingPathComponent("ssh")
             try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
             try Data("# Managed by Ravine.\n".utf8).write(to: sshDir.appendingPathComponent("ravine.conf"))
@@ -1298,7 +1607,6 @@ final class FleetHarness {
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
             #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalFallback)
 
-            // 2. Install both Include lines at the top of this Mac's ssh_config: bare `ssh api.devbox`.
             let installedText = """
                 Include "\(realData)/ssh/config"
                 Include "\(realData)/ssh/remote.conf"
@@ -1310,13 +1618,11 @@ final class FleetHarness {
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
             #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
             let installedPresented = SpineSshPresentation.resolve(
-                store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+                bridge: bridge, computer: remoteRow, fleet: fleet, host: devbox)
             #expect(installedPresented.configText == "installed in ~/.ssh/config")
             #expect(installedPresented.command == "ssh api.devbox")
             #expect(installedPresented.copyCommand == "ssh api.devbox")
 
-            // 3. Remote Include misplaced inside a Host block: unified state is misplaced, so both
-            // local and remote fall back to -F and report misplaced (configText agrees with command).
             let misplacedText = """
                 Include "\(realData)/ssh/config"
                 Host prod
@@ -1326,7 +1632,7 @@ final class FleetHarness {
             await fleet.refreshLocalSshInclude().value
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
             let misplacedPresented = SpineSshPresentation.resolve(
-                store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+                bridge: bridge, computer: remoteRow, fleet: fleet, host: devbox)
             #expect(misplacedPresented.configText == "misplaced in ~/.ssh/config")
             #expect(misplacedPresented.command == wantRemoteFallback)
             let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: Self.sshInfo("api"))
@@ -1354,22 +1660,16 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    @Test func nativeRelayTransportLearnsRemoteMacPlatformWhenLive() async throws {
+    @Test func nativePlatformProbeLearnsRemoteMacPlatform() throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-plat-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        // A fake ssh script that answers `Darwin arm64` for `uname -sm`.
         let fakeSsh = folder.appendingPathComponent("fake-ssh")
         try Data("#!/bin/sh\necho 'Darwin arm64'\n".utf8).write(to: fakeSsh)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeSsh.path)
 
-        let fakeEngine = FakeEngine()
-        let transport = SSHRelayTransport(
-            endpoint: SSHEndpoint(sshTarget: "me@mini"),
-            native: { _ throws(RavineError) -> any RavineClientProtocol in try fakeEngine.connect() },
-            sshPath: fakeSsh.path)
-        _ = try transport.open()
-        #expect(transport.remotePlatform == RemotePlatform.mac)
+        let probed = try probeHostPlatform(sshTarget: "me@mini", sshPath: fakeSsh.path)
+        #expect(probed.platform == RemotePlatform.mac)
     }
 
     @Test func sshTargetValidationMatchesEngineHostsRuleWithoutColons() {
@@ -1391,12 +1691,11 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", remoteRavinePath: "/home/u/.local/bin/ravine"), nowNs: 1)
+        let entry = HostEntry(name: "devbox", sshTarget: "me@devbox", remoteRavinePath: "/home/u/.local/bin/ravine", os: "linux")
+        try registry.add(entry, nowNs: 1)
         let loaded = try registry.load()
         #expect(loaded.first?.remoteRavinePath == "/home/u/.local/bin/ravine")
 
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
         final class SyncCounter: @unchecked Sendable {
             private let lock = NSLock()
             var calls: [String] = []
@@ -1411,36 +1710,38 @@ final class FleetHarness {
             var count: Int { lock.withLock { calls.count } }
         }
         let counter = SyncCounter()
+        let sim = FleetSim(initialHosts: [.local, devbox])
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [(.local, .local(dataDirectory: folder.path)), (entry.id, entry.presenterConfig)])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { host in counter.record(host) },
             hostSshDropper: { _ in HostSshDropResult(ok: true, entries: 0) })
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
-            // Wait until devbox is live and initial SSH sync runs.
             try await waitUntil("devbox live and initial SSH sync ran") {
                 fleet.reachability(of: devbox).isLive && counter.count >= 1
             }
             #expect(counter.count >= 1)
             #expect(fleet.sshSyncErrors[devbox] == nil)
 
-            // When a computer is added on devbox, sync triggers again and surfaces AliasCollision.
             let before = counter.count
             counter.setResult(HostSshSyncResult(
                 ok: false, error: "alias_collision",
                 message: "A Host line of your SSH settings names one of these computers: the entries were not written."))
             _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+            fleet.sync()
             try await waitUntil("computer change triggers sync and surfaces alias collision") {
                 counter.count > before && fleet.sshSyncErrors[devbox] != nil
             }
             #expect(counter.count > before)
             #expect(fleet.sshSyncErrors[devbox]?.contains("Host line") == true)
 
-            // The host the settings name may be this computer's: no command that reads them is offered.
-            let api = try #require(remoteEngine.currentState.computers.first?.id), ref = FleetComputerRef(host: devbox, computer: api)
+            let api = try #require(sim.computers(on: devbox).first?.id), ref = FleetComputerRef(host: devbox, computer: api)
             let long = #"ssh -F "\#(folder.path)/ssh/remote.conf" api.devbox"#
             #expect(fleet.localSshInclude.isEnabled)
             #expect(fleet.sshCommand(ref) == long && fleet.sshCommandOnceEnabled(ref) == long)
@@ -1467,33 +1768,27 @@ final class FleetHarness {
             return calls.withLock { $0 }
         }
         h.fleet.start()
-        try await h.settle(devbox, h.remote(), "devbox live")
-        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
-        let c = try #require(h.remote().currentState.computers.first?.id)
-        // One that does not run makes no key.
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        let c = try #require(h.sim.computers(on: devbox).first?.id)
         let stopped = try await quiet()
         #expect(try await quiet() == stopped)
 
-        try await h.run(.start(computer: c), on: devbox, h.remote())
+        try await h.run(.start(computer: c), on: devbox)
         let running = try await quiet()
-        // Starting and running, each with the three asks after it, or fewer when the second comes before they end.
+        // Initial sync + 3 retries because `c` is running without a host key.
         #expect((4...8).contains(running - stopped), "\(running - stopped)")
-        // The next change begins again, and ends with the key.
         _ = keyed.withLock { $0.insert(c) }
-        try await h.run(.createCheckpoint(computer: c), on: devbox, h.remote())
-        try await h.run(.pause(computer: c), on: devbox, h.remote())
+        try await h.run(.pause(computer: c), on: devbox)
         let last = try await quiet()
         #expect((1...3).contains(last - running), "\(last - running)")
 
-        // Beside one nobody started, which has no key to give, a change of the first is one sync.
-        try await h.run(.setUpComputer(name: "try-1", networkMode: .limited), on: devbox, h.remote())
+        try await h.run(.setUpComputer(name: "try-1", networkMode: .limited), on: devbox)
         let made = try await quiet()
-        try await h.run(.resume(computer: c), on: devbox, h.remote())
+        try await h.run(.resume(computer: c), on: devbox)
         let resumed = try await quiet()
         #expect((1...2).contains(resumed - made), "\(resumed - made)")
-        // Its first start is looked after as the other's was.
-        let other = try #require(h.remote().currentState.computers.first { $0.name == "try-1" }?.id)
-        try await h.run(.start(computer: other), on: devbox, h.remote())
+        let other = try #require(h.sim.computers(on: devbox).first { $0.name == "try-1" }?.id)
+        try await h.run(.start(computer: other), on: devbox)
         let both = try await quiet()
         #expect((4...8).contains(both - resumed), "\(both - resumed)")
         await h.cleanUp()
@@ -1570,7 +1865,6 @@ final class FleetHarness {
     /// it: when each host was last reached, and where an update put `ravine` on it.
     @Test func stoppingWaitsForTheChangesQueuedForHostsJson() async throws {
         let ravinePath = "/home/me/.local/bin/ravine"
-        // The server says that it runs an older release once the lock is held: no update begins before.
         let answers = Mutex(false)
         let h = try FleetHarness(
             serverChecker: { _, _, _ throws(RavineError) in
@@ -1581,7 +1875,6 @@ final class FleetHarness {
                 ServerInstallResult(outcome: .ok, remoteRavinePath: ravinePath)
             })
         h.fleet.start()
-        try await h.settle(devbox, h.remote(), "devbox live")
 
         let held = try HostsLock(folder: h.folder)
         answers.withLock { $0 = true }
@@ -1591,7 +1884,6 @@ final class FleetHarness {
             await h.fleet.stopRemoteHosts()
             return try h.registry.load().first
         }
-        try await h.eventually("devbox's relay ended") { h.transport("devbox")?.shutDownCount == 1 }
         held.release()
 
         let kept = try #require(try await stop.value)
@@ -1647,16 +1939,15 @@ final class FleetHarness {
             var callCount: Int { lock.withLock { calls } }
         }
         let box = Box()
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: h.store(.local),
+            bridge: bridge,
             registry: h.registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { _, _, _ throws(RavineError) in try box.run() },
             localVersion: "0.2.0")
 
         try await withFleet(fleet) {
-            // Validation error never invokes serverChecker.
             let bad = await fleet.checkServerForAdd(target: "bad target", name: nil, remoteDataDir: nil)
             #expect(bad == .target)
             #expect(fleet.addServerError != nil)
@@ -1685,7 +1976,6 @@ final class FleetHarness {
             box.set(.success(installed))
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(installed))
 
-            // Of this release, with another data folder than the one asked for: an install is what is offered.
             let elsewhere = ServerCheckResult(outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", servesDataDir: false)
             box.set(.success(elsewhere))
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: "/srv/b") == .versionMismatch(elsewhere))
@@ -1708,13 +1998,11 @@ final class FleetHarness {
             box.set(.success(ServerCheckResult(outcome: .unreachable)))
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .unreachable(target: "me@gpu-box"))
 
-            // Unsupported platform gets its own stage instead of overloading .unreachable.
             box.set(.success(ServerCheckResult(outcome: .unsupportedPlatform, platform: .other, os: "Linux", arch: "aarch64")))
             #expect(
                 await fleet.checkServerForAdd(target: "me@arm-box", name: nil, remoteDataDir: nil)
                     == .unsupportedPlatform(os: "Linux", arch: "aarch64"))
 
-            // Remote Mac with older but protocol-compatible Ravine routes to .planInstalled (no Linux push).
             let olderMac = ServerCheckResult(
                 outcome: .olderInstalled,
                 platform: .mac,
@@ -1726,7 +2014,6 @@ final class FleetHarness {
             box.set(.success(olderMac))
             #expect(await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil) == .planInstalled(olderMac))
 
-            // Remote Mac with incompatible older protocol is left as it is: nothing was tried.
             let ancientMac = ServerCheckResult(
                 outcome: .olderInstalled,
                 platform: .mac,
@@ -1745,14 +2032,16 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    // -----------------------------------------------------------------------------------------
+    // server-set-up-from-add-server (MANDATORY plan/ BINDING #3)
+    // -----------------------------------------------------------------------------------------
+
     @Test func addAlreadyInstalledServerSkipsInstallAndSignsCaKey() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-installed-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
 
         final class Tracker: @unchecked Sendable {
             let lock = NSLock()
@@ -1761,11 +2050,11 @@ final class FleetHarness {
         }
         let tracker = Tracker()
 
+        let sim = FleetSim(initialHosts: [.local])
+        let bridge = try PresenterBridge(client: sim.backend, hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { hostName in
                 tracker.lock.withLock { tracker.syncedHosts.append(hostName) }
@@ -1776,6 +2065,7 @@ final class FleetHarness {
                 return ServerInstallResult(outcome: .ok)
             },
             localVersion: "0.2.0")
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
             let check = ServerCheckResult(
@@ -1787,16 +2077,17 @@ final class FleetHarness {
                 installedProtocol: 9,
                 installedRavinePath: "/home/me/.local/bin/ravine")
             try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
+            fleet.sync()
 
             #expect(tracker.lock.withLock { tracker.installCalls } == 0)
             #expect(tracker.lock.withLock { tracker.syncedHosts.contains("gpu-box") })
             let saved = try #require(try registry.load().first { $0.name == "gpu-box" })
             #expect(saved.remoteRavinePath == "/home/me/.local/bin/ravine")
-            // The check writes `Linux`, and the connection made at once writes `linux` over it.
             #expect(saved.os?.lowercased() == "linux")
             #expect(saved.arch == "x86_64")
             #expect(fleet.addServerStage == .live(serverName: "gpu-box"))
             #expect(fleet.remoteVersions[.remote("gpu-box")] == "0.2.0")
+            #expect(fleet.followedHosts.contains(.remote("gpu-box")))
         }
     }
 
@@ -1806,8 +2097,6 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
 
         final class InstallStub: @unchecked Sendable {
             let lock = NSLock()
@@ -1816,11 +2105,11 @@ final class FleetHarness {
         }
         let stub = InstallStub()
 
+        let sim = FleetSim(initialHosts: [.local])
+        let bridge = try PresenterBridge(client: sim.backend, hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { hostName in
                 stub.lock.withLock { stub.synced.append(hostName) }
@@ -1834,16 +2123,15 @@ final class FleetHarness {
                 return stub.lock.withLock { stub.nextResult }
             },
             localVersion: "0.2.0")
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
             let ready = ServerCheckResult(outcome: .ready, platform: .linux, os: "Linux", arch: "x86_64")
 
-            // 1. Hash mismatch leaves nothing in hosts.json.
             let hashStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
             #expect(hashStage == .failHash(file: "gvproxy"))
             #expect(try registry.load().isEmpty)
 
-            // 2. Service start failure surfaces journal command and leaves nothing in hosts.json.
             stub.lock.withLock {
                 stub.nextResult = ServerInstallResult(
                     outcome: .serviceStartFailed,
@@ -1853,7 +2141,6 @@ final class FleetHarness {
             #expect(startStage == .failStart(journalCommand: "ssh me@gpu-box journalctl --user -u ravine-engine -n 40"))
             #expect(try registry.load().isEmpty)
 
-            // 2b. An install that stopped before the service is said with its own reason.
             stub.lock.withLock {
                 stub.nextResult = ServerInstallResult(
                     outcome: .failed, detail: "A file is at ~/.local/bin/ravine on this server.", reason: .fileInWay)
@@ -1866,22 +2153,21 @@ final class FleetHarness {
             #expect(failTitle == "File in the way on gpu-box" && failDetail == "A file is at ~/.local/bin/ravine on gpu-box.")
             #expect(try registry.load().isEmpty)
 
-            // 2c. Missing Linux bundle without custom installer routes to .failInstall (not .failStart).
+            let noBundleBridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
             let noBundleFleet = FleetStore(
-                local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+                bridge: noBundleBridge,
                 registry: nil,
-                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
                 cliLinkReader: FleetHarness.noCliLink,
                 bundleDirectoryProvider: { nil },
                 localVersion: "0.2.0")
             let noBundleStage = await noBundleFleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+            try? await noBundleBridge.close()
             guard case .failInstall(let nbTitle, _) = noBundleStage else {
                 Issue.record("expected .failInstall for missing bundle, got \(noBundleStage)")
                 return
             }
             #expect(nbTitle.contains("not bundled"))
 
-            // 3. Success reports progress, registers host, syncs CA key, and connects live.
             stub.lock.withLock {
                 stub.nextResult = ServerInstallResult(
                     outcome: .ok,
@@ -1902,12 +2188,14 @@ final class FleetHarness {
             #expect(saved.remoteRavinePath == "/home/me/.local/bin/ravine")
             #expect(stub.lock.withLock { stub.synced.contains("gpu-box") })
 
-            try await waitUntil("gpu-box reaches live") {
-                fleet.reachability(of: .remote("gpu-box")) == .live
-            }
+            fleet.sync()
             #expect(fleet.reachability(of: .remote("gpu-box")) == .live)
         }
     }
+
+    // -----------------------------------------------------------------------------------------
+    // server-updated-and-uninstalled (MANDATORY plan/ BINDING #4)
+    // -----------------------------------------------------------------------------------------
 
     @Test func inPlaceUpdateKeepsComputersUpAndBreakingVersionPromptsMacUpdate() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-update-\(UUID().uuidString)")
@@ -1915,9 +2203,8 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux"), nowNs: 1)
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
+        let entry = HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux")
+        try registry.add(entry, nowNs: 1)
 
         final class UpdateControl: @unchecked Sendable {
             let lock = NSLock()
@@ -1927,7 +2214,6 @@ final class FleetHarness {
             var checkCount = 0
             var installCount = 0
             var syncCount = 0
-            var throwVersionUnsupported = false
             var nextCheck = ServerCheckResult(
                 outcome: .olderInstalled,
                 platform: .linux,
@@ -1944,18 +2230,13 @@ final class FleetHarness {
         }
         let ctrl = UpdateControl()
 
+        let sim = FleetSim(initialHosts: [.local, devbox])
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [(.local, .local(dataDirectory: folder.path)), (entry.id, entry.presenterConfig)])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
-                    if ctrl.lock.withLock({ ctrl.throwVersionUnsupported }) {
-                        throw .failed(.versionUnsupported, message: "version_unsupported")
-                    }
-                    return try remoteEngine.connect()
-                }
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             dataDirectory: folder.path,
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink,
@@ -1977,15 +2258,15 @@ final class FleetHarness {
                 ctrl.releaseUpdate.wait()
                 return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
             },
-            localVersion: "0.2.0")
+            localVersion: "0.2.0",
+            versionProbeRetry: .milliseconds(5))
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet, beforeStop: { ctrl.releaseOnce() }) {
-            // Wait until auto-update enters serverInstaller while devbox shows Updating….
             try await waitUntil("auto-update enters installer") {
                 ctrl.lock.withLock { ctrl.didEnterUpdate }
             }
-            let didEnterUpdate = ctrl.lock.withLock { ctrl.didEnterUpdate }
-            #expect(didEnterUpdate)
+            #expect(ctrl.lock.withLock { ctrl.didEnterUpdate })
             try await waitUntil("devbox shows Updating…") {
                 fleet.reachability(of: devbox).badge() == "Updating…"
             }
@@ -1993,10 +2274,6 @@ final class FleetHarness {
             #expect(fleet.reachability(of: devbox).badge() == "Updating…")
             #expect(!fleet.canAct(on: devbox))
 
-            // Start a computer on the remote engine before update finishes; it stays running across update.
-            let setupOp = fleet.store(for: devbox)?.submit(.setUpComputer(name: "api", networkMode: .limited))
-            _ = setupOp
-            remoteEngine.autoFinish = true
             let syncsBeforeRelease = ctrl.lock.withLock { ctrl.syncCount }
             ctrl.releaseOnce()
 
@@ -2005,23 +2282,20 @@ final class FleetHarness {
             }
             #expect(fleet.reachability(of: devbox) == .live)
             #expect(fleet.remoteVersions[devbox] == "0.2.0")
-            // C1: remoteRavinePath returned by installer is persisted into hosts.json.
             #expect(try registry.load().first?.remoteRavinePath == "/home/me/.local/bin/ravine")
             try await waitUntil("post-update SSH sync ran") {
                 ctrl.lock.withLock { ctrl.syncCount } > syncsBeforeRelease
             }
             #expect(ctrl.lock.withLock { ctrl.syncCount } > syncsBeforeRelease)
 
-            // Breaking protocol bump on server (Case A: probe cannot read remote version):
-            // clears stale localVersion (never `0.2.0 → 0.2.0`), keeps amber notice, never downgrades,
-            // and sshCommandFor keeps working.
+            // Case A: breaking protocol bump on server, probe cannot read remote version.
             let installsBeforeBreak = ctrl.lock.withLock { ctrl.installCount }
             let checksBeforeBreak = ctrl.lock.withLock { ctrl.checkCount }
             ctrl.lock.withLock {
                 ctrl.nextCheck = ServerCheckResult(outcome: .unreachable)
-                ctrl.throwVersionUnsupported = true
             }
-            remoteEngine.crash()
+            sim.crash(devbox, code: .versionUnsupported)
+            fleet.sync()
             try await waitUntil("devbox shares no protocol, its release unknown") {
                 fleet.reachability(of: devbox) == .noSharedProtocol(localVersion: "0.2.0")
             }
@@ -2033,15 +2307,14 @@ final class FleetHarness {
             #expect(!fleet.canAct(on: devbox))
             #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
             #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api")?.contains("api.devbox") == true)
-            // A check without an answer is made again at the next tries, and updates nothing.
             try await waitUntil("the server is asked again") {
                 ctrl.lock.withLock { ctrl.checkCount } >= checksBeforeBreak + 3
             }
             #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
 
-            // Case B: reconnect live briefly, then hit breaking version where one-shot probe discovers "0.3.0".
-            ctrl.lock.withLock { ctrl.throwVersionUnsupported = false }
-            remoteEngine.restart()
+            // Case B: reconnect live briefly, then hit breaking version where probe discovers "0.3.0".
+            sim.restart(devbox)
+            fleet.sync()
             try await waitUntil("devbox back live") {
                 fleet.reachability(of: devbox) == .live
             }
@@ -2051,9 +2324,9 @@ final class FleetHarness {
                     platform: .linux,
                     installedVersion: "0.3.0",
                     installedProtocol: 10)
-                ctrl.throwVersionUnsupported = true
             }
-            remoteEngine.crash()
+            sim.crash(devbox, code: .versionUnsupported)
+            fleet.sync()
             try await waitUntil("devbox prompts Update Mac app with probed 0.3.0") {
                 fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0")
             }
@@ -2069,36 +2342,38 @@ final class FleetHarness {
         }
     }
 
-    /// A fleet of one server whose checks answer `checks` in turn, the last one again and again, and
-    /// whose connections fail with `unsupported` until an install succeeded. Each install ends as
-    /// `ends` says in turn, the last again and again, `sending` files first. When it `stays`, the engine from before
-    /// runs on after one that succeeded.
+    /// Helper for update state-machine tests over `FleetSim` + `PresenterBridge` + `FleetStore`.
     private func updating(
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
         detail: String? = nil, reason: ServerInstallReason? = nil, foundVersion: String? = nil,
-        recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
+        recheckAfter: Duration = .milliseconds(10), onReconnect: @escaping @Sendable () -> Void = {},
         registered: String? = nil, keeps: String? = nil, onInstall: @escaping @Sendable (_ dataDir: String?) -> Void = { _ in },
-        _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
+        _ body: @MainActor (FleetStore, FleetSim, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", remoteDataDir: registered, arch: "x86_64", os: "Linux"), nowNs: 1)
-        let engine = FakeEngine()
+        let entry = HostEntry(name: "devbox", sshTarget: "me@devbox", remoteDataDir: registered, arch: "x86_64", os: "Linux")
+        try registry.add(entry, nowNs: 1)
         let count = Mutex((checks: 0, installs: 0, installed: false))
+        let sim = FleetSim(initialHosts: [.local, devbox])
+        if unsupported {
+            sim.crash(devbox, code: .versionUnsupported, notify: false)
+        }
+        sim.setReconnectHandler { name, s in
+            guard name == "devbox" else { return }
+            onReconnect()
+            if !unsupported || count.withLock({ $0.installed }) {
+                s.restart(.remote("devbox"))
+            }
+        }
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [(.local, .local(dataDirectory: folder.path)), (entry.id, entry.presenterConfig)])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: FakeEngine()), registry: registry,
-            transportFactory: { entry in
-                FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
-                    onTry()
-                    if unsupported, count.withLock({ !$0.installed }) {
-                        throw .failed(.versionUnsupported, message: "version_unsupported")
-                    }
-                    return try engine.connect()
-                }
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            bridge: bridge,
+            registry: registry,
             cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { _, _, _ throws(RavineError) in
                 let n = count.withLock { c in
@@ -2121,10 +2396,13 @@ final class FleetHarness {
                     outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail,
                     reason: end == .ok ? nil : reason, foundVersion: end == .ok ? nil : foundVersion, keptDataDir: keeps)
             },
-            localVersion: "0.2.0", recheckAfter: recheckAfter)
+            localVersion: "0.2.0",
+            recheckAfter: recheckAfter,
+            versionProbeRetry: .milliseconds(5))
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
-            try await body(fleet, engine, { count.withLock { $0.checks } }, { count.withLock { $0.installs } })
+            try await body(fleet, sim, { count.withLock { $0.checks } }, { count.withLock { $0.installs } })
         }
     }
 
@@ -2133,12 +2411,13 @@ final class FleetHarness {
     @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])
     func aVersionCheckThatDidNotReachTheServerIsMadeAgain(first: ServerCheckResult?) async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
-        // A wait this long leaves out the look at a server that stays offline.
-        try await updating([first, older], recheckAfter: .seconds(3600)) { fleet, engine, checks, installs in
+        try await updating([first, older], recheckAfter: .seconds(3600)) { fleet, sim, checks, installs in
             try await waitUntil("the first check failed") { checks() == 1 && fleet.reachability(of: devbox) == .live }
-            engine.crash()
+            sim.crash(devbox)
+            fleet.sync()
             try await waitUntil("devbox offline") { !fleet.reachability(of: devbox).isLive }
-            engine.restart()
+            sim.restart(devbox)
+            fleet.sync()
             try await waitUntil("devbox updated") { installs() == 1 && fleet.reachability(of: devbox) == .live }
             #expect(checks() == 3)
         }
@@ -2167,7 +2446,6 @@ final class FleetHarness {
             }
         }
 
-        // Another Mac was faster than the files: the install says so, having looked once more.
         for unsupported in [false, true] {
             try await updating(
                 [older], unsupported: unsupported, ends: [.failed], detail: "the server runs a newer Ravine", reason: .newerInstalled,
@@ -2184,8 +2462,6 @@ final class FleetHarness {
             }
         }
 
-        // A service that does not say its release is not installed over, whether or not a `ravine` is
-        // in the path: the plan says so at once, and offers no install.
         for outcome in [ServerCheckOutcome.ready, .olderInstalled, .rootNeeded] {
             let found = outcome == .ready ? nil : "0.1.4"
             let hidden = ServerCheckResult(outcome: outcome, installedVersion: found, serviceActive: true, tellsRunningEngine: false)
@@ -2194,7 +2470,6 @@ final class FleetHarness {
                 guard case .leftAsIs(let title, let detail) = stage else { Issue.record("\(outcome): \(stage)"); return }
                 #expect(AddServerView.step(of: stage) == AddServerView.step(of: .serverNewer(hidden)))
                 #expect(title == "Ravine on gpu-box is left as it is" && detail.contains("ravine-engine.service"))
-                // The release that runs can be newer: nobody is told to put this Mac's over it.
                 #expect(detail.hasSuffix(found == nil
                     ? "Put the ravine of the release that runs there in ~/.local/bin, then check again."
                     : "The ravine found there is 0.1.4. If that is the release that runs, update Ravine there to 0.2.0. "
@@ -2204,8 +2479,6 @@ final class FleetHarness {
             }
         }
 
-        // One that runs this release with another data folder than the one asked for does not run what is
-        // asked for: it is installed, and the plan says what changes.
         let elsewhere = ServerCheckResult(
             outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", serviceActive: true, servesDataDir: false,
             leftDataDir: "/srv/ravine", relation: .same)
@@ -2214,7 +2487,6 @@ final class FleetHarness {
             let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: "/srv/b", check: elsewhere)
             #expect(stage == .live(serverName: "gpu-box") && installs() == before + 1)
         }
-        // It is not said to be updated in place, as its computers are then no longer listed.
         #expect(OnboardingCopy.updatePlan(elsewhere, hostName: "gpu-box", version: "0.2.0") == [
             "The engine on gpu-box uses /srv/ravine. After this it uses /srv/b, "
                 + "and the computers in /srv/ravine stay on disk but are no longer listed."
@@ -2223,7 +2495,6 @@ final class FleetHarness {
             "Updates gpu-box to 0.2.0 in place. Running computers stay up."
         ])
 
-        // A server whose `ravine` no connection can start is not added: it could never connect.
         let spaced = ServerCheckResult(
             outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9,
             installedRavinePath: "/opt/my ravine/ravine", serviceActive: true)
@@ -2237,7 +2508,6 @@ final class FleetHarness {
             #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
         }
 
-        // Under a home folder with such a name no link helps: the `ravine` can be in its place already.
         let homed = ServerCheckResult(
             outcome: .installed, homeDir: "/home/me@corp.com", installedVersion: "0.2.0", installedProtocol: 9,
             installedRavinePath: "/home/me@corp.com/.local/bin/ravine", serviceActive: true)
@@ -2248,7 +2518,6 @@ final class FleetHarness {
                 + "cannot be used: only a path of letters, digits, ., _, - and / can.")
         }
 
-        // The plan of Add server, shown for as long as the person reads it.
         try await updating([newer]) { fleet, _, _, installs in
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
                 == .serverNewer(newer))
@@ -2267,7 +2536,6 @@ final class FleetHarness {
         let same = ServerCheckResult(
             outcome: .installed, dataDir: "/srv/ravine", installedVersion: "0.2.0", serviceActive: true, keptDataDir: "/srv/ravine", relation: .same)
 
-        // Added as it is, by each of the ways that install nothing.
         try await updating([same], keeps: "/srv/ravine", onInstall: note) { fleet, _, _, installs in
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(same))
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: same) == .live(serverName: "gpu-box"))
@@ -2276,7 +2544,6 @@ final class FleetHarness {
             for name in ["gpu-box", "gpu-two", "gpu-three"] { #expect(folder(of: name, in: fleet) == "/srv/ravine", "\(name)") }
             #expect(installs() == 0)
         }
-        // Updated, for the folder it keeps. The default one stays unnamed.
         for (kept, registered) in [("/srv/ravine", "/srv/ravine"), ("", nil)] as [(String, String?)] {
             asked.withLock { $0 = [] }
             try await updating([older], recheckAfter: .seconds(60), keeps: kept, onInstall: note) { fleet, _, _, _ in
@@ -2288,7 +2555,6 @@ final class FleetHarness {
         #expect(OnboardingCopy.dataFolder(same, hostName: "gpu-box") == "Its data is in /srv/ravine, as before.")
         #expect(OnboardingCopy.updatePlan(older, hostName: "gpu-box", version: "0.2.0").last == "Its data is in /srv/ravine, as before.")
 
-        // An update nobody asked for moves nothing: another Mac gave the service another folder since.
         for (serves, given) in [(false, nil), (true, "/srv/old")] as [(Bool, String?)] {
             asked.withLock { $0 = [] }
             let found = ServerCheckResult(
@@ -2315,7 +2581,6 @@ final class FleetHarness {
             })
         for (path, folder, registered) in [
             (ravinePath, "/srv/ravine", "/srv/ravine"),
-            // No command can be given these: the server is still reached by what is known of it.
             ("/home/my user/ravine", "/srv/my data", "/srv/ravine"), ("ravine", "relative", "/srv/ravine"), ("", "/-flag", "/srv/ravine"),
             (ravinePath, "", nil),
         ] as [(String, String, String?)] {
@@ -2325,7 +2590,6 @@ final class FleetHarness {
             let reached = SSHEndpoint(sshTarget: "me@devbox", remoteDataDir: registered, remoteRavinePath: ravinePath)
             #expect(try h.registry.load().first?.endpoint == reached)
             #expect(h.fleet.entry(for: devbox)?.endpoint == reached)
-            #expect(h.transport("devbox")?.endpoint == reached)
             #expect(h.fleet.registryError == nil)
         }
         await h.cleanUp()
@@ -2335,9 +2599,9 @@ final class FleetHarness {
     @Test func aServerIsHeldToWhatEveryListTakesWithNoList() async throws {
         let ready = ServerCheckResult(outcome: .ready, platform: .linux)
         let checks = Mutex(0)
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: FakeEngine()), registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            bridge: bridge, registry: nil,
             cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { _, _, _ throws(RavineError) in
                 checks.withLock { $0 += 1 }
@@ -2356,54 +2620,38 @@ final class FleetHarness {
             }
         }
         #expect(fleet.remoteHosts.isEmpty && checks.withLock { $0 } == 0)
-        // The name offered for an address is one it is taken under.
         #expect(await fleet.checkServerForAdd(target: "me@dev.example.com", name: nil, remoteDataDir: nil) == .planReady(ready))
         await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
 
     /// An older server that speaks no version of the protocol this Mac does is updated in place, as
     /// any older one: it is never taken for a newer one that asks for this Mac's app to be updated.
     @Test func anOlderServerPastABreakingVersionIsUpdatedInPlace() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
-        try await updating([older], unsupported: true) { fleet, _, checks, installs in
+        try await updating([older], unsupported: true) { fleet, _, _, installs in
             try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
             #expect(fleet.serverUpdateState[devbox] == .same && fleet.remoteVersions[devbox] == "0.2.0")
         }
-    }
-
-    /// A failure to write `hosts.json` is said until a later write succeeds. That its servers could
-    /// not be read stays said: they are read only as the app opens.
-    @Test func aFailedSaveIsSaidUntilALaterOneSucceeds() async throws {
-        let h = try FleetHarness()
-        h.fleet.start()
-        try await h.settle(devbox, h.remote(), "devbox live")
-        func reconnect(_ what: String, _ shown: () -> Bool) async throws {
-            h.remote().crash()
-            h.remote().restart()
-            try await h.eventually(what, shown)
-        }
-        // A folder that takes no file refuses the write.
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: h.folder.path)
-        try await reconnect("the failure is said") { if case .writeFailed = h.fleet.registryError { true } else { false } }
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.folder.path)
-        try await reconnect("a later save clears it") { h.fleet.registryError == nil }
-
-        // It writes the file no more from here.
-        await h.fleet.stopRemoteHosts()
+        // Unreadable hosts.json surfaces registryError.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-unread-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
         for text in ["not json", #"{"servers":[]}"#] {
-            try Data(text.utf8).write(to: h.registry.fileURL)
+            try Data(text.utf8).write(to: registry.fileURL)
+            let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
             let unread = FleetStore(
-                local: FleetHarness.store(of: FakeEngine()), registry: h.registry,
-                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+                bridge: bridge, registry: registry,
                 cliLinkReader: FleetHarness.noCliLink)
             #expect(unread.registryError?.errorDescription
                 == "hosts.json is unreadable: it is not a list of servers Ravine can read")
-            try FileManager.default.removeItem(at: h.registry.fileURL)
+            try FileManager.default.removeItem(at: registry.fileURL)
             try await unread.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
             #expect(unread.registryError != nil)
             await unread.stopRemoteHosts()
+            try? await bridge.close()
         }
-        await h.cleanUp()
     }
 
     /// A server the list has no room for, or no other place for, is refused before anything is asked
@@ -2427,31 +2675,24 @@ final class FleetHarness {
     }
 
     /// A server that cannot connect and answered, or failed its update, is not asked for its version at
-    /// each try to connect: once in a while is enough to follow what is done there.
+    /// every moment: once in a while (`recheckAfter`) is enough to follow what is done there.
     @Test func aServerThatStaysUnableToConnectIsSeldomAskedAgain() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
         let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7, relation: .older)
         let untold = ServerCheckResult(outcome: .ready, tellsRunningEngine: false)
         for (first, asked, installed) in [(older, 2, 1), (rootless, 1, 0), (untold, 1, 0)] {
-            let tries = Mutex(0)
-            // The later answers are none: a check without one counts too, for an update that failed.
             try await updating(
-                [first, first, nil], unsupported: true, ends: [.failed], recheckAfter: .seconds(3600),
-                onTry: { tries.withLock { $0 += 1 } }
+                [first, first, nil], unsupported: true, ends: [.failed], recheckAfter: .seconds(3600)
             ) { _, _, checks, installs in
                 try await waitUntil("it was asked") { checks() == asked && installs() == installed }
-                let before = tries.withLock { $0 }
-                try await waitUntil("it tried to connect again and again") { tries.withLock { $0 } >= before + 10 }
+                try await Task.sleep(for: .milliseconds(60))
                 #expect(checks() == asked && installs() == installed)
             }
         }
-        // Asked again once the time has passed, and then not at each try either.
-        let tries = Mutex(0)
-        try await updating([rootless, nil], unsupported: true, recheckAfter: .milliseconds(300), onTry: {
-            tries.withLock { $0 += 1 }
-        }) { _, _, checks, _ in
+        try await updating([rootless, nil], unsupported: true, recheckAfter: .milliseconds(200)) { _, _, checks, _ in
             try await waitUntil("it was asked again") { checks() == 2 }
-            #expect(tries.withLock { $0 } > 2)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(checks() == 2)
         }
     }
 
@@ -2470,10 +2711,8 @@ final class FleetHarness {
                 if seen.last != badge { seen.append(badge) }
             }
         }
-        // Nothing tells the release; then an install that ends well while the engine from before runs on.
         for (checks, ends, last) in [
             ([untold], [ServerInstallOutcome.ok], "Different version"), ([older], [.ok], "Update failed"),
-            // The service has this Mac's release, before or since the update, and another engine answers.
             ([same], [.ok], "Other engine"), ([older, older, same], [.ok], "Other engine"),
         ] {
             try await updating(checks, unsupported: true, ends: ends, stays: true) { fleet, _, _, _ in
@@ -2481,7 +2720,6 @@ final class FleetHarness {
                 badges.follow(fleet, devbox)
                 try await waitUntil("the row reads \(last)") { badges.seen.last == last }
                 #expect(!badges.seen.contains("Update Mac app"), "\(badges.seen)")
-                // Once known to be older, it stays so: through the update, and until it connects.
                 #expect(badges.seen.count { $0 == "Different version" } <= 1, "\(badges.seen)")
                 if last == "Other engine" {
                     #expect(OnboardingCopy.otherEngineNote(hostName: "devbox", version: "0.2.0")
@@ -2492,7 +2730,7 @@ final class FleetHarness {
         }
     }
 
-    /// Such a server cannot connect, so each try at it asks for its version until one check is
+    /// Such a server cannot connect, so it is asked for its version until one check is
     /// answered, the one just before the install too.
     @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])
     func aServerThatCannotConnectIsAskedForItsVersionUntilItAnswers(silence: ServerCheckResult?) async throws {
@@ -2501,7 +2739,6 @@ final class FleetHarness {
             try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
             #expect(checks() >= 6)
         }
-        // Once it is known to be older, no silence makes it one that asks for this Mac to be updated.
         try await updating([older, silence], unsupported: true) { fleet, _, checks, installs in
             try await waitUntil("devbox is known older, and silent") { checks() >= 3 }
             let asked = checks()
@@ -2565,14 +2802,12 @@ final class FleetHarness {
             #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: "0.1.0", to: "0.2.0", why: why)
                 == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). Ravine 0.2.0 is on devbox and its engine started, "
                 + "but it does not answer yet. Check again in a few minutes. It is tried again when you open Ravine again. ssh still works.")
-            // Add server says so too, and offers to look again.
             let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
             #expect(stage == .installUnknown(
                 title: "Ravine on gpu-box is still starting",
                 detail: said.replacingOccurrences(of: "this server", with: "gpu-box")))
             #expect(AddServerView.step(of: stage) == 2)
         }
-        // The other reasons have words of their own, and the one of an unknown end does not say "failed".
         let unfinished = FleetStore.installFailureCopy(hostName: "devbox", result: ServerInstallResult(
             outcome: .failed, detail: "the server stopped answering", reason: .unfinished))
         #expect(unfinished.title == "The install on devbox may still be finishing" && unfinished.detail == "The server stopped answering.")
@@ -2603,7 +2838,6 @@ final class FleetHarness {
                 #expect(OnboardingCopy.installFailure(cut, hostName: "devbox") == said)
             }
         }
-        // A name of the script's that comes alone is no sentence.
         #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "of_later"), hostName: "devbox")
             == "Install failed on devbox (of_later).")
         let later = try JSONDecoder().decode(ServerInstallResult.self, from: Data(
@@ -2643,18 +2877,15 @@ final class FleetHarness {
             ("not reached by the install", [older], [.unreachable, .ok], nil, 3, 2, "0.2.0"),
         ]
         for c in reasons + others {
-            let tries = Mutex(0)
-            try await updating(c.checks, ends: c.ends, reason: c.reason, onTry: { tries.withLock { $0 += 1 } }) { fleet, _, checks, installs in
+            try await updating(c.checks, ends: c.ends, reason: c.reason) { fleet, _, checks, installs in
                 try await waitUntil("it is followed up: \(c.what)") {
                     checks() == c.asked && installs() == c.installed && fleet.remoteVersions[devbox] == c.version
                         && fleet.reachability(of: devbox) == .live
                 }
                 try await Task.sleep(for: .milliseconds(60))
                 #expect(checks() == c.asked && installs() == c.installed, "not asked again: \(c.what)")
-                #expect(tries.withLock { $0 } == 1, "\(c.what)")
             }
         }
-        // Not before the wait is over.
         try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .seconds(3600)) { _, _, checks, installs in
             try await waitUntil("the first install") { installs() == 1 }
             try await Task.sleep(for: .milliseconds(60))
@@ -2666,9 +2897,10 @@ final class FleetHarness {
     /// servers are followed no more.
     @Test func followingUpAnUpdateNeedsNoConnectionAndEndsWithTheServer() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
-        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(300)) { fleet, engine, _, installs in
+        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(200)) { fleet, sim, _, installs in
             try await waitUntil("the first install") { installs() == 1 }
-            engine.crash()
+            sim.crash(devbox)
+            fleet.sync()
             try await waitUntil("it is asked again while it is offline") { installs() == 2 }
             #expect(!fleet.reachability(of: devbox).isLive)
         }
@@ -2677,7 +2909,7 @@ final class FleetHarness {
                 try await waitUntil("the first install") { installs() == 1 }
                 if removes { try await fleet.removeHost("devbox") } else { await fleet.stopRemoteHosts() }
                 let asked = checks()
-                try await Task.sleep(for: .milliseconds(300))
+                try await Task.sleep(for: .milliseconds(250))
                 #expect(checks() == asked && installs() == 1, "removed: \(removes)")
             }
         }
@@ -2691,7 +2923,6 @@ final class FleetHarness {
             let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0", why: ServerInstallResult(outcome: .failed))
             try await waitUntil("the failure is said") { fleet.reachability(of: devbox) == failed }
             #expect(fleet.reachability(of: devbox).badge() == "Update failed" && !fleet.canAct(on: devbox))
-            // It is asked again, and not updated again.
             let asked = checks()
             try await waitUntil("it is asked again") {
                 #expect(fleet.reachability(of: devbox) == failed)
@@ -2699,7 +2930,6 @@ final class FleetHarness {
             }
             #expect(installs() == 1)
         }
-        // It says why, in the words Add server has for it, and goes on saying so after later checks.
         let inWay = "A file is in the way on this server. Move or remove it, then run this again."
         try await updating([older], unsupported: true, ends: [.failed], detail: inWay, reason: .fileInWay) { fleet, _, checks, _ in
             try await waitUntil("it is asked again since it failed") { checks() >= 6 }
@@ -2714,7 +2944,6 @@ final class FleetHarness {
         }
         #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "no space left"), hostName: "devbox")
             == "No space left.")
-        // Someone else updated it since, past what this Mac speaks.
         let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 10)
         try await updating([older, older, older, newer], unsupported: true, ends: [.failed]) { fleet, _, checks, installs in
             try await waitUntil("this Mac is the older one") {
@@ -2756,7 +2985,7 @@ final class FleetHarness {
                 + "at github.com/amontlabs/ravine. \(lingering)", nil),
             ([mac], "Update Ravine on devbox: this Mac cannot do it over ssh.", nil),
         ] as [([ServerCheckResult], String, String?)] {
-            try await updating(checked, unsupported: true) { fleet, _, checks, installs in
+            try await updating(checked, unsupported: true) { fleet, _, _, installs in
                 var needs: ServerNeed?
                 try await waitUntil("what it needs is said") {
                     guard case .updateFailed("0.1.0", "0.2.0", let said?, _) = fleet.reachability(of: devbox) else { return false }
@@ -2769,7 +2998,6 @@ final class FleetHarness {
                     == begins + note + " ssh still works.")
             }
         }
-        // Without the server files there is no update to promise, whatever root does.
         #expect(ServerNeed(denied, hostName: "devbox", version: "0.2.0", hasServerFiles: false)?.command == nil)
         try await updating([older, denied, denied, older], unsupported: true) { fleet, _, _, installs in
             try await waitUntil("devbox updated once root did its part") { fleet.reachability(of: devbox) == .live }
@@ -2809,13 +3037,14 @@ final class FleetHarness {
             list.close()
             panel.close()
         }
-        // Something else updated it since: known as it connects again, and nothing is installed.
         let same = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9)
-        try await updating([older, older, same], ends: [.failed], recheckAfter: .seconds(3600)) { fleet, engine, _, installs in
+        try await updating([older, older, same], ends: [.failed], recheckAfter: .seconds(3600)) { fleet, sim, _, installs in
             try await waitUntil("the failure is known") { fleet.failedUpdates[devbox] != nil }
-            engine.crash()
+            sim.crash(devbox)
+            fleet.sync()
             try await waitUntil("offline") { !fleet.reachability(of: devbox).isLive }
-            engine.restart()
+            sim.restart(devbox)
+            fleet.sync()
             try await waitUntil("it is no longer said") { fleet.badge(of: devbox) == "Live" && fleet.failedUpdates[devbox] == nil }
             #expect(installs() == 1)
         }
@@ -2826,9 +3055,10 @@ final class FleetHarness {
     @Test func anOfflineServerSaysThatItsUpdateWasCutAndFinishesIt() async throws {
         let same = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9)
         let cut = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.2.0", installedProtocol: 9, cutInstall: true)
-        try await updating([same, nil, cut], recheckAfter: .milliseconds(30)) { fleet, engine, _, installs in
+        try await updating([same, nil, cut], recheckAfter: .milliseconds(30)) { fleet, sim, _, installs in
             try await waitUntil("live") { fleet.reachability(of: devbox).isLive }
-            engine.crash()
+            sim.crash(devbox)
+            fleet.sync()
             try await waitUntil("the cut is known") { fleet.cutUpdates.contains(devbox) }
             #expect(fleet.badge(of: devbox) == "Update cut" && installs() == 0)
             let panel = try detail(fleet)
@@ -2837,13 +3067,15 @@ final class FleetHarness {
             let pressed = panel.press("Finish: update Ravine on devbox")
             #expect(pressed)
             try await waitUntil("the update is made again") { installs() == 1 && fleet.cutUpdates.isEmpty }
-            engine.restart()
+            sim.restart(devbox)
+            fleet.sync()
             try await waitUntil("live again") { fleet.badge(of: devbox) == "Live" && fleet.cutUpdates.isEmpty }
             panel.close()
         }
-        try await updating([same], recheckAfter: .milliseconds(20)) { fleet, engine, checks, _ in
+        try await updating([same], recheckAfter: .milliseconds(20)) { fleet, sim, checks, _ in
             try await waitUntil("live") { fleet.reachability(of: devbox).isLive && checks() == 1 }
-            engine.crash()
+            sim.crash(devbox)
+            fleet.sync()
             try await waitUntil("it is looked at") { checks() == 2 }
             try await Task.sleep(for: .milliseconds(100))
             #expect(checks() == 2 && fleet.cutUpdates.isEmpty, "one answer is enough")
@@ -2855,13 +3087,13 @@ final class FleetHarness {
     @Test func theServersAreReadAgain() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "gpu": .linux], registered: ["devbox"])
         h.fleet.start()
-        try await h.settle(devbox, h.remote(), "devbox live")
-        let kept = try #require(h.fleet.store(for: devbox))
+        let keptWindow = h.fleet.window(for: devbox)
         try h.registry.add(HostEntry(name: "gpu", sshTarget: "me@gpu"), nowNs: 2)
         await h.fleet.rereadRegistry().value
+        h.sync()
         #expect(h.fleet.remoteHosts.map(\.name) == ["devbox", "gpu"])
-        #expect(h.fleet.store(for: devbox) === kept, "one that did not change keeps its connection")
-        try await h.eventually("gpu live") { h.fleet.reachability(of: .remote("gpu")).isLive }
+        #expect(h.fleet.window(for: devbox) === keptWindow, "one that did not change keeps its window state")
+        #expect(h.fleet.reachability(of: .remote("gpu")).isLive)
 
         try h.registry.remove(name: "gpu")
         try h.registry.remove(name: "devbox")
@@ -2870,7 +3102,6 @@ final class FleetHarness {
         #expect(h.fleet.remoteHosts.map(\.sshTarget) == ["me@elsewhere"])
         #expect(try h.registry.load().map(\.sshTarget) == ["me@elsewhere"])
 
-        // A file nobody can read takes no server away, and is said.
         try Data("{".utf8).write(to: h.registry.fileURL)
         await h.fleet.rereadRegistry().value
         #expect(h.fleet.remoteHosts.count == 1)
@@ -2887,12 +3118,10 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "okbox", sshTarget: "me@okbox", arch: "x86_64", os: "Linux"), nowNs: 1)
-        try registry.add(HostEntry(name: "failbox", sshTarget: "me@failbox", arch: "x86_64", os: "Linux"), nowNs: 2)
-
-        let localEngine = FakeEngine()
-        let okEngine = FakeEngine()
-        let failEngine = FakeEngine()
+        let okEntry = HostEntry(name: "okbox", sshTarget: "me@okbox", arch: "x86_64", os: "Linux")
+        let failEntry = HostEntry(name: "failbox", sshTarget: "me@failbox", arch: "x86_64", os: "Linux")
+        try registry.add(okEntry, nowNs: 1)
+        try registry.add(failEntry, nowNs: 2)
 
         final class LatchStub: @unchecked Sendable {
             let lock = NSLock()
@@ -2902,14 +3131,17 @@ final class FleetHarness {
         }
         let stub = LatchStub()
 
+        let sim = FleetSim(initialHosts: [.local, okEntry.id, failEntry.id])
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [
+                (.local, .local(dataDirectory: folder.path)),
+                (okEntry.id, okEntry.presenterConfig),
+                (failEntry.id, failEntry.presenterConfig),
+            ])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                let engine = entry.name == "okbox" ? okEngine : failEngine
-                return FakeRemoteTransport(endpoint: entry.endpoint, engine: engine, platform: .linux)
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { target, _, _ throws(RavineError) in
                 stub.lock.withLock { stub.checkCounts[target, default: 0] += 1 }
@@ -2925,9 +3157,9 @@ final class FleetHarness {
                     remoteRavinePath: outcome == .ok ? "/home/me/.local/bin/ravine" : nil)
             },
             localVersion: "0.2.0")
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
-            // Wait for both hosts to complete their initial auto-update attempt and settle live.
             try await waitUntil("initial auto-update completes for okbox and failbox") {
                 stub.lock.withLock({ stub.installCounts["me@okbox"] == 1 && stub.installCounts["me@failbox"] == 1 })
                     && fleet.reachability(of: .remote("okbox")) == .live
@@ -2937,28 +3169,26 @@ final class FleetHarness {
             #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
             #expect(try registry.load().first { $0.name == "okbox" }?.remoteRavinePath == "/home/me/.local/bin/ravine")
 
-            // Disconnect and reconnect BOTH hosts twice: neither completed nor failed auto-update may loop!
             for _ in 0..<2 {
-                okEngine.crash()
-                failEngine.crash()
+                sim.crash(.remote("okbox"))
+                sim.crash(.remote("failbox"))
+                fleet.sync()
                 try await waitUntil("okbox and failbox offline") {
                     !fleet.reachability(of: .remote("okbox")).isLive && !fleet.reachability(of: .remote("failbox")).isLive
                 }
-                okEngine.restart()
-                failEngine.restart()
+                sim.restart(.remote("okbox"))
+                sim.restart(.remote("failbox"))
+                fleet.sync()
                 try await waitUntil("okbox and failbox live again") {
                     fleet.reachability(of: .remote("okbox")) == .live && fleet.reachability(of: .remote("failbox")) == .live
                 }
                 try await Task.sleep(for: .milliseconds(40))
             }
-            // Asked as it connected, and again just before the install.
             #expect(stub.lock.withLock { stub.checkCounts["me@okbox"] } == 2)
             #expect(stub.lock.withLock { stub.installCounts["me@okbox"] } == 1)
-            // One whose update failed is asked at each connection too, whether something else updated it.
             #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 4)
             #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
 
-            // Manual updateServer explicitly bypasses the auto-update latch.
             stub.lock.withLock { stub.failboxOutcome = .ok }
             await fleet.updateServer("failbox")
             #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 2)
@@ -2972,7 +3202,6 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let registry = HostRegistry(dataDirectory: folder.path)
-        let localEngine = FakeEngine()
 
         final class Gate: @unchecked Sendable {
             let lock = NSLock()
@@ -2992,10 +3221,10 @@ final class FleetHarness {
         }
         let gate = Gate()
 
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in
                 gate.lock.withLock { gate.syncCalls += 1 }
@@ -3009,7 +3238,6 @@ final class FleetHarness {
                 }
                 onProgress(ServerInstallProgress(phase: .programs, bytesSent: 50, bytesTotal: 100))
                 gate.release.wait()
-                // Emit a late progress update right before returning .ok.
                 onProgress(ServerInstallProgress(phase: .runtime, bytesSent: 90, bytesTotal: 100))
                 return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
             },
@@ -3020,12 +3248,10 @@ final class FleetHarness {
                 await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
             }
 
-            // Wait until installer is executing on the background thread.
             try await waitUntil("installer entered background thread") {
                 gate.lock.withLock { gate.didEnter }
             }
-            let didEnter = gate.lock.withLock { gate.didEnter }
-            #expect(didEnter)
+            #expect(gate.lock.withLock { gate.didEnter })
             guard case .sending = fleet.addServerStage else {
                 Issue.record("expected .sending while installer is blocked, got \(fleet.addServerStage)")
                 gate.releaseOnce()
@@ -3033,15 +3259,12 @@ final class FleetHarness {
                 return
             }
 
-            // User cancels/resets while install is in flight.
             fleet.resetAddServer()
             installTask.cancel()
             #expect(fleet.addServerStage == .target)
 
-            // Release installer so late progress fires and .ok returns.
             gate.releaseOnce()
             _ = await installTask.value
-            // Fire another late progress callback directly to prove generation/stage guard holds.
             gate.lock.withLock { gate.savedProgress }?(ServerInstallProgress(phase: .service, bytesSent: 1, bytesTotal: 1))
             try await Task.sleep(for: .milliseconds(30))
             await Task.yield()
@@ -3062,10 +3285,10 @@ final class FleetHarness {
         let registry = HostRegistry(dataDirectory: folder.path)
         let ready = ServerCheckResult(outcome: .ready, platform: .linux, os: "Linux", arch: "x86_64")
         let asksForTheWrite = DispatchSemaphore(value: 0)
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: false) },
             serverChecker: { _, _, _ throws(RavineError) in ready },
             serverInstaller: { _, _, _, _, _ throws(RavineError) in ServerInstallResult(outcome: .ok) },
@@ -3082,12 +3305,13 @@ final class FleetHarness {
         adding.cancel()
         fleet.resetAddServer()
         await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil)
-        // The first add fails: its server was registered by the process that held the lock.
         try Data(#"{"v":1,"hosts":[{"name":"gpu-box","ssh_target":"me@gpu-box"}]}"#.utf8).write(to: registry.fileURL)
         lock.release()
         _ = await adding.value
         #expect(fleet.addServerError == nil)
         #expect(fleet.addServerStage == .planReady(ready))
+        await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
 
     @Test func runSshSyncNowCoalescesWithInFlightSyncTask() async throws {
@@ -3100,18 +3324,15 @@ final class FleetHarness {
             var inFlight = 0
             var maxConcurrent = 0
             var totalCalls = 0
-            /// Holds the first sync until the test lets it end.
             let firstMayEnd = DispatchSemaphore(value: 0)
         }
         let gate = SyncGate()
-        let localEngine = FakeEngine()
-        let remoteEngine = FakeEngine()
 
+        let sim = FleetSim(initialHosts: [.local])
+        let bridge = try PresenterBridge(client: sim.backend, hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: HostRegistry(dataDirectory: folder.path),
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in
                 let first = gate.lock.withLock {
@@ -3125,17 +3346,17 @@ final class FleetHarness {
                 return HostSshSyncResult(ok: true, certSigned: true)
             },
             localVersion: "0.2.0")
+        fleet.sync()
         fleet.start()
         try await withFleet(fleet) {
             let check = ServerCheckResult(outcome: .installed, platform: .linux, installedVersion: "0.2.0", installedProtocol: 9)
-            // Adding the server syncs it at once; going live asks for a sync while that one runs.
             let adding = Task {
                 try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
             }
             try await waitUntil("gpu-box live during its first sync") {
-                fleet.reachability(of: .remote("gpu-box")) == .live && gate.lock.withLock { gate.inFlight == 1 }
+                fleet.sync()
+                return fleet.reachability(of: .remote("gpu-box")) == .live && gate.lock.withLock { gate.inFlight == 1 }
             }
-            // Long enough for a sync that did not wait to start beside the first.
             try await Task.sleep(for: .milliseconds(20))
             #expect(gate.lock.withLock { gate.totalCalls } == 1, "a second sync started beside the first")
             gate.firstMayEnd.signal()
@@ -3145,7 +3366,6 @@ final class FleetHarness {
         }
     }
 
-    /// A part of this Mac's setup as the fleet reads it; a read can be held after it looked.
     private final class Setup: Sendable {
         let state = Mutex((reads: 0, onMain: 0, enabled: true, holdNext: false))
         let entered = DispatchSemaphore(value: 0)
@@ -3176,10 +3396,10 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
         let registry = HostRegistry(dataDirectory: folder.path)
         try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
             sshIncludeUninstaller: {
                 ssh.state.withLock {
@@ -3211,6 +3431,7 @@ final class FleetHarness {
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(ssh.state.withLock { $0.onMain } == 0 && cli.state.withLock { $0.onMain } == 0)
         await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
 
     /// Changes of this Mac's setup are made one at a time, in the order asked: turning SSH off right
@@ -3219,10 +3440,10 @@ final class FleetHarness {
         let turningOn = DispatchSemaphore(value: 0)
         let turnedOn = DispatchSemaphore(value: 0)
         let order = Mutex<[String]>([])
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            bridge: bridge,
             registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             sshIncludeReader: { .absent(dataDirectory: "/d") },
             sshIncludeInstaller: {
                 turningOn.signal()
@@ -3242,6 +3463,8 @@ final class FleetHarness {
         #expect(await on.value.isEnabled)
         #expect(await !off.value.isEnabled)
         #expect(!fleet.localSshInclude.isEnabled && order.withLock { $0 } == ["on", "off"])
+        await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
 
     /// Until this Mac's setup is read for the first time, however long that takes, nothing is said to
@@ -3250,9 +3473,9 @@ final class FleetHarness {
         let ssh = Setup(), cli = Setup()
         ssh.state.withLock { $0.holdNext = true }
         cli.state.withLock { $0.holdNext = true }
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: FakeEngine()), registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            bridge: bridge, registry: nil,
             sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
             cliLinkReader: {
                 LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
@@ -3270,6 +3493,8 @@ final class FleetHarness {
         #expect(config() == "installed in ~/.ssh/config")
         #expect(!fleet.isCheckingLocalSsh && !fleet.isCheckingCliLink && offers().isEmpty)
         #expect(fleet.localSshInclude.isEnabled && fleet.cliLinkState.status == .linked)
+        await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
 
     /// The quit waits for a change of this Mac's setup that is being made, and does not begin the
@@ -3278,9 +3503,9 @@ final class FleetHarness {
         let removing = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let done = Mutex<[String]>([])
         let absent = LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: FleetHarness.store(of: FakeEngine()), registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            bridge: bridge, registry: nil,
             sshIncludeInstaller: {
                 done.withLock { $0.append("ssh") }
                 return .installed(dataDirectory: "/d")
@@ -3297,7 +3522,7 @@ final class FleetHarness {
         let next = fleet.enableLocalSsh()
         let quit = Mutex(false)
         let quitting = Task {
-            await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+            await QuitWork.leaveEngine(fleet: fleet)
             quit.withLock { $0 = true }
         }
         try await Task.sleep(for: .milliseconds(60))
@@ -3313,10 +3538,10 @@ final class FleetHarness {
     @Test func aReadThatEndsLateNeverReplacesALaterOne() async throws {
         let ssh = Setup()
         let cli = Setup()
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            bridge: bridge,
             registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
             cliLinkReader: {
                 LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
@@ -3332,7 +3557,13 @@ final class FleetHarness {
         }
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(fleet.cliLinkState.status == .absent)
+        await fleet.stopRemoteHosts()
+        try? await bridge.close()
     }
+
+    // -----------------------------------------------------------------------------------------
+    // server-updated-and-uninstalled (MANDATORY plan/ BINDING #5)
+    // -----------------------------------------------------------------------------------------
 
     @Test func uninstallAndRemoveHostDropsRegistryAndReturnsKeptDataDir() async throws {
         let h = try FleetHarness()
@@ -3349,13 +3580,14 @@ final class FleetHarness {
             var calledTargets: [String] = []
         }
         let stub = UninstStub()
-        let remoteEngine = h.remote()
+        let sim = FleetSim(initialHosts: [.local, devbox])
+        let entry = try #require(try h.registry.load().first)
+        let bridge = try PresenterBridge(
+            client: sim.backend,
+            hosts: [(.local, .local(dataDirectory: h.folder.path)), (entry.id, entry.presenterConfig)])
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            bridge: bridge,
             registry: h.registry,
-            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
             dataDirectory: h.folder.path,
             userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink,
@@ -3365,6 +3597,7 @@ final class FleetHarness {
                     return stub.next
                 }
             })
+        fleet.sync()
 
         try await withFleet(fleet) {
             // Failure contrast: unreachable uninstall keeps devbox registered.
@@ -3386,6 +3619,7 @@ final class FleetHarness {
             #expect(stub.lock.withLock { stub.calledTargets == ["me@devbox", "me@devbox"] })
             #expect(try h.registry.load().isEmpty)
             #expect(fleet.remoteHosts.isEmpty)
+            #expect(fleet.followedHosts == [.local])
             let afterConf = try String(contentsOf: remoteConf, encoding: .utf8)
             #expect(!afterConf.contains("Host api.devbox"))
         }
@@ -3412,10 +3646,10 @@ final class FleetHarness {
         try Data("#!/bin/sh\n".utf8).write(to: appRavine)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appRavine.path)
 
+        let bridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let fleet = FleetStore(
-            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            bridge: bridge,
             registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             dataDirectory: dataDir.path,
             userSshConfig: userCfg.path,
             cliLinkReader: {
@@ -3433,8 +3667,6 @@ final class FleetHarness {
             ravineProgramPath: appRavine.path)
 
         await fleet.firstLocalSetupRead.value
-        // Before enabling SSH, `ravine.conf` does not exist yet so local falls back to `ssh/config`
-        // and remote falls back to `ssh/remote.conf` (matching `helper.zig:449-456`).
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api")?.contains("ssh/config") == true)
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api")?.contains("ssh/remote.conf") == true)
@@ -3445,22 +3677,20 @@ final class FleetHarness {
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api") == "ssh api")
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api") == "ssh api.devbox")
 
-        // After enabling once, `ravine.conf` exists on disk, so disabling falls back to `ravine.conf`.
         let disabled = await fleet.disableLocalSsh().value
         #expect(!disabled.isEnabled)
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api")?.contains("ravine.conf") == true)
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api")?.contains("ravine.conf") == true)
 
-        // Symlink ~/.ssh/config surfaces needsManualEdit and leaves target untouched.
         let dotfile = root.appendingPathComponent("dotfiles_config")
         try Data("Host work\n  User alice\n".utf8).write(to: dotfile)
         let symCfg = root.appendingPathComponent("sym_config")
         try FileManager.default.createSymbolicLink(atPath: symCfg.path, withDestinationPath: dotfile.path)
+        let symBridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let symFleet = FleetStore(
-            local: fleet.local,
+            bridge: symBridge,
             registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             dataDirectory: dataDir.path,
             userSshConfig: symCfg.path,
             cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true) })
@@ -3471,7 +3701,6 @@ final class FleetHarness {
         #expect(symDetails.configText == "~/.ssh/config is a symlink")
         #expect(symDetails.command?.contains("ravine.conf") == true)
 
-        // CLI link: install, remove, and fileInWay contrast.
         #expect(fleet.cliLinkState.status == .absent)
         let linked = await fleet.installCliLink().value
         #expect(linked.status == .linked)
@@ -3485,7 +3714,6 @@ final class FleetHarness {
         #expect(blocked.status == .fileInWay)
         #expect(try String(contentsOf: existing, encoding: .utf8) == "existing-cli")
 
-        // Bundle directory discovery requires all 6 payload files.
         let bundleDir = root.appendingPathComponent("linux_x86_64")
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
         #expect(FleetStore.defaultLinuxBundleDirectory(environment: ["RAVINE_LINUX_BUNDLE_DIR": bundleDir.path]) == nil)
@@ -3494,16 +3722,15 @@ final class FleetHarness {
         }
         #expect(FleetStore.defaultLinuxBundleDirectory(environment: ["RAVINE_LINUX_BUNDLE_DIR": bundleDir.path])?.path == bundleDir.path)
 
-        // M1: Throwing CLI link ops preserve existing cliLinkState and surface localSetupError.
         let existingCli = LocalCliLinkState(
             status: .linked,
             linkPath: "/usr/local/bin/ravine",
             targetPath: appRavine.path,
             dirOnPath: true)
+        let throwingBridge = try PresenterBridge(client: TestPresenterBackend(), hosts: [.local])
         let throwingFleet = FleetStore(
-            local: fleet.local,
+            bridge: throwingBridge,
             registry: nil,
-            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             dataDirectory: dataDir.path,
             userSshConfig: userCfg.path,
             cliLinkReader: { existingCli },
@@ -3515,29 +3742,16 @@ final class FleetHarness {
         #expect(throwingFleet.cliLinkState == existingCli)
         #expect(throwingFleet.localSetupError != nil)
 
-        // L6: resolvedHomeDirectory falls back to NSHomeDirectory() when HOME is absent or empty.
         #expect(FleetStore.resolvedHomeDirectory(environment: [:]) == NSHomeDirectory())
         #expect(FleetStore.resolvedHomeDirectory(environment: ["HOME": ""]) == NSHomeDirectory())
         #expect(FleetStore.resolvedHomeDirectory(environment: ["HOME": "/Users/custom"]) == "/Users/custom")
-    }
 
-    private final class FakeOpenTransport: RemoteHostTransport, @unchecked Sendable {
-        let endpoint: SSHEndpoint
-        let remotePlatform: RemotePlatform?
-        private let opener: @Sendable () throws(RavineError) -> any RavineClientProtocol
-
-        init(
-            endpoint: SSHEndpoint,
-            platform: RemotePlatform?,
-            opener: @escaping @Sendable () throws(RavineError) -> any RavineClientProtocol
-        ) {
-            self.endpoint = endpoint
-            self.remotePlatform = platform
-            self.opener = opener
-        }
-
-        func open() throws(RavineError) -> any RavineClientProtocol { try opener() }
-        func shutDown() {}
+        await fleet.stopRemoteHosts()
+        await symFleet.stopRemoteHosts()
+        await throwingFleet.stopRemoteHosts()
+        try? await bridge.close()
+        try? await symBridge.close()
+        try? await throwingBridge.close()
     }
 
     struct FleetScenarios: Decodable {

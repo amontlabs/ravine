@@ -27,9 +27,9 @@ struct SpineLiveOffer {
 /// never into one of a server, whose engine would read the path on its own disk.
 enum SpineImportOffer {
     @MainActor
-    static func isOpen(for computer: ComputerRow, in store: RavineStore) -> Bool {
-        NewComputerPanel.takesCopyIn(on: store.host) && store.connectionState.isLive && computer.state == .running
-            && !store.computerIsHeld(computer.id)
+    static func isOpen(for computer: ComputerRow, in bridge: PresenterBridge, on host: HostID = .local) -> Bool {
+        NewComputerPanel.takesCopyIn(on: host) && bridge.connectionState(on: host).isLive && computer.state == .running
+            && !bridge.computerIsHeld(computer.id)
     }
 }
 
@@ -45,16 +45,16 @@ struct SpineSshPresentation: Equatable {
 
     @MainActor
     static func resolve(
-        store: RavineStore,
+        bridge: PresenterBridge,
         computer: ComputerRow,
         fleet: FleetStore?,
         host: HostID
     ) -> SpineSshPresentation {
-        let read = store.sshInfoByComputer[computer.id]
+        let read = try? bridge.kept(.sshInfo(computer: computer.id), on: host)
         let info = read?.value
         // Said where a command would stand while the engine has not answered: never one made of the name.
         let noCommand = !SshInfo.validAlias(info?.sshAlias ?? computer.name) ? FleetSshDetails.nameRefused
-            : read?.unsupportedReason ?? read?.error.map(store.readText) ?? "reading…"
+            : read?.unsupportedReason ?? read?.error.map { bridge.readText($0, on: host) } ?? "reading…"
         if let fleet {
             let ref = FleetComputerRef(host: host, computer: computer.id)
             let details = fleet.sshDetails(ref, computerName: computer.name, sshInfo: info)

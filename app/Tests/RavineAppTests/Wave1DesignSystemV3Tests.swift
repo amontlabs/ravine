@@ -510,26 +510,23 @@ struct Wave1IntegrationTests {
         #expect(ratio >= 4.5, "light ink3 on e0 was \(ratio)")
     }
 
-    @Test func apertureBridgeOrdersParticlesOldestFirstAndCountsRefusedHosts() {
+    @MainActor
+    @Test func apertureBridgeOrdersParticlesOldestFirstAndCountsRefusedHosts() async throws {
         let nowNs: Int64 = 600_000_000_000
-        let history = Wire.historyHex(1)
-        let lines: [RecordLine] = [
-            Wire.recordLine(
-                seq: 10, history: history, eventSeq: 10, computer: 1,
-                timeNs: nowNs - 30_000_000_000, kind: "model_call", fields: ["model": "claude-sonnet"], outside: "test"),
-            Wire.recordLine(
-                seq: 11, history: history, eventSeq: 11, computer: 1,
-                timeNs: nowNs - 20_000_000_000, kind: "host_reached", fields: ["host": "api.anthropic.com"], outside: "test"),
-            Wire.recordLine(
-                seq: 12, history: history, eventSeq: 12, computer: 1,
-                timeNs: nowNs - 10_000_000_000, kind: "host_reached",
-                fields: ["host": "registry.npmjs.org", "denied": true], outside: "test"),
-            Wire.recordLine(
-                seq: 13, history: history, eventSeq: 13, computer: 1,
-                timeNs: nowNs - 5_000_000_000, kind: "tool_call", fields: ["tool": "cargo test"], outside: "test"),
-        ]
-        let log = RecordLog(lines: lines)
-        let profile = StratumProfile(log: log, nowNs: nowNs)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.backend.modifyRecord(computer: 1) { record in
+            record.stratum = (
+                PresenterStratumCounts(ofKind: [1, 1, 0, 1, 1, 0, 0, 0], total: 4, overflow: 0, nextChangeNs: nil, isIdle: false, hasGap: false),
+                [
+                    PresenterParticle(seq: 13, computer: 1, u: 0.1, v: 0.02, kind: UInt32(ApertureKind.tool.rawValue), summary: "cargo test"),
+                    PresenterParticle(seq: 12, computer: 1, u: 0.34, v: 0.1, kind: UInt32(ApertureKind.denied.rawValue), summary: "registry.npmjs.org"),
+                    PresenterParticle(seq: 11, computer: 1, u: 0.62, v: -0.1, kind: UInt32(ApertureKind.host.rawValue), summary: "api.anthropic.com"),
+                    PresenterParticle(seq: 10, computer: 1, u: -0.2, v: -0.5, kind: UInt32(ApertureKind.model.rawValue), summary: "claude-sonnet"),
+                ]
+            )
+        }
+        let profile = try h.bridge.stratumCounts(computer: 1, nowNs: nowNs)
         let summary = FleetComputerSummary(
             id: 1, name: "fix-auth", state: .running, networkMode: .limited,
             sshAlias: "ravine-fix-auth", waitingLinkCount: 1,
@@ -541,20 +538,26 @@ struct Wave1IntegrationTests {
         #expect(model.isWaiting)
         // Oldest first so ApertureRenderer fades older particles and keeps newest at full ink.
         #expect(model.particles.map(\.seq) == [10, 11, 12, 13])
+        await h.close()
     }
 
-    @Test func receiptApertureSlotsHaveNilSeqAndSpokenTextIncludesBoundaryMode() throws {
-        let history = Wire.historyHex(1)
-        let log = RecordLog(lines: [
-            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 1_000_000_000, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 2_000_000_000, kind: "tool_call", fields: [:], outside: "test"),
-        ])
-        let segments = [ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: 11)]
-        let slots = ReceiptApertureSlots.compute(segments: segments, computerId: 1, toCheckpoint: 2) { $0 == 1 ? log : nil }
-        let computer = Wire.decode(ComputerRow.self, [
-            "id": 1, "name": "worker", "state": "running", "network_mode": "limited",
-            "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0, "services": [Any](), "last_checkpoint": 2, "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
-        ] as [String: Any])
+    @MainActor
+    @Test func receiptApertureSlotsHaveNilSeqAndSpokenTextIncludesBoundaryMode() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.backend.modifyRecord(computer: 1) { record in
+            record.receiptApertures[TestPresenterBackend.ReceiptScopeKey(from: 0, to: 2)] = (
+                PresenterStratumCounts(ofKind: [1, 1, 0, 0, 0, 0, 0, 0], total: 2, overflow: 0, nextChangeNs: nil, isIdle: false, hasGap: false),
+                [
+                    PresenterReceiptSlot(u: -0.2, v: -0.5, kind: UInt32(ApertureKind.model.rawValue)),
+                    PresenterReceiptSlot(u: 0.1, v: 0.02, kind: UInt32(ApertureKind.tool.rawValue)),
+                ]
+            )
+        }
+        let slots = try h.bridge.receiptAperture(computer: 1, scope: PresenterView.Scope(from: nil, to: 2))
+        let computer = try RavineJSON.decode(
+            ComputerRow.self,
+            from: PresenterTestWire.computerRow(id: 1, name: "worker", state: .running, networkMode: .limited, lastCheckpoint: 2).json())
         let model = ApertureModel(computer: computer, receipt: slots, spanText: "#2")
 
         #expect(model.isReceipt)
@@ -575,6 +578,7 @@ struct Wave1IntegrationTests {
             let spoken = m.spoken
             #expect(spoken.hasPrefix("agent-1, \(DesignCopy.StateWord.running), \(expected)"))
         }
+        await h.close()
     }
 
     @MainActor
@@ -583,7 +587,7 @@ struct Wave1IntegrationTests {
             GrainKnot(timeNs: Int64.min, x: 0),
             GrainKnot(timeNs: Int64.max, x: 1000),
         ])
-        #expect(GrainBenchColumns.project(sources: [GrainBenchSource(series: GrainSeries())], axis: extreme, columnPitch: 2).xs.count == 500)
+        #expect(GrainBenchColumns.project(sources: [.empty()], axis: extreme, columnPitch: 2).xs.count == 500)
 
         // Duplicate Int64.max knot does not overflow in GrainBenchColumns.project.
         let maxKnots = GrainAxis(knots: [
@@ -591,7 +595,7 @@ struct Wave1IntegrationTests {
             GrainKnot(timeNs: Int64.max, x: 100),
             GrainKnot(timeNs: Int64.max, x: 200),
         ])
-        let projected = GrainBenchColumns.project(sources: [GrainBenchSource(series: GrainSeries())], axis: maxKnots, columnPitch: 2)
+        let projected = GrainBenchColumns.project(sources: [.empty()], axis: maxKnots, columnPitch: 2)
         #expect(!projected.xs.isEmpty)
 
         #expect(GrainBenchStyle.emphasizedStrata(for: .record) == nil)
@@ -601,29 +605,49 @@ struct Wave1IntegrationTests {
         #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
     }
 
-    @Test func theGrainsLinesPastTheAxisCountInItsLastColumn() {
+    @MainActor
+    @Test func theGrainsLinesPastTheAxisCountInItsLastColumn() async throws {
         let second: Int64 = 1_000_000_000
-        let history = Wire.historyHex(1)
-        // Lines past the last knot land in the last column only when throughNs == nil.
-        var overviewSeries = GrainSeries()
-        overviewSeries.append(lines: [
-            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 2 * second, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 15 * second, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 12, history: history, eventSeq: 12, computer: 1, timeNs: 16 * second, kind: "host_reached", fields: ["host": "bad.example", "denied": true], outside: "test"),
-        ][...], unreadableTimes: [])
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let samples: [(timeNs: Int64, stratum: Int?, denied: Bool)] = [
+            (2 * second, 0, false),
+            (15 * second, 0, false),
+            (16 * second, nil, true),
+        ]
+        h.backend.setGrainProjectHandler { request, capacity in
+            guard capacity > 0, request.toNs >= request.fromNs else { return [] }
+            let span = UInt64(bitPattern: request.toNs &- request.fromNs)
+            var counts = Array(repeating: (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0)), count: capacity)
+            var denied = Array(repeating: false, count: capacity)
+            for sample in samples where sample.timeNs >= request.fromNs && (request.keepsLater || sample.timeNs <= request.toNs) {
+                let offset = UInt64(bitPattern: sample.timeNs &- request.fromNs)
+                let col: Int
+                if offset >= span || span == 0 {
+                    col = capacity - 1
+                } else {
+                    let product = offset.multipliedFullWidth(by: UInt64(capacity))
+                    col = Int(span.dividingFullWidth(product).quotient)
+                }
+                if sample.stratum == 0 { counts[col].0 += 1 }
+                if sample.denied { denied[col] = true }
+            }
+            return (0..<capacity).map { PresenterGrainColumn(counts: counts[$0], isDenied: denied[$0]) }
+        }
         let overviewAxis = GrainAxis(knots: [
             GrainKnot(timeNs: 0, x: 0),
             GrainKnot(timeNs: 10 * second, x: 100),
         ])
         let openTail = GrainBenchColumns.project(
-            sources: [GrainBenchSource(series: overviewSeries, throughNs: nil)], axis: overviewAxis, columnPitch: 2)
+            sources: [.presenter(h.bridge, computer: 1, throughNs: nil)], axis: overviewAxis, columnPitch: 2)
         #expect(openTail.own[0].reduce(0, +) == 2)
         #expect(openTail.own[0].last == 1)
         #expect(openTail.denied.last == true)
 
         let boundedTail = GrainBenchColumns.project(
-            sources: [GrainBenchSource(series: overviewSeries, throughNs: 10 * second)], axis: overviewAxis, columnPitch: 2)
+            sources: [.presenter(h.bridge, computer: 1, throughNs: 10 * second)], axis: overviewAxis, columnPitch: 2)
         #expect(boundedTail.own[0].reduce(0, +) == 1)
         #expect(!boundedTail.denied.contains(true))
+        await h.close()
     }
 }

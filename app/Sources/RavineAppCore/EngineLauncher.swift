@@ -118,18 +118,25 @@ public final class SpawnedEngine: Sendable {
     }
 }
 
-/// Connects to `ravine-engine`, starting the bundled engine alongside the app when none is
-/// listening yet.
+/// Ensures `ravine-engine` is listening for the app's data directory, starting the bundled engine
+/// alongside the app when none listens yet, and stopping an idle app-launched engine cleanly on quit.
 ///
 /// The engine remains a separate process (`engine-own-program`) detached in its own session, so
 /// quitting the app never tears down running computers (`processes`), and `ravine-engine`'s
 /// data-directory `flock` ensures at most one engine runs per data folder.
 public final class EngineLauncher: Sendable {
-    public typealias ClientOpener = @Sendable (String) throws(RavineError) -> any RavineClientProtocol
+    /// Checks whether an engine is currently accepting connections on `dataDirectory`'s socket.
+    /// Throws `.failed(.engineUnreachable, ...)` when none listens.
+    public typealias EngineProber = @Sendable (String) throws(RavineError) -> Void
+    /// Asks an already-listening engine on `dataDirectory` to stop if it is idle and app-managed.
+    /// Returns `true` when the engine accepted the stop (and will exit), `false` when it stays
+    /// running (busy or unmanaged), or throws `.failed(.engineUnreachable, ...)` if unreachable.
+    public typealias IdleStopper = @Sendable (String, Duration) async throws(RavineError) -> Bool
     public typealias ProcessSpawner = @Sendable (EngineLaunchPlan, EngineLaunchConfig) throws -> SpawnedEngine
 
     public let config: EngineLaunchConfig
-    private let openClient: ClientOpener
+    private let probeEngine: EngineProber
+    private let stopIdle: IdleStopper
     private let spawnProcess: ProcessSpawner
     private let resolvePlan: @Sendable (EngineLaunchConfig) -> EngineLaunchPlan?
 
@@ -138,7 +145,7 @@ public final class EngineLauncher: Sendable {
         var lastLaunchAttempt: ContinuousClock.Instant?
         var launchCount: Int = 0
         var autoStartSuppressed: Bool = false
-        /// `open` was let start an engine and has not said yet how that went.
+        /// `ensureStarted` was let start an engine and has not said yet how that went.
         var spawning: Bool = false
         /// Whether the engine's socket took a client since `activeChild` was spawned.
         var childAnswered: Bool = false
@@ -148,14 +155,14 @@ public final class EngineLauncher: Sendable {
 
     public init(
         config: EngineLaunchConfig = .bundledApp(),
-        openClient: @escaping ClientOpener = { dataDir throws(RavineError) in
-            try LiveRavineClient.open(dataDirectory: dataDir)
-        },
+        probeEngine: @escaping EngineProber = EngineLauncher.probeLocalSocket,
+        stopIdle: @escaping IdleStopper = EngineLauncher.stopIdleViaPresenter,
         spawnProcess: @escaping ProcessSpawner = EngineLauncher.spawnDetached,
         resolvePlan: @escaping @Sendable (EngineLaunchConfig) -> EngineLaunchPlan? = { $0.plan() }
     ) {
         self.config = config
-        self.openClient = openClient
+        self.probeEngine = probeEngine
+        self.stopIdle = stopIdle
         self.spawnProcess = spawnProcess
         self.resolvePlan = resolvePlan
     }
@@ -173,38 +180,54 @@ public final class EngineLauncher: Sendable {
         }
     }
 
-    /// Prevents any future `open()` call from auto-starting `ravine-engine`.
+    /// Prevents any future `ensureStarted()` call from auto-starting `ravine-engine`.
     ///
     /// Called right before quitting `Ravine.app` (and before sending an idle `engine.stop`) so a
-    /// racing reconnect attempt from the store cannot respawn the engine that is shutting down.
+    /// racing launch attempt cannot respawn the engine that is shutting down.
     public func suppressAutoStart() {
         state.withLock { $0.autoStartSuppressed = true }
+    }
+
+    /// Records that the local engine answered a client (for example, once `PresenterBridge` reaches
+    /// `.live` on `.local`), ensuring `stopIdleEngine` never sends `SIGTERM` to a child that was
+    /// already ready and serving computers.
+    public func noteEngineAnswered() {
+        state.withLock {
+            $0.childAnswered = true
+            $0.lastLaunchAttempt = nil
+        }
     }
 
     private static let launcherIO = DispatchQueue(label: "dev.ravine.launcher-io", qos: .utility)
 
     /// Stops the engine of this launcher's data directory if the app manages it and it is idle, and
-    /// waits for its exit, for a quit with no connection to ask on. An engine this app started and
-    /// that takes no client yet cannot be asked: its process is ended, as a crash would end it, and
-    /// computers that ran before it go on. No other engine's process is ever ended. Call
+    /// waits for its exit, for a quit with no live connection to ask on. An engine this app started
+    /// and that takes no client yet cannot be asked: its process is ended, as a crash would end it,
+    /// and computers that ran before it go on. No other engine's process is ever ended. Call
     /// `suppressAutoStart` first.
     public func stopIdleEngine(within limit: Duration) async {
         let deadline = ContinuousClock.now + limit
         while ContinuousClock.now < deadline {
-            let asked: Result<Void, RavineError> = await withCheckedContinuation { continuation in
+            let remaining = deadline - ContinuousClock.now
+            let probed: Result<Void, RavineError> = await withCheckedContinuation { continuation in
                 Self.launcherIO.async { [self] in
                     continuation.resume(returning: Result { () throws(RavineError) in
-                        let client = try openClient(config.dataDirectory)
-                        noteAnswer()
-                        defer { client.close() }
-                        try client.engineStop(force: false, appManagedOnly: true)
+                        try probeEngine(config.dataDirectory)
                     })
                 }
             }
-            switch asked {
+            switch probed {
             case .success:
-                await waitForEngineExit(timeout: deadline - ContinuousClock.now)
-                return
+                noteAnswer()
+                do throws(RavineError) {
+                    let stopped = try await stopIdle(config.dataDirectory, remaining)
+                    if stopped {
+                        await waitForEngineExit(timeout: deadline - ContinuousClock.now)
+                    }
+                    return
+                } catch {
+                    guard error.code == .engineUnreachable else { return }
+                }
             case .failure(let error):
                 guard error.code == .engineUnreachable else { return }
             }
@@ -259,22 +282,119 @@ public final class EngineLauncher: Sendable {
         return SpawnedEngine(pid: try spawnEngine(plan, environment: environment), reapedBySystem: true)
     }
 
-    /// Opens a client to `ravine-engine`. If no engine listens yet and auto-start is enabled,
+    /// Lightweight Unix domain socket connect check against `{dataDirectory}/run/engine.sock`.
+    /// Succeeds when an engine is accepting connections; throws `.engineUnreachable` otherwise
+    /// (or `.socketPathTooLong` if the socket path exceeds Darwin's `sockaddr_un.sun_path` limit).
+    public static func probeLocalSocket(dataDirectory: String) throws(RavineError) {
+        var trimmed = dataDirectory
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        let socketPath = trimmed + "/run/engine.sock"
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < capacity else {
+            throw .failed(.socketPathTooLong, message: "socket_path_too_long")
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            for (index, byte) in pathBytes.enumerated() { buf[index] = byte }
+        }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw .failed(.engineUnreachable, message: "engine_unreachable")
+        }
+        defer { Darwin.close(fd) }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            throw .failed(.engineUnreachable, message: "engine_unreachable")
+        }
+    }
+
+    /// Opens a short-lived `PresenterHandle` to `dataDirectory` and asks the local engine to stop
+    /// if it is idle and app-managed (`force: false`, `app_managed_only: true`).
+    public static func stopIdleViaPresenter(dataDirectory: String, within limit: Duration) async throws(RavineError) -> Bool {
+        try probeLocalSocket(dataDirectory: dataDirectory)
+        let handle = try PresenterHandle.open(hosts: [.local(dataDirectory: dataDirectory)])
+        let deadline = ContinuousClock.now + limit
+        var history: String?
+        while ContinuousClock.now < deadline {
+            if let host = try? handle.fleet().hosts.first {
+                if host.phase == .live, let seen = host.history {
+                    history = seen
+                    break
+                }
+                if host.phase == .disconnected {
+                    try? await handle.close(quitMode: .detach, timeoutMs: 0)
+                    throw .failed(.engineUnreachable, message: "engine_unreachable")
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        guard let history else {
+            try await handle.close(quitMode: .stopIdle, timeoutMs: PresenterBridge.milliseconds(deadline - ContinuousClock.now))
+            return false
+        }
+        do throws(RavineError) {
+            guard case .queued(let jobId) = try handle.act(
+                host: 0, history: history, "stop_engine",
+                .members(["force": .bool(false), "app_managed_only": .bool(true)]))
+            else {
+                try? await handle.close(quitMode: .detach, timeoutMs: 0)
+                return false
+            }
+            while ContinuousClock.now < deadline {
+                if let answer = try? handle.jobResult(jobId, as: PresenterNoAnswer.self), answer.job.state == .ended {
+                    try? await handle.close(quitMode: .detach, timeoutMs: 0)
+                    if let error = answer.error {
+                        if error.code == .engineUnreachable { throw error }
+                        return false
+                    }
+                    return true
+                }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        } catch {
+            try? await handle.close(quitMode: .detach, timeoutMs: 0)
+            throw error
+        }
+        try? await handle.close(quitMode: .stopIdle, timeoutMs: PresenterBridge.milliseconds(deadline - ContinuousClock.now))
+        return false
+    }
+
+    /// Probes `ravine-engine`'s local socket; if no engine listens yet and auto-start is enabled,
     /// launches the bundled `ravine-engine` detached and polls until its socket accepts clients.
-    public func open() throws(RavineError) -> any RavineClientProtocol {
-        do {
-            let client = try openClient(config.dataDirectory)
+    public func ensureStarted() throws(RavineError) {
+        do throws(RavineError) {
+            try probeEngine(config.dataDirectory)
             noteAnswer()
             state.withLock { $0.lastLaunchAttempt = nil }
-            return client
         } catch let initialError {
             guard initialError.code == .engineUnreachable else { throw initialError }
             guard !state.withLock({ $0.autoStartSuppressed }) else { throw initialError }
             guard let plan = resolvePlan(config) else { throw initialError }
 
             let childToWaitOn = try claimOrReuseLaunch(plan: plan, fallbackError: initialError)
-            return try waitForEngineReady(child: childToWaitOn, initialError: initialError)
+            try waitForEngineReady(child: childToWaitOn, initialError: initialError)
         }
+    }
+
+    /// Runs `ensureStarted()` off Swift's cooperative pool on `launcherIO`.
+    public func ensureStartedAsync() async throws(RavineError) {
+        let outcome: Result<Void, RavineError> = await withCheckedContinuation { continuation in
+            Self.launcherIO.async { [self] in
+                continuation.resume(returning: Result { () throws(RavineError) in try ensureStarted() })
+            }
+        }
+        try outcome.get()
     }
 
     private func claimOrReuseLaunch(
@@ -321,18 +441,18 @@ public final class EngineLauncher: Sendable {
 
     private func waitForEngineReady(
         child: SpawnedEngine, initialError: RavineError
-    ) throws(RavineError) -> any RavineClientProtocol {
+    ) throws(RavineError) {
         let deadline = ContinuousClock.now + config.startupTimeout
         let sleepSeconds = max(0.005, config.pollInterval / .seconds(1))
         var lastError = initialError
 
         while true {
             let exited = child.hasExited
-            do {
-                let client = try openClient(config.dataDirectory)
+            do throws(RavineError) {
+                try probeEngine(config.dataDirectory)
                 noteAnswer()
                 state.withLock { $0.lastLaunchAttempt = nil }
-                return client
+                return
             } catch let error {
                 guard error.code == .engineUnreachable else { throw error }
                 lastError = error

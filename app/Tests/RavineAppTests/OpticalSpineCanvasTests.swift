@@ -11,13 +11,117 @@ import Testing
     static let second: Int64 = 1_000_000_000
     static let start: Int64 = 1_790_000_000 * second
 
+    /// Test-local coalescing grain binner matching Zig's midpoint projection behavior.
+    struct TestGrainBinner: Sendable {
+        static let binCapacity = 4_096
+        private static let deniedFlag: UInt8 = 1 << 0
+        private static let controlFlag: UInt8 = 1 << 1
+        private static let unreadableFlag: UInt8 = 1 << 2
+        private static let gapFlag: UInt8 = 1 << 3
+
+        private struct Bin: Sendable {
+            var counts = SIMD8<UInt64>.zero
+            var flags: UInt8 = 0
+            var first: Int64 = .max
+            var last: Int64 = .min
+
+            mutating func record(at time: Int64, stratum: Int?, flags: UInt8) {
+                first = min(first, time)
+                last = max(last, time)
+                self.flags |= flags
+                if let stratum { counts[stratum] += 1 }
+            }
+
+            mutating func merge(_ other: Bin) {
+                counts &+= other.counts
+                flags |= other.flags
+                first = min(first, other.first)
+                last = max(last, other.last)
+            }
+        }
+
+        private var bins: [Int64: Bin] = [:]
+        private(set) var binWidthNs: Int64 = 1_000_000
+
+        mutating func record(_ kind: String, at timeNs: Int64, denied: Bool = false) {
+            let stratum: Int?
+            var flags: UInt8 = 0
+            switch kind {
+            case "model_call": stratum = 0
+            case "tool_call": stratum = 1
+            case "file_change": stratum = 2
+            case "host_reached":
+                if denied {
+                    stratum = nil
+                    flags = Self.deniedFlag
+                } else {
+                    stratum = 3
+                }
+            case "report": stratum = 4
+            case "gap":
+                stratum = nil
+                flags = Self.gapFlag
+            default:
+                stratum = nil
+                flags = Self.controlFlag
+            }
+            let index = Self.floorDividing(timeNs, by: binWidthNs)
+            bins[index, default: Bin()].record(at: timeNs, stratum: stratum, flags: flags)
+            while bins.count > Self.binCapacity { coalesce() }
+        }
+
+        private mutating func coalesce() {
+            var merged: [Int64: Bin] = [:]
+            for (index, bin) in bins { merged[index >> 1, default: Bin()].merge(bin) }
+            bins = merged
+            binWidthNs *= 2
+        }
+
+        private static func floorDividing(_ value: Int64, by divisor: Int64) -> Int64 {
+            let quotient = value / divisor
+            return value % divisor < 0 ? quotient - 1 : quotient
+        }
+
+        func project(columnCount: Int, t0: Int64, t1: Int64, keepsLater: Bool = false) -> GrainProjection {
+            var result = GrainProjection(columnCount: max(0, columnCount))
+            guard columnCount > 0, t1 >= t0 else { return result }
+            let span = UInt64(bitPattern: t1 &- t0)
+            for bin in bins.values where bin.last >= t0 && (keepsLater || bin.first <= t1) {
+                let start = UInt64(bitPattern: max(bin.first, t0) &- t0)
+                let end = UInt64(bitPattern: (keepsLater ? bin.last : min(bin.last, t1)) &- t0)
+                let offset = start + (end - start) / 2
+                let column: Int
+                if offset > span { column = columnCount - 1 }
+                else if span == 0 { column = 0 }
+                else if offset == span { column = columnCount - 1 }
+                else {
+                    let product = offset.multipliedFullWidth(by: UInt64(columnCount))
+                    column = Int(span.dividingFullWidth(product).quotient)
+                }
+                for stratum in 0..<5 { result.densities[stratum][column] += bin.counts[stratum] }
+                if bin.flags & Self.deniedFlag != 0 { result.denied[column] = true }
+                if bin.flags & Self.controlFlag != 0 { result.control[column] = true }
+                if bin.flags & Self.unreadableFlag != 0 { result.unreadable[column] = true }
+                if bin.flags & Self.gapFlag != 0 { result.gap[column] = true }
+            }
+            return result
+        }
+
+        func source(fromNs: Int64? = nil, throughNs: Int64? = nil, isAncestor: Bool = false) -> GrainBenchSource {
+            let snapshot = self
+            return GrainBenchSource(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor) { count, t0, t1, keepsLater in
+                snapshot.project(columnCount: count, t0: t0, t1: t1, keepsLater: keepsLater)
+            }
+        }
+    }
+
     /// The spine of a computer an hour old unless told otherwise, whose bench is 1000 points wide:
     /// 3.6 seconds a point.
     @MainActor
     final class Bench {
         let view = SpineCanvas()
         var now: Int64
-        private(set) var series = GrainSeries()
+        private(set) var binner = TestGrainBinner()
         private var seq: UInt64 = 0
         private var lastLineNs = start
 
@@ -29,12 +133,9 @@ import Testing
             for kind in ["model_call", "tool_call", "file_change", "host_reached", "report"] { record(kind, at: start + 60 * second) }
         }
 
-        func record(_ kind: String, at timeNs: Int64, fields: [String: Any] = [:]) {
+        func record(_ kind: String, at timeNs: Int64, denied: Bool = false) {
             seq += 1
-            let line = Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: timeNs, kind: kind,
-                is: kind == "report" ? "report" : "fact", fields: fields, outside: "test")
-            series.append(lines: [line][...], unreadableTimes: [])
+            binner.record(kind, at: timeNs, denied: denied)
             lastLineNs = max(lastLineNs, timeNs)
         }
 
@@ -53,7 +154,7 @@ import Testing
                 marks: [OpticalSpineMark(id: 1, computerId: 1, createdAtNs: start + 600 * second, trigger: .asked, isOwn: true, name: nil)],
                 way: ReceiptWay(.init(id: 1, forkedAt: nil, checkpoints: []), ancestors: []),
                 ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: isLive,
-                sources: [GrainBenchSource(series: series, fromNs: start)], grainVersion: seq, gapTimesNs: [],
+                sources: [binner.source(fromNs: start)], grainVersion: seq, gapTimesNs: [],
                 activeLens: lens, activeSpan: nil,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 1, startNs: $0, endNs: $0) },
                 verifyFailTimeNs: nil, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
@@ -163,7 +264,7 @@ import Testing
         #expect(bench.apply() == 1)
         // A refused host is a mark of the chrome, and no line of a stratum.
         bench.now += Self.second
-        bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
+        bench.record("host_reached", at: bench.now, denied: true)
         #expect(bench.apply() == 1)
     }
 
@@ -206,7 +307,7 @@ import Testing
             return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine, alphaOver: 60)
         }
         #expect(try marks() == 0)
-        bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
+        bench.record("host_reached", at: bench.now, denied: true)
         bench.apply()
         #expect(try marks() > 0)
     }
@@ -307,7 +408,7 @@ import Testing
         let bench = Bench()
         // Enough lines for a bin to last half a second, all in the first half of the bench.
         for i in 0..<6000 { bench.record("tool_call", at: Self.start + Int64(i) * 300_000_000) }
-        let bin = bench.series.binWidthNs
+        let bin = bench.binner.binWidthNs
         #expect(bin > Self.second / 4)
         // The first line of the bin is what the images' end is drawn at; the second is past it.
         bench.now = (bench.now / bin + 1) * bin
@@ -330,20 +431,20 @@ import Testing
         var random = SplitMix64(state: 7)
         let day = 86_400 * Self.second
         // A computer a day old: its bins last long enough to hold several lines.
-        var dayOld = GrainSeries()
-        dayOld.append(lines: (0..<4_200).map { Self.line("host_reached", at: Int64($0) * day / 4_200) }[...], unreadableTimes: [])
+        var dayOld = TestGrainBinner()
+        for i in 0..<4_200 { dayOld.record("host_reached", at: Int64(i) * day / 4_200) }
         for round in 0..<200 {
-            var series = round.isMultiple(of: 2) ? dayOld : GrainSeries()
+            var binner = round.isMultiple(of: 2) ? dayOld : TestGrainBinner()
             let count = Int.random(in: 1...40, using: &random)
             let base = Int64.random(in: 0..<day, using: &random)
             var times: [Int64] = []
             for _ in 0..<count { times.append(base + Int64.random(in: 0..<(60 * Self.second), using: &random)) }
-            series.append(lines: times.map { Self.line("tool_call", at: $0) }[...], unreadableTimes: [])
+            for time in times { binner.record("tool_call", at: time) }
             let end = base + Int64.random(in: 0..<(60 * Self.second), using: &random)
             let axis = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 8), GrainKnot(timeNs: max(1, end), x: 992)])
-            let columns = GrainBenchColumns.project(sources: [GrainBenchSource(series: series, fromNs: 0)], axis: axis, columnPitch: 2)
+            let columns = GrainBenchColumns.project(sources: [binner.source(fromNs: 0)], axis: axis, columnPitch: 2)
             #expect(columns.own[1].reduce(0, +) == UInt64(count), "round \(round)")
-            let past = times.filter { $0 > end + series.binWidthNs }.count
+            let past = times.filter { $0 > end + binner.binWidthNs }.count
             #expect(columns.own[1].last! >= UInt64(past), "round \(round)")
         }
     }
@@ -364,9 +465,11 @@ import Testing
              forkedAt: UInt64? = nil, receipt: ReceiptSpan? = nil) {
             func rows(_ list: [(id: UInt64, parent: UInt64?, minute: Int64)]) -> [CheckpointRow] {
                 list.map {
-                    Wire.decode(CheckpointRow.self, [
-                        "id": $0.id, "created_at_ns": start + $0.minute * 60 * second, "trigger": "asked", "label": NSNull(), "parent": Wire.null($0.parent),
-                    ])
+                    try! RavineJSON.decode(
+                        CheckpointRow.self,
+                        from: PresenterTestWire.checkpointRow(
+                            id: $0.id, createdAtNs: start + $0.minute * 60 * second, trigger: .asked, label: nil, parent: $0.parent
+                        ).json())
                 }
             }
             let way = ReceiptWay(
@@ -474,9 +577,49 @@ import Testing
         #expect(parted.drag(22, 30) == ReceiptSpan(from: 1, to: 3))
     }
 
-    private static func line(_ kind: String, at timeNs: Int64) -> RecordLine {
-        Wire.recordLine(
-            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: timeNs, kind: kind, fields: [:], outside: "test")
+    @Test func damagesReadsPresenterBridgeVerifyFailureAndDamagedAncestor() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "base", lastCheckpoint: 10),
+            PresenterTestWire.computerRow(id: 2, name: "child", parentComputer: 1, parentCheckpoint: 10),
+        ]))
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 10, createdAtNs: Self.start + 100 * Self.second),
+        ], computer: 1)
+        h.backend.modifyRecord(computer: 1) { record in
+            record.rows = [
+                PresenterTestWire.recordRow(seq: 15, computer: 1, timeNs: Self.start + 150 * Self.second, kind: "tool_call"),
+                PresenterTestWire.recordRow(seq: 5, computer: 1, timeNs: Self.start + 50 * Self.second, kind: "tool_call"),
+            ]
+        }
+        // Ancestor damage before the fork checkpoint appears in child's damages.
+        h.backend.stageCheck(computer: 1, check: PresenterCheck(isUnchecked: false, badSeq: 5, checkedLines: 20))
+        h.backend.stageCheck(computer: 2, check: nil, damagedAbove: 1)
+        h.sync()
+        let beforeFork = OpticalSpineModel.damages(h.bridge, 2)
+        #expect(beforeFork.count == 1)
+        #expect(beforeFork.first?.computer == 1 && beforeFork.first?.seq == 5 && beforeFork.first?.timeNs == Self.start + 50 * Self.second)
+
+        // Ancestor damage strictly after the fork checkpoint is excluded from child's past.
+        h.backend.stageCheck(computer: 1, check: PresenterCheck(isUnchecked: false, badSeq: 15, checkedLines: 20))
+        h.sync()
+        #expect(OpticalSpineModel.damages(h.bridge, 2).isEmpty)
+
+        // An unchecked failure is not confirmed damage; a confirmed failure on child itself is reported.
+        h.backend.stageCheck(computer: 2, check: PresenterCheck(isUnchecked: true, failure: "record_behind"), damagedAbove: 1)
+        h.sync()
+        #expect(OpticalSpineModel.damages(h.bridge, 2).isEmpty)
+        h.backend.modifyRecord(computer: 2) { record in
+            record.rows = [
+                PresenterTestWire.recordRow(seq: 20, computer: 2, timeNs: Self.start + 200 * Self.second, kind: "model_call"),
+            ]
+        }
+        h.backend.stageCheck(computer: 2, check: PresenterCheck(isUnchecked: false, badSeq: 20, checkedLines: 25), damagedAbove: 1)
+        h.sync()
+        let own = OpticalSpineModel.damages(h.bridge, 2)
+        #expect(own.count == 1 && own[0].computer == 2 && own[0].seq == 20 && own[0].timeNs == Self.start + 200 * Self.second)
+        await h.close()
     }
 
     private struct SplitMix64: RandomNumberGenerator {

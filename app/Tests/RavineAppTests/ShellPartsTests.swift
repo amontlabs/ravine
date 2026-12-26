@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import RavineClient
 import Testing
 
@@ -7,6 +8,55 @@ import Testing
 
 // Small rules of the shell's panels: the copy they fill, what they fall back to when what was
 // picked is gone, and what they say of a read that failed.
+
+@MainActor
+private final class ShellPartsFleetFixture {
+    let harness: PresenterHarness
+    let folder: URL
+    let registry: HostRegistry
+    let fleet: FleetStore
+
+    var backend: TestPresenterBackend { harness.backend }
+    var bridge: PresenterBridge { harness.bridge }
+    var window: WindowState { fleet.selectedWindow }
+
+    init(remotes: [String] = []) throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-shellparts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        registry = HostRegistry(dataDirectory: folder.path)
+        for name in remotes {
+            try registry.add(HostEntry(name: name, sshTarget: name), nowNs: 1)
+        }
+        harness = try PresenterHarness(hosts: [.local] + remotes.map(HostID.remote))
+        let noCliLink: FleetStore.CliLinkReader = {
+            LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
+        }
+        fleet = FleetStore(
+            bridge: harness.bridge,
+            registry: registry,
+            userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
+            defaults: nil,
+            cliLinkReader: noCliLink)
+    }
+
+    func model(_ shell: ShellState = ShellState()) -> ShellModel {
+        ShellModel(fleet: fleet, shell: shell)
+    }
+
+    func stageProjection(
+        _ projection: JSONValue,
+        on host: HostID = .local,
+        phase: PresenterHost.Phase = .live
+    ) {
+        harness.stageProjection(projection, on: host, phase: phase)
+        fleet.sync()
+    }
+
+    func cleanUp() async {
+        await harness.close()
+        try? FileManager.default.removeItem(at: folder)
+    }
+}
 
 /// The answers of a row, under rows that come and go above it.
 @MainActor private final class PushedRow {
@@ -137,10 +187,12 @@ import Testing
     /// Servers of like names: each is read whole before one is picked.
     @Test func newComputerNamesEachServerWhole() async throws {
         let names = ["prod-eu-1", "prod-eu-2", "prod-us-1", "production-eu-west-1-blue", "production-eu-west-1-green"]
-        let h = try FleetHarness(remotes: Dictionary(uniqueKeysWithValues: names.map { ($0, RemotePlatform.linux) }))
-        h.fleet.start()
-        for name in names { try await h.settle(.remote(name), h.remote(name), "\(name) live") }
-        let (panel, hosted) = newComputer(ShellModel(fleet: h.fleet, shell: ShellState()), RecipeCatalog(recipes: [], earlierRavine: []))
+        let f = try ShellPartsFleetFixture(remotes: names)
+        f.stageProjection(PresenterTestWire.projection(), on: .local)
+        for (i, name) in names.enumerated() {
+            f.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(UInt64(i + 2))), on: .remote(name))
+        }
+        let (panel, hosted) = newComputer(f.model(), RecipeCatalog(recipes: [], earlierRavine: []))
         #expect(await hosted.settle { panel.hosts.superview != nil })
         #expect(hosted.press("Server"))
         let menu = try #require(panel.hosts.opened)
@@ -151,7 +203,7 @@ import Testing
             #expect(label.frame.width >= label.intrinsicContentSize.width, "\(name) is cut")
         }
         hosted.close()
-        await h.cleanUp()
+        await f.cleanUp()
     }
 
     /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached, and as wide as
@@ -174,11 +226,11 @@ import Testing
     /// A recipe shows every host it allows, as the computer made from it allows them all. However long that
     /// is, what the dialog says of a try and its buttons stay in view under the form, which scrolls.
     @Test func aLongRecipeIsReadWholeAndLeavesTheButtonsInView() async throws {
-        let h = Harness()
-        try await h.start()
+        let f = try ShellPartsFleetFixture()
+        f.stageProjection(PresenterTestWire.projection(), on: .local)
         let limit: CGFloat = 570
         for hosts in [5, 15, 64] {
-            let (panel, hosted) = newComputer(h.model(), RecipeCatalog(recipes: [recipe(hosts: hosts)], earlierRavine: []), height: limit)
+            let (panel, hosted) = newComputer(f.model(), RecipeCatalog(recipes: [recipe(hosts: hosts)], earlierRavine: []), height: limit)
             panel.draft.source = .recipe("dev")
             panel.draft.name = "web"
             #expect(await hosted.settle { hosted.reads("packages-0.example.com") && panel.create.isEnabled })
@@ -202,7 +254,7 @@ import Testing
             hosted.close()
         }
         // In the window of the app too, which it does not make larger.
-        let shell = ShellState(), model = h.model(shell), window = NSWindow(), size = NSSize(width: 960, height: 620)
+        let shell = ShellState(), model = f.model(shell), window = NSWindow(), size = NSSize(width: 960, height: 620)
         let controller = MainWindowController(model, slots: ShellSlots(
             overview: { NSView() }, workspace: { _ in NSView() }, dock: { _, _ in nil },
             panel: { _ in
@@ -224,12 +276,12 @@ import Testing
         #expect(window.frame.size == size && plate.frame.height <= 0.75 * size.height, "\(window.frame), \(plate.frame)")
         window.close()
         // One that fits is as high as it is, with its buttons right under the form.
-        let (panel, hosted) = newComputer(h.model(), RecipeCatalog(recipes: [], earlierRavine: []), height: 2_000)
+        let (panel, hosted) = newComputer(f.model(), RecipeCatalog(recipes: [], earlierRavine: []), height: 2_000)
         await hosted.settle(for: 2)
         let form = try #require(hosted.views(OpticalScroll.self).first)
         #expect(form.frame.height == form.documentView?.frame.height && panel.frame.height < 600)
         hosted.close()
-        await h.stop()
+        await f.cleanUp()
     }
 
     /// A recipe an earlier Ravine registered is named in New computer with how to get it back, also when it
@@ -237,9 +289,9 @@ import Testing
     @Test func aRecipeOfAnEarlierRavineIsShownAndNotOffered() async throws {
         let data = try RecipeCatalogTests.DataDirectory()
         try data.register("dev", recipe: RecipeCatalogTests.bareRecipe, lock: RecipeCatalogTests.legacyV1Lock)
-        let h = Harness()
-        try await h.start()
-        let panel = NewComputerPanel(h.model(), recipes: RecipeService(dataDirectory: data.path, run: nil))
+        let f = try ShellPartsFleetFixture()
+        f.stageProjection(PresenterTestWire.projection(), on: .local)
+        let panel = NewComputerPanel(f.model(), recipes: RecipeService(dataDirectory: data.path, run: nil))
         let hosted = HostedView(panel, width: NewComputerPanel.width, height: 720, fills: false)
         #expect(await hosted.settle {
             hosted.reads("dev was registered by an earlier Ravine. Its text is kept: run ravine recipe list in Terminal to see how to register it again.")
@@ -251,7 +303,7 @@ import Testing
         let row = try #require(hosted.views(Pressable.self).first { $0.isDescendant(of: menu) && $0.accessibilityLabel()?.hasPrefix("dev") == true })
         #expect(!row.accessibilityPerformPress() && panel.draft.source == .blank)
         hosted.close()
-        await h.stop()
+        await f.cleanUp()
     }
 
     /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or
@@ -294,40 +346,42 @@ import Testing
     }
 
     @Test func jumpToSaysWhenCheckpointsCouldNotBeRead() async throws {
-        let h = Harness()
-        try await h.start()
-        let id = try await h.setUpComputer("worker")
-        h.engine.locked { h.engine.failNextRead["checkpoints:\(id)"] = .failed(.recordBehind, message: "") }
-        await h.store.loadCheckpoints(computer: id)
-        #expect(h.store.checkpointsByComputer[id]?.error != nil)
-        #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "checkpoints could not be read")
+        let f = try ShellPartsFleetFixture()
+        f.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "worker")]
+        ), on: .local)
+        f.backend.stageCheckpoints([], computer: 1, isShown: true, code: .recordBehind)
+        f.harness.sync()
+        #expect((try? f.bridge.kept(.checkpoints(computer: 1)).error) != nil)
+        #expect(JumpToPalette.noOwner(of: 9, in: f.bridge) == "checkpoints could not be read")
 
-        let hosted = HostedView(JumpToPanel(h.model()), width: JumpToPanel.width)
-        // Opening Jump to reads again what could not be read.
-        #expect(await hosted.settle {
-            let state = h.store.checkpointsByComputer[id]
-            return state?.value != nil && state?.error == nil && state?.isLoading == false
-        })
-        hosted.close()
-        #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "no checkpoint #9")
-        await h.stop()
+        f.backend.stageCheckpoints([PresenterTestWire.checkpointRow(id: 1)], computer: 1, isShown: true)
+        f.harness.sync()
+        #expect((try? f.bridge.kept(.checkpoints(computer: 1)).value?.count) == 1)
+        #expect(JumpToPalette.noOwner(of: 9, in: f.bridge) == "no checkpoint #9")
+        await f.cleanUp()
     }
 
     /// Programs choose how many requests wait: their strip takes no more of the window than its share, and
     /// what was unfolded can be folded back.
     @Test func theStripOfWhatWaitsLeavesTheScreenUnderIt() async throws {
-        let h = Harness()
-        try await h.start()
-        for name in ["web", "api"] {
-            let c = try await h.setUpComputer(name, mode: .limited)
-            h.engine.autoFinish = true
-            await h.store.submitAnswered(.start(computer: c))
-            try await h.converge("running")
-            for n in 1...5 { _ = h.engine.holdRequest(c, host: String(repeating: "h", count: n) + ".example") }
+        let f = try ShellPartsFleetFixture()
+        var asks: [JSONValue] = []
+        for c: UInt64 in [1, 2] {
+            for n in 1...5 {
+                asks.append(PresenterTestWire.askLine(
+                    computer: c, line: UInt32(n), host: String(repeating: "h", count: n) + ".example"))
+            }
         }
-        try await h.converge("held")
-        #expect(h.store.projection?.askLines.count == 10)
-        let strip = WaitingStrip(h.model()), hosted = HostedView(strip, width: 900, height: 2_000, fills: false)
+        f.stageProjection(PresenterTestWire.projection(
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "web", state: .running, networkMode: .limited),
+                PresenterTestWire.computerRow(id: 2, name: "api", state: .running, networkMode: .limited),
+            ],
+            askLines: asks
+        ), on: .local)
+        #expect(f.bridge.projection?.askLines.count == 10)
+        let strip = WaitingStrip(f.model()), hosted = HostedView(strip, width: 900, height: 2_000, fills: false)
         await hosted.settle { hosted.reads("7 more waiting") }
         func height(inAWindowOf window: CGFloat) -> CGFloat {
             strip.windowHeight = window
@@ -344,19 +398,20 @@ import Testing
         await hosted.settle { hosted.reads("7 more waiting") }
         #expect(hosted.reads("7 more waiting"))
         hosted.close()
-        await h.stop()
+        await f.cleanUp()
     }
 
     /// A program whose held requests come and go moves no sign-in link: the link of another computer stands
     /// where it was, and its answers take a click meanwhile.
     @Test func heldRequestsThatComeAndGoLeaveALinkWhereItIs() async throws {
-        let h = Harness()
-        try await h.start()
-        let web = try await h.setUpComputer("web", mode: .limited)
-        let api = try await h.setUpComputer("api", mode: .limited)
-        _ = try #require(h.engine.requestLink(web))
-        try await h.converge("the link")
-        let strip = WaitingStrip(h.model())
+        let f = try ShellPartsFleetFixture()
+        let computers = [
+            PresenterTestWire.computerRow(id: 1, name: "web", state: .running, networkMode: .limited),
+            PresenterTestWire.computerRow(id: 2, name: "api", state: .running, networkMode: .limited),
+        ]
+        let link = PresenterTestWire.linkRow(id: 10, computer: 1)
+        f.stageProjection(PresenterTestWire.projection(computers: computers, links: [link]), on: .local)
+        let strip = WaitingStrip(f.model())
         strip.windowHeight = 1_200
         let hosted = HostedView(strip, width: 900, height: 700, fills: false)
         defer { hosted.close() }
@@ -369,26 +424,37 @@ import Testing
         var n = 0
         while n < 6 || began.duration(to: .now) < RowStanding.wait * 3 {
             n += 1
-            let line = try #require(h.engine.holdRequest(api, host: "example.com", path: "/" + String(repeating: "a", count: n)))
-            try await h.converge("held")
-            await hosted.settle { hosted.reads("GET /" + String(repeating: "a", count: n)) }
-            #expect(hosted.reads("GET /" + String(repeating: "a", count: n)), "the request is listed beside the link")
+            let path = "/" + String(repeating: "a", count: n)
+            f.stageProjection(PresenterTestWire.projection(
+                seq: UInt64(n * 2),
+                computers: computers,
+                links: [link],
+                askLines: [PresenterTestWire.askLine(computer: 2, line: UInt32(n), host: "example.com", path: path)]
+            ), on: .local)
+            await hosted.settle { hosted.reads("GET \(path)") }
+            #expect(hosted.reads("GET \(path)"), "the request is listed beside the link")
             if let y = hosted.middle(ofButton: "Open in browser")?.y, abs(y - place.y) >= 0.5 { moved.append(y - place.y) }
-            h.engine.endHold(api, line: line)
-            let ended = try #require(h.engine.currentState.askLines.first { $0.line == line })
-            await h.store.submitAnswered(.dismissAsk(computer: api, fingerprint: ended.fingerprint, line: line))
-            try await h.converge("gone")
+            f.stageProjection(PresenterTestWire.projection(
+                seq: UInt64(n * 2 + 1),
+                computers: computers,
+                links: [link]
+            ), on: .local)
             await hosted.settle(for: 5)
         }
         #expect(moved.isEmpty, "the link moved by \(moved)")
 
         // One more has just come: the answers of the link take a click at once.
-        _ = h.engine.holdRequest(api, host: "example.com", path: "/last")
-        try await h.converge("held")
+        f.backend.clearRecordedActions()
+        f.stageProjection(PresenterTestWire.projection(
+            seq: 999,
+            computers: computers,
+            links: [link],
+            askLines: [PresenterTestWire.askLine(computer: 2, line: 99, host: "example.com", path: "/last")]
+        ), on: .local)
         await hosted.settle { hosted.reads("GET /last") }
         try hosted.click(try #require(hosted.middle(ofButton: "Open in browser")))
-        #expect(h.store.actions.underWay.contains { $0.kind == .approveLink } || h.store.projection?.links.isEmpty == true)
-        await h.stop()
+        #expect(f.backend.recordedActions.contains { $0.kind == "call" })
+        await f.cleanUp()
     }
 
     /// A server that is off is named, and nobody is told to start this Mac's engine for it.
@@ -437,45 +503,40 @@ import Testing
         #expect(listed("#3 #12", receipt: receipt) == ["#3 → #12"])
     }
 
-    /// `#1 #7` in Jump to: `last` was forked from `mid`, which took no checkpoint of its own, at the one
+    /// `#1 #3` in Jump to: `last` was forked from `mid`, which took no checkpoint of its own, at the one
     /// `mid` was forked at. Only `first` lists that one.
     @Test func jumpToOpensAReceiptThroughAForkOfAFork() async throws {
-        let h = Harness()
-        try await h.start()
-        let first = try await h.setUpComputer("first")
-        h.engine.autoFinish = true
-        func run(_ action: UserAction) async throws {
-            await h.store.submitAnswered(action)
-            try await h.converge("\(action.kind)")
-        }
-        func checkpoints(_ c: UInt64) async -> [UInt64] {
-            await h.store.loadCheckpoints(computer: c)
-            return (h.store.checkpointsByComputer[c]?.value ?? []).map(\.id)
-        }
-        try await run(.createCheckpoint(computer: first))
-        try await run(.createCheckpoint(computer: first))
-        let taken = await checkpoints(first)
-        try await run(.fork(computer: first, checkpoint: taken[1], name: "mid"))
-        let mid = try #require(h.store.projection?.computers.first { $0.name == "mid" }?.id)
-        try await run(.fork(computer: mid, checkpoint: taken[1], name: "last"))
-        let last = try #require(h.store.projection?.computers.first { $0.name == "last" }?.id)
-        try await run(.createCheckpoint(computer: last))
-        try await run(.createCheckpoint(computer: first))
-        let own = await checkpoints(last), later = await checkpoints(first)[2]
-        #expect(await checkpoints(mid).isEmpty)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "first", lastCheckpoint: 4),
+            PresenterTestWire.computerRow(id: 2, name: "mid", parentComputer: 1, parentCheckpoint: 2),
+            PresenterTestWire.computerRow(id: 3, name: "last", lastCheckpoint: 3, parentComputer: 2, parentCheckpoint: 2),
+        ]))
+        let base: Int64 = 1_764_000_000_000_000_000
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: base + 10_000_000_000, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: base + 20_000_000_000, parent: 1),
+            PresenterTestWire.checkpointRow(id: 4, createdAtNs: base + 40_000_000_000, parent: 2),
+        ], computer: 1)
+        h.backend.stageCheckpoints([], computer: 2)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 3, createdAtNs: base + 30_000_000_000, parent: 2),
+        ], computer: 3)
+        h.sync()
 
-        guard case .receipt(let owner, let span)? = JumpToPalette.namedReceipt("#\(taken[0]) #\(own[0])", in: h.store) else {
-            Issue.record("\(String(describing: JumpToPalette.namedReceipt("#\(taken[0]) #\(own[0])", in: h.store)))")
+        guard case .receipt(let owner, let span)? = JumpToPalette.namedReceipt("#1 #3", in: h.bridge, window: h.window) else {
+            Issue.record("\(String(describing: JumpToPalette.namedReceipt("#1 #3", in: h.bridge, window: h.window)))")
             return
         }
-        #expect(owner.id == last && span == ReceiptSpan(from: taken[0], to: own[0]))
+        #expect(owner.id == 3 && span == ReceiptSpan(from: 1, to: 3))
         // The computer it came from went on without it.
-        guard case .unmade(_, let why)? = JumpToPalette.namedReceipt("#\(own[0]) #\(later)", in: h.store) else {
+        guard case .unmade(_, let why)? = JumpToPalette.namedReceipt("#3 #4", in: h.bridge, window: h.window) else {
             Issue.record("a receipt off the way")
             return
         }
-        #expect(why == "#\(own[0]) is not on the way to #\(later)")
-        await h.stop()
+        #expect(why == "#3 is not on the way to #4")
+        await h.close()
     }
 
     /// A checkpoint of last week and one of today both read `14:02` without their day.
@@ -490,47 +551,52 @@ import Testing
     /// The title bar, the switcher and Jump to show that a computer holds a request, as its lane and
     /// its spine do; the menu bar panel, only what can be answered now.
     @Test func everyApertureShowsAHeldRequest() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer(mode: .limited)
-        func summary() throws -> FleetComputerSummary { try #require(h.store.fleetSummary.computers.first { $0.id == c }) }
-        #expect(try !ShellAperture.model(summary(), waiting: nil, in: h.store).isWaiting)
-        _ = h.engine.holdRequest(c, host: "api.github.com")
-        try await h.converge("held")
-        let row = try #require(h.store.projection?.computer(c))
-        #expect(try ShellAperture.model(summary(), waiting: nil, in: h.store).isWaiting)
-        #expect(SpineAperture.model(store: h.store, computer: row, scope: .live).isWaiting)
-        #expect(try !ShellAperture.model(summary(), waiting: 0, in: h.store).isWaiting, "the engine is gone")
-        #expect(h.store.waitingByComputer == [c: 1])
-        await h.stop()
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let comp = PresenterTestWire.computerRow(id: 1, name: "web", state: .running, networkMode: .limited)
+        h.stageProjection(PresenterTestWire.projection(computers: [comp]))
+        func summary() throws -> FleetComputerSummary { try #require(h.bridge.fleetSummary.computers.first { $0.id == 1 }) }
+        #expect(try !ShellAperture.model(summary(), waiting: nil, in: h.bridge).isWaiting)
+
+        h.stageProjection(PresenterTestWire.projection(
+            seq: 2,
+            computers: [comp],
+            askLines: [PresenterTestWire.askLine(computer: 1, line: 1, host: "api.github.com")]
+        ))
+        let row = try #require(h.bridge.projection?.computer(1))
+        #expect(try ShellAperture.model(summary(), waiting: nil, in: h.bridge).isWaiting)
+        #expect(SpineAperture.model(bridge: h.bridge, computer: row, scope: .live).isWaiting)
+        #expect(try !ShellAperture.model(summary(), waiting: 0, in: h.bridge).isWaiting, "the engine is gone")
+        #expect(h.bridge.waitingByComputer == [1: 1])
+        await h.close()
     }
 
     /// A server goes out of reach while one of its computers starts: the last state read stays shown,
     /// and no ring turns for work nobody follows. It turns again once the server answers.
     @Test func aRingTurnsOnlyWhileTheAppFollowsItsComputer() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        await h.store.submitAnswered(.start(computer: c))
-        try await h.eventually("starting") { h.store.projection?.computer(c)?.state == .starting }
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let proj = PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "web", state: .starting, networkMode: .limited)]
+        )
+        h.stageProjection(proj, phase: .live)
         func rings() throws -> [Bool] {
-            let summary = try #require(h.store.fleetSummary.computers.first { $0.id == c })
-            let row = try #require(h.store.projection?.computer(c))
+            let summary = try #require(h.bridge.fleetSummary.computers.first { $0.id == 1 })
+            let row = try #require(h.bridge.projection?.computer(1))
             return [
-                ShellAperture.model(summary, waiting: nil, in: h.store).turns,
-                SpineAperture.model(store: h.store, computer: row, scope: .live).turns,
+                ShellAperture.model(summary, waiting: nil, in: h.bridge).turns,
+                SpineAperture.model(bridge: h.bridge, computer: row, scope: .live).turns,
             ]
         }
         #expect(try rings() == [true, true])
-        h.engine.crash()
-        try await h.eventually("out of reach") { h.disconnected }
-        #expect(h.store.projection?.computer(c)?.state == .starting)
+        h.stageProjection(proj, phase: .disconnected)
+        #expect(h.bridge.projection?.computer(1)?.state == .starting)
         #expect(try rings() == [false, false])
         // Nor does its mark in the list of servers.
         #expect(StatusDot.Mark(.starting, isFollowed: true) == .changing(isFollowed: true))
         let dot = StatusDot(.init(.starting, isFollowed: false), label: "Starting")
         #expect(dot.layer?.sublayers?.contains { $0.animationKeys()?.isEmpty == false } == false)
-        await h.stop()
+        await h.close()
     }
 
     /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
@@ -547,13 +613,13 @@ import Testing
     }
 
     @Test func aNewComputerGoesToTheServerShownOnceTheOnePickedIsGone() async throws {
-        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac])
-        h.fleet.select(host: devbox)
-        #expect(NewComputerPanel.shownHost(picked: devbox, in: h.fleet) == devbox)
-        try await h.fleet.removeHost("devbox")
-        #expect(NewComputerPanel.shownHost(picked: devbox, in: h.fleet) == h.fleet.selectedHost)
+        let f = try ShellPartsFleetFixture(remotes: ["devbox", "mini"])
+        f.fleet.select(host: devbox)
+        #expect(NewComputerPanel.shownHost(picked: devbox, in: f.fleet) == devbox)
+        try await f.fleet.removeHost("devbox")
+        #expect(NewComputerPanel.shownHost(picked: devbox, in: f.fleet) == f.fleet.selectedHost)
         #expect(NewComputerPanel.shownHost(picked: .local, in: nil) == .local)
-        await h.cleanUp()
+        await f.cleanUp()
     }
 
     @Test func theExtensionListMarksTheOneShownOnceTheOnePickedIsRemoved() {
@@ -566,36 +632,145 @@ import Testing
     /// A request held by a computer that is not shown says so in the title bar and the switcher: it
     /// waits only for a time.
     @Test func aRequestHeldByAnotherComputerNeedsYou() async throws {
-        let h = Harness()
-        try await h.start()
-        let shown = try await h.setUpComputer("shown", mode: .limited)
-        let other = try await h.setUpComputer("other", mode: .limited)
-        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 0)
-        _ = h.engine.holdRequest(other, host: "registry.npmjs.org")
-        try await h.eventually("the held request") { h.store.heldRequests == [other: 1] }
-        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 1)
-        #expect(Switcher.othersWaiting(in: h.store, excluding: other) == 0)
-        let peers = h.store.fleetSummary.computers
-        #expect(Switcher.orderedPeers(peers, held: h.store.heldRequests).map(\.name) == ["other", "shown"])
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let computers = [
+            PresenterTestWire.computerRow(id: 1, name: "shown", state: .running, networkMode: .limited),
+            PresenterTestWire.computerRow(id: 2, name: "other", state: .running, networkMode: .limited),
+        ]
+        h.stageProjection(PresenterTestWire.projection(computers: computers))
+        #expect(Switcher.othersWaiting(in: h.bridge, excluding: 1) == 0)
+
+        h.stageProjection(PresenterTestWire.projection(
+            seq: 2,
+            computers: computers,
+            askLines: [PresenterTestWire.askLine(computer: 2, line: 1, host: "registry.npmjs.org")]
+        ))
+        #expect(h.bridge.heldRequests == [2: 1])
+        #expect(Switcher.othersWaiting(in: h.bridge, excluding: 1) == 1)
+        #expect(Switcher.othersWaiting(in: h.bridge, excluding: 2) == 0)
+        let peers = h.bridge.fleetSummary.computers
+        #expect(Switcher.orderedPeers(peers, held: h.bridge.heldRequests).map(\.name) == ["other", "shown"])
+
         // One that needs you twice over counts once.
-        _ = h.engine.requestLink(other)
-        try await h.eventually("the link") { h.store.projection?.links.count == 1 }
-        #expect(Switcher.othersWaiting(in: h.store, excluding: shown) == 1)
-        await h.stop()
+        h.stageProjection(PresenterTestWire.projection(
+            seq: 3,
+            computers: computers,
+            links: [PresenterTestWire.linkRow(id: 1, computer: 2)],
+            askLines: [PresenterTestWire.askLine(computer: 2, line: 1, host: "registry.npmjs.org")]
+        ))
+        #expect(Switcher.othersWaiting(in: h.bridge, excluding: 1) == 1)
+        await h.close()
     }
 
     /// The row cuts a long path to the width it has: the whole request is there to read before it
     /// is allowed.
     @Test func aHeldRequestCanBeReadWhole() async throws {
-        let h = Harness()
-        try await h.start()
-        let id = try await h.setUpComputer("api", mode: .limited)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
         let path = "/v1/" + String(repeating: "a", count: 400) + "?delete=all"
-        _ = h.engine.holdRequest(id, host: "api.example.com", method: "DELETE", path: path)
-        _ = h.engine.holdRequest(id, host: "db.example.com", method: "", path: "", port: 5432)
-        try await h.eventually("two held") { h.store.heldRequests == [id: 2] }
-        let rows = try #require(h.store.projection?.askLines)
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "api", state: .running, networkMode: .limited)],
+            askLines: [
+                PresenterTestWire.askLine(computer: 1, line: 1, host: "api.example.com", method: "DELETE", path: path),
+                PresenterTestWire.askLine(computer: 1, line: 2, host: "db.example.com", port: 5432, method: "", path: ""),
+            ]
+        ))
+        #expect(h.bridge.heldRequests == [1: 2])
+        let rows = try #require(h.bridge.projection?.askLines)
         #expect(rows.map { AskAnswers.whole($0, from: $0.host) } == ["DELETE api.example.com\(path)", "db.example.com, connection :5432"])
-        await h.stop()
+        await h.close()
+    }
+
+    /// Wave 1B seam: `FilePath` compares raw UTF-8 bytes and `DiffSince` decodes `PresenterSinceCheckpoint`
+    /// with `otherCounts`-backed `mayHideFiles`.
+    @Test func diffSinceAndFilePathSameUTF8BytesUsePresenterSinceCheckpoint() async throws {
+        // NFC vs NFD compare equal in Swift String but distinct as FilePath bytes.
+        let nfc = "\u{00E9}"
+        let nfd = "e\u{0301}"
+        #expect(nfc == nfd)
+        #expect(!FilePath.sameUTF8Bytes(nfc, nfd))
+        #expect(FilePath(nfc) != FilePath(nfd))
+
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.backend.stageSinceCheckpoint(.members([
+            "v": .int(10),
+            "checkpoint": .uint(4),
+            "file_changes": .array([
+                PresenterTestWire.recordRow(seq: 10, computer: 1, kind: "file_change", fields: ["path": .string("/tmp/a.txt")], outside: "disk_tap"),
+                PresenterTestWire.recordRow(seq: 11, computer: 1, kind: "file_change", fields: ["path": .string("/tmp/b.txt")], outside: "disk_tap"),
+                PresenterTestWire.recordRow(seq: 12, computer: 1, kind: "file_change", fields: ["path": .string("/tmp/a.txt")], outside: "disk_tap"),
+            ]),
+            "file_gaps": .array([
+                PresenterTestWire.recordRow(seq: 13, computer: 1, kind: "gap", fields: ["source": .object(["outside": .string("disk_tap")]), "count": .uint(2)], outside: "disk_tap"),
+            ]),
+            "file_gap_count": .int(1),
+            "unreadable_count": .int(0),
+            "is_cut": .bool(false),
+            "other_counts": .array([.uint(99)]),
+        ]), computer: 1)
+        h.sync()
+
+        let since = try #require(DiffSince(bridge: h.bridge, computer: 1))
+        #expect(since.checkpoint == 4)
+        #expect(since.files.map(\.seq) == [12, 11])
+        #expect(since.fileGaps.map(\.seq) == [13])
+        #expect(since.whole.gapCount == 1)
+        #expect(!since.mayHideFiles(["count": .object(["id": .uint(99)])]))
+        #expect(since.mayHideFiles(["count": .object(["id": .uint(42)])]))
+        #expect(since.shown("b.txt").map(\.seq) == [11])
+        await h.close()
+    }
+
+    /// Wave 1B seam: `ShellState`, `OverviewHistory`, `SpineImportOffer`, `PeerMarks`, and `recordName`
+    /// operate cleanly over `PresenterBridge` + `WindowState`.
+    @Test func shellStateUnwindAndOverviewHistoryUsePresenterBridgeAndWindowState() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let comp = PresenterTestWire.computerRow(id: 1, name: "web", state: .running, networkMode: .limited)
+        h.stageProjection(PresenterTestWire.projection(computers: [comp]))
+
+        // ShellState unwindEscape returns a receipt scope to live via WindowState + PresenterBridge.
+        let shell = ShellState()
+        _ = h.window.openReceipt(computer: 1, span: ReceiptSpan(endingAt: 5), in: h.bridge.projection)
+        #expect(shell.currentDockHost(for: h.window) == .computer(1))
+        shell.setInspectorOpen(false, computer: 1, lens: .record)
+        shell.unwindEscape(bridge: h.bridge, window: h.window, host: .local)
+        #expect(h.window.scope(of: 1).isLive)
+
+        // OverviewHistory display kinds, dropped computer names, and HistoryRowOpen.
+        h.window.historyDisplayKinds = [.secret, .link]
+        #expect(h.window.historyDisplayKinds == [.secret, .link])
+        h.backend.stageHistory(
+            rows: [
+                PresenterTestWire.historyRow(
+                    seq: 8, lineSeq: 42, recordOf: 1, computer: 1, category: .boundary, title: "Allowed api.github.com"),
+                PresenterTestWire.historyRow(
+                    seq: 2, lineSeq: 5, recordOf: 9, computer: 9, category: .lifecycle, title: "Dropped old-box"),
+            ],
+            computerNames: [1: "web", 9: "old-box"]
+        )
+        h.sync()
+        let page = try h.bridge.historyRows(count: 10)
+        let filterComputers = h.bridge.historyFilterComputers(window: h.window, page: page)
+        #expect(filterComputers.map(\.name) == ["web", "old-box"])
+        #expect(filterComputers.last?.state == nil)
+        #expect(h.bridge.recordName(.computer(9), historyNames: page.computerNames) == "old-box")
+        #expect(h.bridge.recordName(.engine) == "engine")
+
+        let row = try #require(page.rows.first)
+        HistoryRowOpen.open(row, bridge: h.bridge, window: h.window, shell: shell)
+        #expect(h.window.activeComputerId == 1)
+        #expect(shell.consumeRecordNavigation(for: 1)?.action == .jump(42))
+
+        // SpineImportOffer and PeerMarks.
+        let computerRow = try #require(h.bridge.projection?.computer(1))
+        #expect(SpineImportOffer.isOpen(for: computerRow, in: h.bridge, on: .local))
+        #expect(!SpineImportOffer.isOpen(for: computerRow, in: h.bridge, on: devbox))
+        let marks = PeerMarks()
+        let summary = try #require(h.bridge.fleetSummary.computers.first)
+        #expect(marks.show(summary, in: h.bridge).isEmpty)
+        await h.close()
     }
 }

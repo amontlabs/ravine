@@ -145,4 +145,65 @@ extension OpticalSpineModel {
     func receipt(endingAt end: UInt64) -> ReceiptSpan {
         way.start(of: end).map { ReceiptSpan(from: $0, to: end) } ?? ReceiptSpan(endingAt: end)
     }
+
+    /// The damage in the past of `computer`: to its own record, and to that of each computer it was
+    /// forked from (present or dropped) up to the fork. Damage whose place is not known has no line:
+    /// it is never left out for that.
+    @MainActor
+    static func damages(
+        _ bridge: PresenterBridge,
+        _ computer: UInt64,
+        on host: HostID? = nil
+    ) -> [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] {
+        var found: [(computer: UInt64, seq: UInt64?, timeNs: Int64?)] = []
+        var seen: Set<UInt64> = []
+        func append(_ id: UInt64, pin: VerifyPin, forkedAtCheckpoint: UInt64?) {
+            guard !pin.couldNotCheck, seen.insert(id).inserted else { return }
+            let timeNs = pin.seq.flatMap { SpineBench.timeNs(forSeq: $0, computer: id, in: bridge, on: host) }
+            if let forkedAtCheckpoint, let timeNs,
+               let checkpoints = try? bridge.kept(.checkpoints(computer: id), on: host).value,
+               let forkedAt = checkpoints.first(where: { $0.id == forkedAtCheckpoint })?.createdAtNs,
+               timeNs > forkedAt
+            {
+                return
+            }
+            found.append((computer: id, seq: pin.seq, timeNs: timeNs))
+        }
+        if let pin = bridge.verifyFailure(of: computer, on: host) {
+            append(computer, pin: pin, forkedAtCheckpoint: nil)
+        }
+        var child = computer
+        let projection: RavineProjection? = (host == nil || host == bridge.shownHost) ? bridge.projection : nil
+        for ancestor in bridge.forkAncestors(of: computer, on: host) {
+            let cp = projection?.computer(child)?.parentCheckpoint
+            if let pin = bridge.verifyFailure(of: ancestor, on: host) {
+                append(ancestor, pin: pin, forkedAtCheckpoint: cp)
+            }
+            child = ancestor
+        }
+        if let ancestor = bridge.damagedAncestor(of: computer, on: host) {
+            let cp = projection?.computer(computer)?.parentComputer == ancestor.computer
+                ? projection?.computer(computer)?.parentCheckpoint : nil
+            append(ancestor.computer, pin: ancestor.pin, forkedAtCheckpoint: cp)
+        }
+        return found
+    }
+
+    /// Where the earliest damage in the past of `computer` stands on the bench of `lineage`.
+    @MainActor
+    static func damage(
+        _ bridge: PresenterBridge,
+        _ computer: UInt64,
+        lineage: [OpticalSpineSegment],
+        on host: HostID? = nil
+    ) -> (timeNs: Int64, seq: UInt64?)? {
+        damages(bridge, computer, on: host).map { found in
+            let stretch = lineage.first { $0.computerId == found.computer }
+            // The bench has no stretch of a computer the state shown no longer names: its past ends
+            // where the bench begins.
+            let start = stretch?.startNs ?? lineage.first?.startNs ?? 0
+            let end = stretch == nil ? start : stretch?.endNs ?? .max
+            return (found.seq == nil ? start : max(start, min(found.timeNs ?? start, end)), found.seq)
+        }.min { $0.timeNs < $1.timeNs }
+    }
 }

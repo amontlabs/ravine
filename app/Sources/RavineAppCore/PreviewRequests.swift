@@ -6,10 +6,10 @@ import RavineClient
 @MainActor
 public protocol PreviewShowing: AnyObject {
     /// Shows `target` in the window its preview has; false when it has none.
-    func showAgain(_ target: PortPreview.Target, computerName: String, store: RavineStore) -> Bool
+    func showAgain(_ target: PortPreview.Target, computerName: String, bridge: PresenterBridge, host: HostID) -> Bool
     /// Shows `target` in a window of its own, which gives the proxy `key`: nil for a proxy that
     /// asks for none and serves any program of the Mac, which the window says.
-    func show(_ target: PortPreview.Target, key: PreviewKeyText?, computerName: String, store: RavineStore)
+    func show(_ target: PortPreview.Target, key: PreviewKeyText?, computerName: String, bridge: PresenterBridge, host: HostID)
 }
 
 /// The previews asked for on one computer, each kept from the click until its window shows or its
@@ -50,57 +50,96 @@ public final class PreviewRequests {
 
     /// Asks for the preview of `guestPort` of `computer`. Nothing while one is under way for it, or
     /// while what it needs opens or closes.
-    public func ask(_ guestPort: UInt16, of computer: UInt64, history: String?, in store: RavineStore) {
-        guard !isBusy(guestPort), !store.previewIsBusy(computer: computer, guestPort: guestPort) else { return }
+    public func ask(
+        _ guestPort: UInt16, of computer: UInt64, history: String?, in bridge: PresenterBridge, window: WindowState
+    ) {
+        guard !isBusy(guestPort), !bridge.previewIsBusy(computer: computer, guestPort: guestPort) else { return }
         lastNumber += 1
         requests.append(Request(number: lastNumber, computer: computer, guestPort: guestPort, history: history))
-        advance(in: store)
+        advance(in: bridge, window: window)
     }
 
     /// What the first request waits on: `advance` is called each time it changes.
     public struct Awaited: Equatable {
         let number: Int?
-        let phase: ActionSequence.Phase?
+        let sequence: SequenceID?
+        let state: PresenterSequence.State?
         let busy: Bool
         let seq: UInt64?
+        let isLive: Bool
     }
 
-    public func awaited(in store: RavineStore) -> Awaited {
-        guard let first = requests.first else { return Awaited(number: nil, phase: nil, busy: false, seq: nil) }
-        var phase: ActionSequence.Phase?
-        if case .opening(let id) = first.step { phase = store.sequences[id]?.phase }
+    public func awaited(in bridge: PresenterBridge, window: WindowState) -> Awaited {
+        guard let first = requests.first else {
+            return Awaited(number: nil, sequence: nil, state: nil, busy: false, seq: nil, isLive: false)
+        }
+        var sequence: SequenceID?
+        var state: PresenterSequence.State?
+        if case .opening(let id) = first.step {
+            sequence = id
+            state = bridge.activity.sequences.first(where: { $0.id == id.value })?.state
+        }
         return Awaited(
-            number: first.number, phase: phase,
-            busy: store.previewIsBusy(computer: first.computer, guestPort: first.guestPort), seq: store.projection?.seq)
+            number: first.number, sequence: sequence, state: state,
+            busy: bridge.previewIsBusy(computer: first.computer, guestPort: first.guestPort),
+            seq: bridge.projection?.seq,
+            isLive: bridge.connectionState(on: window.host).isLive)
     }
 
     /// Takes the first request as far as it goes now, and the ones after it once it has ended.
-    public func advance(in store: RavineStore) {
+    public func advance(in bridge: PresenterBridge, window: WindowState) {
         while let first = requests.first {
             switch first.step {
             case .asking:
                 return
             case .waiting:
-                guard !store.previewIsBusy(computer: first.computer, guestPort: first.guestPort) else { return }
-                requests[0].step = .opening(
-                    store.submitPreview(computer: first.computer, guestPort: first.guestPort, history: first.history))
+                guard !bridge.previewIsBusy(computer: first.computer, guestPort: first.guestPort) else { return }
+                do throws(RavineError) {
+                    switch try bridge.preview(
+                        computer: first.computer, guestPort: first.guestPort, on: window.host, history: first.history
+                    ) {
+                    case .started(let id):
+                        requests[0].step = .opening(id)
+                        guard bridge.activity.sequences.contains(where: { $0.id == id.value }) else { return }
+                    case .notStarted(let why):
+                        noteNotStarted(why, window: window)
+                        requests.removeFirst()
+                    }
+                } catch {
+                    window.previewFailed(error)
+                    requests.removeFirst()
+                }
             case .opening(let id):
-                let sequence = store.sequences[id]
-                if sequence?.isBusy == true { return }
-                // One that did not end done has its failure said by the store.
-                guard sequence?.isDone == true, let shown = target(of: first, in: store) else {
+                guard let sequence = bridge.activity.sequences.first(where: { $0.id == id.value }) else {
+                    if !bridge.connectionState(on: window.host).isLive
+                        || (first.history != nil && bridge.projection?.history != first.history)
+                    {
+                        requests.removeFirst()
+                        continue
+                    }
+                    return
+                }
+                if sequence.state == .running { return }
+                // One that did not end done has its failure reported through the presenter's actions.
+                guard sequence.state == .done, let shown = target(of: first, in: bridge, host: window.host) else {
                     requests.removeFirst()
                     continue
                 }
                 // A window that is there has the key it was made with.
-                if windows.showAgain(shown.target, computerName: shown.name, store: store) {
+                if windows.showAgain(shown.target, computerName: shown.name, bridge: bridge, host: window.host) {
                     requests.removeFirst()
                     continue
                 }
                 requests[0].step = .asking
+                let host = window.host
                 Task { [weak self] in
-                    let answer = await store.previewKey(port: shown.target.proxy)
-                    self?.answered(first.number, proxy: shown.target.proxy, answer, in: store)
+                    let answer: Result<PreviewKey, RavineError>
+                    do throws(RavineError) {
+                        answer = .success(try await bridge.previewKey(port: shown.target.proxy, on: host))
+                    } catch {
+                        answer = .failure(error)
+                    }
+                    self?.answered(first.number, proxy: shown.target.proxy, answer, in: bridge, window: window)
                 }
                 return
             }
@@ -109,40 +148,73 @@ public final class PreviewRequests {
 
     /// Takes the engine's answer about the preview `proxy` for request `number`. It is dropped when
     /// the request was forgotten, or when the preview or its port closed meanwhile.
-    private func answered(_ number: Int, proxy: UInt64, _ answer: Result<PreviewKey, RavineError>, in store: RavineStore) {
+    private func answered(
+        _ number: Int, proxy: UInt64, _ answer: Result<PreviewKey, RavineError>,
+        in bridge: PresenterBridge, window: WindowState
+    ) {
         guard let first = requests.first, first.number == number else { return }
-        guard let shown = target(of: first, in: store), shown.target.proxy == proxy else { return end(in: store) }
+        guard let shown = target(of: first, in: bridge, host: window.host), shown.target.proxy == proxy else {
+            return end(in: bridge, window: window)
+        }
         switch answer {
         case .success(.key(let key)):
-            windows.show(shown.target, key: key, computerName: shown.name, store: store)
+            windows.show(shown.target, key: key, computerName: shown.name, bridge: bridge, host: window.host)
         case .success(.none):
             // The computer's helper is of before keys, so any program of the Mac can use this
             // preview until the computer restarts: it is shown, and its window says so.
-            windows.show(shown.target, key: nil, computerName: shown.name, store: store)
+            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host)
         case .failure(let error) where error.code == .invalidInput:
             // The engine is of before keys: none of its previews has one.
-            windows.show(shown.target, key: nil, computerName: shown.name, store: store)
+            windows.show(shown.target, key: nil, computerName: shown.name, bridge: bridge, host: window.host)
         case .success(.forgotten) where !first.reopened:
             requests[0].reopened = true
-            requests[0].step = .opening(store.submitInOrder(
-                [.closePort(port: proxy), .openPort(computer: first.computer, guestPort: 0, kind: .preview)],
-                history: shown.target.history))
-            return advance(in: store)
+            do throws(RavineError) {
+                switch try bridge.act(
+                    inOrder: [.closePort(port: proxy), .openPort(computer: first.computer, guestPort: 0, kind: .preview)],
+                    on: window.host, history: shown.target.history
+                ) {
+                case .started(let id):
+                    requests[0].step = .opening(id)
+                    if bridge.activity.sequences.contains(where: { $0.id == id.value }) {
+                        advance(in: bridge, window: window)
+                    }
+                    return
+                case .notStarted(let why):
+                    noteNotStarted(why, window: window)
+                }
+            } catch {
+                window.previewFailed(error)
+            }
         case .success(.forgotten):
-            store.previewFailed(.failed(.driverFailed, message: ""))
+            window.previewFailed(.failed(.driverFailed, message: ""))
         case .failure(let error):
-            store.previewFailed(error)
+            window.previewFailed(error)
         }
-        end(in: store)
+        end(in: bridge, window: window)
     }
 
-    private func end(in store: RavineStore) {
+    private func noteNotStarted(_ why: NotStarted, window: WindowState) {
+        switch why {
+        case .notConnected:
+            window.pushToast(.warning, UserText.notConnectedForAction)
+        case .otherHistory:
+            window.pushToast(.warning, UserText.otherHistory)
+        case .alreadyUnderWay, .secretValueInUse, .attachRefused:
+            break
+        }
+    }
+
+    private func end(in bridge: PresenterBridge, window: WindowState) {
         requests.removeFirst()
-        advance(in: store)
+        advance(in: bridge, window: window)
     }
 
-    private func target(of request: Request, in store: RavineStore) -> (target: PortPreview.Target, name: String)? {
-        guard let p = store.projection, request.history == nil || request.history == p.history,
+    private func target(
+        of request: Request, in bridge: PresenterBridge, host: HostID
+    ) -> (target: PortPreview.Target, name: String)? {
+        guard bridge.shownHost == host,
+              let p = bridge.projection,
+              request.history == nil || request.history == p.history,
               let name = p.computer(request.computer)?.name,
               let target = PortPreview.target(computer: request.computer, guestPort: request.guestPort, in: p)
         else { return nil }

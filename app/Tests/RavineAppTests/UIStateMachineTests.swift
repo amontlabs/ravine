@@ -113,105 +113,136 @@ struct ShellStateTests {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Actions, as the views read them from the store
+// Actions, as the views read them from the presenter
 // ---------------------------------------------------------------------------------------------
 
 @MainActor
 @Suite struct StoreActionViewTests {
-    /// Sets up and starts one computer through the store.
-    func runningComputer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        try await h.converge("setup of \(name)")
-        let c = try #require(h.store.projection?.computers.first { $0.name == name }?.id)
-        await h.store.submitAnswered(.start(computer: c))
-        try await h.eventually("\(name) running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
-        h.engine.autoFinish = false
-        return c
+    private static func actionJSON(
+        id: UInt64,
+        action: UserAction,
+        phase: String = "sending",
+        op: UInt64? = nil,
+        end: String? = nil,
+        code: RavineErrorCode? = nil,
+        isPast: Bool = false
+    ) -> JSONValue {
+        .members([
+            "id": .uint(id),
+            "call": action.engineCall,
+            "phase": .string(phase),
+            "op": op.map(JSONValue.uint),
+            "end": end.map(JSONValue.string),
+            "code": code.map { .int(Int64($0.rawCode)) },
+            "is_past": .bool(isPast),
+        ])
+    }
+
+    private static func actionsEnvelope(underWay: [JSONValue] = [], ended: [JSONValue] = []) -> JSONValue {
+        .members([
+            "v": .int(10),
+            "under_way": .array(underWay),
+            "ended": .array(ended),
+            "sequences": .array([]),
+            "imports": .array([]),
+            "failed": .array([]),
+            "jobs": .array([]),
+        ])
     }
 
     /// Overview's row and the menu bar's row of one link read one answer from the
-    /// store, so both show it under way, and both say why the last one was not done once it
+    /// presenter, so both show it under way, and both say why the last one was not done once it
     /// ends. Neither keeps it: a row drawn again reads the same.
     @Test func everyViewOfALinkShowsTheSameAnswer() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let link = try #require(h.engine.requestLink(c))
-        try await h.converge("link asked")
-        #expect(LinkAnswer(store: h.store, link: link) == LinkAnswer(store: h.store, link: link))
-        #expect(LinkAnswer(store: h.store, link: link).underWay == nil)
+        let h = try PresenterHarness()
+        let link: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .running, networkMode: .open)],
+            links: [PresenterTestWire.linkRow(id: link, computer: 1, callbackPort: 8400)]))
+        #expect(LinkAnswer(bridge: h.bridge, link: link) == LinkAnswer(bridge: h.bridge, link: link))
+        #expect(LinkAnswer(bridge: h.bridge, link: link).underWay == nil)
 
-        h.engine.locked { h.engine.holdActions = true }
-        _ = try started(h.store.submit(.approveLink(link: link)))
-        let overview = LinkAnswer(store: h.store, link: link)
-        let menuBar = LinkAnswer(store: h.store, link: link)
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 10, action: .approveLink(link: link), phase: "sending"),
+        ]))
+        h.sync()
+        let overview = LinkAnswer(bridge: h.bridge, link: link)
+        let menuBar = LinkAnswer(bridge: h.bridge, link: link)
         #expect(overview == menuBar)
         #expect(overview.underWay == .approveLink)
         #expect(overview.isDisabled(live: true), "a second answer could be sent")
-        #expect(h.store.submit(.denyLink(link: link)) == .notStarted(.alreadyUnderWay(h.store.actions[.link(link)]!.id)))
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
+        #expect(h.bridge.blocked(.link(link)) == .alreadyUnderWay(ActionID(value: 10)))
 
         let missing: UInt64 = 9_999
-        let refused = try started(h.store.submit(.denyLink(link: missing)))
-        try await h.eventually("refused") { endOf(h, refused) != nil }
-        let answer = LinkAnswer(store: h.store, link: missing)
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 11, action: .denyLink(link: missing), phase: "sending", end: "refused", code: .unknownLink),
+        ]))
+        h.sync()
+        let answer = LinkAnswer(bridge: h.bridge, link: missing)
         #expect(answer.underWay == nil)
-        #expect(answer.problem == endOf(h, refused)?.text)
+        #expect(answer.problem == RavineErrorCode.unknownLink.userMessage)
         #expect(answer.problem != nil)
         #expect(!answer.isDisabled(live: true))
-        await h.stop()
+        await h.close()
     }
 
     /// A sign-in answers on the port its page names. One another program holds is said with that port and
     /// what helps: there is no other port to choose.
     @Test func aSignInWhosePortIsTakenSaysWhatHelps() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let link = try #require(h.engine.requestLink(c))
-        try await h.converge("link asked")
-        h.engine.locked { h.engine.portsInUse = [8_400] }
-        let refused = try started(h.store.submit(.approveLink(link: link)))
-        try await h.eventually("refused") { endOf(h, refused) != nil }
+        let h = try PresenterHarness()
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
+        let link: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .running, networkMode: .open)],
+            links: [PresenterTestWire.linkRow(id: link, computer: 1, callbackPort: 8_400)]))
+        fleet.sync()
+
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 20, action: .approveLink(link: link), phase: "sending", end: "refused", code: .portBusy),
+        ]))
+        fleet.sync()
+
         let said = "Port 8400 is in use on your Mac. Close the program that uses it, or paste the address the browser ends on."
-        #expect(LinkAnswer(store: h.store, link: link).problem == said)
-        #expect(h.store.toasts.items.map(\.message).contains(said))
+        #expect(LinkAnswer(bridge: h.bridge, link: link).problem == said)
+        #expect(fleet.window(for: .local).toasts.items.map(\.message).contains(said))
         for text in [UserAction.Kind.approveLink.words(for: .portBusy), UserAction.Kind.approveLink.words(ofFailure: .portBusy)] {
             #expect(text?.hasPrefix("The port of this sign-in is in use on your Mac.") == true)
         }
         #expect(UserAction.Kind.openPort.words(for: .portBusy) == nil, "a forward may take another port")
-        await h.stop()
+        await fleet.stopRemoteHosts()
+        await h.close()
     }
 
-    /// A secret's attach, detach and delete are busy for as long as the store holds
+    /// A secret's attach, detach and delete are busy for as long as the presenter holds
     /// them under way, on the keys the rows read, whatever row or panel sent them.
     @Test func aSecretRowReadsItsBusyStateFromTheStore() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])))
-        try await h.converge("secret added")
-        let s = try #require(h.store.projection?.secrets.first { $0.name == "github" }?.id)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1, s: UInt64 = 7
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)],
+            secrets: [PresenterTestWire.secretRow(id: s, name: "github", hosts: ["a.example"])]))
 
-        h.engine.locked {
-            h.engine.autoFinish = true
-            h.engine.holdActions = true
-        }
-        let attach = try started(h.store.submit(.attachSecret(secret: s, computer: c, envVar: "TOKEN")))
-        #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .attachSecret)?.id == attach)
-        #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .detachSecret) == nil)
-        let delete = try started(h.store.submit(.deleteSecret(secret: s)))
-        #expect(h.store.actions[.secret(s)]?.id == delete)
+        let attachId = ActionID(value: 30)
+        let deleteId = ActionID(value: 31)
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: attachId.value, action: .attachSecret(secret: s, computer: c, envVar: "TOKEN")),
+            Self.actionJSON(id: deleteId.value, action: .deleteSecret(secret: s)),
+        ]))
+        h.sync()
+
+        #expect(h.bridge.underWay(.attachment(secret: s, computer: c), kind: .attachSecret)?.id == attachId)
+        #expect(h.bridge.underWay(.attachment(secret: s, computer: c), kind: .detachSecret) == nil)
+        #expect(h.bridge.actions[.secret(s)]?.id == deleteId)
         // A second attach from a row drawn again finds the first under way.
-        #expect(h.store.blocked(.attachment(secret: s, computer: c)) == .alreadyUnderWay(attach))
-        try await h.eventually("action held") { h.engine.locked { h.engine.actionsWaiting } >= 1 }
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
-        try await h.eventually("both ended") { endOf(h, attach) != nil && endOf(h, delete) != nil }
-        #expect(h.store.actions[.attachment(secret: s, computer: c)] == nil)
-        await h.stop()
+        #expect(h.bridge.blocked(.attachment(secret: s, computer: c)) == .alreadyUnderWay(attachId))
+
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: attachId.value, action: .attachSecret(secret: s, computer: c, envVar: "TOKEN"), phase: "accepted", end: "done"),
+            Self.actionJSON(id: deleteId.value, action: .deleteSecret(secret: s), phase: "accepted", end: "done"),
+        ]))
+        h.sync()
+        #expect(h.bridge.actions[.attachment(secret: s, computer: c)] == nil)
+        await h.close()
     }
 
     /// Escape in the rows is the workspace's to answer: the table leaves it alone, whatever is selected.
@@ -237,46 +268,47 @@ struct ShellStateTests {
         }
     }
 
-    /// while hidden behind another lens), it hands Escape to the shell.
-
     /// A Stop picked in Jump to or the menu bar waits for its confirmation only while
     /// it can still be sent as it was asked: in the history it was picked in, while the computer
     /// is there, not held, and running or paused.
     @Test func aConfirmationHoldsOnlyWhileItsActionCanBeSentAsAsked() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let history = h.store.projection?.history
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)]))
         let stop = DestructiveConfirmation(kind: .stop, computer: c, history: history)
-        #expect(stop.holds(in: h.store))
+        #expect(stop.holds(in: h.bridge))
         #expect(stop.action.map { $0.key == .computer(c) && $0.kind == .stop } == true)
-        #expect(!DestructiveConfirmation(kind: .stop, computer: c, history: "another").holds(in: h.store))
-        #expect(!DestructiveConfirmation(kind: .stop, computer: 9_999, history: history).holds(in: h.store))
+        #expect(!DestructiveConfirmation(kind: .stop, computer: c, history: "another").holds(in: h.bridge))
+        #expect(!DestructiveConfirmation(kind: .stop, computer: 9_999, history: history).holds(in: h.bridge))
         #expect(DestructiveConfirmation(kind: .start, computer: c, history: history).action == nil)
-        #expect(!DestructiveConfirmation(kind: .start, computer: c, history: history).holds(in: h.store))
+        #expect(!DestructiveConfirmation(kind: .start, computer: c, history: history).holds(in: h.bridge))
 
         // Held by a pause under way: the confirmation goes.
-        h.engine.locked { h.engine.holdActions = true }
-        let pause = try started(h.store.submit(.pause(computer: c)))
-        #expect(!stop.holds(in: h.store))
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
-        _ = try await answered(h, pause)
-        h.engine.finishAll()
-        try await h.eventually("paused") { h.store.projection?.computer(c)?.state == .paused && h.store.actions.isEmpty }
-        #expect(stop.holds(in: h.store), "a paused computer can be stopped")
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 40, action: .pause(computer: c)),
+        ]))
+        h.sync()
+        #expect(!stop.holds(in: h.bridge))
+
+        // Paused and not held: can still be stopped.
+        h.backend.stageActions(Self.actionsEnvelope())
+        h.stageProjection(PresenterTestWire.projection(
+            history: history, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .paused, networkMode: .open)]))
+        #expect(stop.holds(in: h.bridge), "a paused computer can be stopped")
 
         // Stopped: nothing to stop.
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.resume(computer: c))
-        try await h.eventually("running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
-        await h.store.submitAnswered(.stop(computer: c))
-        try await h.eventually("stopped") { h.store.projection?.computer(c)?.state == .stopped && h.store.actions.isEmpty }
-        #expect(!stop.holds(in: h.store))
-        await h.stop()
+        h.stageProjection(PresenterTestWire.projection(
+            history: history, seq: 3,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .stopped, networkMode: .open)]))
+        #expect(!stop.holds(in: h.bridge))
+        await h.close()
     }
 
-    /// What a form says of its own action is the store's end: an unknown outcome is
+    /// What a form says of its own action is the presenter's end: an unknown outcome is
     /// said to be unknown, never that the action was not done; a refusal says why; nothing is
     /// said of one done.
     @Test func aFormSaysTheEndTheStoreHolds() async throws {
@@ -293,97 +325,123 @@ struct ShellStateTests {
             #expect(SentAction.ended(end).text?.contains("not dropped") == false)
         }
 
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let refusedDrop = h.store.submit(.drop(computer: 9_999))
-        let id = try started(refusedDrop)
-        try await h.eventually("refused") { endOf(h, id) != nil }
-        #expect(h.store.sent(refusedDrop) == .ended(.refused(refusal)))
-        #expect(h.store.sent(nil) == nil)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)]))
 
-        h.engine.locked { h.engine.holdActions = true }
-        let stop = h.store.submit(.stop(computer: c))
-        let stopId = try started(stop)
-        #expect(h.store.sent(stop)?.isBusy == true)
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
-        _ = try await answered(h, stopId)
+        let refusedDrop = Submission.started(ActionID(value: 50))
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 50, action: .drop(computer: 9_999), phase: "sending", end: "refused", code: .unknownComputer),
+        ]))
+        h.sync()
+        #expect(h.bridge.sent(refusedDrop) == .ended(.refused(refusal)))
+        #expect(h.bridge.sent(nil) == nil)
+
+        let stop = Submission.started(ActionID(value: 51))
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 51, action: .stop(computer: c), phase: "sending"),
+        ]))
+        h.sync()
+        #expect(h.bridge.sent(stop)?.isBusy == true)
+
         // Accepted and waiting for its operation: busy, not done, nothing to say yet.
-        #expect(h.store.sent(stop)?.isBusy == true)
-        #expect(h.store.sent(stop)?.isDone == false)
-        #expect(h.store.sent(stop)?.text == nil)
-        h.engine.finishAll()
-        try await h.eventually("stopped") { h.store.sent(stop)?.isDone == true }
-        await h.stop()
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 51, action: .stop(computer: c), phase: "accepted", op: 7),
+        ]))
+        h.sync()
+        #expect(h.bridge.sent(stop)?.isBusy == true)
+        #expect(h.bridge.sent(stop)?.isDone == false)
+        #expect(h.bridge.sent(stop)?.text == nil)
+
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 51, action: .stop(computer: c), phase: "accepted", op: 7, end: "done"),
+        ]))
+        h.sync()
+        #expect(h.bridge.sent(stop)?.isDone == true)
+        await h.close()
     }
 
     /// Why the last change of a host, the mode or a port was not done is said beside
-    /// its control, read from the store, and only while no other change of it is under way.
+    /// its control, read from the presenter, and only while no other change of it is under way.
     @Test func aRefusalInTheSettingsSheetIsSaidBesideItsControl() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let port = try started(h.store.submit(.closePort(port: 9_999)))
-        let mode = try started(h.store.submit(.setNetworkMode(computer: 9_999, mode: .limited)))
-        try await h.eventually("refused") { endOf(h, port) != nil && endOf(h, mode) != nil }
-        #expect(h.store.lastProblem(.port(9_999)) == endOf(h, port)?.text)
-        #expect(h.store.lastProblem(.port(9_999)) != nil)
-        #expect(h.store.lastProblem(.networkMode(computer: 9_999)) == endOf(h, mode)?.text)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)]))
 
-        h.engine.locked { h.engine.holdActions = true }
-        let changed = try started(h.store.submit(.setNetworkMode(computer: c, mode: .limited)))
-        #expect(h.store.lastProblem(.networkMode(computer: c)) == nil)
-        h.engine.locked { h.engine.holdActions = false }
-        h.engine.releaseActions()
-        _ = try await answered(h, changed)
-        #expect(h.store.lastProblem(.networkMode(computer: c)) == nil, "a change under way or done says no problem")
-        await h.stop()
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 60, action: .closePort(port: 9_999), phase: "sending", end: "refused", code: .unknownPort),
+            Self.actionJSON(id: 61, action: .setNetworkMode(computer: 9_999, mode: .limited), phase: "sending", end: "refused", code: .unknownComputer),
+        ]))
+        h.sync()
+        #expect(h.bridge.lastProblem(.port(9_999)) == RavineErrorCode.unknownPort.userMessage)
+        #expect(h.bridge.lastProblem(.networkMode(computer: 9_999)) == RavineErrorCode.unknownComputer.userMessage)
+
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 62, action: .setNetworkMode(computer: c, mode: .limited), phase: "sending"),
+        ]))
+        h.sync()
+        #expect(h.bridge.lastProblem(.networkMode(computer: c)) == nil)
+
+        h.backend.stageActions(Self.actionsEnvelope(ended: [
+            Self.actionJSON(id: 62, action: .setNetworkMode(computer: c, mode: .limited), phase: "accepted", end: "done"),
+        ]))
+        h.sync()
+        #expect(h.bridge.lastProblem(.networkMode(computer: c)) == nil, "a change under way or done says no problem")
+        await h.close()
     }
 
     /// A Stop, Drop or Restore asked in one history is sent in that history only.
     /// After a rebuild whose computer and checkpoint have the same numbers, confirming it
     /// sends nothing.
     @Test func aWorkspaceConfirmationIsSentOnlyInTheHistoryItWasAskedIn() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.createCheckpoint(computer: c))
-        try await h.eventually("checkpoint") { h.store.projection?.computer(c)?.lastCheckpoint != nil && h.store.actions.isEmpty }
-        let cp = try #require(h.store.projection?.computer(c)?.lastCheckpoint)
-        let asked = h.store.projection?.history
+        let h = try PresenterHarness()
+        let c: UInt64 = 1, cp: UInt64 = 1
+        let asked = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: asked,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open, lastCheckpoint: cp)]))
         let confirmations = [
             DestructiveConfirmation(kind: .stop, computer: c, history: asked),
             DestructiveConfirmation(kind: .drop, computer: c, history: asked),
             DestructiveConfirmation(kind: .restoreCheckpoint, computer: c, history: asked, checkpoint: cp),
         ]
-        h.engine.autoFinish = false
-        h.engine.rebuild()
-        try await h.eventually("new history") { h.store.projection?.history != asked && h.converged }
-        #expect(h.store.projection?.computer(c) != nil, "the new history has no computer \(c)")
-        let calls = h.engine.locked { h.engine.clientCalls }
+
+        // Rebuild with new history containing same computer ID and checkpoint ID.
+        h.stageProjection(PresenterTestWire.projection(
+            history: PresenterTestWire.historyHex(2), seq: 1,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open, lastCheckpoint: cp)]))
+        #expect(h.bridge.projection?.history != asked)
+        #expect(h.bridge.projection?.computer(c) != nil)
+        let callsBefore = h.backend.recordedActions.count
         for confirmation in confirmations {
-            #expect(!confirmation.holds(in: h.store))
-            #expect(confirmation.send(in: h.store) == .notStarted(.otherHistory), "\(confirmation.kind)")
+            #expect(!confirmation.holds(in: h.bridge))
+            #expect(confirmation.send(in: h.bridge) == .notStarted(.otherHistory), "\(confirmation.kind)")
         }
-        #expect(h.engine.locked { h.engine.clientCalls } == calls, "a confirmation of the history before reached the engine")
-        await h.stop()
+        #expect(h.backend.recordedActions.count == callsBefore, "a confirmation of the history before reached the engine")
+        await h.close()
     }
 
     /// A confirmation does not hold while the engine is not connected, so its button
     /// is off instead of sending into nothing.
     @Test func aConfirmationNeedsALiveConnection() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let stop = DestructiveConfirmation(kind: .stop, computer: c, history: h.store.projection?.history)
-        #expect(stop.holds(in: h.store))
-        h.engine.crash()
-        try await h.eventually("disconnected") { h.disconnected }
-        #expect(!stop.holds(in: h.store))
-        h.engine.restart()
-        await h.stop()
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)]))
+        let stop = DestructiveConfirmation(kind: .stop, computer: c, history: history)
+        #expect(stop.holds(in: h.bridge))
+        h.backend.modifyHost(0) {
+            $0.phase = .disconnected
+            $0.code = RavineErrorCode.engineUnreachable.rawCode
+        }
+        h.backend.bump(.fleet, notify: false)
+        h.sync()
+        #expect(!stop.holds(in: h.bridge))
+        await h.close()
     }
 
     /// A second activation of a form that finds its own action under way leaves that
@@ -409,49 +467,38 @@ struct ShellStateTests {
     /// The new computer panel opens the computer the engine said it made, in the
     /// history it was asked in only, and finds it by its name when the answer names none.
     @Test func theNewComputerPanelOpensOnlyWhatItMadeInItsHistory() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await runningComputer(h)
-        let history = h.store.projection?.history
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running, networkMode: .open)]))
         let named = RavineAcceptedResult(op: nil, computer: c)
-        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: history, store: h.store) == c)
-        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: "another", store: h.store) == nil)
-        #expect(NewComputerPanel.computerToOpen(after: RavineAcceptedResult(), name: "dev-box", askedIn: history, store: h.store) == c)
-        #expect(NewComputerPanel.computerToOpen(after: RavineAcceptedResult(), name: "nowhere", askedIn: history, store: h.store) == nil)
-        await h.stop()
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: history, bridge: h.bridge) == c)
+        #expect(NewComputerPanel.computerToOpen(after: named, name: "dev-box", askedIn: "another", bridge: h.bridge) == nil)
+        #expect(NewComputerPanel.computerToOpen(after: RavineAcceptedResult(), name: "dev-box", askedIn: history, bridge: h.bridge) == c)
+        #expect(NewComputerPanel.computerToOpen(after: RavineAcceptedResult(), name: "nowhere", askedIn: history, bridge: h.bridge) == nil)
+        await h.close()
     }
 
     /// Once a computer setup has been accepted and the real `.settingUp` computer row is present in
     /// the projection, Overview renders one lane for it rather than duplicating a ghost lane.
     @Test func overviewDeduplicatesGhostLaneOnceSettingUpComputerLands() async throws {
-        let h = Harness()
-        try await h.start()
-        h.engine.autoFinish = false
-        let setupId = try started(h.store.submit(.setUpComputer(name: "first-box", networkMode: .limited)))
-        try await h.eventually("settingUp computer landed") {
-            h.store.projection?.computers.contains { $0.name == "first-box" && $0.state == .settingUp } == true
-                && underWayOf(h, setupId)?.phase != .sending
-        }
-        let model = OverviewWorkbenchModel.build(store: h.store, nowNs: 100_000_000_000)
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "first-box", state: .settingUp, networkMode: .limited, op: 1)],
+            operations: [PresenterTestWire.operationRow(id: 1, computer: 1, kind: .setup)]))
+        h.backend.stageActions(Self.actionsEnvelope(underWay: [
+            Self.actionJSON(id: 1, action: .setUpComputer(name: "first-box", networkMode: .limited), phase: "accepted", op: 1),
+        ]))
+        h.sync()
+
+        let model = OverviewWorkbenchModel.build(bridge: h.bridge, window: h.window, nowNs: 100_000_000_000)
         #expect(model.lanes.count == 1)
         #expect(model.lanes.first?.isGhost == false)
         #expect(model.lanes.first?.name == "first-box")
         #expect(model.lanes.first?.state == .settingUp)
-
-        h.engine.finishAll()
-        try await h.eventually("setup done") { endOf(h, setupId)?.isDone == true }
-        await h.stop()
-    }
-
-    func started(_ submission: Submission) throws -> ActionID {
-        guard case .started(let id) = submission else { throw TimedOut(description: "not started: \(submission)") }
-        return id
-    }
-
-    /// Waits until the engine answered the call of action `id`.
-    func answered(_ h: Harness, _ id: ActionID) async throws -> ActionID {
-        try await h.eventually("answered") { underWayOf(h, id).map { $0.phase != .sending } ?? true }
-        return id
+        await h.close()
     }
 }
 
@@ -525,10 +572,10 @@ struct TerminationPhaseTests {
         let first = phase.askToQuit()
         #expect(first == .beginQuit)
         #expect(phase == .quittingApp)
-        // The store closed, then the wait ran out: one answer.
-        let storeClosed = phase.reply()
+        // The presenter closed, then the wait ran out: one answer.
+        let closed = phase.reply()
         let waitRanOut = phase.reply()
-        #expect(storeClosed && !waitRanOut)
+        #expect(closed && !waitRanOut)
         #expect(phase == .replied)
         let late = phase.askToQuit()
         #expect(late == .quitNow)
@@ -715,179 +762,101 @@ struct QuitPolicyTests {
 
 @MainActor
 @Suite
-struct QuitStopCoordinatorTests {
-    private func addAndStart(_ h: Harness, _ name: String) async throws -> UInt64 {
-        h.engine.autoFinish = true
-        h.engine.autoOutcome = .done
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .closed))
-        try await h.converge("setup of \(name)")
-        let c = try #require(h.store.projection?.computers.first { $0.name == name }?.id)
-        await h.store.submitAnswered(.start(computer: c))
-        try await h.eventually("\(name) running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
-        return c
-    }
-
+struct QuitBridgeCloseTests {
     @Test func stopsRunningAndPausedComputersThenStopsManagedEngine() async throws {
-        let h = Harness()
-        try await h.start()
-        let main = try await addAndStart(h, "main")
-        let fork = try await addAndStart(h, "fork")
-        await h.store.submitAnswered(.pause(computer: fork))
-        try await h.eventually("fork paused") { h.store.projection?.computer(fork)?.state == .paused && h.store.actions.isEmpty }
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [
+                PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed),
+                PresenterTestWire.computerRow(id: 2, name: "fork", state: .paused, networkMode: .closed),
+            ]))
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
 
-        let outcome = await QuitStopCoordinator.stopAllComputers(
-            in: h.store,
-            timeout: .seconds(20),
-            pollInterval: .milliseconds(10)
-        )
+        let outcome = await QuitWork.stopComputers(fleet: fleet, within: .seconds(20))
         #expect(outcome == .allStopped)
-        #expect(h.store.projection?.computer(main)?.state == .stopped)
-        #expect(h.store.projection?.computer(fork)?.state == .stopped)
-
-        let stopErr = await h.store.requestEngineStop(force: false, appManagedOnly: true)
-        #expect(stopErr == nil)
-        #expect(h.engine.engineStopped)
-        await h.stop()
+        #expect(h.bridge.isClosed)
+        #expect(h.backend.closeCalls.last?.quitMode == .stopAll)
+        #expect(h.backend.closeCalls.last?.timeoutMs == 20_000)
+        await fleet.stopRemoteHosts()
     }
 
     @Test func unmanagedEngineRefusesAppManagedStop() async throws {
-        let h = Harness()
-        h.engine.managedByApp = false
-        try await h.start()
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection())
+        h.backend.setActHandler { recorded, backend throws(RavineError) in
+            if recorded.kind == "stop_engine" {
+                backend.stageJobResult(
+                    id: 1,
+                    PresenterTestWire.jobAnswer(
+                        id: 1, host: 0, what: "stop_engine", state: .ended,
+                        code: RavineErrorCode.notAllowed.rawCode,
+                        result: .string("not_allowed")),
+                    notify: true)
+                return .queued(1)
+            }
+            return .queued(0)
+        }
 
-        let stopErr = await h.store.requestEngineStop(force: false, appManagedOnly: true)
-        #expect(stopErr?.code == .notAllowed)
-        #expect(!h.engine.engineStopped)
-        await h.stop()
+        do {
+            try await h.bridge.stopEngine(force: false, appManagedOnly: true)
+            Issue.record("expected .notAllowed for unmanaged engine stop")
+        } catch {
+            #expect(error.code == .notAllowed)
+        }
+        await h.close()
     }
 
     @Test func failsFastWhenComputerIsSettingUp() async throws {
-        let h = Harness()
-        try await h.start()
-        h.engine.autoFinish = false
-        let submission = h.store.submit(.setUpComputer(name: "fresh", networkMode: .closed))
-        guard case .started = submission else {
-            Issue.record("expected setup action to start, got \(submission)")
-            await h.stop()
-            return
-        }
-        try await h.eventually("setting_up shown") {
-            h.store.projection?.computers.first?.state == .settingUp
-        }
+        let h = try PresenterHarness()
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "fresh", state: .settingUp, networkMode: .closed, op: 1)],
+            operations: [PresenterTestWire.operationRow(id: 1, computer: 1, kind: .setup)]))
+        h.backend.setCloseError(.failed(.operationUnderWay, message: "operation_under_way"))
 
-        let outcome = await QuitStopCoordinator.stopAllComputers(
-            in: h.store,
-            timeout: .seconds(10),
-            pollInterval: .milliseconds(10)
-        )
+        let outcome = await h.bridge.close(carryingOut: .stopComputersAndQuit, within: .seconds(10))
         if case .failed(let reason) = outcome {
             #expect(reason.contains("fresh"))
             #expect(reason.contains("setting up"))
         } else {
             Issue.record("expected .failed for setting_up computer, got \(outcome)")
         }
-        await h.stop()
     }
 
-    /// A computer another client is stopping, or has stopped, before the app has heard of it: the
-    /// engine refuses the app's own stop, and the quit goes on.
-    @Test(arguments: [false, true])
-    func aComputerStoppedElsewhereMeanwhileDoesNotFailTheQuit(ended: Bool) async throws {
-        let h = Harness()
-        try await h.start()
-        let main = try await addAndStart(h, "main")
-        h.engine.locked { h.engine.holdFollow = true }
-        h.engine.autoFinish = false
-        let ravine = try h.engine.connect()
-        _ = try ravine.computersStop(computer: main)
-        ravine.close()
-        if ended { h.engine.finishAll() }
-        #expect(h.store.projection?.computer(main)?.state == .running)
-        let quitting = Task {
-            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(20), pollInterval: .milliseconds(2))
-        }
-        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
-        h.engine.locked { h.engine.holdFollow = false }
-        h.engine.finishAll()
-        #expect(await quitting.value == .allStopped)
-        await h.stop()
-    }
+    @Test func surfacesStopFailureInsteadOfSilentlyQuittingAndReopensBridgeWhenStayingOpen() async throws {
+        let firstBackend = TestPresenterBackend(hostNames: [nil])
+        firstBackend.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed)]))
+        firstBackend.setCloseError(.failed(.driverFailed, message: "driver_failed"))
+        let firstBridge = try PresenterBridge(client: firstBackend, hosts: [.local])
+        firstBridge.sync()
 
-    /// A computer another client holds as the app asks it to stop, and lets go of as it was: the stop
-    /// is asked again at the engine's next state, though the computer looks the same in it.
-    @Test func aComputerHeldElsewhereForAMomentIsStoppedOnceItIsFree() async throws {
-        let h = Harness()
-        try await h.start()
-        let main = try await addAndStart(h, "main")
-        let shown = h.store.projection?.computer(main)
-        h.engine.locked { h.engine.holdFollow = true }
-        h.engine.autoFinish = false
-        let ravine = try h.engine.connect()
-        _ = try ravine.checkpointsCreate(computer: main, label: nil)
-        let quitting = Task {
-            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(3), pollInterval: .milliseconds(2))
-        }
-        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
-        h.engine.finishAll(outcome: .failed(.driverFailed))
-        #expect(h.engine.currentProjection.computer(main) == shown)
-        h.engine.autoFinish = true
-        h.engine.locked { h.engine.holdFollow = false }
-        #expect(await quitting.value == .allStopped)
-        ravine.close()
-        await h.stop()
-    }
+        let secondBackend = TestPresenterBackend(hostNames: [nil])
+        secondBackend.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: 1, name: "main", state: .running, networkMode: .closed)]))
 
-    /// Asked while the engine is away, the stop waits for it, and stops the computers once it is back.
-    @Test func aStopAskedWhileTheEngineIsAwayWaitsForIt() async throws {
-        let h = Harness()
-        try await h.start()
-        let main = try await addAndStart(h, "main")
-        h.engine.crash()
-        try await h.eventually("lost") { h.disconnected }
-        var said: [String] = []
-        let quitting = Task {
-            await QuitStopCoordinator.stopAllComputers(
-                in: h.store, timeout: .seconds(20), pollInterval: .milliseconds(2), onProgress: { said.append($0) })
-        }
-        try await waitUntil("the wait is said", timeout: .seconds(2)) { !said.isEmpty }
-        #expect(said.first == "Connecting to Ravine's engine…")
-        h.engine.restart()
-        #expect(await quitting.value == .allStopped)
-        #expect(h.engine.currentProjection.computer(main)?.state == .stopped)
-        await h.stop()
-    }
+        let fleet = FleetStore(
+            bridge: firstBridge,
+            registry: nil,
+            cliLinkReader: EngineLauncherTests.noCliLink,
+            bridgeFactory: { _ throws(RavineError) in
+                let fresh = try PresenterBridge(client: secondBackend, hosts: [.local])
+                fresh.sync()
+                return fresh
+            })
 
-    /// An engine that does not come back fails the stop, and says so.
-    @Test func aStopAskedWhileTheEngineStaysAwayFails() async throws {
-        let h = Harness()
-        try await h.start()
-        _ = try await addAndStart(h, "main")
-        h.engine.crash()
-        try await h.eventually("lost") { h.disconnected }
-        let began = ContinuousClock.now
-        let outcome = await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .milliseconds(50), pollInterval: .milliseconds(2))
-        #expect(outcome == .failed(UserText.notConnected))
-        #expect(ContinuousClock.now - began >= .milliseconds(50))
-        await h.stop()
-    }
-
-    @Test func surfacesStopFailureInsteadOfSilentlyQuitting() async throws {
-        let h = Harness()
-        try await h.start()
-        _ = try await addAndStart(h, "main")
-        h.engine.autoFinish = true
-        h.engine.autoOutcome = .failed(.driverFailed)
-
-        let outcome = await QuitStopCoordinator.stopAllComputers(
-            in: h.store,
-            timeout: .seconds(20),
-            pollInterval: .milliseconds(10)
-        )
+        let outcome = await QuitWork.stopComputers(fleet: fleet, within: .seconds(10))
         if case .failed(let reason) = outcome {
-            #expect(reason.contains("main"))
+            #expect(!reason.isEmpty)
         } else {
             Issue.record("expected .failed when stop fails, got \(outcome)")
         }
-        await h.stop()
+        #expect(fleet.bridge.isClosed)
+
+        try fleet.reopenBridge()
+        #expect(!fleet.bridge.isClosed)
+        #expect(fleet.bridge.connectionState.isLive)
+        await QuitWork.leaveEngine(fleet: fleet)
+        #expect(fleet.bridge.isClosed)
+        #expect(secondBackend.closeCalls.last?.quitMode == .detach)
     }
 }

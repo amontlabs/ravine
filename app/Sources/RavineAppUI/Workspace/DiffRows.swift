@@ -17,7 +17,12 @@ struct FilePath: Hashable, Sendable {
 
     init(_ text: String) { self.text = text }
 
-    static func == (a: FilePath, b: FilePath) -> Bool { RecordLog.sameBytes(a.text, b.text) }
+    static func sameUTF8Bytes(_ a: String, _ b: String) -> Bool {
+        let (x, y) = (a.utf8, b.utf8)
+        return x.count == y.count && x.elementsEqual(y)
+    }
+
+    static func == (a: FilePath, b: FilePath) -> Bool { sameUTF8Bytes(a.text, b.text) }
 
     func hash(into hasher: inout Hasher) {
         var text = text
@@ -198,8 +203,26 @@ struct DiffGapItem: Identifiable, Equatable {
         live ? line.scope == .computer(computer) : receiptLines.contains { $0.lineID == line }
     }
 
+    /// Whether a gap with `fields`, attributed to `computer` or unknown across `computers`, may hide
+    /// a change of a file according to the presenter's `sinceCheckpoint` answers.
+    static func mayHideFiles(
+        _ fields: [String: JSONValue],
+        computer: UInt64?,
+        among computers: [UInt64],
+        since: [UInt64: PresenterSinceCheckpoint]
+    ) -> Bool {
+        (computer.map { [$0] } ?? computers).contains { since[$0]?.mayHideFiles(fields) ?? true }
+    }
+
     /// Whether the receipt that begins at `from` holds lines of a computer `computer` was forked from.
     /// `own` are its own checkpoints. One that begins at the checkpoint it was forked at holds none.
+    static func crossesAFork(
+        segments: [PresenterReceiptSegment], bySeq: Bool, from: UInt64?, computer: UInt64, own: Set<UInt64>, forkedAt: UInt64?
+    ) -> Bool {
+        guard let from, from != forkedAt else { return false }
+        return bySeq ? segments.contains { $0.computer != computer } : !own.contains(from)
+    }
+
     static func crossesAFork(window: WorkspaceWindow, from: UInt64?, computer: UInt64, own: Set<UInt64>, forkedAt: UInt64?) -> Bool {
         guard let from, from != forkedAt else { return false }
         // Cut by line, the span names the computer of each piece: a restore makes several of one.
@@ -236,22 +259,36 @@ extension DiffKind {
 /// The files the record says changed since the computer's disk was last at a checkpoint. The engine
 /// diffs checkpoints alone and reads no disk that is still being written, so this list is the record's:
 /// a file changed and changed back is on it.
-struct DiffSince {
+struct DiffSince: Equatable {
     let checkpoint: UInt64
     /// One line for each path, the newest, newest first.
     let files: [RecordLine]
+    /// All lines held that say changes of files are missing, oldest first.
+    let fileGaps: [RecordLine]
     let whole: SpanWholeness
+    private let source: PresenterSinceCheckpoint
 
-    init?(log: RecordLog, forkedAt: UInt64?, isStale: Bool) {
-        guard let since = log.sinceCheckpoint(forkedAt: forkedAt) else { return nil }
-        checkpoint = since.checkpoint
+    init?(since: PresenterSinceCheckpoint, isStale: Bool = false) {
+        guard let checkpoint = since.checkpoint else { return nil }
+        self.checkpoint = checkpoint
+        source = since
         var seen: Set<FilePath> = []
-        files = since.fileChanges.reversed().filter { line in
+        files = since.fileChangeLines.reversed().filter { line in
             line.fields["path"]?.stringValue.map { seen.insert(FilePath($0)).inserted } ?? true
         }
+        fileGaps = since.fileGapLines
         whole = SpanWholeness(
             gapCount: since.fileGapCount, isCut: since.isCut, unreadableCount: since.unreadableCount, isStale: isStale)
     }
+
+    @MainActor
+    init?(bridge: PresenterBridge, computer: UInt64, on host: HostID? = nil, isStale: Bool = false) {
+        guard let since = try? bridge.sinceCheckpoint(computer: computer, on: host) else { return nil }
+        self.init(since: since, isStale: isStale)
+    }
+
+    /// Whether a gap with `fields` may hide a change of a file (`otherCounts`-backed).
+    func mayHideFiles(_ fields: [String: JSONValue]) -> Bool { source.mayHideFiles(fields) }
 
     func shown(_ query: String) -> [RecordLine] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RavineClient
 import Synchronization
@@ -9,6 +10,9 @@ import Testing
 struct EngineLauncherTests {
     /// A plan for a launcher whose engine is a double.
     static let someEngine = EngineLaunchPlan(executable: "/app/MacOS/ravine-engine", arguments: [], usesHelper: false)
+    static let noCliLink: @Sendable () -> LocalCliLinkState = {
+        LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
+    }
 
     /// What the app launches from a bundle on this disk, as `engine/src/appcore/launch.zig` finds it.
     @Test func theEngineOfTheBundleIsPlannedWithItsHelperAndItsLog() throws {
@@ -151,6 +155,45 @@ struct EngineLauncherTests {
         #expect(try String(contentsOf: log, encoding: .utf8) == NSHomeDirectory() + "\n")
     }
 
+    @Test func probeLocalSocketConnectsToListeningSocketAndRejectsMissingOrLongPaths() throws {
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("rp-\(UUID().uuidString.prefix(8))")
+        let runDir = dir.appendingPathComponent("run")
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(throws: RavineError.failed(.engineUnreachable, message: "engine_unreachable")) {
+            try EngineLauncher.probeLocalSocket(dataDirectory: dir.path)
+        }
+
+        let tooLong = "/" + String(repeating: "a", count: 120)
+        #expect(throws: RavineError.failed(.socketPathTooLong, message: "socket_path_too_long")) {
+            try EngineLauncher.probeLocalSocket(dataDirectory: tooLong)
+        }
+
+        let sockPath = runDir.appendingPathComponent("engine.sock").path
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in sockPath.utf8.enumerated() { buf[i] = b }
+        }
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        try #require(bound == 0)
+        try #require(Darwin.listen(fd, 4) == 0)
+
+        #expect(throws: Never.self) {
+            try EngineLauncher.probeLocalSocket(dataDirectory: dir.path)
+        }
+    }
+
     @Test func connectsWithoutSpawningWhenEngineAlreadyListening() throws {
         let cfg = EngineLaunchConfig(
             dataDirectory: "/tmp/d",
@@ -159,11 +202,11 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in try FakeEngine().connect() },
+            probeEngine: { _ throws(RavineError) in },
             spawnProcess: { _, _ in Issue.record("must not spawn when already listening"); return SpawnedEngine() },
             resolvePlan: { _ in Self.someEngine }
         )
-        _ = try launcher.open()
+        try launcher.ensureStarted()
         #expect(launcher.launchCount == 0)
     }
 
@@ -179,15 +222,14 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in
+            probeEngine: { _ throws(RavineError) in
                 let n = attempts.withLock { v -> Int in v += 1; return v }
                 if n < 3 { throw .failed(.engineUnreachable, message: "not up yet") }
-                return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
             resolvePlan: { _ in Self.someEngine }
         )
-        _ = try launcher.open()
+        try launcher.ensureStarted()
         #expect(launcher.launchCount == 1)
         #expect(attempts.withLock { $0 } == 3)
     }
@@ -205,12 +247,12 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "not up yet") },
+            probeEngine: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "not up yet") },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
             resolvePlan: { _ in Self.someEngine }
         )
         for _ in 0..<2 {
-            #expect(throws: RavineError.stillStarting) { _ = try launcher.open() }
+            #expect(throws: RavineError.stillStarting) { try launcher.ensureStarted() }
             #expect(launcher.launchCount == 1)
         }
         #expect(RavineError.stillStarting.code == .engineUnreachable)
@@ -227,16 +269,16 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "still down") },
+            probeEngine: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "still down") },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
             resolvePlan: { _ in Self.someEngine }
         )
 
-        #expect(throws: RavineError.self) { _ = try launcher.open() }
+        #expect(throws: RavineError.self) { try launcher.ensureStarted() }
         #expect(launcher.launchCount == 1)
 
         // Second attempt inside cooldown must not spawn again.
-        #expect(throws: RavineError.self) { _ = try launcher.open() }
+        #expect(throws: RavineError.self) { try launcher.ensureStarted() }
         #expect(launcher.launchCount == 1)
     }
 
@@ -252,17 +294,16 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in
+            probeEngine: { _ throws(RavineError) in
                 let n = attempts.withLock { v -> Int in v += 1; return v }
                 // Attempt 1 fails (triggers spawn), child exits immediately (lost flock race),
-                // attempt 2 connects to the winning engine.
+                // attempt 2 sees the winning engine listening.
                 if n == 1 { throw .failed(.engineUnreachable, message: "racing") }
-                return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
             resolvePlan: { _ in Self.someEngine }
         )
-        _ = try launcher.open()
+        try launcher.ensureStarted()
         #expect(launcher.launchCount == 1)
     }
 
@@ -277,7 +318,7 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ throws(RavineError) in
+            probeEngine: { _ throws(RavineError) in
                 throw .failed(.engineUnreachable, message: "stopped")
             },
             spawnProcess: { _, _ in SpawnedEngine() },
@@ -285,21 +326,44 @@ struct EngineLauncherTests {
         )
         launcher.suppressAutoStart()
         #expect(throws: RavineError.self) {
-            _ = try launcher.open()
+            try launcher.ensureStarted()
         }
         #expect(launcher.launchCount == 0)
     }
 
-    /// A launcher whose engine listens once `listening` is set, its child exiting once the engine
-    /// is stopped, and a store and fleet that use it.
+    /// A launcher whose engine listens once `up` is set, its child exiting once the engine
+    /// is stopped, and a presenter bridge + fleet that use it.
     @MainActor
     private final class Starting {
-        let engine = FakeEngine()
-        /// A process of its own, so that its exit is seen as an engine's.
+        let backend: TestPresenterBackend
+        let bridge: PresenterBridge
+        let fleet: FleetStore
         let child: SpawnedEngine
         let launcher: EngineLauncher
-        let store: RavineStore
-        let fleet: FleetStore
+        let sim = SimState()
+
+        final class SimState: Sendable {
+            private struct Box {
+                var isUp = false
+                var managedByApp = true
+                var hasActiveComputer = false
+                var engineStopped = false
+            }
+            private let box = Mutex(Box())
+            var isUp: Bool { box.withLock { $0.isUp } }
+            var engineStopped: Bool { box.withLock { $0.engineStopped } }
+            func setUp(_ v: Bool) { box.withLock { $0.isUp = v } }
+            func setManaged(_ v: Bool) { box.withLock { $0.managedByApp = v } }
+            func setActiveComputer(_ v: Bool) { box.withLock { $0.hasActiveComputer = v } }
+            func tryStopIdle() throws(RavineError) -> Bool {
+                try box.withLock { b throws(RavineError) in
+                    guard b.isUp, !b.engineStopped else { throw .failed(.engineUnreachable, message: "down") }
+                    guard b.managedByApp, !b.hasActiveComputer else { return false }
+                    b.engineStopped = true
+                    return true
+                }
+            }
+        }
 
         init(onSpawn: @escaping @Sendable () -> Void = {}, spawns: Bool = true) throws {
             var pid: pid_t = 0
@@ -307,47 +371,44 @@ struct EngineLauncherTests {
             defer { for argument in arguments { free(argument) } }
             try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, &arguments, nil) == 0)
             child = SpawnedEngine(pid: pid, reapedBySystem: true)
-            let engine = engine, child = child
-            let up = Listening()
-            self.up = up
-            let launcher = EngineLauncher(
+            let child = child
+            let sim = sim
+            launcher = EngineLauncher(
                 config: EngineLaunchConfig(
                     dataDirectory: "/nonexistent/ravine-quit", executableDirectory: "/app/MacOS", environment: [:],
                     startupTimeout: .seconds(5), pollInterval: .milliseconds(5), restartCooldown: .seconds(5)),
-                openClient: { _ throws(RavineError) in
-                    guard up.isUp, !engine.engineStopped else { throw .failed(.engineUnreachable, message: "starting") }
-                    return try engine.connect()
+                probeEngine: { _ throws(RavineError) in
+                    guard sim.isUp, !sim.engineStopped else { throw .failed(.engineUnreachable, message: "starting") }
+                },
+                stopIdle: { _, _ throws(RavineError) in
+                    try sim.tryStopIdle()
                 },
                 spawnProcess: { _, _ in
                     onSpawn()
                     return child
                 },
                 resolvePlan: { _ in spawns ? EngineLauncherTests.someEngine : nil })
-            self.launcher = launcher
-            store = RavineStore(clientFactory: { () throws(RavineError) in try launcher.open() }, followTimeoutMs: 25)
-            fleet = FleetStore(
-                local: store, registry: nil,
-                transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) }, cliLinkReader: FleetHarness.noCliLink)
+            backend = TestPresenterBackend(hostNames: [nil])
+            backend.modifyHost(0) { $0.phase = .connecting }
+            bridge = try PresenterBridge(client: backend, hosts: [.local])
+            fleet = FleetStore(bridge: bridge, registry: nil, cliLinkReader: EngineLauncherTests.noCliLink)
         }
 
         deinit { if !child.hasExited { kill(child.pid, SIGKILL) } }
 
-        let up: Listening
-        final class Listening: Sendable {
-            private let state = Mutex(false)
-            var isUp: Bool { state.withLock { $0 } }
-            func start() { state.withLock { $0 = true } }
-            func stop() { state.withLock { $0 = false } }
+        func beginLaunchInBackground() -> Task<Void, Never> {
+            let launcher = launcher
+            return Task { _ = try? await launcher.ensureStartedAsync() }
         }
 
         /// Quits as the app does when it is not connected.
         func quit(within limit: Duration = .seconds(2)) async {
             launcher.suppressAutoStart()
             let exits = Task {
-                while !engine.engineStopped, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
-                if engine.engineStopped { kill(child.pid, SIGTERM) }
+                while !sim.engineStopped, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
+                if sim.engineStopped { kill(child.pid, SIGTERM) }
             }
-            await QuitWork.stopUnconnectedEngine(store: store, fleet: fleet, launcher: launcher, within: limit)
+            await QuitWork.stopUnconnectedEngine(fleet: fleet, launcher: launcher, within: limit)
             exits.cancel()
         }
     }
@@ -356,11 +417,12 @@ struct EngineLauncherTests {
     /// takes to be ready: nothing is left running in the background.
     @MainActor @Test func quittingWhileTheEngineStartsStopsIt() async throws {
         let s = try Starting()
-        s.store.start()
+        let launching = s.beginLaunchInBackground()
         try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
-        #expect(!s.store.connectionState.isLive)
+        #expect(!s.bridge.connectionState.isLive)
         await s.quit()
-        #expect(s.child.hasExited && !s.engine.engineStopped)
+        await launching.value
+        #expect(s.child.hasExited && !s.sim.engineStopped)
     }
 
     /// An engine the app started that takes clients is asked: one in use goes on, also when it does
@@ -368,16 +430,14 @@ struct EngineLauncherTests {
     @MainActor @Test(arguments: [true, false])
     func quittingNeverEndsAnEngineThatWasReady(answers: Bool) async throws {
         let s = try Starting()
-        s.store.start()
+        let launching = s.beginLaunchInBackground()
         try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
-        let client = try s.engine.connect()
-        _ = try client.computersSetup(name: "api", networkMode: .limited)
-        client.close()
-        s.up.start()
-        try await waitUntil("the app is connected") { s.store.connectionState.isLive }
-        if !answers { s.up.stop() }
+        s.sim.setActiveComputer(true)
+        s.sim.setUp(true)
+        await launching.value
+        if !answers { s.sim.setUp(false) }
         await s.quit()
-        #expect(!s.child.hasExited && !s.engine.engineStopped)
+        #expect(!s.child.hasExited && !s.sim.engineStopped)
     }
 
     /// The same when the quit comes as the engine is being spawned.
@@ -388,12 +448,13 @@ struct EngineLauncherTests {
             spawning.signal()
             spawned.wait()
         })
-        s.store.start()
+        let launching = s.beginLaunchInBackground()
         try await waitUntil("the engine is being spawned") { spawning.wait(timeout: .now()) == .success }
         let quitting = Task { await s.quit() }
         try await Task.sleep(for: .milliseconds(20))
         spawned.signal()
         await quitting.value
+        await launching.value
         #expect(s.child.hasExited)
     }
 
@@ -401,15 +462,11 @@ struct EngineLauncherTests {
     @MainActor @Test(arguments: [true, false])
     func quittingBeforeTheAppConnectsLeavesAnEngineInUse(managed: Bool) async throws {
         let s = try Starting(spawns: false)
-        s.engine.locked { s.engine.managedByApp = managed }
-        if managed {
-            let client = try s.engine.connect()
-            _ = try client.computersSetup(name: "api", networkMode: .limited)
-            client.close()
-        }
-        s.up.start()
+        s.sim.setManaged(managed)
+        if managed { s.sim.setActiveComputer(true) }
+        s.sim.setUp(true)
         await s.quit()
-        #expect(!s.engine.engineStopped)
+        #expect(!s.sim.engineStopped)
     }
 
     /// With no engine and none starting, the quit waits for nothing.
@@ -417,6 +474,6 @@ struct EngineLauncherTests {
         let s = try Starting(spawns: false)
         // Ends long before this limit only when it does not wait it out.
         await s.quit(within: .seconds(3600))
-        #expect(!s.engine.engineStopped)
+        #expect(!s.sim.engineStopped)
     }
 }

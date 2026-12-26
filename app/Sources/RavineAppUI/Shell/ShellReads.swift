@@ -1,58 +1,99 @@
 import AppKit
+import Foundation
+import Observation
 import RavineAppCore
 import RavineClient
 
-extension RavineStore {
-    /// The computer the window shows, if it shows one.
-    var activeComputerId: UInt64? {
-        if case .computer(let id) = activeView { return id }
-        return nil
-    }
-
-    var visibleDockHost: DockHost? {
-        guard let projection else { return nil }
-        if let id = activeComputerId, projection.computer(id) != nil { return .computer(id) }
-        return .overview
-    }
-
-    /// Every computer, in the order used by the Go menu and computer switcher.
-    var peerComputers: [ComputerRow] {
-        guard let p = projection else { return [] }
-        let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var seen = Set<UInt64>()
-        var out = peerTabOrder.compactMap { id -> ComputerRow? in
-            guard seen.insert(id).inserted else { return nil }
-            return byId[id]
+extension ActiveView {
+    var dockHost: DockHost {
+        switch self {
+        case .overview: .overview
+        case .computer(let id): .computer(id)
         }
-        for c in p.computers where seen.insert(c.id).inserted { out.append(c) }
-        return out
     }
+}
 
+extension WindowState {
+    /// Which dock host is currently valid for `projection`, or `nil` before any projection.
+    func dockHost(in projection: RavineProjection?) -> DockHost? {
+        visibleDockHost(in: projection)?.dockHost
+    }
+}
+
+extension ConnectionState {
     /// The mark of the connection to the engine.
     var connectionMark: EngineConnection {
-        switch connectionState {
+        switch self {
         case .live: .connected
         case .syncing, .resyncing: .connecting
         case .disconnected: .disconnected
         }
     }
+}
 
-    /// The name of a computer the engine's state holds or held in this history, also of one dropped
-    /// before the app started, which only the record names.
-    func computerName(_ id: UInt64) -> String? {
-        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id]
+extension PresenterBridge {
+    /// The mark of the connection to `host` (or the host shown).
+    func connectionMark(on host: HostID? = nil) -> EngineConnection {
+        connectionState(on: host).connectionMark
     }
+
+    /// The mark of the connection to the host shown.
+    var connectionMark: EngineConnection { connectionMark(on: nil) }
+
+    /// The name of a computer the engine's state holds or held in this history, including one
+    /// dropped before the app started (from `historyNames` when known).
+    func computerName(_ id: UInt64, historyNames: [UInt64: String], on host: HostID? = nil) -> String? {
+        computerName(id, on: host) ?? historyNames[id]
+    }
+}
+
+/// Observable clock bumped whenever an aperture's `nextChangeNs` passes so aperture views redraw
+/// without timer polling.
+@MainActor @Observable
+final class ApertureClock {
+    private(set) var tick: UInt64 = 0
+
+    func advance() { tick &+= 1 }
 }
 
 @MainActor
 enum FleetFollow {
     static let pollSeconds: Double = 4
+    static let clock = ApertureClock()
+    private static var activeFollowers: [ObjectIdentifier: Set<UUID>] = [:]
 
-    /// Reads what is new in the records of the computers of `store` that run, at once and every few
-    /// seconds while `isShown`, until the task is cancelled or the engine is gone.
-    static func follow(store: RavineStore, while isShown: @MainActor () -> Bool) async {
-        while !Task.isCancelled && store.connectionState.isLive {
-            if isShown() { await store.pollFleetRecords(activeOnly: true) }
+    /// Keeps `pollsFleet` enabled on `bridge` while `isShown` holds and `host` is live, until
+    /// cancelled. Multiple concurrent callers (e.g. main window + menu bar deck) share
+    /// reference-counted polling without switching `bridge.shownHost`.
+    static func follow(
+        bridge: PresenterBridge,
+        window: WindowState,
+        host: HostID? = nil,
+        while isShown: @MainActor () -> Bool
+    ) async {
+        let token = UUID()
+        let bridgeKey = ObjectIdentifier(bridge)
+        let target = host ?? window.host
+        func syncPolling(_ wanted: Bool) {
+            if wanted {
+                activeFollowers[bridgeKey, default: []].insert(token)
+            } else {
+                activeFollowers[bridgeKey]?.remove(token)
+                if activeFollowers[bridgeKey]?.isEmpty == true {
+                    activeFollowers.removeValue(forKey: bridgeKey)
+                }
+            }
+            let shouldPoll = !(activeFollowers[bridgeKey]?.isEmpty ?? true)
+            if window.pollsFleet != shouldPoll { window.pollsFleet = shouldPoll }
+            var view = bridge.view
+            if view.pollsFleet != shouldPoll, let shown = bridge.shownHost {
+                view.pollsFleet = shouldPoll
+                try? bridge.show(view, on: shown)
+            }
+        }
+        defer { syncPolling(false) }
+        while !Task.isCancelled && bridge.connectionState(on: target).isLive {
+            syncPolling(isShown())
             do { try await Task.sleep(for: .seconds(pollSeconds)) } catch { return }
         }
     }
@@ -66,14 +107,30 @@ enum FleetFollow {
         (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
     }
 
-    static func apertureClockKey(store: RavineStore) -> [ClockEntry] {
-        store.fleetSummary.computers.map {
-            ClockEntry(id: $0.id, nextChangeNs: store.feed($0.id).aperture.nextChangeNs)
+    static func apertureClockKey(
+        bridge: PresenterBridge,
+        on host: HostID? = nil,
+        nowNs: Int64 = GrainBenchClock.nowNs()
+    ) -> [ClockEntry] {
+        _ = clock.tick
+        let resolved = host ?? bridge.shownHost
+        let computers = resolved.flatMap { bridge.host($0)?.summary.computers } ?? bridge.fleetSummary.computers
+        return computers.map { computer in
+            let next = try? bridge.stratumCounts(computer: computer.id, nowNs: nowNs, on: resolved).nextChangeNs
+            return ClockEntry(id: computer.id, nextChangeNs: next)
         }
     }
 
-    static func nextApertureChange(store: RavineStore) -> Int64? {
-        store.fleetSummary.computers.compactMap { store.feed($0.id).aperture.nextChangeNs }.min()
+    static func nextApertureChange(
+        bridge: PresenterBridge,
+        on host: HostID? = nil,
+        nowNs: Int64 = GrainBenchClock.nowNs()
+    ) -> Int64? {
+        let resolved = host ?? bridge.shownHost
+        let computers = resolved.flatMap { bridge.host($0)?.summary.computers } ?? bridge.fleetSummary.computers
+        return computers.compactMap { computer in
+            try? bridge.stratumCounts(computer: computer.id, nowNs: nowNs, on: resolved).nextChangeNs
+        }.min()
     }
 }
 

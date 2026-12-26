@@ -230,8 +230,12 @@ final class ShellState {
         inspectorOpenByKey[InspectorKey(computer: computer, lens: lens)] = next
     }
 
-    func currentDockHost(for store: RavineStore) -> DockHost {
-        store.activeComputerId.map(DockHost.computer) ?? .overview
+    func currentDockHost(for window: WindowState) -> DockHost {
+        window.activeComputerId.map(DockHost.computer) ?? .overview
+    }
+
+    func currentDockHost(bridge _: PresenterBridge, window: WindowState, host _: HostID) -> DockHost {
+        currentDockHost(for: window)
     }
 
     func showSecrets(for host: DockHost) {
@@ -290,12 +294,12 @@ final class ShellState {
         }
     }
 
-    func unwindEscape(in store: RavineStore) {
-        let host = currentDockHost(for: store)
+    func unwindEscape(bridge: PresenterBridge, window: WindowState, host: HostID? = nil) {
+        let dockHost = currentDockHost(for: window)
         let before = overlay
-        let dockBefore = dock(for: host)
+        let dockBefore = dock(for: dockHost)
         let inlineOverlayOwnedHere = inlineOverlayEscapeOwner == nil || inlineOverlayEscapeOwner == before
-        let inlineOwnedHere = inlineDockEscapeOwner == nil || (dockBefore != nil && inlineDockEscapeOwner == host)
+        let inlineOwnedHere = inlineDockEscapeOwner == nil || (dockBefore != nil && inlineDockEscapeOwner == dockHost)
         if before != .none {
             if inlineOverlayOwnedHere, inlineOverlayEscape?() == true {
                 // Handled inline inside the active overlay (e.g. cancelled confirmation in Jump to).
@@ -307,16 +311,17 @@ final class ShellState {
         } else if inlineOwnedHere, inlineDockEscape?() == true {
             // Handled inline inside the active dock (e.g. cancelled delete confirm or add form).
         } else if case .secrets(returnToBoundary: true) = dockBefore {
-            returnFromSecrets(for: host)
+            returnFromSecrets(for: dockHost)
         } else if case .secrets(returnToBoundary: false) = dockBefore {
-            closeDock(for: host)
-        } else if case .computer(let id) = host, isInspectorOpen(computer: id, lens: store.lens(of: id)),
+            closeDock(for: dockHost)
+        } else if case .computer(let id) = dockHost, isInspectorOpen(computer: id, lens: window.lens(of: id)),
                   !(dockBefore != nil && isNarrowDock) {
-            setInspectorOpen(false, computer: id, lens: store.lens(of: id))
+            setInspectorOpen(false, computer: id, lens: window.lens(of: id))
         } else if dockBefore != nil {
-            closeDock(for: host)
-        } else if case .computer(let id) = host, !store.scope(of: id).isLive {
-            store.returnToLive(computer: id)
+            closeDock(for: dockHost)
+        } else if case .computer(let id) = dockHost, !window.scope(of: id).isLive {
+            window.returnToLive(computer: id)
+            try? window.syncView(to: bridge, host: host ?? window.host)
         }
     }
 

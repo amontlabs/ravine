@@ -419,12 +419,16 @@ extension RecordLine {
     }
 }
 
-extension RavineStore {
+extension PresenterBridge {
     /// The name a line's record goes by in the lenses.
-    func recordName(_ scope: RecordScope) -> String {
+    func recordName(
+        _ scope: RecordScope,
+        historyNames: [UInt64: String] = [:],
+        on host: HostID? = nil
+    ) -> String {
         switch scope {
         case .engine: "engine"
-        case .computer(let id): computerName(id) ?? "computer #\(id)"
+        case .computer(let id): computerName(id, historyNames: historyNames, on: host) ?? "computer #\(id)"
         }
     }
 }
@@ -449,11 +453,25 @@ struct SpanLinesKey: Equatable {
     let versions: [UInt64]
     let lineCount: Int
 
+    init(computerId: UInt64, window: WorkspaceWindow, versions: [UInt64], lineCount: Int) {
+        self.computerId = computerId
+        self.window = window
+        self.versions = versions
+        self.lineCount = lineCount
+    }
+
     @MainActor
-    init(store: RavineStore, computerId: UInt64, span: WorkspaceSpan) {
+    init(bridge: PresenterBridge, computerId: UInt64, span: WorkspaceSpan, on host: HostID? = nil) {
         self.computerId = computerId
         window = span.window
-        versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
+        let own = (try? bridge.feedMeta(computer: computerId, on: host).logVersion) ?? bridge.recordVersion
+        if span.window.isLive {
+            versions = [own]
+        } else {
+            versions = span.window.ancestors.map {
+                (try? bridge.feedMeta(computer: $0.computer, on: host).logVersion) ?? bridge.recordVersion
+            } + [own]
+        }
         lineCount = span.receiptLines.count
     }
 }

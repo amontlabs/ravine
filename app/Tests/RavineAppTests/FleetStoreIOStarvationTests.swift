@@ -9,10 +9,13 @@ import Testing
 /// Regression tests proving that `FleetStore`'s blocking SSH / C FFI closures (`serverChecker`,
 /// `serverInstaller`, `serverUninstaller`, `hostSshSyncer`, and `hostSshDropper`) run on the
 /// dedicated `dev.ravine.fleet-io` concurrent `DispatchQueue` rather than Swift's bounded
-/// cooperative thread pool (or `CallQueue`'s `dev.ravine.client-io` queue).
+/// cooperative thread pool.
 @Suite(.serialized)
 struct FleetStoreIOStarvationTests {
     private static let expectedQueueLabel = "dev.ravine.fleet-io"
+    private static let noCliLink: @Sendable () -> LocalCliLinkState = {
+        LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
+    }
 
     /// Exceeds `ProcessInfo.processInfo.activeProcessorCount` across the three blocking operation
     /// kinds (`serverChecker`, `serverInstaller`, `hostSshSyncer`) while staying well below
@@ -21,7 +24,7 @@ struct FleetStoreIOStarvationTests {
 
     /// Simultaneously blocking more than `activeProcessorCount` `FleetStore` I/O closures across
     /// `serverChecker`, `serverInstaller`, and `hostSshSyncer` must not starve Swift's cooperative
-    /// thread pool or `CallQueue`, and every blocking closure must execute on `dev.ravine.fleet-io`.
+    /// thread pool, and every blocking closure must execute on `dev.ravine.fleet-io`.
     @Test @MainActor func blockingFleetIOOperationsDoNotStarveCooperativePool() async throws {
         let perKind = Self.blockersPerKind
         let totalBlockers = perKind * 3
@@ -43,8 +46,8 @@ struct FleetStoreIOStarvationTests {
         }
 
         do {
-            let checkerFleets: [FleetStore] = (0..<perKind).map { _ in
-                Self.makeFleet(
+            let checkerFleets: [FleetStore] = try (0..<perKind).map { _ in
+                try Self.makeFleet(
                     folder: folder,
                     registry: nil,
                     serverChecker: { _, _, _ throws(RavineError) in
@@ -54,8 +57,8 @@ struct FleetStoreIOStarvationTests {
             }
             allFleets.append(contentsOf: checkerFleets)
 
-            let installerFleets: [FleetStore] = (0..<perKind).map { _ in
-                Self.makeFleet(
+            let installerFleets: [FleetStore] = try (0..<perKind).map { _ in
+                try Self.makeFleet(
                     folder: folder,
                     registry: nil,
                     serverChecker: { _, _, _ throws(RavineError) in ServerCheckResult(outcome: .ready) },
@@ -74,7 +77,7 @@ struct FleetStoreIOStarvationTests {
             for i in 0..<perKind {
                 try syncRegistry.add(HostEntry(name: "sync-\(i)", sshTarget: "me@sync-\(i)"), nowNs: 1)
             }
-            let syncFleet = Self.makeFleet(
+            let syncFleet = try Self.makeFleet(
                 folder: folder,
                 registry: syncRegistry,
                 hostSshSyncer: { _ in
@@ -132,24 +135,6 @@ struct FleetStoreIOStarvationTests {
                 probeBox.completedCount == priorities.count,
                 "Swift cooperative pool starved while \(gate.activeCount) FleetStore I/O calls were blocked (completed \(probeBox.completedCount)/\(priorities.count))")
 
-            // `CallQueue` (`dev.ravine.client-io`) must also remain completely unstarved.
-            let callQueue = CallQueue()
-            let callBox = CallResultBox()
-            probeTasks.append(Task {
-                let res = await callQueue.submit(.read) { () throws(RavineError) -> String in
-                    currentQueueLabel()
-                }
-                callBox.set(res)
-            })
-            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
-                callBox.get() != nil
-            }
-            let callResult = try #require(
-                callBox.get(),
-                "CallQueue.submit(.read) starved while \(gate.activeCount) FleetStore I/O calls were blocked")
-            let callQueueLabel = try callResult.get()
-            #expect(callQueueLabel == "dev.ravine.client-io")
-
             // All FleetStore calls must still be blocked on the gate after every probe completed.
             #expect(
                 gate.activeCount == totalBlockers,
@@ -196,30 +181,39 @@ struct FleetStoreIOStarvationTests {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let recorder = SiteLabelRecorder()
-        let autoEngine = FakeEngine()
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "autobox", sshTarget: "me@autobox"), nowNs: 1)
-        try registry.add(HostEntry(name: "newerbox", sshTarget: "me@newerbox"), nowNs: 2)
-        try registry.add(HostEntry(name: "dropbox", sshTarget: "me@dropbox"), nowNs: 3)
+        let autobox = HostEntry(name: "autobox", sshTarget: "me@autobox", os: "linux")
+        let newerbox = HostEntry(name: "newerbox", sshTarget: "me@newerbox", os: "linux")
+        let dropbox = HostEntry(name: "dropbox", sshTarget: "me@dropbox", os: "linux")
+        try registry.add(autobox, nowNs: 1)
+        try registry.add(newerbox, nowNs: 2)
+        try registry.add(dropbox, nowNs: 3)
+
+        let backend = TestPresenterBackend(hostNames: [nil, "autobox", "dropbox", "newerbox"])
+        backend.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(1)), host: 0, phase: .live)
+        backend.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(2)), host: 1, phase: .live)
+        backend.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(3)), host: 2, phase: .live)
+        backend.modifyHost(3) {
+            $0.phase = .disconnected
+            $0.code = RavineErrorCode.versionUnsupported.rawCode
+        }
+        backend.bump(.fleet, notify: false)
+
+        let bridge = try PresenterBridge(
+            client: backend,
+            hosts: [
+                (.local, .local(dataDirectory: folder.path)),
+                (autobox.id, autobox.presenterConfig),
+                (dropbox.id, dropbox.presenterConfig),
+                (newerbox.id, newerbox.presenterConfig),
+            ])
+        bridge.sync()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() },
-                followTimeoutMs: 25,
-                reconnectBackoff: ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20))),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                if entry.name == "newerbox" {
-                    return VersionUnsupportedTransport(endpoint: entry.endpoint)
-                }
-                return StubRemoteTransport(
-                    endpoint: entry.endpoint,
-                    engine: entry.name == "autobox" ? autoEngine : FakeEngine(),
-                    platform: .linux)
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: FleetHarness.noCliLink,
+            cliLinkReader: Self.noCliLink,
             hostSshSyncer: { hostName in
                 recorder.record(site: "syncHostSsh:\(hostName)", label: currentQueueLabel())
                 return HostSshSyncResult(ok: true)
@@ -254,7 +248,8 @@ struct FleetStoreIOStarvationTests {
                 recorder.record(site: "uninstallServer:\(target)", label: currentQueueLabel())
                 return ServerUninstallResult(outcome: .ok, keptDataDir: "/home/me/.local/share/ravine")
             },
-            localVersion: "0.2.0")
+            localVersion: "0.2.0",
+            versionProbeRetry: .milliseconds(5))
 
         do {
             fleet.start()
@@ -318,10 +313,10 @@ struct FleetStoreIOStarvationTests {
             }
 
             await fleet.stopRemoteHosts()
-            await fleet.local.stop()
+            try? await fleet.bridge.close()
         } catch {
             await fleet.stopRemoteHosts()
-            await fleet.local.stop()
+            try? await fleet.bridge.close()
             throw error
         }
     }
@@ -342,7 +337,7 @@ struct FleetStoreIOStarvationTests {
         }
         for fleet in allFleets {
             await fleet.stopRemoteHosts()
-            await fleet.local.stop()
+            try? await fleet.bridge.close()
         }
     }
 
@@ -353,17 +348,16 @@ struct FleetStoreIOStarvationTests {
         hostSshSyncer: FleetStore.HostSshSyncer? = nil,
         serverChecker: FleetStore.ServerChecker? = nil,
         serverInstaller: FleetStore.ServerInstaller? = nil
-    ) -> FleetStore {
-        let localEngine = FakeEngine()
+    ) throws -> FleetStore {
+        let backend = TestPresenterBackend(hostNames: [nil])
+        backend.stageProjection(PresenterTestWire.projection(history: PresenterTestWire.historyHex(1)), host: 0, phase: .live)
+        let bridge = try PresenterBridge(client: backend, hosts: [.local])
+        bridge.sync()
         return FleetStore(
-            local: FleetHarness.store(of: localEngine),
+            bridge: bridge,
             registry: registry,
-            transportFactory: { entry in
-                StubRemoteTransport(endpoint: entry.endpoint, engine: FakeEngine(), platform: .linux)
-            },
-            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: FleetHarness.noCliLink,
+            cliLinkReader: Self.noCliLink,
             hostSshSyncer: hostSshSyncer,
             serverChecker: serverChecker,
             serverInstaller: serverInstaller,
@@ -423,12 +417,6 @@ private final class ProbeBox: Sendable {
     }
 }
 
-private final class CallResultBox: Sendable {
-    private let value = Mutex<Result<String, RavineError>?>(nil)
-    func get() -> Result<String, RavineError>? { value.withLock { $0 } }
-    func set(_ result: Result<String, RavineError>) { value.withLock { $0 = result } }
-}
-
 private final class SiteLabelRecorder: Sendable {
     private let labels = Mutex<[String: [String]]>([:])
 
@@ -443,34 +431,4 @@ private final class SiteLabelRecorder: Sendable {
     func snapshot() -> [String: [String]] {
         labels.withLock { $0 }
     }
-}
-
-private final class StubRemoteTransport: RemoteHostTransport, @unchecked Sendable {
-    let endpoint: SSHEndpoint
-    let engine: FakeEngine
-    let remotePlatform: RemotePlatform?
-
-    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?) {
-        self.endpoint = endpoint
-        self.engine = engine
-        self.remotePlatform = platform
-    }
-
-    func open() throws(RavineError) -> any RavineClientProtocol { try engine.connect() }
-    func shutDown() {}
-}
-
-private final class VersionUnsupportedTransport: RemoteHostTransport, @unchecked Sendable {
-    let endpoint: SSHEndpoint
-    let remotePlatform: RemotePlatform? = .linux
-
-    init(endpoint: SSHEndpoint) {
-        self.endpoint = endpoint
-    }
-
-    func open() throws(RavineError) -> any RavineClientProtocol {
-        throw .failed(.versionUnsupported, message: "server speaks a newer protocol")
-    }
-
-    func shutDown() {}
 }

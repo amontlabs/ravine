@@ -32,14 +32,55 @@ struct GrainAxis: Equatable, Sendable {
 /// Grain to draw on a bench, between two moments when given: a computer's own record, or the
 /// part of a computer it was forked from that lies on its way, drawn fainter.
 struct GrainBenchSource: Sendable {
-    let series: GrainSeries
+    typealias Project = @Sendable (_ columnCount: Int, _ t0: Int64, _ t1: Int64, _ keepsLater: Bool) -> GrainProjection
+
+    let project: Project
     var fromNs: Int64?
     var throughNs: Int64?
     var isAncestor = false
 
+    init(
+        fromNs: Int64? = nil,
+        throughNs: Int64? = nil,
+        isAncestor: Bool = false,
+        project: @escaping Project
+    ) {
+        self.project = project
+        self.fromNs = fromNs
+        self.throughNs = throughNs
+        self.isAncestor = isAncestor
+    }
+
+    /// Empty grain source returning zeroed columns.
+    static func empty(fromNs: Int64? = nil, throughNs: Int64? = nil, isAncestor: Bool = false) -> GrainBenchSource {
+        GrainBenchSource(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor) { count, _, _, _ in
+            GrainProjection(columnCount: count)
+        }
+    }
+
+    /// Projects a computer's grain through `bridge` (evaluated on the main actor).
+    @MainActor
+    static func presenter(
+        _ bridge: PresenterBridge,
+        computer: UInt64,
+        scope: PresenterView.Scope? = nil,
+        host: HostID? = nil,
+        fromNs: Int64? = nil,
+        throughNs: Int64? = nil,
+        isAncestor: Bool = false
+    ) -> GrainBenchSource {
+        GrainBenchSource(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor) { columnCount, t0, t1, keepsLater in
+            MainActor.assumeIsolated {
+                (try? bridge.grainProject(
+                    computer: computer, scope: scope, columnCount: columnCount, t0: t0, t1: t1,
+                    keepsLater: keepsLater, on: host)) ?? GrainProjection(columnCount: columnCount)
+            }
+        }
+    }
+
     /// The source without its grain: what a bench compares, beside the grain's version, to know
     /// whether to count again.
-    struct Stretch: Equatable {
+    struct Stretch: Equatable, Sendable {
         let fromNs: Int64?
         let throughNs: Int64?
         let isAncestor: Bool
@@ -125,11 +166,10 @@ struct GrainBenchColumns: Equatable, Sendable {
                     let endPart = span > 0 ? TimelineAxis.span(t0, through) / span : 1
                     first = min(columns - 1, max(0, Int(startPart * Double(columns))))
                     let last = min(columns - 1, max(first, Int((endPart * Double(columns)).rounded(.up)) - 1))
-                    projected = source.series.project(
-                        columnCount: last - first + 1, t0: from, t1: through, keepsLater: keepsLater)
+                    projected = source.project(last - first + 1, from, through, keepsLater)
                 } else if keepsLater {
                     first = columns - 1
-                    projected = source.series.project(columnCount: 1, t0: from, t1: Int64.max)
+                    projected = source.project(1, from, Int64.max, false)
                 } else {
                     continue
                 }

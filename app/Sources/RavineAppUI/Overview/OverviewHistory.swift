@@ -97,16 +97,22 @@ enum OverviewSplit {
     }
 }
 
-/// The answer to one link as every view of it shows it, read from the store. Shared by the
+/// The answer to one link as every view of it shows it, read from the presenter. Shared by the
 /// window's waiting asks strip and the menu bar panel.
 struct LinkAnswer: Equatable {
     let underWay: UserAction.Kind?
     let problem: String?
 
     @MainActor
-    init(store: RavineStore, link: UInt64) {
-        underWay = store.actions[.link(link)]?.kind
-        problem = store.lastProblem(.link(link))
+    init(bridge: PresenterBridge, link: UInt64, on host: HostID? = nil) {
+        let resolved = host ?? bridge.shownHost
+        if resolved == bridge.shownHost {
+            underWay = bridge.actions[.link(link)]?.kind
+            problem = bridge.lastProblem(.link(link), on: resolved)
+        } else {
+            underWay = nil
+            problem = nil
+        }
     }
 
     func isDisabled(live: Bool) -> Bool { underWay != nil || !live }
@@ -137,7 +143,24 @@ enum HistoryDisplayKind: String, CaseIterable, Hashable, Identifiable, Sendable 
         }
     }
 
-    /// How `HistoryBuilder` opens the title of a change of a secret and says a link was answered.
+    static func of(_ row: PresenterHistoryRow, in currentHistory: String? = nil) -> HistoryDisplayKind? {
+        row.historyEntry(in: currentHistory).map(Self.of)
+    }
+
+    /// The wire `HistoryCategory` values that can produce entries of this display kind.
+    var categoryFilter: Set<HistoryCategory> {
+        switch self {
+        case .checkpoint: [.checkpoint, .restore]
+        case .lifecycle: [.fork, .lifecycle]
+        case .network, .secret, .link: [.boundary]
+        }
+    }
+
+    static func categories(for displayKinds: Set<HistoryDisplayKind>) -> Set<HistoryCategory> {
+        displayKinds.reduce(into: []) { $0.formUnion($1.categoryFilter) }
+    }
+
+    /// How the presenter opens the title of a change of a secret and says a link was answered.
     /// Only these words are read: the rest of a title holds names of hosts, computers and rules,
     /// which may be any word.
     private static let secretOpenings = ["Added secret ", "Deleted secret ", "Gave secret ", "Took secret "]
@@ -183,6 +206,11 @@ enum HistoryQueryFilter {
             return true
         }
     }
+    /// Converts the rows of a presenter history page into `HistoryEntry` values (preserving `lineSeq`
+    /// and `recordOf` in `HistoryEntry.source`).
+    static func entries(from page: PresenterHistoryPage, in currentHistory: String?) -> [HistoryEntry] {
+        page.rows.compactMap { $0.historyEntry(in: currentHistory) }
+    }
 }
 
 /// A computer History can be narrowed to. `state` is nil for a computer that was dropped.
@@ -192,30 +220,55 @@ struct HistoryFilterComputer: Identifiable, Hashable {
     let state: ComputerState?
 }
 
-extension RavineStore {
+extension WindowState {
     /// The kinds of change History is narrowed to.
     var historyDisplayKinds: Set<HistoryDisplayKind> {
         get { Set(historyKinds.compactMap(HistoryDisplayKind.init(rawValue:))) }
         set { historyKinds = Set(newValue.map(\.rawValue)) }
     }
+}
 
-    /// The name History gives a computer, one dropped too.
-    func historyName(_ id: UInt64) -> String {
-        computerName(id) ?? "Computer #\(id)"
+extension PresenterBridge {
+    /// The name History gives a computer, including dropped ones named in `computerNames` (from
+    /// `PresenterHistoryPage.computerNames`).
+    func historyName(
+        _ id: UInt64,
+        computerNames: [UInt64: String] = [:],
+        on host: HostID? = nil
+    ) -> String {
+        computerName(id, on: host) ?? computerNames[id] ?? "Computer #\(id)"
     }
 
-    /// The computers History can be narrowed to: those there are, in the order of their tabs,
-    /// then each dropped one History still names, those dropped before the app started too.
-    var historyFilterComputers: [HistoryFilterComputer] {
-        let byId = Dictionary((projection?.computers ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var list = peerTabOrder.compactMap { id in
-            byId[id].map { HistoryFilterComputer(id: id, name: $0.name, state: $0.state) }
+    /// The computers History can be narrowed to: present ones in `window.peerTabOrder`,
+    /// then each dropped computer named by `page` (`computerNames` or `rows`).
+    func historyFilterComputers(
+        window: WindowState,
+        page: PresenterHistoryPage? = nil,
+        on host: HostID? = nil
+    ) -> [HistoryFilterComputer] {
+        let resolved = host ?? shownHost
+        let present: [UInt64: (name: String, state: ComputerState)]
+        if resolved == shownHost, let computers = projection?.computers {
+            present = Dictionary(computers.map { ($0.id, ($0.name, $0.state)) }, uniquingKeysWith: { a, _ in a })
+        } else if let computers = resolved.flatMap({ self.host($0)?.computers }) {
+            present = Dictionary(computers.map { ($0.id, ($0.name, $0.state)) }, uniquingKeysWith: { a, _ in a })
+        } else {
+            present = [:]
         }
-        let listed = Set(list.map(\.id))
-        var gone = Set(observedComputerNames.keys)
-        gone.formUnion(historyEntries.compactMap(\.computer))
-        list += gone.filter { byId[$0] == nil && !listed.contains($0) }.sorted().map { id in
-            HistoryFilterComputer(id: id, name: historyName(id), state: nil)
+        var list = window.peerTabOrder.compactMap { id in
+            present[id].map { HistoryFilterComputer(id: id, name: $0.name, state: $0.state) }
+        }
+        var listed = Set(list.map(\.id))
+        for (id, info) in present.sorted(by: { $0.key < $1.key }) where listed.insert(id).inserted {
+            list.append(HistoryFilterComputer(id: id, name: info.name, state: info.state))
+        }
+        let names = page?.computerNames ?? [:]
+        var gone = Set(names.keys)
+        if let rows = page?.rows {
+            gone.formUnion(rows.compactMap(\.computer))
+        }
+        list += gone.filter { present[$0] == nil && !listed.contains($0) }.sorted().map { id in
+            HistoryFilterComputer(id: id, name: historyName(id, computerNames: names, on: resolved), state: nil)
         }
         return list
     }
@@ -274,17 +327,37 @@ enum HistoryRowOpen {
     }
 
     @MainActor
-    static func open(_ entry: HistoryEntry, in store: RavineStore, shell: ShellState? = nil) {
-        guard let computer = entry.computer, store.projection?.computer(computer) != nil else { return }
-        if matchesHistory(entry, current: store.projection?.history), let checkpoint = checkpointId(of: entry) {
-            _ = store.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint))
+    static func open(
+        _ entry: HistoryEntry,
+        bridge: PresenterBridge,
+        window: WindowState,
+        shell: ShellState? = nil
+    ) {
+        guard let computer = entry.computer,
+              let projection = bridge.projection,
+              projection.computer(computer) != nil
+        else { return }
+        if matchesHistory(entry, current: projection.history), let checkpoint = checkpointId(of: entry) {
+            _ = window.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint), in: projection)
         } else {
             // A line of the engine's own record has another number in the computer's.
             if case .record(let lineSeq, computer) = entry.source {
                 shell?.requestRecordNavigation(computer: computer, action: .jump(lineSeq))
             }
-            store.openComputer(computer)
-            store.selectLens(.record, computer: computer)
+            window.openComputer(computer, in: projection)
+            window.selectLens(.record, computer: computer, in: projection)
         }
+        try? window.syncView(to: bridge)
+    }
+
+    @MainActor
+    static func open(
+        _ row: PresenterHistoryRow,
+        bridge: PresenterBridge,
+        window: WindowState,
+        shell: ShellState? = nil
+    ) {
+        guard let entry = row.historyEntry(in: bridge.projection?.history) else { return }
+        open(entry, bridge: bridge, window: window, shell: shell)
     }
 }
