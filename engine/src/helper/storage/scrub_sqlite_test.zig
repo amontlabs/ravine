@@ -1772,3 +1772,172 @@ test "a database whose size on the disk is a lie ends the scrub" {
         }
     }
 }
+
+/// Appends a SQLite master-journal trailer holding `name` onto `journal`.
+fn withMasterName(a: std.mem.Allocator, page: u32, journal: []const u8, name: []const u8) ![]u8 {
+    const end = try a.alloc(u8, 4 + name.len + 16);
+    put32(end, 0, (1 << 30) / page + 1);
+    @memcpy(end[4..][0..name.len], name);
+    var sum: u32 = 0;
+    for (name) |c| sum +%= c;
+    put32(end, 4 + name.len, @intCast(name.len));
+    put32(end, 8 + name.len, sum);
+    @memcpy(end[12 + name.len ..], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+    return join(a, &.{ journal, end });
+}
+
+test "CRITICAL-1: token or PEM private key in rollback journal master-journal trailer is scrubbed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tok = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    const pem_key = "-----BEGIN RSA PRIVATE KEY-----\n" ++
+        "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+        "TUlJRXBRSUJBQUtD+/=\n" ++
+        "-----END RSA PRIVATE KEY-----\n";
+    for ([_][]const u8{ "/tmp/" ++ tok ++ "-mj01", pem_key }) |payload| {
+        const was = try (try Db.make(a, .{}, &.{try record(a, &.{ .nothing, .{ .text = "before" } })}, "")).bytes();
+        const is = try (try Db.make(a, .{}, &.{try record(a, &.{ .nothing, .{ .text = "after" } })}, "")).bytes();
+        const db = try a.dupe(u8, is);
+        const j = try withMasterName(a, 4096, try journalOf(a, 4096, was, is, 0), payload);
+        try forkJournal(db, j);
+        try testing.expect(std.mem.indexOf(u8, j, "0123456789abcdef") == null);
+        try testing.expect(std.mem.indexOf(u8, j, "TUlJRXBRSUJBQUtD") == null);
+    }
+}
+
+/// Builds a SQLite record packing `raw` into consecutive 8-byte INTEGER columns (serial type 6),
+/// optionally preceded by `lead_text` (TEXT column) and followed by `tail_text` (TEXT column).
+fn numericColumnsRecord(a: std.mem.Allocator, lead_text: ?[]const u8, raw: []const u8, tail_text: ?[]const u8) ![]u8 {
+    std.debug.assert(raw.len % 8 == 0);
+    const n_cols = raw.len / 8;
+    var types: std.ArrayList(u8) = .empty;
+    if (lead_text) |t| try addVarint(&types, a, 13 + 2 * t.len);
+    for (0..n_cols) |_| try addVarint(&types, a, 6);
+    if (tail_text) |t| try addVarint(&types, a, 13 + 2 * t.len);
+    var head_len_bytes: usize = 1;
+    if (types.items.len + 1 >= 128) head_len_bytes = 2;
+    var out: std.ArrayList(u8) = .empty;
+    try addVarint(&out, a, types.items.len + head_len_bytes);
+    try out.appendSlice(a, types.items);
+    if (lead_text) |t| try out.appendSlice(a, t);
+    try out.appendSlice(a, raw);
+    if (tail_text) |t| try out.appendSlice(a, t);
+    return out.items;
+}
+
+test "CRITICAL-2a: token or PEM private key in contiguous 8-byte INTEGER columns or straddling text+numeric is scrubbed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tok = "ghp_0123456789abcdefghijABCDEFGHIJ012345"; // 40 bytes = 5 x 8-byte INTEGER columns
+    const pem_raw = "-----BEGIN RSA PRIVATE KEY-----\n" ++
+        "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+        "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+        "-----END RSA PRIVATE KEY-----\n"; // 192 bytes = 24 x 8-byte INTEGER columns
+    // Case 1: 5 consecutive 8-byte INTEGER columns spelling a GitHub token.
+    {
+        const row = try numericColumnsRecord(a, null, tok, null);
+        const db = try (try Db.make(a, .{}, &.{row}, "")).bytes();
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+    // Case 2: consecutive 8-byte INTEGER columns spelling a PEM private key.
+    {
+        const row = try numericColumnsRecord(a, null, pem_raw, null);
+        const db = try (try Db.make(a, .{}, &.{row}, "")).bytes();
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "TUlJRXBRSUJBQUtD") == null);
+    }
+    // Case 3: token straddling TEXT("gh") + INTEGER("p_012345") + INTEGER("6789abcd...") + TEXT.
+    {
+        const row = try numericColumnsRecord(a, "gh", "p_0123456789abcd", "efghijABCDEFGHIJ012345");
+        const db = try (try Db.make(a, .{}, &.{row}, "")).bytes();
+        _ = try fork(db);
+        try testing.expect(std.mem.indexOf(u8, db, "0123456789abcdef") == null);
+    }
+}
+
+test "CRITICAL-2b: token in WAL 24-byte frame header or straddling uncommitted tail is scrubbed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page: u32 = 4096;
+    const was = try (try Db.make(a, .{ .page = page }, &.{try record(a, &.{ .nothing, .{ .text = "clean-1" } })}, "")).bytes();
+    const is = try (try Db.make(a, .{ .page = page }, &.{try record(a, &.{ .nothing, .{ .text = "clean-2" } })}, "")).bytes();
+
+    // Case 1: committed WAL frame with token inside its 24-byte frame_head (salt1 + salt2 + csum / straddling).
+    // Place "ghp_0123" in WAL salt1..salt2 (frame_head[8..16]) and grind a page so frame_head[16..24] or
+    // place a 12-byte token directly across frame_head[0..16] (pgno="ghp_", db_size="0123", salt="456789ab").
+    {
+        var wal = try Log.start(a, page, true, 0x34353637); // salt1 = "4567"
+        // Patch salt2 in WAL header to "89ab" and recompute WAL header checksum.
+        @memcpy(wal.out.items[20..24], "89ab");
+        wal.sum = Log.sumOf(.{ 0, 0 }, wal.out.items[0..24], true);
+        put32(wal.out.items, 24, wal.sum[0]);
+        put32(wal.out.items, 28, wal.sum[1]);
+        // Frame 0: forged pgno="ghp_", db_size="0123", salt="456789ab" -> 16-byte token in frame_head[0..16]!
+        var fhead: [24]u8 = undefined;
+        @memcpy(fhead[0..16], "ghp_0123456789ab");
+        const dummy = try a.alloc(u8, page);
+        @memset(dummy, 0);
+        wal.sum = Log.sumOf(Log.sumOf(wal.sum, fhead[0..8], true), dummy, true);
+        put32(&fhead, 16, wal.sum[0]);
+        put32(&fhead, 20, wal.sum[1]);
+        try wal.out.appendSlice(a, &fhead);
+        try wal.out.appendSlice(a, dummy);
+        // Frame 1: real commit with matching salt so WAL is recognized as live.
+        try wal.commit(was, is, true);
+        // Re-patch salt2 on frames added by wal.commit (since wal.commit used salt+%77) and recompute sums.
+        var sum = Log.sumOf(.{ 0, 0 }, wal.out.items[0..24], true);
+        var at: usize = 32;
+        while (at + 24 + page <= wal.out.items.len) : (at += 24 + page) {
+            @memcpy(wal.out.items[at + 8 ..][0..8], wal.out.items[16..24]);
+            sum = Log.sumOf(Log.sumOf(sum, wal.out.items[at..][0..8], true), wal.out.items[at + 24 ..][0..page], true);
+            put32(wal.out.items, at + 16, sum[0]);
+            put32(wal.out.items, at + 20, sum[1]);
+        }
+        const db_copy = try a.dupe(u8, was);
+        try forkLog(db_copy, wal.out.items);
+        try testing.expect(std.mem.indexOf(u8, wal.out.items, "0123456789ab") == null);
+    }
+
+    // Case 2: uncommitted/unsealed tail frame past l.held holding token inside its 24-byte frame_head
+    // AND straddling frame_head[12..24] + page[0..28].
+    {
+        var wal = try Log.start(a, page, false, 5);
+        try wal.commit(was, is, true);
+        const tail_tok = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        const tail_frame = try a.alloc(u8, 24 + page);
+        @memset(tail_frame, 0);
+        // Straddle the unsealed tail frame's 24-byte header and page body!
+        @memcpy(tail_frame[12..][0..tail_tok.len], tail_tok);
+        try wal.out.appendSlice(a, tail_frame);
+        const db_copy = try a.dupe(u8, was);
+        try forkLog(db_copy, wal.out.items);
+        try testing.expect(std.mem.indexOf(u8, wal.out.items, "0123456789abcdef") == null);
+    }
+
+    // Case 3: token inside the 32-byte WAL header (checkpoint_seq + salt1 + salt2 = bytes 12..24).
+    {
+        var wal = try Log.start(a, page, true, 0);
+        @memcpy(wal.out.items[12..24], "ghp_01234567");
+        wal.sum = Log.sumOf(.{ 0, 0 }, wal.out.items[0..24], true);
+        put32(wal.out.items, 24, wal.sum[0]);
+        put32(wal.out.items, 28, wal.sum[1]);
+        try wal.commit(was, is, true);
+        // Re-patch salt on frames to match WAL header salt bytes 16..24 and recompute sums.
+        var sum = Log.sumOf(.{ 0, 0 }, wal.out.items[0..24], true);
+        var at: usize = 32;
+        while (at + 24 + page <= wal.out.items.len) : (at += 24 + page) {
+            @memcpy(wal.out.items[at + 8 ..][0..8], wal.out.items[16..24]);
+            sum = Log.sumOf(Log.sumOf(sum, wal.out.items[at..][0..8], true), wal.out.items[at + 24 ..][0..page], true);
+            put32(wal.out.items, at + 16, sum[0]);
+            put32(wal.out.items, at + 20, sum[1]);
+        }
+        const db_copy = try a.dupe(u8, was);
+        try forkLog(db_copy, wal.out.items);
+        try testing.expect(std.mem.indexOf(u8, wal.out.items[0..32], "01234567") == null);
+        try testing.expect(std.mem.indexOf(u8, wal.out.items, "ghp_01234567") == null);
+    }
+}
