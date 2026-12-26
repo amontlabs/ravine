@@ -15,7 +15,7 @@ Git tracks source code, while coding agents also install system packages, edit c
 
 Click **Checkpoint (`T`)** in the Workspace top bar or run `ravine checkpoints create <computer> [--label <name>]`.
 
-- Checkpoints share unchanged disk blocks, so taking a checkpoint is fast and uses extra disk space only for what changed.
+- Checkpoints share unchanged disk blocks, so taking a checkpoint is fast and uses extra disk space for changed blocks (plus bounded 1:1 copy-ahead on sequential writes when at least 1 GiB is free, to keep post-checkpoint writes fast).
 - Every checkpoint appears on the computer's Workspace spine and in the Overview timeline.
 - Checkpoint numbers are shared across all computers in the engine (not per computer). List a computer's checkpoints any time with `ravine checkpoints list <computer>`.
 
