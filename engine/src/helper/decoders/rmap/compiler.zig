@@ -787,14 +787,14 @@ const Parser = struct {
         }
         const w = try ps.takeWord("a condition");
         const simple = [_]struct { []const u8, program.Atom }{
-            .{ "object", .object },   .{ "array", .array }, .{ "last", .last }, .{ "empty", .empty },
-            .{ "wrapped", .wrapped }, .{ "cut", .cut },
+            .{ "object", .object }, .{ "array", .array },   .{ "last", .last },       .{ "empty", .empty },
+            .{ "first", .first },   .{ "base64", .base64 }, .{ "wrapped", .wrapped }, .{ "cut", .cut },
         };
         for (simple) |s| {
             if (std.mem.eql(u8, w, s[0])) {
                 switch (s[1]) {
                     .object, .array => try ps.needContainer(),
-                    .last, .empty, .first => try ps.needEvent(ps.last, .string),
+                    .last, .empty, .first, .base64 => try ps.needEvent(ps.last, .string),
                     .cut => if (!ps.in_whole) return ps.failLast(error.WrongPlace, in_whole_only),
                     .wrapped, .key, .at, .reg, .reg_cut, .state, .match, .same, .bit, .under => {},
                 }

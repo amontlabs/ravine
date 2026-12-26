@@ -33,6 +33,11 @@ fn keyHash(text: []const u8) u8 {
     return @truncate(h ^ (h >> 16) ^ (h >> 8));
 }
 
+fn isBase64Byte(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or
+        b == '+' or b == '/' or b == '-' or b == '_' or b == '=';
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (haystack.len < needle.len) return false;
@@ -453,6 +458,9 @@ pub fn Reader(comptime Sink: type) type {
                 .array => !ctx.container.isObject(),
                 .last => ctx.piece.last,
                 .first => ctx.first,
+                .base64 => for (ctx.piece.bytes) |b| {
+                    if (!isBase64Byte(b)) break false;
+                } else true,
                 .empty => ctx.piece.bytes.len == 0,
                 .wrapped => ctx.nested == 1,
                 .key => self.w.keyText() != null,

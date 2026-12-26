@@ -21,6 +21,7 @@ request {
   doc counter bytes
   doc slot tool.kind 64
   doc text tool.name 128
+  doc flag bad_data
   declared name tool.name reset tool.kind, tool.name
 
   classify tool_kind of tool.kind {
@@ -104,14 +105,26 @@ request {
   # the hosts the computer reaches: `image_url` or any other `*_url`, as a string or as an
   # object's `url`, and a file's `file_data` that is no bytes. Bytes inline (`data:`, or
   # `file_data` in base64) and a file of the account (`file_id`) are sent with the request.
-  on string messages.content.annotations.url { }
+  on string begin number bool messages.content.annotations.url { }
   on string messages.content.*, messages.content.*.*
       if key ends "_url" or key == "url" "file_data" {
+    if first { unset bad_data }
+    if not base64 { set bad_data }
     whole {
       if not text starts_ci "data:" {
-        if not key == "file_data" or text contains_ci ":" { declare provider "url_source" }
+        if not key == "file_data" or bad_data { declare provider "url_source" }
       }
     }
+  }
+  on number bool messages.content.*, messages.content.*.*
+      if key ends "_url" or key == "url" "file_data" {
+    declare unknown "url_source"
+  }
+  on begin messages.content.* if key == "url" "file_data" {
+    declare unknown "url_source"
+  }
+  on begin messages.content.*.* if key ends "_url" or key == "url" "file_data" {
+    declare unknown "url_source"
   }
 
   on begin messages if object and at(1) {

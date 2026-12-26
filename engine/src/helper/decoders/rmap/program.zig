@@ -231,6 +231,8 @@ pub const Atom = union(enum) {
     empty,
     /// The string piece is the string's first.
     first,
+    /// Every byte of the string piece is a base64 / base64url character (`A-Za-z0-9+/_-=`).
+    base64,
     /// The path starts with the side's envelope.
     wrapped,
     /// The key's text was short enough to keep.
@@ -830,7 +832,7 @@ fn checkAtom(c: *Check, a: Atom) VerifyError!void {
     c.work += 1;
     switch (a) {
         .object, .array => try c.only(Event.begin.bit() | Event.end.bit()),
-        .last, .empty, .first => try c.only(Event.string.bit()),
+        .last, .empty, .first, .base64 => try c.only(Event.string.bit()),
         .wrapped, .key, .at => {},
         .cut => _ = try c.reg(c.s.scratch),
         .reg => |r| switch (try c.reg(r)) {

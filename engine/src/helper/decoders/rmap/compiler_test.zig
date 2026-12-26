@@ -1243,3 +1243,29 @@ test "two marks of a slot on one string are two writes, however it is cut" {
         }
     }
 }
+
+test "first and base64 inspect streamed string pieces regardless of chunking and are refused on non-string events" {
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request {\n  on begin a if first { }\n}\n"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request {\n  on number a if base64 { }\n}\n"));
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc flag bad
+        \\  doc counter bad_strings
+        \\  on string a {
+        \\    if first { unset bad }
+        \\    if not base64 { set bad }
+        \\    if last and bad { add bad_strings 1 }
+        \\  }
+        \\  on document end { account messages bad_strings }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const doc = "{\"a\":[\"JVBERi0x+/_-==\",\"   https://x\",\"\"]}";
+    for (1..doc.len + 1) |size| {
+        errdefer std.log.err("in pieces of {d}", .{size});
+        try readInPieces(p, .request, .json, doc, size, &out);
+        try testing.expectEqualStrings("program.messages=1\n", out.items);
+    }
+}
