@@ -6,12 +6,55 @@
 /// state takes, from the data it was drawn from. Lengths are in points.
 namespace ravine.panels
 
-/// Where Jump to goes: a place, or another panel.
+/// The sections of Jump to, in display order. Places come before actions so Return never mutates by accident.
 @derive(Copy, Eq, Show)
-pub enum Jump { Place(ravine.state.Place), Panel(ravine.state.Overlay) }
+pub enum JumpSection { Receipt, GoTo, Computers, Checkpoints, Actions }
 
-/// One thing Jump to offers.
-pub struct JumpItem { pub title: str, pub detail: str, pub go: Jump }
+pub fn JumpSection.title(section: JumpSection) -> str {
+    match section {
+        .Receipt => "Receipt"
+        .GoTo => "Go to"
+        .Computers => "Computers"
+        .Checkpoints => "Checkpoints"
+        .Actions => "Actions"
+    }
+}
+
+/// Visual snapshot of a computer row in Jump to, built when the list is refreshed so warm frames allocate nothing.
+@derive(Copy, Eq)
+pub struct JumpComputer {
+    pub aperture: ravine.parts.Aperture
+    pub is_damaged: bool = false
+    pub is_waiting: bool = false
+}
+
+/// Where Jump to goes, or what it does.
+@derive(Copy, Eq, Show)
+pub enum Jump {
+    Place(ravine.state.Place)
+    Panel(ravine.state.Overlay)
+    Lens(ravine.presenter.Lens)
+    Boundary
+    Secrets
+    Live
+    Receipt { host: u32, computer: u64, from: u64, to: u64 }
+    TakeCheckpoint { host: u32, computer: u64 }
+    Reconnect { host: u32 }
+    Disabled
+}
+
+/// One thing Jump to offers. Display strings are pre-formatted on refresh so warm frames allocate nothing.
+pub struct JumpItem {
+    pub title: str
+    pub detail: str
+    pub go: Jump
+    pub section: JumpSection = .GoTo
+    pub shortcut: str = ""
+    /// Accessibility value read after `title` (defaults to `detail` when empty).
+    pub spoken: str = ""
+    pub computer: Option<JumpComputer> = .None
+    pub is_disabled: bool = false
+}
 
 /// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs
 /// (pre-formatted on decode so warm frames allocate nothing, `recipe-names-its-needs`).
@@ -176,10 +219,45 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
     let d = data.drafts
     match e {
         .State(msg) => [msg.clone()]
-        .Go(at) => if at >= data.jump.len() { [] } else {
-            match data.jump[at].go {
+        .Go(at) => if at >= data.jump.len() || data.jump[at].is_disabled { [] } else {
+            let item = data.jump[at]
+            let closed: Vec<ravine.state.Msg> = if s.overlay == .Some(.JumpTo) { [.Toggle(.JumpTo)] } else { [] }
+            match item.go {
                 .Place(place) => [.Open(place)]
                 .Panel(panel) => [.Toggle(panel)]
+                .Lens(lens) => {
+                    closed.push(.Lens(lens))
+                    closed
+                }
+                .Boundary => {
+                    if s.dock != .Some(.Boundary) { closed.push(.ToggleBoundary) }
+                    closed
+                }
+                .Secrets => {
+                    if !(s.dock is .Some(.Secrets { .. })) { closed.push(.ToggleSecrets) }
+                    closed
+                }
+                .Live => {
+                    closed.push(.Span(.Live))
+                    closed
+                }
+                .Receipt { host, computer, from, to } => {
+                    let place = ravine.state.Place.Workspace { host, computer }
+                    let msgs: Vec<ravine.state.Msg> = if s.place != place { [.Open(place)] } else { closed }
+                    msgs.push(.Span(.Receipt { from, to }))
+                    msgs
+                }
+                .TakeCheckpoint { host, computer } => {
+                    let pin = ravine.state.Pin.of(s, host)
+                    let call = ravine.presenter.Call.Checkpoints(.Create(ravine.presenter.CheckpointCreate { computer }))
+                    if pin.action(s, host, .Call(move call)) is .Some(action) { closed.push(.Act(action)) }
+                    closed
+                }
+                .Reconnect { host } => {
+                    closed.push(.Act(ravine.presenter.Action { host, do: .Reconnect }))
+                    closed
+                }
+                .Disabled => []
             }
         }
         .Unfollow(host) => [.Act(ravine.presenter.Action { host, do: .UnfollowHost })]
@@ -373,21 +451,26 @@ pub fn dest_problem(dest: str) -> str {
 // The card
 
 priv const WIDTH: f32 = 480.0
+/// Jump to is wider so sections, computer states, checkpoint trails and shortcut keycaps fit cleanly.
+priv const JUMP_WIDTH: f32 = 560.0
 /// What a card has across inside its margins.
 priv const INNER: f32 = WIDTH - 32.0
+priv const JUMP_INNER: f32 = JUMP_WIDTH - 32.0
 priv const ROW: f32 = 32.0
 priv const LIST: f32 = 320.0
+priv const JUMP_SECTION_H: f32 = 24.0
+priv const JUMP_LIST_MAX: f32 = 460.0
 
 /// The panel the window's state says is open. Escape and a click beside the card close it, except Servers
 /// while Ravine is uninstalled from a server: the state holds it open whatever asks to close it.
 pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     match s.overlay {
-        .Some(.JumpTo) => ravine.parts.floating(mut v, "jump", "Jump to", WIDTH, look, send(.State(.Escape))) { mut v => draw_jump(mut v, s, data, look, send) }
+        .Some(.JumpTo) => ravine.parts.floating(mut v, "jump", "Jump to", JUMP_WIDTH, look, send(.State(.Escape))) { mut v => draw_jump(mut v, s, data, look, send) }
         .Some(.Switcher) => ravine.parts.floating(mut v, "switcher", "Computers", WIDTH, look, send(.State(.Escape))) { mut v => draw_switcher(mut v, s, data, look, send) }
-        .Some(.NewComputer) => ravine.parts.floating(mut v, "new", "New computer", WIDTH, look, send(.State(.Escape))) { mut v => draw_new(mut v, s, data, look, send) }
+        .Some(.NewComputer) => ravine.parts.floating(mut v, "new", "New Computer", WIDTH, look, send(.State(.Escape))) { mut v => draw_new(mut v, s, data, look, send) }
         .Some(.Servers) => ravine.parts.floating(mut v, "servers", ravine.copy.ONBOARDING_HOSTS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_servers(mut v, data, look, send) }
         .Some(.Extensions) => ravine.parts.floating(mut v, "extensions", ravine.copy.EXTENSIONS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_extensions(mut v, s, data, look, send) }
-        .Some(.Import) => ravine.parts.floating(mut v, "import", ravine.copy.IMPORTS_TITLE, WIDTH, look, send(.State(.Escape))) { mut v => draw_import(mut v, s, data, look, send) }
+        .Some(.Import) => ravine.parts.floating(mut v, "import", "Import files", WIDTH, look, send(.State(.Escape))) { mut v => draw_import(mut v, s, data, look, send) }
         .Some(.QuitConfirm) | .None => {}
     }
 }
@@ -407,7 +490,7 @@ priv fn modal_head<Msg>(mut v: ui.View<Msg>, text: str, move close: Option<Msg>,
 /// The styles of the rows of a list that are pressed whole, made once for all of them: the one picked stands
 /// on a lighter surface. The words of a row are drawn over it, and VoiceOver reads its name.
 @derive(Copy)
-priv struct Items { plain: ui.StyleId, picked: ui.StyleId }
+priv struct Items { plain: ui.StyleId, picked: ui.StyleId, disabled: ui.StyleId }
 
 priv fn items_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Items {
     let p = look.palette
@@ -415,15 +498,20 @@ priv fn items_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Items {
         pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
         font: ravine.parts.unseen_font()
     }
-    Items { plain: v.style(plain), picked: v.style(ui.Style { bg: .Some(p.e4), ..plain }) }
+    let disabled = ui.Style {
+        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2)
+        font: ravine.parts.unseen_font()
+    }
+    Items { plain: v.style(plain), picked: v.style(ui.Style { bg: .Some(p.e4), ..plain }), disabled: v.style(disabled) }
 }
 
-/// A row of a list: `label` names it, and a press anywhere on it sends `msg`. `words` draws what it shows.
+/// A row of a list: `label` names it, `detail` describes its state to VoiceOver, and a press anywhere on it
+/// sends `msg`. `words` draws what it shows.
 @inline
-priv fn item<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, label: str, is_picked: bool, items: Items, move msg: Msg, words: |mut ui.View<Msg>| -> ()) {
+priv fn item<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, label: str, detail: str, is_picked: bool, items: Items, move msg: Msg, words: |mut ui.View<Msg>| -> ()) {
     v.stack_at(name, ix, ui.Box { h: .Fixed(ROW) }) { mut v =>
         v.button_box("pick", label, .Fill, .Fill, if is_picked { items.picked } else { items.plain }, move msg)
-        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)
         v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             v.decorative()
             words(mut v)
@@ -435,27 +523,133 @@ priv fn keys() -> ui.Box { ui.Box { gap: 8.0, justify: .End } }
 
 priv fn key_state(is_ready: bool) -> ravine.parts.ButtonState { if is_ready { .Ready } else { .Disabled } }
 
-/// The palette: what is typed lists what matches, the arrows move down and up it, and Return opens the row
-/// they stand on.
+/// The active enabled row for Jump to: `raw` when in bounds and enabled, else the first enabled row.
+priv fn jump_cursor(items: [JumpItem], raw: u64) -> u64 {
+    if raw < items.len() && !items[raw].is_disabled { return raw }
+    for i in 0..items.len() { if !items[i].is_disabled { return i } }
+    0
+}
+
+/// Next enabled row after `cur`, or `cur` if none.
+priv fn jump_next(items: [JumpItem], cur: u64) -> u64 {
+    if cur + 1 >= items.len() { return cur }
+    for i in cur + 1..items.len() { if !items[i].is_disabled { return i } }
+    cur
+}
+
+/// Previous enabled row before `cur`, or `cur` if none.
+priv fn jump_prev(items: [JumpItem], cur: u64) -> u64 {
+    let i = std.num.min(cur, items.len())
+    while i > 0 {
+        i -= 1
+        if !items[i].is_disabled { return i }
+    }
+    cur
+}
+
+/// Snapped scroll height (ending on a whole row, never cutting row text or ending on a section heading)
+/// and how many rows fall below `JUMP_LIST_MAX`.
+priv fn jump_viewport(items: [JumpItem]) -> (f32, u64) {
+    if items.is_empty() { return (ROW, 0) }
+    let total: f32 = 0.0
+    let last_fit: f32 = 0.0
+    let visible: u64 = 0
+    let fits_all = true
+    for i in 0..items.len() {
+        if i == 0 || items[i - 1].section != items[i].section { total += JUMP_SECTION_H }
+        total += ROW
+        if fits_all && total <= JUMP_LIST_MAX {
+            last_fit = total
+            visible += 1
+        } else {
+            fits_all = false
+        }
+    }
+    if fits_all { (total, 0) } else { (if last_fit > 0.0 { last_fit } else { JUMP_LIST_MAX }, items.len() - visible) }
+}
+
+priv fn jump_badge_width<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) -> f32 {
+    std.f32.ceil(v.measure_text(text, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) + 12.0
+}
+
+/// The palette: what is typed lists what matches across Go to, Computers, Checkpoints and Actions (plus
+/// `#A #B` receipts), the arrows skip disabled rows, and Return opens the row they stand on.
 priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let last = data.jump.len().saturating_sub(1)
-    let cursor = std.num.min(data.drafts.cursor, last)
-    modal_head(mut v, "Jump to", .Some(send(.State(.Escape))), look)
-    ravine.parts.field_with(mut v, "search", ravine.parts.FieldText { caption: "Search", placeholder: "Computer, checkpoint or #12 #15", value: s.search }, look) { move text => send(.State(.Search(text))) }
-    v.key(.Down, ui.Mods {}, send(.Cursor(std.num.min(cursor + 1, last))))
-    v.key(.Up, ui.Mods {}, send(.Cursor(cursor.saturating_sub(1))))
+    let cursor = jump_cursor(data.jump, data.drafts.cursor)
+    let search_style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+        border: .Some(p.line_on_e0)
+        color: .Some(if s.search.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+    })
+    v.row("search", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.field("field", "Computer, checkpoint or #12 #15", s.search, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: search_style }) { move text =>
+            send(.State(.Search(move text)))
+        }
+        ravine.parts.optical_key(mut v, "esc", "esc", "Close Jump to", send(.State(.Escape)), look)
+    }
+    ravine.parts.rule(mut v, "sep", p.line_on_e2)
+    v.key(.Down, ui.Mods {}, send(.Cursor(jump_next(data.jump, cursor))))
+    v.key(.Up, ui.Mods {}, send(.Cursor(jump_prev(data.jump, cursor))))
     v.key(.Enter, ui.Mods {}, send(.Go(cursor)))
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    if data.jump.is_empty() { v.text("none", "Nothing matches", quiet) }
-    v.scroll("items", ui.Box { max_h: LIST }) { mut v =>
-        let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+    if data.jump.is_empty() { v.text("none", "Nothing matches.", quiet) }
+    let (list_h, hidden) = jump_viewport(data.jump)
+    v.scroll("items", ui.Box { max_h: list_h }) { mut v =>
+        let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+        let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
+        let name_ink = v.style(ui.Style { color: .Some(p.ink), font: name_font })
+        let muted_ink = v.style(ui.Style { color: .Some(p.ink2), font: name_font })
+        let detail_ink = v.style(ui.Style { color: .Some(p.ink2), font: mono_font })
+        let key_ink = v.style(ui.Style { color: .Some(p.ink2), font: key_font })
+        let damaged_w = jump_badge_width(mut v, "damaged", look)
         let items = items_of(mut v, look)
+        let row_inner = JUMP_INNER - 20.0
         for i in 0..data.jump.len() {
-            item(mut v, "item", i, data.jump[i].title, i == cursor, items, send(.Go(i))) { mut v =>
-                v.text("title", data.jump[i].title, name)
-                v.text_box("detail", data.jump[i].detail, .Fill, .Hug, quiet)
+            let it = data.jump[i]
+            if i == 0 || data.jump[i - 1].section != it.section {
+                v.row_at("sec", i, ui.Box { h: .Fixed(JUMP_SECTION_H), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    ravine.parts.small_caps_label(mut v, "title", it.section.title(), look)
+                }
             }
+            let is_picked = !it.is_disabled && i == cursor
+            let spoken: view str = if !it.spoken.is_empty() { it.spoken } else { it.detail }
+            let btn_style = if it.is_disabled { items.disabled } else if is_picked { items.picked } else { items.plain }
+            let flags: u8 = if it.is_disabled { ui.DISABLED } else if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+            let left_w: f32 = if it.computer is .Some(_) { 28.0 } else { 0.0 }
+            let has_damaged = it.computer is .Some(comp) && comp.is_damaged
+            let dmg_w: f32 = if has_damaged { damaged_w + 10.0 } else { 0.0 }
+            let key_w: f32 = if !it.shortcut.is_empty() { std.f32.ceil(v.measure_text(it.shortcut, key_font)) + 12.0 } else { 0.0 }
+            let raw_detail: f32 = if !it.detail.is_empty() { std.f32.ceil(v.measure_text(it.detail, mono_font)) + 2.0 } else { 0.0 }
+            let detail_w = std.num.min<f32>(raw_detail, 220.0)
+            let detail_slot: f32 = if detail_w > 0.0 { detail_w + 10.0 } else { 0.0 }
+            let title_room = ui.nonneg_f32(row_inner - left_w - dmg_w - detail_slot - key_w - 8.0)
+            let title_w = std.num.min<f32>(std.f32.ceil(v.measure_text(it.title, name_font)) + 2.0, title_room)
+            v.stack_at("item", i, ui.Box { h: .Fixed(ROW) }) { mut v =>
+                v.button_box("pick", it.title, .Fill, .Fill, btn_style, send(.Go(i)))
+                v.describe(flags, spoken)
+                v.row("words", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    if it.computer is .Some(comp) {
+                        ravine.parts.aperture_glyph_18(mut v, "aperture", comp.aperture, look)
+                    }
+                    ravine.parts.cut_text(mut v, "title", it.title, title_w, if it.is_disabled { muted_ink } else { name_ink })
+                    v.spacer("room", .Fill, .Fixed(0.0))
+                    if has_damaged { ravine.parts.optical_badge(mut v, "damaged", "damaged", .Damaged, look) }
+                    if !it.detail.is_empty() { ravine.parts.cut_text(mut v, "detail", it.detail, detail_w, detail_ink) }
+                    if !it.shortcut.is_empty() { v.text("shortcut", it.shortcut, key_ink) }
+                }
+            }
+        }
+    }
+    if hidden > 0 {
+        ravine.parts.rule(mut v, "more_sep", p.line_on_e2)
+        let micro = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.text_face)
+        v.row("overflow", ui.Box { gap: 4.0, justify: .Center, align: .Center }) { mut v =>
+            v.text("count", "$hidden", micro)
+            v.text("label", "more — scroll or type to filter", micro)
         }
     }
 }
@@ -498,10 +692,11 @@ priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pan
             for c in host.computers {
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
                 let is_picked = if data.drafts.switcher_cursor is .Some(cur) { ix == std.num.min(cur, total.saturating_sub(1)) } else { s.place == place }
-                item(mut v, "computer", (host.index.to_u64() << 32) | c.id, c.name, is_picked, items, send(.State(.Open(place)))) { mut v =>
+                let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
+                item(mut v, "computer", (host.index.to_u64() << 32) | c.id, c.name, status, is_picked, items, send(.State(.Open(place)))) { mut v =>
                     ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
                     v.text("name", c.name, name)
-                    v.text_box("state", ravine.parts.state_word(c), .Fill, .Hug, quiet)
+                    v.text_box("state", status, .Fill, .Hug, quiet)
                 }
                 ix += 1
             }
@@ -597,7 +792,7 @@ priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsDa
                     let choose = if has_copy { ravine.copy.IMPORTS_CHANGE } else { ravine.copy.IMPORTS_CHOOSE }
                     ravine.parts.optical_button(mut v, "choose", choose, .Raised, key_state(!data.recipe_busy), send(.Local(.ChooseCopyIn)), look)
                     if has_copy {
-                        ravine.parts.optical_button(mut v, "clear", ravine.copy.IMPORTS_REMOVE, .Raised, key_state(!data.recipe_busy), send(.Local(.ClearCopyIn)), look)
+                        ravine.parts.optical_button_described(mut v, "clear", ravine.copy.IMPORTS_REMOVE, .Raised, key_state(!data.recipe_busy), 0u8, data.drafts.copy_source, send(.Local(.ClearCopyIn)), look)
                     }
                 }
                 if has_copy {
@@ -610,11 +805,17 @@ priv fn draw_new<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsDa
             }
         }
         if data.image is .Some(progress) {
-            v.text("image", "Getting the Linux image ready", quiet)
+            let share = if progress.total == 0 { 0.0f32 } else { ui.clamp01(progress.sent.to_f32() / progress.total.to_f32()) }
+            let pct: u64 = std.f32.round(share * 100.0).to_u64()
+            let pct_text = "$pct%"
+            v.row("image_head", ui.Box { align: .Center }) { mut v =>
+                v.text("image", "Getting the Linux image ready", quiet)
+                v.spacer("room", .Fill, .Fixed(0.0))
+                v.text("pct", pct_text, quiet)
+            }
             v.stack("bar", ui.Box { h: .Fixed(8.0) }) { mut v =>
-                v.decorative()
+                v.describe(0u8, pct_text)
                 ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INNER, 8.0), 4.0, look)
-                let share = if progress.total == 0 { 0.0 } else { ui.clamp01(progress.sent.to_f32() / progress.total.to_f32()) }
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, INNER * share, 8.0), fill: p.ink2, radius: 4.0 })
             }
         }
@@ -642,7 +843,7 @@ priv fn link_row<Msg>(mut v: ui.View<Msg>, key: str, name: str, link: Link, look
             .Blocked => ("A file of yours is in the way", "")
         }
         v.text_box("says", says, .Fill, .Hug, ravine.parts.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
-        if !does.is_empty() { ravine.parts.optical_button(mut v, "key", does, .Raised, .Ready, move msg, look) }
+        if !does.is_empty() { ravine.parts.optical_button_described(mut v, "key", does, .Raised, .Ready, 0u8, name, move msg, look) }
     }
 }
 
@@ -667,7 +868,7 @@ priv fn draw_servers<Msg>(mut v: ui.View<Msg>, data: PanelsData, look: ravine.pa
             for host in data.fleet.hosts {
                 let .Some(server) = host.name else { continue }
                 listed += 1
-                item(mut v, "server", host.index.to_u64(), server, false, items, send(.Show(.Detail(host.index)))) { mut v =>
+                item(mut v, "server", host.index.to_u64(), server, if host.phase == .Live { "Live" } else { "offline" }, false, items, send(.Show(.Detail(host.index)))) { mut v =>
                     v.text_box("name", server, .Fill, .Hug, name)
                     if host.phase != .Live { ravine.parts.optical_badge(mut v, "phase", "offline", .Quiet, look) }
                 }
@@ -766,7 +967,7 @@ priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pa
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "back", ravine.copy.EXTENSIONS_OPEN_ALL, .Raised, .Ready, send(.Inspect(.None)), look)
         if found.is_imported {
-            ravine.parts.optical_button(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, if is_busy { .Raised } else { .Danger }, key_state(!is_busy), send(.Ask { pin, ask: .Remove(idx) }), look)
+            ravine.parts.optical_button_described(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, if is_busy { .Raised } else { .Danger }, key_state(!is_busy), 0u8, found.name, send(.Ask { pin, ask: .Remove(idx) }), look)
         }
         let (does, ask): (str, Ask) = match found.on {
             .None => (ravine.copy.EXTENSIONS_INSTALL, .Install(idx))
@@ -775,7 +976,7 @@ priv fn draw_extension<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Pa
         }
         let is_ready = data.computer is .Some(_) && data.detail is .Some(_)
         let state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(is_ready) }
-        ravine.parts.optical_button(mut v, "change", does, if is_busy { .Raised } else { .Primary }, state, send(.Ask { pin, ask }), look)
+        ravine.parts.optical_button_described(mut v, "change", does, if is_busy { .Raised } else { .Primary }, state, 0u8, found.name, send(.Ask { pin, ask }), look)
     }
 }
 
@@ -800,13 +1001,13 @@ priv fn draw_extensions<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: P
         let items = items_of(mut v, look)
         for i in 0..data.catalog.len() {
             let e = data.catalog[i]
-            item(mut v, "extension", i, e.name, false, items, send(.Inspect(.Some(i)))) { mut v =>
+            let state = match e.on {
+                .None => ravine.copy.EXTENSIONS_NOT_INSTALLED
+                .Some(true) => ravine.copy.EXTENSIONS_INSTALLED
+                .Some(false) => ravine.copy.EXTENSIONS_DISABLED
+            }
+            item(mut v, "extension", i, e.name, state, false, items, send(.Inspect(.Some(i)))) { mut v =>
                 v.text("name", e.name, name)
-                let state = match e.on {
-                    .None => ravine.copy.EXTENSIONS_NOT_INSTALLED
-                    .Some(true) => ravine.copy.EXTENSIONS_INSTALLED
-                    .Some(false) => ravine.copy.EXTENSIONS_DISABLED
-                }
                 v.text_box("state", state, .Fill, .Hug, quiet)
                 if e.is_imported { ravine.parts.optical_badge(mut v, "from", ravine.copy.EXTENSIONS_IMPORTED_ORIGIN, .Quiet, look) }
             }

@@ -1399,3 +1399,74 @@ test "grain bench snap and step never cross abandoned restore branches" {
     play(mut ow, mut ov_page, [.Move { x, y: y0 }, .Down { x, y: y0 }, .Move { x, y: y1 }, .Up { x, y: y1 }])
     assert ov_page.picked is .None && ov_page.opened_receipt is .None && ov_page.sweep is .None
 }
+
+priv fn draw_a11y_parts(cut_w: f32, mut v: ui.View<Msg>) {
+    let look = ravine.parts.Look.of(.Dark)
+    let body = ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
+    v.col("box", ui.Box { gap: 8.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+        ravine.parts.cut_text(mut v, "clipped", "https://api.example.com/v1/projects/alpha/deployments", cut_w, body)
+        ravine.parts.field(mut v, "name_field", "Computer name", "api", look) { move _ => .Save }
+        ravine.parts.optical_choice(mut v, "mode_on", "Limited", true, .Ready, .Save, look)
+        ravine.parts.optical_choice(mut v, "mode_off", "Open", false, .Ready, .Save, look)
+        ravine.parts.optical_segments_keys(mut v, "lenses", ["Record", "Diff", "Network", "Traffic"], ["1", "2", "3", "4"], 0, .None, look) { _ => .Save }
+        ravine.parts.optical_button_described(mut v, "revoke_btn", "Revoke", .Raised, .Ready, 0u8, "api.github.com", .Save, look)
+        ravine.parts.optical_button_described(mut v, "busy_btn", "Revoke", .Raised, .InFlight, 0u8, "api.github.com", .Save, look)
+        ravine.parts.optical_key_flags(mut v, "secrets_key", "Secrets ⌘5", "Secrets", ui.CHECKED, "", .Save, look)
+        ravine.parts.flat_button_described(mut v, "undo_btn", "Undo", .Off, "Allowed api.github.com", .Save, look)
+        let empty: [ravine.parts.Particle; 0] = []
+        ravine.parts.aperture_chamber_96(mut v, "empty_chamber", "atlas, Stopped", ravine.parts.Aperture { boundary: .Closed, lifecycle: .Stopped }, empty, 0, .None, look) { did => .Chamber { did } }
+    }
+}
+
+test "VoiceOver hygiene: cut_text exposes full untruncated label, field caption is decorative, choices/lenses/toggles set CHECKED, targets describe buttons, and empty chamber is accessible" {
+    let w = ui.Scene.open<Msg>(256, 600.0, 520.0)
+    let _ = w.step_with(120.0f32, mut ui.FakeShell {}, ui.OutlineText {}, draw_a11y_parts)
+    let box = ui.key("box")
+
+    // 1. cut_text: full untruncated string exposed as Role.Label; visual "cut" and "more" are decorative (absent from a11y tree).
+    let full_id = box.child("clipped").child("full")
+    let .Some(full_node) = w.a11y.node(full_id) else { assert false; return }
+    assert full_node.role is .Label && spoken(w, full_id).0 == "https://api.example.com/v1/projects/alpha/deployments"
+    assert w.a11y.node(box.child("clipped").child("shown")) is .None
+    assert w.a11y.node(box.child("clipped").child("shown").child("cut")) is .None
+    assert w.a11y.node(box.child("clipped").child("shown").child("more")) is .None
+
+    // 2. field(): caption is decorative so VoiceOver never double-speaks field labels.
+    assert w.a11y.node(box.child("name_field").child("caption")) is .None
+    assert w.a11y.node(box.child("name_field").child("field")) is .Some(nf) && nf.role is .TextField
+
+    // 3. optical_choice sets CHECKED | SELECTED when picked, and clears CHECKED when unpicked.
+    let .Some(on_node) = w.a11y.node(box.child("mode_on")) else { assert false; return }
+    let .Some(off_node) = w.a11y.node(box.child("mode_off").child("action")) else { assert false; return }
+    assert (on_node.flags & ui.CHECKED) != 0 && (on_node.flags & ui.SELECTED) != 0
+    assert (off_node.flags & ui.CHECKED) == 0 && (off_node.flags & ui.SELECTABLE) != 0
+
+    // 4. optical_segments_keys sets CHECKED on active tab and hides shortcut keycap decoratively ("Record", not "Record 1").
+    let rec_slot = box.child("lenses").child("names").index(0)
+    let diff_slot = box.child("lenses").child("names").index(1)
+    let .Some(rec_btn) = w.a11y.node(rec_slot.child("segment")) else { assert false; return }
+    let .Some(diff_btn) = w.a11y.node(diff_slot.child("segment")) else { assert false; return }
+    assert rec_btn.role is .Button && (rec_btn.flags & ui.CHECKED) != 0 && (rec_btn.flags & ui.SELECTED) != 0
+    assert (diff_btn.flags & ui.CHECKED) == 0
+    assert spoken(w, rec_slot.child("segment")).0 == "Record"
+    assert w.a11y.node(rec_slot.child("shown")) is .None && w.a11y.node(rec_slot.child("shown").child("shortcut")) is .None
+
+    // 5. optical_button_described, optical_key_flags, flat_button_described attach target/flags to inner Role.Button.
+    let revoke_action = box.child("revoke_btn").child("action")
+    let .Some(rev_node) = w.a11y.node(revoke_action) else { assert false; return }
+    assert rev_node.role is .Button && spoken(w, revoke_action) == ("Revoke", "api.github.com")
+    assert spoken(w, box.child("busy_btn").child("action")) == ("Revoke", "In progress")
+    let sec_action = box.child("secrets_key").child("action")
+    let .Some(sec_node) = w.a11y.node(sec_action) else { assert false; return }
+    assert sec_node.role is .Button && (sec_node.flags & ui.CHECKED) != 0 && spoken(w, sec_action).0 == "Secrets"
+    let undo_action = box.child("undo_btn").child("action")
+    let .Some(undo_node) = w.a11y.node(undo_action) else { assert false; return }
+    assert undo_node.role is .Button && spoken(w, undo_action) == ("Undo", "Allowed api.github.com")
+
+    // 6. Empty aperture_chamber_96 emits an accessible disabled action_area with label and "No recent activity".
+    let empty_action = box.child("empty_chamber").child("action")
+    let .Some(ch_node) = w.a11y.node(empty_action) else { assert false; return }
+    assert ch_node.role is .Button && (ch_node.flags & ui.DISABLED) != 0
+    assert spoken(w, empty_action) == ("atlas, Stopped", "No recent activity")
+    assert findings(w) == ""
+}

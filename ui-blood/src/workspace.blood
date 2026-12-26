@@ -499,6 +499,10 @@ priv enum Act { Start, Checkpoint, Pause, Resume, Boundary, Copy, Export, Fork, 
 priv const ACTS: [Act; 10] = [.Start, .Checkpoint, .Pause, .Resume, .Boundary, .Copy, .Export, .Fork, .Restore, .More]
 priv const ACT_KEYS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 priv const LENS_TIPS: [str; 4] = ["Record (1)", "Diff (2)", "Network (3)", "Traffic (4)"]
+priv const LENS_SHORTCUTS: [str; 4] = [
+    ravine.copy.SHORTCUTS_RECORD_LENS, ravine.copy.SHORTCUTS_DIFF_LENS
+    ravine.copy.SHORTCUTS_NETWORK_LENS, ravine.copy.SHORTCUTS_TRAFFIC_LENS
+]
 
 priv fn Act.tip(act: Act) -> str {
     match act {
@@ -613,7 +617,8 @@ pub fn draw_spine<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
                     continue
                 }
                 let tone: ravine.parts.ButtonTone = if act == .Start { .Primary } else { .Raised }
-                ravine.parts.optical_button(mut v, ACT_KEYS[i], act.title(data, to), tone, act.state(data), send(act.event(s, data, to)), look)
+                let flags: u8 = if act == .Boundary && s.dock == .Some(.Boundary) { ui.CHECKED } else { 0u8 }
+                ravine.parts.optical_button_described(mut v, ACT_KEYS[i], act.title(data, to), tone, act.state(data), flags, "", send(act.event(s, data, to)), look)
             }
         }
         if s.span is .Receipt { .. } && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None {
@@ -922,7 +927,7 @@ priv fn draw_lensbar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
     v.row("lensbar", ui.Box { h: .Fixed(LENSBAR), align: .Center, gap: BAR_GAP, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, LENSBAR - 1.0, room, 1.0), look)
         let alert: Option<u64> = if data.bench.damage is .Some(_) { .Some(0) } else { .None }
-        ravine.parts.optical_segments(mut v, "lenses", LENSES, lens_index(s.lens), alert, look) { i => send(.App(.Lens(LENS_KINDS[i]))) }
+        ravine.parts.optical_segments_keys(mut v, "lenses", LENSES, LENS_SHORTCUTS, lens_index(s.lens), alert, look) { i => send(.App(.Lens(LENS_KINDS[i]))) }
         v.space()
         // Only the record as it goes on has lines come over those in view.
         let above = std.num.min(data.screen.arrived, s.rows[0].top)

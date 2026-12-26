@@ -279,13 +279,19 @@ priv fn film(from: ui.Color, to: ui.Color) -> ui.Color {
 /// A button as wide as its label. A main or a dangerous action is a solid fill under its label, and any
 /// other button a raised key.
 pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, move msg: Msg, look: Look) {
-    button(mut v, key, label, tone, state, 0u8, move msg, look)
+    button(mut v, key, label, tone, state, 0u8, "", move msg, look)
+}
+
+/// Like `optical_button`, attaching VoiceOver `flags` (such as `ui.CHECKED`) and/or a target `value` directly
+/// onto the button node so VoiceOver's Buttons rotor disambiguates repeated row actions.
+pub fn optical_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, flags, value, move msg, look)
 }
 
 /// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
 /// unselected options sit recessed, and VoiceOver reads which is picked.
 pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, move msg: Msg, look: Look) {
-    let flags = if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    let flags = if is_picked { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, label, font)
@@ -378,6 +384,11 @@ pub fn unseen_font() -> ui.Font { ui.Font.aligned(0.0, ui.FACE_REGULAR, .Center)
 
 /// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`.
 pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
+    optical_key_flags(mut v, key, shown, label, 0u8, "", move msg, look)
+}
+
+/// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`) and optional `value`.
+pub fn optical_key_flags<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, shown, font)
@@ -388,6 +399,7 @@ pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, m
             pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), pad: ui.Insets.zero()
             radius, font: unseen_font()
         }), move msg)
+        if flags != 0 || !value.is_empty() { v.describe(flags, value) }
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.text_box("words", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
@@ -395,8 +407,8 @@ pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, m
     }
 }
 
-/// `flags` say more of the button to VoiceOver, such as that it is the one picked.
-priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, move msg: Msg, look: Look) {
+/// `flags` and `value` say more of the button to VoiceOver, such as that it is checked or which target it acts on.
+priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, label, font)
@@ -414,7 +426,7 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             color: .Some(ink)
             radius, font
         }), move msg)
-        if flags != 0 { v.describe(flags, "") }
+        if flags != 0 || !value.is_empty() { v.describe(flags, value) }
         return
     }
     let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
@@ -431,8 +443,8 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             radius, font
         }), move msg)
         match state {
-            .Ready => if flags != 0 { v.describe(flags, "") }
-            .Disabled => v.describe(ui.DISABLED | flags, "")
+            .Ready => if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+            .Disabled => v.describe(ui.DISABLED | flags, value)
             .InFlight => {
                 v.describe(ui.DISABLED | flags, "In progress")
                 ghost_knob(mut v, "sent", at, radius, look)
@@ -764,7 +776,8 @@ pub fn aperture_chamber_96<Msg>(mut v: ui.View<Msg>, key: str, label: str, a: Ap
         }
         if a.is_receipt { paint_corners(mut v, size, look.palette.clay) }
         if shown.len() == 0 {
-            v.describe(0u8, label)
+            action_area(mut v, label, "No recent activity", send(.Leave))
+            v.describe(ui.DISABLED, "")
         } else {
             let newest = shown[shown.len() - 1].seq
             let (word, enter) = match read {
@@ -1748,10 +1761,14 @@ pub fn cut_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, width: f32, style
         v.spacer(key, .Fixed(room), .Fixed(height))
         return
     }
-    v.row(key, ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
-        let shown: view str = text[0..end]
-        v.text("cut", shown, style)
-        v.text("more", ELLIPSIS, style)
+    v.stack(key, ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
+        v.text_box("full", text, .Fill, .Fill, v.style(ui.Style { font: unseen_font() }))
+        v.row("shown", ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
+            v.decorative()
+            let shown: view str = text[0..end]
+            v.text("cut", shown, style)
+            v.text("more", ELLIPSIS, style)
+        }
     }
 }
 
@@ -1810,10 +1827,23 @@ priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) 
 /// One of a few views to show, as keys in one recess. The one numbered `on` stands out of it, and the one
 /// numbered `alert` carries a carmine dot.
 pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    let none: [str; 0] = []
+    optical_segments_inner(mut v, key, names, none, on, alert, look, send)
+}
+
+/// Like `optical_segments`, showing each segment's shortcut keycap decoratively so VoiceOver speaks only the
+/// segment's name (for example "Record" rather than "Record 1").
+pub fn optical_segments_keys<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    optical_segments_inner(mut v, key, names, keys, on, alert, look, send)
+}
+
+priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
     let radius = ravine.theme.RADIUS_CONTROL
+    let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
     let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
     for i in 0..names.len() {
-        let width = segment_width(mut v, names[i], alert == .Some(i), look)
+        let shortcut: view str = if i < keys.len() { keys[i] } else { "" }
+        let width = segment_width(mut v, names[i], shortcut, alert == .Some(i), key_font, look)
         if i == on { start = track; picked = width }
         track += width
     }
@@ -1826,26 +1856,44 @@ pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u6
     let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
     let (off, held) = (v.style(style), v.style(on_ink))
     let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
+    let unseen_btn = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius, pad: ui.Insets.zero(), font: unseen_font() })
+    let txt_on = ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let txt_off = ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let cap_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: key_font })
     v.stack(key, ui.Box { w: .Fixed(track), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
         plate_recess(mut v, ui.Rect.new(0.0, 0.0, track, CONTROL_HEIGHT), radius, look)
         plate_raised(mut v, ui.Rect.new(start + 2.0, 2.0, picked - 4.0, CONTROL_HEIGHT - 4.0), radius - 2.0, look)
         v.row("names", ui.Box { h: .Fill }) { mut v =>
             for i in 0..names.len() {
                 let is_alert = alert == .Some(i)
-                let width = segment_width(mut v, names[i], is_alert, look)
+                let shortcut: view str = if i < keys.len() { keys[i] } else { "" }
+                let width = segment_width(mut v, names[i], shortcut, is_alert, key_font, look)
+                let flags = if i == on { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
                 v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
                     if is_alert { disc(mut v, width - 13.0, CONTROL_HEIGHT / 2.0, 3.0, look.palette.bad) }
-                    let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
-                    v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
-                    v.describe(if i == on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if is_alert { "damaged" } else { "" })
+                    if shortcut.is_empty() {
+                        let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
+                        v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
+                        v.describe(flags, if is_alert { "damaged" } else { "" })
+                    } else {
+                        v.button_box("segment", names[i], .Fill, .Fill, unseen_btn, send(i))
+                        v.describe(flags, if is_alert { "damaged" } else { "" })
+                        let shown_pad = if is_alert { ui.Insets { right: SEGMENT_DOT } } else { ui.Insets.zero() }
+                        v.row("shown", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: shown_pad }) { mut v =>
+                            v.decorative()
+                            v.text("name", names[i], if i == on { txt_on } else { txt_off })
+                            v.text("shortcut", shortcut, cap_ink)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, is_alert: bool, look: Look) -> f32 {
-    button_width(mut v, name, look) + (if is_alert { SEGMENT_DOT } else { 0.0 })
+priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, shortcut: str, is_alert: bool, key_font: ui.Font, look: Look) -> f32 {
+    let key_w: f32 = if shortcut.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(shortcut, key_font)) + 6.0 }
+    button_width(mut v, name, look) + key_w + (if is_alert { SEGMENT_DOT } else { 0.0 })
 }
 
 /// How much wider a segment is for its dot.
@@ -1853,15 +1901,21 @@ priv const SEGMENT_DOT: f32 = 14.0
 
 /// A button that is words alone until the pointer is on it, or a raised key while it is held.
 pub fn flat_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, move msg: Msg, look: Look) {
+    flat_button_described(mut v, key, label, held, "", move msg, look)
+}
+
+/// Like `flat_button`, attaching an optional target description for VoiceOver's Buttons rotor.
+pub fn flat_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, target: str, move msg: Msg, look: Look) {
     let width = button_width(mut v, label, look)
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
         if held != .Off { plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look) }
         v.button_box("action", label, .Fill, .Fill, v.style(flat_style(held, look)), move msg)
-        match held {
-            .Off => {}
-            .On => v.describe(ui.SELECTABLE | ui.SELECTED, "")
-            .Open => v.describe(ui.EXPANDED, "")
+        let flags: u8 = match held {
+            .Off => 0u8
+            .On => ui.SELECTABLE | ui.SELECTED | ui.CHECKED
+            .Open => ui.EXPANDED | ui.CHECKED
         }
+        if flags != 0 || !target.is_empty() { v.describe(flags, target) }
     }
 }
 
@@ -1918,6 +1972,7 @@ pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look:
     let p = look.palette
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+        v.decorative()
         let recess = v.style(ui.Style {
             pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
             border: .Some(p.line_on_e0)
@@ -1925,26 +1980,6 @@ pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look:
             font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         })
         v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
-    }
-}
-
-/// Distinct caption, placeholder and current value for `field_with`.
-@derive(Copy)
-pub struct FieldText { pub caption: view str, pub placeholder: view str, pub value: view str }
-
-/// Same as `field`, with distinct `placeholder` text shown in muted ink while `value` is empty.
-@inline
-pub fn field_with<Msg>(mut v: ui.View<Msg>, key: str, text: FieldText, look: Look, send: |move str| -> Msg) {
-    let p = look.palette
-    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
-        v.text_box("caption", text.caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
-        let recess = v.style(ui.Style {
-            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
-            border: .Some(p.line_on_e0)
-            color: .Some(if text.value.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
-            font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
-        })
-        v.field("field", text.placeholder, text.value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move next => send(move next) }
     }
 }
 

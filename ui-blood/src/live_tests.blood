@@ -1129,3 +1129,72 @@ test "due_ns coalesces aging deadlines to >=2s instead of 1ms spin and returns u
         assert w.app.due_ns() <= past.saturating_add(ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000)
     }
 }
+
+test "live Jump to loads checkpoints across computers, opens #A #B receipts, takes checkpoints, and live toasts announce politely to VoiceOver" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. Open workspace (0, 7) and open Jump to: all 4 sections populate including checkpoints across computers.
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        assert w.app.jump.any({ it => it.section == .GoTo && it.title == "Boundary" })
+        assert w.app.jump.any({ it => it.section == .Computers && it.title == "api-refactor" })
+        assert w.app.jump.any({ it => it.section == .Checkpoints && it.title.starts_with("#3") })
+        assert w.app.jump.any({ it => it.section == .Actions && it.title == "Take checkpoint" && !it.is_disabled })
+
+        // 2. Typing "#2 #3" builds a valid Receipt item on api-refactor; activating it opens Receipt { from: 2, to: 3 }.
+        send(mut r, mut w, .State(.Search("#2 #3")))
+        assert !w.app.jump.is_empty() && w.app.jump[0].section == .Receipt && !w.app.jump[0].is_disabled
+        send(mut r, mut w, .Panels(.Go(0)))
+        assert w.app.s.overlay is .None && w.app.s.span == .Receipt { from: 2, to: 3 }
+
+        // 3. While in a Receipt, Jump to offers "Back to Live" in GO TO and returns to Live when picked.
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        let live_ix = w.app.jump.find_index { it => it.go == .Live }
+        assert live_ix is .Some(_)
+        if live_ix is .Some(idx) { send(mut r, mut w, .Panels(.Go(idx))) }
+        assert w.app.s.overlay is .None && w.app.s.span == .Live
+
+        // 4. Typing "#3 #4" (off-path across fork) produces a disabled Receipt item that does nothing when activated.
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        send(mut r, mut w, .State(.Search("#3 #4")))
+        assert !w.app.jump.is_empty() && w.app.jump[0].section == .Receipt && w.app.jump[0].is_disabled
+        send(mut r, mut w, .Panels(.Go(0)))
+        assert w.app.s.overlay == .Some(.JumpTo) && w.app.s.span == .Live
+
+        // 5. Picking "Take checkpoint" dispatches CreateCheckpoint and closes Jump to.
+        send(mut r, mut w, .State(.Search("take checkpoint")))
+        let cp_ix = w.app.jump.find_index { it => it.title == "Take checkpoint" }
+        assert cp_ix is .Some(_)
+        if cp_ix is .Some(idx) { send(mut r, mut w, .Panels(.Go(idx))) }
+        assert w.app.s.overlay is .None
+        assert ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"create\"") })
+
+        // 6. Live VoiceOver announcements fire politely on copy, refusal errors, and failed server checks.
+        ravine.presenter.MacShellApi.FakeControl.clear_announcements()
+        send(mut r, mut w, .State(.Copy("ssh api-refactor")))
+        let copied = ravine.presenter.MacShellApi.FakeControl.announcements()
+        assert copied.len() == 1 && copied[0] == ravine.presenter.Announced { text: ravine.copy.ONBOARDING_COPIED, polite: true }
+
+        // Refusal (e.g. exporting receipt file on remote host 1 -> NOT_ALLOWED code 12) announces politely.
+        ravine.presenter.MacShellApi.FakeControl.clear_announcements()
+        send(mut r, mut w, .State(.Act(ravine.presenter.Action {
+            host: 1, history: w.app.s.histories.lookup(1)
+            do: .ExportReceipt(ravine.presenter.ReceiptExport {
+                target: ravine.presenter.ReceiptTarget.of(3, 0, 11)
+                format: .Markdown, include_record: true, include_diffs: true, dest_path: .Some("/tmp/r.md")
+            })
+        })))
+        let refused = ravine.presenter.MacShellApi.FakeControl.announcements()
+        assert refused.len() == 1 && refused[0].polite && refused[0].text == "This action is not allowed from here."
+
+        // SecretLines error toast announces politely.
+        ravine.presenter.MacShellApi.FakeControl.clear_announcements()
+        ravine.presenter.MacShellApi.FakeControl.tell(.SecretLines)
+        send(mut r, mut w, .Woken)
+        let lines_err = ravine.presenter.MacShellApi.FakeControl.announcements()
+        assert lines_err.len() == 1 && lines_err[0] == ravine.presenter.Announced { text: ravine.copy.HOSTS_SECRET_LINES, polite: true }
+    }
+}

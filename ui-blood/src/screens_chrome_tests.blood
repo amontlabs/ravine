@@ -1158,7 +1158,7 @@ test "Jump to stands in the middle, the arrows move down its rows, and Return op
     let page = floating(fake(), .JumpTo)
     let b = open(page)
     let at = rect(b, card("jump"))
-    assert at.w == 480.0 && at.x == (WIDTH - 480.0) / 2.0 && at.y > 0.0
+    assert at.w == 560.0 && at.x == (WIDTH - 560.0) / 2.0 && at.y > 0.0
     b.play(mut page, typing(card("jump").child("search"), "api"))
     assert page.s.search == "api" && page.panel.cursor == 0
     b.play(mut page, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Up }])
@@ -1446,8 +1446,10 @@ test "a request too long to read in its row is not allowed there: Read all opens
     let keys = line_row(9).child("keys")
     assert is_drawn(b, keys.child("deny")) && is_drawn(b, keys.child("never")) && is_drawn(b, keys.child("read"))
     assert !is_drawn(b, keys.child("allow")) && !is_drawn(b, keys.child("add"))
-    // What is drawn is cut, and says so.
-    assert spoken(b, line_row(9).child("detail").child("more")) == "…"
+    // What is drawn is cut visually, while VoiceOver gets the full untruncated path without fragments or "…".
+    assert spoken(b, line_row(9).child("detail").child("shown").child("more")) == "…"
+    assert spoken(b, line_row(9).child("detail").child("full")) == "/v1/repos/".repeat(12)
+    assert b.w.a11y.node(line_row(9).child("detail").child("shown").child("more")) is .None
     let whole = strips().child("ask").index((7 << 32) | 9).child("whole")
     assert !is_drawn(b, whole)
     // A yes that the row never offered asks nothing, however it is sent.
@@ -2578,4 +2580,191 @@ test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable 
     assert is_drawn(sdb, dock("secrets").child("form").child("value").child("caption_row").child("never"))
     sdb.play(mut sd, click(rect(sdb, dock("secrets").child("head").child("close"))))
     assert sd.s.dock is .None
+}
+
+/// The accessibility value mark of `node`, empty when none.
+priv fn mark_value(b: Bench, node: ui.Id) -> str {
+    let d = b.w.slab.v.decl
+    let .Some(ix) = d.find(node) else { return "" }
+    let value = ""
+    for m in d.marks {
+        if m.node == ix && m.value_len > 0 {
+            value = std.text.from_utf8_lossy(d.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()])
+        }
+    }
+    value
+}
+
+test "Jump to parity: 4 sections, #12 and #12 #15 receipt span parsing, disabled-row keyboard skip, overflow footer, 4-appearance lint and zero warm allocs" {
+    // 1. Receipt span parser handles spaces, arrows, dots, dashes, ordering, and rejects invalid inputs.
+    assert ravine.app.parse_receipt_span("#12 #15") == .Some((12, 15))
+    assert ravine.app.parse_receipt_span("#15 #12") == .Some((12, 15))
+    assert ravine.app.parse_receipt_span("#2 -> #3") == .Some((2, 3))
+    assert ravine.app.parse_receipt_span("#2→#3") == .Some((2, 3))
+    assert ravine.app.parse_receipt_span("#2..#3") == .Some((2, 3))
+    assert ravine.app.parse_receipt_span("#2-#3") == .Some((2, 3))
+    assert ravine.app.parse_receipt_span("#3 #3") is .None
+    assert ravine.app.parse_receipt_span("#0 #3") is .None
+    assert ravine.app.parse_receipt_span("#3") is .None
+    assert ravine.app.parse_single_checkpoint("#12") == .Some(12)
+    assert ravine.app.parse_single_checkpoint("#12 #15") is .None
+
+    // 2. Full 4-section palette at rest in workspace: GO TO, COMPUTERS, CHECKPOINTS (newest 3), ACTIONS.
+    let page = in_computer()
+    let cps: Vec<ravine.app.JumpCheckpoint> = [
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 1, created_at_ns: 1_000_000_000, trigger: .Asked, label: .Some("start") } },
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 2, created_at_ns: 3_000_000_000, trigger: .Asked, label: .Some("auth"), parent: .Some(1) } },
+        ravine.app.JumpCheckpoint { host: 0, computer: 7, computer_name: "api-refactor", row: ravine.presenter.CheckpointRow { id: 3, created_at_ns: 7_000_000_000, trigger: .Asked, label: .Some("routes"), parent: .Some(2) } },
+        ravine.app.JumpCheckpoint { host: 0, computer: 8, computer_name: "api-refactor-try", row: ravine.presenter.CheckpointRow { id: 4, created_at_ns: 9_000_000_000, trigger: .Asked, label: .Some("branch"), parent: .Some(2) } },
+    ]
+    let clk = ravine.presenter.Clock { now_ns: 10_000_000_000, utc_offset_s: 0 }
+    let rest = ravine.app.jump_items_from(page.s, page.fleet, page.engines, cps, false, clk)
+    assert rest.any({ it => it.section == .GoTo && it.title == "Overview" })
+    assert rest.any({ it => it.section == .GoTo && it.title == "Boundary" && it.shortcut == "B" })
+    assert rest.any({ it => it.section == .GoTo && it.title == "Secrets" && it.shortcut == "⌘5" })
+    assert rest.any({ it => it.section == .Computers && it.title == "api-refactor" && it.detail == "Running · limited" })
+    assert rest.any({ it => it.section == .Computers && it.title == "api-refactor-try" && it.computer is .Some(c) && c.is_damaged })
+    let rest_cps: Vec<str> = [it.title.clone() for it in rest if it.section == .Checkpoints]
+    assert rest_cps == ["#4 · branch", "#3 · routes", "#2 · auth"]
+    assert rest.any({ it => it.section == .Actions && it.title == "Take checkpoint" && it.shortcut == "T" && !it.is_disabled })
+    assert rest.any({ it => it.section == .Actions && it.title == "New computer" && it.shortcut == "⌘N" })
+
+    // 3. Searching surfaces lenses, Extensions, Servers, single #3 checkpoint, and #2 #3 causal receipt (plus rejects off-path #3 #4!).
+    page.s.search = "traffic"
+    let s_lens = ravine.app.jump_items_from(page.s, page.fleet, page.engines, cps, false, clk)
+    assert s_lens.any({ it => it.section == .GoTo && it.title == "Traffic" && it.shortcut == "4" && it.go == .Lens(.Traffic) })
+
+    page.s.search = "#2 #3"
+    let s_span = ravine.app.jump_items_from(page.s, page.fleet, page.engines, cps, false, clk)
+    assert !s_span.is_empty() && s_span[0].section == .Receipt && s_span[0].title == "#2 → #3" && !s_span[0].is_disabled
+    assert s_span[0].go == .Receipt { host: 0, computer: 7, from: 2, to: 3 }
+
+    // #3 is NOT an ancestor of #4 (4 forked from 2): disabled Receipt item explains why.
+    page.s.search = "#3 #4"
+    let s_off = ravine.app.jump_items_from(page.s, page.fleet, page.engines, cps, false, clk)
+    assert !s_off.is_empty() && s_off[0].section == .Receipt && s_off[0].is_disabled && s_off[0].detail.contains("not on the way")
+
+    // #2 IS a cross-fork ancestor of #4 (computer 8 forked from computer 7 at #2): valid!
+    page.s.search = "#2 #4"
+    let s_fork = ravine.app.jump_items_from(page.s, page.fleet, page.engines, cps, false, clk)
+    assert !s_fork.is_empty() && s_fork[0].section == .Receipt && !s_fork[0].is_disabled && s_fork[0].go == .Receipt { host: 0, computer: 8, from: 2, to: 4 }
+
+    // 4. Disabled-row skipping + overflow footer + 4-appearance lint + 0 warm heap allocations!
+    let full = in_computer()
+    let _ = ravine.state.reduce(mut full.s, .Toggle(.JumpTo))
+    let many_cps: Vec<ravine.app.JumpCheckpoint> = [
+        ravine.app.JumpCheckpoint {
+            host: 0, computer: 7, computer_name: "api-refactor"
+            row: ravine.presenter.CheckpointRow { id: i + 1, created_at_ns: (i.to_i64() + 1) * 1_000_000_000, trigger: .Asked, label: .Some("step-${i + 1}") }
+        }
+        for i in 0..18u64
+    ]
+    full.s.search = "step"
+    full.jump = ravine.app.jump_items_from(full.s, full.fleet, full.engines, many_cps, false, clk)
+    let fb = open(full)
+    assert is_drawn(fb, card("jump").child("overflow").child("count"))
+    assert is_drawn(fb, card("jump").child("overflow").child("label"))
+    let shell = ui.FakeShell {}
+    for _ in 0..3u64 { fb.show(full) }
+    warm_frames(mut fb, full, mut shell)
+    assert shell.presented == 8
+    for appearance in APPEARANCES {
+        let p = dressed(in_computer(), appearance)
+        let _ = ravine.state.reduce(mut p.s, .Toggle(.JumpTo))
+        p.jump = ravine.app.jump_items_from(p.s, p.fleet, p.engines, cps, false, clk)
+        let ab = open(p)
+        assert findings(ab) == "" && unreadable(ab, appearance) == ""
+    }
+
+    // Disabled rows are skipped by Up/Down and ignored by Enter.
+    let skip = in_computer()
+    let _ = ravine.state.reduce(mut skip.s, .Toggle(.JumpTo))
+    skip.jump = [
+        ravine.panels.JumpItem { title: "#3 → #4", detail: "#3 is not on the way to #4", section: .Receipt, is_disabled: true, go: .Disabled },
+        ravine.panels.JumpItem { title: "Boundary", detail: "", shortcut: "B", section: .GoTo, go: .Boundary },
+        ravine.panels.JumpItem { title: "Take checkpoint", detail: "api-refactor", shortcut: "T", section: .Actions, is_disabled: true, go: .Disabled },
+        ravine.panels.JumpItem { title: "New computer", detail: "", shortcut: "⌘N", section: .Actions, go: .Panel(.NewComputer) },
+    ]
+    let sb = open(skip)
+    // Initial cursor skips disabled item 0 to land on item 1 ("Boundary"), Down skips disabled item 2 to item 3!
+    sb.play(mut skip, [.Key { key: .Down }])
+    assert skip.panel.cursor == 3
+    sb.play(mut skip, [.Key { key: .Up }])
+    assert skip.panel.cursor == 1
+    sb.play(mut skip, [.Key { key: .Enter }])
+    assert skip.s.dock == .Some(.Boundary) && skip.s.overlay is .None
+}
+
+test "VoiceOver accessibility hygiene: named dialogs, download %, computer status, Secrets CHECKED, and target-scoped row action buttons" {
+    // 1. Named dialogs across all floating() overlays.
+    for (overlay, key, expected) in [
+        (ravine.state.Overlay.JumpTo, "jump", "Jump to"),
+        (.Switcher, "switcher", "Computers"),
+        (.NewComputer, "new", "New Computer"),
+        (.Servers, "servers", "Servers"),
+        (.Extensions, "extensions", "Extensions"),
+        (.Import, "import", "Import files"),
+    ] {
+        let p = floating(in_computer(), overlay)
+        let b = open(p)
+        let .Some(dlg) = b.w.a11y.node(card(key)) else { assert false; return }
+        assert dlg.role is .Dialog && mark_value(b, card(key)) == expected
+    }
+    let quit_p = fake()
+    quit_p.s.active = 1
+    let _ = ravine.state.reduce(mut quit_p.s, .Quit)
+    let qb = open(quit_p)
+    assert qb.w.a11y.node(card("quit")) is .Some(qd) && qd.role is .Dialog && mark_value(qb, card("quit")) == "Quit Ravine"
+
+    // 2. New Computer image download progress exposes percentage non-decoratively on bar and label.
+    let dl = floating(fake(), .NewComputer)
+    dl.image = .Some(ravine.panels.Progress { sent: 3, total: 8 })
+    let dlb = open(dl)
+    let bar_id = card("new").child("body").child("bar")
+    assert dlb.w.a11y.node(bar_id) is .Some(_) && mark_value(dlb, bar_id) == "38%"
+    assert spoken(dlb, card("new").child("body").child("image_head").child("pct")) == "38%"
+
+    // 3. Computer status exposed non-decoratively in TopBar switcher, Switcher list, and Deck rows.
+    let ws = in_computer()
+    let wb = open(ws)
+    assert mark_value(wb, bar("switcher").child("action")) == "Running"
+    // Secrets toggle sets CHECKED when open.
+    let .Some(sec_off) = wb.w.a11y.node(bar("secrets").child("action")) else { assert false; return }
+    assert (sec_off.flags & ui.CHECKED) == 0 && spoken(wb, bar("secrets").child("action")) == "Secrets"
+    take(mut ws, [ravine.state.Msg.ToggleSecrets])
+    wb.show(ws)
+    let .Some(sec_on) = wb.w.a11y.node(bar("secrets").child("action")) else { assert false; return }
+    assert (sec_on.flags & ui.CHECKED) != 0
+
+    let sw = floating(in_computer(), .Switcher)
+    let swb = open(sw)
+    assert mark_value(swb, card("switcher").child("list").child("computer").index(7).child("pick")) == "Running"
+    assert mark_value(swb, card("switcher").child("list").child("computer").index(8).child("pick")) == "Paused"
+
+    // 4. Scoped target names on repeated row buttons: Boundary dock, Secrets dock, Deck, and Servers links.
+    let bd = boundary()
+    let bdb = open(bd)
+    assert mark_value(bdb, part("hosts").child("host").index(0).child("revoke").child("action")) == "api.github.com"
+    assert mark_value(bdb, part("hosts").child("refused").index(0).child("allow").child("action")) == "registry.npmjs.org"
+    assert mark_value(bdb, part("ports").child("port").index(2).child("preview").child("action")) == "3000"
+    assert mark_value(bdb, part("ports").child("port").index(2).child("copy").child("action")) == "3000"
+    assert mark_value(bdb, part("ports").child("port").index(2).child("close").child("action")) == "3000"
+    assert mark_value(bdb, part("attached").child("secret").index(1).child("detach").child("action")) == "GITHUB_TOKEN"
+
+    let sd_page = secrets_dock()
+    let sdb_ax = open(sd_page)
+    assert mark_value(sdb_ax, dock("secrets").child("list").child("secret").index(1).child("delete").child("action")) == "GITHUB_TOKEN"
+    assert mark_value(sdb_ax, dock("secrets").child("list").child("secret").index(2).child("delete").child("action")) == "NPM_TOKEN"
+
+    let dk = deck()
+    let dkb = open(dk)
+    assert mark_value(dkb, deck_row(0, 7).child("first").child("action")) == "api-refactor"
+    assert mark_value(dkb, deck_row(0, 7).child("stop").child("action")) == "api-refactor"
+    assert mark_value(dkb, deck_row(0, 8).child("first").child("action")) == "api-refactor-try"
+    assert mark_value(dkb, deck_row(1, 3).child("first").child("action")) == "docs-site"
+
+    let srv = floating(fake(), .Servers)
+    let srvb = open(srv)
+    assert mark_value(srvb, card("servers").child("ssh").child("key").child("action")) == ravine.copy.ONBOARDING_SSH_TITLE
+    assert mark_value(srvb, card("servers").child("cli").child("key").child("action")) == ravine.copy.ONBOARDING_CLI_TITLE
 }

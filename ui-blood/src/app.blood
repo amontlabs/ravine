@@ -67,6 +67,8 @@ pub struct App {
     /// What was asked of this Mac and of its servers, and what came of it.
     pub links: Links = Links {}
     pub toasts: Vec<str> = []
+    /// VoiceOver announcements queued by pure helpers (`say`, server checks) and flushed via `MacShellApi.a11y_announce` in `settle`.
+    priv pending_announcements: Vec<str> = []
     /// What the keys that pick a lens type, by `ravine.state.KEY_LENS_*`.
     pub lens_keys: [u32; 4] = [0; 4]
     /// The engine's data directory, and the app's own folders.
@@ -526,11 +528,12 @@ priv fn picked_text(app: App, line: ravine.state.LineSelection) -> str {
     ""
 }
 
-/// Says `words` at the foot of the window for a while.
+/// Says `words` at the foot of the window for a while, and queues a polite VoiceOver announcement.
 priv fn say(mut app: App, words: str) {
     if app.toasts.len() >= TOASTS_MOST { app.toasts.drop_front(1) }
     app.toasts.push(words.clone())
     app.toasts_until_ns = app.clock.now_ns.saturating_add(TOAST_NS)
+    app.pending_announcements.push(words.clone())
 }
 
 /// Starts `action`, which comes with no secret. Whether the presenter took it.
@@ -587,7 +590,6 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty & ravine.presenter.TOPIC_FLEET != 0 {
         if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
         app.image = image_of(app.fleet)
-        if app.s.overlay == .Some(.JumpTo) { app.jump = jump_items(app.s, app.fleet) }
         keep_engine(mut app)
     }
     let of_engines = ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_JOBS
@@ -596,6 +598,9 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         let hosts = hosts_seen(app.fleet, app.engines)
         tell(mut app, .Fleet(move hosts))
         follow_previews(mut app)
+    }
+    if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX) != 0 {
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
     if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
@@ -818,6 +823,17 @@ priv fn recompute_ssh_command(mut app: App) {
 /// What the presenter keeps fresh: what the state shows, and what the window reads beside it.
 priv fn view_of(app: App) -> ravine.presenter.View {
     let view = app.s.view()
+    if app.s.overlay == .Some(.JumpTo) {
+        view.poll_fleet = true
+        let host = app.host()
+        for h in app.fleet.hosts {
+            if h.index != host { continue }
+            for c in h.computers {
+                let ask = ravine.presenter.Ask.Checkpoints(ravine.presenter.OfComputer { computer: c.id })
+                if !(view.docks.any { asked => asked == ask }) { view.docks.push(move ask) }
+            }
+        }
+    }
     let .Some(computer) = app.computer() else { return view }
     if app.engine() is .Some(engine) {
         for ask in move asks_beside(app.s, engine.projection, app.shown, computer) { if !(view.docks.any { asked => asked == ask }) { view.docks.push(move ask) } }
@@ -857,7 +873,7 @@ priv fn settle(mut app: App) needs { Outside } {
     if !app.s.deck_open { app.deck_had_focus = false }
     if app.s.overlay != .Some(.JumpTo) { app.searched = .None } else if app.searched != .Some(app.s.search.clone()) {
         app.searched = .Some(app.s.search.clone())
-        app.jump = jump_items(app.s, app.fleet)
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
     }
     let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face))
     app.look = ravine.parts.Look {
@@ -867,6 +883,9 @@ priv fn settle(mut app: App) needs { Outside } {
     if app.s.quit_policy != app.policy {
         app.policy = app.s.quit_policy
         ravine.presenter.MacShellApi.keep_quit_policy(app.policy)
+    }
+    for words in move std.mem.take(mut app.pending_announcements) {
+        ravine.presenter.MacShellApi.a11y_announce(app.window, words, true)
     }
 }
 

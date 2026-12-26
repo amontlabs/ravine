@@ -250,9 +250,18 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 let badge: f32 = if waiting > 0 { 96.0 } else { 0.0 }
                 let pill: f32 = if data.ssh_command.is_empty() { 0.0 } else { std.num.min<f32>(ravine.parts.pill_width(mut v, data.ssh_command, look), SSH_MAX) }
                 let room = ui.nonneg_f32(width - fixed - 12.0 - badge - pill - 18.0 - 16.0 - 12.0 - 6.0 * 3.0)
+                let status = if host_of(data.fleet, host) is .Some(h) {
+                    let found = ""
+                    for c in h.computers {
+                        if c.id == computer {
+                            found = if h.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
+                        }
+                    }
+                    found
+                } else { "" }
                 v.stack("switcher", ui.Box { w: .Hug, h: .Fixed(KEY_HEIGHT) }) { mut v =>
                     v.button_box("action", name, .Fill, .Fill, v.style(ui.Style { font: ravine.parts.unseen_font(), ..flat_style(look, look.label_face) }), send(.State(.Toggle(.Switcher))))
-                    v.describe(if s.overlay == .Some(.Switcher) { ui.EXPANDED } else { 0u8 }, "Switch computer")
+                    v.describe(if s.overlay == .Some(.Switcher) { ui.EXPANDED } else { 0u8 }, if status.is_empty() { "Switch computer" } else { status })
                     v.row("shown", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.decorative()
                         if host_of(data.fleet, host) is .Some(h) {
@@ -296,7 +305,8 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 ravine.parts.optical_button(mut v, "new", "New computer", .Raised, .Ready, send(.State(.Toggle(.NewComputer))), look)
             }
             ravine.parts.optical_key(mut v, "jump", jump, "Jump to", send(.State(.Toggle(.JumpTo))), look)
-            ravine.parts.optical_button(mut v, "secrets", "Secrets ⌘5", .Raised, .Ready, send(.State(.ToggleSecrets)), look)
+            let secrets_flags: u8 = if s.dock is .Some(.Secrets { .. }) { ui.CHECKED } else { 0u8 }
+            ravine.parts.optical_key_flags(mut v, "secrets", "Secrets ⌘5", "Secrets", secrets_flags, "", send(.State(.ToggleSecrets)), look)
         }
         ravine.parts.rule(mut v, "edge", p.line_on_e2)
     }
@@ -543,7 +553,8 @@ priv fn draw_health<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chrom
                 ravine.parts.host_text(mut v, "host", host, lead)
                 v.text_box("why", "Actions are off until it answers.", .Fill, .Hug, words)
                 let again = ravine.presenter.Action { host: host.index, do: .Reconnect }
-                ravine.parts.optical_button(mut v, "reconnect", "Reconnect now", .Raised, .Ready, send(.State(.Act(move again))), look)
+                let hlabel: view str = if host.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                ravine.parts.optical_button_described(mut v, "reconnect", "Reconnect now", .Raised, .Ready, 0u8, hlabel, send(.State(.Act(move again))), look)
             }
         } else if is_broken(host) {
             v.row_at("broken", host.index.to_u64(), strip_box(mut v, STRIP_HEIGHT, p.carmine_wash)) { mut v =>
@@ -570,7 +581,7 @@ priv fn draw_health<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chrom
                 v.text_box("why", ravine.parts.state_word(c), .Fill, .Hug, words)
                 let resume = Event.Power { host: host.index, computer: c.id, pin: ravine.state.Pin.of(s, host.index), to: .Resume, origin: .Window }
                 let state: ravine.parts.ButtonState = if is_busy(data, host.index, c.id) { .InFlight } else { .Ready }
-                ravine.parts.optical_button(mut v, "resume", "Resume", .Raised, state, send(move resume), look)
+                ravine.parts.optical_button_described(mut v, "resume", "Resume", .Raised, state, 0u8, c.name, send(move resume), look)
             }
         }
     }
@@ -863,7 +874,7 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
                 v.stack_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(STRIP_HEIGHT) }) { mut v =>
                     v.button_box("open", c.name, .Fill, .Fill, lane, send(.State(.Open(place))))
-                    v.describe(0u8, ravine.parts.state_word(c))
+                    v.describe(0u8, if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) })
                     v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.decorative()
                         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
@@ -988,26 +999,42 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                 for c in host.computers {
                     let busy = is_busy(data, host.index, c.id)
                     let ready: ravine.parts.ButtonState = if host.phase != .Live || busy { .Disabled } else { .Ready }
+                    let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
+                    let asking_stop = stop_is_asked(s, host.index, c.id)
+                    let first: Option<Power> = match c.state {
+                        .Stopped => .Some(.Start)
+                        .Running => .Some(.Pause)
+                        .Paused => .Some(.Resume)
+                        _ => .None
+                    }
+                    let has_stop = c.state is .Running | .Paused | .NotObserved
+                    let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, named)), 96.0)
+                    let btns_w: f32 = if asking_stop {
+                        ravine.parts.button_width(mut v, "Cancel", look) + ravine.parts.button_width(mut v, "Stop", look) + 16.0
+                    } else {
+                        let w: f32 = 0.0
+                        if first is .Some(to) {
+                            let lbl = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
+                            w += ravine.parts.button_width(mut v, lbl, look) + 8.0
+                        }
+                        if has_stop { w += ravine.parts.button_width(mut v, "Stop", look) + 8.0 }
+                        w
+                    }
+                    let state_w = ui.nonneg_f32(inner - 18.0 - 8.0 - name_w - 8.0 - btns_w)
                     v.row_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
                         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                        ravine.parts.cut_text(mut v, "name", c.name, std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, named)), 110.0), name)
-                        v.text_box("state", ravine.parts.state_word(c), .Fill, .Hug, word)
-                        if stop_is_asked(s, host.index, c.id) {
-                            ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Confirm(.None))), look)
-                            ravine.parts.optical_button(mut v, "stop", "Stop", .Danger, .Ready, send(.State(.Confirmed)), look)
+                        ravine.parts.cut_text(mut v, "name", c.name, name_w, name)
+                        ravine.parts.cut_text(mut v, "state", status, state_w, word)
+                        if asking_stop {
+                            ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, c.name, send(.State(.Confirm(.None))), look)
+                            ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, c.name, send(.State(.Confirmed)), look)
                         } else {
-                            let first: Option<Power> = match c.state {
-                                .Stopped => .Some(.Start)
-                                .Running => .Some(.Pause)
-                                .Paused => .Some(.Resume)
-                                _ => .None
-                            }
                             if first is .Some(to) {
                                 let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
-                                ravine.parts.optical_button(mut v, "first", label, .Raised, ready, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
+                                ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
                             }
-                            if c.state is .Running | .Paused | .NotObserved {
-                                ravine.parts.optical_button(mut v, "stop", "Stop", .Raised, ready, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
+                            if has_stop {
+                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
                             }
                         }
                     }
@@ -1189,7 +1216,7 @@ pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, loo
 /// calls the quit off, and a second ⌘Q leaves without waiting. Nothing while no quit is asked.
 priv fn draw_quit_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if s.overlay != .Some(.QuitConfirm) { return }
-    let title = if s.quit_phase == .Stopping { "Stopping computers" } else { "Quit Ravine?" }
+    let title = if s.quit_phase == .Stopping { "Stopping computers" } else { "Quit Ravine" }
     ravine.parts.floating(mut v, "quit", title, 440.0, look, send(.State(.Escape))) { mut v =>
         if s.quit_phase == .Stopping { quit_wait(mut v, look, send) } else { quit_question(mut v, s, look, send) }
     }

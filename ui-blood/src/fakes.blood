@@ -764,6 +764,10 @@ pub struct PreviewOpened {
     pub ports: Vec<u32>, pub key_len: u64, pub key_matched: bool, pub key_wiped: bool
 }
 
+/// One VoiceOver announcement recorded by `MacShellApi.Fake`.
+@derive(Eq, Show)
+pub struct Announced { pub text: str, pub polite: bool }
+
 priv struct FakeMac {
     priv calls: Vec<str> = []
     /// What the Mac has to tell, oldest first.
@@ -771,6 +775,7 @@ priv struct FakeMac {
     /// What the secret field holds.
     priv typed: Vec<u8> = []
     priv clipboard: str = ""
+    priv announcements: Vec<Announced> = []
     /// How many quits the Mac waits on.
     priv quits: u32 = 0
     priv quit_policy: ravine.state.QuitPolicy = .Ask
@@ -813,6 +818,9 @@ pub service MacShellApi.FakeControl {
     /// Every call that drew or changed something, in order: its name, then what it was given.
     fn calls() -> Vec<str>
     fn clipboard() -> str
+    /// Every VoiceOver announcement recorded, in order.
+    fn announcements() -> Vec<Announced>
+    fn clear_announcements()
 }
 
 /// A Mac in memory: it keeps what it was asked to draw, a clipboard, and a secret field to type in.
@@ -846,6 +854,10 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
+    fn announcements() -> Vec<Announced> {
+        state.with_mutex { s => [Announced { text: a.text.clone(), polite: a.polite } for a in s.announcements] }
+    }
+    fn clear_announcements() { state.with_mutex { s => s.announcements.clear() } }
 
     fn register_fonts(dir: str) -> u32 {
         note(state, "register_fonts $dir")
@@ -929,6 +941,9 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn preview_sweep(stores: [str]) { note(state, "preview_sweep ${std.text.join(std.slice.to_vec(stores), ",")}") }
     fn preview_store(history: str, computer: u64) -> str { "$history/$computer" }
     fn copy_to_clipboard(host: u64, text: str) { state.with_mutex { s => s.clipboard = text.clone() } }
+    fn a11y_announce(host: u64, text: str, polite: bool) {
+        if !text.is_empty() { state.with_mutex { s => s.announcements.push(Announced { text: text.clone(), polite }) } }
+    }
     fn clock() -> Clock { Clock { now_ns: FAKE_NOW, utc_offset_s: 3600 } }
     /// A French keyboard: the four keys type no digit.
     fn lens_keys() -> [u32; 4] { ['&', 0xE9, '"', '\''] }

@@ -386,6 +386,8 @@ pub service MacShellApi {
     /// The name of the web data of `computer` in `history`, for `Preview.store` and `preview_sweep`.
     fn preview_store(history: str, computer: u64) -> str
     fn copy_to_clipboard(host: u64, text: str)
+    /// Announces `text` to VoiceOver on the window `host`, politely (low priority) or assertively.
+    fn a11y_announce(host: u64, text: str, polite: bool)
     fn clock() -> Clock
     /// What the keys that pick a lens type in the keyboard layout of now, by `ravine.state.KEY_LENS_*`.
     fn lens_keys() -> [u32; 4]
@@ -528,6 +530,9 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
         text_in(uuid, len)
     }
     fn copy_to_clipboard(host: u64, text: str) { let _ = ui.WindowHost.clipboard_write(host, text) }
+    fn a11y_announce(host: u64, text: str, polite: bool) {
+        if host != 0 && !text.is_empty() { let _ = ui.WindowHost.a11y_announce(host, text, if polite { 1u64 } else { 0u64 }) }
+    }
     fn clock() -> Clock {
         let utc_offset_s: i64 = 0
         let now_ns = MacSys.clock(mut utc_offset_s)

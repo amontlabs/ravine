@@ -1542,21 +1542,27 @@ test "text too long for its place is cut after a whole letter and says so, and t
             let at = w.rect_of(ui.key("line").child("text")) ?? ui.Rect.new(0.0, 0.0, -1.0, 0.0)
             // A width below nothing is nothing: no box is ever asked to be narrower than that.
             assert at.w == std.num.max<f32>(width, 0.0)
-            let .Some(cut) = d.find(ui.key("line").child("text").child("cut")) else {
+            let .Some(cut) = d.find(ui.key("line").child("text").child("shown").child("cut")) else {
                 // It fits, and is drawn whole in one piece: or there is no room for any of it, and nothing is drawn.
                 assert d.find(ui.key("line").child("text")) is .Some(whole) && (spoken(w, whole.to_u64()) == text || (width < 14.0 && spoken(w, whole.to_u64()) == ""))
                 continue
             }
             assert width < 1000.0
             let shown = spoken(w, cut.to_u64())
-            assert d.find(ui.key("line").child("text").child("more")) is .Some(more) && spoken(w, more.to_u64()) == "…"
+            assert d.find(ui.key("line").child("text").child("shown").child("more")) is .Some(more) && spoken(w, more.to_u64()) == "…"
+            // VoiceOver sees the untruncated text as a single Label and never hears cut fragments or "…".
+            let full_id = ui.key("line").child("text").child("full")
+            assert d.find(full_id) is .Some(full_ix) && spoken(w, full_ix.to_u64()) == text
+            assert w.a11y.node(full_id) is .Some(full_ax) && full_ax.role is .Label
+            assert w.a11y.node(ui.key("line").child("text").child("shown").child("cut")) is .None
+            assert w.a11y.node(ui.key("line").child("text").child("shown").child("more")) is .None
             // What is shown is a start of the text that ends where a letter ends: an accent stays on its letter,
             // and a family is whole or not there.
             assert text.starts_with(shown) && shown.len() < text.len()
             assert std.text.next_grapheme_bytes(text, std.text.prev_grapheme_bytes(text, shown.len())) == shown.len() || shown.is_empty()
             assert letters(shown) + letters(text[shown.len()..]) == letters(text)
             // And it is the most that fits: its row is not overrun.
-            let (a, b) = (w.rect_of(ui.key("line").child("text").child("cut")) ?? ui.Rect.zero(), w.rect_of(ui.key("line").child("text").child("more")) ?? ui.Rect.zero())
+            let (a, b) = (w.rect_of(ui.key("line").child("text").child("shown").child("cut")) ?? ui.Rect.zero(), w.rect_of(ui.key("line").child("text").child("shown").child("more")) ?? ui.Rect.zero())
             assert a.w + b.w <= width + 0.5
         }
     }
@@ -2697,4 +2703,40 @@ test "HIGH #3, #4 & #5: parent-first fork grouping, Diff section header & RECORD
     assert close_r.w > 0.0
     play(mut iw, mut insp, click(close_r))
     assert !insp.state.shows_inspector()
+}
+
+test "VoiceOver accessibility hygiene on Workspace and Overview: lens CHECKED + decorative keycaps, Boundary CHECKED, Overview status & History targets" {
+    let ws = App.at(.Dark, .Record)
+    let w = open(ws)
+    // Active lens tab carries CHECKED | SELECTED and VoiceOver speaks "Record" (shortcut keycap "1" is decorative).
+    assert (flags_of(w, "Record") & (ui.SELECTED | ui.CHECKED)) == (ui.SELECTED | ui.CHECKED)
+    assert (flags_of(w, "Diff") & ui.CHECKED) == 0
+    let rec_slot = node(["page", "body", "stage", "workspace", "lensbar", "lenses", "names"]).index(0)
+    assert w.a11y.node(rec_slot.child("shown")) is .None
+    assert w.a11y.node(rec_slot.child("shown").child("shortcut")) is .None
+
+    // Boundary toggle carries CHECKED when Boundary dock is open, and clears it when closed.
+    let boundary_btn = node(["page", "spine", "spine", "cap", "4", "action"])
+    let .Some(b_off) = w.a11y.node(boundary_btn) else { assert false; return }
+    assert (b_off.flags & ui.CHECKED) == 0
+    ws.told(.ToggleBoundary)
+    show(mut w, ws)
+    let .Some(b_on) = w.a11y.node(boundary_btn) else { assert false; return }
+    assert (b_on.flags & ui.CHECKED) != 0
+
+    // Inspector toggle carries EXPANDED | CHECKED when open.
+    ws.told(.ToggleBoundary)
+    ws.told(.ToggleInspector)
+    show(mut w, ws)
+    assert (flags_of(w, "Inspector") & (ui.EXPANDED | ui.CHECKED)) == (ui.EXPANDED | ui.CHECKED)
+
+    // Overview cards expose computer state non-decoratively, and History Revert buttons carry their row title target.
+    let ov = App.new(.Dark)
+    let ow = open(ov)
+    assert value_of(ow, "atlas") == "Running"
+    assert value_of(ow, "borealis") == ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
+    assert value_of(ow, "atlas-fork") == "Stopped"
+    assert value_of(ow, "remote") == ravine.copy.STATE_WORDS_NOT_OBSERVED
+    assert value_of(ow, "Undo") == "Allowed files.pythonhosted.org"
+    assert value_of(ow, "Restore…") == "Checkpoint #11 taken"
 }

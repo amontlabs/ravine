@@ -1262,7 +1262,7 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
             }
         }
         if side > 0.0 {
-            ravine.parts.flat_button(mut v, "revert", revert, .Off, send(.Revert { row: id, pin: ravine.state.Pin.of(s, state.host) }), look)
+            ravine.parts.flat_button_described(mut v, "revert", revert, .Off, row.title, send(.Revert { row: id, pin: ravine.state.Pin.of(s, state.host) }), look)
             v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
         }
     }

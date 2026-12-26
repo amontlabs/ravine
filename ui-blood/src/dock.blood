@@ -584,7 +584,7 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                     return
                 }
                 ravine.parts.optical_toggle(mut v, "read", host, progress, toggle_w, setting(is_read, is_reading), send(.Ask { pin, ask: .ReadHost { index: i, on: !is_read } }), look)
-                ravine.parts.optical_button(mut v, "revoke", "Revoke", .Raised, key_state(!is_reading), send(.Ask { pin, ask: .RevokeHost(i) }), look)
+                ravine.parts.optical_button_described(mut v, "revoke", "Revoke", .Raised, key_state(!is_reading), 0u8, host, send(.Ask { pin, ask: .RevokeHost(i) }), look)
             }
         }
         // Standing whole-host Always-denied rules.
@@ -598,7 +598,7 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
             v.row_at("denied_rule", i, line()) { mut v =>
                 ravine.parts.optical_badge(mut v, "chip", "Always denied", .Damaged, look)
                 ravine.parts.cut_text(mut v, "name", r.host, denied_host_w, inks.name)
-                ravine.parts.optical_button(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, !is_ext), send(.Ask { pin, ask: .RemoveRule(i) }), look)
+                ravine.parts.optical_button_described(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, !is_ext), 0u8, r.host, send(.Ask { pin, ask: .RemoveRule(i) }), look)
             }
         }
         // Scoped or non-deny standing rules.
@@ -621,7 +621,7 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                 v.row_at("rule", i, line()) { mut v =>
                     ravine.parts.optical_badge(mut v, "chip", label, tone, look)
                     ravine.parts.cut_text(mut v, "name", shown, text_w, inks.quiet)
-                    ravine.parts.optical_button(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, !is_ext), send(.Ask { pin, ask: .RemoveRule(i) }), look)
+                    ravine.parts.optical_button_described(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, !is_ext), 0u8, shown, send(.Ask { pin, ask: .RemoveRule(i) }), look)
                 }
             }
         }
@@ -649,7 +649,7 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                 v.row_at("refused", i, line()) { mut v =>
                     ravine.parts.optical_badge(mut v, "chip", ravine.copy.HOSTS_NOT_ALLOWED, .Damaged, look)
                     ravine.parts.cut_text(mut v, "name", host, refused_w, inks.quiet)
-                    ravine.parts.optical_button(mut v, "allow", ravine.copy.HOSTS_ALLOW, .Raised, ask_state(is_busy, true), send(.Ask { pin, ask: .AllowDenied(i) }), look)
+                    ravine.parts.optical_button_described(mut v, "allow", ravine.copy.HOSTS_ALLOW, .Raised, ask_state(is_busy, true), 0u8, host, send(.Ask { pin, ask: .AllowDenied(i) }), look)
                 }
             }
         }
@@ -685,7 +685,7 @@ priv fn draw_port_grants<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.pre
         v.row_at("grant", i, line()) { mut v =>
             v.text("range", range_text, inks.mono)
             v.text_box("label", "Granted", .Fill, .Hug, inks.quiet)
-            ravine.parts.optical_button(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, true), send(.Ask { pin, ask: .RevokePortGrant(i) }), look)
+            ravine.parts.optical_button_described(mut v, "revoke", "Revoke", .Raised, ask_state(is_busy, true), 0u8, range_text, send(.Ask { pin, ask: .RevokePortGrant(i) }), look)
         }
     }
     listed
@@ -697,10 +697,11 @@ priv fn draw_listeners<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.prese
         if l.computer != c.id { continue }
         if (data.ports.any { p => p.computer == c.id && p.kind == .Forward && p.guest_port == l.port }) { continue }
         listed += 1
+        let port_s = "${l.port}"
         v.row_at("listener", l.port.to_u64(), line()) { mut v =>
-            v.text("port", "${l.port}", inks.mono)
+            v.text("port", port_s, inks.mono)
             v.text_box("state", if l.loopback_only { ravine.copy.PORTS_LOOPBACK } else { ravine.copy.PORTS_LISTENING }, .Fill, .Hug, inks.quiet)
-            ravine.parts.optical_button(mut v, "open", ravine.copy.PORTS_OPEN, .Raised, ask_state(is_opening, true), send(.Ask { pin, ask: .OpenListener(l.port) }), look)
+            ravine.parts.optical_button_described(mut v, "open", ravine.copy.PORTS_OPEN, .Raised, ask_state(is_opening, true), 0u8, port_s, send(.Ask { pin, ask: .OpenListener(l.port) }), look)
         }
     }
     listed
@@ -759,11 +760,11 @@ priv fn draw_ports<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: DockDa
                 } else {
                     v.text_box("kind", kind, .Fill, .Hug, inks.quiet)
                     if port.kind == .Forward {
-                        ravine.parts.optical_button(mut v, "preview", "Preview", .Raised, .Ready, send(.Ask { pin, ask: .Preview(port.guest_port) }), look)
-                        ravine.parts.optical_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready, send(.CopyPort { guest_port: port.guest_port, computer: port.computer, host_port: port.host_port }), look)
+                        ravine.parts.optical_button_described(mut v, "preview", "Preview", .Raised, .Ready, 0u8, guest_s, send(.Ask { pin, ask: .Preview(port.guest_port) }), look)
+                        ravine.parts.optical_button_described(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready, 0u8, guest_s, send(.CopyPort { guest_port: port.guest_port, computer: port.computer, host_port: port.host_port }), look)
                     }
                 }
-                ravine.parts.optical_button(mut v, "close", "Close", .Raised, .Ready, send(.Ask { pin, ask: .ClosePort(port.id) }), look)
+                ravine.parts.optical_button_described(mut v, "close", "Close", .Raised, .Ready, 0u8, guest_s, send(.Ask { pin, ask: .ClosePort(port.id) }), look)
             }
         }
         let is_opening = data.actions.under_way.any { a => a.key.what == .NewPort && a.key.computer == c.id }
@@ -786,7 +787,7 @@ priv fn draw_services<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presen
                 v.text("name", service.name, inks.name)
                 let rules = if service.all_calls { ravine.copy.HOSTS_SERVICE_ALL_CALLS } else if service.rules == 1 { ravine.copy.HOSTS_SERVICE_RULES_ONE } else { "${service.rules} rules" }
                 v.text_box("rules", rules, .Fill, .Hug, inks.quiet)
-                ravine.parts.optical_button(mut v, "revoke", ravine.copy.HOSTS_SERVICE_REVOKE, .Raised, ask_state(is_busy, true), send(.Ask { pin, ask: .RevokeService(service.port) }), look)
+                ravine.parts.optical_button_described(mut v, "revoke", ravine.copy.HOSTS_SERVICE_REVOKE, .Raised, ask_state(is_busy, true), 0u8, service.name, send(.Ask { pin, ask: .RevokeService(service.port) }), look)
             }
         }
         for i in 0..data.presets.len() {
@@ -801,7 +802,7 @@ priv fn draw_services<Msg>(mut v: ui.View<Msg>, data: DockData, c: ravine.presen
                 ravine.parts.optical_badge(mut v, "chip", ravine.copy.PRESETS_PICK, .Quiet, look)
                 v.text("port", "$port", inks.mono)
                 v.text_box("name", preset.name, .Fill, .Hug, inks.name)
-                ravine.parts.optical_button(mut v, "grant", ravine.copy.HOSTS_SERVICE_GRANT, .Raised, ask_state(is_busy, !is_asked), send(.Granting(.Some(port))), look)
+                ravine.parts.optical_button_described(mut v, "grant", ravine.copy.HOSTS_SERVICE_GRANT, .Raised, ask_state(is_busy, !is_asked), 0u8, preset.name, send(.Granting(.Some(port))), look)
             }
             if is_asked && !is_busy { draw_grant(mut v, c, preset, pin, inks, look, send) }
         }
@@ -824,8 +825,8 @@ priv fn draw_grant<Msg>(mut v: ui.View<Msg>, c: ravine.presenter.ComputerRow, pr
         v.text_box("warning", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, .Fill, .Hug, inks.quiet)
         v.text_box("rules", ravine.copy.HOSTS_SERVICE_NO_RULES, .Fill, .Hug, inks.quiet)
         v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
-            ravine.parts.optical_button(mut v, "cancel", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, send(.Granting(.None)), look)
-            ravine.parts.optical_button(mut v, "yes", ravine.copy.HOSTS_SERVICE_GRANT, .Primary, .Ready, send(.Ask { pin, ask: .Grant(preset.port) }), look)
+            ravine.parts.optical_button_described(mut v, "cancel", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, 0u8, preset.name, send(.Granting(.None)), look)
+            ravine.parts.optical_button_described(mut v, "yes", ravine.copy.HOSTS_SERVICE_GRANT, .Primary, .Ready, 0u8, preset.name, send(.Ask { pin, ask: .Grant(preset.port) }), look)
         }
     }
 }
@@ -844,7 +845,7 @@ priv fn draw_attached<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Doc
             }
             v.row_at("secret", a.secret, line()) { mut v =>
                 v.text_box("name", a.env_var, .Fill, .Hug, inks.mono)
-                ravine.parts.optical_button(mut v, "detach", "Detach", .Raised, .Ready, send(.Ask { pin, ask: .Detach(a.secret) }), look)
+                ravine.parts.optical_button_described(mut v, "detach", "Detach", .Raised, .Ready, 0u8, a.env_var, send(.Ask { pin, ask: .Detach(a.secret) }), look)
             }
         }
         if is_attaching(data, c.id) { ravine.parts.ghost_row(mut v, "attaching", ravine.copy.PROGRESS_ATTACH, INNER, look) }
@@ -1018,12 +1019,12 @@ pub fn draw_secrets_dock<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
                     if secret.value_missing { ravine.parts.optical_badge(mut v, "missing", ravine.copy.EXTENSIONS_MISSING, .Damaged, look) }
                     ravine.parts.cut_text(mut v, "hosts", if secret.allowed_hosts.is_empty() { "" } else { secret.allowed_hosts[0] }, hosts_w, quiet)
                     if is_asking {
-                        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Confirm(.None))), look)
-                        ravine.parts.optical_button(mut v, "delete", "Delete", .Danger, .Ready, send(.State(.Confirmed)), look)
+                        ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, secret.name, send(.State(.Confirm(.None))), look)
+                        ravine.parts.optical_button_described(mut v, "delete", "Delete", .Danger, .Ready, 0u8, secret.name, send(.State(.Confirmed)), look)
                     } else if is_leaving {
                         v.text("busy", ravine.copy.PROGRESS_DELETE_SECRET, quiet)
                     } else {
-                        ravine.parts.optical_button(mut v, "delete", "Delete", .Raised, .Ready, send(.Ask { pin, ask: .DeleteSecret(secret.id) }), look)
+                        ravine.parts.optical_button_described(mut v, "delete", "Delete", .Raised, .Ready, 0u8, secret.name, send(.Ask { pin, ask: .DeleteSecret(secret.id) }), look)
                     }
                 }
             }

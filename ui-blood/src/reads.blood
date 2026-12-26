@@ -666,28 +666,447 @@ priv fn extensions_of(list: ravine.presenter.ExtensionList, projection: ravine.p
     extensions
 }
 
-/// What Jump to lists for `search`: the computers and the panels whose name holds it, those that start with it first.
-priv fn jump_items(s: ravine.state.State, fleet: ravine.presenter.Fleet) -> Vec<ravine.panels.JumpItem> {
-    let all: Vec<ravine.panels.JumpItem> = []
-    for host in fleet.hosts {
-        if !host.is_followed { continue }
-        for computer in host.computers {
-            let detail = "${ravine.parts.state_word(computer)}${if host.name is .Some(name) { " · $name" } else { "" }}"
-            all.push(ravine.panels.JumpItem { title: computer.name.clone(), detail, go: .Place(.Workspace { host: host.index, computer: computer.id }) })
+/// One checkpoint loaded for Jump to, with the host and computer it belongs to.
+pub struct JumpCheckpoint {
+    pub host: u32
+    pub computer: u64
+    pub computer_name: str
+    pub row: ravine.presenter.CheckpointRow
+}
+
+/// Splits `s` on ASCII whitespace into non-empty tokens.
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let inside = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if inside {
+                out.push(s[start..i].clone())
+                inside = false
+            }
+        } else if !inside {
+            start = i
+            inside = true
         }
     }
-    all.push(ravine.panels.JumpItem { title: "Overview", detail: "Every computer", go: .Place(.Overview) })
-    all.push(ravine.panels.JumpItem { title: "New computer", detail: "", go: .Panel(.NewComputer) })
-    all.push(ravine.panels.JumpItem { title: ravine.copy.ONBOARDING_HOSTS_TITLE, detail: "", go: .Panel(.Servers) })
-    all.push(ravine.panels.JumpItem { title: ravine.copy.EXTENSIONS_TITLE, detail: "", go: .Panel(.Extensions) })
-    let is_local_workspace = s.place is .Workspace { host, .. } && fleet.hosts.any { h => h.index == host && h.name is .None }
-    if is_local_workspace { all.push(ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", go: .Panel(.Import) }) }
-    let wanted = std.text.lower(s.search.trim())
-    let (first, rest): (Vec<ravine.panels.JumpItem>, Vec<ravine.panels.JumpItem>) = ([], [])
-    for item in move all {
-        let title = std.text.lower(item.title)
-        if title.starts_with(wanted) { first.push(move item) } else if title.contains(wanted) { rest.push(move item) }
+    if inside { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+/// Parses `#<positive integer>` into its number.
+priv fn parse_hash_number(token: str) -> Option<u64> {
+    if token.len() < 2 || token.byte(0) != '#' { return .None }
+    let n = (try std.num.parse_u64(token[1..token.len()])).ok()?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// Parses two positive checkpoint numbers written as `#A #B` (optionally separated by `→`, `->`, `..`, or `-`)
+/// into ordered `(from, to)` with `from < to`.
+pub fn parse_receipt_span(query: str) -> Option<(u64, u64)> {
+    let cleaned = std.text.replace(query, "→", " ")
+    cleaned = std.text.replace(cleaned, "->", " ")
+    cleaned = std.text.replace(cleaned, "..", " ")
+    cleaned = std.text.replace(cleaned, "-", " ")
+    let tokens = words_of(cleaned)
+    if tokens.len() != 2 { return .None }
+    let a = parse_hash_number(tokens[0])?
+    let b = parse_hash_number(tokens[1])?
+    if a == b { return .None }
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}
+
+/// Parses a single `#N` checkpoint lookup token.
+pub fn parse_single_checkpoint(query: str) -> Option<u64> {
+    let tokens = words_of(query.trim())
+    if tokens.len() != 1 { return .None }
+    parse_hash_number(tokens[0])
+}
+
+/// Whether `c` is an ASCII letter or digit, for word-boundary fuzzy scoring.
+priv fn is_alnum(c: std.text.Char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Fuzzy match score for `words` inside lowercase `haystack`: letters of each word in order, with bonuses
+/// for consecutive letters, word boundaries, and full-word substring matches.
+priv fn fuzzy_score(words: [str], haystack: str) -> Option<i64> {
+    let text: Vec<std.text.Char> = [c for c in haystack.chars()]
+    let total: i64 = 0
+    for word in words {
+        let score: i64 = 0
+        let at: u64 = 0
+        let prev: Option<u64> = .None
+        for ch in word.chars() {
+            let found: Option<u64> = .None
+            for i in at..text.len() {
+                if text[i] == ch {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(pos) = found else { return .None }
+            score += 1
+            if prev == .Some(pos.saturating_sub(1)) && pos > 0 { score += 3 }
+            if pos == 0 || !is_alnum(text[pos - 1]) { score += 2 }
+            prev = .Some(pos)
+            at = pos + 1
+        }
+        if haystack.contains(word) { score += 10 }
+        total += score
     }
-    first.append_move(move rest)
-    first
+    .Some(total)
+}
+
+priv fn mode_word(mode: ravine.presenter.NetworkMode) -> str {
+    match mode { .Closed => "closed", .Limited => "limited", .Open => "open" }
+}
+
+/// Formats a checkpoint timestamp as `HH:MM` when on the same local day as `clock.now_ns`, else `Mon D HH:MM`.
+priv fn jump_moment(ns: i64, clock: ravine.presenter.Clock) -> str {
+    let time = ravine.parts.clock(ns, clock.utc_offset_s)
+    let hhmm: view str = if time.len() >= 5 { time[0..5] } else { time }
+    let d = std.time.at_offset(std.time.Timestamp { ns }, clock.utc_offset_s).date
+    let now_d = std.time.at_offset(std.time.Timestamp { ns: clock.now_ns }, clock.utc_offset_s).date
+    if d.year == now_d.year && d.month == now_d.month && d.day == now_d.day {
+        return hhmm.to_owned()
+    }
+    "${std.time.month_short(d.month)} ${d.day.to_u64()} $hhmm"
+}
+
+/// Builds the causal checkpoint chain for `computer` on `host` (including fork ancestors when available),
+/// so `#A #B` validates causal ancestry identically to the Grain Bench.
+priv fn jump_chain(host: u32, computer: u64, engines: [ravine.presenter.Engine], checkpoints: [JumpCheckpoint]) -> Vec<ravine.parts.Checkpoint> {
+    let computers: Vec<u64> = [computer]
+    let engine = ravine.presenter.engine_of(engines, host)
+    if engine is .Some(e) {
+        for anc in above(e.projection, computer) { computers.push(anc) }
+    }
+    let out: Vec<ravine.parts.Checkpoint> = []
+    for cid in computers {
+        let fork_cp: Option<u64> = if engine is .Some(e) && e.projection.computer(cid) is .Some(row) { row.parent_checkpoint } else { .None }
+        for cp in checkpoints {
+            if cp.host != host || cp.computer != cid { continue }
+            let parent: Option<u64> = if cp.row.parent is .Some(p) { .Some(p) } else { fork_cp }
+            out.push(ravine.parts.Checkpoint { number: cp.row.id, at: 0.0, is_inherited: cid != computer, parent })
+        }
+    }
+    out
+}
+
+/// Resolves a `#A #B` receipt span typed into Jump to against loaded checkpoints and causal ancestry.
+priv fn named_receipt(
+    needle: str, s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
+    checkpoints: [JumpCheckpoint], reading_cps: bool,
+) -> Option<ravine.panels.JumpItem> {
+    let (from, to) = parse_receipt_span(needle)?
+    let span_text = "#$from → #$to"
+    let active_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let active_computer: Option<u64> = match s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
+    let owner: Option<(u32, u64, str)> = .None
+    // Prefer the active computer, then computers on the active host, then any followed computer.
+    if active_computer is .Some(cid) {
+        for cp in checkpoints {
+            if cp.host == active_host && cp.computer == cid && cp.row.id == to {
+                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
+                break
+            }
+        }
+    }
+    if owner is .None {
+        for cp in checkpoints {
+            if cp.host == active_host && cp.row.id == to {
+                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
+                break
+            }
+        }
+    }
+    if owner is .None {
+        for cp in checkpoints {
+            if cp.row.id == to {
+                owner = .Some((cp.host, cp.computer, cp.computer_name.clone()))
+                break
+            }
+        }
+    }
+    let .Some((host, computer, cname)) = owner else {
+        let why = if reading_cps { "reading checkpoints…" } else { "no checkpoint #$to" }
+        return .Some(ravine.panels.JumpItem {
+            title: span_text, detail: why.clone(), spoken: "$why", section: .Receipt, is_disabled: true, go: .Disabled
+        })
+    }
+    let chain = jump_chain(host, computer, engines, checkpoints)
+    if ravine.parts.is_proven_off_path(chain, from, to) {
+        let why = "#$from is not on the way to #$to"
+        return .Some(ravine.panels.JumpItem {
+            title: span_text, detail: why.clone(), spoken: "$why", section: .Receipt, is_disabled: true, go: .Disabled
+        })
+    }
+    let _ = fleet
+    .Some(ravine.panels.JumpItem {
+        title: span_text, detail: cname.clone(), spoken: "Receipt #$from to #$to, $cname"
+        section: .Receipt, go: .Receipt { host, computer, from, to }
+    })
+}
+
+priv struct Candidate { item: ravine.panels.JumpItem, search_only: bool = false }
+
+priv const JUMP_SECTIONS: [ravine.panels.JumpSection; 4] = [.GoTo, .Computers, .Checkpoints, .Actions]
+priv const MAX_REST_CHECKPOINTS: u64 = 3
+priv const MAX_SEARCH_CHECKPOINTS: u64 = 24
+
+/// Builds Jump to's full 4-section (+ `#A #B` Receipt) palette from `fleet`, `engines`, and `checkpoints`.
+/// Pure and deterministic so tests can exercise every case directly without a presenter.
+pub fn jump_items_from(
+    s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
+    checkpoints: [JumpCheckpoint], reading_cps: bool, clock: ravine.presenter.Clock,
+) -> Vec<ravine.panels.JumpItem> {
+    let needle = std.text.lower(s.search.trim())
+    let searching = !needle.is_empty()
+    let in_workspace = s.place is .Workspace { .. }
+    let receipt: Option<ravine.panels.JumpItem> = if searching {
+        named_receipt(needle, s, fleet, engines, checkpoints, reading_cps)
+    } else { .None }
+
+    // Sort checkpoints newest-first by (created_at_ns, id).
+    let sorted: Vec<u64> = [i for i in 0..checkpoints.len()]
+    for i in 1..sorted.len() {
+        let key = sorted[i]
+        let j = i
+        while j > 0 {
+            let a = checkpoints[sorted[j - 1]].row
+            let b = checkpoints[key].row
+            let before = a.created_at_ns > b.created_at_ns || (a.created_at_ns == b.created_at_ns && a.id > b.id)
+            if before { break }
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+
+    let offered: Vec<Candidate> = []
+
+    // 1. GO TO
+    if s.place is .Workspace { host, computer } {
+        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "", section: .GoTo, go: .Place(.Overview) } })
+        let lenses: [(ravine.presenter.Lens, str, str); 4] = [
+            (.Record, "Record", ravine.copy.SHORTCUTS_RECORD_LENS),
+            (.Diff, "Diff", ravine.copy.SHORTCUTS_DIFF_LENS),
+            (.Network, "Network", ravine.copy.SHORTCUTS_NETWORK_LENS),
+            (.Traffic, "Traffic", ravine.copy.SHORTCUTS_TRAFFIC_LENS),
+        ]
+        for (lens, title, key) in lenses {
+            offered.push(Candidate {
+                search_only: true
+                item: ravine.panels.JumpItem {
+                    title: title.clone(), detail: if s.lens == lens { "shown" } else { "" }, shortcut: key.clone(), section: .GoTo, go: .Lens(lens)
+                }
+            })
+        }
+        if s.span != .Live {
+            offered.push(Candidate {
+                item: ravine.panels.JumpItem {
+                    title: "Back to Live", detail: "", shortcut: ravine.copy.SHORTCUTS_TOGGLE_RECEIPT, section: .GoTo, go: .Live
+                }
+            })
+        } else {
+            for idx in sorted {
+                let cp = checkpoints[idx]
+                if cp.host == host && cp.computer == computer {
+                    offered.push(Candidate {
+                        search_only: true
+                        item: ravine.panels.JumpItem {
+                            title: "Receipt of the latest checkpoint", detail: "#${cp.row.id}"
+                            shortcut: ravine.copy.SHORTCUTS_TOGGLE_RECEIPT, section: .GoTo
+                            go: .Receipt { host, computer, from: 0, to: cp.row.id }
+                        }
+                    })
+                    break
+                }
+            }
+        }
+        offered.push(Candidate {
+            item: ravine.panels.JumpItem {
+                title: "Boundary", detail: "", shortcut: ravine.copy.SHORTCUTS_BOUNDARY, section: .GoTo, go: .Boundary
+            }
+        })
+    } else {
+        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "Every computer", section: .GoTo, go: .Place(.Overview) } })
+    }
+    offered.push(Candidate {
+        item: ravine.panels.JumpItem {
+            title: "Secrets", detail: "", shortcut: ravine.copy.SHORTCUTS_SECRETS, section: .GoTo, go: .Secrets
+        }
+    })
+    offered.push(Candidate {
+        search_only: in_workspace
+        item: ravine.panels.JumpItem { title: ravine.copy.EXTENSIONS_TITLE, detail: "", section: .GoTo, go: .Panel(.Extensions) }
+    })
+    offered.push(Candidate {
+        search_only: in_workspace
+        item: ravine.panels.JumpItem { title: ravine.copy.ONBOARDING_HOSTS_TITLE, detail: "", section: .GoTo, go: .Panel(.Servers) }
+    })
+
+    // 2. COMPUTERS
+    for host in fleet.hosts {
+        if !host.is_followed { continue }
+        for c in host.computers {
+            let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
+            let mode = mode_word(c.network_mode)
+            let detail = if host.name is .Some(hname) { "$status · $mode · $hname" } else { "$status · $mode" }
+            let is_damaged = c.integrity() == .Damaged
+            let is_waiting = c.waiting_links > 0 || c.waiting_asks > 0
+            let spoken = if is_damaged { "$detail, record damaged" } else { detail.clone() }
+            let aperture = ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {})
+            offered.push(Candidate {
+                item: ravine.panels.JumpItem {
+                    title: c.name.clone(), detail, spoken, section: .Computers
+                    computer: .Some(ravine.panels.JumpComputer { aperture, is_damaged, is_waiting })
+                    go: .Place(.Workspace { host: host.index, computer: c.id })
+                }
+            })
+        }
+    }
+
+    // 3. CHECKPOINTS (3 newest at rest; all matching up to 24 while searching)
+    let cp_limit = if searching { sorted.len() } else { std.num.min(sorted.len(), MAX_REST_CHECKPOINTS) }
+    for k in 0..cp_limit {
+        let cp = checkpoints[sorted[k]]
+        let title = if cp.row.label is .Some(lbl) && !lbl.is_empty() { "#${cp.row.id} · $lbl" } else { "#${cp.row.id}" }
+        let detail = "${cp.computer_name} · ${jump_moment(cp.row.created_at_ns, clock)}"
+        offered.push(Candidate {
+            item: ravine.panels.JumpItem {
+                title, detail, section: .Checkpoints
+                go: .Receipt { host: cp.host, computer: cp.computer, from: 0, to: cp.row.id }
+            }
+        })
+    }
+
+    // 4. ACTIONS
+    if s.place is .Workspace { host, computer } {
+        for h in fleet.hosts {
+            if h.index != host { continue }
+            for c in h.computers {
+                if c.id != computer { continue }
+                let is_busy = if ravine.presenter.engine_of(engines, host) is .Some(e) {
+                    e.actions.is_under_way(.Computer, computer, 0)
+                } else { false }
+                let can_cp = h.phase == .Live && c.state is .Running | .Paused && !is_busy
+                offered.push(Candidate {
+                    item: ravine.panels.JumpItem {
+                        title: "Take checkpoint", detail: c.name.clone()
+                        shortcut: ravine.copy.SHORTCUTS_TAKE_CHECKPOINT, section: .Actions
+                        is_disabled: !can_cp
+                        go: if can_cp { .TakeCheckpoint { host, computer } } else { .Disabled }
+                    }
+                })
+            }
+        }
+    }
+    offered.push(Candidate {
+        item: ravine.panels.JumpItem {
+            title: "New computer", detail: "", shortcut: "⌘N", section: .Actions, go: .Panel(.NewComputer)
+        }
+    })
+    let is_local_workspace = s.place is .Workspace { host, .. } && fleet.hosts.any { h => h.index == host && h.name is .None }
+    if is_local_workspace {
+        offered.push(Candidate {
+            item: ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", section: .Actions, go: .Panel(.Import) }
+        })
+    }
+    for host in fleet.hosts {
+        if !host.is_followed || host.phase == .Live { continue }
+        let hlabel: view str = if host.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+        offered.push(Candidate {
+            item: ravine.panels.JumpItem {
+                title: "Reconnect now", detail: hlabel.to_owned(), shortcut: "⌘R"
+                section: .Actions, go: .Reconnect { host: host.index }
+            }
+        })
+    }
+
+    // At rest: return all non-search-only items in section order.
+    if !searching {
+        let out: Vec<ravine.panels.JumpItem> = []
+        for c in move offered { if !c.search_only { out.push(move c.item) } }
+        return out
+    }
+
+    // While searching: prepend parsed receipt span (suppressing raw checkpoint rows when span is present).
+    let out: Vec<ravine.panels.JumpItem> = []
+    let has_receipt = receipt is .Some(_)
+    if move receipt is .Some(r) { out.push(move r) }
+    let words = words_of(needle)
+    let single_cp = parse_single_checkpoint(needle)
+    let some_hold = for c in offered {
+        if has_receipt && c.item.section == .Checkpoints { continue }
+        let hay = std.text.lower("${c.item.title} ${c.item.detail}")
+        if (words.all { w => hay.contains(w) }) { break true }
+    } else { false }
+
+    // Preserve section order while sorting matches by score descending within each section.
+    for section in JUMP_SECTIONS {
+        if has_receipt && section == .Checkpoints { continue }
+        let scored: Vec<(u64, i64)> = []
+        for i in 0..offered.len() {
+            if offered[i].item.section != section { continue }
+            let hay = std.text.lower("${offered[i].item.title} ${offered[i].item.detail}")
+            if some_hold && !(words.all { w => hay.contains(w) }) { continue }
+            let .Some(base) = fuzzy_score(words, hay) else { continue }
+            let bonus: i64 = if std.text.lower(offered[i].item.title) == needle { 100 } else { 0 }
+            let cp_bonus: i64 = if single_cp is .Some(n) && section == .Checkpoints {
+                let exact = "#$n"
+                if offered[i].item.title == exact || offered[i].item.title.starts_with("$exact · ") { 120 } else { 0 }
+            } else { 0 }
+            scored.push((i, base + bonus + cp_bonus))
+        }
+        // Stable descending insertion sort by score.
+        for i in 1..scored.len() {
+            let key = scored[i]
+            let j = i
+            while j > 0 && scored[j - 1].1 < key.1 {
+                scored[j] = scored[j - 1]
+                j -= 1
+            }
+            scored[j] = key
+        }
+        let cap = if section == .Checkpoints { std.num.min(scored.len(), MAX_SEARCH_CHECKPOINTS) } else { scored.len() }
+        for k in 0..cap {
+            let src = offered[scored[k].0].item
+            out.push(ravine.panels.JumpItem {
+                title: src.title.clone(), detail: src.detail.clone(), go: src.go, section: src.section
+                shortcut: src.shortcut.clone(), spoken: src.spoken.clone(), computer: src.computer, is_disabled: src.is_disabled
+            })
+        }
+    }
+    out
+}
+
+/// Reads checkpoints for all followed computers from the presenter and builds Jump to's palette.
+priv fn jump_items(
+    s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
+    clock: ravine.presenter.Clock, mut scratch: std.bytes.Bytes,
+) -> Vec<ravine.panels.JumpItem> needs { ravine.presenter.PresenterApi } {
+    let checkpoints: Vec<JumpCheckpoint> = []
+    let reading_cps = false
+    for host in fleet.hosts {
+        if !host.is_followed { continue }
+        for c in host.computers {
+            let query = aux(host.index, .Checkpoints(ravine.presenter.OfComputer { computer: c.id }))
+            if move got<ravine.presenter.Kept<ravine.presenter.Checkpoints>>(query, mut scratch) is .Some(ans) {
+                if move ans.value is .Some(cps) {
+                    for row in move cps.rows {
+                        checkpoints.push(JumpCheckpoint { host: host.index, computer: c.id, computer_name: c.name.clone(), row })
+                    }
+                } else if host.phase == .Live && ans.code == 0 {
+                    reading_cps = true
+                }
+            } else if host.phase == .Live {
+                reading_cps = true
+            }
+        }
+    }
+    jump_items_from(s, fleet, engines, checkpoints, reading_cps, clock)
 }
