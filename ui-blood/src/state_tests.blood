@@ -721,6 +721,7 @@ test "what a job answered is read from its text" {
     assert key[3] == 'd'
     assert (try key_of("{\"v\":10,\"id\":4,\"state\":\"ended\",\"code\":26}", mut key)).err() == .Some(Error { code: 26 })
     assert (try key_of("{\"v\":10,\"id\":4,\"state\":\"ended\",\"code\":0}", mut key)).err() == .Some(Error { code: PROTOCOL_VIOLATION })
+    assert (try key_of("{\"v\":10,\"id\":4,\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"key\",\"data\":\"\"}}", mut key)).err() == .Some(Error { code: PROTOCOL_VIOLATION })
     assert (try key_of("{\"v\":10,\"id\":4,\"state\":\"ended\",\"code\":0,\"result\":{\"kind\":\"later\"}}", mut key)).err() == .Some(Error { code: PROTOCOL_VIOLATION })
 }
 

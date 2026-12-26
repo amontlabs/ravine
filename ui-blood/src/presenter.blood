@@ -1791,6 +1791,7 @@ priv fn key_of(text: [u8], mut key: [u8]) -> PreviewKey fails { Error } {
         if kind == "forgotten" { return .Forgotten }
         if kind != "key" { fail Error { code: PROTOCOL_VIOLATION } }
         let held = result.field("data")?.as_str_raw()?
+        if held.is_empty() { fail Error { code: PROTOCOL_VIOLATION } }
         if held.len() > key.len() { fail Error { code: BUFFER_TOO_SMALL } }
         for i in 0..held.len() { key[i] = held[i] }
         .Key(held.len())

@@ -13,7 +13,8 @@ priv const BAD_SEQ: u64 = 5
 priv const SERVER_HISTORY: str = "000000000000000000000000000000b1"
 priv const NOT_SHOWN: str = r#"{"v":10,"is_shown":false}"#
 /// The key the fake's preview proxy asks for.
-priv const FAKE_KEY: str = "5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a"
+pub const FAKE_PREVIEW_KEY: str = "5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a"
+priv const FAKE_KEY: str = FAKE_PREVIEW_KEY
 
 priv const HOST_MAC: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"none","code":0,"engine_version":10,
 "recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":2,"computers":[
@@ -108,7 +109,7 @@ priv const DIFF_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,
 priv fn mac_history(rebuilds: u64) -> str { "000000000000000000000000000000a${1 + rebuilds % 9}" }
 
 /// `answer` is what it gives once it ends, as JSON, or empty.
-priv struct FakeJob { id: u64, what: JobWhat, answer: str = "" }
+priv struct FakeJob { id: u64, what: JobWhat, answer: str = "", state: JobState = .Ended, host: u32 = 0 }
 
 /// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
 priv fn fake_local(op: str) -> str {
@@ -136,6 +137,16 @@ priv struct FakePresenter {
     priv export_file_override: Option<str> = .None
     /// When set, `recipes_list` local job returns this raw JSON result instead of the default fixture.
     priv recipes_override: Option<str> = .None
+    /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
+    /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
+    /// and holding `PreviewKey` jobs in `UnderWay` until released.
+    priv preview_ports: Option<str> = .None
+    priv keep_ports_on_rebuild: bool = false
+    priv auto_open_preview: bool = false
+    priv preview_seq_error: Option<i32> = .None
+    priv preview_sequences: Vec<SequenceRow> = []
+    priv preview_key_override: Option<str> = .None
+    priv hold_preview_key: bool = false
     /// The jobs asked for and not read yet.
     priv jobs: Vec<FakeJob> = []
     priv last_id: u64 = 0
@@ -390,11 +401,23 @@ priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool) -> str {
 }
 
 priv fn fake_jobs(jobs: Vec<FakeJob>) -> str {
-    std.json.encode([JobRow { id: job.id, host: .Some(0), what: job.what, state: .Ended, code: 0 } for job in jobs])
+    std.json.encode([JobRow { id: job.id, host: .Some(job.host), what: job.what, state: job.state, code: 0 } for job in jobs])
+}
+
+/// Replaces the `"ports":[...]` array in a projection JSON with `ports_json`.
+priv fn with_ports(projection: str, ports_json: str) -> str {
+    let mac_default = "\"ports\":[{\"id\":2,\"computer\":7,\"guest_port\":3000,\"host_port\":3000,\"kind\":\"forward\",\"state\":\"open\",\"expires_awake_ns\":0,\n\"granted_by\":\"you\"}]"
+    if projection.contains(mac_default) {
+        return std.text.replace(projection, mac_default, "\"ports\":$ports_json")
+    }
+    std.text.replace(projection, "\"ports\":[]", "\"ports\":$ports_json")
 }
 
 /// What the fake answers to `q`, a job's result apart.
-priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool) -> str fails { Error } {
+priv fn fake_answer(
+    q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
+    preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>,
+) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
         .Fleet => {
@@ -402,8 +425,13 @@ priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, pol
             "{\"v\":10,\"hosts\":[$mac,$HOST_SERVER]}"
         }
         .Projection(of) => match of.host {
-            0 => if rebuilds == 0 { std.text.replace(PROJECTION_MAC, "MAC_HISTORY", history) } else {
-                bare_projection(history, 7, "fresh-start")
+            0 => {
+                let base = if rebuilds == 0 { std.text.replace(PROJECTION_MAC, "MAC_HISTORY", history) } else {
+                    bare_projection(history, 7, "fresh-start")
+                }
+                if preview_ports is .Some(ports_json) && (rebuilds == 0 || keep_ports_on_rebuild) {
+                    with_ports(base, ports_json)
+                } else { base }
             }
             1 => bare_projection(SERVER_HISTORY, 3, "docs-site")
             _ => fail Error { code: INVALID_ARGUMENT }
@@ -412,6 +440,9 @@ priv fn fake_answer(q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, pol
             if of.host > 1 { fail Error { code: INVALID_ARGUMENT } }
             let of_mac = of.host == 0
             let text = if of_mac && rebuilds == 0 { ACTIONS_MAC } else { ACTIONS_NONE }
+            if of_mac && !sequences.is_empty() {
+                text = std.text.replace(text, "\"sequences\":[]", "\"sequences\":${std.json.encode(sequences)}")
+            }
             std.text.replace(text, "THE_JOBS", if of_mac { fake_jobs(jobs) } else { "[]" })
         }
         .RecordRows(rows) => {
@@ -466,6 +497,22 @@ pub service PresenterApi.FakeControl {
     fn set_export_file_result(raw: Option<str>)
     /// Overrides the JSON result returned for a `recipes_list` local job.
     fn set_recipes_result(raw: Option<str>)
+    /// When enabled, `Do.Preview` automatically opens a preview proxy port (id=9, host_port=49152) on host 0.
+    fn set_preview_auto(on: bool)
+    /// Overrides the `ports` array returned for host 0, optionally keeping it after `rebuild*`.
+    fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool)
+    /// Overrides the full `JobResult` JSON returned for `PreviewKey` jobs.
+    fn set_preview_key_override(raw: Option<str>)
+    /// Causes subsequent `Do.Preview` sequences on host 0 to stop with `code`.
+    fn set_preview_seq_error(code: Option<i32>)
+    /// Keeps new `PreviewKey` jobs in `UnderWay` until `release_preview_key()` is called.
+    fn hold_preview_key(hold: bool)
+    /// Marks all held `PreviewKey` jobs as `Ended` and raises `TOPIC_JOBS`.
+    fn release_preview_key()
+    /// Rebuilds host 0's engine (advancing history) while keeping presenter-wide jobs intact.
+    fn rebuild_keeping_jobs()
+    /// Whether job `id` is still stored unread in the fake presenter.
+    fn has_job(id: u64) -> bool
 }
 
 /// A presenter in memory, the same at each `provide`, which answers once opened and refuses what the
@@ -504,6 +551,38 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn clear_reads() { state.with_mutex { s => s.reads.clear() } }
     fn set_export_file_result(raw: Option<str>) { state.with_mutex { s => s.export_file_override = raw.clone() } }
     fn set_recipes_result(raw: Option<str>) { state.with_mutex { s => s.recipes_override = raw.clone() } }
+    fn set_preview_auto(on: bool) { state.with_mutex { s => s.auto_open_preview = on } }
+    fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool) {
+        state.with_mutex { s =>
+            s.preview_ports = ports_json.clone()
+            s.keep_ports_on_rebuild = keep_on_rebuild
+            s.moved(TOPIC_PROJECTION)
+        }
+    }
+    fn set_preview_key_override(raw: Option<str>) { state.with_mutex { s => s.preview_key_override = raw.clone() } }
+    fn set_preview_seq_error(code: Option<i32>) {
+        state.with_mutex { s =>
+            s.preview_seq_error = code
+            if code is .None { s.preview_sequences.clear() }
+        }
+    }
+    fn hold_preview_key(hold: bool) { state.with_mutex { s => s.hold_preview_key = hold } }
+    fn release_preview_key() {
+        state.with_mutex { s =>
+            for job in mut s.jobs {
+                if job.what == .PreviewKey && job.state != .Ended { job.state = .Ended }
+            }
+            s.moved(TOPIC_JOBS)
+        }
+    }
+    fn rebuild_keeping_jobs() {
+        state.with_mutex { s =>
+            s.rebuilds += 1
+            s.arrived = 0
+            s.moved(TOPIC_ALL)
+        }
+    }
+    fn has_job(id: u64) -> bool { state.with_mutex { s => s.jobs.any { job => job.id == id } } }
 
     fn open(config: str) fails { Error } {
         if (state.with_mutex { s => s.is_open }) { fail Error { code: ALREADY_INITIALIZED } }
@@ -567,8 +646,19 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         state.with_mutex { s =>
             s.last_id += 1
             s.acts.push(move sent)
-            if job is .Some(what) {
-                s.jobs.push(FakeJob { id: s.last_id, what, answer: answer.clone() })
+            if asked.do is .Preview(of) && asked.host == 0 {
+                if s.preview_seq_error is .Some(code) {
+                    s.preview_sequences.push(SequenceRow { id: s.last_id, steps: 1, at: 0, action: 0, state: .Stopped, code })
+                    s.moved(TOPIC_ACTIONS)
+                } else if s.auto_open_preview && s.preview_ports is .None {
+                    s.preview_ports = .Some("[{\"id\":2,\"computer\":${of.computer},\"guest_port\":${of.guest_port},\"host_port\":3000,\"kind\":\"forward\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"},{\"id\":9,\"computer\":${of.computer},\"guest_port\":0,\"host_port\":49152,\"kind\":\"preview\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"}]")
+                    s.moved(TOPIC_PROJECTION | TOPIC_ACTIONS)
+                } else {
+                    s.moved(TOPIC_ACTIONS)
+                }
+            } else if job is .Some(what) {
+                let job_state: JobState = if what == .PreviewKey && s.hold_preview_key { .UnderWay } else { .Ended }
+                s.jobs.push(FakeJob { id: s.last_id, what, answer: answer.clone(), state: job_state, host: asked.host })
                 s.moved(TOPIC_JOBS)
             } else {
                 s.moved(TOPIC_ACTIONS)
@@ -582,30 +672,40 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         let q = taken<Query>(query)?
         state.with_mutex { s => s.reads.push(query.clone()) }
         if q is .JobResult(of) {
-            // A job is read once: it is forgotten with the answer that holds it.
-            let found: Option<(JobWhat, str)> = state.with_mutex { s =>
+            // An ended job is read once: it is forgotten with the answer that holds it.
+            let found: Option<(JobWhat, str, JobState, u32, Option<str>)> = state.with_mutex { s =>
                 let at = s.jobs.find_index { job => job.id == of.id }
-                let job: Option<(JobWhat, str)> = if at is .Some(i) { .Some((s.jobs[i].what, s.jobs[i].answer.clone())) } else { .None }
-                s.jobs.retain { job => job.id != of.id }
-                if job is .Some(_) { s.moved(TOPIC_JOBS) }
+                let job: Option<(JobWhat, str, JobState, u32, Option<str>)> = if at is .Some(i) {
+                    .Some((s.jobs[i].what, s.jobs[i].answer.clone(), s.jobs[i].state, s.jobs[i].host, s.preview_key_override.clone()))
+                } else { .None }
+                if job is .Some((_, _, .Ended, _, _)) {
+                    s.jobs.retain { j => j.id != of.id }
+                    s.moved(TOPIC_JOBS)
+                }
                 job
             }
-            let .Some((what, answer)) = found else { fail Error { code: INVALID_ARGUMENT } }
+            let .Some((what, answer, job_state, host, key_override)) = found else { fail Error { code: INVALID_ARGUMENT } }
+            if what == .PreviewKey && job_state == .Ended && key_override is .Some(raw) {
+                out.push_str(raw)
+                return
+            }
             // The job's own fields come after the version, as the presenter writes them.
-            let row = versioned(std.json.encode(JobRow { id: of.id, host: .Some(0), what, state: .Ended, code: 0 }))
+            let row = versioned(std.json.encode(JobRow { id: of.id, host: .Some(host), what, state: job_state, code: 0 }))
             let key = ",\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$FAKE_KEY\"}"
-            let result = if what == .PreviewKey { key } else if answer.is_empty() { "" } else { ",\"result\":$answer" }
+            let result = if job_state != .Ended { "" } else if what == .PreviewKey { key } else if answer.is_empty() { "" } else { ",\"result\":$answer" }
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs, poll_fleet) = state.with_mutex { s =>
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences) = state.with_mutex { s =>
             (
                 Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
-                [FakeJob { id: job.id, what: job.what } for job in s.jobs],
+                [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
                 s.shown.contains("\"poll_fleet\":true"),
+                s.preview_ports.clone(), s.keep_ports_on_rebuild,
+                [seq for seq in s.preview_sequences],
             )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?
@@ -658,6 +758,12 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
 }
 
+/// Metadata recorded for one `MacShellApi.Fake.preview_open` call (never holds raw key bytes).
+pub struct PreviewOpened {
+    pub id: u64, pub computer: u64, pub proxy_port: u16, pub url: str, pub store: str
+    pub ports: Vec<u32>, pub key_len: u64, pub key_matched: bool, pub key_wiped: bool
+}
+
 priv struct FakeMac {
     priv calls: Vec<str> = []
     /// What the Mac has to tell, oldest first.
@@ -671,6 +777,9 @@ priv struct FakeMac {
     priv data: str = "/fake/data"
     priv font_count: u32 = 6
     priv recipe_error: str = ""
+    priv preview_open_ok: bool = true
+    priv expected_preview_key: str = ""
+    priv preview_opens: Vec<PreviewOpened> = []
 }
 
 /// One second after the last line of the fake's records.
@@ -694,6 +803,13 @@ pub service MacShellApi.FakeControl {
     fn set_font_count(n: u32)
     /// Sets the error text returned by `recipe_error`.
     fn set_recipe_error(text: str)
+    /// Sets whether `preview_open` returns true or false.
+    fn set_preview_open_ok(ok: bool)
+    /// Sets the exact key string `preview_open` checks received key bytes against before wiping.
+    fn expect_preview_key(expected: str)
+    /// Every `preview_open` call recorded, in order (without storing secret bytes).
+    fn preview_opens() -> Vec<PreviewOpened>
+    fn clear_preview_opens()
     /// Every call that drew or changed something, in order: its name, then what it was given.
     fn calls() -> Vec<str>
     fn clipboard() -> str
@@ -713,6 +829,20 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn leave_fonts_out() { state.with_mutex { s => s.font_count = 0 } }
     fn set_font_count(n: u32) { state.with_mutex { s => s.font_count = n } }
     fn set_recipe_error(text: str) { state.with_mutex { s => s.recipe_error = text.clone() } }
+    fn set_preview_open_ok(ok: bool) { state.with_mutex { s => s.preview_open_ok = ok } }
+    fn expect_preview_key(expected: str) { state.with_mutex { s => s.expected_preview_key = expected.clone() } }
+    fn preview_opens() -> Vec<PreviewOpened> {
+        state.with_mutex { s =>
+            [
+                PreviewOpened {
+                    id: p.id, computer: p.computer, proxy_port: p.proxy_port, url: p.url.clone(), store: p.store.clone()
+                    ports: p.ports.clone(), key_len: p.key_len, key_matched: p.key_matched, key_wiped: p.key_wiped
+                }
+                for p in s.preview_opens
+            ]
+        }
+    }
+    fn clear_preview_opens() { state.with_mutex { s => s.preview_opens.clear() } }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
@@ -777,8 +907,21 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn text_pane_hide(host: u64) { note(state, "text_pane_hide") }
     fn preview_open(preview: Preview, mut key: [u8]) -> bool {
         note(state, "preview_open ${preview.id} ${preview.url} key=${key.len()}")
+        let (ok, expected) = state.with_mutex { s => (s.preview_open_ok, s.expected_preview_key.clone()) }
+        let matched = key.len() == expected.len() && for i in 0..key.len() {
+            if key[i] != expected.byte(i) { break false }
+        } else { true }
+        let key_len = key.len()
         std.mem.volatile_zero(mut key)
-        true
+        let wiped = for i in 0..key.len() { if key[i] != 0u8 { break false } } else { true }
+        state.with_mutex { s =>
+            s.preview_opens.push(PreviewOpened {
+                id: preview.id, computer: preview.computer, proxy_port: preview.proxy_port
+                url: preview.url.clone(), store: preview.store.clone(), ports: preview.ports.clone()
+                key_len, key_matched: matched, key_wiped: wiped
+            })
+        }
+        ok
     }
     fn preview_allow(preview: u64, ports: [u32]) { note(state, "preview_allow $preview") }
     fn preview_close(preview: u64) { note(state, "preview_close $preview") }

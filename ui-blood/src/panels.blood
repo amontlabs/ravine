@@ -57,6 +57,8 @@ priv struct Said { page: Servers, uninstalling: Option<u32> }
 pub struct Drafts {
     /// The row of Jump to that Return opens.
     pub cursor: u64 = 0
+    /// The row of Switcher highlighted by Up/Down, or None until keyboard navigation starts.
+    pub switcher_cursor: Option<u64> = .None
     /// The computer to set up: its name, host, network mode, optional recipe index, and optional copy-in.
     pub name: str = ""
     pub server: u32 = 0
@@ -152,6 +154,7 @@ pub enum Event {
     Text { field: Field, text: str }
     Tick(Tick)
     Cursor(u64)
+    SwitcherCursor(u64)
     /// Go where the row of Jump to at this place goes.
     Go(u64)
     Server(u32)
@@ -191,7 +194,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
                 .Install(_) | .Enable(_) | .Disable(_) | .Remove(_) => [.Act(action)]
             }
         }
-        .Text { .. } | .Tick(_) | .Cursor(_) | .Server(_) | .Mode(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
+        .Text { .. } | .Tick(_) | .Cursor(_) | .SwitcherCursor(_) | .Server(_) | .Mode(_) | .Recipe(_) | .Show(_) | .Inspect(_) | .Local(_) => []
     }
 }
 
@@ -283,6 +286,7 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
         .Tick(.IncludeEnv) => d.include_env = !d.include_env
         .Tick(.HttpsRemotes) => d.https_remotes = !d.https_remotes
         .Cursor(at) => d.cursor = at
+        .SwitcherCursor(at) => d.switcher_cursor = .Some(at)
         // What is typed in Jump to lists other things: Return opens the first of them.
         .State(.Search(_)) | .Go(_) => d.cursor = 0
         .Server(host) => {
@@ -315,6 +319,7 @@ pub fn Drafts.apply(mut d: Drafts, catalog: [Entry], move e: Event, sent: bool) 
 /// nothing ticked that sends more than the person chose, the page of a server that is gone is the list, and
 /// what a page says of its server is put in words once, not in each frame.
 pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.presenter.Fleet, uninstalling: Option<u32>) {
+    if s.overlay != .Some(.Switcher) { d.switcher_cursor = .None }
     if s.overlay != .Some(.Import) {
         d.include_ignored = false
         d.include_env = false
@@ -450,19 +455,46 @@ priv fn draw_jump<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsD
 priv fn draw_switcher<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     title(mut v, "Computers", look)
+    let (total, active_ix): (u64, u64) = (0, 0)
+    for host in data.fleet.hosts {
+        if !host.is_followed { continue }
+        for c in host.computers {
+            let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
+            if s.place == place { active_ix = total }
+            total += 1
+        }
+    }
+    if total > 0 {
+        let last = total - 1
+        let cursor = std.num.min(data.drafts.switcher_cursor ?? active_ix, last)
+        let (ix, target): (u64, Option<ravine.state.Place>) = (0, .None)
+        for host in data.fleet.hosts {
+            if !host.is_followed { continue }
+            for c in host.computers {
+                if ix == cursor { target = .Some(.Workspace { host: host.index, computer: c.id }) }
+                ix += 1
+            }
+        }
+        v.key(.Down, ui.Mods {}, send(.SwitcherCursor(std.num.min(cursor + 1, last))))
+        v.key(.Up, ui.Mods {}, send(.SwitcherCursor(cursor.saturating_sub(1))))
+        if target is .Some(place) { v.key(.Enter, ui.Mods {}, send(.State(.Open(place)))) }
+    }
     v.scroll("list", ui.Box { max_h: LIST }) { mut v =>
         let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
         let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let items = items_of(mut v, look)
+        let ix: u64 = 0
         for host in data.fleet.hosts {
             if !host.is_followed { continue }
             for c in host.computers {
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-                item(mut v, "computer", (host.index.to_u64() << 32) | c.id, c.name, s.place == place, items, send(.State(.Open(place)))) { mut v =>
+                let is_picked = if data.drafts.switcher_cursor is .Some(cur) { ix == std.num.min(cur, total.saturating_sub(1)) } else { s.place == place }
+                item(mut v, "computer", (host.index.to_u64() << 32) | c.id, c.name, is_picked, items, send(.State(.Open(place)))) { mut v =>
                     ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
                     v.text("name", c.name, name)
                     v.text_box("state", ravine.parts.state_word(c), .Fill, .Hug, quiet)
                 }
+                ix += 1
             }
         }
         if (data.actions.under_way.any { a => a.key.what == .NewComputer }) {

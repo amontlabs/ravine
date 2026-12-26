@@ -183,6 +183,10 @@ pub enum Event {
     ClearFilters
     /// A line of History was picked, or let go of.
     Pick(RowId)
+    /// A line of History was stepped to with Up/Down (never toggles off at list bounds).
+    SelectHistory(RowId)
+    /// Opens the picked History line's computer (or checkpoint receipt) via Enter.
+    OpenPicked
     /// Takes back what a line of History did, asking first when that is a restore.
     Revert { row: RowId, pin: ravine.state.Pin }
     Restore
@@ -211,6 +215,19 @@ pub enum Event {
 pub fn naming_field(overview: ui.Id, fleet: ravine.presenter.Fleet, naming: Naming) -> Option<ui.Id> {
     let card = overview.child("overview").child("lanes").child("all").child("cards").index(spot_of(fleet, naming.host, naming.computer)?.lane)
     .Some(card.child("face").child("card").child("naming").child("name").child("field"))
+}
+
+/// The `pick` button of the History row `target`, so keyboard stepping keeps focus on the active row.
+pub fn history_row_id(overview: ui.Id, entries: [Entry], hosts: [ravine.presenter.Engine], target: RowId) -> Option<ui.Id> {
+    let count = entries.len()
+    for i in 0..count {
+        let state = hosts[entries[i].host]
+        let row = state.history.rows[entries[i].row]
+        if state.host == target.host && row.seq == target.seq && row.time_ns == target.time_ns {
+            return .Some(overview.child("overview").child("history").child("list").index(count - 1 - i).child("entry").child("pick"))
+        }
+    }
+    .None
 }
 
 /// How far the chamber of a card is open beside its aperture. It opens once the pointer has stood on the aperture
@@ -305,8 +322,9 @@ pub fn Screen.history_query(screen: Screen, host: u32) -> ravine.presenter.Query
     })
 }
 
-/// Lets go of what Escape lets go of on Overview before anything else: the chamber beside an aperture, then the fork
-/// being named and the restore asked about. Whether there was one: the window's own Escape is for when there was none.
+/// Lets go of what Escape lets go of on Overview before anything else: the chamber beside an aperture, the
+/// swept receipt, the fork being named or restore asked about, then the picked History row. Whether there
+/// was one: the window's own Escape is for when there was none.
 pub fn Screen.escape(mut screen: Screen) -> bool {
     if screen.preview != .Idle {
         screen.let_go()
@@ -316,10 +334,16 @@ pub fn Screen.escape(mut screen: Screen) -> bool {
         screen.sweep = .None
         return true
     }
-    let held = screen.naming is .Some(_) || screen.restoring is .Some(_)
-    screen.naming = .None
-    screen.restoring = .None
-    held
+    if screen.naming is .Some(_) || screen.restoring is .Some(_) {
+        screen.naming = .None
+        screen.restoring = .None
+        return true
+    }
+    if screen.picked is .Some(_) {
+        screen.picked = .None
+        return true
+    }
+    false
 }
 
 /// Keeps the screen true to the engines: call it when a state or a History was read again. What was asked
@@ -399,6 +423,18 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
         }
         .ClearFilters => { screen.search = ""; screen.categories = [false; 5]; screen.history_top = 0.0 }
         .Pick(row) => { screen.picked = if screen.picked == .Some(row) { .None } else { .Some(row) } }
+        .SelectHistory(row) => { screen.picked = .Some(row) }
+        .OpenPicked => {
+            let .Some(id) = screen.picked else { return [] }
+            let .Some(found) = row_of(hosts, id) else { return [] }
+            let .Some(computer) = found.computer else { return [] }
+            if spot_of(fleet, id.host, computer) is .None { return [] }
+            let same_history = hosts.any { h => h.host == id.host && found.history == .Some(h.projection.history.clone()) }
+            if same_history && found.revert is .Some(.Checkpoints(.Restore(to))) {
+                return [.Open(.Workspace { host: id.host, computer }), .Span(.Receipt { from: 0, to: to.checkpoint })]
+            }
+            return [.Open(.Workspace { host: id.host, computer })]
+        }
         .Revert { row, pin } => {
             let .Some(found) = row_of(hosts, row) else { return [] }
             let .Some(call) = found.revert else { return [] }
@@ -1061,6 +1097,12 @@ priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f3
 @derive(Copy)
 priv struct RowInks { time: ui.StyleId, name: ui.StyleId, quiet: ui.StyleId, title: ui.StyleId }
 
+priv fn entry_row_id(data: OverviewData, i: u64) -> RowId {
+    let state = data.hosts[data.history[i].host]
+    let row = state.history.rows[data.history[i].row]
+    RowId { host: state.host, seq: row.seq, time_ns: row.time_ns }
+}
+
 /// The rows of History. Alone on the screen they take all the room it has, and under the lanes the height
 /// they were dragged to.
 priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, size: ui.Size, is_whole: bool, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -1089,8 +1131,18 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
             for i in at.first..at.end {
                 let state = data.hosts[data.history[i].host]
                 // Counted from the oldest, a row keeps its key while others come over it.
-                draw_entry(mut v, s, data, state, state.history.rows[data.history[i].row], count - 1 - i, size.w, inks, look, send)
+                draw_entry(mut v, s, data, state, state.history.rows[data.history[i].row], i, count, size.w, inks, look, send)
             }
+        }
+        if is_whole && s.overlay is .None && s.popover is .None && data.screen.restoring is .None && data.screen.naming is .None {
+            let cur: Option<u64> = .None
+            if data.screen.picked is .Some(picked) {
+                for i in 0..count { if entry_row_id(data, i) == picked { cur = .Some(i); break } }
+            }
+            let down_ix = match cur { .None => 0, .Some(i) => std.num.min(i + 1, count - 1) }
+            let up_ix = match cur { .None => count - 1, .Some(i) => i.saturating_sub(1) }
+            v.key(.Down, ui.Mods {}, send(.SelectHistory(entry_row_id(data, down_ix))))
+            v.key(.Up, ui.Mods {}, send(.SelectHistory(entry_row_id(data, up_ix))))
         }
         v.on_input { move e => match e.kind {
             .Wheel { dy, .. } => .Send(send(.Scroll { dy, most: count.to_f32() * row - e.rect.h }))
@@ -1099,20 +1151,27 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
     }
 }
 
-priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow, key: u64, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow, i: u64, count: u64, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let key = count - 1 - i
     let id = RowId { host: state.host, seq: row.seq, time_ns: row.time_ns }
+    let is_picked = data.screen.picked == .Some(id)
     let restoring = data.screen.restoring is .Some(asked) && asked.row == id
     let is_reached = data.fleet.hosts.any { host => host.index == state.host && host.phase == .Live }
     let revert = if is_reached && row.revert is .Some(call) { if call is .Checkpoints(.Restore(_)) { "Restore…" } else { "Undo" } } else { "" }
     let side: f32 = if revert.is_empty() { 0.0 } else { ravine.parts.button_width(mut v, revert, look) + 8.0 }
-    let lit = v.style(ui.Style { bg: .Some(if data.screen.picked == .Some(id) { look.palette.e2 } else { look.palette.e1 }) })
+    let lit = v.style(ui.Style { bg: .Some(if is_picked { look.palette.e2 } else { look.palette.e1 }) })
     v.row_ix(key, ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center, style: lit }) { mut v =>
         if restoring {
             draw_restoring(mut v, data, width, inks, look, send)
             return
         }
         v.stack("entry", ui.Box { h: .Fill }) { mut v =>
-            ravine.parts.pick_area(mut v, row.title, "", if data.screen.picked == .Some(id) { .On } else { .Off }, send(.Pick(id)), look)
+            ravine.parts.pick_area(mut v, row.title, "", if is_picked { .On } else { .Off }, send(.Pick(id)), look)
+            if is_picked {
+                v.on_key(.Down, ui.Mods {}, send(.SelectHistory(entry_row_id(data, std.num.min(i + 1, count - 1)))))
+                v.on_key(.Up, ui.Mods {}, send(.SelectHistory(entry_row_id(data, i.saturating_sub(1)))))
+                v.on_key(.Enter, ui.Mods {}, send(.OpenPicked))
+            }
             v.row("line", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.decorative()
                 v.text_box("time", if row.time_ns is .Some(ns) { ravine.parts.clock(ns, data.utc_offset_s) } else { "Recent" }, .Fixed(64.0), .Fixed(16.0), inks.time)

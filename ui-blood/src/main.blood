@@ -137,6 +137,8 @@ priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     }
     for i in 0..LENS_CODES.len() {
         if app.lens_keys[i] != 0 { v.key(.Char { ch: app.lens_keys[i] }, ui.Mods {}, .State(.Key(LENS_CODES[i]))) }
+        let digit: u32 = 49 + i.to_u32()
+        if app.lens_keys[i] != digit { v.key(.Char { ch: digit }, ui.Mods { shift: true }, .State(.Key(LENS_CODES[i]))) }
     }
 }
 

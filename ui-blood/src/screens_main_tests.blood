@@ -314,7 +314,7 @@ priv fn App.take(mut app: App, move msg: Msg) {
                 window: app.window, inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }, ssh: app.ssh
                 host: 0, computer: 1, last
                 diff: if app.diff.value is .Some(d) { .Some(d) } else { .None }
-                hosts: app.totals
+                hosts: app.totals, exchanges: app.exchanges
             }
             if event is .ExportFile { format, pin, host, computer, from, to } {
                 assert pin == ravine.state.Pin.of(app.state, 0) && host == 0 && computer == 1
@@ -328,7 +328,16 @@ priv fn App.take(mut app: App, move msg: Msg) {
 }
 
 priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let focus_row = msg is .Workspace(.Step(_))
+    let focus_history: Option<ravine.overview.RowId> = if msg is .Overview(.SelectHistory(row)) { .Some(row) } else { .None }
     app.take(move msg)
+    let stage = ui.key("window").child("page").child("body").child("stage")
+    if focus_row {
+        if ravine.workspace.selected_row_id(stage, app.state, workspace_data(app)) is .Some(id) { cmds.focus(id) }
+    }
+    if focus_history is .Some(row) {
+        if ravine.overview.history_row_id(stage, app.entries, app.hosts, row) is .Some(id) { cmds.focus(id) }
+    }
     cmds
 }
 
@@ -2052,8 +2061,8 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
     show(mut w, app)
     for (id, expected) in [
         (spine.child("now"), "Back to Live (R)"),
-        (spine.child("cap").child("5"), "Copy receipt as Markdown"),
-        (spine.child("cap").child("6"), "Export receipt"),
+        (spine.child("cap").child("5"), "Copy receipt as Markdown (⌘⇧C)"),
+        (spine.child("cap").child("6"), "Export receipt (⌘⇧E)"),
         (spine.child("cap").child("7"), "Fork from checkpoint"),
         (spine.child("cap").child("8"), "Restore to checkpoint"),
         (bar.child("span"), "Back to Live (R)"),
@@ -2508,4 +2517,104 @@ test "Pass 2B MEDIUM #8: Overview ShowLine resets Span to Live and clears Filter
     let show_msgs = ov.overview.apply(ov.state, ov.fleet, ov.hosts, .ShowLine { host: 0, computer: 1, seq: 1199 })
     assert show_msgs.any { m => m is .Span(.Live) }
     assert show_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter {} }
+}
+
+test "Receipt Cmd+Shift+C / Cmd+Shift+E shortcuts, Workspace Up/Down/Enter navigation, and Overview History keyboard navigation + Escape unwind" {
+    // 1. Receipt shortcuts Cmd+Shift+C (copy Markdown) and Cmd+Shift+E (toggle Export menu) only fire in Receipt mode.
+    let rec = App.at(.Dark, .Record)
+    let rw = open(rec)
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let before_live = rec.effects.len()
+    play(mut rw, mut rec, [.Key { key: .Char { ch: 'C' }, mods: cmd_shift }, .Key { key: .Char { ch: 'E' }, mods: cmd_shift }])
+    assert rec.effects.len() == before_live && rec.state.popover is .None
+
+    rec.told(.Span(.Receipt { from: 9, to: 12 }))
+    show(mut rw, rec)
+    play(mut rw, mut rec, [.Key { key: .Char { ch: 'C' }, mods: cmd_shift }])
+    assert rec.effects.any { e => e is .Act(a) && a.do is .ExportReceipt(exp) && exp.format == .Markdown }
+    play(mut rw, mut rec, [.Key { key: .Char { ch: 'e' }, mods: cmd_shift }])
+    assert rec.state.popover == .Some(.Menu(ravine.workspace.MENU_EXPORT))
+
+    // 2. Workspace Down/Up steps across Record, Diff, Network, Traffic; Enter on focused selected row opens Inspector without breaking buttons.
+    let ws = App.at(.Dark, .Record)
+    let w = open(ws)
+    assert ws.state.rows[0].selected is .None && !ws.state.shows_inspector()
+    play(mut w, mut ws, [.Key { key: .Down }])
+    assert ws.state.rows[0].selected == .Some(ravine.state.LineSelection.at(NEWEST))
+    play(mut w, mut ws, [.Key { key: .Down }])
+    assert ws.state.rows[0].selected == .Some(ravine.state.LineSelection.at(NEWEST - 1))
+    play(mut w, mut ws, [.Key { key: .Up }])
+    assert ws.state.rows[0].selected == .Some(ravine.state.LineSelection.at(NEWEST))
+    play(mut w, mut ws, [.Key { key: .Enter }])
+    assert ws.state.shows_inspector()
+
+    // Diff lens Down/Up + Enter
+    ws.told(.ToggleInspector)
+    ws.told(.Lens(.Diff))
+    show(mut w, ws)
+    play(mut w, mut ws, [.Key { key: .Down }, .Key { key: .Down }])
+    assert ws.workspace.selected_diff == .Some("src/app/server/legacy.py")
+    play(mut w, mut ws, [.Key { key: .Up }])
+    assert ws.workspace.selected_diff == .Some("src/app/server/routes.py")
+    play(mut w, mut ws, [.Key { key: .Enter }])
+    assert ws.state.shows_inspector()
+
+    // Network lens Down/Up + Enter
+    ws.told(.ToggleInspector)
+    ws.told(.Lens(.Network))
+    show(mut w, ws)
+    play(mut w, mut ws, [.Key { key: .Down }])
+    assert ws.workspace.selected_host is .Some(_)
+    play(mut w, mut ws, [.Key { key: .Enter }])
+    assert ws.state.shows_inspector()
+
+    // Traffic lens Down/Up + Enter
+    ws.told(.ToggleInspector)
+    ws.told(.Lens(.Traffic))
+    show(mut w, ws)
+    play(mut w, mut ws, [.Key { key: .Down }])
+    assert !ws.exchanges.is_empty() && ws.state.rows[3].selected == .Some(ravine.state.LineSelection.at(ws.exchanges[0].seq))
+    play(mut w, mut ws, [.Key { key: .Enter }])
+    assert ws.state.shows_inspector()
+
+    // Focused grain_bench still steps calipers on Down/Up (and swallows boundary presses) rather than stepping Record rows.
+    let bench_app = App.at(.Dark, .Record)
+    bench_app.told(.Span(.Receipt { from: 9, to: 12 }))
+    let bw = open(bench_app)
+    let bench_box = bw.rect_of(node(["spine", "bench"])) ?? ui.Rect.zero()
+    assert bench_box.w > 0.0 && bench_box.h > 0.0
+    let (bx, by) = (bench_box.x + bench_box.w / 2.0, bench_box.y + bench_box.h / 2.0)
+    play(mut bw, mut bench_app, [
+        .Move { x: bx, y: by },
+        .Down { x: bx, y: by },
+        .Up { x: bx, y: by },
+        .Key { key: .Down },
+    ])
+    assert bench_app.state.rows[0].selected is .None
+    assert bench_app.workspace.preview == .Some(ravine.parts.Span { from: 5, to: 12 })
+    play(mut bw, mut bench_app, [.Key { key: .Enter }])
+    assert bench_app.state.span == .Receipt { from: 5, to: 12 } && bench_app.workspace.preview is .None
+    // Up narrows back to #9..#12, and another Up at the boundary stays on the bench without leaking to Record rows.
+    play(mut bw, mut bench_app, [.Key { key: .Up }, .Key { key: .Up }])
+    assert bench_app.state.rows[0].selected is .None
+    assert bench_app.workspace.preview == .Some(ravine.parts.Span { from: 9, to: 12 })
+
+    // 3. Overview History Down/Up/Enter navigation & Escape clearing picked row.
+    let ov = App.new(.Dark)
+    ov.overview.mode = .History
+    let ow = open(ov)
+    assert ov.overview.picked is .None
+    play(mut ow, mut ov, [.Key { key: .Down }])
+    let first = ov.overview.picked
+    assert first is .Some(r) && r.seq == 40
+    play(mut ow, mut ov, [.Key { key: .Down }])
+    assert ov.overview.picked is .Some(r) && r.seq == 31
+    play(mut ow, mut ov, [.Key { key: .Up }])
+    assert ov.overview.picked == first
+    assert ov.overview.escape() && ov.overview.picked is .None
+    assert !ov.overview.escape()
+    show(mut ow, ov)
+    // Stepping onto checkpoint row with Restore (#11 at seq 30, 4th entry in latest-first order) and pressing Enter opens its workspace receipt.
+    play(mut ow, mut ov, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Enter }])
+    assert ov.state.place == .Workspace { host: 0, computer: 1 } && ov.state.span == .Receipt { from: 0, to: 11 }
 }

@@ -2502,3 +2502,14 @@ test "Pass 2B LOW #9 & #10: host-scoped Extension under-way in dock, Setup overl
     page.panel.apply(page.catalog, .Server(0), false)
     assert page.panel.server == 0 && page.panel.copy_source == "" && page.panel.copy_dest == "" && !page.panel.copy_dest_edited
 }
+
+test "Switcher supports Up/Down/Enter keyboard navigation and resets cursor on close" {
+    let page = floating(in_computer(), .Switcher)
+    let b = open(page)
+    assert page.panel.switcher_cursor is .None
+    // Initial active computer is host 0 computer 7 (index 0); Down moves to index 1 (host 0 computer 8), Down again to index 2 (host 1 computer 3).
+    b.play(mut page, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Up }])
+    assert page.panel.switcher_cursor == .Some(1)
+    b.play(mut page, [.Key { key: .Down }, .Key { key: .Enter }])
+    assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None && page.panel.switcher_cursor is .None
+}

@@ -303,6 +303,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         .Overview(event) => {
             let is_filter = event is .Search(_) | .Filter(_) | .ClearFilters
             let names = event is .Name(_)
+            let stepped_history: Option<ravine.overview.RowId> = if event is .SelectHistory(row) { .Some(row) } else { .None }
             let jump_seq: Option<u64> = match event {
                 .ApertureRead(.Open { at }) => .Some(at)
                 .ShowLine { seq, .. } => .Some(seq)
@@ -314,6 +315,9 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if moved && jump_seq is .Some(seq) { app.scroll_to_line = .Some(ravine.state.LineSelection.at(seq)) }
             if is_filter { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
             if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, naming) }
+            if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
+                app.focus = ravine.overview.history_row_id(stage(), app.entries, app.engines, row)
+            }
         }
         .Workspace(event) => tell_workspace(mut app, move event)
         .Dock(event) => {
@@ -375,16 +379,20 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
     }
     let filters = event is .Shortcut(.Filter)
     let names = event is .Name(_) | .Shortcut(.Checkpoint)
+    let stepped = event is .Step(_)
     let last: Option<ravine.parts.Span> = if app.row() is .Some(row) { ravine.workspace.last_receipt(row, app.shown.bench) } else { .None }
     let reads = ravine.workspace.Reads {
         window: app.shown.window, inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
         ssh: app.shown.ssh_command, host: app.host(), computer: app.computer() ?? 0, last
         diff: if app.shown.diff.value is .Some(diff) { .Some(diff) } else { .None }
-        hosts: app.shown.totals
+        hosts: app.shown.totals, exchanges: app.shown.exchanges
     }
     for told in move app.workspace.apply(app.s, reads, move event) { tell(mut app, move told) }
     if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
     if names { app.focus = .Some(ravine.workspace.naming_field(floats())) }
+    if stepped {
+        if app.workspace_data() is .Some(data) { app.focus = ravine.workspace.selected_row_id(stage(), app.s, data) }
+    }
 }
 
 /// What the Mac told: the keys of its own views first, then all of it to the state.

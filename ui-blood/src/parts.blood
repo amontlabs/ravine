@@ -1099,6 +1099,21 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
         } else {
             action_area(mut v, label, "", send(.Release))
         }
+        // Focus-owned Up/Down keep caliper stepping ahead of the workspace list's Up/Down shortcuts,
+        // including at caliper boundaries so pressing Up/Down at a limit does not leak to the list.
+        for pressed in [ui.KeyIn.Up, .Down] {
+            let next = match shown {
+                .Some(span) => span.step(pressed, checkpoints)
+                .None => Span.latest(checkpoints)
+            }
+            if next is .Some(span) {
+                v.on_key(pressed, ui.Mods {}, send(.Preview { span }))
+            } else if receipt.preview is .Some(span) {
+                v.on_key(pressed, ui.Mods {}, send(.Preview { span }))
+            } else {
+                v.on_key(pressed, ui.Mods {}, send(.Release))
+            }
+        }
         v.on_input { move e =>
             let .Key { key: pressed, .. } = e.kind else { return .Pass }
             if pressed is .Escape && receipt.preview is .Some(_) { return .Send(send(.Release)) }
