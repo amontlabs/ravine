@@ -249,7 +249,7 @@ fn equalsPrefixSuffix(value: []const u8, prefix: []const u8, suffix: []const u8)
         std.mem.endsWith(u8, value, suffix);
 }
 
-fn isCleanBasePath(base: []const u8) bool {
+fn isCleanBasePath(base: []const u8, allow_any_spaces: bool) bool {
     if (base.len == 0 or base[0] != '/') return false;
     if (std.mem.indexOf(u8, base, " /") != null or std.mem.indexOf(u8, base, " ~") != null) return false;
     for (base) |ch| {
@@ -258,6 +258,7 @@ fn isCleanBasePath(base: []const u8) bool {
     var parts = std.mem.splitScalar(u8, base[1..], '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (!allow_any_spaces and std.mem.indexOfScalar(u8, part, ' ') != null and !std.mem.eql(u8, part, "Application Support")) return false;
     }
     return true;
 }
@@ -266,14 +267,15 @@ fn isCleanBasePath(base: []const u8) bool {
 /// When `data_dir` is supplied, requires an exact match against `data_dir ++ suffix` or a
 /// canonical match where `realpath(value_base) == realpath(data_dir)` (so macOS `/var` vs
 /// `/private/var` or symlinked data dirs match). Otherwise requires a single clean absolute path
-/// ending with `suffix` (rejecting multi-path lists like `"/tmp/evil /Users/.../known_hosts"`).
+/// ending with `suffix`, forbidding spaces outside `"Application Support"` so space-separated
+/// multi-path values like `"/tmp/evil foo/computers/.../known_hosts"` cannot sneak past.
 fn matchesManagedPath(value: []const u8, data_dir: ?[]const u8, suffix: []const u8) bool {
     if (data_dir) |d| {
         const trimmed = std.mem.trimEnd(u8, d, "/");
         if (equalsPrefixSuffix(value, trimmed, suffix)) return true;
         if (value.len <= suffix.len or !std.mem.endsWith(u8, value, suffix)) return false;
         const base = value[0 .. value.len - suffix.len];
-        if (!isCleanBasePath(base)) return false;
+        if (!isCleanBasePath(base, true)) return false;
         var data_buf: sys.PathBuf = undefined;
         const data_z = sys.pathZ(&data_buf, "{s}", .{d}) catch return false;
         var real_data_buf: [sys.path_max]u8 = undefined;
@@ -286,7 +288,7 @@ fn matchesManagedPath(value: []const u8, data_dir: ?[]const u8, suffix: []const 
         return std.mem.eql(u8, real_base, real_data);
     }
     if (value.len <= suffix.len or !std.mem.endsWith(u8, value, suffix)) return false;
-    return isCleanBasePath(value[0 .. value.len - suffix.len]);
+    return isCleanBasePath(value[0 .. value.len - suffix.len], false);
 }
 
 fn among(value: []const u8, values: []const []const u8) bool {
@@ -319,6 +321,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     var fdpass_val: []const u8 = "";
     var host_key_alias: ?[]const u8 = null;
     var user_known_hosts_file: ?[]const u8 = null;
+    var global_known_hosts_file: ?[]const u8 = null;
     var identity_files: usize = 0;
     var first_identity_file: []const u8 = "";
     var extra_identity_file: ?[]const u8 = null;
@@ -361,6 +364,8 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
             host_key_alias = value;
         } else if (same(key, "userknownhostsfile")) {
             user_known_hosts_file = value;
+        } else if (same(key, "globalknownhostsfile")) {
+            global_known_hosts_file = value;
         } else if (same(key, "identityfile")) {
             if (identity_files == 0) {
                 first_identity_file = value;
@@ -431,6 +436,11 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         const got_kh = user_known_hosts_file orelse return refuse(.host_key_checking, "userknownhostsfile", "");
         if (!matchesManagedPath(got_kh, policy.data_dir, kh_suffix)) return refuse(.host_key_checking, "userknownhostsfile", got_kh);
 
+        const got_gkh = global_known_hosts_file orelse return refuse(.host_key_checking, "globalknownhostsfile", "");
+        if (!std.mem.eql(u8, got_gkh, "/dev/null") and !same(got_gkh, "none")) {
+            return refuse(.host_key_checking, "globalknownhostsfile", got_gkh);
+        }
+
         if (identity_files == 0) return refuse(.identity_file, "identityfile", "");
         if (!matchesManagedPath(first_identity_file, policy.data_dir, id_suffix)) return refuse(.identity_file, "identityfile", first_identity_file);
         if (extra_identity_file) |extra| return refuse(.identity_file, "identityfile", extra);
@@ -474,6 +484,8 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
             "the HostKeyAlias Ravine wrote"
         else if (same(r.key, "userknownhostsfile"))
             "the UserKnownHostsFile Ravine wrote"
+        else if (same(r.key, "globalknownhostsfile"))
+            "GlobalKnownHostsFile /dev/null"
         else
             "StrictHostKeyChecking yes" }),
         .local_command => try w.print("the connection allows local commands on your Mac ({s} {s}). Run it with PermitLocalCommand no.", .{ r.key, r.value }),
@@ -508,6 +520,7 @@ const plain =
     \\hostkeyalias ravine-1
     \\identityfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/id_ed25519
     \\userknownhostsfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/known_hosts
+    \\globalknownhostsfile /dev/null
     \\gssapiauthentication no
     \\gssapidelegatecredentials no
     \\identityagent none
@@ -1307,6 +1320,7 @@ test "the proxy command must run the proxy of the machine the computer is on" {
         \\hostkeyalias ravine-1
         \\identityfile /Users/me/Library/Application Support/Ravine/base/id_ed25519
         \\userknownhostsfile /Users/me/Library/Application Support/Ravine/ssh/remote/devbox/1.known_hosts
+        \\globalknownhostsfile /dev/null
         \\gssapiauthentication no
         \\gssapidelegatecredentials no
         \\identityagent none
@@ -1589,5 +1603,23 @@ test "H3: PermitLocalCommand, IdentitiesOnly=no, PKCS11Provider and extra Identi
     switch (judge(extra_cert_out, remote_policy)) {
         .refused => |r| try testing.expectEqual(Reason.identity_file, r.reason),
         .allowed => return error.TestUnexpectedResult,
+    }
+}
+
+test "H1b: GlobalKnownHostsFile bypass and space-injected data_dir-less paths are refused" {
+    try expectLiveParallel(&.{
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/tmp/evil_kh" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/dev/null /tmp/evil_kh" } },
+        .{ .want = null, .args = &.{ "-o", "GlobalKnownHostsFile=none" } },
+        .{ .want = null, .after = "Host *\n  GlobalKnownHostsFile /tmp/evil_kh\n", .args = &.{} },
+        // LOW 2: space-separated relative extra path must be refused when data_dir is null.
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/evil foo/computers/c-0000000000000001/ssh/known_hosts" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/evil Application Support/computers/c-0000000000000001/ssh/known_hosts" } },
+    });
+    // Outer jump ssh (policy.computer == null) may still use default /etc/ssh/ssh_known_hosts.
+    switch (judge(with("globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2\n"), .{})) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
     }
 }

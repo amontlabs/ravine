@@ -1401,6 +1401,7 @@ const good_settings =
     \\hostkeyalias ravine-1
     \\identityfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/id_ed25519
     \\userknownhostsfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/known_hosts
+    \\globalknownhostsfile /dev/null
     \\gssapidelegatecredentials no
     \\identityagent none
     \\enableescapecommandline no

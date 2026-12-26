@@ -228,7 +228,6 @@ const Quiet = struct {
     const Guard = struct {
         fd: Fd = -1,
         untracked: bool = false,
-        was: c_int = 0,
     };
 
     fn enter(self: *Quiet, out: Fd) Guard {
@@ -249,35 +248,26 @@ const Quiet = struct {
             slot.* = .{ .fd = out, .writers = 1, .was = was };
             return .{ .fd = out };
         }
-        return .{ .fd = out, .untracked = true, .was = was };
+        return .{ .fd = out, .untracked = true };
     }
 
     fn leave(self: *Quiet, guard: Guard) void {
         if (!sys.is_darwin) return;
+        // On table-overflow fallback, leave F_SETNOSIGPIPE=1 set: without a per-fd reference count
+        // we cannot safely clear it while another untracked writer might still hold the same fd.
+        if (guard.untracked) return;
         self.lock.lock();
         defer self.lock.unlock();
-        if (!guard.untracked) {
-            for (&self.slots) |*slot| {
-                if (slot.writers > 0 and slot.fd == guard.fd) {
-                    slot.writers -= 1;
-                    if (slot.writers == 0) {
-                        if (slot.was == 0) _ = c.fcntl(slot.fd, set_no_sigpipe, @as(c_int, 0));
-                        slot.* = .{};
-                    }
-                    return;
-                }
-            }
-            return;
-        }
-        // Fallback path when all slots were full at enter: if a slot now tracks this fd, transfer
-        // our original `was == 0` restoration responsibility to it; otherwise restore immediately.
         for (&self.slots) |*slot| {
             if (slot.writers > 0 and slot.fd == guard.fd) {
-                if (guard.was == 0) slot.was = 0;
+                slot.writers -= 1;
+                if (slot.writers == 0) {
+                    if (slot.was == 0) _ = c.fcntl(slot.fd, set_no_sigpipe, @as(c_int, 0));
+                    slot.* = .{};
+                }
                 return;
             }
         }
-        if (guard.was == 0) _ = c.fcntl(guard.fd, set_no_sigpipe, @as(c_int, 0));
     }
 };
 
@@ -520,7 +510,8 @@ test "M2: Quiet enables F_SETNOSIGPIPE independently for each concurrent fd and 
     q.leave(gp);
     try testing.expectEqual(@as(c_int, 1), c.fcntl(p1[1], Quiet.get_no_sigpipe));
 
-    // Overflow past slots_max still sets F_SETNOSIGPIPE and restores cleanly via fallback.
+    // Overflow past slots_max sets F_SETNOSIGPIPE=1 and leaves it set on leave (safe without refcount),
+    // while tracked slots still restore to 0 cleanly.
     var pipes: [Quiet.slots_max + 2][2]Fd = undefined;
     var opened: usize = 0;
     defer for (pipes[0..opened]) |pair| {
@@ -537,6 +528,7 @@ test "M2: Quiet enables F_SETNOSIGPIPE independently for each concurrent fd and 
     try testing.expect(guards[Quiet.slots_max].untracked);
     for (0..pipes.len) |i| {
         q.leave(guards[i]);
-        try testing.expectEqual(@as(c_int, 0), c.fcntl(pipes[i][1], Quiet.get_no_sigpipe));
+        const want: c_int = if (i < Quiet.slots_max) 0 else 1;
+        try testing.expectEqual(want, c.fcntl(pipes[i][1], Quiet.get_no_sigpipe));
     }
 }

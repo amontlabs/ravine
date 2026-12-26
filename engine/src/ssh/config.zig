@@ -90,6 +90,7 @@ pub const header = include.managed_header;
 pub const fixed_options = [_][]const u8{
     "IdentitiesOnly yes",
     "StrictHostKeyChecking yes",
+    "GlobalKnownHostsFile /dev/null",
     "NoHostAuthenticationForLocalhost no",
     "PreferredAuthentications publickey",
     "PasswordAuthentication no",
@@ -247,13 +248,14 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
 /// The options of a block that the oldest ssh the entries are read by knows: OpenSSH 8.9 on Linux, and
 /// on a Mac the macOS OpenSSH options too.
 const known_to_old_ssh = [_][]const u8{
-    "User",                      "HostKeyAlias",   "IdentityFile",           "CertificateFile",
-    "UserKnownHostsFile",        "IdentitiesOnly", "StrictHostKeyChecking",  "NoHostAuthenticationForLocalhost",
-    "PreferredAuthentications",  "ProxyCommand",   "PasswordAuthentication", "KbdInteractiveAuthentication",
-    "PermitLocalCommand",        "PKCS11Provider", "ForwardAgent",           "ForwardX11",
-    "ForwardX11Trusted",         "ControlMaster",  "ControlPath",            "ControlPersist",
-    "IdentityAgent",             "AddKeysToAgent", "UpdateHostKeys",         "ProxyUseFdpass",
-    "GSSAPIDelegateCredentials", "Tunnel",         "ServerAliveInterval",    "KnownHostsCommand",
+    "User",                             "HostKeyAlias",              "IdentityFile",   "CertificateFile",
+    "UserKnownHostsFile",               "GlobalKnownHostsFile",      "IdentitiesOnly", "StrictHostKeyChecking",
+    "NoHostAuthenticationForLocalhost", "PreferredAuthentications",  "ProxyCommand",   "PasswordAuthentication",
+    "KbdInteractiveAuthentication",     "PermitLocalCommand",        "PKCS11Provider", "ForwardAgent",
+    "ForwardX11",                       "ForwardX11Trusted",         "ControlMaster",  "ControlPath",
+    "ControlPersist",                   "IdentityAgent",             "AddKeysToAgent", "UpdateHostKeys",
+    "ProxyUseFdpass",                   "GSSAPIDelegateCredentials", "Tunnel",         "ServerAliveInterval",
+    "KnownHostsCommand",
 } ++ (if (builtin.os.tag == .macos) [_][]const u8{
     "EnableEscapeCommandline",
     "NoHostAuthenticationForProxyCommand",

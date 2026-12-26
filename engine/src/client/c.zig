@@ -259,7 +259,7 @@ fn newBufLocked(bytes: []const u8) error{OutOfMemory}!RavineBuf {
     if (!g.initialized or g.shutting_down) return error.OutOfMemory;
     // A buffer of length 0 still gets one byte, so that every buffer has its own address.
     const mem = try g.gpa.alloc(u8, @max(bytes.len, 1));
-    errdefer g.gpa.free(mem);
+    errdefer wipeAndFree(g.gpa, mem);
     @memcpy(mem[0..bytes.len], bytes);
     try g.buffers.put(g.gpa, @intFromPtr(mem.ptr), mem.len);
     return .{ .ptr = mem.ptr, .len = bytes.len };
@@ -271,14 +271,14 @@ fn adoptOwnedBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) {
-        g.gpa.free(owned);
+        wipeAndFree(g.gpa, owned);
         return error.OutOfMemory;
     }
     if (owned.len == 0) {
         g.gpa.free(owned);
         return newBufLocked("");
     }
-    errdefer g.gpa.free(owned);
+    errdefer wipeAndFree(g.gpa, owned);
     try g.buffers.put(g.gpa, @intFromPtr(owned.ptr), owned.len);
     return .{ .ptr = owned.ptr, .len = owned.len };
 }
@@ -322,7 +322,7 @@ fn looseAllocator() std.mem.Allocator {
 
 /// Registers an already-allocated non-empty slice `mem` (with visible length `len`) in `loose`.
 fn registerLooseBuf(gpa: std.mem.Allocator, mem: []u8, len: usize) error{OutOfMemory}!RavineBuf {
-    errdefer gpa.free(mem);
+    errdefer wipeAndFree(gpa, mem);
     g.mutex.lock();
     defer g.mutex.unlock();
     if (loose.buffers.count() == 0) loose.gpa = gpa;

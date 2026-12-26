@@ -1448,11 +1448,12 @@ fn readBodyOn(
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
                     };
-                    if (!allows_preview_key) {
-                        switch (api.tagOf(api.ReadReply, rr)) {
-                            .ports_preview_key => return error.ProtocolViolation,
-                            .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
-                        }
+                    switch (api.tagOf(api.ReadReply, rr)) {
+                        .ports_preview_key => {
+                            std.crypto.secureZero(u8, conn.buf[api.header_size..][0..msg.body.len]);
+                            if (!allows_preview_key) return error.ProtocolViolation;
+                        },
+                        .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_browse, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
                     }
                     out.deinit(gpa);
                     return .{ .reply = rr };
@@ -4122,4 +4123,48 @@ test "H-1a/H-1b: preview key wiped from borrowed reply and truncated/bad followe
         try testing.expectError(error.OutcomeUnknown, c.sendReply(req_body, 1));
         try testing.expect(std.mem.indexOf(u8, c.reads.conn.buf, key[0..16]) == null);
     }
+}
+
+test "L3b: readBodyOn wipes conn.buf wire bytes after decoding a ports_preview_key reply" {
+    const gpa = testing.allocator;
+    var ends: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+    defer sys.close(ends[0]);
+    defer sys.close(ends[1]);
+
+    const canary = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const send_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(send_buf);
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    reply.* = .{ .read = .{ .ports_preview_key = .{ .key = try api.PreviewKeyText.init(canary) } } };
+    try socket.sendMessage(ends[1], send_buf, .reply, 0, 0, &socket.no_nonce, reply);
+
+    const conn_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(conn_buf);
+    var conn: Conn = .{
+        .fd = ends[0],
+        .buf = conn_buf,
+        .history = @fromBackingInt(1),
+        .nonce = socket.no_nonce,
+        .negotiated_version = api.version,
+    };
+    const req_body = try api.encodeReadAction(conn.history, .ports, .preview_key, &.{ .port = @fromBackingInt(7) }, conn.buf[api.header_size..]);
+    var reply_slot: ?*api.ReplyBody = null;
+    defer if (reply_slot) |slot| {
+        std.crypto.secureZero(u8, std.mem.asBytes(slot));
+        gpa.destroy(slot);
+    };
+    const got = try readBodyOn(gpa, &conn, &reply_slot, req_body.len, null, true);
+    switch (got) {
+        .reply => |rr| switch (replyAs(.ports_preview_key, rr)) {
+            .answer => |pk| switch (pk.*) {
+                .key => |*k| try testing.expectEqualStrings(canary, k.slice()),
+                .none, .forgotten => return error.TestUnexpectedResult,
+            },
+            .refused, .other => return error.TestUnexpectedResult,
+        },
+        .bytes => return error.TestUnexpectedResult,
+    }
+    try testing.expect(std.mem.indexOf(u8, conn.buf, canary) == null);
 }
