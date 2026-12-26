@@ -375,6 +375,10 @@ pub const Tap = struct {
     /// The newest checkpoint a mark names.
     newest_mark: ?u64 = null,
     spans: std.ArrayList(Span) = .empty,
+    /// Set when distinct `since` values exceed `spans_max`; lines past the cap widen
+    /// `spans_overflow` so `window` fails closed without unbounded memory or O(N^2) inserts.
+    spans_cut: bool = false,
+    spans_overflow: struct { first: u64 = no_end, last: u64 = 0 } = .{},
     /// The gaps lines of the record say of counts that name checkpoints, in their order, and those
     /// no line says.
     gaps: std.ArrayList(Gap) = .empty,
@@ -391,6 +395,8 @@ pub const Tap = struct {
     /// The most gaps kept of each list: past it the oldest is let go. The checkpoints it may reach
     /// still say that lines may be missing, by no line of the record.
     pub const gaps_max = 1024;
+    /// The most distinct checkpoint spans tracked individually in `spans`.
+    pub const spans_max = 4096;
 
     const no_end = std.math.maxInt(u64);
 
@@ -503,11 +509,21 @@ pub const Tap = struct {
     /// Takes in a line of the source that names the checkpoint `since`, and is no mark.
     fn fact(t: *Tap, gpa: std.mem.Allocator, seq: u64, since: u64) error{OutOfMemory}!void {
         try t.room(gpa);
-        var i = t.spans.items.len;
-        while (i > 0 and t.spans.items[i - 1].since > since) i -= 1;
-        if (i > 0 and t.spans.items[i - 1].since == since) {
-            t.spans.items[i - 1].last = seq;
-        } else t.spans.insertAssumeCapacity(i, .{ .since = since, .first = seq, .last = seq });
+        const i = std.sort.partitionPoint(Span, t.spans.items, since, struct {
+            fn less(want: u64, sp: Span) bool {
+                return sp.since < want;
+            }
+        }.less);
+        if (i < t.spans.items.len and t.spans.items[i].since == since) {
+            t.spans.items[i].first = @min(t.spans.items[i].first, seq);
+            t.spans.items[i].last = @max(t.spans.items[i].last, seq);
+        } else if (t.spans.items.len < spans_max) {
+            t.spans.insertAssumeCapacity(i, .{ .since = since, .first = seq, .last = seq });
+        } else {
+            t.spans_cut = true;
+            t.spans_overflow.first = @min(t.spans_overflow.first, seq);
+            t.spans_overflow.last = @max(t.spans_overflow.last, seq);
+        }
     }
 
     /// Room for what one line adds.
@@ -515,7 +531,7 @@ pub const Tap = struct {
         try t.taken.ensureUnusedCapacity(gpa, 1);
         try t.helpers.ensureUnusedCapacity(gpa, 1);
         try t.counts.ensureUnusedCapacity(gpa, 1);
-        try t.spans.ensureUnusedCapacity(gpa, 1);
+        if (t.spans.items.len < spans_max) try t.spans.ensureUnusedCapacity(gpa, 1);
         try t.gaps.ensureUnusedCapacity(gpa, 1);
         try t.unsaid.ensureUnusedCapacity(gpa, 4);
     }
@@ -898,6 +914,10 @@ pub const Tap = struct {
             if (sp.since >= s.id) break;
             first = @min(first, sp.first);
             last = @max(last, sp.last);
+        }
+        if (t.spans_cut and t.spans_overflow.last > 0) {
+            first = @min(first, t.spans_overflow.first);
+            last = @max(last, t.spans_overflow.last);
         }
         for (t.gaps.items) |*g| if (g.toldBy(s, told)) {
             first = @min(first, g.seq);
