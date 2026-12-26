@@ -977,8 +977,11 @@ pub const Scope = struct {
         self.head_segment = r.last_line_segment;
         self.last_engine_event = chain.last_engine_event;
         self.last_time_ns = r.last_time_ns;
-        // The head names a line the segments must hold, with the same hash.
-        const found = if (head_file) |h| (if (r.committed_hash) |ch| std.mem.eql(u8, &ch, &h.hash) else false) else true;
+        // The head names a line the segments must hold, in the same segment and with the same hash.
+        const found = if (head_file) |h|
+            (if (r.committed_hash) |ch| r.committed_segment == h.segment and std.mem.eql(u8, &ch, &h.hash) else false)
+        else
+            true;
         const mending = !found and !r.mended_head;
         if (mending) {
             // Another line stands where the head's was.
@@ -5733,6 +5736,63 @@ test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and
     for (bad_cases) |bc| {
         try testing.expectError(bc.err, c_line.line(arena_line.allocator(), 1, 0, bc.bytes));
         try testing.expectError(bc.err, c_verify.verifyLine(arena_verify.allocator(), bc.bytes));
+    }
+}
+
+test "Scope.recover rejects a head whose segment does not match where the committed line lives" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+
+    var h2_hex: [64]u8 = undefined;
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try scope.append(t0, "host_reached", .{ .outside_fact = .boundary }, Numbered{ .n = 1 });
+        try scope.append(t0 + 1, "host_reached", .{ .outside_fact = .boundary }, Numbered{ .n = 2 });
+        try scope.commit();
+        const head = scope.head().?;
+        try testing.expectEqual(@as(u64, 2), head.seq);
+        try testing.expectEqual(@as(u32, 1), head.segment);
+        h2_hex = segment.hexOf(&head.hash);
+    }
+
+    // Rewrite head with the exact seq and hash of line 2, but claiming segment 2 instead of 1.
+    var bad_head_buf: [192]u8 = undefined;
+    const bad_head = try std.fmt.bufPrint(&bad_head_buf, "{{\"v\":1,\"seq\":2,\"hash\":\"{s}\",\"segment\":2}}\n", .{&h2_hex});
+    try ops.writeFileAtomic("/rec/c1", "head", bad_head);
+    try testing.expectError(error.Damaged, Scope.openWithSys(gpa, &ops, "/rec/c1", 1));
+
+    // Contrast: restoring segment 1 recovers cleanly.
+    var ok_head_buf: [192]u8 = undefined;
+    const ok_head = try std.fmt.bufPrint(&ok_head_buf, "{{\"v\":1,\"seq\":2,\"hash\":\"{s}\",\"segment\":1}}\n", .{&h2_hex});
+    try ops.writeFileAtomic("/rec/c1", "head", ok_head);
+    var ok_scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer ok_scope.close();
+    try testing.expectEqual(@as(u64, 2), ok_scope.head().?.seq);
+}
+
+test "Chain.verifyLine rejects malformed is, source, and raw newlines matching downstream readers" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const zero_hex = segment.hexOf(&zero_hash);
+
+    const malformed = [_][]const u8{
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"bogus\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\n\"kind\":\"gap\"}}", .{zero_hex}),
+    };
+    defer for (malformed) |m| gpa.free(m);
+
+    for (malformed) |m| {
+        var c_verify = Chain.init(1);
+        var c_line = Chain.init(1);
+        try testing.expectError(error.Damaged, c_verify.verifyLine(arena.allocator(), m));
+        try testing.expectError(error.Damaged, c_line.line(arena.allocator(), 1, 0, m));
     }
 }
 
