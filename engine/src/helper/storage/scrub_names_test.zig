@@ -205,9 +205,8 @@ test "what a folder's index has room for is erased, and its entries stay" {
     std.mem.writeInt(u16, blk[32..34], (block_size - 32 - 8) / 8, .little);
     std.mem.writeInt(u16, blk[34..36], 2, .little);
     std.mem.writeInt(u32, blk[36..40], 1, .little);
-    // The second entry's hash and block read as a token, which they are not.
+    // The second entry's hash and block start with a prefix (8 bytes, shorter than a token).
     @memcpy(blk[40..48], "ghp_abcd");
-    @memcpy(blk[48..52], "efgh");
     @memcpy(blk[600..][0..key.len], key);
     const inode = image.inodeBytes(d, 13);
     std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
@@ -215,7 +214,7 @@ test "what a folder's index has room for is erased, and its entries stay" {
     const out = try scrubbed(d);
     defer gpa.free(out);
     try testing.expect(std.mem.indexOf(u8, out, key) == null);
-    try testing.expectEqualSlices(u8, blk[0..52], blockOf(out, 40)[0..52]);
+    try testing.expectEqualSlices(u8, blk[0..48], blockOf(out, 40)[0..48]);
     try image.expectSealed(out);
 }
 
@@ -314,21 +313,34 @@ test "a token or a key over what the kernel reads of the filesystem refuses the 
     }
 }
 
-test "a bitmap that spells a token is left as it is, and refuses no fork" {
-    const d = try testImage();
-    defer gpa.free(d);
-    // Files made and removed, and holes punched, set each bit as their owner likes.
-    for ([_]u64{ image.ibitmap_block, image.bbitmap_block }) |b| @memcpy(blockOf(d, b)[2000..][0..key.len], key);
-    image.sealAll(d);
-    try expectKept(d);
+test "an active bitmap that spells a token refuses the fork, and unused bitmap padding is erased" {
+    // Active block bitmap (bpg = 32768 -> active_bytes = 4096) holding a token refuses the fork.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        @memcpy(blockOf(d, image.bbitmap_block)[2000..][0..key.len], key);
+        image.sealAll(d);
+        try expectRefused(error.Overwritten, d);
+    }
+    // Unused trailing inode bitmap padding (ipg = 64 -> active_bytes = 8) holding a token is erased.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        @memcpy(blockOf(d, image.ibitmap_block)[2000..][0..key.len], key);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        try image.expectSealed(out);
+    }
 }
 
 test "four bytes of a prefix among the filesystem's own numbers are left as they are" {
     const d = try testImage();
     defer gpa.free(d);
-    // A time, a bitmap, and the unused room of a list of groups, by chance.
+    // A time, an active bitmap byte range, and the unused room of a list of groups, by chance.
     @memcpy(image.inodeBytes(d, 14)[132..136], "ghp_");
-    @memcpy(blockOf(d, image.ibitmap_block)[2000..2004], "gho_");
+    @memcpy(blockOf(d, image.bbitmap_block)[2000..2004], "gho_");
     @memcpy(blockOf(d, image.gdt_block)[2000..2004], "ghs_");
     image.sealAll(d);
     try expectKept(d);
@@ -381,4 +393,224 @@ test "what lies before a block of names on the disk is erased up to it" {
     defer gpa.free(out);
     try testing.expectEqualSlices(u8, blockOf(d, 44), blockOf(out, 44));
     try testing.expect(std.mem.indexOf(u8, out, "sk-ant-") == null);
+}
+
+fn expectRefused(want: anyerror, d: []const u8) !void {
+    if (scrubbed(d)) |out| {
+        gpa.free(out);
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(want, err);
+}
+
+test "HIGH-1: forged EXT4_INLINE_DATA_FL on file, directory, or orphan fails closed with error.Feature" {
+    // Case 1: forged inline_flag on regular file.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        try image.makeDir(d, 15, 42, image.root_ino, image.root_block, "root");
+        try image.makeDir(d, 16, 43, 15, 42, ".codex");
+        try image.makeFile(d, 17, 44, 43, "auth.json", "{\"t\":\"secret-login\"}");
+        const ino = image.inodeBytes(d, 17);
+        std.mem.writeInt(u32, ino[32..36], ext4.le32(ino, 32) | ext4.inline_flag, .little);
+        try expectRefused(error.Feature, d);
+    }
+    // Case 2: forged inline_flag on directory.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        const ino = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, ino[32..36], ext4.le32(ino, 32) | ext4.inline_flag, .little);
+        try expectRefused(error.Feature, d);
+    }
+    // Case 3: forged inline_flag on orphan file.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        image.writeInode(d, 18, 0x8180, 64, 0, 45, 1, 1);
+        image.setInodeUsed(d, 18, true);
+        image.setBlockUsed(d, 45, true);
+        const ino = image.inodeBytes(d, 18);
+        std.mem.writeInt(u32, ino[32..36], ext4.le32(ino, 32) | ext4.inline_flag, .little);
+        std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 18, .little);
+        try expectRefused(error.Feature, d);
+    }
+    // Case 4: non-extent symlink with external block returns its 1-block extent.
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        const long_target = "/usr/local/share/a-very-long-symlink-target-exceeding-sixty-bytes-in-length";
+        try image.makeLink(d, 19, 40, "extlink", long_target, 46);
+        const raw = image.inodeBytes(d, 19);
+        std.mem.writeInt(u32, raw[32..36], 0, .little);
+        @memset(raw[40..100], 0);
+        std.mem.writeInt(u32, raw[40..44], 46, .little);
+        var mem: image.MemReader = .{ .img = d };
+        var geo = try ext4.Geo.parse(gpa, d[1024..2048], mem.reader());
+        defer geo.deinit(gpa);
+        const inode = try ext4.Inode.parse(raw);
+        var exts: [4]ext4.Extent = undefined;
+        var tree: [4]u64 = undefined;
+        const got = try ext4.extents(&geo, &inode, mem.reader(), &exts, &tree);
+        try testing.expectEqual(@as(usize, 1), got.extents);
+        try testing.expectEqual(@as(u64, 46), exts[0].pblk);
+    }
+}
+
+test "HIGH-2: forged dx_node and HTree slack are scrubbed/refused and valid metadata_csum HTree stays sealed" {
+    // Case 1: forged dx_node (limit=1, count=1) with token in trailing slack after dx_tail -> erased!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        image.writeInodeExtents(d, 13, 0x41ED, 2 * block_size, 2, &.{ .{ 40, 1 }, .{ 42, 1 } }, 1);
+        image.setBlockUsed(d, 42, true);
+        const inode = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
+        const node = blockOf(d, 42);
+        @memset(node, 0);
+        std.mem.writeInt(u16, node[4..6], block_size, .little);
+        std.mem.writeInt(u16, node[8..10], 1, .little); // limit = 1
+        std.mem.writeInt(u16, node[10..12], 1, .little); // count = 1 -> x.used = x.end = 16, dx_tail = 16..24
+        @memcpy(node[100..][0..key.len], key);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        try image.expectSealed(out);
+    }
+    // Case 2: forged dx_node with ino != 0 is NOT treated as dx_node -> slack erased / KeyInName caught!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        const inode = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
+        image.writeInodeExtents(d, 13, 0x41ED, 2 * block_size, 2, &.{ .{ 40, 1 }, .{ 42, 1 } }, 1);
+        image.setBlockUsed(d, 42, true);
+        const node = blockOf(d, 42);
+        @memset(node, 0);
+        std.mem.writeInt(u32, node[0..4], 14, .little); // ino != 0!
+        std.mem.writeInt(u16, node[4..6], block_size, .little);
+        node[6] = 4; // name_len = 4 ("fake")
+        node[7] = 1;
+        @memcpy(node[8..12], "fake");
+        @memcpy(node[100..][0..key.len], key);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+    }
+    // Case 3: token inside 0..x.used of an HTree index block refuses with error.Overwritten!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        const blk = blockOf(d, 40);
+        @memset(blk[12..], 0);
+        std.mem.writeInt(u32, blk[12..16], image.root_ino, .little);
+        std.mem.writeInt(u16, blk[16..18], block_size - 12, .little);
+        @memcpy(blk[18..22], "\x02\x02..");
+        blk[29] = 8;
+        std.mem.writeInt(u16, blk[32..34], (block_size - 32 - 8) / 8, .little);
+        std.mem.writeInt(u16, blk[34..36], 8, .little);
+        std.mem.writeInt(u32, blk[36..40], 1, .little);
+        @memcpy(blk[40..][0..key.len], key);
+        const inode = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
+        image.sealAll(d);
+        try expectRefused(error.Overwritten, d);
+    }
+    // Case 4: valid metadata_csum HTree dx_node (limit=100, count=2) with token in unused entries
+    // AND slack after dx_tail -> scrubbed AND indexBlockOk remains true!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        image.writeInodeExtents(d, 13, 0x41ED, 2 * block_size, 2, &.{ .{ 40, 1 }, .{ 42, 1 } }, 1);
+        image.setBlockUsed(d, 42, true);
+        const inode = image.inodeBytes(d, 13);
+        std.mem.writeInt(u32, inode[32..36], ext4.extents_flag | 0x1000, .little);
+        const node = blockOf(d, 42);
+        @memset(node, 0);
+        std.mem.writeInt(u16, node[4..6], block_size, .little);
+        std.mem.writeInt(u16, node[8..10], 100, .little); // limit = 100 -> x.end = 808, dx_tail = 808..816
+        std.mem.writeInt(u16, node[10..12], 2, .little); // count = 2 -> x.used = 24
+        std.mem.writeInt(u32, node[12..16], 1, .little);
+        @memcpy(node[100..][0..key.len], key);
+        @memcpy(node[900..][0..key.len], key);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        const seed = meta_csum.seed(out[1024..2048]);
+        const dir_seed = meta_csum.inodeSeed(seed, 13, ext4.le32(image.inodeBytes(out, 13), 100));
+        try testing.expect(meta_csum.indexBlockOk(dir_seed, blockOf(out, 42)));
+        try image.expectSealed(out);
+    }
+}
+
+test "HIGH-3: token and PEM key in ibitmap trailing padding are erased and active bitmap tokens refuse" {
+    const pem_key = "-----BEGIN RSA PRIVATE KEY-----\n" ++
+        "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+        "-----END RSA PRIVATE KEY-----\n";
+    // Case 1: trailing ibitmap padding (past ipg/8 = 8) holding token + PEM key -> erased!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        @memcpy(blockOf(d, image.ibitmap_block)[100..][0..key.len], key);
+        @memcpy(blockOf(d, image.ibitmap_block)[200..][0..pem_key.len], pem_key);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        try testing.expect(std.mem.indexOf(u8, out, "TUlJRXBRSUJBQUtD") == null);
+        try image.expectSealed(out);
+    }
+    // Case 2: active bbitmap prefix (within (bpg+7)/8 = 4096) holding token -> error.Overwritten!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        @memcpy(blockOf(d, image.bbitmap_block)[2000..][0..key.len], key);
+        image.sealAll(d);
+        try expectRefused(error.Overwritten, d);
+    }
+}
+
+test "MEDIUM-1: refuseOver rejects headerless END PRIVATE KEY and long prefixes, keepOwn erases boot/jsb padding, and scrubInodes scrubs cross-itable-block splits" {
+    const scrub_names = @import("scrub_names.zig");
+    // Case 1: headerless -----END PRIVATE KEY----- in refuseOver.
+    try testing.expectError(error.Overwritten, scrub_names.refuseOver("xxxx-----END PRIVATE KEY-----yyyy", 20, &scrub.login_token_prefixes));
+    try testing.expectError(error.Overwritten, scrub_names.refuseOver("xxxx-----END RSA PRIVATE KEY-----yyyy", 20, &scrub.login_token_prefixes));
+    // Case 2: long-prefix token (t.len > chance_max, total < 12) in refuseOver.
+    try testing.expectError(error.Overwritten, scrub_names.refuseOver("xxsk-ant-\x00yy", 10, &scrub.login_token_prefixes));
+    try testing.expectError(error.Overwritten, scrub_names.refuseOver("xxsk-proj-12\x00", 10, &scrub.login_token_prefixes));
+    // Case 3: boot-sector (0..1024, 2048..4096) and journal-superblock (1024..4096) padding erased!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        @memcpy(blockOf(d, 0)[100..][0..key.len], key);
+        @memcpy(blockOf(d, 0)[2500..][0..key.len], key);
+        @memcpy(blockOf(d, image.journal_block)[1500..][0..key.len], key);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        try image.expectSealed(out);
+    }
+    // Case 4: token split across two adjacent dead-inode itable blocks (block 4 end -> block 5 start)!
+    {
+        const d = try testImage();
+        defer gpa.free(d);
+        // Inode 16 is the last inode of itable_block (block 4); inode 17 is the first of block 5. Both dead.
+        @memcpy(blockOf(d, image.itable_block)[block_size - 2 ..], key[0..2]); // "gh"
+        @memcpy(blockOf(d, image.itable_block + 1)[0 .. key.len - 2], key[2..]); // "p_0123..."
+        // Also test a PEM key split across block 5 end -> block 6 start (inodes 32 and 33, both dead).
+        const pem_key = "-----BEGIN RSA PRIVATE KEY-----\n" ++
+            "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n" ++
+            "-----END RSA PRIVATE KEY-----\n";
+        const split_at = 60;
+        @memcpy(blockOf(d, image.itable_block + 1)[block_size - split_at ..], pem_key[0..split_at]);
+        @memcpy(blockOf(d, image.itable_block + 2)[0 .. pem_key.len - split_at], pem_key[split_at..]);
+        image.sealAll(d);
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try expectStarred(out);
+        try testing.expect(std.mem.indexOf(u8, out, "TUlJRXBRSUJBQUtD") == null);
+        try image.expectSealed(out);
+    }
 }

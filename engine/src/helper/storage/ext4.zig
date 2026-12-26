@@ -341,6 +341,7 @@ pub const Geo = struct {
 
 pub const extents_flag = 0x80000;
 pub const inline_flag = 0x1000_0000;
+const huge_file_flag = 0x40000;
 
 pub const Kind = enum { dir, file, link, other };
 
@@ -355,6 +356,8 @@ pub const Inode = struct {
     dtime: u32,
     /// How many blocks it holds, those of its extent tree with them, in the unit its flags say.
     blocks: u64,
+    /// Block holding extended attributes, or 0 when none.
+    xattr_block: u64 = 0,
 
     pub fn parse(b: []const u8) Error!Inode {
         if (b.len < 128) return error.Inode;
@@ -368,6 +371,7 @@ pub const Inode = struct {
             .iblock = b[40..100].*,
             .generation = le32(b, 100),
             .blocks = @as(u64, le32(b, 28)) | @as(u64, le16(b, 116)) << 32,
+            .xattr_block = attributesBlock(b) orelse 0,
         };
     }
 
@@ -483,14 +487,26 @@ pub const Extent = struct {
 };
 
 /// The extents of an inode, in `out`, and the blocks of its tree in `tree`; returns how many of
-/// each. Fast symlinks, devices and inline data have none.
+/// each. Fast symlinks and devices have none; inline data is refused (`error.Feature`), and slow
+/// non-extent symlinks return their 1-block target extent.
 pub fn extents(geo: *const Geo, ino: *const Inode, reader: Reader, out: []Extent, tree: []u64) Error!struct { extents: usize, tree: usize } {
     var w: Walk = .{ .geo = geo, .reader = reader, .out = out, .tree = tree };
-    if (ino.flags & inline_flag != 0) return .{ .extents = 0, .tree = 0 };
+    if (ino.flags & inline_flag != 0) return error.Feature;
     if (ino.flags & extents_flag == 0) {
         if (std.mem.allEqual(u8, &ino.iblock, 0)) return .{ .extents = 0, .tree = 0 };
         switch (ino.kind()) {
-            .link, .other => return .{ .extents = 0, .tree = 0 },
+            .link => {
+                const scale: u64 = if (ino.flags & huge_file_flag != 0) block_size / 512 else 1;
+                const own_sectors = std.math.mul(u64, ino.blocks, scale) catch std.math.maxInt(u64);
+                const xattr_sectors: u64 = if (ino.xattr_block != 0) block_size / 512 else 0;
+                if (ino.size <= 60 and own_sectors <= xattr_sectors) return .{ .extents = 0, .tree = 0 };
+                const pblk: u64 = le32(&ino.iblock, 0);
+                if (pblk == 0 or !geo.within(pblk, 1)) return error.Extent;
+                if (out.len == 0) return error.TooManyExtents;
+                out[0] = .{ .lblk = 0, .pblk = pblk, .len = 1, .written = true };
+                return .{ .extents = 1, .tree = 0 };
+            },
+            .other => return .{ .extents = 0, .tree = 0 },
             .dir, .file => return error.Extent,
         }
     }

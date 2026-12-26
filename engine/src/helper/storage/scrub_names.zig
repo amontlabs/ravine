@@ -54,8 +54,37 @@ pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) 
     var at: usize = 0;
     // Each turn looks at one header, past the last.
     while (std.mem.indexOfPos(u8, bytes, at, "-----BEGIN ")) |i| : (at = i + 1) {
-        if (i >= starts) return;
+        if (i >= starts) break;
         if (pem.keyAt(bytes, i)) return error.Overwritten;
+    }
+    at = 0;
+    // Each turn looks at one end line, past the last.
+    while (std.mem.indexOfPos(u8, bytes, at, "-----END ")) |i| : (at = i + 1) {
+        if (i >= starts) return;
+        if (pem.endAt(bytes, i)) return error.Overwritten;
+    }
+}
+
+/// Refuses any long token or PEM private key marker that starts in `bytes[from..boundary]` and
+/// extends across `boundary` into protected metadata bytes.
+pub fn refuseCross(bytes: []const u8, from: usize, boundary: usize, tokens: []const []const u8) error{Overwritten}!void {
+    if (from >= boundary) return;
+    const start = @max(from, boundary -| @max(token_forms.prefix_max, pem.marker_max));
+    for (tokens) |t| {
+        var at = start;
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
+            if (i >= boundary) break;
+            if (token_forms.tokenLongEnd(bytes, i, t, true)) |end| {
+                if (end > boundary) return error.Overwritten;
+            }
+        }
+    }
+    var at = start;
+    while (std.mem.indexOfPos(u8, bytes, at, "-----")) |i| : (at = i + 1) {
+        if (i >= boundary) break;
+        if (pem.markerSpanEnd(bytes, i)) |end| {
+            if (end > boundary) return error.Overwritten;
+        }
     }
 }
 
@@ -66,7 +95,19 @@ pub fn scrubFolder(block: *ext4.Block, index: bool, tokens: []const []const u8, 
     // Most blocks hold the start of no key, and a disk may hold a million names.
     const any = files.scanFirst(block, 0, block_size, tokens);
     if (any.tok == null and any.pem == null) return false;
-    if (index) if (meta_csum.indexOf(block)) |x| return erase(block[x.used..x.end], tokens);
+    if (index) if (meta_csum.indexOf(block)) |x| {
+        try refuseOver(block, x.used, tokens);
+        var changed = erase(block[x.used..x.end], tokens);
+        if (x.end + 8 <= block_size) {
+            try refuseCross(block, x.used, x.end, tokens);
+            try refuseOver(block[x.end..], 8, tokens);
+            if (erase(block[x.end + 8 ..], tokens)) changed = true;
+        } else {
+            try refuseCross(block, x.used, x.end, tokens);
+            if (erase(block[x.end..], tokens)) changed = true;
+        }
+        return changed;
+    };
     var changed = false;
     var at: usize = 0;
     // Each entry is at least 8 bytes.

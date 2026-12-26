@@ -122,7 +122,7 @@ fn swapped(s: StorageIo, save: u64) io_mod.Error!bool {
 
 /// Ends a restore that committed and stopped part way, as a start does.
 pub fn finish(store: *delta.Store) Error!void {
-    _ = try recover(store.s);
+    if (try recover(store.s) == null) try store.s.syncDir();
     try reopen(store);
 }
 
@@ -522,4 +522,38 @@ test "recover finishes cleanup without rewriting the marker when both renames al
     try testing.expect(!sim.struck);
     try testing.expect(sim.contents(chain_mod.restore_marker) == null);
     try testing.expect(sim.contents(chain_mod.disk_name) != null);
+}
+
+test "finish flushes the directory after a failed post-unlink syncDir so a later crash does not resurrect the marker" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    try store.moment(2);
+    _ = try store.flushDisk();
+    // Measure total syncDir calls in a clean run, then strike the final syncDir (after unlink(restore.marker)).
+    const before = sim.op_calls[@backingInt(io_mod.Op.sync_dir)];
+    {
+        var other = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer other.deinit();
+        try delta.testDisk(&other, 4);
+        var twin = try delta.Store.init(testing.allocator, other.storage(), .{}, .{});
+        defer twin.deinit();
+        try twin.moment(1);
+        _ = try twin.flushDisk();
+        try twin.moment(2);
+        _ = try twin.flushDisk();
+        const start = other.op_calls[@backingInt(io_mod.Op.sync_dir)];
+        try run(&twin, 1, 2);
+        sim.fault = .{ .at = before + other.op_calls[@backingInt(io_mod.Op.sync_dir)] - start, .op = .sync_dir, .effect = .no_space };
+    }
+    try testing.expectError(error.Unfinished, run(&store, 1, 2));
+    try finish(&store);
+    // Simulate a power cut losing all unsynced directory ops right after finish returned.
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try testing.expectEqual(@as(?u64, null), try recover(sim.storage()));
 }

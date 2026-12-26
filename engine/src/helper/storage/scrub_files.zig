@@ -306,10 +306,10 @@ pub const Fs = struct {
 
     /// The extents of `inode`, in the order of its blocks, one at a time: a file may be in half as
     /// many pieces as the disk has blocks. As `ext4.extents`, it finds none in a link held in its
-    /// inode, a device or inline data.
+    /// inode or a device, and refuses inline data (`error.Feature`).
     pub fn piecesOf(self: *Fs, inode: *const ext4.Inode) Error!Pieces {
         var p: Pieces = .{ .fs = self };
-        if (inode.flags & ext4.inline_flag != 0) return p;
+        if (inode.flags & ext4.inline_flag != 0) return error.Feature;
         if (inode.flags & ext4.extents_flag == 0) {
             if (std.mem.allEqual(u8, &inode.iblock, 0)) return p;
             switch (inode.kind()) {
@@ -547,7 +547,7 @@ pub const Fs = struct {
     fn linkTarget(self: *Fs, inode: *const ext4.Inode, bytes: []const u8, held: *Block) Error![]const u8 {
         const in_inode = targetInInode(inode, bytes);
         if (inode.size == 0 or inode.size > @as(u64, if (in_inode) target_in_inode_max else target_in_block_max)) return error.Dirent;
-        if (inode.flags & ext4.inline_flag != 0) return error.Dirent;
+        if (inode.flags & ext4.inline_flag != 0) return error.Feature;
         const size: usize = @intCast(inode.size);
         const target = if (in_inode) inode.iblock[0..size] else in_block: {
             try self.reader.get(try self.targetBlock(inode), held);
@@ -830,6 +830,9 @@ pub const Fs = struct {
         var raw: Block = undefined;
         const stream = try self.gpa.create(Stream);
         defer self.gpa.destroy(stream);
+        const dead = try self.gpa.create(DeadInodes);
+        defer self.gpa.destroy(dead);
+        dead.reset();
         const per = block_size / self.geo.inode_size;
         // Where the disk holds bytes again, as far as was asked.
         var data_from: u64 = 0;
@@ -847,14 +850,17 @@ pub const Fs = struct {
                 const at = (g.itable + k) * block_size;
                 if (live.count() == 0) {
                     if (data_from <= at) data_from = try self.s.nextData(self.h, at) orelse std.math.maxInt(u64);
-                    if (data_from >= at + block_size) continue;
+                    if (data_from >= at + block_size) {
+                        try dead.flush(self, tokens, true);
+                        continue;
+                    }
                 }
                 try self.reader.get(g.itable + k, &raw);
                 for (0..per) |i| {
                     if (live.isSet(i) and !(try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size])).inUse()) live.unset(i);
                 }
                 const first: u32 = @intCast(gi * self.geo.ipg + k * per + 1);
-                try self.scrubInodes(g.itable + k, &raw, first, &live, tokens);
+                try self.scrubInodes(gi, g.itable, k, &raw, first, &live, dead, tokens);
                 for (0..per) |i| {
                     if (!live.isSet(i)) continue;
                     const ino = first + @as(u32, @intCast(i));
@@ -873,29 +879,65 @@ pub const Fs = struct {
                     }
                 }
             }
+            try dead.flush(self, tokens, true);
         }
         try groups.scrubAside(self, stream, tokens, clean);
     }
 
     /// Keeps the superblocks and their lists of groups, the bitmaps in use, and the journal's
-    /// superblock from the pass over the disk.
+    /// superblock from the pass over the disk. Unused padding in block 0, the journal superblock
+    /// and allocation bitmaps is erased; active metadata bytes refuse tokens and private keys.
     fn keepOwn(self: *Fs, tokens: []const []const u8) Error!void {
+        const b_active = @min(block_size, (self.geo.bpg + 7) / 8);
+        const i_active = @min(block_size, (self.geo.ipg + 7) / 8);
         for (self.geo.groups, 0..) |g, gi| {
             if (self.geo.hasSuper(@intCast(gi))) {
                 const first = self.geo.first_data + @as(u64, gi) * self.geo.bpg;
                 for (0..1 + self.geo.gdt_blocks) |k| {
-                    if (self.geo.within(first + k, 1)) try self.keepBlock(first + k, tokens);
+                    if (!self.geo.within(first + k, 1)) continue;
+                    if (gi == 0 and k == 0 and self.geo.first_data == 0) {
+                        try self.keepPrimarySuper(first, tokens);
+                    } else {
+                        try self.keepBlock(first + k, tokens);
+                    }
                 }
             }
-            // A bit says whether a block or an inode is in use: what a user spells there by making
-            // and removing files is no login that a program stored.
-            if (g.flags & ext4.bg_block_uninit == 0) self.kept.set(@intCast(g.bbitmap));
-            if (g.flags & ext4.bg_inode_uninit == 0) self.kept.set(@intCast(g.ibitmap));
+            if (g.flags & ext4.bg_block_uninit == 0) try self.keepBitmap(g.bbitmap, b_active, tokens);
+            if (g.flags & ext4.bg_inode_uninit == 0) try self.keepBitmap(g.ibitmap, i_active, tokens);
         }
         if (self.geo.journal_ino == 0) return;
         const journal = try ext4.readInode(self.geo, self.reader, self.geo.journal_ino);
         var pieces = try self.piecesOf(&journal);
-        if (try pieces.next()) |first| try self.keepBlock(first.pblk, tokens);
+        if (try pieces.next()) |first| try self.keepJournalSuper(first.pblk, tokens);
+    }
+
+    fn keepPrimarySuper(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        var changed = names.erase(block[0..1024], tokens);
+        try names.refuseCross(&block, 0, 1024, tokens);
+        try names.refuseOver(block[1024..], 1024, tokens);
+        if (names.erase(block[2048..], tokens)) changed = true;
+        if (changed) try self.s.pwrite(self.h, &block, b * block_size);
+        self.kept.set(@intCast(b));
+    }
+
+    fn keepJournalSuper(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        try names.refuseOver(&block, 1024, tokens);
+        if (names.erase(block[1024..], tokens)) try self.s.pwrite(self.h, &block, b * block_size);
+        self.kept.set(@intCast(b));
+    }
+
+    fn keepBitmap(self: *Fs, b: u64, active_bytes: usize, tokens: []const []const u8) Error!void {
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        try names.refuseOver(&block, active_bytes, tokens);
+        if (active_bytes < block_size and names.erase(block[active_bytes..], tokens)) {
+            try self.s.pwrite(self.h, &block, b * block_size);
+        }
+        self.kept.set(@intCast(b));
     }
 
     fn keepBlock(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
@@ -910,7 +952,8 @@ pub const Fs = struct {
     /// bytes and there is room for one more.
     pub fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged, ino: ?u32) Error!void {
         stream.start();
-        if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
+        if (inode.flags & ext4.inline_flag != 0) return error.Feature;
+        if (inode.flags & ext4.extents_flag == 0) {
             try self.blockMapPass(.{ .file = stream }, tokens, &inode.iblock);
             return self.flush(stream, tokens, true);
         }
@@ -952,61 +995,73 @@ pub const Fs = struct {
         try self.s.punch(self.h, e.pblk * block_size, @as(u64, e.len) * block_size);
     }
 
-    /// Scrubs block `b` of the inode table, whose bytes are `raw` and whose first inode is `first`:
-    /// the target and the attributes of each inode in use (`live`), with those kept in blocks of
-    /// their own, and the whole of the others. Every checksum that held is written again.
-    fn scrubInodes(self: *Fs, b: u64, raw: *Block, first: u32, live: *const std.StaticBitSet(block_size / 128), tokens: []const []const u8) Error!void {
+    /// Scrubs block `itable + k` of group `gi`'s inode table, whose bytes are `raw` and whose
+    /// first inode is `first`: the target and the attributes of each inode in use (`live`), with
+    /// those kept in blocks of their own, and dead inodes / trailing slack streamed across
+    /// adjacent `itable` blocks via `dead`. Every checksum that held is written again.
+    fn scrubInodes(self: *Fs, gi: usize, itable: u64, k: usize, raw: *Block, first: u32, live: *const std.StaticBitSet(block_size / 128), dead: *DeadInodes, tokens: []const []const u8) Error!void {
         const size = self.geo.inode_size;
         const per = block_size / size;
+        const b = itable + k;
         const before = raw.*;
         const any = scanFirst(raw, 0, block_size, tokens);
         const holds = any.tok != null or any.pem != null;
-        var changed = false;
         var i: usize = 0;
         // Each turn goes past an inode in use, or past a run of the others.
         while (i < per) {
             var end = i + 1;
             if (live.isSet(i)) {
-                self.where.ino = first + @as(u32, @intCast(i));
-                if (try self.scrubInode(raw[i * size ..][0..size], holds, tokens)) changed = true;
+                try dead.flush(self, tokens, true);
+                const ino = first + @as(u32, @intCast(i));
+                self.where.ino = ino;
+                const res = try self.scrubInode(raw[i * size ..][0..size], holds, tokens);
+                if (res.changed) {
+                    var disk_blk: Block = undefined;
+                    try self.reader.get(b, &disk_blk);
+                    @memcpy(disk_blk[i * size ..][0..size], raw[i * size ..][0..size]);
+                    if (self.sums and meta_csum.inodeOk(self.seed, ino, before[i * size ..][0..size])) {
+                        meta_csum.sealInode(self.seed, ino, disk_blk[i * size ..][0..size]);
+                    }
+                    try self.s.pwrite(self.h, &disk_blk, b * block_size);
+                    @memcpy(raw[i * size ..][0..size], disk_blk[i * size ..][0..size]);
+                }
+                if (res.slack_from) |extra| {
+                    try dead.append(self, gi, itable, @as(u64, k) * block_size + i * size + extra, raw[i * size + extra .. (i + 1) * size], tokens);
+                }
             } else {
                 while (end < per and !live.isSet(end)) end += 1;
-                if (holds and names.erase(raw[i * size .. end * size], tokens)) changed = true;
+                try dead.append(self, gi, itable, @as(u64, k) * block_size + i * size, raw[i * size .. end * size], tokens);
             }
             i = end;
         }
         self.kept.set(@intCast(b));
-        if (!changed) return;
-        if (self.sums) for (0..per) |k| {
-            const ino = first + @as(u32, @intCast(k));
-            const was = before[k * size ..][0..size];
-            const is = raw[k * size ..][0..size];
-            if (!std.mem.eql(u8, was, is) and meta_csum.inodeOk(self.seed, ino, was)) meta_csum.sealInode(self.seed, ino, is);
-        };
-        try self.s.pwrite(self.h, raw, b * block_size);
     }
 
-    /// Scrubs what the inode of bytes `bytes`, in use, holds besides its data; returns whether they
-    /// changed. `holds` says whether a token or a private key may start in its block: few do, and a
-    /// disk may hold a million inodes.
-    fn scrubInode(self: *Fs, bytes: []u8, holds: bool, tokens: []const []const u8) Error!bool {
+    const InodeScrub = struct { changed: bool = false, slack_from: ?usize = null };
+
+    /// Scrubs what the inode of bytes `bytes`, in use, holds besides its data; returns whether its
+    /// fields/target/attributes changed, and the start of any unstructured trailing slack to stream
+    /// into `DeadInodes`.
+    fn scrubInode(self: *Fs, bytes: []u8, holds: bool, tokens: []const []const u8) Error!InodeScrub {
         const inode = try ext4.Inode.parse(bytes);
+        if (inode.flags & ext4.inline_flag != 0) return error.Feature;
         const attributes = self.attributesBlock(bytes);
         if (attributes != 0 and self.geo.within(attributes, 1)) try self.scrubAttributes(attributes, tokens);
         var target: usize = 0;
         switch (inode.kind()) {
-            .link => if (inode.flags & ext4.inline_flag == 0) {
+            .link => {
                 if (!targetInInode(&inode, bytes)) {
                     try self.scrubTarget(&inode, tokens);
                 } else if (inode.size <= target_in_inode_max) target = @intCast(inode.size);
             },
             .file, .dir, .other => {},
         }
-        if (!holds) return false;
         // The fields end where a list of attributes starts; with no list, the rest is in use by
-        // nothing.
+        // nothing and streams with any following dead inodes across block edges.
         const extra: usize = if (bytes.len > 128) @min(bytes.len, 128 + @as(usize, ext4.le16(bytes, 128))) else 128;
         const listed = names.holdsAttributes(bytes[extra..], .in_inode);
+        const slack: ?usize = if (!listed and extra < bytes.len) extra else null;
+        if (!holds) return .{ .changed = false, .slack_from = slack };
         var changed = false;
         if (target == 0) {
             try refuseFields(bytes, extra, tokens);
@@ -1015,8 +1070,8 @@ pub const Fs = struct {
             changed = try names.scrubTarget(bytes[40..100], target, tokens);
             try refuseFields(bytes[100..], extra - 100, tokens);
         }
-        const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else names.erase(bytes[extra..], tokens);
-        return changed or rest;
+        const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else false;
+        return .{ .changed = changed or rest, .slack_from = slack };
     }
 
     fn refuseFields(bytes: []const u8, starts: usize, tokens: []const []const u8) error{LoginInFields}!void {
@@ -1062,7 +1117,7 @@ pub const Fs = struct {
     /// Scrubs the blocks of directory `ino`. Those that cannot be found are left to the pass over
     /// the disk: the kernel reads no name there.
     fn scrubFolder(self: *Fs, ino: u32, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
-        if (inode.flags & ext4.inline_flag != 0) return;
+        if (inode.flags & ext4.inline_flag != 0) return error.Feature;
         const folder: Folder = .{ .ino = ino, .seed = meta_csum.inodeSeed(self.seed, ino, inode.generation), .indexed = inode.flags & index_flag != 0 };
         self.eachFolderBlock(folder, inode, tokens) catch |err| switch (err) {
             error.Extent => return,
@@ -1075,19 +1130,28 @@ pub const Fs = struct {
         var pieces = try self.piecesOf(inode);
         pieces.kept_from = tokens;
         while (try pieces.next()) |e| {
-            for (0..e.len) |k| try self.scrubFolderBlock(folder, e.pblk + k, tokens);
+            for (0..e.len) |k| try self.scrubFolderBlock(folder, e.lblk + k, e.pblk + k, tokens);
         }
     }
 
-    fn scrubFolderBlock(self: *Fs, folder: Folder, b: u64, tokens: []const []const u8) Error!void {
+    fn scrubFolderBlock(self: *Fs, folder: Folder, lblk: u64, b: u64, tokens: []const []const u8) Error!void {
         var block: Block = undefined;
         try self.reader.get(b, &block);
-        const whole = self.sums and meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(folder.seed, &block);
-        const changed = try names.scrubFolder(&block, folder.indexed, tokens, &self.where.ino);
+        const maybe_index = folder.indexed and (lblk == 0 or ext4.le16(&block, 4) == block_size);
+        const is_index = maybe_index and meta_csum.indexOf(&block) != null;
+        const whole = if (!self.sums)
+            false
+        else if (is_index)
+            meta_csum.indexBlockOk(folder.seed, &block)
+        else
+            meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(folder.seed, &block);
+        const changed = try names.scrubFolder(&block, is_index, tokens, &self.where.ino);
         self.kept.set(@intCast(b));
         try groups.note(self, folder.ino, &block);
         if (!changed) return;
-        if (whole) meta_csum.sealDirBlock(folder.seed, &block);
+        if (whole) {
+            if (is_index) meta_csum.sealIndexBlock(folder.seed, &block) else meta_csum.sealDirBlock(folder.seed, &block);
+        }
         try self.s.pwrite(self.h, &block, b * block_size);
     }
 
@@ -1183,6 +1247,112 @@ pub const Stream = struct {
 
     fn block(self: *Stream, i: usize) *Block {
         return self.bytes[i * block_size ..][0..block_size];
+    }
+};
+
+/// Streams consecutive dead-inode runs (and unstructured trailing inode slack) across adjacent
+/// blocks of a group's `itable`, so tokens and PEM keys split across `itable` block edges are
+/// erased while re-sealing any dead inode whose checksum held before the scrub.
+const DeadInodes = struct {
+    const cap_blocks = 16;
+    const cap = cap_blocks * block_size;
+    const look = look_blocks * block_size;
+
+    bytes: [cap]u8,
+    n: usize,
+    scanned: usize,
+    gi: usize,
+    itable: u64,
+    base: u64,
+
+    fn reset(d: *DeadInodes) void {
+        d.n = 0;
+        d.scanned = 0;
+        d.gi = 0;
+        d.itable = 0;
+        d.base = 0;
+    }
+
+    fn append(d: *DeadInodes, fs: *Fs, gi: usize, itable: u64, off: u64, slice: []const u8, tokens: []const []const u8) Error!void {
+        if (slice.len == 0) return;
+        if (d.n > 0 and (d.gi != gi or d.itable != itable or d.base + d.n != off)) {
+            try d.flush(fs, tokens, true);
+        }
+        if (d.n == 0) {
+            d.gi = gi;
+            d.itable = itable;
+            d.base = off;
+            d.scanned = 0;
+        }
+        var rest = slice;
+        while (rest.len > 0) {
+            if (d.n == cap) try d.flush(fs, tokens, false);
+            const take = @min(rest.len, cap - d.n);
+            @memcpy(d.bytes[d.n..][0..take], rest[0..take]);
+            d.n += take;
+            rest = rest[take..];
+        }
+    }
+
+    fn flush(d: *DeadInodes, fs: *Fs, tokens: []const []const u8, all: bool) Error!void {
+        if (d.n == 0) return;
+        const done = if (all) d.n else d.n -| look;
+        if (done > d.scanned) {
+            const first = scanFirst(d.bytes[0..d.n], d.scanned, done, tokens);
+            if (first.tok != null or first.pem != null) {
+                var dirty: [cap_blocks]bool = @splat(false);
+                const found = scrubWindow(d.bytes[0..d.n], d.scanned, done, tokens, &dirty);
+                if (found.cut) fs.where.cut.add(0);
+                if (found.changed) {
+                    const size = fs.geo.inode_size;
+                    const per = block_size / size;
+                    const start_blk = d.base / block_size;
+                    const end_blk = (d.base + d.n - 1) / block_size + 1;
+                    var rel = start_blk;
+                    while (rel < end_blk) : (rel += 1) {
+                        const lo = @max(d.base, rel * block_size);
+                        const hi = @min(d.base + d.n, (rel + 1) * block_size);
+                        const buf_from: usize = @intCast(lo - d.base);
+                        const blk_from: usize = @intCast(lo - rel * block_size);
+                        const len: usize = @intCast(hi - lo);
+                        const touched = for (dirty[buf_from / block_size .. (buf_from + len - 1) / block_size + 1]) |x| {
+                            if (x) break true;
+                        } else false;
+                        if (!touched) continue;
+                        const pblk = d.itable + rel;
+                        var disk_blk: Block = undefined;
+                        try fs.reader.get(pblk, &disk_blk);
+                        const before_blk = disk_blk;
+                        @memcpy(disk_blk[blk_from..][0..len], d.bytes[buf_from..][0..len]);
+                        if (!std.mem.eql(u8, &before_blk, &disk_blk)) {
+                            if (fs.sums) {
+                                const first_ino: u32 = @intCast(d.gi * fs.geo.ipg + rel * per + 1);
+                                for (0..per) |idx| {
+                                    const was = before_blk[idx * size ..][0..size];
+                                    const is = disk_blk[idx * size ..][0..size];
+                                    const ino = first_ino + @as(u32, @intCast(idx));
+                                    if (!std.mem.eql(u8, was, is) and meta_csum.inodeOk(fs.seed, ino, was)) {
+                                        meta_csum.sealInode(fs.seed, ino, is);
+                                    }
+                                }
+                            }
+                            try fs.s.pwrite(fs.h, &disk_blk, pblk * block_size);
+                            @memcpy(d.bytes[buf_from..][0..len], disk_blk[blk_from..][0..len]);
+                        }
+                    }
+                }
+            }
+        }
+        if (all) {
+            d.n = 0;
+            d.scanned = 0;
+            return;
+        }
+        const from = done -| look;
+        std.mem.copyForwards(u8, d.bytes[0 .. d.n - from], d.bytes[from..d.n]);
+        d.base += from;
+        d.n -= from;
+        d.scanned = done - from;
     }
 };
 
@@ -1307,7 +1477,7 @@ const BlockMap = struct {
         try w.take(blk);
         switch (w.sink) {
             .file => |stream| try w.fs.feed(stream, w.tokens, lblk, blk),
-            .folder => |folder| try w.fs.scrubFolderBlock(folder, blk, w.tokens),
+            .folder => |folder| try w.fs.scrubFolderBlock(folder, lblk, blk, w.tokens),
         }
     }
 
