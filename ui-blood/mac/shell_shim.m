@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -378,7 +379,11 @@ static void watch_clicks(void);
     (void)sender;
     NSWindow *clicked_win = NSApp.currentEvent.window;
     NSWindow *item = g_status.button.window;
-    if (clicked_win && clicked_win != g_main && clicked_win != g_deck && !NSIsEmptyRect(clicked_win.frame)) {
+    // Pressed from the keyboard, it comes with an event of whatever window has the keyboard: only one with no title
+    // bar can be the item's own window on a display.
+    bool is_item_window = clicked_win && clicked_win != g_main && clicked_win != g_deck
+        && !(clicked_win.styleMask & NSWindowStyleMaskTitled) && !NSIsEmptyRect(clicked_win.frame);
+    if (is_item_window) {
         g_status_click_window = clicked_win;
     } else {
         g_status_click_window = item;
@@ -461,7 +466,7 @@ static bool trace_enabled(NSString *raw) {
 // One line of JSON, with nothing in it that a person typed or that a computer answered. Only written when
 // RAVINE_TRACE enables tracing and at most once per second. When RAVINE_TRACE_FILE is set, it must be a
 // single-link regular file owned by this user with no group/other permissions; rejected paths are refused
-// without falling back to standard error.
+// without falling back to standard error. What cannot be written at once is dropped: the main thread waits for no reader.
 static void dump(void) {
     NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
     if (!trace_enabled(environment[@"RAVINE_TRACE"])) return;
@@ -471,7 +476,7 @@ static void dump(void) {
 
     NSString *file NS_VALID_UNTIL_END_OF_SCOPE =
         [environment[@"RAVINE_TRACE_FILE"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    int fd = -1;
+    int fd = -1, flags = -1;
     if (file.length > 0) {
         fd = open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
         if (fd < 0) return;
@@ -483,6 +488,7 @@ static void dump(void) {
     } else {
         fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) return;
+        flags = fcntl(fd, F_GETFL);
     }
 
     os_unfair_lock_lock(&g_lock);
@@ -502,6 +508,9 @@ static void dump(void) {
     [line appendBytes:"\n" length:1];
 
     (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    // A copy of a descriptor shares its flags with every process that has the same standard error, such as the shell
+    // Ravine was started from: they are put back once the line is written.
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     const uint8_t *p = line.bytes;
     size_t left = line.length;
     while (left > 0) {
@@ -515,6 +524,7 @@ static void dump(void) {
             break;
         }
     }
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
     close(fd);
 }
 
@@ -931,7 +941,14 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
 
 // MARK: Recipes
 
-enum { RECIPE_ERROR_CAP = 4096 };
+enum {
+    RECIPE_ERROR_CAP = 4096,
+    RECIPE_TIMEOUT_MS = 600 * 1000,
+    // How long `ravine` has to end once asked to, before it is killed: a build has a helper of its own to end first.
+    RECIPE_STOP_MS = 10 * 1000,
+    // How long its output is still read once it has ended, when a program it started has it open.
+    RECIPE_DRAIN_MS = 250,
+};
 static bool g_recipe_running;
 static uint8_t g_recipe_error[RECIPE_ERROR_CAP];
 static size_t g_recipe_error_len;
@@ -946,6 +963,112 @@ static size_t trim_utf8_tail(const uint8_t *buf, size_t len) {
 }
 
 static bool is_ascii_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+// How many bytes the UTF-8 character at `p` has, of the `left` there are: 0 when it is none.
+static size_t utf8_char(const uint8_t *p, size_t left) {
+    uint8_t lead = p[0];
+    if (lead < 0x80) return 1;
+    size_t want = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+    if (want == 0 || want > left) return 0;
+    for (size_t i = 1; i < want; i++) if ((p[i] & 0xC0) != 0x80) return 0;
+    // One written longer than it need be, half of a surrogate pair, and one past the last there is.
+    if ((lead == 0xE0 && p[1] < 0xA0) || (lead == 0xED && p[1] > 0x9F) || (lead == 0xF0 && p[1] < 0x90) || (lead == 0xF4 && p[1] > 0x8F)) return 0;
+    return want;
+}
+
+// The last RECIPE_ERROR_CAP bytes of what a run printed: why it failed is at the end.
+typedef struct { uint8_t bytes[RECIPE_ERROR_CAP]; size_t len; } Tail;
+
+// `len` is RECIPE_ERROR_CAP at most.
+static void tail_add(Tail *tail, const uint8_t *bytes, size_t len) {
+    size_t room = sizeof tail->bytes - len, kept = tail->len < room ? tail->len : room;
+    memmove(tail->bytes, tail->bytes + tail->len - kept, kept);
+    memcpy(tail->bytes + kept, bytes, len);
+    tail->len = kept + len;
+}
+
+// `tail` as text, with no space around it: a character cut at either end is left out, and `?` is each other byte that
+// is none.
+static NSData *tail_text(Tail *tail) {
+    size_t end = trim_utf8_tail(tail->bytes, tail->len), start = 0;
+    while (start < end && (is_ascii_space(tail->bytes[start]) || (tail->bytes[start] & 0xC0) == 0x80)) start++;
+    while (end > start && is_ascii_space(tail->bytes[end - 1])) end--;
+    for (size_t at = start; at < end;) {
+        size_t len = utf8_char(tail->bytes + at, end - at);
+        if (len == 0) tail->bytes[at] = '?';
+        at += len ?: 1;
+    }
+    return [NSData dataWithBytes:tail->bytes + start length:end - start];
+}
+
+// Time that passes while the Mac is awake: a recipe is not out of time for a lid that was shut.
+static uint64_t awake_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+
+// How long a recipe may take: RAVINE_RECIPE_TIMEOUT_MS when it is a number from 1 to INT_MAX.
+static int recipe_limit_ms(void) {
+    NSString *given = NSProcessInfo.processInfo.environment[@"RAVINE_RECIPE_TIMEOUT_MS"];
+    NSScanner *scanner = given ? [NSScanner scannerWithString:given] : nil;
+    int limit = 0;
+    return [scanner scanInt:&limit] && scanner.atEnd && limit > 0 ? limit : RECIPE_TIMEOUT_MS;
+}
+
+typedef enum { RECIPE_ENDED, RECIPE_TIMED_OUT, RECIPE_NOT_STARTED } RecipeEnd;
+
+// Runs `task` until it ends, or until `limit_ms` have passed and it was stopped, with the end of what it prints in
+// `tail`. A program that `task` leaves behind may hold its output open for ever, so its own end is waited for beside
+// that of the output, on a pipe that the terminationHandler writes to.
+static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **error) {
+    NSPipe *output NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
+    NSPipe *ended NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardOutput = output;
+    task.standardError = output;
+    // It holds both ends of the pipe, so that a write that comes after this returned has a reader.
+    task.terminationHandler = ^(NSTask *one) {
+        (void)one;
+        while (write(ended.fileHandleForWriting.fileDescriptor, "\1", 1) < 0 && errno == EINTR) {}
+    };
+    bool started = [task launchAndReturnError:error];
+    [output.fileHandleForWriting closeAndReturnError:nil];
+    if (!started) {
+        [output.fileHandleForReading closeAndReturnError:nil];
+        return RECIPE_NOT_STARTED;
+    }
+
+    int stop_ms = limit_ms < RECIPE_STOP_MS ? limit_ms : RECIPE_STOP_MS;
+    uint64_t deadline = awake_ms() + (uint64_t)limit_ms;
+    enum { RUNNING, ASKED_TO_END, KILLED } stage = RUNNING;
+    bool has_ended = false;
+    struct pollfd on[2] = {
+        { .fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN },
+        { .fd = ended.fileHandleForReading.fileDescriptor, .events = POLLIN },
+    };
+    while (!has_ended || (on[0].fd >= 0 && stage == RUNNING)) {
+        uint64_t now = awake_ms();
+        if (now >= deadline) {
+            if (has_ended || stage == KILLED) break;
+            if (stage == RUNNING) [task terminate];
+            else if (task.running) kill(task.processIdentifier, SIGKILL);
+            stage++;
+            deadline = now + (uint64_t)stop_ms;
+            continue;
+        }
+        if (poll(on, 2, (int)(deadline - now)) <= 0) continue;
+        if (on[0].fd >= 0 && on[0].revents) {
+            uint8_t chunk[RECIPE_ERROR_CAP];
+            ssize_t n = read(on[0].fd, chunk, sizeof chunk);
+            if (n > 0) tail_add(tail, chunk, (size_t)n);
+            else if (n == 0 || errno != EINTR) on[0].fd = -1;
+        }
+        if (on[1].fd >= 0 && on[1].revents) {
+            has_ended = true;
+            on[1].fd = -1;
+            deadline = awake_ms() + RECIPE_DRAIN_MS;
+        }
+    }
+    [output.fileHandleForReading closeAndReturnError:nil];
+    return stage == RUNNING ? RECIPE_ENDED : RECIPE_TIMED_OUT;
+}
 
 uint32_t ravine_mac_run_recipe(
     const uint8_t *ravine_path, size_t ravine_path_len,
@@ -985,77 +1108,35 @@ uint32_t ravine_mac_run_recipe(
         [args addObject:name_s];
         [args addObject:mode_s];
 
+        int limit_ms = recipe_limit_ms();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 NSTask *task = [NSTask new];
                 task.executableURL = [NSURL fileURLWithPath:exe];
                 task.arguments = args;
-                task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-                NSPipe *pipe = [NSPipe pipe];
-                task.standardOutput = pipe;
-                task.standardError = pipe;
-
-                uint8_t captured[RECIPE_ERROR_CAP];
-                size_t captured_len = 0;
-                const uint8_t *msg_ptr = NULL;
-                size_t msg_len = 0;
-                NSData *fallback NS_VALID_UNTIL_END_OF_SCOPE = nil;
+                Tail tail = { .len = 0 };
                 NSError *launch_err = nil;
-                bool ok = false;
+                RecipeEnd end = run_bounded(task, limit_ms, &tail, &launch_err);
+                bool ok = end == RECIPE_ENDED && task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
 
-                if ([task launchAndReturnError:&launch_err]) {
-                    [pipe.fileHandleForWriting closeAndReturnError:nil];
-                    int rfd = pipe.fileHandleForReading.fileDescriptor;
-                    uint8_t chunk[1024];
-                    for (;;) {
-                        ssize_t n = read(rfd, chunk, sizeof chunk);
-                        if (n > 0) {
-                            size_t avail = RECIPE_ERROR_CAP - captured_len;
-                            if (avail > 0) {
-                                size_t take = (size_t)n < avail ? (size_t)n : avail;
-                                memcpy(captured + captured_len, chunk, take);
-                                captured_len += take;
-                            }
-                        } else if (n < 0 && errno == EINTR) {
-                            continue;
-                        } else {
-                            break;
-                        }
+                NSData *why NS_VALID_UNTIL_END_OF_SCOPE = nil;
+                if (!ok) {
+                    NSString *text = nil;
+                    if (end == RECIPE_TIMED_OUT) {
+                        text = [NSString stringWithFormat:@"ravine had not finished after %g seconds, and was stopped.", limit_ms / 1000.0];
+                    } else if (end == RECIPE_NOT_STARTED) {
+                        text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
+                    } else {
+                        why = tail_text(&tail);
+                        if (why.length == 0) text = [NSString stringWithFormat:@"ravine exited with %d", task.terminationStatus];
                     }
-                    [pipe.fileHandleForReading closeAndReturnError:nil];
-                    [task waitUntilExit];
-                    ok = task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
-                    if (!ok) {
-                        captured_len = trim_utf8_tail(captured, captured_len);
-                        size_t start = 0;
-                        while (start < captured_len && is_ascii_space(captured[start])) start++;
-                        while (captured_len > start && is_ascii_space(captured[captured_len - 1])) captured_len--;
-                        if (captured_len > start) {
-                            msg_ptr = captured + start;
-                            msg_len = captured_len - start;
-                        } else {
-                            NSString *text = [NSString stringWithFormat:@"ravine exited with %d", task.terminationStatus];
-                            fallback = [text dataUsingEncoding:NSUTF8StringEncoding];
-                            msg_ptr = fallback.bytes;
-                            msg_len = fallback.length < RECIPE_ERROR_CAP ? fallback.length : trim_utf8_tail(fallback.bytes, RECIPE_ERROR_CAP);
-                        }
-                    }
-                } else {
-                    [pipe.fileHandleForWriting closeAndReturnError:nil];
-                    [pipe.fileHandleForReading closeAndReturnError:nil];
-                    NSString *text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
-                    fallback = [text dataUsingEncoding:NSUTF8StringEncoding];
-                    msg_ptr = fallback.bytes;
-                    msg_len = fallback.length < RECIPE_ERROR_CAP ? fallback.length : trim_utf8_tail(fallback.bytes, RECIPE_ERROR_CAP);
+                    if (text) why = [text dataUsingEncoding:NSUTF8StringEncoding];
                 }
+                size_t why_len = why.length <= RECIPE_ERROR_CAP ? why.length : trim_utf8_tail(why.bytes, RECIPE_ERROR_CAP);
 
                 os_unfair_lock_lock(&g_lock);
-                if (!ok && msg_ptr && msg_len > 0) {
-                    memcpy(g_recipe_error, msg_ptr, msg_len);
-                    g_recipe_error_len = msg_len;
-                } else {
-                    g_recipe_error_len = 0;
-                }
+                if (why_len > 0) memcpy(g_recipe_error, why.bytes, why_len);
+                g_recipe_error_len = why_len;
                 g_recipe_running = false;
                 push_locked(RAVINE_MAC_RECIPE_DONE, ok ? 1 : 0);
                 os_unfair_lock_unlock(&g_lock);

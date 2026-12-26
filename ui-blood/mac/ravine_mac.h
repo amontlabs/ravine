@@ -149,7 +149,8 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len);
 
 // Runs `ravine computers setup --recipe ...` off the main thread. Answers 1 when started, 0 when another
 // recipe is already running or a required argument is empty. RAVINE_CLI_BIN overrides `ravine_path` when
-// set and non-empty. Pushes RAVINE_MAC_RECIPE_DONE with arg 1 on exit 0 and 0 on failure.
+// set and non-empty. Pushes RAVINE_MAC_RECIPE_DONE with arg 1 on exit 0 and 0 on failure. One that takes more
+// than 600 seconds, or than RAVINE_RECIPE_TIMEOUT_MS when set, is stopped and has failed.
 uint32_t ravine_mac_run_recipe(
     const uint8_t *ravine_path, size_t ravine_path_len,
     const uint8_t *data_dir, size_t data_dir_len,
@@ -158,8 +159,8 @@ uint32_t ravine_mac_run_recipe(
     const uint8_t *name, size_t name_len,
     const uint8_t *mode, size_t mode_len);
 
-// Writes in `out` the error text of the last failed ravine_mac_run_recipe, and answers its length:
-// 0 when empty or `cap` is shorter.
+// Writes in `out` the error text of the last failed ravine_mac_run_recipe, the last 4096 bytes it printed at
+// most and always UTF-8, and answers its length: 0 when empty or `cap` is shorter.
 uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap);
 
 #ifdef __OBJC__

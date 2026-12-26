@@ -1084,6 +1084,35 @@ static void test_deck_outside_click(void) {
         [replica close];
     }
 
+    // A key pressed in Settings or in a preview is an event of that window, which has a title bar: the deck a keyboard
+    // opens is under the menu bar item, and a click on that window still puts it away.
+    @autoreleasepool {
+        NSRect vis = (item.screen ?: NSScreen.mainScreen).visibleFrame;
+        NSWindow *settings = [[NSWindow alloc] initWithContentRect:NSMakeRect(NSMinX(vis) + 200, NSMidY(vis), 300, 120)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+        settings.releasedWhenClosed = NO;
+        settings.alphaValue = 0;
+        [settings orderFrontRegardless];
+        NSEvent *press = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
+            windowNumber:settings.windowNumber context:nil characters:@" " charactersIgnoringModifiers:@" " isARepeat:NO keyCode:49];
+        [NSApp postEvent:press atStart:YES];
+        CHECK([NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES] != nil);
+        CHECK(NSApp.currentEvent.window == settings);
+        drain();
+        NSStatusBarButton *button = status_item().button;
+        ((void (*)(id, SEL, id))[button.target methodForSelector:button.action])(button.target, button.action, button);
+        CHECK(next_is(RAVINE_MAC_STATUS_ITEM, 0));
+        host = open_deck();
+        deck = (__bridge NSWindow *)blood_mac_nswindow(host);
+        CHECK(ravine_mac_configure_deck(host) == 1);
+        CHECK(fabs(NSMaxY(deck.frame) - (NSMinY(settings.frame) - 4)) > 1);
+        CHECK(!item.screen || fabs(NSMaxY(deck.frame) - (NSMinY(item.frame) - 4)) <= 1); // a full menu bar shows no item
+        [deck orderFrontRegardless];
+        CHECK(own_click(NSEventTypeLeftMouseDown, settings, NSMakePoint(5, 5)) && !deck.visible);
+        blood_ui_close(host);
+        [settings close];
+    }
+
     // Empty-frame guard: a click event from a zero-rect window must not place the deck at y = -4.
     @autoreleasepool {
         NSWindow *emptyWin = [[NSWindow alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless
@@ -1394,6 +1423,98 @@ static void test_recipe(void) {
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
+// Runs `body` as the `ravine` that sets up from a recipe, and waits for it to end. Answers how many seconds that
+// took, or -1 when it did not start or had not ended after 5: `ok` then says nothing.
+static double ran_recipe(NSString *folder, NSString *body, bool *ok) {
+    NSString *script = [folder stringByAppendingPathComponent:@"ravine.sh"];
+    CHECK([[@"#!/bin/sh\n" stringByAppendingString:body] writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(chmod(script.UTF8String, 0700) == 0);
+    setenv("RAVINE_CLI_BIN", script.UTF8String, 1);
+    drain();
+    __block uint64_t arg = 99;
+    NSDate *start = NSDate.now;
+    bool ended = start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1
+        && wait_for(^bool { return ravine_mac_poll_event(&arg) == RAVINE_MAC_RECIPE_DONE; });
+    *ok = arg == 1;
+    return ended ? -start.timeIntervalSinceNow : -1;
+}
+
+// What the last recipe that failed said, which is always text; nil when it is not.
+static NSString *recipe_said(void) {
+    uint8_t said[4096];
+    uint64_t len = ravine_mac_recipe_error(said, sizeof said);
+    return [[NSString alloc] initWithBytes:said length:len encoding:NSUTF8StringEncoding];
+}
+
+// A `ravine` that hangs, one that does not listen when it is asked to end, and one that leaves a program behind with
+// its output open: each run ends, and the next one starts. What hangs does so for 8 seconds, longer than a run is waited
+// for, so one that ended was not waited out.
+static void test_recipe_ends(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    bool ok = false;
+    double took = 0;
+
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "200", 1);
+    took = ran_recipe(folder, @"echo working\nexec sleep 8\n", &ok);
+    CHECK(took >= 0.2 && !ok);
+    CHECK([recipe_said() isEqualToString:@"ravine had not finished after 0.2 seconds, and was stopped."]);
+    // The next one has the usual limit: a busy Mac may take longer than this one to start a program.
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    CHECK(ran_recipe(folder, @"exit 0\n", &ok) >= 0 && ok && recipe_said().length == 0);
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "200", 1);
+
+    took = ran_recipe(folder, @"trap '' TERM\ni=0\nwhile [ $i -lt 80 ]; do sleep 0.1; i=$((i + 1)); done\n", &ok);
+    CHECK(took >= 0.2 && !ok && [recipe_said() hasSuffix:@"was stopped."]);
+
+    // One that hangs with a program of its own: that one is left, and nothing waits for it.
+    took = ran_recipe(folder, @"sleep 8\nexit 0\n", &ok);
+    CHECK(took >= 0.2 && !ok && [recipe_said() hasSuffix:@"was stopped."]);
+
+    // A limit that is none is not taken for one.
+    for (NSString *none in @[@"0", @"-5", @"soon", @"200ms", @""]) {
+        setenv("RAVINE_RECIPE_TIMEOUT_MS", none.UTF8String, 1);
+        took = ran_recipe(folder, @"sleep 0.3\n", &ok);
+        CHECK(took >= 0.3 && ok);
+    }
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+
+    // It ended, and a program it started has its output still open: how it ended is known without that one.
+    took = ran_recipe(folder, @"sleep 8 &\necho 'recipe failed: no disk'\nexit 1\n", &ok);
+    CHECK(took >= 0 && !ok && [recipe_said() isEqualToString:@"recipe failed: no disk"]);
+    took = ran_recipe(folder, @"(i=0; while [ $i -lt 80 ]; do echo still here; sleep 0.1; i=$((i + 1)); done) &\nexit 0\n", &ok);
+    CHECK(took >= 0 && ok);
+    took = ran_recipe(folder, @"exit 3\n", &ok);
+    CHECK(took >= 0 && !ok && [recipe_said() isEqualToString:@"ravine exited with 3"]);
+
+    unsetenv("RAVINE_CLI_BIN");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// What a `ravine` that says much says last is why it failed: that is what is kept, as text, whatever is cut.
+static void test_recipe_says_why(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    bool ok = false;
+    NSString *last = @"recipe failed: « ripgrep » is not in the catalog";
+    // 12 KiB of é, two bytes each, then a line one byte longer: one of the two cuts falls inside an é.
+    for (NSString *pad in @[@"", @"x"]) {
+        NSString *body = [NSString stringWithFormat:@"i=0\nwhile [ $i -lt 96 ]; do printf '%@'; i=$((i + 1)); done\nprintf '\\n%@%@\\n' >&2\nexit 1\n",
+            [@"" stringByPaddingToLength:64 withString:@"é" startingAtIndex:0], pad, last];
+        CHECK(ran_recipe(folder, body, &ok) >= 0 && !ok);
+        NSString *said = recipe_said();
+        NSUInteger bytes = [said lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        CHECK([said hasSuffix:[@"\n" stringByAppendingString:[pad stringByAppendingString:last]]]);
+        CHECK([said hasPrefix:@"é"] && bytes > 4090 && bytes <= 4096);
+    }
+    // Bytes that are no text do not hide the text around them.
+    CHECK(ran_recipe(folder, @"printf 'disk \\377\\355\\240\\200 full \\342\\202'\nexit 1\n", &ok) >= 0 && !ok);
+    CHECK([recipe_said() isEqualToString:@"disk ???? full"]);
+
+    unsetenv("RAVINE_CLI_BIN");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
 static NSArray<NSString *> *lines_of(NSString *file) {
     NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
     return [text hasSuffix:@"\n"] ? [[text substringToIndex:text.length - 1] componentsSeparatedByString:@"\n"] : @[];
@@ -1541,6 +1662,37 @@ static void test_signal(void) {
     CHECK([told(errors)[@"pid"] isEqual:@(getpid())]);
     dup2(kept, STDERR_FILENO);
     close(kept);
+
+    // Standard error is a pipe that nobody reads, and full: this program does not wait for a reader. It may write there
+    // again as before, since whoever else has that pipe shares how it is written to.
+    wait_up_to(1.05, ^bool { return false; });
+    int full[2];
+    kept = dup(STDERR_FILENO);
+    CHECK(pipe(full) == 0);
+    int reader = full[0];
+    CHECK(fcntl(full[1], F_SETFL, O_NONBLOCK) == 0);
+    static const char filler[4096];
+    while (write(full[1], filler, sizeof filler) > 0 || write(full[1], filler, 1) > 0) {}
+    CHECK(fcntl(full[1], F_SETFL, 0) == 0);
+    dup2(full[1], STDERR_FILENO);
+    close(full[1]);
+    // Whoever waits is let go after 3 seconds, so that this ends either way.
+    dispatch_semaphore_t passed = dispatch_semaphore_create(0), emptied = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char room[65536];
+        if (dispatch_semaphore_wait(passed, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) (void)read(reader, room, sizeof room);
+        dispatch_semaphore_signal(emptied);
+    });
+    NSDate *asked = NSDate.now;
+    kill(getpid(), SIGUSR1);
+    wait_up_to(0.2, ^bool { return false; });
+    CHECK(-asked.timeIntervalSinceNow < 2.9);
+    dispatch_semaphore_signal(passed);
+    dispatch_semaphore_wait(emptied, DISPATCH_TIME_FOREVER);
+    CHECK((fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) == 0);
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+    close(reader);
 
     // With nobody at the other end of standard error, this program goes on: SIGPIPE would end it here.
     wait_up_to(1.05, ^bool { return false; });
@@ -1694,6 +1846,8 @@ int main(int argc, char **argv) {
         RUN(test_deck_outside_click());
         RUN(test_mac_answers());
         RUN(test_recipe());
+        RUN(test_recipe_ends());
+        RUN(test_recipe_says_why());
         RUN(test_leaves_nothing());
         RUN(test_signal());
         RUN(test_preview_policy());
