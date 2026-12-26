@@ -359,6 +359,43 @@ fn isHistoryHex(text: []const u8) bool {
     return true;
 }
 
+/// Whether the texts in `line`, which is JSON, read as `typed` somewhere. A space in it is also the way from
+/// one text of a list to the next, as a command's arguments are read: `"npm","install"`. A quote and a
+/// backslash stand behind a backslash there.
+pub fn holdsText(line: []const u8, typed: []const u8) bool {
+    if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
+    return for (0..line.len) |from| {
+        if (typed[0] == ' ' and from >= 3 and
+            std.mem.eql(u8, line[from - 3 .. from], "\",\"") and
+            std.mem.startsWith(u8, line[from..], "\",\"")) continue;
+        var rest = line[from..];
+        for (typed, 0..) |t, i| {
+            if (t == ' ') if (nextText(rest)) |next| {
+                rest = next;
+                continue;
+            };
+            const stored = switch (t) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                else => typed[i..][0..1],
+            };
+            if (!std.ascii.startsWithIgnoreCase(rest, stored)) break;
+            rest = rest[stored.len..];
+        } else break true;
+    } else false;
+}
+
+/// Where the next text of a list starts, when `line` starts where one ends; null when it does not, and when
+/// what comes next is the name of a field. An empty text is passed over, as where a command is shown.
+fn nextText(line: []const u8) ?[]const u8 {
+    var rest = line;
+    while (std.mem.startsWith(u8, rest, "\",\"")) rest = rest[3..];
+    if (rest.len == line.len) return null;
+    var end: usize = 0;
+    while (end < rest.len and rest[end] != '"') end += if (rest[end] == '\\') 2 else 1;
+    return if (std.mem.startsWith(u8, rest[@min(end, rest.len)..], "\":")) null else rest;
+}
+
 test "a source is the engine's only as the app reads one: an event's number and a history of 32 lowercase hex digits, nothing else" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -485,4 +522,15 @@ test "a string is written as JSON of valid UTF-8 that shows no control or invisi
     const out = try alloc(gpa, api.Label, &label);
     defer gpa.free(out);
     try std.testing.expectEqualStrings("\"x\\u009by\"", out);
+}
+
+test "holdsText matches multiword JSON string arrays, escaped quotes and backslashes, and skips field names" {
+    const line = "{\"argv\":[\"npm\",\"install\",\"\",\"say \\\"hi\\\"\",\"C:\\\\tmp\"],\"op\":\"exec\",\"next\":\"val\"}";
+    try std.testing.expect(holdsText(line, "npm install"));
+    try std.testing.expect(holdsText(line, "NPM Install say \"hi\" c:\\TMP"));
+    try std.testing.expect(holdsText(line, "say \"hi\""));
+    try std.testing.expect(holdsText(line, "C:\\tmp"));
+    try std.testing.expect(!holdsText(line, "npm  install"));
+    try std.testing.expect(!holdsText(line, "exec next"));
+    try std.testing.expect(!holdsText(line, "npm"));
 }

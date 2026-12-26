@@ -345,7 +345,7 @@ fn lists(f: *const presenter.Filter, e: *const Entry) bool {
         };
         if (f.kinds != null or !is_all) return false;
     }
-    return f.search.len == 0 or std.ascii.findIgnoreCase(e.raw(), f.search) != null;
+    return f.search.len == 0 or std.ascii.findIgnoreCase(e.raw(), f.search) != null or json.holdsText(e.raw(), f.search);
 }
 
 const nothing_read: disk_browser.Browser = .{};

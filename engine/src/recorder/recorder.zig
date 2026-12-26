@@ -1948,7 +1948,7 @@ pub const Scope = struct {
                                 break :outer;
                             }
                         }
-                        if (!containsAsciiIgnoreCase(match_bytes, needle) and !holdsText(match_bytes, needle)) continue;
+                        if (!containsAsciiIgnoreCase(match_bytes, needle) and !json.holdsText(match_bytes, needle)) continue;
                     }
                     const full = if (q.limit) |lim| picked.items.len >= lim else false;
                     const over = if (q.byte_budget) |budget| used + line.bytes.len + 1 > budget else false;
@@ -2500,7 +2500,7 @@ pub const BrowseQuery = struct {
     /// Exclusive upper bound: only lines with `seq < before_seq` (null = from the newest line).
     before_seq: ?u64 = null,
     /// What a line has to hold, capital or small in ASCII: as the line is stored, or as a person reads its
-    /// texts (`holdsText`).
+    /// texts (`io.json.holdsText`).
     search: ?[]const u8 = null,
     /// Maximum bytes of lines (including trailing newlines) to return in one page.
     byte_budget: ?usize = null,
@@ -2529,43 +2529,6 @@ pub const BrowsePage = struct {
     leaked: bool = false,
     all_clean_json: bool = true,
 };
-
-/// Whether the texts in `line`, which is JSON, read as `typed` somewhere. A space in it is also the way from
-/// one text of a list to the next, as a command's arguments are read: `"npm","install"`. A quote and a
-/// backslash stand behind a backslash there.
-fn holdsText(line: []const u8, typed: []const u8) bool {
-    if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
-    return for (0..line.len) |from| {
-        if (typed[0] == ' ' and from >= 3 and
-            std.mem.eql(u8, line[from - 3 .. from], "\",\"") and
-            std.mem.startsWith(u8, line[from..], "\",\"")) continue;
-        var rest = line[from..];
-        for (typed, 0..) |t, i| {
-            if (t == ' ') if (nextText(rest)) |next| {
-                rest = next;
-                continue;
-            };
-            const stored = switch (t) {
-                '"' => "\\\"",
-                '\\' => "\\\\",
-                else => typed[i..][0..1],
-            };
-            if (!std.ascii.startsWithIgnoreCase(rest, stored)) break;
-            rest = rest[stored.len..];
-        } else break true;
-    } else false;
-}
-
-/// Where the next text of a list starts, when `line` starts where one ends; null when it does not, and when
-/// what comes next is the name of a field. An empty text is passed over, as where a command is shown.
-fn nextText(line: []const u8) ?[]const u8 {
-    var rest = line;
-    while (std.mem.startsWith(u8, rest, "\",\"")) rest = rest[3..];
-    if (rest.len == line.len) return null;
-    var end: usize = 0;
-    while (end < rest.len and rest[end] != '"') end += if (rest[end] == '\\') 2 else 1;
-    return if (std.mem.startsWith(u8, rest[@min(end, rest.len)..], "\":")) null else rest;
-}
 
 /// Case-insensitive ASCII substring search (non-ASCII bytes compare verbatim).
 pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -5780,7 +5743,7 @@ test "holdsText matches leading-space queries without scanning repeated empty it
     try buf.appendSlice(gpa, "{\"argv\":[\"\"");
     for (0..4000) |_| try buf.appendSlice(gpa, ",\"\"");
     try buf.appendSlice(gpa, ",\" x\",\"zq\"]}");
-    try testing.expect(holdsText(buf.items, " x"));
-    try testing.expect(holdsText(buf.items, " zq"));
-    try testing.expect(!holdsText(buf.items, " absent"));
+    try testing.expect(json.holdsText(buf.items, " x"));
+    try testing.expect(json.holdsText(buf.items, " zq"));
+    try testing.expect(!json.holdsText(buf.items, " absent"));
 }

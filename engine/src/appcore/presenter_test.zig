@@ -137,6 +137,18 @@ const Sim = struct {
         }));
     }
 
+    /// Adds a report that `source` inside the computer tells to the record of `computer`.
+    fn addReportFrom(s: *Sim, computer: u64, source: []const u8, kind: []const u8, rest: []const u8) !void {
+        const record = try s.records.getOrPut(s.arena(), computer);
+        if (!record.found_existing) record.value_ptr.* = .empty;
+        const seq = record.value_ptr.items.len + 1;
+        const scope = if (computer == 0) "engine" else try std.fmt.allocPrint(s.arena(), "c{d}", .{computer});
+        var time: [30]u8 = undefined;
+        try record.value_ptr.append(s.arena(), try std.fmt.allocPrint(s.arena(), "{{\"v\":2,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"{s}\",\"computer\":\"{s}\",\"source\":{s},\"is\":\"report\",\"kind\":\"{s}\"{s}}}", .{
+            seq, &@as([64]u8, @splat('0')), io.json.rfc3339(&time, @intCast(seq * second)), scope, source, kind, rest,
+        }));
+    }
+
     fn setState(s: *Sim, id: u64, state: api.ComputerState) !void {
         s.mu.lock();
         defer s.mu.unlock();
@@ -436,7 +448,7 @@ const Sim = struct {
         const from = if (q.limit.? == 0) before else @max(before -| 5, after);
         page.next_before_seq = if (from > after and q.limit.? > 0) from + 1 else null;
         for (lines[from..before]) |line| {
-            if (q.search) |*text| if (std.mem.indexOf(u8, line, text.slice()) == null) continue;
+            if (q.search) |*text| if (std.ascii.findIgnoreCase(line, text.slice()) == null and !io.json.holdsText(line, text.slice())) continue;
             @memcpy(page.lines.bytes[page.lines.len..][0..line.len], line);
             page.lines.bytes[page.lines.len + line.len] = '\n';
             page.lines.len += @intCast(line.len + 1);
@@ -2611,4 +2623,49 @@ test "starting a local job bumps the jobs topic before it finishes" {
     Observe.before = p.versions.jobs;
     _ = p.stepLocally();
     try testing.expect(Observe.saw_bump);
+}
+
+test "record search matches multiword commands and escaped quotes or backslashes across live and disk-fetched rows" {
+    const b: Bench = try .open();
+    defer b.close();
+    try b.s.addComputer(1, .stopped, null);
+    const kernel = "{\"inside\":\"kernel_ring\"}";
+    // seq 5 will be evicted to disk via letGo(1, 20); seq 25 stays in live f.log.
+    for (0..29) |i| {
+        if (i == 3) {
+            try b.s.addReportFrom(1, kernel, "process", ",\"argv\":[\"npm\",\"install\",\"--disk-only\",\"flag\",\"\",\"say \\\"hi\\\"\",\"C:\\\\tmp\"],\"op\":\"exec\",\"pid\":5");
+        } else if (i == 23) {
+            try b.s.addReportFrom(1, kernel, "process", ",\"argv\":[\"npm\",\"install\",\"--prefix\",\"my app\",\"\",\"say \\\"hi\\\"\",\"C:\\\\tmp\"],\"op\":\"exec\",\"pid\":25");
+        } else {
+            try b.s.addLine(1, "computer_state", ",\"state\":\"running\"");
+        }
+    }
+    try b.settle();
+    try b.letGo(1, 20);
+
+    const Case = struct { search_json: []const u8, seqs: []const u64 };
+    for ([_]Case{
+        // Multiword argv across both live (25) and disk-fetched (5) rows, case-insensitively.
+        .{ .search_json = "npm install", .seqs = &.{ 25, 5 } },
+        .{ .search_json = "NPM Install", .seqs = &.{ 25, 5 } },
+        // Live-only and disk-only multiword matches.
+        .{ .search_json = "--prefix my app", .seqs = &.{25} },
+        .{ .search_json = "--disk-only flag", .seqs = &.{5} },
+        // Escaped quote and backslash in typed search across both live and disk-fetched rows.
+        .{ .search_json = "say \\\"hi\\\"", .seqs = &.{ 25, 5 } },
+        .{ .search_json = "c:\\\\TMP", .seqs = &.{ 25, 5 } },
+        // Stored JSON form still matches.
+        .{ .search_json = "\\\"argv\\\":[\\\"npm\\\",\\\"install\\\"", .seqs = &.{ 25, 5 } },
+        // Non-matching queries match neither live nor disk rows.
+        .{ .search_json = "npm  install", .seqs = &.{} },
+        .{ .search_json = "install npm", .seqs = &.{} },
+    }) |case| {
+        const show_q = try std.fmt.allocPrint(gpa, "{{\"computer\":1,\"record\":{{\"search\":\"{s}\"}}}}", .{case.search_json});
+        defer gpa.free(show_q);
+        const read_q = try std.fmt.allocPrint(gpa, "{{\"kind\":\"record_rows\",\"data\":{{\"computer\":1,\"count\":50,\"filter\":{{\"search\":\"{s}\"}}}}}}", .{case.search_json});
+        defer gpa.free(read_q);
+        try b.show(show_q);
+        try b.expectLines(read_q, "rows", case.seqs);
+        try b.expectRead(read_q, "\"searched_all\":true");
+    }
 }
