@@ -64,6 +64,9 @@ pub const Reason = enum {
     identity_agent,
     /// The connection does not run `ravine proxy` of the computer it was started for.
     other_computer,
+    /// `ProxyUseFdpass=yes` on a remote host's proxy (`--host`), which must stay alive to relay and
+    /// reap the hop session instead of passing its descriptor and exiting.
+    proxy_fdpass,
     /// A setting the check needs is not in what ssh printed.
     missing_setting,
 };
@@ -253,6 +256,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     var escape_char_none = false;
     var escape_char_line: []const u8 = "";
     var proxy_command: ?[]const u8 = null;
+    var fdpass_val: []const u8 = "";
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -273,7 +277,10 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         } else if (same(key, "dynamicforward")) {
             facts.dynamic_forwards +|= 1;
         } else if (same(key, "proxyusefdpass")) {
-            if (among(value, &yes)) facts.fdpass = true;
+            if (among(value, &yes)) {
+                facts.fdpass = true;
+                fdpass_val = value;
+            }
         } else if (same(key, "enableescapecommandline")) {
             if (among(value, &no)) escape_cmd_off = true else escape_cmd = .{ .reason = .escape_commandline, .key = key, .value = value };
         } else if (same(key, "escapechar")) {
@@ -313,6 +320,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
         if (!runsProxyOf(command, computer, policy.host)) return refuse(.other_computer, "proxycommand", command);
     }
+    if (policy.host != null and facts.fdpass) return refuse(.proxy_fdpass, "proxyusefdpass", fdpass_val);
     return .{ .allowed = facts };
 }
 
@@ -336,6 +344,7 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         .host_key_checking => try w.print("the connection does not hold the computer to the host key Ravine wrote ({s} {s}). Run it with {s}.", .{ r.key, r.value, if (same(r.key, "knownhostscommand")) "KnownHostsCommand none" else "StrictHostKeyChecking yes" }),
         .delegated_credentials, .identity_agent => try w.print("the connection reaches for credentials of the Mac ({s} {s}). Run it with GSSAPIDelegateCredentials no and IdentityAgent none.", .{ r.key, r.value }),
         .other_computer => try w.print("the connection runs the proxy of another computer ({s} {s}).", .{ r.key, r.value }),
+        .proxy_fdpass => try w.print("the connection passes its descriptor to a remote host's proxy ({s} {s}), which would leave the hop session unmanaged. Run it with ProxyUseFdpass no.", .{ r.key, r.value }),
         .missing_setting => try w.print("ssh did not print its setting {s} as expected, so the connection is not allowed.", .{r.key}),
     }
 }
@@ -1141,19 +1150,24 @@ test "the proxy command must run the proxy of the machine the computer is on" {
     const line = "proxycommand \"/usr/local/bin/ravine\" proxy 1";
     const on_devbox: Policy = .{ .computer = 1, .host = "devbox" };
     const here: Policy = .{ .computer = 1 };
+    var remote_buf: [2048]u8 = undefined;
     // The entry of computer 1 of the host `devbox`, with or without its other flags.
     for ([_][]const u8{
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox",
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox --data \"/Users/me/Library/Application Support/Ravine\"",
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --allow-env AWS_REGION --host devbox",
     }) |remote_line| {
-        switch (judge(swap(line, remote_line), on_devbox)) {
+        const swapped = swap(line, remote_line);
+        const size = std.mem.replacementSize(u8, swapped, "proxyusefdpass yes", "proxyusefdpass no");
+        _ = std.mem.replace(u8, swapped, "proxyusefdpass yes", "proxyusefdpass no", remote_buf[0..size]);
+        const remote_cfg = remote_buf[0..size];
+        switch (judge(remote_cfg, on_devbox)) {
             .allowed => {},
             .refused => return error.TestUnexpectedResult,
         }
         // It is no entry of computer 1 of this machine, nor of another host's.
         for ([_]Policy{ here, .{ .computer = 1, .host = "mini" }, .{ .computer = 2, .host = "devbox" } }) |other| {
-            switch (judge(swap(line, remote_line), other)) {
+            switch (judge(remote_cfg, other)) {
                 .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
                 .allowed => return error.TestUnexpectedResult,
             }
@@ -1295,4 +1309,19 @@ test "live: what the user sets for every host keeps no computer from being reach
         // Only on a Mac do the entries turn it off: an ssh on Linux may not know the option.
         .{ .want = if (sys.is_darwin) null else .escape_commandline, .after = "Host *\n  EnableEscapeCommandline yes\n", .args = &.{} },
     });
+}
+
+test "ProxyUseFdpass=yes is refused when policy.host is set and allowed for local computers" {
+    const remote_cmd = "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox";
+    const remote_yes = swap("proxycommand \"/usr/local/bin/ravine\" proxy 1", remote_cmd);
+    const on_devbox: Policy = .{ .computer = 1, .host = "devbox" };
+    switch (judge(remote_yes, on_devbox)) {
+        .refused => |r| try testing.expectEqual(Reason.proxy_fdpass, r.reason),
+        .allowed => return error.TestUnexpectedResult,
+    }
+    // Contrast: local computer (policy.host == null) with ProxyUseFdpass=yes is allowed.
+    switch (judge(plain, .{ .computer = 1 })) {
+        .allowed => |f| try testing.expect(f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
 }

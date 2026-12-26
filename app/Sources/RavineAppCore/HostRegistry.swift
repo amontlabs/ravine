@@ -68,6 +68,8 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
     case domainEnding(String)
     /// The server's address is the name of a computer of this Mac, which `ssh` would reach instead.
     case computerHere(String)
+    /// The server's address is the name of a computer of a registered server, which `ssh` would reach instead.
+    case computerRemote(String)
 
     public var errorDescription: String? {
         switch self {
@@ -84,6 +86,9 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
                 + "Give the server another name, such as \(n)-box."
         case .computerHere(let address):
             "\(address) is a computer of this Mac, and ssh would reach it instead of the server. "
+                + "Give the server's full name or its IP address."
+        case .computerRemote(let address):
+            "\(address) is a computer of a registered server, and ssh would reach it instead of the server. "
                 + "Give the server's full name or its IP address."
         case .full: "Ravine keeps at most \(HostRegistry.hostsMax) servers. Remove one, then try again."
         }
@@ -192,6 +197,7 @@ extension HostsRefusal {
         case .unknown: .unknown(host.name)
         case .domainEnding: .domainEnding(host.name)
         case .computerHere: .computerHere(host.sshTarget.split(separator: "@").last.map(String.init) ?? "")
+        case .computerRemote: .computerRemote(host.sshTarget.split(separator: "@").last.map(String.init) ?? "")
         case .damaged: .unreadable("it is not a list of servers Ravine can read")
         case .notWhole: .unreadable("it names a server twice, or one that is not a server")
         case .readFailed: .unreadable("the file could not be read")

@@ -745,7 +745,8 @@ RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, Ravin
  * "error" is null. The tag is "reserved_name", "invalid_name", "invalid_ssh_target",
  * "invalid_remote_data_dir", "invalid_remote_ravine_path", "duplicate", "full", "domain_ending" (domains
  * end in that name, and its computers would hide them from ssh), "computer_here" (the address is the name
- * of a computer of this machine, which ssh would reach instead), "unknown", "damaged", "read_failed",
+ * of a computer of this machine, which ssh would reach instead), "computer_remote" (the address is the name
+ * of a computer of a registered server, which ssh would reach instead), "unknown", "damaged", "read_failed",
  * "not_whole" (the file is written only when all it names is read) or "write_failed". A change_json that
  * is no change is RAVINE_INVALID_ARGUMENT, and nothing is touched.
  *

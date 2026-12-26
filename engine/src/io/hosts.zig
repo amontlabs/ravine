@@ -74,6 +74,11 @@ pub fn validSshTarget(s: []const u8) bool {
     return true;
 }
 
+/// The host part of an `ssh_target` (`host` for `user@host`, or `ssh_target` itself).
+pub fn addressOf(ssh_target: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, ssh_target, '@')) |at| ssh_target[at + 1 ..] else ssh_target;
+}
+
 /// The data directory of the engine on a host: an absolute path of letters, digits, `.`, `_`,
 /// `-` and `/`, with no empty, `.` or `..` part and no part beginning with `-`. The remote shell
 /// reads it as one word, and `ravine` there never as a flag.

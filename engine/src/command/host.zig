@@ -156,7 +156,8 @@ fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: p
 fn refuseShadowing(world: *const World, data: []const u8, name: []const u8, target: []const u8) error{OutOfMemory}!?u8 {
     return switch (try ssh.shadowing.check(world.gpa, data, name, target) orelse return null) {
         .domain_ending => failWith(world, "domains end in .{s}, and a server of that name would hide them: ssh alice.{s} would reach its computer alice, not the domain. Give the server another name, such as {s}-box.", .{ name, name, name }),
-        .computer_here => failWith(world, "{s} is the name of a computer of this machine: ssh would reach that computer, not the server. Give the server's full name or its IP address, or another name you give it in your SSH settings.", .{ssh.shadowing.addressOf(target)}),
+        .computer_here => failWith(world, "{s} is the name of a computer of this machine: ssh would reach that computer, not the server. Give the server's full name or its IP address, or another name you give it in your SSH settings.", .{hosts.addressOf(target)}),
+        .computer_remote => failWith(world, "{s} is the name of a computer of a registered server: ssh would reach that computer, not the server. Give the server's full name or its IP address, or another name you give it in your SSH settings.", .{hosts.addressOf(target)}),
     };
 }
 
@@ -1013,6 +1014,25 @@ test "a server is not registered at the name of a computer of this machine, whic
         const ran = try runHost(data, .{ .add = .{ .name = name, .ssh_target = target, .remote_data = null } }, null);
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
+    }
+}
+
+test "a server is not registered at an address that already names a remote computer in remote.conf" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    try sys.mkdirPrivate(ssh_dir);
+    var text_buf: [8192]u8 = undefined;
+    try ssh.config.writeManaged(testing.allocator, ssh_dir, ssh.fleet.conf_name, &text_buf, .{ .ravine = "/usr/local/bin/ravine" }, &.{
+        .{ .alias = "api.devbox", .host = "devbox", .user = "ravine", .identity_file = "/k", .known_hosts_file = "/h", .computer = 3 },
+    }, null);
+    for ([_][]const u8{ "api.devbox", "me@api.devbox", "me@API.DEVBOX" }) |target| {
+        const ran = try runHost(data, .{ .add = .{ .name = "prod", .ssh_target = target, .remote_data = null } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 1), ran.code);
+        try testing.expectEqualStrings("", ran.out);
     }
 }
 

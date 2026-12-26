@@ -4632,6 +4632,7 @@ test "ravine_hosts_change refuses the servers ravine refuses, by name, on a chec
     const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
     try sys.mkdirPrivate(ssh_dir);
     try sys.writeFileAtomic(ssh_dir, "config", "Host web\n");
+    try sys.writeFileAtomic(ssh_dir, "remote.conf", "Host api.devbox\n");
     // Registered before its name was refused: it stays, and is changed as any other.
     try sys.writeFileAtomic(data, io.hosts.file_name, "{\"v\":1,\"hosts\":[{\"name\":\"dev\",\"ssh_target\":\"h\",\"added_at_ns\":1}]}");
     try expectHostsChange(data, "seen", "\"name\":\"dev\",\"ssh_target\":\"h\",\"last_seen_ns\":2", null);
@@ -4646,6 +4647,7 @@ test "ravine_hosts_change refuses the servers ravine refuses, by name, on a chec
         .{ "\"name\":\"dev\",\"ssh_target\":\"h\"", "duplicate" },
         .{ "\"name\":\"io\",\"ssh_target\":\"h\"", "domain_ending" },
         .{ "\"name\":\"box\",\"ssh_target\":\"me@WEB\"", "computer_here" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"me@API.DEVBOX\"", "computer_remote" },
     };
     for ([_][]const u8{ "check", "add" }) |what| {
         for (cases) |case| try expectHostsChange(data, what, case[0], case[1]);

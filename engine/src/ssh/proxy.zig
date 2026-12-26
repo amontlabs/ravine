@@ -743,6 +743,7 @@ test "remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that for
         .{ .args = &.{ "-o", "ControlMaster=yes", "-S", "/tmp/m" }, .reason = .control_master },
         .{ .args = &.{ "-o", "SendEnv=AWS_*" }, .reason = .send_env },
         .{ .args = &.{ "-o", "StrictHostKeyChecking=no" }, .reason = .host_key_checking },
+        .{ .args = &.{ "-o", "ProxyUseFdpass=yes" }, .reason = .proxy_fdpass },
     };
     const Ctx = struct { setup: *const RemoteSetup, cases: []const Case };
     const Runner = struct {

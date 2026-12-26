@@ -70,6 +70,7 @@ public enum HostsRefusal: String, Sendable, Decodable {
     case duplicate, full, unknown
     case domainEnding = "domain_ending"
     case computerHere = "computer_here"
+    case computerRemote = "computer_remote"
     case damaged
     case notWhole = "not_whole"
     case readFailed = "read_failed"

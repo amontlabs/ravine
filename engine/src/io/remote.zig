@@ -525,12 +525,14 @@ pub const Pulse = struct {
         const said = socket.pollReadable(q.fd, 0) catch true;
         if (said) switch (q.what) {
             .shared => {
-                // Its output is closed a moment before it is gone.
-                const ended = proc.waitUntil(q.pid, socket.Deadline.afterMs(20) catch .{ .end_ns = 0 }) orelse return true;
-                sys.close(q.fd);
-                self.asked = null;
-                if (std.meta.eql(ended, Ended{ .exited = 0 })) self.wait(self.times.quiet_ms) else self.until = null;
-                return true;
+                // Its output is closed a moment before it is gone. If it has not exited yet,
+                // fall through so `until.expired()` reaps a hung check instead of spinning.
+                if (proc.waitUntil(q.pid, socket.Deadline.afterMs(20) catch .{ .end_ns = 0 })) |ended| {
+                    sys.close(q.fd);
+                    self.asked = null;
+                    if (std.meta.eql(ended, Ended{ .exited = 0 })) self.wait(self.times.quiet_ms) else self.until = null;
+                    return true;
+                }
             },
             // Its end, or a word of a shell that greets every command.
             .life => {
@@ -1303,4 +1305,28 @@ test "what a session brings stands for an answer, and a session with a connectio
     try testing.expect(shared.asked == null);
     try testing.expect(shared.beats());
     try testing.expect(shared.waitMs() > 30_000);
+}
+
+test "Pulse.beats stops waiting and reaps a hung shared check whose stdout already became readable" {
+    var td = try testdir.make();
+    defer td.remove();
+    // Emulates an `ssh -O check` that writes to stdout (making q.fd immediately readable) and then hangs.
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeTestExecutable(td.path(), "ssh-hung-check", "#!/bin/sh\necho hung-check\nexec sleep 600\n", 0o700, &ssh_buf);
+
+    var pulse = Pulse.start(ssh, "me@devbox", 5, .{ .quiet_ms = 60_000, .answer_ms = 60_000 });
+    defer pulse.end();
+    try testing.expect(pulse.asked != null);
+
+    // Wait until stdout is readable so `said` is true inside `beats()`.
+    const ready = try socket.pollReadable(pulse.waitFd(), 5_000);
+    try testing.expect(ready);
+
+    // Expire the check deadline and invoke `beats()` — must reap the hung check rather than looping forever.
+    pulse.until = .{ .end_ns = 0 };
+    try testing.expect(pulse.beats());
+    try testing.expect(pulse.asked == null);
+    try testing.expect(pulse.until == null);
+    try testing.expect(pulse.waitFd() < 0);
+    try testing.expectEqual(@as(i32, -1), pulse.waitMs());
 }
