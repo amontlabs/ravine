@@ -16,7 +16,8 @@
 #
 # Every temporary directory, FIFO, Blood DB, engine process, and app process is cleaned up on exit.
 set -euo pipefail
-unset CDPATH
+unset CDPATH BLOOD_DB
+export BLOOD_DAEMON=0
 
 usage() {
   cat <<'EOF'
@@ -55,8 +56,15 @@ probe_src="$ui_blood/e2e/live_e2e_probe.blood"
 
 resolve_blood() {
   if [[ -n "${BLOOD:-}" ]]; then
-    printf '%s\n' "$BLOOD"
-    return 0
+    if [[ -x "$BLOOD" ]]; then
+      printf '%s\n' "$BLOOD"
+      return 0
+    fi
+    if command -v "$BLOOD" >/dev/null 2>&1; then
+      command -v "$BLOOD"
+      return 0
+    fi
+    return 1
   fi
   if command -v blood >/dev/null 2>&1; then
     command -v blood
@@ -76,6 +84,11 @@ resolve_blood() {
 }
 
 blood_bin="$(resolve_blood)" || die "no Blood compiler found: set BLOOD or put blood on PATH"
+pinned_blood="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$ui_blood/PIN")"
+case "$("$blood_bin" --version 2>/dev/null)" in
+  "blood $pinned_blood "*) ;;
+  *) die "\`$blood_bin\` is not Blood $pinned_blood (as ui-blood/PIN requires)" ;;
+esac
 [[ -f "$probe_src" ]] || die "missing $probe_src"
 
 # ---------------------------------------------------------------------------------------------
@@ -89,6 +102,11 @@ else
   for f in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
     [[ -f "$zig_out/$f" ]] || need_engine=1
   done
+  if [[ $need_engine -eq 0 ]]; then
+    if [[ -n "$(find "$repo/engine/src" "$repo/engine/include" "$repo/engine/build.zig" "$repo/engine/build.zig.zon" -type f -newer "$zig_out/lib/libravine_client.a" 2>/dev/null | head -n 1)" ]]; then
+      need_engine=1
+    fi
+  fi
 fi
 if [[ $need_engine -eq 1 ]]; then
   echo "==> Building engine library & binaries (app/Scripts/build-engine-lib.sh safe)"
@@ -96,7 +114,13 @@ if [[ $need_engine -eq 1 ]]; then
 fi
 
 e2e_engine="$zig_out/bin/ravine-e2e-engine"
-if [[ $rebuild -eq 1 || ! -x "$e2e_engine" ]]; then
+need_e2e_engine=0
+if [[ $rebuild -eq 1 || $need_engine -eq 1 || ! -x "$e2e_engine" || "$zig_out/lib/libravine_client.a" -nt "$e2e_engine" ]]; then
+  need_e2e_engine=1
+elif [[ -n "$(find "$repo/engine/src" "$repo/engine/include" "$repo/engine/test" "$repo/engine/build.zig" -type f -newer "$e2e_engine" 2>/dev/null | head -n 1)" ]]; then
+  need_e2e_engine=1
+fi
+if [[ $need_e2e_engine -eq 1 ]]; then
   echo "==> Building ravine-e2e-engine"
   (
     RAVINE_NO_TRAPS=1 source "$repo/tools/ci/common.sh"
@@ -115,7 +139,7 @@ fi
 need_stage=0
 if [[ $rebuild -eq 1 || ! -f "$ui_blood/lib/libravine_client.a" || ! -f "$ui_blood/lib/ravine_client.h" ]]; then
   need_stage=1
-elif [[ "$zig_out/lib/libravine_client.a" -nt "$ui_blood/lib/libravine_client.a" ]]; then
+elif [[ "$zig_out/lib/libravine_client.a" -nt "$ui_blood/lib/libravine_client.a" || "$zig_out/include/ravine_client.h" -nt "$ui_blood/lib/ravine_client.h" ]]; then
   need_stage=1
 fi
 if [[ $need_stage -eq 1 ]]; then
@@ -127,8 +151,12 @@ need_app=0
 if [[ $skip_app -eq 0 ]]; then
   if [[ $rebuild -eq 1 || ! -x "$app_exe" ]]; then
     need_app=1
-  elif [[ "$ui_blood/lib/libravine_client.a" -nt "$app_exe" ]] \
-    || [[ -n "$(find "$ui_blood/src" "$ui_blood/mac" -maxdepth 1 \( -name '*.blood' -o -name '*.m' -o -name '*.h' \) ! -name '*_tests.blood' ! -name 'shim_tests.m' -newer "$app_exe" 2>/dev/null | head -n 1)" ]]; then
+  elif [[ "$ui_blood/lib/libravine_client.a" -nt "$app_exe" \
+       || "$zig_out/bin/ravine-engine" -nt "$app_exe" \
+       || "$ui_blood/package.blood" -nt "$app_exe" \
+       || "$ui_blood/package.lock" -nt "$app_exe" \
+       || "$ui_blood/PIN" -nt "$app_exe" ]] \
+    || [[ -n "$(find "$ui_blood/src" "$ui_blood/mac" "$ui_blood/resources/Fonts" -type f \( -name '*.blood' -o -name '*.m' -o -name '*.h' -o -name '*.woff2' -o -name '*.ttf' -o -name '*.otf' \) ! -name '*_tests.blood' ! -name 'shim_tests.m' -newer "$app_exe" 2>/dev/null | head -n 1)" ]]; then
     need_app=1
   fi
 fi
@@ -204,6 +232,8 @@ sed -e 's|entry: "ravine.main"|entry: "ravine.e2e.main"|' \
     -e 's|caps: \[.Fs\]|caps: [.Fs, .Env, .Process, .Clock, .Stdio]|' \
     -e '/unloaded:/d' \
     "$ui_blood/package.blood" > "$probe_pkg/package.blood"
+grep -q 'entry: "ravine.e2e.main"' "$probe_pkg/package.blood" || die "failed to patch probe package.blood entry"
+grep -q 'caps: \[.Fs, .Env, .Process, .Clock, .Stdio\]' "$probe_pkg/package.blood" || die "failed to patch probe package.blood caps"
 
 probe_bin="$work/live_e2e_probe"
 (
@@ -218,10 +248,13 @@ start_mock_engine() {
   mkfifo "$in_fifo" "$out_fifo"
   : > "$log_file"
   cat > "$helper_script" <<EOF
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 printf '%s\n' "\$*" > "$in_fifo"
-IFS= read -r reply < "$out_fifo"
+if ! IFS= read -r -t 10 reply <> "$out_fifo"; then
+  echo "e2e-helper: timed out or EOF waiting for engine reply to: \$*" >&2
+  exit 1
+fi
 printf '%s\n' "\$reply"
 EOF
   chmod +x "$helper_script"
@@ -255,13 +288,14 @@ exec 3<>"$work/eng1.in"
 exec 4<>"$work/eng1.out"
 env -u RAVINE_DATA "$e2e_engine" --data "$work/d1" <&3 >&4 2>"$work/eng1.log" &
 eng1_pid=$!
+exec 4>&-
 wait_engine_ready "$eng1_pid" "$work/eng1.log"
 
 phase_a_log="$work/phase_a.log"
 set +e
 BLOOD_RT_NOCACHE=1 /usr/bin/leaks --atExit -- \
   "$probe_bin" --data "$work/d1" --cmd "$work/eng1-cmd" --export-dir "$work/exports1" --mode full \
-  >"$phase_a_log" 2>&1
+  3>&- >"$phase_a_log" 2>&1
 phase_a_rc=$?
 set -e
 
@@ -289,7 +323,7 @@ done
 [[ $eng1_stopped -eq 1 ]] || die "Phase A engine did not stop cleanly after Do.StopEngine"
 wait "$eng1_pid" || die "Phase A engine exited with non-zero status"
 eng1_pid=""
-exec 3>&- 4>&-
+exec 3>&-
 echo "[PASS] Phase A complete: all real-FFI RPCs/events/App transitions passed with 0 leaks!"
 
 if [[ $skip_app -eq 1 ]]; then
@@ -308,12 +342,13 @@ exec 5<>"$work/eng2.in"
 exec 6<>"$work/eng2.out"
 env -u RAVINE_DATA "$e2e_engine" --data "$work/d2" <&5 >&6 2>"$work/eng2.log" &
 eng2_pid=$!
+exec 6>&-
 wait_engine_ready "$eng2_pid" "$work/eng2.log"
 
-"$probe_bin" --data "$work/d2" --cmd "$work/eng2-cmd" --mode seed
+"$probe_bin" --data "$work/d2" --cmd "$work/eng2-cmd" --mode seed 5>&-
 
 launch_out="$work/launch.out"
-"$here/launch-traced.sh" --no-build --data "$work/d2" --trace "$work/app-trace.jsonl" --nocache >"$launch_out"
+ATELIER_TMP="$work" "$here/launch-traced.sh" --no-build --data "$work/d2" --trace "$work/app-trace.jsonl" --nocache 5>&- >"$launch_out"
 cat "$launch_out"
 
 kv() {
@@ -399,7 +434,7 @@ stop_pid "$app_pid"
 app_pid=""
 stop_pid "$eng2_pid"
 eng2_pid=""
-exec 5>&- 6>&-
+exec 5>&-
 rm -rf -- "$app_run_dir"
 app_run_dir=""
 

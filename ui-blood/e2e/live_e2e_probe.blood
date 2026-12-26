@@ -168,7 +168,7 @@ priv fn computer_id_named(name: str) -> Option<u64> needs { ravine.presenter.Pre
 }
 
 priv fn is_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
 /// Helper to send a message into `App` and run one headless turn on `Runner`.
@@ -499,6 +499,7 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
         .Ok(_) => {}
         .Err(err) => fail fail_code("grain_project", err)
     }
+    check(cols.any({ col => col.flags != 0 || col.counts.any({ n => n > 0 }) }), "grain_project returned all-zero columns")?
     let particles: Vec<ravine.presenter.ApertureParticle> = [ravine.presenter.ApertureParticle {} for _ in 0..12]
     let (counts, shown) = match try ravine.presenter.PresenterApi.stratum_counts(0, c1, now_ns, mut particles) {
         .Ok(res) => res
@@ -846,7 +847,9 @@ priv fn parse_opts() -> Opts needs { std.sys.Env } fails { ProbeFail } {
     if opts.data.is_empty() {
         if std.sys.Env.var("RAVINE_DATA") is .Some(d) { opts.data = d }
     }
-    check(!opts.data.is_empty(), "usage: live_e2e_probe --data <dir> [--cmd <helper>] [--export-dir <dir>] [--mode full|seed]")?
+    check(!opts.data.is_empty(), "usage: live_e2e_probe --data <dir> --cmd <helper> [--export-dir <dir>] [--mode full|seed]")?
+    check(!opts.cmd_helper.is_empty(), "missing required --cmd <helper> argument")?
+    check(opts.mode == "full" || opts.mode == "seed", "unknown --mode '${opts.mode}': expected full or seed")?
     opts
 }
 

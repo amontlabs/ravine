@@ -9,7 +9,8 @@
 #
 # There are ways to those bytes that the compiler accepts. The text of every `.blood` file that Blood loads from this
 # package is searched for the ones that are known: `@rules` below has each, with the files that may hold it. Files named
-# `*_tests.blood`, which no build takes, are held to the first two rules alone. This says where such code is written. It
+# `*_tests.blood` and unloaded live E2E probe files under `e2e/*.blood`, which no build takes, are held to the first two
+# rules alone. This says where such code is written. It
 # does not say that there is no other way, nor what the files that may hold it do with the bytes. Whether a job is of a
 # preview's key is known only when its answer is read: `ravine.presenter.read` refuses that one then, and
 # `src/secret_tests.blood` checks that it does.

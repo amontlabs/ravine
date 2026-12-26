@@ -82,6 +82,7 @@ needs_value() {
 
 is_trace_mode() {
   local raw="$1" word token
+  local -a tokens=()
   local off_modes=" 0 off false no disabled "
   local on_modes=" 1 on true yes debug full all "
   local categories=" input hittest focus panel store invariants all "
@@ -308,14 +309,20 @@ build_mock_engine() {
 
 need_app_build=0
 need_mock_build=0
+need_local_build=0
 if [[ $force_build -eq 1 ]]; then
   need_app_build=1
   if [[ "$engine" == "mock" ]]; then need_mock_build=1; fi
+  if [[ "$engine" == "local" ]]; then need_local_build=1; fi
 elif [[ $no_build -eq 0 ]]; then
   if [[ ! -x "$app_exe" ]]; then need_app_build=1; fi
   if [[ "$engine" == "mock" ]] && ! engine_program ravine-e2e-engine >/dev/null 2>&1; then need_mock_build=1; fi
+  if [[ "$engine" == "local" ]] && ! engine_program ravine-engine >/dev/null 2>&1; then need_local_build=1; fi
 fi
 
+if [[ $need_local_build -eq 1 ]]; then
+  "$app/Scripts/build-engine-lib.sh" safe >&2
+fi
 if [[ $need_app_build -eq 1 ]]; then
   blood_bin="$(resolve_blood)" || fail "no Blood compiler found: set BLOOD or put blood on PATH"
   BLOOD="$blood_bin" "$here/build-blood-app.sh" >&2
@@ -359,7 +366,7 @@ if [[ -n "${ATELIER_TMP:-}" && -d "$ATELIER_TMP" ]]; then
   for owners in "${owners_dirs[@]}"; do
     if within "$atelier_tmp" "$owners"; then in_owners=1; fi
   done
-  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 64 ]]; then base="$atelier_tmp"; fi
+  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 59 ]]; then base="$atelier_tmp"; fi
 fi
 run_dir="$(mktemp -d "$base/ravine-blood-traced-XXXXXX")"
 run_dir="$(cd -- "$run_dir" && pwd -P)"
@@ -395,7 +402,7 @@ if [[ -n "$engine_exe" ]]; then
   engine_log="$run_dir/engine.log"
   : >"$engine_log"
   engine_args=(--data "$data_dir")
-  if [[ "$engine" == "local" ]]; then engine_args+=(--keychain-in-memory); fi
+  if [[ "$engine" == "local" && $live_data -eq 0 ]]; then engine_args+=(--keychain-in-memory); fi
   if [[ $wait_app -eq 1 ]]; then
     env -u RAVINE_DATA "$engine_exe" "${engine_args[@]}" </dev/null >"$engine_log" 2>&1 &
   else
