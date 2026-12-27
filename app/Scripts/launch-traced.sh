@@ -24,7 +24,7 @@ usage: app/Scripts/launch-traced.sh [options]
   --trace-file <path>   RAVINE_TRACE_FILE, made absolute, and never in the owner's data
                         (default: <run_dir>/trace.jsonl)
   --data <dir>          RAVINE_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
-                        the owner's data, and with no link at run or run/engine.sock
+                        the owner's data, and with no symbolic links inside it
                         (default: a new folder <run_dir>/d)
   --live-data           the owner's own data, only when the owner asks: $RAVINE_DATA when set,
                         else ~/Library/Application Support/Ravine
@@ -231,13 +231,15 @@ if [[ $live_data -eq 0 && -n "$data_dir" ]]; then
       fail "--data $data_dir is in the owner's data $owners: pass --live-data instead, and only when the owner asks"
     fi
   done
-  # The engine makes <data>/run and its socket itself, never as links, and refuses a linked run
-  # folder. A link there would lead the app, which connects to <data>/run/engine.sock, to the
-  # socket of another engine, the owner's among them.
-  for made in "$data_dir/run" "$data_dir/run/engine.sock"; do
-    [[ ! -L "$made" ]] ||
-      fail "--data $data_dir holds a symbolic link at ${made#"$data_dir/"}, to $(readlink -- "$made"): give a folder the engine made, or a new one"
-  done
+  # The engine makes <data> and everything inside it itself, never as symbolic links. Any link
+  # under <data> (run, run/engine.sock, state files, computer disks, etc.) could lead the app or
+  # engine outside <data>, including into the owner's data.
+  if [[ -d "$data_dir" ]]; then
+    found_link=""
+    while IFS= read -r -d '' found_link; do
+      fail "--data $data_dir holds a symbolic link at ${found_link#"$data_dir/"}, to $(readlink -- "$found_link"): give a folder the engine made, or a new one"
+    done < <(find "$data_dir" -type l -print0 2>/dev/null)
+  fi
 fi
 
 # The length of $1 in bytes, whatever the locale: an accented letter counts as two.

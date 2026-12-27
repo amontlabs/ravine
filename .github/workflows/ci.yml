@@ -103,31 +103,42 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: website/package-lock.json
-      # Offline mode checks only local files; the download is pinned to the
-      # release asset digest and cached across runs.
-      - name: Cache lychee
-        id: cache-lychee
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      # Offline mode checks only local files; the release archive is cached and verified against
+      # its pinned SHA-256 unconditionally on every run (including cache hits).
+      - name: Restore lychee archive
+        id: restore-lychee
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/lychee
-          key: tool-lychee-${{ runner.os }}-${{ runner.arch }}-${{ env.LYCHEE_RELEASE }}-${{ env.LYCHEE_SHA256 }}
+          path: ~/.cache/ravine/tools/lychee-archives
+          key: tool-lychee-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.LYCHEE_RELEASE }}-${{ env.LYCHEE_SHA256 }}
       - name: Install lychee
         run: |
+          lychee_archive_dir="$HOME/.cache/ravine/tools/lychee-archives"
+          lychee_archive="$lychee_archive_dir/lychee.tar.gz"
           lychee_dir="$HOME/.cache/ravine/tools/lychee"
           lychee_bin="$lychee_dir/lychee"
-          if [ ! -x "$lychee_bin" ]; then
+          if ! { [ -f "$lychee_archive" ] && [ ! -L "$lychee_archive" ] && echo "$LYCHEE_SHA256  $lychee_archive" | sha256sum --check --strict -; }; then
+            rm -f "$lychee_archive"
+            mkdir -p "$lychee_archive_dir"
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/lychee.tar.gz" "https://github.com/lycheeverse/lychee/releases/download/$LYCHEE_RELEASE/lychee-x86_64-unknown-linux-gnu.tar.gz"
             echo "$LYCHEE_SHA256  $RUNNER_TEMP/lychee.tar.gz" | sha256sum --check --strict -
-            rm -rf "$RUNNER_TEMP/lychee" "$lychee_dir"
-            mkdir -p "$RUNNER_TEMP/lychee" "$lychee_dir"
-            tar -xzf "$RUNNER_TEMP/lychee.tar.gz" -C "$RUNNER_TEMP/lychee"
-            found=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
-            test -x "$found"
-            cp "$found" "$lychee_bin"
-            chmod +x "$lychee_bin"
+            mv "$RUNNER_TEMP/lychee.tar.gz" "$lychee_archive"
           fi
+          rm -rf "$RUNNER_TEMP/lychee" "$lychee_dir"
+          mkdir -p "$RUNNER_TEMP/lychee" "$lychee_dir"
+          tar -xzf "$lychee_archive" -C "$RUNNER_TEMP/lychee"
+          found=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
+          test -x "$found"
+          cp "$found" "$lychee_bin"
+          chmod +x "$lychee_bin"
           test -x "$lychee_bin"
           echo "LYCHEE=$lychee_bin" >> "$GITHUB_ENV"
+      - name: Save lychee archive
+        if: ${{ github.event_name != 'pull_request' && steps.restore-lychee.outcome == 'success' && steps.restore-lychee.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/lychee-archives
+          key: ${{ steps.restore-lychee.outputs.cache-primary-key }}
       - name: Restore check verdicts
         id: restore-verdicts
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -142,7 +153,7 @@ jobs:
           mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           tools/ci/check.sh fast-gate
       - name: Save check verdicts
-        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
@@ -165,15 +176,15 @@ jobs:
         id: restore-zig
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
-          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
+          path: ~/.cache/ravine/tools/zig-archives
+          key: tool-zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
       - name: Install Zig
         run: bash tools/ci/install-zig.sh x86_64-linux "$ZIG_LINUX_X64_SHA256"
       - name: Save Zig toolchain
-        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
+          path: ~/.cache/ravine/tools/zig-archives
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       # The engine's network boundary links OpenSSL, zstd, brotli and zlib (`linkBoundary` in
       # engine/build.zig).
@@ -226,7 +237,7 @@ jobs:
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig build cache
-        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -234,7 +245,7 @@ jobs:
             ~/.cache/zig
           key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
       - name: Save check verdicts
-        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
@@ -257,15 +268,15 @@ jobs:
         id: restore-zig
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
-          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
+          path: ~/.cache/ravine/tools/zig-archives
+          key: tool-zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
       - name: Install Zig
         run: bash tools/ci/install-zig.sh x86_64-linux "$ZIG_LINUX_X64_SHA256"
       - name: Save Zig toolchain
-        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
+          path: ~/.cache/ravine/tools/zig-archives
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       - name: Install the boundary's C libraries
         run: |
@@ -316,7 +327,7 @@ jobs:
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig build cache
-        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -324,7 +335,7 @@ jobs:
             ~/.cache/zig
           key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
       - name: Save check verdicts
-        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
@@ -349,15 +360,15 @@ jobs:
         id: restore-zig
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
-          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
+          path: ~/.cache/ravine/tools/zig-archives
+          key: tool-zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
       - name: Install Zig
         run: bash tools/ci/install-zig.sh aarch64-macos "$ZIG_MACOS_ARM64_SHA256"
       - name: Save Zig toolchain
-        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: ~/.cache/ravine/tools/zig
+          path: ~/.cache/ravine/tools/zig-archives
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
       # and the SDK's zlib (`linkBoundary` in engine/build.zig).
@@ -425,7 +436,7 @@ jobs:
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig and Swift build cache
-        if: ${{ always() && !cancelled() && steps.restore-app-build.outcome == 'success' && steps.restore-app-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-app-build.outcome == 'success' && steps.restore-app-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -434,7 +445,7 @@ jobs:
             app/.build
           key: ${{ steps.restore-app-build.outputs.cache-primary-key }}
       - name: Save check verdicts
-        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache

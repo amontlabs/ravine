@@ -77,12 +77,16 @@ export const APP_MACOS_PREFIXES = Object.freeze([
   'engine/entitlements/',
   'extensions/',
   'tools/ci/',
+  'vm/kernel/',
+  'vm/libkrun/',
+  'vm/gvproxy/',
 ]);
 
 export const APP_MACOS_EXACT = Object.freeze([
   'engine/test/e2e_engine.zig',
   'engine/test/support.zig',
   'vm/image/guest-setup.sh',
+  'vm/stage.sh',
   '.github/workflows/ci.yml',
   '.nvmrc',
 ]);

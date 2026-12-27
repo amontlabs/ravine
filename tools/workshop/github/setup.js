@@ -6,7 +6,7 @@
 // variables Vercel needs go to ~/.local/state/ravine-workshop/vercel.env (0600).
 // https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { credentialsFile, stateDir } from './credentials.js';
@@ -192,11 +192,28 @@ async function exchange({ gh, code, origin, deps, web }) {
   // else, so a Keychain failure must not lose them.
   const dir = stateDir(deps.home);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (lstatSync(dir).isSymbolicLink()) throw new Failure(`${dir} must be a regular directory, not a symbolic link`);
+  chmodSync(dir, 0o700);
   const path = vercelEnvPath(deps.home);
   writeText(path, Object.entries(env).map(([name, value]) => `${name}=${JSON.stringify(value)}\n`).join(''), 0o600);
-  chmodSync(path, 0o600);
-  const slug = data.slug;
-  const installUrl = `${(data.html_url ?? `${web}/apps/${slug}`).replace(/\/$/, '')}/installations/new`;
+  const slug = String(data.slug ?? '');
+  if (!slug || !/^[A-Za-z0-9._-]+$/.test(slug)) throw new Failure('GitHub returned an invalid App slug');
+  const webOrigin = new URL(web).origin;
+  const rawBase = typeof data.html_url === 'string' && data.html_url ? data.html_url : `${web}/apps/${encodeURIComponent(slug)}`;
+  let parsedInstall;
+  try {
+    parsedInstall = new URL(`${rawBase.replace(/\/$/, '')}/installations/new`);
+  } catch {
+    throw new Failure('GitHub returned an invalid App install URL');
+  }
+  const isLocalWeb =
+    parsedInstall.protocol === 'http:' &&
+    parsedInstall.origin === webOrigin &&
+    (parsedInstall.hostname === '127.0.0.1' || parsedInstall.hostname === 'localhost');
+  if (parsedInstall.protocol !== 'https:' && !isLocalWeb) {
+    throw new Failure('GitHub returned an App install URL with an unsafe scheme');
+  }
+  const installUrl = parsedInstall.href;
   try {
     storeAll(values, deps.keychain);
   } catch (error) {
@@ -212,17 +229,31 @@ function storeAll(values, keychain) {
   for (const [name, value] of Object.entries(values)) keychain.set(name, value);
 }
 
-/** Reads vercel.env as setup wrote it: NAME="json string" per line. */
+/** Reads vercel.env as setup wrote it: NAME="json string" per line, refusing symlinks and loose modes via fd. */
 export function readVercelEnv(path) {
-  let stat;
+  let fd;
   try {
-    stat = statSync(path);
-  } catch {
-    throw new Failure(`${path} does not exist: run \`workshop setup\` first`);
+    const lst = lstatSync(path);
+    if (lst.isSymbolicLink()) throw new Failure(`${path} must be a regular file, not a symbolic link`);
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (error instanceof Failure) throw error;
+    const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
+    if (code === 'ELOOP') throw new Failure(`${path} must be a regular file, not a symbolic link`);
+    if (code === 'ENOENT') throw new Failure(`${path} does not exist: run \`workshop setup\` first`);
+    throw new Failure(`${path} could not be read`);
   }
-  if ((stat.mode & 0o077) !== 0) throw new Failure(`${path} must be readable only by you (chmod 600); refusing to read it`);
+  let text;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Failure(`${path} must be a regular file`);
+    if ((stat.mode & 0o077) !== 0) throw new Failure(`${path} must be readable only by you (chmod 600); refusing to read it`);
+    text = readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
   const values = {};
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
+  for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const match = line.match(/^([A-Z_]+)=(".*")$/);
     let value;
@@ -253,11 +284,12 @@ export function store({ replace, deps }) {
   return { stored, from: state.path, already: false };
 }
 
-/** Replaces a file in one step, so an interrupted run never leaves half a file. */
+/** Replaces a file in one step via an unpredictable exclusive temp file, tightening mode before rename. */
 function writeText(path, text, mode) {
-  const temp = `${path}.workshop-${process.pid}.tmp`;
+  const temp = `${path}.workshop-${process.pid}-${randomBytes(8).toString('hex')}.tmp`;
   try {
-    writeFileSync(temp, text, mode === undefined ? undefined : { mode });
+    writeFileSync(temp, text, mode === undefined ? { flag: 'wx' } : { flag: 'wx', mode });
+    if (mode !== undefined) chmodSync(temp, mode);
     renameSync(temp, path);
   } catch (error) {
     try {

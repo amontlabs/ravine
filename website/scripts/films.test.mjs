@@ -327,6 +327,32 @@ test('a title and line with quotes and markup stay inside the attributes of the 
   }
 });
 
+test('F-09: U+2028 and U+2029 in voice.json are escaped in inline script JSON', () => {
+  const { root, films, put } = made();
+  try {
+    const lineWithSeps = 'before\u2028middle\u2029after';
+    put(
+      'tiny/voice.json',
+      JSON.stringify({
+        voices: [
+          {
+            id: 'v1',
+            label: 'Voice',
+            scenes: [{ total: 1, sentences: [{ text: lineWithSeps, start: 0, length: 1, file: 'voice/a.mp3' }] }],
+          },
+        ],
+      }),
+    );
+    const page = filmFiles(films).files.get('tiny/index.html').text;
+    assert.equal(page.includes('\u2028'), false, 'raw U+2028 must not appear in inline script');
+    assert.equal(page.includes('\u2029'), false, 'raw U+2029 must not appear in inline script');
+    assert.equal(page.includes('\\u2028'), true);
+    assert.equal(page.includes('\\u2029'), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /** The page of a film whose timeline is a stand-in for the player's: four seconds, two scenes, paused as the player leaves it. */
 async function heldPage() {
   const { root, films } = made();

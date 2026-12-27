@@ -84,6 +84,14 @@ fi
 # is missing any required asset, or when a Linux server staging directory exists but is incomplete
 # or fails ELF validation.
 vm_out="$app/.vm-out"
+if [[ "$config" == "release" ]]; then
+  for var in RAVINE_BUNDLE_GVPROXY RAVINE_BUNDLE_LIBKRUN RAVINE_BUNDLE_KERNEL RAVINE_BUNDLE_BASE_DISK; do
+    if [[ -n "${!var:-}" ]]; then
+      echo "bundle-app.sh: $var is not allowed in release builds (stage VM runtime into app/.vm-out with vm/stage.sh)" >&2
+      exit 1
+    fi
+  done
+fi
 opt_gvproxy="${RAVINE_BUNDLE_GVPROXY:-$vm_out/gvproxy}"
 opt_libkrun="${RAVINE_BUNDLE_LIBKRUN:-$vm_out/libkrun.dylib}"
 opt_kernel="${RAVINE_BUNDLE_KERNEL:-$vm_out/Image}"
@@ -91,6 +99,15 @@ opt_kernel="${RAVINE_BUNDLE_KERNEL:-$vm_out/Image}"
 require_vm="${RAVINE_REQUIRE_VM_RUNTIME:-0}"
 if [[ "$config" == "release" ]]; then
   require_vm=1
+fi
+# vm/stage.sh --local-libkrun marks the runtime it leaves. A developer's own libkrun goes into a
+# debug build, never into a release.
+vm_manifest="$(dirname "$opt_libkrun")/MANIFEST.json"
+if [[ "$config" == "release" && -f "$vm_manifest" ]] &&
+   grep -Eq '"libkrun_source"[[:space:]]*:[[:space:]]*"local"' "$vm_manifest"; then
+  echo "bundle-app.sh: $opt_libkrun is a local libkrun build ($vm_manifest)" >&2
+  echo "bundle-app.sh: run vm/stage.sh to stage the pinned libkrun first" >&2
+  exit 1
 fi
 if [[ "$require_vm" == "1" ]]; then
   missing=()
@@ -103,20 +120,12 @@ if [[ "$require_vm" == "1" ]]; then
     exit 1
   fi
   # What app/.vm-out holds must be what this tree's vm/ builds: a directory staged before a
-  # change to the kernel, libkrun or gvproxy is refused. An asset named by a RAVINE_BUNDLE_*
-  # variable is the caller's own.
-  if [[ -z "${RAVINE_BUNDLE_GVPROXY:-}${RAVINE_BUNDLE_LIBKRUN:-}${RAVINE_BUNDLE_KERNEL:-}" ]]; then
+  # change to the kernel, libkrun or gvproxy is refused. Release builds always verify app/.vm-out
+  # unconditionally (overrides are forbidden above); in debug with RAVINE_REQUIRE_VM_RUNTIME=1,
+  # explicit RAVINE_BUNDLE_* overrides are the caller's own.
+  if [[ "$config" == "release" || -z "${RAVINE_BUNDLE_GVPROXY:-}${RAVINE_BUNDLE_LIBKRUN:-}${RAVINE_BUNDLE_KERNEL:-}" ]]; then
     "$app/../vm/stage.sh" --target darwin-arm64 --check --out "$vm_out" >/dev/null
   fi
-fi
-# vm/stage.sh --local-libkrun marks the runtime it leaves. A developer's own libkrun goes into a
-# debug build, never into a release.
-vm_manifest="$(dirname "$opt_libkrun")/MANIFEST.json"
-if [[ "$config" == "release" && -f "$vm_manifest" ]] &&
-   grep -Eq '"libkrun_source"[[:space:]]*:[[:space:]]*"local"' "$vm_manifest"; then
-  echo "bundle-app.sh: $opt_libkrun is a local libkrun build ($vm_manifest)" >&2
-  echo "bundle-app.sh: run vm/stage.sh to stage the pinned libkrun first" >&2
-  exit 1
 fi
 
 linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
@@ -141,9 +150,13 @@ if [[ -d "$linux_x86_64_out" ]]; then
   linux_source="$("$here/stage-linux-server.sh" --source-hash)"
   if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
     echo "bundle-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
-    [[ "$require_linux" != "1" ]] || exit 1
+    if [[ "$require_linux" == "1" ]]; then
+      exit 1
+    fi
+    echo "bundle-app.sh: skipping stale Linux x86_64 server bundle in debug build" >&2
+  else
+    bundle_linux=1
   fi
-  bundle_linux=1
 elif [[ "$require_linux" == "1" ]]; then
   echo "bundle-app.sh: missing Linux x86_64 server bundle directory: $linux_x86_64_out" >&2
   echo "bundle-app.sh: run app/Scripts/stage-linux-server.sh first" >&2
@@ -230,20 +243,20 @@ if ! cmp -s "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"; then
 fi
 cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
 if [[ -n "${RAVINE_VERSION:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RAVINE_VERSION" \
+  plutil -replace CFBundleShortVersionString -string "$RAVINE_VERSION" \
     "$bundle/Contents/Info.plist"
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RAVINE_VERSION" \
+  plutil -replace CFBundleShortVersionString -string "$RAVINE_VERSION" \
     "$engine_bundle/Contents/Info.plist"
 fi
 if [[ -n "${RAVINE_BUILD_NUMBER:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
+  plutil -replace CFBundleVersion -string "$RAVINE_BUILD_NUMBER" \
     "$bundle/Contents/Info.plist"
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
+  plutil -replace CFBundleVersion -string "$RAVINE_BUILD_NUMBER" \
     "$engine_bundle/Contents/Info.plist"
 fi
 # What release-dmg.sh reads: the guards above on the runtime, the server payload and the version are
 # asked of a release alone.
-/usr/libexec/PlistBuddy -c "Add :RavineConfiguration string $config" "$bundle/Contents/Info.plist"
+plutil -replace RavineConfiguration -string "$config" "$bundle/Contents/Info.plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 notices="$app/Resources/THIRD_PARTY_NOTICES.txt"
 if [[ ! -f "$notices" ]]; then

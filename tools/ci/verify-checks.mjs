@@ -68,136 +68,755 @@ export const GUEST_QUARANTINE = Object.freeze([
 /** @param {string} text */
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts']);
+const SUPPORTED_TEST_EXTS = new Set(['.zig', '.swift', ...JS_EXTS]);
+
+const JS_REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'yield', 'await',
+  'in', 'instanceof', 'of', 'new', 'else', 'do',
+]);
+
+const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+/** @param {number} c */
+const isIdentStart = (c) =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+/** @param {number} c */
+const isIdentPart = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
+/** @param {number} c */
+const isAsciiAlpha = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
 /**
- * Strips comments while preserving string literals using span slicing.
- * When `ext === '.zig'`, uses Zig lexical rules (`//` to `\n`, `\\` multiline string lines to `\n`,
- * `"..."`, single-line `'...'`; no `/* *\/` block comments or backticks).
+ * Single-pass lexical scanner that strips comments and blanks string-literal (and JS/TS regex
+ * literal) interiors (including Swift `"""` / `#"..."#` / nested `\(...)` with comments/raw
+ * strings, and Zig `\\` multiline strings), returning:
+ * - `blanked`: code with comments removed and every string/regex interior blanked (preserving newlines);
+ * - `tokenized`: code with comments removed and each simple single-line string literal replaced
+ *   by a `\0S<idx>\0` sentinel (and multiline/raw/interpolated strings replaced by `\0M\0`, regex
+ *   literals by `\0R\0`);
+ * - `strings`: array of `{ quote, content }` for each `\0S<idx>\0` sentinel.
  * @param {string} source @param {string} [ext]
+ * @returns {{ blanked: string, tokenized: string, strings: { quote: string, content: string }[] }}
  */
-export function stripComments(source, ext = '') {
+function scanSource(source, ext = '') {
   const isZig = ext === '.zig';
+  const isSwift = ext === '.swift';
+  const isJs = !isZig && !isSwift;
   const n = source.length;
   /** @type {string[]} */
-  const chunks = [];
+  const blanked = [];
+  /** @type {string[]} */
+  const tokenized = [];
+  /** @type {{ quote: string, content: string }[]} */
+  const strings = [];
   let segStart = 0;
   let i = 0;
+  /** @returns {{ canRegex: boolean, afterControlKw: boolean, parenCanRegex: boolean[] }} */
+  const makeJsState = () => ({ canRegex: true, afterControlKw: false, parenCanRegex: [] });
+  const jsState = makeJsState();
+
+  const flush = (end) => {
+    if (end > segStart) {
+      const piece = source.slice(segStart, end);
+      blanked.push(piece);
+      tokenized.push(piece);
+    }
+  };
+
+  /** Count consecutive '#' starting at `pos`. */
+  const countHashes = (pos) => {
+    let k = pos;
+    while (k < n && source.charCodeAt(k) === 35) k += 1;
+    return k - pos;
+  };
+
+  /** Skip a nested Swift `/* ... *\/` block comment starting right after `/*`. */
+  const skipSwiftBlockComment = (start) => {
+    let pos = start;
+    let depth = 1;
+    let nl = '';
+    while (pos < n && depth > 0) {
+      const c = source.charCodeAt(pos);
+      if (c === 47 && source.charCodeAt(pos + 1) === 42) {
+        depth += 1;
+        pos += 2;
+      } else if (c === 42 && source.charCodeAt(pos + 1) === 47) {
+        depth -= 1;
+        pos += 2;
+      } else {
+        if (c === 10) nl += '\n';
+        pos += 1;
+      }
+    }
+    return { pos, nl };
+  };
+
+  /** Skip a Swift raw string (`#"..."#`, `#"""..."""#`) or extended regex (`#/.../#`) starting at `#`. */
+  const skipSwiftRawString = (start) => {
+    const hashes = countHashes(start);
+    const afterHashes = start + hashes;
+    const escPrefix = `\\${'#'.repeat(hashes)}`;
+    if (source.startsWith('"""', afterHashes)) {
+      let pos = afterHashes + 3;
+      let nl = '';
+      const endMark = `"""${'#'.repeat(hashes)}`;
+      while (pos < n) {
+        if (source.startsWith(endMark, pos)) {
+          pos += endMark.length;
+          break;
+        }
+        if (source.startsWith(escPrefix, pos)) {
+          pos += escPrefix.length;
+          if (pos < n && source.charCodeAt(pos) === 40) {
+            const sub = skipSwiftInterp(pos + 1);
+            nl += sub.nl;
+            pos = sub.pos;
+          } else if (pos < n) {
+            if (source.charCodeAt(pos) === 10) nl += '\n';
+            pos += 1;
+          }
+          continue;
+        }
+        if (source.charCodeAt(pos) === 10) nl += '\n';
+        pos += 1;
+      }
+      return { pos, nl, hashes, kind: /** @type {const} */ ('raw-multiline') };
+    }
+    if (source.charCodeAt(afterHashes) === 34) {
+      let pos = afterHashes + 1;
+      let nl = '';
+      const endMark = `"${'#'.repeat(hashes)}`;
+      while (pos < n) {
+        if (source.startsWith(endMark, pos)) {
+          pos += endMark.length;
+          break;
+        }
+        if (source.startsWith(escPrefix, pos)) {
+          pos += escPrefix.length;
+          if (pos < n && source.charCodeAt(pos) === 40) {
+            const sub = skipSwiftInterp(pos + 1);
+            nl += sub.nl;
+            pos = sub.pos;
+          } else if (pos < n && source.charCodeAt(pos) !== 10) {
+            pos += 1;
+          }
+          continue;
+        }
+        if (source.charCodeAt(pos) === 10) break;
+        pos += 1;
+      }
+      return { pos, nl, hashes, kind: /** @type {const} */ ('raw-single') };
+    }
+    if (source.charCodeAt(afterHashes) === 47) { // SE-0354 extended regex literal `#/.../#`
+      let pos = afterHashes + 1;
+      let nl = '';
+      const endMark = `/${'#'.repeat(hashes)}`;
+      const isMultiline =
+        source.charCodeAt(pos) === 10 ||
+        (source.charCodeAt(pos) === 13 && source.charCodeAt(pos + 1) === 10);
+      while (pos < n) {
+        if (source.startsWith(endMark, pos)) {
+          pos += endMark.length;
+          break;
+        }
+        const c = source.charCodeAt(pos);
+        if (c === 92) { // '\'
+          if (pos + 1 < n) {
+            const next = source.charCodeAt(pos + 1);
+            if (next === 10) {
+              if (!isMultiline) break;
+              nl += '\n';
+            }
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          break;
+        }
+        if (c === 10) {
+          if (!isMultiline) break;
+          nl += '\n';
+        }
+        pos += 1;
+      }
+      return { pos, nl, hashes, kind: /** @type {const} */ ('regex') };
+    }
+    return null;
+  };
+
+  /** Skip a Swift `"""..."""` multiline string starting at the opening `"""`. */
+  const skipSwiftMultilineString = (start) => {
+    let pos = start + 3;
+    let nl = '';
+    while (pos < n) {
+      if (source.startsWith('"""', pos)) {
+        pos += 3;
+        break;
+      }
+      const c = source.charCodeAt(pos);
+      if (c === 92) {
+        if (source.charCodeAt(pos + 1) === 40) {
+          const sub = skipSwiftInterp(pos + 2);
+          nl += sub.nl;
+          pos = sub.pos;
+          continue;
+        }
+        if (source.charCodeAt(pos + 1) === 10) nl += '\n';
+        pos += 2;
+        continue;
+      }
+      if (c === 10) nl += '\n';
+      pos += 1;
+    }
+    return { pos, nl };
+  };
+
+  /** Skip a Swift single-line `"..."` string starting at the opening `"`. */
+  const skipSwiftSimpleString = (start) => {
+    let pos = start + 1;
+    let nl = '';
+    while (pos < n) {
+      const sc = source.charCodeAt(pos);
+      if (sc === 92) {
+        if (source.charCodeAt(pos + 1) === 40) {
+          const sub = skipSwiftInterp(pos + 2);
+          nl += sub.nl;
+          pos = sub.pos;
+          continue;
+        }
+        pos += 2;
+        continue;
+      }
+      if (sc === 34) {
+        pos += 1;
+        break;
+      }
+      if (sc === 10) break;
+      pos += 1;
+    }
+    return { pos, nl };
+  };
+
+  /**
+   * Skip a balanced `(...)` interpolation inside a Swift string, handling comments (`//`, nested
+   * `/* ... *\/`) and nested normal, multiline, and raw strings (`#"..."#`, `#"""..."""#`).
+   */
+  const skipSwiftInterp = (start) => {
+    let pos = start;
+    let depth = 1;
+    let nl = '';
+    while (pos < n && depth > 0) {
+      const c = source.charCodeAt(pos);
+      if (c === 10) {
+        nl += '\n';
+        pos += 1;
+      } else if (c === 40) { // '('
+        depth += 1;
+        pos += 1;
+      } else if (c === 41) { // ')'
+        depth -= 1;
+        pos += 1;
+      } else if (c === 47 && source.charCodeAt(pos + 1) === 47) { // '//'
+        pos += 2;
+        while (pos < n && source.charCodeAt(pos) !== 10) pos += 1;
+      } else if (c === 47 && source.charCodeAt(pos + 1) === 42) { // '/*'
+        const sub = skipSwiftBlockComment(pos + 2);
+        nl += sub.nl;
+        pos = sub.pos;
+      } else if (c === 35) { // '#' raw string?
+        const raw = skipSwiftRawString(pos);
+        if (raw) {
+          nl += raw.nl;
+          pos = raw.pos;
+        } else {
+          pos += countHashes(pos);
+        }
+      } else if (c === 34) { // '"""' or '"'
+        if (source.startsWith('"""', pos)) {
+          const sub = skipSwiftMultilineString(pos);
+          nl += sub.nl;
+          pos = sub.pos;
+        } else {
+          const sub = skipSwiftSimpleString(pos);
+          nl += sub.nl;
+          pos = sub.pos;
+        }
+      } else {
+        pos += 1;
+      }
+    }
+    return { pos, nl };
+  };
+
+  /**
+   * Scans a JS/TS regex literal starting at `/` (`start`), tracking `[...]` character classes
+   * and `\.` escapes. Returns the end index (including flags), or `-1` if no closing `/` exists
+   * on the same line.
+   */
+  const scanJsRegex = (start) => {
+    let p = start + 1;
+    let inClass = false;
+    while (p < n) {
+      const c = source.charCodeAt(p);
+      if (c === 10 || c === 13) return -1;
+      if (c === 92) { // '\'
+        if (p + 1 >= n) return -1;
+        const esc = source.charCodeAt(p + 1);
+        if (esc === 10 || esc === 13) return -1;
+        p += 2;
+        continue;
+      }
+      if (c === 91) { // '['
+        inClass = true;
+        p += 1;
+        continue;
+      }
+      if (c === 93 && inClass) { // ']'
+        inClass = false;
+        p += 1;
+        continue;
+      }
+      if (c === 47 && !inClass) { // closing '/'
+        p += 1;
+        while (p < n && isAsciiAlpha(source.charCodeAt(p))) p += 1;
+        return p;
+      }
+      p += 1;
+    }
+    return -1;
+  };
+
+  /**
+   * Advances JS/TS regex-context tracking across one non-comment/non-string/non-regex character
+   * or token at `pos`, updating `state` in place and returning the next position.
+   * Tracks `if`/`while`/`for`/`for await`/`with` header parentheses so `if (0) /re/` is parsed
+   * as a regex literal while `(a + b) / c` stays division.
+   * @param {number} pos
+   * @param {{ canRegex: boolean, afterControlKw: boolean, parenCanRegex: boolean[] }} state
+   */
+  const stepJsToken = (pos, state) => {
+    const c = source.charCodeAt(pos);
+    // Whitespace preserves regex and control-keyword context.
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+      return pos + 1;
+    }
+    // Property access `.ident` is never an expression- or control-paren-preceding keyword.
+    if (c === 46) { // '.'
+      let p = pos + 1;
+      if (p < n && isIdentStart(source.charCodeAt(p))) {
+        while (p < n && isIdentPart(source.charCodeAt(p))) p += 1;
+      }
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return p;
+    }
+    if (isIdentStart(c)) {
+      let p = pos + 1;
+      while (p < n && isIdentPart(source.charCodeAt(p))) p += 1;
+      const word = source.slice(pos, p);
+      if (JS_CONTROL_PAREN_KEYWORDS.has(word)) {
+        state.afterControlKw = true;
+        state.canRegex = false;
+      } else if (word === 'await' && state.afterControlKw) {
+        // `for await (...)` preserves control-paren expectation across `await`.
+        state.canRegex = true;
+      } else {
+        state.afterControlKw = false;
+        state.canRegex = JS_REGEX_PRECEDING_KEYWORDS.has(word);
+      }
+      return p;
+    }
+    if (c >= 48 && c <= 57) { // number literal
+      let p = pos + 1;
+      while (p < n && (isIdentPart(source.charCodeAt(p)) || source.charCodeAt(p) === 46)) p += 1;
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return p;
+    }
+    if (c === 40) { // '('
+      state.parenCanRegex.push(state.afterControlKw);
+      state.afterControlKw = false;
+      state.canRegex = true;
+      return pos + 1;
+    }
+    if (c === 41) { // ')'
+      state.canRegex = state.parenCanRegex.length > 0 ? Boolean(state.parenCanRegex.pop()) : false;
+      state.afterControlKw = false;
+      return pos + 1;
+    }
+    if (c === 93) { // ']'
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return pos + 1;
+    }
+    if ((c === 43 || c === 45) && source.charCodeAt(pos + 1) === c) { // '++' or '--'
+      state.afterControlKw = false;
+      return pos + 2;
+    }
+    // Punctuators and operators that precede an expression (including `{`, `}`, `[`, `=`, etc.).
+    state.afterControlKw = false;
+    state.canRegex = true;
+    return pos + 1;
+  };
+
+  /** Skip a balanced `${...}` expression inside a JS template literal (including regex literals). */
+  const skipJsTemplateExpr = (start) => {
+    let pos = start;
+    let depth = 1;
+    let newlines = '';
+    const exprState = makeJsState();
+    while (pos < n && depth > 0) {
+      const c = source.charCodeAt(pos);
+      if (c === 10) {
+        newlines += '\n';
+        pos += 1;
+      } else if (c === 123) { // '{'
+        depth += 1;
+        exprState.canRegex = true;
+        exprState.afterControlKw = false;
+        pos += 1;
+      } else if (c === 125) { // '}'
+        depth -= 1;
+        exprState.canRegex = true;
+        exprState.afterControlKw = false;
+        pos += 1;
+      } else if (c === 34 || c === 39) { // '"' or "'"
+        const q = c;
+        pos += 1;
+        while (pos < n) {
+          const sc = source.charCodeAt(pos);
+          if (sc === 92) {
+            if (source.charCodeAt(pos + 1) === 10) newlines += '\n';
+            pos += 2;
+            continue;
+          }
+          if (sc === q) {
+            pos += 1;
+            break;
+          }
+          if (sc === 10) break;
+          pos += 1;
+        }
+        exprState.canRegex = false;
+        exprState.afterControlKw = false;
+      } else if (c === 96) { // nested '`'
+        pos += 1;
+        while (pos < n) {
+          const sc = source.charCodeAt(pos);
+          if (sc === 92) {
+            if (source.charCodeAt(pos + 1) === 10) newlines += '\n';
+            pos += 2;
+            continue;
+          }
+          if (sc === 96) {
+            pos += 1;
+            break;
+          }
+          if (sc === 36 && source.charCodeAt(pos + 1) === 123) {
+            const sub = skipJsTemplateExpr(pos + 2);
+            newlines += sub.newlines;
+            pos = sub.pos;
+            continue;
+          }
+          if (sc === 10) newlines += '\n';
+          pos += 1;
+        }
+        exprState.canRegex = false;
+        exprState.afterControlKw = false;
+      } else if (c === 47 && source.charCodeAt(pos + 1) === 47) { // '//'
+        pos += 2;
+        while (pos < n && source.charCodeAt(pos) !== 10) pos += 1;
+      } else if (c === 47 && source.charCodeAt(pos + 1) === 42) { // '/*'
+        pos += 2;
+        while (pos < n) {
+          if (source.charCodeAt(pos) === 42 && source.charCodeAt(pos + 1) === 47) {
+            pos += 2;
+            break;
+          }
+          if (source.charCodeAt(pos) === 10) newlines += '\n';
+          pos += 1;
+        }
+      } else if (c === 47 && exprState.canRegex) { // JS regex literal inside `${...}`
+        const end = scanJsRegex(pos);
+        if (end !== -1) {
+          pos = end;
+          exprState.canRegex = false;
+          exprState.afterControlKw = false;
+        } else {
+          pos += 1;
+          exprState.canRegex = true;
+          exprState.afterControlKw = false;
+        }
+      } else {
+        pos = stepJsToken(pos, exprState);
+      }
+    }
+    return { pos, newlines };
+  };
 
   while (i < n) {
     const ch = source.charCodeAt(i);
     if (ch === 47) { // '/'
       const next = source.charCodeAt(i + 1);
       if (next === 47) {
-        if (i > segStart) chunks.push(source.slice(segStart, i));
+        flush(i);
         i += 2;
         while (i < n && source.charCodeAt(i) !== 10) i += 1;
         segStart = i;
         continue;
       }
       if (!isZig && next === 42) { // '/*'
-        if (i > segStart) chunks.push(source.slice(segStart, i));
+        flush(i);
         i += 2;
-        let depth = 1;
-        while (i < n && depth > 0) {
-          const c = source.charCodeAt(i);
-          if (c === 47 && source.charCodeAt(i + 1) === 42) {
-            depth += 1;
-            i += 2;
-          } else if (c === 42 && source.charCodeAt(i + 1) === 47) {
-            depth -= 1;
-            if (depth === 0) chunks.push(' ');
-            i += 2;
-          } else {
-            if (c === 10) chunks.push('\n');
+        if (isSwift) {
+          const sub = skipSwiftBlockComment(i);
+          blanked.push(`${sub.nl} `);
+          tokenized.push(`${sub.nl} `);
+          i = sub.pos;
+        } else {
+          let nl = '';
+          while (i < n) {
+            if (source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47) {
+              i += 2;
+              break;
+            }
+            if (source.charCodeAt(i) === 10) nl += '\n';
             i += 1;
           }
+          blanked.push(`${nl} `);
+          tokenized.push(`${nl} `);
         }
         segStart = i;
         continue;
       }
+      if (isJs && jsState.canRegex) {
+        const regexEnd = scanJsRegex(i);
+        if (regexEnd !== -1) {
+          flush(i);
+          blanked.push('/(?:)/');
+          tokenized.push('\x00R\x00');
+          i = regexEnd;
+          segStart = i;
+          jsState.canRegex = false;
+          jsState.afterControlKw = false;
+          continue;
+        }
+      }
       i += 1;
+      if (isJs) {
+        jsState.canRegex = true;
+        jsState.afterControlKw = false;
+      }
       continue;
     }
-    if (isZig && ch === 92 && source.charCodeAt(i + 1) === 92) { // '\\'
+
+    // Zig multiline string literal: `\\...` to end of line.
+    if (isZig && ch === 92 && source.charCodeAt(i + 1) === 92) {
+      flush(i);
       i += 2;
       while (i < n && source.charCodeAt(i) !== 10) i += 1;
+      blanked.push('\\\\');
+      tokenized.push('\x00M\x00');
+      segStart = i;
       continue;
     }
-    if (ch === 34 || ch === 39 || (!isZig && ch === 96)) { // '"', "'", '`'
-      const quote = ch;
+
+    // Swift raw strings (`#"..."#`, `#"""..."""#`) and extended regex literals (`#/.../#`).
+    if (isSwift && ch === 35) { // '#'
+      const raw = skipSwiftRawString(i);
+      if (raw) {
+        flush(i);
+        const pad = '#'.repeat(raw.hashes);
+        if (raw.kind === 'raw-multiline') {
+          blanked.push(`${pad}"""${raw.nl}"""${pad}`);
+        } else if (raw.kind === 'regex') {
+          blanked.push(`${pad}/${raw.nl}/${pad}`);
+        } else {
+          blanked.push(`${pad}""${pad}`);
+        }
+        tokenized.push(`${raw.nl}\x00M\x00`);
+        i = raw.pos;
+        segStart = i;
+        continue;
+      }
+      i += countHashes(i);
+      continue;
+    }
+
+    if (isSwift && ch === 34 && source.startsWith('"""', i)) {
+      flush(i);
+      const sub = skipSwiftMultilineString(i);
+      blanked.push(`"""${sub.nl}"""`);
+      tokenized.push(`${sub.nl}\x00M\x00`);
+      i = sub.pos;
+      segStart = i;
+      continue;
+    }
+
+    // Standard quoted strings (`"..."`, `'...'`, and non-Zig/non-Swift template literals `` `...` ``).
+    if (ch === 34 || (!isSwift && ch === 39) || (isJs && ch === 96)) {
+      flush(i);
+      const quote = source[i];
+      const contentStart = i + 1;
       i += 1;
+      let hasInterp = false;
+      let closed = false;
+      let nl = '';
       while (i < n) {
         const c = source.charCodeAt(i);
-        if (c === 92) {
+        if (c === 92) { // '\'
+          if (isSwift && ch === 34 && source.charCodeAt(i + 1) === 40) {
+            hasInterp = true;
+            const sub = skipSwiftInterp(i + 2);
+            nl += sub.nl;
+            i = sub.pos;
+            continue;
+          }
           if (isZig && source.charCodeAt(i + 1) === 10) {
             i += 1;
             break;
           }
+          if (source.charCodeAt(i + 1) === 10) nl += '\n';
           i += 2;
           continue;
         }
-        if (c === quote) {
+        if (ch === 96 && c === 36 && source.charCodeAt(i + 1) === 123) {
+          hasInterp = true;
+          const sub = skipJsTemplateExpr(i + 2);
+          nl += sub.newlines;
+          i = sub.pos;
+          continue;
+        }
+        if (c === ch) {
+          const content = source.slice(contentStart, i);
           i += 1;
+          closed = true;
+          blanked.push(`${quote}${nl}${quote}`);
+          if (!hasInterp && !nl && !(isZig && ch === 39)) {
+            const idx = strings.length;
+            strings.push({ quote, content });
+            tokenized.push(`\x00S${idx}\x00`);
+          } else {
+            tokenized.push(`${nl}\x00M\x00`);
+          }
           break;
         }
-        if (isZig && c === 10) break;
+        if (c === 10) {
+          if (ch === 96) {
+            nl += '\n';
+            i += 1;
+            continue;
+          }
+          break;
+        }
         i += 1;
+      }
+      if (!closed) {
+        blanked.push(`${quote}${nl}${quote}`);
+        tokenized.push(`${nl}\x00M\x00`);
+      }
+      segStart = i;
+      if (isJs) {
+        jsState.canRegex = false;
+        jsState.afterControlKw = false;
       }
       continue;
     }
-    i += 1;
+
+    if (isJs) {
+      i = stepJsToken(i, jsState);
+    } else {
+      i += 1;
+    }
   }
-  if (segStart === 0) return source;
-  if (segStart < n) chunks.push(source.slice(segStart, n));
-  return chunks.join('');
+
+  flush(n);
+  return {
+    blanked: blanked.join(''),
+    tokenized: tokenized.join(''),
+    strings,
+  };
 }
 
-const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts']);
+/**
+ * Strips comments and blanks string-literal interiors (including Swift `"""` / `#"..."#` and Zig
+ * `\\` multiline strings) while preserving line structure.
+ * @param {string} source @param {string} [ext]
+ */
+export function stripComments(source, ext = '') {
+  return scanSource(source, ext).blanked;
+}
 
 // `@Test`, its arguments (parentheses to three deep), then only attributes and modifiers up to
 // `func`.
 const SWIFT_ARGS = String.raw`(?:\s*\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\))?`;
 const SWIFT_TEST_UP_TO_FUNC = String.raw`@Test\b${SWIFT_ARGS}(?:\s+(?:@\w+${SWIFT_ARGS}|public|private|internal|fileprivate|static|final|nonisolated|mutating|override))*\s+func\s+`;
 
+/** @param {string} tokenized @param {RegExp} re @param {{ quote: string, content: string }[]} strings @param {string} want @param {(quote: string) => boolean} quoteOk */
+function matchesStringToken(tokenized, re, strings, want, quoteOk) {
+  for (const m of tokenized.matchAll(re)) {
+    const tok = strings[Number(m[1])];
+    if (tok && quoteOk(tok.quote) && tok.content === want) return true;
+  }
+  return false;
+}
+
 /**
  * Whether Swift source declares a test a runner runs: one named by `@Test("...")`, a function
  * under `@Test`, or a `test...` method beside an `XCTestCase`.
- * @param {string} clean @param {string} esc the test's name, escaped for a RegExp @param {string} testName
+ * @param {{ tokenized: string, strings: { quote: string, content: string }[] }} scanned
+ * @param {string} esc the test's name, escaped for a RegExp @param {string} testName
  */
-function hasSwiftTest(clean, esc, testName) {
-  if (new RegExp(`@Test\\s*\\(\\s*"${esc}"`).test(clean)) return true;
-  // A string among the arguments may hold a parenthesis.
-  const noStrings = clean.replace(/"(?:\\.|[^"\\\n])*"/g, '""');
-  if (new RegExp(`${SWIFT_TEST_UP_TO_FUNC}${esc}\\s*[(<]`).test(noStrings)) return true;
-  return testName.startsWith('test') && /\bXCTestCase\b/.test(noStrings) && new RegExp(`\\bfunc\\s+${esc}\\s*\\(`).test(noStrings);
-}
-
-/** @param {string} ext @param {string} clean @param {string} testName @param {string} fullAt */
-function hasCleanTestDeclaration(ext, clean, testName, fullAt) {
-  const esc = escapeRegExp(testName);
-  if (ext === '.zig') {
-    const escFull = escapeRegExp(fullAt);
-    return (
-      new RegExp(`\\btest\\s+"${esc}"`).test(clean) ||
-      new RegExp(`\\.name\\s*=\\s*"${esc}"`).test(clean) ||
-      new RegExp(`ScenarioRun\\.init\\s*\\(\\s*"${escFull}"`).test(clean)
-    );
-  }
-  if (ext === '.swift') {
-    return hasSwiftTest(clean, esc, testName);
-  }
-  if (JS_EXTS.has(ext)) {
-    return new RegExp(`\\b(?:test|it)\\s*\\(\\s*['"\`]${esc}['"\`]`).test(clean);
-  }
-  return new RegExp(`"${esc}"|'${esc}'`).test(clean);
+function hasSwiftTest(scanned, esc, testName) {
+  const { tokenized, strings } = scanned;
+  if (matchesStringToken(tokenized, /@Test\s*\(\s*\x00S(\d+)\x00/g, strings, testName, (q) => q === '"')) return true;
+  // All string literals are already replaced by `\0S<idx>\0` or `\0M\0`, so parentheses inside
+  // strings can never interfere with `SWIFT_ARGS` and fake declarations inside strings cannot match.
+  if (new RegExp(`${SWIFT_TEST_UP_TO_FUNC}${esc}\\s*[(<]`).test(tokenized)) return true;
+  return testName.startsWith('test') && /\bXCTestCase\b/.test(tokenized) && new RegExp(`\\bfunc\\s+${esc}\\s*\\(`).test(tokenized);
 }
 
 /**
- * Checks whether `source` (with comments stripped) declares a test named `testName` in `filePath`.
+ * @param {string} ext
+ * @param {{ tokenized: string, strings: { quote: string, content: string }[] }} scanned
+ * @param {string} testName @param {string} fullAt
+ */
+function hasCleanTestDeclaration(ext, scanned, testName, fullAt) {
+  const { tokenized, strings } = scanned;
+  const esc = escapeRegExp(testName);
+  if (ext === '.zig') {
+    const isDouble = (q) => q === '"';
+    return (
+      matchesStringToken(tokenized, /\btest\s+\x00S(\d+)\x00/g, strings, testName, isDouble) ||
+      matchesStringToken(tokenized, /\.name\s*=\s*\x00S(\d+)\x00/g, strings, testName, isDouble) ||
+      matchesStringToken(tokenized, /ScenarioRun\.init\s*\(\s*\x00S(\d+)\x00/g, strings, fullAt, isDouble)
+    );
+  }
+  if (ext === '.swift') {
+    return hasSwiftTest(scanned, esc, testName);
+  }
+  if (JS_EXTS.has(ext)) {
+    return matchesStringToken(
+      tokenized,
+      /\b(?:test|it)\s*\(\s*\x00S(\d+)\x00/g,
+      strings,
+      testName,
+      (q) => q === "'" || q === '"' || q === '`',
+    );
+  }
+  // Reject unsupported extensions explicitly instead of matching arbitrary quoted strings.
+  return false;
+}
+
+/**
+ * Checks whether `source` (with comments stripped and string interiors isolated) declares a test
+ * named `testName` in `filePath`.
  * @param {string} filePath @param {string} source @param {string} testName @param {string} fullAt
  */
 export function hasTestDeclaration(filePath, source, testName, fullAt) {
   const ext = extname(filePath);
-  return hasCleanTestDeclaration(ext, stripComments(source, ext), testName, fullAt);
+  if (!SUPPORTED_TEST_EXTS.has(ext)) return false;
+  return hasCleanTestDeclaration(ext, scanSource(source, ext), testName, fullAt);
 }
 
 /** @param {any} scenario @returns {string[]} */
@@ -354,7 +973,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
   const refs = extractCheckRefs(plan);
   /** @type {VerificationError[]} */
   const errors = verifyScenarioBindings(refs, options.quarantine);
-  /** @type {Map<string, { raw: string, clean: string, ext: string } | null>} */
+  /** @type {Map<string, { raw: string, scanned: ReturnType<typeof scanSource>, ext: string } | null>} */
   const fileCache = new Map();
 
   for (const ref of refs) {
@@ -367,7 +986,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
         } else {
           const raw = readFileSync(real, 'utf8');
           const ext = extname(ref.file);
-          cached = { raw, clean: stripComments(raw, ext), ext };
+          cached = { raw, scanned: scanSource(raw, ext), ext };
         }
       } catch {
         cached = null;
@@ -382,7 +1001,15 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       });
       continue;
     }
-    if (!hasCleanTestDeclaration(cached.ext, cached.clean, ref.test, ref.at)) {
+    if (!SUPPORTED_TEST_EXTS.has(cached.ext)) {
+      errors.push({
+        source: ref.source, at: ref.at,
+        message: `unsupported test file extension "${cached.ext || '(none)'}" in ${ref.file}`,
+        fix: 'bind the check to a supported Zig, Swift, or JS/TS test file',
+      });
+      continue;
+    }
+    if (!hasCleanTestDeclaration(cached.ext, cached.scanned, ref.test, ref.at)) {
       errors.push({
         source: ref.source, at: ref.at,
         message: `no uncommented test named "${ref.test}" found in ${ref.file}`,

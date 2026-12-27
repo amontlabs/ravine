@@ -1,7 +1,7 @@
 // Credential lookup: environment, then the Keychain, then
 // ~/.config/ravine-workshop/credentials.json (mode 0600 or refused). Values are
 // returned to callers and never printed; only their sources are reported.
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Failure, NotConfigured } from './errors.js';
 
@@ -18,16 +18,30 @@ export function stateDir(home) {
 /** @param {string} home */
 function readFile(home) {
   const path = credentialsFile(home);
-  let stat;
+  let fd;
   try {
-    stat = statSync(path);
-  } catch {
-    return null;
+    const lst = lstatSync(path);
+    if (lst.isSymbolicLink()) throw new Failure(`${path} must be a regular file, not a symbolic link`);
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (error instanceof Failure) throw error;
+    const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP') throw new Failure(`${path} must be a regular file, not a symbolic link`);
+    throw new Failure(`${path} could not be read`);
   }
-  if ((stat.mode & 0o077) !== 0) throw new Failure(`${path} must be readable only by you (chmod 600); refusing to read it`);
+  let text;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Failure(`${path} must be a regular file`);
+    if ((stat.mode & 0o077) !== 0) throw new Failure(`${path} must be readable only by you (chmod 600); refusing to read it`);
+    text = readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
   let data;
   try {
-    data = JSON.parse(readFileSync(path, 'utf8'));
+    data = JSON.parse(text);
   } catch {
     throw new Failure(`${path} is not valid JSON`);
   }

@@ -5,9 +5,28 @@
 // secret names a step instead, and its errors never carry the path.
 import { appJwt } from './jwt.js';
 import { APP_PERMISSIONS } from './names.js';
-import { RateLimited, Unavailable } from './errors.js';
+import { Failure, RateLimited, Unavailable } from './errors.js';
 
 const API_VERSION = '2022-11-28';
+const REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+
+/** Validates `owner/repo` so WORKSHOP_REPO cannot traverse API paths or inject query/fragment syntax. @param {string} repo */
+function validateRepo(repo) {
+  if (typeof repo !== 'string') throw new Failure('WORKSHOP_REPO must be owner/repo');
+  const parts = repo.split('/');
+  if (
+    parts.length !== 2 ||
+    !REPO_SEGMENT.test(parts[0]) ||
+    !REPO_SEGMENT.test(parts[1]) ||
+    parts[0] === '.' ||
+    parts[0] === '..' ||
+    parts[1] === '.' ||
+    parts[1] === '..'
+  ) {
+    throw new Failure(`invalid repository "${repo}": expected owner/repo`);
+  }
+  return repo;
+}
 
 /** @param {number} ms */
 function finiteDate(ms) {
@@ -48,7 +67,7 @@ export class GitHub {
   /** @param {{ api: string, repo: string, fetch?: typeof fetch, writeDelayMs?: number, sleep?: (ms: number) => Promise<void> }} options */
   constructor({ api, repo, fetch: fetchImpl = globalThis.fetch, writeDelayMs = 1000, sleep }) {
     this.api = api.replace(/\/$/, '');
-    this.repo = repo;
+    this.repo = validateRepo(repo);
     this.fetch = fetchImpl;
     this.writeDelayMs = writeDelayMs;
     this.sleep = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -153,8 +172,9 @@ export class GitHub {
     this.app = app;
     this.botLogin = `${app.slug}[bot]`;
     const found = await this.request('GET', `/repos/${this.repo}/installation`, { auth: `Bearer ${jwt}`, allow: [404] });
-    if (found.status === 404) throw new Unavailable(`the App is not installed on ${this.repo}: install it from https://github.com/apps/${app.slug}/installations/new`);
+    if (found.status === 404) throw new Unavailable(`the App is not installed on ${this.repo}: install it from https://github.com/apps/${encodeURIComponent(app.slug)}/installations/new`);
     const installation = found.data;
+    if (!/^\d+$/.test(String(installation?.id ?? ''))) throw new Unavailable('GitHub returned an invalid installation id');
     const name = this.repo.split('/')[1];
     const { data: token } = await this.request('POST', `/app/installations/${installation.id}/access_tokens`, {
       auth: `Bearer ${jwt}`,

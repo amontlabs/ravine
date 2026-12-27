@@ -152,7 +152,10 @@ test('planted fault: commented-out test declaration is rejected', () => {
   assert.equal(hasTestDeclaration('a.zig', commentedZig, 'secret stays out', 'a.zig::secret stays out'), false);
   const commentedSwift = '// @Test func modeToggleWorks() {}\n/* @Test func modeToggleWorks() {} */\n';
   assert.equal(hasTestDeclaration('a.swift', commentedSwift, 'modeToggleWorks', 'a.swift::modeToggleWorks'), false);
-  assert.equal(stripComments('const x = "// not comment"; // real comment\n').includes('// not comment'), true);
+  const stripped = stripComments('const x = "// not comment"; const y = 1; // real comment\n', '.mjs');
+  assert.equal(stripped.includes('const y = 1;'), true, 'comment delimiter inside string does not swallow code after string');
+  assert.equal(stripped.includes('// not comment'), false, 'string-literal interior is blanked');
+  assert.equal(stripped.includes('real comment'), false, 'line comment is stripped');
 
   // Zig-specific lexical rules: multiline `\\` strings with unbalanced quotes/backticks/`/*` do not corrupt following `//` comments or real tests.
   const zigMultiline = [
@@ -170,6 +173,134 @@ test('planted fault: commented-out test declaration is rejected', () => {
     assert.equal(res.ok, false);
     assert.match(res.errors[0].message, /no uncommented test named "secret stays out"/);
   });
+});
+
+test('planted fault (F-06): fake test declarations inside string literals and unsupported extensions are rejected', () => {
+  // JS/TS: single, double, and template string literals containing fake test()/it() calls.
+  assert.equal(hasTestDeclaration('a.mjs', 'const s = "test(\'foo\', () => {})";\n', 'foo', 'a.mjs::foo'), false);
+  assert.equal(hasTestDeclaration('a.ts', "const s = 'it(\"foo\", () => {})';\n", 'foo', 'a.ts::foo'), false);
+  assert.equal(hasTestDeclaration('a.mjs', 'const s = `test("foo", () => {})`;\n', 'foo', 'a.mjs::foo'), false);
+  assert.equal(hasTestDeclaration('a.mjs', 'test(`real template test`, () => {});\n', 'real template test', 'a.mjs::real template test'), true);
+
+  // Zig: fake declarations inside double-quoted and multiline `\\` strings.
+  assert.equal(hasTestDeclaration('a.zig', 'const s = "test \\"foo\\" {}";\n', 'foo', 'a.zig::foo'), false);
+  assert.equal(hasTestDeclaration('a.zig', 'const s = \\\\test "foo" {}\n;\n', 'foo', 'a.zig::foo'), false);
+  assert.equal(hasTestDeclaration('a.zig', 'const s = \\\\.name = "foo"\n;\n', 'foo', 'a.zig::foo'), false);
+
+  // Swift: fake declarations inside "...", """...""", #"..."#, and #"""..."""#.
+  assert.equal(hasTestDeclaration('a.swift', 'let s = "@Test func foo() {}"\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = """\n@Test func foo() {}\n"""\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = #"@Test("foo") func x() {}"#\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = #"""\nfinal class C: XCTestCase { func testFoo() {} }\n"""#\n', 'testFoo', 'a.swift::testFoo'), false);
+  // Real Swift test after raw/multiline strings with unbalanced quotes still matches.
+  const swiftAfterRaw = [
+    'let r = #"unbalanced " quote and /* comment"#',
+    'let m = """',
+    '  @Test func fakeInsideMultiline() {}',
+    '"""',
+    '@Test func realAfterStrings() {}',
+  ].join('\n');
+  assert.equal(hasTestDeclaration('a.swift', swiftAfterRaw, 'fakeInsideMultiline', 'a.swift::fakeInsideMultiline'), false);
+  assert.equal(hasTestDeclaration('a.swift', swiftAfterRaw, 'realAfterStrings', 'a.swift::realAfterStrings'), true);
+
+  // Unsupported extension: never falls back to raw quoted-string matching.
+  assert.equal(hasTestDeclaration('a.txt', 'just "foo" in a text file\n', 'foo', 'a.txt::foo'), false);
+  assert.equal(hasTestDeclaration('a.md', '"foo"\n', 'foo', 'a.md::foo'), false);
+});
+
+test('planted fault (B-03): Swift interpolation comments/raw strings and JS regex literals do not desynchronize lexer', () => {
+  // Swift: comments and raw/multiline strings inside `\(...)` cannot break out of string blanking.
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(1 /* )" */) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(#"a")"#) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(1 // )"\n) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration(
+      'a.swift',
+      'let s = "\\(1 /* )" */) \\(#"a")"#)"\n@Test func realAfterInterp() {}\n',
+      'realAfterInterp',
+      'a.swift::realAfterInterp',
+    ),
+    true,
+  );
+
+  // JS/TS: regex literals containing `}`, backticks, quotes, or `\/` inside `${...}` and statements.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const s = `${ /}`/ } test('smuggled', () => {})`;\n", 'smuggled', 'a.mjs::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /`/;\ntest('realAfterBacktickRegex', () => {});\n", 'realAfterBacktickRegex', 'a.mjs::realAfterBacktickRegex'),
+    true,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /a\\/*b/;\ntest('realAfterEscapedSlashStar', () => {});\n", 'realAfterEscapedSlashStar', 'a.mjs::realAfterEscapedSlashStar'),
+    true,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /[/`\"']/;\ntest('realAfterCharClass', () => {});\n", 'realAfterCharClass', 'a.mjs::realAfterCharClass'),
+    true,
+  );
+  // Division is not misclassified as a regex literal.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const x = a / b; const y = obj.return / 2;\ntest('realAfterDivision', () => {});\n", 'realAfterDivision', 'a.mjs::realAfterDivision'),
+    true,
+  );
+});
+
+test('planted fault (B-03r): JS control-header regexes and Swift extended regex literals (#/.../#) preserve parity', () => {
+  // JS/TS: `if`/`while`/`for`/`for await`/`with` header `(...)` followed by `/regex/`.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "if (0) /`/.test(`\ntest('smuggledFakeJsTest', () => {});\n`);\n", 'smuggledFakeJsTest', 'a.mjs::smuggledFakeJsTest'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "while (0) /`/.test(`\ntest('smuggledWhile', () => {});\n`);\n", 'smuggledWhile', 'a.mjs::smuggledWhile'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "for await (const x of y) /`/.test(`\ntest('smuggledForAwait', () => {});\n`);\n", 'smuggledForAwait', 'a.mjs::smuggledForAwait'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const s = `${ (() => { if (0) /}`/.test('x'); })() } test('smuggledInTemplateControl', () => {})`;\n", 'smuggledInTemplateControl', 'a.mjs::smuggledInTemplateControl'),
+    false,
+  );
+  // Real test after control-header regex or normal call-paren division still matches.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "if ((a + b) / c) /`/.test('x');\nconst q = fn(1) / 2;\ntest('realAfterControlRegex', () => {});\n", 'realAfterControlRegex', 'a.mjs::realAfterControlRegex'),
+    true,
+  );
+
+  // Swift 5.7+/6 SE-0354 `#/.../#` and `##/.../##` extended regex literals (single-line, multiline, and inside `\(...)`).
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = #/"/# ; let s = "@Test func smuggledFakeSwiftTest() {}"\n', 'smuggledFakeSwiftTest', 'a.swift::smuggledFakeSwiftTest'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = #/"""/#\nlet s = """\n@Test func smuggledMultiline() {}\n"""\n', 'smuggledMultiline', 'a.swift::smuggledMultiline'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(#/) "/#) @Test func smuggledInterpRegex() {}"\n', 'smuggledInterpRegex', 'a.swift::smuggledInterpRegex'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = ##/\n  "quote" /# not end\n  @Test func smuggledMultiExtRegex() {}\n/##\n@Test func realAfterSwiftExtRegex() {}\n', 'smuggledMultiExtRegex', 'a.swift::smuggledMultiExtRegex'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = ##/\n  "quote" /# not end\n  @Test func smuggledMultiExtRegex() {}\n/##\n@Test func realAfterSwiftExtRegex() {}\n', 'realAfterSwiftExtRegex', 'a.swift::realAfterSwiftExtRegex'),
+    true,
+  );
 });
 
 test('CLI flag bounds check exits 2 on missing flag value and parseManifest conservatively merges duplicate at records', () => {

@@ -98,6 +98,13 @@ if [[ -n "$build_number" && ! "$build_number" =~ $version_pat ]]; then
   exit 2
 fi
 
+for var in RAVINE_BUNDLE_GVPROXY RAVINE_BUNDLE_LIBKRUN RAVINE_BUNDLE_KERNEL RAVINE_BUNDLE_BASE_DISK; do
+  if [[ -n "${!var:-}" ]]; then
+    echo "release-dmg.sh: $var is not allowed for release DMGs (stage VM runtime into app/.vm-out with vm/stage.sh)" >&2
+    exit 2
+  fi
+done
+
 if [[ -z "$requested_identity" || "$requested_identity" == "-" ]]; then
   echo "release-dmg.sh: ad-hoc signing ('-') is not allowed for release DMGs; pass a Developer ID Application identity or 'auto'" >&2
   exit 2

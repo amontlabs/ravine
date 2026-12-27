@@ -120,3 +120,26 @@ test('nothing is installed when no address serves the right archive', () => {
   assert.equal(run.asked.length, 5, 'four fallback mirrors, then ziglang.org');
   assert.match(run.stderr, /failed to download and verify/);
 });
+
+test('F-07: cached archive SHA-256 is verified unconditionally and tampered binaries/archives are replaced', () => {
+  const env = { MIRRORS: 'https://good.example\n', SERVE_good_example: good };
+  const first = install(env);
+  assert.equal(first.status, 0, first.stderr);
+
+  // 1. Tamper with the unpacked binary while the verified cached archive stays intact:
+  //    re-running re-extracts the verified binary with zero network calls.
+  writeFileSync(join(first.zigDir, 'zig'), '#!/bin/sh\necho poisoned\n');
+  const healed = install(env, first.home);
+  assert.equal(healed.status, 0, healed.stderr);
+  assert.deepEqual(healed.asked, []);
+  assert.equal(healed.zig, '#!/bin/sh\necho good\n');
+
+  // 2. Tamper with the cached archive itself: SHA-256 fails, archive is deleted, and a clean copy is downloaded.
+  const cachedTarball = join(first.home, '.cache/ravine/tools/zig-archives', TARBALL);
+  writeFileSync(cachedTarball, readFileSync(bad));
+  const redownloaded = install(env, first.home);
+  assert.equal(redownloaded.status, 0, redownloaded.stderr);
+  assert.match(redownloaded.stderr, /failed SHA-256 check/);
+  assert.equal(redownloaded.asked.length, 1);
+  assert.equal(redownloaded.zig, '#!/bin/sh\necho good\n');
+});

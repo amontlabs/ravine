@@ -116,7 +116,7 @@ validate_engine_provisionprofile() {
   rm -f "$tmp_plist"
 
   [[ "$all_devices" == "true" ]] || return 1
-  [[ -n "$team_id" ]] || return 1
+  [[ "$team_id" =~ ^[A-Z0-9]{10}$ ]] || return 1
   [[ "$app_id" == "${team_id}.com.amontlabs.ravine.engine" ]] || return 1
   if [[ -n "$expected_team" && "$team_id" != "$expected_team" ]]; then
     return 1
@@ -173,6 +173,15 @@ write_engine_entitlements() {
   local team_id="$1"
   local app_id="$2"
   local out_plist="$3"
+
+  if [[ ! "$team_id" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "signing: invalid Apple Team ID: $team_id" >&2
+    return 1
+  fi
+  if [[ ! "$app_id" =~ ^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$ ]]; then
+    echo "signing: invalid application identifier: $app_id" >&2
+    return 1
+  fi
 
   cat >"$out_plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -248,9 +257,28 @@ verify_hardened_bundle() {
   local caller="${2:-signing}"
 
   local engine_bundle="$bundle/Contents/Helpers/RavineEngine.app"
-  if [[ -d "$engine_bundle" ]]; then
-    codesign --verify --deep --strict --verbose=2 "$engine_bundle"
-  fi
+  local req
+  for req in \
+    "$bundle/Contents/MacOS/Ravine" \
+    "$bundle/Contents/MacOS/ravine-helper" \
+    "$bundle/Contents/MacOS/gvproxy" \
+    "$bundle/Contents/Helpers/ravine" \
+    "$engine_bundle/Contents/MacOS/ravine-engine"; do
+    if [[ ! -f "$req" || ! -x "$req" ]]; then
+      echo "$caller: bundle is missing required executable $req" >&2
+      return 1
+    fi
+  done
+  for req in \
+    "$bundle/Contents/Frameworks/libkrun.dylib" \
+    "$bundle/Contents/Resources/Image"; do
+    if [[ ! -s "$req" ]]; then
+      echo "$caller: bundle is missing required VM runtime asset $req" >&2
+      return 1
+    fi
+  done
+
+  codesign --verify --deep --strict --verbose=2 "$engine_bundle"
   codesign --verify --deep --strict --verbose=2 "$bundle"
 
   local bin info ents forbidden
@@ -268,11 +296,17 @@ verify_hardened_bundle() {
       echo "$caller: missing secure timestamp on $bin" >&2
       return 1
     fi
-    ents="$(codesign -d --entitlements - --xml "$bin" 2>/dev/null || true)"
+    if ! ents="$(codesign -d --entitlements - --xml "$bin" 2>/dev/null)"; then
+      echo "$caller: failed to inspect entitlements on $bin" >&2
+      return 1
+    fi
     for forbidden in \
       com.apple.security.get-task-allow \
       com.apple.security.cs.allow-dyld-environment-variables \
-      com.apple.security.cs.disable-library-validation; do
+      com.apple.security.cs.disable-library-validation \
+      com.apple.security.cs.disable-executable-page-protection \
+      com.apple.security.cs.allow-unsigned-executable-memory \
+      com.apple.security.cs.debugger; do
       if printf '%s\n' "$ents" | grep -Fq "$forbidden"; then
         echo "$caller: forbidden entitlement $forbidden present on $bin" >&2
         return 1
@@ -290,29 +324,31 @@ verify_hardened_bundle() {
     fi
   done
 
-  if [[ -f "$bundle/Contents/MacOS/ravine-helper" ]]; then
-    ents="$(codesign -d --entitlements - --xml "$bundle/Contents/MacOS/ravine-helper" 2>/dev/null || true)"
-    if ! printf '%s\n' "$ents" | grep -Fq "com.apple.security.hypervisor"; then
-      echo "$caller: ravine-helper is missing com.apple.security.hypervisor entitlement" >&2
-      return 1
-    fi
+  if ! ents="$(codesign -d --entitlements - --xml "$bundle/Contents/MacOS/ravine-helper" 2>/dev/null)"; then
+    echo "$caller: failed to inspect entitlements on ravine-helper" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$ents" | grep -Fq "com.apple.security.hypervisor"; then
+    echo "$caller: ravine-helper is missing com.apple.security.hypervisor entitlement" >&2
+    return 1
   fi
 
   local engine_bin="$engine_bundle/Contents/MacOS/ravine-engine"
-  if [[ -f "$engine_bin" ]]; then
-    if [[ ! -f "$engine_bundle/Contents/embedded.provisionprofile" ]]; then
-      echo "$caller: RavineEngine.app is missing Contents/embedded.provisionprofile" >&2
-      return 1
-    fi
-    ents="$(codesign -d --entitlements - --xml "$engine_bin" 2>/dev/null || true)"
-    if ! printf '%s\n' "$ents" | grep -Fq "keychain-access-groups"; then
-      echo "$caller: ravine-engine is missing keychain-access-groups entitlement" >&2
-      return 1
-    fi
-    if ! printf '%s\n' "$ents" | grep -Fq "com.apple.application-identifier"; then
-      echo "$caller: ravine-engine is missing com.apple.application-identifier entitlement" >&2
-      return 1
-    fi
+  if [[ ! -f "$engine_bundle/Contents/embedded.provisionprofile" ]]; then
+    echo "$caller: RavineEngine.app is missing Contents/embedded.provisionprofile" >&2
+    return 1
+  fi
+  if ! ents="$(codesign -d --entitlements - --xml "$engine_bin" 2>/dev/null)"; then
+    echo "$caller: failed to inspect entitlements on ravine-engine" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$ents" | grep -Fq "keychain-access-groups"; then
+    echo "$caller: ravine-engine is missing keychain-access-groups entitlement" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$ents" | grep -Fq "com.apple.application-identifier"; then
+    echo "$caller: ravine-engine is missing com.apple.application-identifier entitlement" >&2
+    return 1
   fi
 
   local linux_res="$bundle/Contents/Resources/linux_x86_64"

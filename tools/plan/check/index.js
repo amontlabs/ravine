@@ -859,7 +859,7 @@ function entriesOf(files) {
  * deleted decided entries, and hand-edited list statements.
  * @param {Map<string, string>} files @param {Map<string, string>} baseFiles
  * @param {{ ruledByOwner?: (id: string, file: string, verdict?: string) => boolean, ownerRuledBefore?: (id: string) => boolean | null,
- *   decidedIds?: Set<string> | null, ownerTakes?: { before: Map<string, string>, after: Map<string, string> }[] }} [options]
+ *   decidedIds?: Set<string> | null, ownerTakes?: { before: Map<string, string>, after: Map<string, string>, changedFiles?: ReadonlySet<string> }[] }} [options]
  * @returns {{ errors: Problem[] }}
  */
 export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, decidedIds, ownerTakes = [] } = {}) {
@@ -902,15 +902,19 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, 
     if (present.has(id)) continue;
     errors.push({ file, field: '-', message: `"${id}" is decided, and its file is gone`, fix: `put the file back: a decided entry stays in the plan, and what it settled changes through a new decision that names ${id} in its replaces` });
   }
-  // A statement is as the owner's takes left it: the merged plan's, then each take since the base, in order.
+  // A statement is as the owner's takes left it: the merged plan's, then each verified take since the base, in order.
   const was = statementsOf(baseFiles, base);
-  for (const { before, after } of ownerTakes) {
+  for (const { before, after, changedFiles } of ownerTakes) {
     const from = statementsOf(before, entriesOf(before));
     const to = statementsOf(after, entriesOf(after));
     for (const id of new Set([...from.keys(), ...to.keys()])) {
       const a = from.get(id);
       const b = to.get(id);
       if (a && b && sameStatement(a, b)) continue;
+      if (changedFiles) {
+        const listChanged = (a && changedFiles.has(`${a.list}.json`)) || (b && changedFiles.has(`${b.list}.json`));
+        if (!listChanged) continue;
+      }
       if (b) was.set(id, b);
       else was.delete(id);
     }

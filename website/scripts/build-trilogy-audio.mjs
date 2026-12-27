@@ -55,10 +55,14 @@ export function formatDurationLabel(seconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+const VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 export function validateScriptsManifest(manifest) {
   const errors = [];
   if (!manifest?.voice?.id || !manifest?.voice?.model) {
     errors.push('Missing voice.id or voice.model in scripts manifest.');
+  } else if (typeof manifest.voice.id !== 'string' || !VOICE_ID_RE.test(manifest.voice.id)) {
+    errors.push(`Invalid voice.id "${manifest.voice.id}": must match ${VOICE_ID_RE}`);
   }
   if (!Array.isArray(manifest?.films) || manifest.films.length === 0) {
     errors.push('Manifest must declare at least one film.');
@@ -556,6 +560,9 @@ export function patchFilmModuleSource(source, filmId, timeline, subtitles) {
 }
 
 function createElevenLabsClient(apiKey, voice) {
+  if (typeof voice?.id !== 'string' || !VOICE_ID_RE.test(voice.id)) {
+    throw new Error(`Invalid ElevenLabs voice.id: ${JSON.stringify(voice?.id)}`);
+  }
   /** @type {string | null} */
   let selectedFormat = null;
   let usePrevReqIds = true;
@@ -568,7 +575,7 @@ function createElevenLabsClient(apiKey, voice) {
     /** @type {string | null} */
     let lastErr = null;
     for (const fmt of fmts) {
-      const url = `https://api.elevenlabs.io/v1/text-to-speech/${voice.id}/with-timestamps?output_format=${fmt}`;
+      const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voice.id)}/with-timestamps?output_format=${encodeURIComponent(fmt)}`;
       const attempts = usePrevReqIds && prevReqIds.length > 0 ? [true, false] : [false];
       for (const tryReqIds of attempts) {
         const payload = {

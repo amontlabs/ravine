@@ -52,6 +52,15 @@ describe('build-trilogy-audio helpers', () => {
     assert.ok(errors.some((e) => e.includes('"root"')));
   });
 
+  it('F-14: rejects path traversal or query characters in voice.id', () => {
+    const bad = {
+      voice: { id: '../other?x=1', model: 'eleven_v4' },
+      films: [{ id: 'teaser', title: 'Test', audioFile: 't.m4a', scenes: [{ id: 's1', title: 'S1', lines: ['Hello.'] }] }],
+    };
+    const errors = validateScriptsManifest(bad);
+    assert.ok(errors.some((e) => e.includes('Invalid voice.id')));
+  });
+
   it('flags mid-clause pauses without punctuation and ignores sentence breaks', () => {
     const text = 'Hello world. Next clause';
     const chars = [...text];
