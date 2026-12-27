@@ -1,0 +1,260 @@
+/// Read preparation for the four Workspace lenses (Record, Diff, Network, Traffic) and the Shared Inspector.
+/// Decodes presenter answers once when read so warm frames perform zero JSON parsing and zero heap allocations.
+namespace ravine.lens_reads
+
+/// How many lines Network, Diff recorded-changes, and Traffic read from the presenter.
+pub const LENS_LINES: u32 = 2000
+
+/// Filter kind bitmasks matching `ravine.workspace.kind_bit` and `engine/src/protocol/api.zig:queryKind`.
+pub const KIND_MODEL_AND_TOOL: u64 = 1 | 2
+pub const KIND_FILE_CHANGE: u64 = 4
+pub const KIND_HOST_REACHED: u64 = 8
+/// Includes `mark` (`count_open`) and `computer_state` lifecycle events (`RecordKind.control`, bit 4).
+pub const KIND_CONTROL: u64 = 16
+pub const KIND_TRAFFIC: u64 = 1 | 2 | 16
+pub const KIND_GAP: u64 = 32
+
+priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
+    (try ravine.presenter.read<T>(query, mut scratch)).ok()
+}
+
+priv fn aux_query(host: u32, move ask: ravine.presenter.Ask) -> ravine.presenter.Query {
+    .Aux(ravine.presenter.AuxQuery { host, ask })
+}
+
+priv fn span_ends(span: ravine.state.Span) -> (u64, u64) {
+    match span {
+        .Live => (0, 0)
+        .Receipt { from, to } => (from, to)
+    }
+}
+
+priv fn empty_rows() -> ravine.presenter.RecordRows {
+    ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: false, code: 0, held: 0, may_lack_lines: false
+        total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+}
+
+priv fn read_kind_rows(
+    host: u32,
+    computer: u64,
+    from: u64,
+    to: u64,
+    kinds: u64,
+    mut scratch: std.bytes.Bytes,
+) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
+    let filter = ravine.presenter.Filter { kinds: .Some(kinds) }
+    read_opt<ravine.presenter.RecordRows>(
+        .RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }),
+        mut scratch,
+    ) ?? empty_rows()
+}
+
+/// Complete Traffic lens read payload: exchanges, conversation groups, Extension Strip panel cards, and legacy summary chips.
+pub struct TrafficRead {
+    pub exchanges: Vec<ravine.workspace.Exchange> = []
+    pub conversations: Vec<ravine.workspace.TrafficConversation> = []
+    pub panel_refs: Vec<ravine.presenter.PanelRef> = []
+    pub panel_cards: Vec<ravine.workspace.PanelCard> = []
+    pub panels: Vec<ravine.workspace.Panel> = []
+}
+
+/// Complete Network lens read payload: sorted host tallies (most-reached first) with failed counts and per-host lines.
+pub struct NetworkRead {
+    pub totals: Vec<ravine.workspace.HostTotal> = []
+}
+
+/// Complete Diff lens read payload: disk diff, filtered disk gaps, recorded `file_change` lines, live Since #N, and gap flag.
+pub struct DiffRead {
+    pub diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    pub diff_gaps: Vec<ravine.workspace.DiffGap> = []
+    pub diff_lines: Vec<ravine.workspace.DiffFileLine> = []
+    pub since: Option<ravine.workspace.Since> = .None
+    pub has_gap: bool = false
+}
+
+/// Resolves the display badge name of `extension_id` from `extensions`, falling back to `extension_id`.
+priv fn extension_badge(extensions: Option<view ravine.presenter.ExtensionList>, extension_id: str) -> str {
+    if extensions is .Some(list) {
+        for ext in list.extensions {
+            if ext.id == extension_id {
+                if ext.name is .Some(name) && !name.is_empty() { return name.clone() }
+                break
+            }
+        }
+    }
+    extension_id.clone()
+}
+
+/// Pure helper: converts a decoded `PanelView` into a full `PanelCard` + legacy `Panel` summary items.
+pub fn prepare_panel_card(
+    view: ravine.presenter.PanelView,
+    extension: str,
+    extensions: Option<view ravine.presenter.ExtensionList>,
+) -> (ravine.workspace.PanelCard, Vec<ravine.workspace.Panel>) {
+    let badge = extension_badge(extensions, extension)
+    let card = ravine.workspace.PanelCard.of(view, extension, badge)
+    let legacy: Vec<ravine.workspace.Panel> = []
+    if !card.is_empty {
+        for widget in card.widgets {
+            if widget is .Summary { items, .. } {
+                for chip in items {
+                    legacy.push(ravine.workspace.Panel { title: chip.label.clone(), value: chip.value.clone() })
+                }
+                break
+            }
+        }
+    }
+    (card, legacy)
+}
+
+/// Reads all Traffic `PanelView`s for `refs` from the presenter, preserving all 3 widget kinds (`summary`, `table`,
+/// `list`) and all panel metadata (`id`, `title`, `skipped`, `calls_split`, `unpriced`, `truncated`).
+pub fn read_panel_cards(
+    host: u32,
+    computer: u64,
+    refs: [ravine.presenter.PanelRef],
+    extensions: Option<view ravine.presenter.ExtensionList>,
+    mut scratch: std.bytes.Bytes,
+) -> (Vec<ravine.workspace.PanelCard>, Vec<ravine.workspace.Panel>) needs { ravine.presenter.PresenterApi } {
+    let cards: Vec<ravine.workspace.PanelCard> = []
+    let legacy: Vec<ravine.workspace.Panel> = []
+    for of in refs {
+        let ask = ravine.presenter.PanelAsk { computer, extension: of.extension.clone(), panel: of.panel.clone() }
+        let .Some(kept) = read_opt<ravine.presenter.Kept<ravine.presenter.PanelView>>(aux_query(host, .Panel(ask)), mut scratch) else {
+            continue
+        }
+        if move kept.value is .Some(view) {
+            let (card, items) = prepare_panel_card(view, of.extension, extensions)
+            if kept.code != 0 {
+                cards.push(ravine.workspace.PanelCard { error: ravine.copy.PANELS_STALE, ..card })
+            } else {
+                cards.push(move card)
+            }
+            for item in move items { legacy.push(move item) }
+        } else if kept.code != 0 {
+            let badge = extension_badge(extensions, of.extension)
+            cards.push(ravine.workspace.PanelCard.error_card(ravine.workspace.PanelError {
+                id: of.panel.clone(), extension: of.extension.clone(), badge
+                title: of.panel.clone(), error: ravine.copy.PANELS_NOT_READ
+            }))
+        }
+    }
+    (cards, legacy)
+}
+
+/// Pure helper: builds `Exchange`s and grouped `TrafficConversation`s from record lines.
+pub fn prepare_traffic(
+    lines: [ravine.presenter.RecordLine],
+    computer_name: str,
+    utc_offset_s: i64,
+) -> (Vec<ravine.workspace.Exchange>, Vec<ravine.workspace.TrafficConversation>) {
+    let words = [ravine.workspace.Words.of(line, utc_offset_s) for line in lines]
+    let exs = ravine.workspace.exchanges_at(lines, words, utc_offset_s)
+    let convs = ravine.workspace.traffic_conversations(exs, computer_name)
+    (exs, convs)
+}
+
+/// Reads the full Traffic lens: exchanges, conversations, enabled Traffic panel refs, and full 3-widget panel cards.
+pub fn read_traffic(
+    s: ravine.state.State,
+    host: u32,
+    computer: u64,
+    computer_name: str,
+    utc_offset_s: i64,
+    extensions: Option<view ravine.presenter.ExtensionList>,
+    mut scratch: std.bytes.Bytes,
+) -> TrafficRead needs { ravine.presenter.PresenterApi } {
+    let (from, to) = span_ends(s.span)
+    let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch)
+    let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s)
+    let panel_refs: Vec<ravine.presenter.PanelRef> = []
+    if move read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Traffic(ravine.presenter.OfHost { host }), mut scratch) is .Some(kept) {
+        if move kept.value is .Some(list) {
+            for row in list.panels {
+                if row.screen == .Some(.Traffic) && row.refused is .None {
+                    panel_refs.push(ravine.presenter.PanelRef { extension: row.extension.clone(), panel: row.panel.clone() })
+                }
+            }
+        }
+    }
+    let (panel_cards, panels) = read_panel_cards(host, computer, panel_refs, extensions, mut scratch)
+    TrafficRead { exchanges: exs, conversations: convs, panel_refs, panel_cards, panels }
+}
+
+/// Pure helper: builds sorted Network `HostTotal`s (most-reached first) with failed counts and matching lines.
+pub fn prepare_network(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<ravine.workspace.HostTotal> {
+    ravine.workspace.host_totals_at(lines, utc_offset_s)
+}
+
+/// Reads the Network lens host tallies for `s.span`.
+pub fn read_network(
+    s: ravine.state.State,
+    host: u32,
+    computer: u64,
+    utc_offset_s: i64,
+    mut scratch: std.bytes.Bytes,
+) -> NetworkRead needs { ravine.presenter.PresenterApi } {
+    let (from, to) = span_ends(s.span)
+    let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch)
+    NetworkRead { totals: prepare_network(rows.rows, utc_offset_s) }
+}
+
+/// Pure helper: extracts fact `file_change` lines for the Diff Inspector `"Recorded changes"` section.
+pub fn prepare_diff_lines(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<ravine.workspace.DiffFileLine> {
+    ravine.workspace.diff_file_lines_of(lines, utc_offset_s)
+}
+
+/// Reads the full Diff lens: live `Since #N`, checkpoint `Diff`, filtered disk gaps, recorded `file_change` lines,
+/// and the `has_gap` caveat flag.
+pub fn read_diff(
+    s: ravine.state.State,
+    host: u32,
+    computer: u64,
+    diff_span: Option<ravine.parts.Span>,
+    utc_offset_s: i64,
+    mut scratch: std.bytes.Bytes,
+) -> DiffRead needs { ravine.presenter.PresenterApi } {
+    let other_counts: Vec<u64> = []
+    let since: Option<ravine.workspace.Since> = .None
+    if move read_opt<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut scratch) is .Some(sc) {
+        other_counts = sc.other_counts.clone()
+        if s.span == .Live { since = ravine.workspace.Since.of(sc, utc_offset_s) }
+    }
+    let (gap_from, gap_to): (u64, u64) = match s.span {
+        .Receipt { from, to } => (from, to)
+        .Live => if diff_span is .Some(sp) { (sp.from, sp.to) } else { (0, 0) }
+    }
+    let diff_gaps: Vec<ravine.workspace.DiffGap> = if s.span is .Receipt { .. } || diff_span is .Some(_) {
+        let gap_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_GAP, mut scratch)
+        ravine.workspace.diff_gaps_of(gap_rows.rows, computer, other_counts, utc_offset_s)
+    } else { [] }
+    let file_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_FILE_CHANGE, mut scratch)
+    let diff_lines = prepare_diff_lines(file_rows.rows, utc_offset_s)
+    let diff = if diff_span is .Some(sp) {
+        read_opt<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: sp.from, to: sp.to }), mut scratch)
+            ?? ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true }
+    } else {
+        ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff { rows: [] }) }
+    }
+    let has_gap = !diff_gaps.is_empty()
+        || file_rows.may_lack_lines
+        || (diff.value is .Some(d) && (!d.gaps.is_empty() || d.omitted_gaps > 0))
+    DiffRead { diff, diff_gaps, diff_lines, since, has_gap }
+}
+
+/// Reads and decodes one inspected Record line including its `MatcherOpinion` (strictly unverified, never a fact).
+pub fn read_inspected(
+    host: u32,
+    computer: u64,
+    selected: ravine.state.LineSelection,
+    utc_offset_s: i64,
+    mut scratch: std.bytes.Bytes,
+) -> Option<ravine.workspace.Inspected> needs { ravine.presenter.PresenterApi } {
+    let line = read_opt<ravine.presenter.InspectedLine>(
+        .RecordInspector(ravine.presenter.LineQuery { host, computer, seq: selected.seq, sub: selected.sub }),
+        mut scratch,
+    )?
+    .Some(ravine.workspace.Inspected.of(move line, utc_offset_s))
+}

@@ -1,0 +1,1756 @@
+/// Parity proofs for Lane P2: Record/Diff/Network/Traffic lenses, MatcherOpinion, Run Folding,
+/// Day & Cross-Fork Segment Headers, Shared Inspector, Overlay Scroller & Rubber Band,
+/// Trackpad ScrollPhase Live-Scroll Hold, RowStanding, Responsive Layout, Contrast & Zero-Alloc Warm Frames.
+namespace ravine.p2_parity_tests
+
+priv const T_DAY1: i64 = 1_766_534_400_000_000_000i64 // 2025-12-24 00:00:00 UTC
+priv const HOUR_NS: i64 = 3_600_000_000_000i64
+priv const DAY_NS: i64 = 24 * HOUR_NS
+
+priv fn make_look(appearance: ravine.theme.Appearance) -> ravine.parts.Look {
+    ravine.parts.Look.of(appearance)
+}
+
+priv fn raw_fc(path: str) -> str {
+    "{\"kind\":\"file_change\",\"is\":\"fact\",\"op\":\"write\",\"path\":\"$path\"}"
+}
+
+priv fn make_rows(
+    move rows: Vec<ravine.presenter.RecordLine>,
+    may_lack_lines: bool = false,
+    total_reports: u64 = 0,
+    move segments: Vec<ravine.presenter.ReceiptSegment> = [],
+) -> ravine.presenter.RecordRows {
+    let n = rows.len()
+    ravine.presenter.RecordRows {
+        rows, has_more: false, is_read: true, code: 0, held: n
+        may_lack_lines, total_lines: n, total_reports, disk: ravine.presenter.DiskReading {}
+        segments
+    }
+}
+
+priv fn make_line(
+    seq: u64,
+    time_ns: i64,
+    shown: ravine.presenter.Shown,
+    query: ravine.presenter.RecordKind,
+    raw: str,
+    computer: Option<u64> = .Some(1),
+) -> ravine.presenter.RecordLine {
+    ravine.presenter.RecordLine {
+        seq, sub: 0, computer
+        row: .Some(ravine.presenter.RecordRow { seq, time_ns, shown, query })
+        raw: raw.clone()
+    }
+}
+
+priv fn make_unreadable(seq: u64, raw: str, text: str) -> ravine.presenter.RecordLine {
+    ravine.presenter.RecordLine {
+        seq, sub: 0, computer: .Some(1), row: .None
+        unreadable: .Some("malformed"), text: .Some(text.clone()), raw: raw.clone()
+    }
+}
+
+priv fn make_inspected_line(line: ravine.presenter.RecordLine, opinion: str) -> ravine.presenter.InspectedLine {
+    ravine.presenter.InspectedLine {
+        seq: line.seq, sub: line.sub, row: line.row, unreadable: line.unreadable.clone()
+        text: line.text.clone(), text_more: line.text_more
+        spoken: line.spoken.clone(), spoken_more: line.spoken_more
+        raw: line.raw.clone(), opinion: opinion.clone()
+    }
+}
+
+priv struct P2Harness {
+    s: ravine.state.State
+    look: ravine.parts.Look
+    size: ui.Size
+    host: ravine.presenter.FleetHost
+    row: ravine.presenter.ComputerRow
+    actions: ravine.presenter.Actions
+    meta: ravine.presenter.FeedMeta
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn>
+    window: ravine.workspace.Window
+    inspected: Option<ravine.workspace.Inspected> = .None
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    diff_gaps: Vec<ravine.workspace.DiffGap> = []
+    since: Option<ravine.workspace.Since> = .None
+    hosts: Vec<ravine.workspace.HostTotal> = []
+    exchanges: Vec<ravine.workspace.Exchange> = []
+    panels: Vec<ravine.workspace.Panel> = []
+    diff_lines: Vec<ravine.workspace.DiffFileLine> = []
+    diff_lines_loaded: bool = true
+    diff_has_gap: bool = false
+    conversations: Vec<ravine.workspace.TrafficConversation> = []
+    panel_cards: Vec<ravine.workspace.PanelCard> = []
+    screen: ravine.workspace.Screen
+    copied: Vec<str> = []
+    actions_sent: Vec<ravine.presenter.Action> = []
+}
+
+priv fn P2Harness.base(appearance: ravine.theme.Appearance, window: ravine.workspace.Window) -> P2Harness {
+    let s = ravine.state.State.new()
+    let c1 = ravine.presenter.FleetComputer { id: 1, name: "atlas", state: .Running, network_mode: .Limited }
+    let c2 = ravine.presenter.FleetComputer { id: 2, name: "borealis", state: .Running, network_mode: .Limited }
+    let host = ravine.presenter.FleetHost {
+        index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some("000000000000000000000000000000p2"), computers: [c1, c2]
+    }
+    let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(ravine.presenter.Fleet { hosts: [host.clone()] })))
+    let _ = ravine.state.reduce(mut s, .Resized(ui.WindowInfo { w: 1440.0, h: 860.0, scale: 2.0, focused: true }))
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 1 }))
+    let cps = ravine.presenter.Checkpoints {
+        rows: [
+            ravine.presenter.CheckpointRow { id: 1, created_at_ns: T_DAY1, trigger: .Asked, label: .Some("init"), parent: .None }
+            ravine.presenter.CheckpointRow { id: 2, created_at_ns: T_DAY1 + HOUR_NS, trigger: .Asked, label: .Some("api"), parent: .Some(1) }
+            ravine.presenter.CheckpointRow { id: 3, created_at_ns: T_DAY1 + 2 * HOUR_NS, trigger: .Asked, label: .Some("ship"), parent: .Some(2) }
+        ]
+    }
+    let row = ravine.presenter.ComputerRow {
+        id: 1, name: "atlas", state: .Running, network_mode: .Limited, last_checkpoint: .Some(3), hosts: [], read_hosts: []
+    }
+    let bench = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T_DAY1, to_ns: T_DAY1 + 3 * HOUR_NS, checkpoints: cps.rows }
+    ], .None)
+    let screen = ravine.workspace.Screen.new()
+    screen.settle(s)
+    P2Harness {
+        s, look: make_look(appearance), size: ui.Size { w: 1440.0, h: 860.0 }, host, row
+        actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        meta: ravine.presenter.FeedMeta { lines: window.count.to_u32() }
+        chamber: ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
+        bench, columns: Vec.filled(16u64, ravine.presenter.GrainColumn {})
+        window: window.clone()
+        diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
+        screen
+    }
+}
+
+priv fn P2Harness.data(h: P2Harness) -> ravine.workspace.WorkspaceData {
+    ravine.workspace.WorkspaceData {
+        frame: ui.Rect.new(0.0, 0.0, h.size.w, h.size.h), width: h.size.w, utc_offset_s: 0
+        host: h.host, computer: h.host.computers[0], row: h.row
+        actions: h.actions, meta: h.meta, chamber: h.chamber, bench: h.bench, columns: h.columns
+        window: h.window
+        inspected: if h.inspected is .Some(insp) { .Some(insp) } else { .None }
+        diff: h.diff, diff_gaps: h.diff_gaps
+        since: if h.since is .Some(sc) { .Some(sc) } else { .None }
+        hosts: h.hosts, exchanges: h.exchanges, panels: h.panels
+        ssh: "ssh atlas", screen: h.screen
+        diff_lines: if h.diff_lines_loaded { .Some(h.diff_lines) } else { .None }
+        diff_has_gap: h.diff_has_gap
+        conversations: .Some(h.conversations)
+        panel_cards: .Some(h.panel_cards)
+    }
+}
+
+priv fn P2Harness.apply_event(mut h: P2Harness, move ev: ravine.workspace.Event) -> Vec<ravine.state.Msg> {
+    let last = ravine.workspace.last_receipt(h.row, h.bench)
+    let cur_comp: u64 = if h.s.place is .Workspace { computer, .. } { computer } else { 1 }
+    let reads = ravine.workspace.Reads {
+        window: h.window
+        inspected: if h.inspected is .Some(insp) { .Some(insp) } else { .None }
+        ssh: "ssh atlas", host: 0, computer: cur_comp, last
+        diff: if h.diff.value is .Some(d) { .Some(d) } else { .None }
+        hosts: h.hosts, exchanges: h.exchanges
+        bench: .Some(h.bench)
+        diff_lines: if h.diff_lines_loaded { .Some(h.diff_lines) } else { .None }
+        conversations: .Some(h.conversations)
+        panel_cards: .Some(h.panel_cards)
+        reduce_motion: h.look.reduce_motion
+    }
+    let msgs = h.screen.apply(h.s, reads, move ev)
+    let out: Vec<ravine.state.Msg> = []
+    for i in 0..msgs.len() {
+        let m = msgs[i].clone()
+        out.push(m.clone())
+        let effects = ravine.state.reduce(mut h.s, move m)
+        for j in 0..effects.len() {
+            match effects[j] {
+                .Copy(text) => h.copied.push(text.clone())
+                .Act(act) => h.actions_sent.push(act.clone())
+                _ => {}
+            }
+        }
+    }
+    h.screen.settle(h.s)
+    out
+}
+
+priv fn draw_p2(h: P2Harness, mut v: ui.View<ravine.workspace.Event>) {
+    ravine.workspace.draw_workspace(mut v, h.s, h.data(), h.look) { move e => e }
+}
+
+priv fn on_p2(mut h: P2Harness, move msg: ravine.workspace.Event, move cmds: ui.Cmds<ravine.workspace.Event>) -> ui.Cmds<ravine.workspace.Event> {
+    let _ = h.apply_event(move msg)
+    move cmds
+}
+
+priv fn spoken(w: ui.Scene<ravine.workspace.Event>, ix: u64) -> str {
+    let d = w.slab.v.decl
+    let at = d.text_at[ix].to_u64()
+    std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix].to_u64()])
+}
+
+priv fn scene_has_text(w: ui.Scene<ravine.workspace.Event>, needle: str) -> bool {
+    let n = w.slab.v.decl.kind.len()
+    for i in 0..n {
+        if spoken(w, i).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn scene_has_heading(w: ui.Scene<ravine.workspace.Event>, needle: str, want_level: u32) -> bool {
+    let d = w.slab.v.decl
+    for mk in d.marks {
+        if mk.a11y_role == .Some(.Heading) && mk.heading_level.to_u32() == want_level && spoken(w, mk.node.to_u64()).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scene_lint_findings(w: ui.Scene<ravine.workspace.Event>, look: ravine.parts.Look) -> str {
+    let found = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    ui.lint_contrast(w, ui.ContrastConfig { theme: if look.appearance.is_dark() { .Dark } else { .Light } }, mut found)
+    let out = ""
+    for f in found {
+        out.push("${f.rule.slug()}: ${spoken(w, f.node.to_u64())} ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} ${f.measured}\n")
+    }
+    out
+}
+
+priv fn step_scene(h: P2Harness) -> (ui.Scene<ravine.workspace.Event>, ui.FakeShell) {
+    let w = ui.Scene.new<ravine.workspace.Event>(h.size.w, h.size.h)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
+    (w, shell)
+}
+
+priv fn redraw(mut w: ui.Scene<ravine.workspace.Event>, h: P2Harness, mut shell: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
+}
+
+priv fn play_p2(mut w: ui.Scene<ravine.workspace.Event>, mut h: P2Harness, mut shell: ui.FakeShell, move steps: Vec<ui.Input>) {
+    let _ = ui.Tape { steps: move steps }.run_with(mut w, mut h, mut shell, ui.OutlineText {}, draw_p2, on_p2)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_warm_frames(mut w: ui.Scene<ravine.workspace.Event>, h: P2Harness, mut shell: ui.FakeShell) {
+    for _ in 0..6u64 {
+        w.invalidate()
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
+    }
+}
+
+// 1. MatcherOpinion: all 7 Verdict JSON shapes + epistemic separation
+
+test "P2 MatcherOpinion decodes all 7 verdict shapes, target, and never styles opinion as fact" {
+    // 1. fact_matched(run)
+    let op1 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":2,"process":91,"fact_index":3,"fact_source":"fs","fact_count":1,"fact_line":14,"opinion":{"matched":7}}"#
+    )
+    let .Some(m1) = op1 else { assert false; return }
+    assert m1.classifier == "tool-match" && m1.version == 2 && m1.process == 91
+    assert m1.target == .Line { source: "fs", count: 1, number: 14 }
+    assert m1.verdict == .FactMatched { run: 7 }
+
+    // 2. fact_unattributed(reason)
+    let op2 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":2,"process":91,"fact_index":4,"fact_source":"fs","fact_count":1,"fact_line":0,"opinion":{"unattributed":"no_active_run"}}"#
+    )
+    let .Some(m2) = op2 else { assert false; return }
+    assert m2.target == .None
+    assert m2.verdict == .FactUnattributed { reason: "no_active_run" }
+
+    // 3. fact_unverified_touched
+    let op3 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":2,"process":91,"fact_index":5,"opinion":"unverified_touched"}"#
+    )
+    assert op3 is .Some(m3) && m3.verdict == .FactUnverifiedTouched
+
+    // 4. report_matched
+    let op4 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":3,"process":44,"report_index":1,"report_source":"agent","report_count":2,"report_n":8,"opinion":"matched"}"#
+    )
+    let .Some(m4) = op4 else { assert false; return }
+    assert m4.target == .Line { source: "agent", count: 2, number: 8 }
+    assert m4.verdict == .ReportMatched
+
+    // 5. report_mismatch
+    let op5 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":3,"process":44,"report_index":2,"opinion":"mismatch"}"#
+    )
+    assert op5 is .Some(m5) && m5.verdict == .ReportMismatch
+
+    // 6. report_unverified(reason)
+    let op6 = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"tool-match","version":3,"process":44,"report_index":3,"opinion":{"unverified":"gap_in_span"}}"#
+    )
+    assert op6 is .Some(m6) && m6.verdict == .ReportUnverified { reason: "gap_in_span" }
+
+    // 7. other (unknown string & unknown object)
+    let op7a = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"ext","version":1,"process":10,"fact_index":0,"opinion":"future_verdict"}"#
+    )
+    assert op7a is .Some(m7a) && m7a.verdict == .Other("future_verdict")
+    let op7b = ravine.workspace.MatcherOpinion.decode(
+        r#"{"classifier":"ext","version":1,"process":10,"report_index":0,"opinion":"custom_report"}"#
+    )
+    assert op7b is .Some(m7b) && m7b.verdict == .Other("custom_report")
+
+    // Malformed / missing required keys -> None
+    assert ravine.workspace.MatcherOpinion.decode("") is .None
+    assert ravine.workspace.MatcherOpinion.decode("{not json") is .None
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"classifier":"x","version":1,"process":1,"opinion":"matched"}"#) is .None
+
+    // Unreadable line NEVER exposes opinion or fields
+    let bad_line = make_unreadable(99, r#"{"secret":"DO_NOT_LEAK"}"#, "corrupt")
+    let bad_insp = ravine.workspace.Inspected.of(
+        make_inspected_line(bad_line, r#"{"classifier":"m","version":1,"process":1,"fact_index":1,"opinion":{"matched":3}}"#),
+        0,
+    )
+    assert bad_insp.opinion() is .None && bad_insp.opinion_fields.is_empty() && bad_insp.fields.is_empty()
+
+    // Mismatched opinion kind (report verdict on fact line) yields empty opinion_fields
+    let fact_line = make_line(10, T_DAY1, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/a.zig"}"#)
+    assert ravine.workspace.opinion_fields(fact_line, op5).is_empty()
+
+    // Render Report + Mismatch in real ui.Scene across all 4 appearances:
+    // verify "Opinion · unverified" heading, "MISMATCH" badge, and NO text inside opinion card uses Fact style (mono_face + palette.ink)
+    let rep_line = make_line(12, T_DAY1 + 10_000_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"edited src/a.zig"}"#)
+    let rep_insp = ravine.workspace.Inspected.of(
+        make_inspected_line(rep_line, r#"{"classifier":"tool-match","version":3,"process":44,"report_index":2,"opinion":"mismatch"}"#),
+        0,
+    )
+    assert rep_insp.opinion() is .Some(dec) && dec.verdict == .ReportMismatch
+    assert rep_insp.opinion_fields.len() == 2 && rep_insp.opinion_fields[0].is_mismatch && rep_insp.opinion_fields[0].is_alert
+
+    let rows = make_rows([rep_line], false, 1)
+    let win = ravine.workspace.Window.of(0, 1, rows, 0)
+    for app in [ravine.theme.Appearance.Dark, .DarkHighContrast, .Light, .LightHighContrast] {
+        let h = P2Harness.base(app, win)
+        let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+        let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(12))))
+        h.inspected = .Some(rep_insp.clone())
+        let (w, _) = step_scene(h)
+        assert scene_has_heading(w, ravine.copy.INSPECTOR_OPINION_UNVERIFIED, 3u32)
+        assert scene_has_text(w, "MISMATCH")
+        assert scene_has_text(w, "MISMATCH · disagrees with facts")
+        assert scene_has_text(w, "tool-match v3")
+
+        // Verify no opinion field value uses upright Fact styling (mono_face + palette.ink)
+        let opinion_id = ui.key("workspace").child("lens").child("inspector").child("facts").child("opinion")
+        let .Some(op_rect) = w.rect_of(opinion_id) else { assert false; return }
+        let d = w.slab.v.decl
+        let s_table = d.styles
+        for i in 0..d.kind.len() {
+            let txt = spoken(w, i)
+            if txt.contains("disagrees with facts") || txt.contains("tool-match v3") {
+                let st = s_table[d.style[i].to_u64()]
+                let is_fact_style = st.font.face == h.look.mono_face && st.color == .Some(h.look.palette.ink)
+                assert !is_fact_style
+                let .Some(nr) = w.rect_of(d.id[i]) else { assert false; return }
+                assert nr.y >= op_rect.y - 1.0 && nr.y <= op_rect.bottom() + 1.0
+            }
+        }
+        let lint_err = scene_lint_findings(w, h.look)
+        assert lint_err == ""
+    }
+}
+
+// 2. Run Folding: ×N folded, ┌/│/└ connectors, row-local Space toggle, FoldedRun Inspector & member jump
+
+test "P2 Run Folding collapses runs >= 3, toggles via row-local Space only, renders brackets & FoldedRun inspector" {
+    let raw_h = r#"{"kind":"host_reached","is":"fact","host":"api.github.com","outcome":"reached"}"#
+    let raw_r = r#"{"kind":"report","is":"report","say":"thinking"}"#
+    // RecordRows newest-first:
+    // seq 20..18: 3 consecutive reports -> folded run (anchor 18)
+    // seq 17..16: 2 consecutive host_reached -> NOT folded (< 3)
+    // seq 15: gap -> never folded
+    // seq 14..11: 4 consecutive file_change in src/app/ -> folded run (anchor 11)
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(20, T_DAY1 + 20_000_000_000, .Report, .Report, raw_r)
+        make_line(19, T_DAY1 + 19_000_000_000, .Report, .Report, raw_r)
+        make_line(18, T_DAY1 + 18_000_000_000, .Report, .Report, raw_r)
+        make_line(17, T_DAY1 + 17_000_000_000, .Fact, .HostReached, raw_h)
+        make_line(16, T_DAY1 + 16_000_000_000, .Fact, .HostReached, raw_h)
+        make_line(15, T_DAY1 + 15_000_000_000, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"missed"}"#)
+        make_line(14, T_DAY1 + 14_000_000_000, .Fact, .FileChange, raw_fc("src/app/d.zig"))
+        make_line(13, T_DAY1 + 13_000_000_000, .Fact, .FileChange, raw_fc("src/app/c.zig"))
+        make_line(12, T_DAY1 + 12_000_000_000, .Fact, .FileChange, raw_fc("src/app/b.zig"))
+        make_line(11, T_DAY1 + 11_000_000_000, .Fact, .FileChange, raw_fc("src/app/a.zig"))
+    ]
+    let rr = make_rows(move lines, false, 3)
+    let win = ravine.workspace.Window.of(0, 10, rr, 0)
+
+    // Expect 5 entries: Folded(reports x3), Line(17), Line(16), Line(15 gap), Folded(files x4)
+    assert win.entries.len() == 5
+    assert win.entries[0] is .Folded(rep_run) && rep_run.count == 3 && rep_run.is_report && rep_run.anchor_seq == 18
+    assert win.entries[1] is .Line { row_idx: 3, bracket: .None, .. }
+    assert win.entries[2] is .Line { row_idx: 4, bracket: .None, .. }
+    assert win.entries[3] is .Line { row_idx: 5, bracket: .None, .. }
+    let .Folded(file_run) = win.entries[4] else { assert false; return }
+    assert file_run.count == 4 && !file_run.is_report && file_run.anchor_seq == 11
+    assert file_run.count_badge == "×4 folded" && file_run.members.len() == 4
+
+    let h = P2Harness.base(.Dark, win)
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    // Select folded file run (anchor 11, newest 14)
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(14))))
+    let (w, shell) = step_scene(h)
+    assert scene_has_text(w, "×4 folded")
+    assert scene_has_text(w, "Unfold")
+    assert scene_has_text(w, "11 – 14")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Focus the folded row's pick button and press Space -> toggles fold open!
+    let anchor11 = ravine.workspace.FoldAnchor { computer: .Some(1), seq: 11 }
+    let stage = ui.Id.root()
+    let .Some(row_pick) = ravine.workspace.selected_row_id(stage, h.s, h.data()) else { assert false; return }
+    w.input_with(mut h, .Focus { id: row_pick }, draw_p2, on_p2)
+    w.input_with(mut h, .Key { key: .Space, mods: ui.Mods {} }, draw_p2, on_p2)
+    assert h.screen.unfolded.len() == 1 && h.screen.unfolded[0] == anchor11
+
+    // Expanded view shows ┌ / │ / └ brackets and ×4 ⌄ badge
+    redraw(mut w, h, mut shell)
+    assert scene_has_text(w, "┌")
+    assert scene_has_text(w, "│")
+    assert scene_has_text(w, "└")
+    assert scene_has_text(w, "×4 ⌄")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Pressing Space again on the expanded member collapses it back!
+    let .Some(exp_pick) = ravine.workspace.selected_row_id(stage, h.s, h.data()) else { assert false; return }
+    w.input_with(mut h, .Focus { id: exp_pick }, draw_p2, on_p2)
+    w.input_with(mut h, .Key { key: .Space, mods: ui.Mods {} }, draw_p2, on_p2)
+    assert h.screen.unfolded.is_empty()
+
+    // Focusing a NON-foldable standalone row (seq 17) and pressing Space does NOT unfold anything!
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(17))))
+    redraw(mut w, h, mut shell)
+    let .Some(plain_pick) = ravine.workspace.selected_row_id(stage, h.s, h.data()) else { assert false; return }
+    w.input_with(mut h, .Focus { id: plain_pick }, draw_p2, on_p2)
+    w.input_with(mut h, .Key { key: .Space, mods: ui.Mods {} }, draw_p2, on_p2)
+    assert h.screen.unfolded.is_empty()
+
+    // Focusing Inspector close button and pressing Space activates close button (NOT folding!)
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(14))))
+    redraw(mut w, h, mut shell)
+    let close_id = ui.key("workspace").child("lens").child("inspector").child("head").child("close").child("action")
+    assert h.s.shows_inspector()
+    w.input_with(mut h, .Focus { id: close_id }, draw_p2, on_p2)
+    w.input_with(mut h, .Key { key: .Space, mods: ui.Mods {} }, draw_p2, on_p2)
+    assert !h.s.shows_inspector() && h.screen.unfolded.is_empty()
+
+    // Clicking a member link inside FoldedRun Inspector unfolds the run and selects that exact member
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    let _ = h.apply_event(.JumpToFoldMember { anchor: anchor11, seq: 12, sub: 0 })
+    assert h.screen.unfolded.any { a => a == anchor11 }
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(12))
+}
+
+// 3. Day & Cross-Fork Segment Headers
+
+test "P2 Day and Cross-Fork Segment headers format local UTC-offset days and parent-fork boundaries" {
+    // Same year vs different year
+    assert ravine.workspace.format_day(T_DAY1, T_DAY1 + DAY_NS, 0) == "24 Dec"
+    assert ravine.workspace.format_day(T_DAY1, T_DAY1 + 20 * DAY_NS, 0) == "24 Dec 2025"
+    // UTC+02:00 shifts 2025-12-24 23:00 UTC into 25 Dec local time
+    assert ravine.workspace.format_day(T_DAY1 + 23 * HOUR_NS, T_DAY1 + 23 * HOUR_NS, 7200) == "25 Dec"
+
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(12, T_DAY1 + DAY_NS + HOUR_NS, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"child.zig"}"#, .Some(2))
+        make_line(11, T_DAY1 + 2 * HOUR_NS, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"child0.zig"}"#, .Some(2))
+        make_line(4, T_DAY1 + HOUR_NS, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"base.zig"}"#, .Some(1))
+    ]
+    let segs: Vec<ravine.presenter.ReceiptSegment> = [
+        ravine.presenter.ReceiptSegment { computer: 2, name: "api-try", after: 10, through: 12, is_cut: false }
+        ravine.presenter.ReceiptSegment { computer: 1, name: "base", after: 0, through: 4, is_cut: false, forked_at: .Some(1) }
+    ]
+    let rr = make_rows(move lines, false, 0, move segs)
+    let win = ravine.workspace.Window.of(0, 3, rr, 0)
+
+    // Expect Segment(api-try), Line(12), Day(24 Dec), Line(11), Segment(base), Line(4)
+    assert win.entries.len() == 6
+    assert win.entries[0] is .Segment { title: t0, .. } && t0.contains("Computer · api-try")
+    assert win.entries[2] is .Day { label: d0, .. } && d0 == "24 Dec"
+    assert win.entries[4] is .Segment { title: t1, .. } && t1.contains("Computer · base")
+
+    let h = P2Harness.base(.Dark, win)
+    let (w, _) = step_scene(h)
+    assert scene_has_heading(w, "Computer · api-try", 3u32)
+    assert scene_has_heading(w, "Computer · base", 3u32)
+    assert scene_has_heading(w, "24 Dec", 3u32)
+    assert scene_lint_findings(w, h.look) == ""
+}
+
+// 4. Live-Scroll Pause during Trackpad/Wheel Momentum + Rubber Band + Overlay Scroller
+
+test "P2 ScrollPhase pauses live updates during trackpad/momentum scroll and flushes on Ended, Cancelled, and 250ms timeout" {
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(30 - i, T_DAY1 + (30 - i).to_i64() * 1_000_000_000, .Fact, .FileChange, "{\"kind\":\"file_change\",\"is\":\"fact\",\"op\":\"write\",\"path\":\"f$i.zig\"}")
+        for i in 0..30u64
+    ]
+    let rr = make_rows(move lines)
+    let win = ravine.workspace.Window.of(0, 30, rr.clone(), 0)
+    let h = P2Harness.base(.Dark, win)
+
+    // 1. Gesture Began pauses live scroll & rubber-bands overscroll at top edge
+    let _ = h.apply_event(.Wheel {
+        dy: -36.0, count: 30, height: 300.0
+        phase: .Began, momentum_phase: .None, precise: true, time_ns: 1_000_000_000u64
+    })
+    assert h.screen.live_scroll_paused
+    assert h.screen.list_overscroll[0] < 0.0
+
+    // 2. Incoming Arrived + offer_window are held aside while paused
+    let held_msgs = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 5 })
+    assert held_msgs.is_empty()
+    assert h.screen.pending_arrived == 5 && h.screen.arrived == 0
+
+    let newer_win = ravine.workspace.Window.of(0, 35, rr, 0)
+    assert h.screen.offer_window(move newer_win) is .None
+    assert h.screen.take_pending_window() is .None
+
+    // 3. Ended flushes pending_arrived atomically, clears overscroll, and releases pending_window
+    let ended_msgs = h.apply_event(.Wheel {
+        dy: 0.0, count: 30, height: 300.0
+        phase: .Ended, momentum_phase: .None, precise: true, time_ns: 1_050_000_000u64
+    })
+    assert !h.screen.live_scroll_paused
+    assert h.screen.list_overscroll[0] == 0.0
+    assert h.screen.pending_arrived == 0
+    assert ended_msgs.any { m => m is .Arrived { lines: 5, .. } }
+    assert h.screen.take_pending_window() is .Some(swapped) && swapped.count == 35
+
+    // 4. Momentum Changed -> Cancelled flush
+    let _ = h.apply_event(.Wheel {
+        dy: 40.0, count: 30, height: 300.0
+        phase: .None, momentum_phase: .Changed, precise: true, time_ns: 2_000_000_000u64
+    })
+    assert h.screen.live_scroll_paused
+    let _ = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 3 })
+    assert h.screen.pending_arrived == 3
+    let cancel_msgs = h.apply_event(.Wheel {
+        dy: 0.0, count: 30, height: 300.0
+        phase: .None, momentum_phase: .Cancelled, precise: true, time_ns: 2_040_000_000u64
+    })
+    assert !h.screen.live_scroll_paused && cancel_msgs.any { m => m is .Arrived { lines: 3, .. } }
+
+    // 5. 250ms idle Tick timeout flushes hold automatically
+    let _ = h.apply_event(.Wheel {
+        dy: 20.0, count: 30, height: 300.0
+        phase: .Changed, momentum_phase: .None, precise: true, time_ns: 3_000_000_000u64
+    })
+    assert h.screen.live_scroll_paused
+    assert h.screen.next_wake_ns(3_000_000_000u64, false) == .Some(3_250_000_000u64)
+    let _ = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 4 })
+    let early = h.apply_event(.Tick(3_100_000_000u64))
+    assert early.is_empty() && h.screen.live_scroll_paused && h.screen.pending_arrived == 4
+    let timed_out = h.apply_event(.Tick(3_250_000_000u64))
+    assert !h.screen.live_scroll_paused && timed_out.any { m => m is .Arrived { lines: 4, .. } }
+
+    // 6. Reduce Motion suppresses rubber-band displacement
+    h.look = ravine.parts.Look { reduce_motion: true, ..h.look }
+    let _ = h.apply_event(.Wheel {
+        dy: -50.0, count: 30, height: 300.0
+        phase: .Began, momentum_phase: .None, precise: true, time_ns: 4_000_000_000u64
+    })
+    assert h.screen.list_overscroll[0] == 0.0
+    let _ = h.apply_event(.Wheel {
+        dy: 0.0, count: 30, height: 300.0
+        phase: .Ended, momentum_phase: .None, precise: true, time_ns: 4_010_000_000u64
+    })
+
+    // 7. Overlay ListScroll thumb drag updates list scroll position
+    let _ = h.apply_event(.ListScroll(.DragStart { grab_y: 0.0, content_height: 840.0, time_ns: 5_000_000_000u64 }))
+    let _ = h.apply_event(.ListScroll(.ScrollTo { offset: 168.0, time_ns: 5_010_000_000u64 }))
+    assert h.s.rows[0].top > 0
+    let _ = h.apply_event(.ListScroll(.DragEnd { time_ns: 5_020_000_000u64 }))
+}
+
+// 5. Traffic Lens: 3 PanelWidgets + TrafficConversation + Request/Reply/Tool Calls + reads_lenses
+
+test "P2 Traffic lens renders Summary/Table/List cards, Conversations, Request/Reply/Tool calls inspector, and reads_lenses" {
+    let pv = ravine.presenter.PanelView {
+        id: "spend", title: "Token spend", skipped: 2, counted: 14, calls_split: 1
+        widgets: [
+            ravine.presenter.PanelWidget {
+                kind: "summary", id: .Some("s1")
+                items: [
+                    ravine.presenter.PanelItem { id: .Some("cost"), label: "Cost", value: std.json.Value.Str("$0.42"), unpriced: .Some(2) }
+                    ravine.presenter.PanelItem { id: .Some("toks"), label: "Tokens", value: std.json.Value.Number(std.json.Number { text: "12400" }) }
+                ]
+            }
+            ravine.presenter.PanelWidget {
+                kind: "table", id: .Some("t1"), groups: 6, truncated: true
+                columns: [
+                    ravine.presenter.PanelColumn { id: .Some("m"), label: "Model" }
+                    ravine.presenter.PanelColumn { id: .Some("c"), label: "Calls" }
+                ]
+                rows: [
+                    [std.json.Value.Str("claude-3-7"), std.json.Value.Number(std.json.Number { text: "9" })]
+                    [std.json.Value.Str("gpt-4.1"), std.json.Value.Number(std.json.Number { text: "5" })]
+                ]
+            }
+            ravine.presenter.PanelWidget {
+                kind: "list", id: .Some("l1"), seen: 18, truncated: true
+                columns: [
+                    ravine.presenter.PanelColumn { id: .Some("t"), label: "Tool" }
+                    ravine.presenter.PanelColumn { id: .Some("n"), label: "Runs" }
+                ]
+                rows: [
+                    [std.json.Value.Str("bash"), std.json.Value.Number(std.json.Number { text: "7" })]
+                ]
+            }
+        ]
+    }
+    let card = ravine.workspace.PanelCard.of(pv, "cost-ext", "cost")
+    assert card.id == "spend" && card.title == "Token spend"
+    assert card.skipped == 2 && card.calls_split == 1 && card.unpriced == 2
+    assert card.notes.contains("2 skipped") && card.notes.contains("1 split") && card.notes.contains("2 not priced")
+    assert card.widgets.len() == 3
+    assert card.widgets[0] is .Summary { items: sc, .. } && sc.len() == 2 && sc[0].unpriced_note.contains("2")
+    assert card.widgets[1] is .Table { columns: tc, truncated: true, more_badge: tmb, .. } && !tc[0].right_align && tc[1].right_align && tmb == "+4 more"
+    assert card.widgets[2] is .List { seen: 18, truncated: true, more_badge: lmb, .. } && lmb == "+17 more"
+
+    let err_card = ravine.workspace.PanelCard.error_card(ravine.workspace.PanelError {
+        id: "broken", extension: "ext-x", badge: "ext", title: "Broken", error: ravine.copy.PANELS_NOT_READ
+    })
+    assert err_card.error == ravine.copy.PANELS_NOT_READ
+
+    // Build rich model_call (request + reply) and tool_call lines across two conversations
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(50, T_DAY1 + 50_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-2","conversation":"Deploy","provider":"openai","model":"gpt-4.1","side":"request","bytes_out":512}"#)
+        make_line(51, T_DAY1 + 51_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-2","conversation":"Deploy","model":"gpt-4.1","model_answered":"gpt-4.1-mini","side":"reply","status":200,"tokens_in":400,"tokens_out":120,"duration_ms":640}"#)
+        make_line(40, T_DAY1 + 40_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-1","conversation":"Refactor","provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":2400}"#)
+        make_line(41, T_DAY1 + 41_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","call":"req-1","tool":"bash","side":"reply","exit_code":0,"target":"zig test","duration_ms":320}"#)
+        make_line(42, T_DAY1 + 42_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-1","conversation":"Refactor","model":"claude-3-7","model_answered":"claude-3-7-sonnet","side":"reply","status":200,"tokens_in":1800,"tokens_out":620,"duration_ms":1400}"#)
+    ]
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    assert exs.len() == 2 && convs.len() == 2
+    let req1 = exs.find { e => e.call == "req-1" }
+    let .Some(ex1) = req1 else { assert false; return }
+    assert ex1.provider == "anthropic" && ex1.model_asked == "claude-3-7" && ex1.model_answered == "claude-3-7-sonnet"
+    assert ex1.bytes_out == .Some(2400) && ex1.req_seq == .Some(40) && ex1.rep_seq == .Some(42)
+    assert ex1.tokens_in == .Some(1800) && ex1.tokens_out == .Some(620) && ex1.duration_ms == .Some(1400)
+    assert ex1.tool_calls.len() == 1 && ex1.tool_calls[0].seq == 41 && ex1.tool_calls[0].name == "bash"
+
+    // Render Traffic lens with ExtensionStrip + Conversations + Traffic Inspector open
+    let rr = make_rows(move lines)
+    let win = ravine.workspace.Window.of(0, 5, rr, 0)
+    let h = P2Harness.base(.Dark, win)
+    h.exchanges = exs
+    h.conversations = convs
+    h.panel_cards = [card]
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(ex1.seq))))
+    h.screen.settle(h.s)
+    let (w, shell) = step_scene(h)
+    assert scene_has_heading(w, "Token spend", 3u32)
+    assert scene_has_heading(w, "Refactor", 3u32)
+    assert scene_has_heading(w, "REQUEST SIDE", 3u32)
+    assert scene_has_heading(w, "REPLY SIDE", 3u32)
+    assert scene_has_heading(w, "TOOL CALLS", 3u32)
+    assert scene_has_text(w, "anthropic")
+    assert scene_has_text(w, "claude-3-7-sonnet")
+    assert scene_has_text(w, "1,800")
+    assert scene_has_text(w, "bash")
+    assert scene_has_text(w, "18 seen")
+    assert scene_has_text(w, "+4 more")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Toggle Raw JSON pane in Traffic Inspector -> raw_pane appears with TextPaneWrap.Json
+    assert ravine.workspace.raw_pane(h.s, h.data()) is .None
+    let _ = h.apply_event(.ToggleRawPane)
+    assert ravine.workspace.raw_pane(h.s, h.data()) is .Some(_)
+    let (raw_txt, raw_wrap) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert raw_txt.contains("claude-3-7") && raw_wrap == .Json
+    redraw(mut w, h, mut shell)
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Clicking tool call seq jumps straight to Record lens at seq 41
+    let _ = h.apply_event(.JumpToRecord { seq: 41, sub: 0 })
+    assert h.s.lens == .Record && h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(41))
+
+    // Presenter-backed ravine.lens_reads calls against PresenterApi.Fake
+    provide { ravine.presenter.PresenterApi.Fake } {
+        ravine.presenter.PresenterApi.open("{\"hosts\":[{\"data_dir\":\"/tmp/ravine\"}]}")?
+        ravine.presenter.PresenterApi.FakeControl.call()
+        let fs = ravine.state.State.new()
+        let scratch = std.bytes.Bytes.new()
+        let fleet = ravine.presenter.read<ravine.presenter.Fleet>(ravine.presenter.Query.Fleet, mut scratch)?
+        let _ = ravine.state.reduce(mut fs, .Fleet(ravine.state.seen(fleet)))
+        let _ = ravine.state.reduce(mut fs, .Open(.Workspace { host: 0, computer: 7 }))
+        let tr = ravine.lens_reads.read_traffic(fs, 0, 7, "api-refactor", 0, .None, mut scratch)
+        let nr = ravine.lens_reads.read_network(fs, 0, 7, 0, mut scratch)
+        let dr = ravine.lens_reads.read_diff(fs, 0, 7, .Some(ravine.parts.Span { from: 2, to: 3 }), 0, mut scratch)
+        let insp = ravine.lens_reads.read_inspected(0, 7, ravine.state.LineSelection.at(8), 0, mut scratch)
+        assert tr.exchanges.len() == 1 && tr.exchanges[0].model == "claude-opus-5-6" && tr.exchanges[0].tools == 1
+        assert tr.conversations.len() == 1 && tr.conversations[0].conversation == "c1"
+        assert nr.totals.is_empty()
+        assert dr.diff.is_shown && dr.diff.value is .Some(d) && d.rows.len() == 2 && dr.has_gap
+        assert insp is .Some(i) && i.line.seq == 8
+    }
+}
+
+// 6. Diff Lens: Recorded changes jump + gap caveat + Raw JSON (>16 KiB cap -> Mono)
+
+test "P2 Diff lens shows Recorded changes jump to Record, gap caveat, and raw JSON cap" {
+    let fc1 = make_line(22, T_DAY1 + 22_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/api/routes.zig","size":1788}"#)
+    let fc2 = make_line(21, T_DAY1 + 21_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/api/auth.zig","size":1820}"#)
+    let rr = make_rows([fc1.clone(), fc2.clone()], true)
+    let win = ravine.workspace.Window.of(0, 2, rr, 0)
+    let diff = ravine.presenter.Diff {
+        rows: [
+            ravine.presenter.DiffRow { path: "src/api/routes.zig", kind: .Changed, size_before: .Some(2100), size_after: .Some(1788) }
+            ravine.presenter.DiffRow { path: "src/api/auth.zig", kind: .Added, size_before: .None, size_after: .Some(1820) }
+        ]
+        gaps: [ravine.presenter.Fact { kind: "gap", text: "The disk was not read here" }]
+        omitted_gaps: 0
+    }
+    let h = P2Harness.base(.Dark, win)
+    h.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, code: 0, value: .Some(diff) }
+    h.diff_lines = ravine.lens_reads.prepare_diff_lines([fc1, fc2], 0)
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Diff))
+    let _ = h.apply_event(.PickDiff(0))
+
+    let (w, _) = step_scene(h)
+    assert scene_has_heading(w, ravine.copy.INSPECTOR_RECORDED_CHANGES, 3u32)
+    assert scene_has_text(w, ravine.copy.INSPECTOR_DIFF_GAP_CAVEAT)
+    assert scene_has_text(w, "routes.zig")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Toggle JSON pane and verify 16 KiB highlight cap switches .Json -> .Mono
+    let _ = h.apply_event(.ToggleRawPane)
+    let (_, wrap_small) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert wrap_small == .Json
+    let huge = "{\"blob\":\""
+    for _ in 0..1700u64 { huge.push("0123456789") }
+    huge.push("\"}")
+    h.diff_lines[0].raw = huge
+    let (_, wrap_large) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert wrap_large == .Mono
+
+    // Jump from Diff recorded change straight to Record lens
+    let _ = h.apply_event(.JumpToRecord { seq: 22, sub: 0 })
+    assert h.s.lens == .Record && h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(22))
+}
+
+// 7. Network Lens: most-reached sorting, TLS dedup, failed count, matching lines, Boundary jump
+
+test "P2 Network lens sorts most-reached first, deduplicates ended/closed TLS, tracks failed, and jumps to Boundary and Record" {
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        // zeta.io: 3 reaches (pair id=1 ended+closed = 1 reach with bytes, plus 2 plain reaches)
+        make_line(1, T_DAY1 + 1_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"zeta.io","outcome":"reached","way":"ended","id":1}"#)
+        make_line(2, T_DAY1 + 2_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"zeta.io","outcome":"reached","way":"closed","id":1,"bytes_out":400,"bytes_in":1200}"#)
+        make_line(3, T_DAY1 + 3_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"zeta.io","outcome":"reached","bytes_out":100,"bytes_in":200}"#)
+        make_line(4, T_DAY1 + 4_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"zeta.io","outcome":"reached"}"#)
+        // alpha.io: 1 reach + 2 refused + 1 failed
+        make_line(5, T_DAY1 + 5_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"alpha.io","outcome":"reached"}"#)
+        make_line(6, T_DAY1 + 6_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"alpha.io","outcome":"refused"}"#)
+        make_line(7, T_DAY1 + 7_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"alpha.io","outcome":"refused"}"#)
+        make_line(8, T_DAY1 + 8_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"alpha.io","outcome":"failed","why":"dns_timeout"}"#)
+        // beta.io & a_tie.io: both 1 reach, 0 refused -> alphabetical tie-break (a_tie.io before beta.io)
+        make_line(9, T_DAY1 + 9_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"beta.io","outcome":"reached"}"#)
+        make_line(10, T_DAY1 + 10_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a_tie.io","outcome":"reached"}"#)
+    ]
+    let totals = ravine.lens_reads.prepare_network(lines, 0)
+    assert totals.len() == 4
+    // Order: zeta.io (3), alpha.io (1, ref 2), a_tie.io (1, ref 0), beta.io (1, ref 0)
+    assert totals[0].host == "zeta.io" && totals[0].reached == 3 && totals[0].sent == 500 && totals[0].received == 1400 && totals[0].lines.len() == 4
+    assert totals[1].host == "alpha.io" && totals[1].reached == 1 && totals[1].refused == 2 && totals[1].failed == 1 && totals[1].lines.len() == 4
+    assert totals[2].host == "a_tie.io" && totals[3].host == "beta.io"
+
+    let rr = make_rows(move lines)
+    let win = ravine.workspace.Window.of(0, 10, rr, 0)
+    let h = P2Harness.base(.Dark, win)
+    h.hosts = totals
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+    let _ = h.apply_event(.PickHost(1)) // alpha.io
+
+    let (w, _) = step_scene(h)
+    assert scene_has_heading(w, "Host", 3u32)
+    assert scene_has_heading(w, "LINES", 3u32)
+    assert scene_has_text(w, "failed")
+    assert scene_has_text(w, "Boundary")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Clicking "Boundary" opens Boundary dock and highlights alpha.io
+    assert h.s.dock is .None
+    let _ = h.apply_event(.OpenBoundaryForHost(1))
+    assert h.s.dock == .Some(.Boundary)
+    assert h.screen.highlighted_boundary_host == .Some("alpha.io")
+
+    // Clicking a matching host_reached line jumps to Record lens at seq 8
+    let _ = h.apply_event(.JumpToRecord { seq: 8, sub: 0 })
+    assert h.s.lens == .Record && h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(8))
+}
+
+// 8. Shared Inspector copyable/Copied feedback, cross-lens jumps, shortcuts, notices, RowStanding & first_click
+
+test "P2 Inspector copyable & Copied 1.2s feedback, cross-lens jumps, shortcuts, notices, RowStanding, and first_click" {
+    let fc = make_line(31, T_DAY1 + 31_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/main.zig"}"#)
+    let hr = make_line(32, T_DAY1 + 32_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"api.github.com","outcome":"reached"}"#)
+    let mc = make_line(33, T_DAY1 + 33_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-9","model":"claude-3-7","side":"reply","status":200}"#)
+    let rr = make_rows([mc.clone(), hr.clone(), fc.clone()])
+    let win = ravine.workspace.Window.of(0, 3, rr, 0)
+    let h = P2Harness.base(.Dark, win)
+    h.diff = ravine.presenter.Kept<ravine.presenter.Diff> {
+        is_shown: true, code: 0
+        value: .Some(ravine.presenter.Diff { rows: [ravine.presenter.DiffRow { path: "src/main.zig", kind: .Changed }] })
+    }
+    h.hosts = ravine.lens_reads.prepare_network([hr.clone()], 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic([mc], "atlas", 0)
+    h.exchanges = exs
+    h.conversations = convs
+
+    // Inspect file_change line -> click field name to copy -> "Copied" for 1.2s -> expires on Tick
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fc, ""), 0))
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(31))))
+    h.screen.settle(h.s)
+    h.screen.now_ns = 5_000_000_000u64
+    let _ = h.apply_event(.CopyField { target: .RecordField(0) })
+    assert h.copied.len() == 1 && !h.copied[0].is_empty()
+    assert h.screen.is_copied(.RecordField(0))
+    let (w, shell) = step_scene(h)
+    assert scene_has_text(w, "Copied")
+    assert scene_has_text(w, ravine.copy.INSPECTOR_SHOW_IN_DIFF)
+
+    // Verify lens rows carry first_click(.Acts) while inspector close button stays default (.Activates)
+    let row_pick = ui.key("workspace").child("lens").child("rows").child("Record").child("rows").index(2).child("pick")
+    let close_btn = ui.key("workspace").child("lens").child("inspector").child("head").child("close").child("action")
+    let d = w.slab.v.decl
+    let row_node: Option<u32> = .None
+    let close_node: Option<u32> = .None
+    for i in 0..d.id.len() {
+        if d.id[i] == row_pick { row_node = .Some(i.to_u32()) }
+        if d.id[i] == close_btn { close_node = .Some(i.to_u32()) }
+    }
+    let .Some(rn) = row_node else { assert false; return }
+    let .Some(cn) = close_node else { assert false; return }
+    let saw_row_acts = d.marks.any { mk => mk.node == rn && mk.first_click == ui.engine.MARK_FIRST_CLICK_ACTS }
+    let saw_close_acts = d.marks.any { mk => mk.node == cn && mk.first_click == ui.engine.MARK_FIRST_CLICK_ACTS }
+    assert saw_row_acts && !saw_close_acts
+
+    // Copied stays active at +1.1s and expires at +1.2s
+    let _ = h.apply_event(.Tick(6_100_000_000u64))
+    assert h.screen.is_copied(.RecordField(0))
+    let _ = h.apply_event(.Tick(6_200_000_000u64))
+    assert !h.screen.is_copied(.RecordField(0))
+
+    // Cross-lens jumps: Record -> Diff, Record -> Network, Record -> Boundary, Record -> Traffic
+    let _ = h.apply_event(.JumpRecordToDiff)
+    assert h.s.lens == .Diff && h.screen.selected_diff == .Some("src/main.zig")
+
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(hr, ""), 0))
+    let _ = h.apply_event(.JumpRecordToNetwork)
+    assert h.s.lens == .Network && h.screen.selected_host == .Some("api.github.com")
+
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    h.screen.settle(h.s)
+    let _ = h.apply_event(.OpenBoundaryForRecord)
+    assert h.s.dock == .Some(.Boundary) && h.screen.highlighted_boundary_host == .Some("api.github.com")
+
+    let _ = h.apply_event(.JumpToTraffic(33))
+    assert h.s.lens == .Traffic && h.s.rows[3].selected == .Some(ravine.state.LineSelection.at(33))
+
+    // Keyboard shortcuts: RowDown/RowUp, SpanPrev/SpanNext/SpanTrimPrev/SpanTrimNext, PeerNext/PeerPrev
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(33))))
+    let _ = h.apply_event(.Shortcut(.RowDown))
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(32))
+    let _ = h.apply_event(.Shortcut(.RowUp))
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(33))
+
+    let _ = h.apply_event(.Shortcut(.SpanPrev))
+    assert h.s.span == .Receipt { from: 2, to: 3 }
+    let _ = h.apply_event(.Shortcut(.SpanPrev))
+    assert h.s.span == .Receipt { from: 1, to: 2 }
+    let _ = h.apply_event(.Shortcut(.SpanTrimNext))
+    assert h.s.span == .Receipt { from: 1, to: 3 }
+    let _ = h.apply_event(.Shortcut(.SpanTrimPrev))
+    assert h.s.span == .Receipt { from: 1, to: 2 }
+    let _ = h.apply_event(.Shortcut(.SpanNext))
+    assert h.s.span == .Receipt { from: 2, to: 3 }
+
+    let _ = h.apply_event(.Shortcut(.PeerNext))
+    assert h.s.place == .Workspace { host: 0, computer: 2 }
+    let _ = h.apply_event(.Shortcut(.PeerPrev))
+    assert h.s.place == .Workspace { host: 0, computer: 1 }
+
+    // Lens Notices: TryAgain -> Do.ReadAgain, LoadOlder -> Do.ReadOlder(500)
+    let _ = h.apply_event(.TryAgain)
+    let _ = h.apply_event(.LoadOlder)
+    assert h.actions_sent.any { a => a.do == .ReadAgain }
+    assert h.actions_sent.any { a => a.do == .ReadOlder(ravine.presenter.Lines { lines: 500 }) }
+
+    // RowStanding 700ms guard on streaming rows
+    let _ = h.apply_event(.RowsShifted(10_000_000_000u64))
+    let rejected = h.apply_event(.GuardedPick { target: .RecordLine { seq: 31, sub: 0 }, clicked_ns: .Some(10_400_000_000u64) })
+    assert rejected.is_empty()
+    let kb_ok = h.apply_event(.GuardedPick { target: .RecordLine { seq: 31, sub: 0 }, clicked_ns: .None })
+    assert !kb_ok.is_empty()
+    let stood_ok = h.apply_event(.GuardedPick { target: .RecordLine { seq: 32, sub: 0 }, clicked_ns: .Some(10_700_000_000u64) })
+    assert !stood_ok.is_empty()
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
+}
+
+// 9. Responsive live resize + 4-appearance strict layout & contrast lint + @budget(0 alloc) warm frames
+
+test "P2 Responsive live resize, 4-appearance strict layout & contrast lint, and zero-alloc warm frames across all 4 lenses" {
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(14, T_DAY1 + DAY_NS + HOUR_NS, .Fact, .FileChange, raw_fc("src/server/handlers/auth.zig"))
+        make_line(13, T_DAY1 + DAY_NS + 500_000_000, .Fact, .FileChange, raw_fc("src/server/handlers/session.zig"))
+        make_line(12, T_DAY1 + DAY_NS + 100_000_000, .Fact, .FileChange, raw_fc("src/server/handlers/token.zig"))
+        make_line(11, T_DAY1 + 2 * HOUR_NS, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"api.anthropic.com","outcome":"reached","bytes_out":800,"bytes_in":4200}"#)
+        make_line(10, T_DAY1 + HOUR_NS, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-7","conversation":"Build","provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":1200}"#)
+        make_line(9, T_DAY1 + HOUR_NS + 1_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","call":"req-7","tool":"read_file","side":"reply","exit_code":0,"target":"src/main.zig","duration_ms":45}"#)
+        make_line(8, T_DAY1 + HOUR_NS + 2_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-7","conversation":"Build","model":"claude-3-7","model_answered":"claude-3-7","side":"reply","status":200,"tokens_in":900,"tokens_out":240,"duration_ms":850}"#)
+    ]
+    let segs: Vec<ravine.presenter.ReceiptSegment> = [
+        ravine.presenter.ReceiptSegment { computer: 2, name: "child", after: 11, through: 14, is_cut: false }
+        ravine.presenter.ReceiptSegment { computer: 1, name: "parent", after: 0, through: 11, is_cut: false, forked_at: .Some(1) }
+    ]
+    let rr = make_rows(lines.clone(), false, 0, move segs)
+    let win = ravine.workspace.Window.of(0, 7, rr, 0)
+    let diff = ravine.presenter.Diff {
+        rows: [ravine.presenter.DiffRow { path: "src/server/handlers/auth.zig", kind: .Changed, size_before: .Some(1000), size_after: .Some(1420) }]
+    }
+    let hosts = ravine.lens_reads.prepare_network(lines, 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let dlines = ravine.lens_reads.prepare_diff_lines(lines, 0)
+    let card = ravine.workspace.PanelCard.of(
+        ravine.presenter.PanelView {
+            id: "usage", title: "Usage", counted: 1
+            widgets: [
+                ravine.presenter.PanelWidget {
+                    kind: "summary", id: .Some("s")
+                    items: [ravine.presenter.PanelItem { id: .Some("c"), label: "Calls", value: std.json.Value.Number(std.json.Number { text: "1" }) }]
+                }
+                ravine.presenter.PanelWidget {
+                    kind: "table", id: .Some("t"), groups: 1
+                    columns: [ravine.presenter.PanelColumn { label: "Model" }, ravine.presenter.PanelColumn { label: "Tokens" }]
+                    rows: [[std.json.Value.Str("claude-3-7"), std.json.Value.Number(std.json.Number { text: "1140" })]]
+                }
+            ]
+        },
+        "usage", "usage",
+    )
+    let insp_opinion = ravine.workspace.Inspected.of(
+        make_inspected_line(lines[3], r#"{"classifier":"matcher","version":1,"process":1,"fact_index":1,"opinion":{"matched":2}}"#),
+        0,
+    )
+
+    for app in [ravine.theme.Appearance.Dark, .DarkHighContrast, .Light, .LightHighContrast] {
+        let h = P2Harness.base(app, win)
+        h.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, code: 0, value: .Some(diff.clone()) }
+        h.diff_lines = dlines.clone()
+        h.hosts = hosts.clone()
+        h.exchanges = exs.clone()
+        h.conversations = convs.clone()
+        h.panel_cards = [card.clone()]
+        h.inspected = .Some(insp_opinion.clone())
+        let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+
+        // Record lens (segment + day + folded run + opinion inspector)
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+        let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(11))))
+        let (w, shell) = step_scene(h)
+        assert scene_lint_findings(w, h.look) == ""
+        if app == .Dark { run_warm_frames(mut w, h, mut shell) }
+
+        // Responsive live resize: drag from 1440 -> 960 -> 1440
+        h.size = ui.Size { w: 960.0, h: 640.0 }
+        let _ = ravine.state.reduce(mut h.s, .Resized(ui.WindowInfo { w: 960.0, h: 640.0, scale: 2.0, focused: true }))
+        w.input_with(mut h, .Resize { width: 960.0, height: 640.0 }, draw_p2, on_p2)
+        redraw(mut w, h, mut shell)
+        assert scene_lint_findings(w, h.look) == ""
+        h.size = ui.Size { w: 1440.0, h: 860.0 }
+        let _ = ravine.state.reduce(mut h.s, .Resized(ui.WindowInfo { w: 1440.0, h: 860.0, scale: 2.0, focused: true }))
+        w.input_with(mut h, .Resize { width: 1440.0, height: 860.0 }, draw_p2, on_p2)
+        redraw(mut w, h, mut shell)
+        assert scene_lint_findings(w, h.look) == ""
+
+        // Diff lens + Recorded changes + Raw JSON
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Diff))
+        let _ = h.apply_event(.PickDiff(0))
+        redraw(mut w, h, mut shell)
+        assert scene_lint_findings(w, h.look) == ""
+        if app == .Dark { run_warm_frames(mut w, h, mut shell) }
+
+        // Network lens + Boundary + Lines
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+        let _ = h.apply_event(.PickHost(0))
+        redraw(mut w, h, mut shell)
+        assert scene_lint_findings(w, h.look) == ""
+        if app == .Dark { run_warm_frames(mut w, h, mut shell) }
+
+        // Traffic lens + ExtensionStrip + Conversations + Inspector
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+        let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(exs[0].seq))))
+        h.screen.settle(h.s)
+        redraw(mut w, h, mut shell)
+        assert scene_lint_findings(w, h.look) == ""
+        if app == .Dark { run_warm_frames(mut w, h, mut shell) }
+    }
+}
+
+// 10. Real Zig presenter single-key opinion JSON & .Gap opinion silence
+
+test "P2 real Zig presenter single-key opinion JSON decodes all 7 shapes and silences Gap opinions" {
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"fact_matched":2}"#) is .Some(m1) && m1.verdict == .FactMatched { run: 2 }
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"fact_unattributed":"no_run"}"#) is .Some(m2) && m2.verdict == .FactUnattributed { reason: "no_run" }
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"fact_unverified_touched":{}}"#) is .Some(m3) && m3.verdict == .FactUnverifiedTouched
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"fact_unverified_touched":null}"#) is .Some(m3b) && m3b.verdict == .FactUnverifiedTouched
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"report_matched":{}}"#) is .Some(m4) && m4.verdict == .ReportMatched
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"report_mismatch":{}}"#) is .Some(m5) && m5.verdict == .ReportMismatch
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"report_unverified":"gap"}"#) is .Some(m6) && m6.verdict == .ReportUnverified { reason: "gap" }
+    assert ravine.workspace.MatcherOpinion.decode(r#"{"other":"future"}"#) is .Some(m7) && m7.verdict == .Other("future")
+    assert ravine.workspace.MatcherOpinion.decode("null") is .None
+
+    // Live presenter opinion attaches cleanly to matching Fact/Report lines...
+    let fact = make_line(10, T_DAY1, .Fact, .FileChange, raw_fc("src/x.zig"))
+    let fact_insp = ravine.workspace.Inspected.of(make_inspected_line(fact, r#"{"fact_matched":2}"#), 0)
+    assert fact_insp.opinion() is .Some(fo) && fo.verdict == .FactMatched { run: 2 }
+    assert fact_insp.opinion_fields.len() == 1 && fact_insp.opinion_fields[0].value.contains("run 2")
+
+    let rep = make_line(11, T_DAY1, .Report, .Report, r#"{"kind":"report","is":"report","say":"ok"}"#)
+    let rep_insp = ravine.workspace.Inspected.of(make_inspected_line(rep, r#"{"report_mismatch":{}}"#), 0)
+    assert rep_insp.opinion() is .Some(ro) && ro.verdict == .ReportMismatch
+    assert rep_insp.opinion_fields.len() == 1 && rep_insp.opinion_fields[0].is_mismatch
+
+    // ...and NEVER attaches to a Gap line or mismatched verdict kind.
+    let gap = make_line(12, T_DAY1, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"dropped"}"#)
+    let gap_insp = ravine.workspace.Inspected.of(make_inspected_line(gap, r#"{"fact_matched":2}"#), 0)
+    assert gap_insp.opinion() is .None && gap_insp.opinion_fields.is_empty()
+
+    let wrong_insp = ravine.workspace.Inspected.of(make_inspected_line(fact, r#"{"report_mismatch":{}}"#), 0)
+    assert wrong_insp.opinion() is .None && wrong_insp.opinion_fields.is_empty()
+}
+
+// 11. Non-ASCII UTF-8 tool_call parsing & Traffic keying/counting/tokens+duration/no-invented-exit-0
+
+test "P2 non-ASCII UTF-8 tool field parsing, Traffic connection keying, single tool counting, no invented exit 0, and token metrics" {
+    // Non-ASCII UTF-8 (emoji, CJK, accents) before ` name=` must never trap on UTF-8 boundaries.
+    assert ravine.workspace.fact_tool_field("tool_call index=0 runs=1 kind=café id=日本語🚀 name=run_sql", "name") == .Some("run_sql")
+    assert ravine.workspace.fact_tool_field("tool_call index=0 runs=1 kind=🚀 id=call_1 name=\"read file\" cut=true", "name") == .Some("read file")
+    // Ambiguous repeated delimiter returns None (matching Swift TrafficFactParser.toolField).
+    assert ravine.workspace.fact_tool_field("tool_call index=0 runs=1 id=x name=a name=b", "name") is .None
+
+    // Two distinct connections (id=10 vs id=20) BOTH using request=1 must stay two separate exchanges!
+    // Also test: request-only tool_call never invents "exit 0", request+reply counts as 1 tool call (not 2),
+    // tool_declared is NOT counted, and metric combines tokens_in/tokens_out with duration_ms.
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        // Oldest-first input to verify seq/time_ns update to newest and output sorts newest-first.
+        make_line(101, T_DAY1 + 1_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":10,"request":1,"conversation":"C1","provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":800}"#)
+        make_line(102, T_DAY1 + 2_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":10,"request":1,"fact":"tool_declared index=0 runs=1 kind=🚀 name=bash"}"#)
+        make_line(103, T_DAY1 + 3_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":10,"request":1,"side":"request","fact":"tool_call index=0 runs=1 kind=fn id=日本語🚀 name=bash"}"#)
+        make_line(104, T_DAY1 + 4_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":10,"request":1,"side":"reply","tool":"bash"}"#)
+        make_line(105, T_DAY1 + 5_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":10,"request":1,"conversation":"C1","model":"claude-3-7","side":"reply","status":200,"tokens_in":1200,"tokens_out":300,"duration_ms":900}"#)
+        make_line(106, T_DAY1 + 6_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":20,"request":1,"conversation":"C2","provider":"openai","model":"gpt-4.1","side":"request","bytes_out":400}"#)
+        make_line(107, T_DAY1 + 7_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":20,"request":1,"conversation":"C2","model":"gpt-4.1","side":"reply","status":200,"tokens_in":500,"tokens_out":100,"duration_ms":400}"#)
+    ]
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    assert exs.len() == 2 && convs.len() == 2
+    // Sorted newest-first: seq 107 (conn 20) before seq 105 (conn 10)
+    assert exs[0].seq == 107 && exs[1].seq == 105
+    // Conn 10: 1 tool call (NOT 3: tool_declared skipped, request+reply counted once), NO invented "exit 0"
+    assert exs[1].tools == 1 && exs[1].tool_calls.len() == 2
+    assert exs[1].tool_calls[0].name == "bash"
+    assert !exs[1].tool_calls[0].trail.contains("exit 0") && !exs[1].tool_calls[1].trail.contains("exit 0")
+    // Metric combines tokens AND duration_ms
+    assert exs[1].metric.contains("1.2k") && exs[1].metric.contains("300") && exs[1].metric.contains("900")
+
+    // Cross-fork exchanges with identical seq on different computers have distinct row_key
+    let f1 = make_line(50, T_DAY1 + 10_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"model":"claude","side":"reply","status":200}"#, .Some(1))
+    let f2 = make_line(50, T_DAY1 + 20_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"model":"claude","side":"reply","status":200}"#, .Some(2))
+    let (fexs, _) = ravine.lens_reads.prepare_traffic([f1, f2], "atlas", 0)
+    assert fexs.len() == 2 && fexs[0].row_key != fexs[1].row_key
+}
+
+// 12. Native Inspector scroll + Filter & copyable plain Up/Down and Left/Right non-hijacking
+
+test "P2 Filter and copyable focus prevent Up/Down row stepping and Left/Right span hijacking, while unfocused Down steps rows" {
+    // Build a Traffic exchange + Record lines so both Filter and real copyable nodes are mounted on screen.
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(230, T_DAY1 + 30_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Long","provider":"anthropic","model":"claude-3-7","side":"reply","status":200,"tokens_in":1000,"tokens_out":500,"duration_ms":1200}"#)
+        make_line(229, T_DAY1 + 29_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Long","provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":1000}"#)
+        make_line(228, T_DAY1 + 28_000_000_000, .Fact, .FileChange, raw_fc("src/main.zig"))
+    ]
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let win = ravine.workspace.Window.of(0, lines.len(), make_rows(move lines), 0)
+    let h = P2Harness.base(.Dark, win)
+    h.size = ui.Size { w: 1280.0, h: 640.0 }
+    let _ = ravine.state.reduce(mut h.s, .Resized(ui.WindowInfo { w: 1280.0, h: 640.0, scale: 2.0, focused: true }))
+    // Start on a Receipt span (1 -> 2) where any hijacked Left/Right/Shift+Left/Shift+Right WOULD mutate `h.s.span`!
+    let _ = ravine.state.reduce(mut h.s, .Span(.Receipt { from: 1, to: 2 }))
+    h.exchanges = exs
+    h.conversations = convs
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(230))))
+    h.screen.settle(h.s)
+
+    let (w, shell) = step_scene(h)
+    let facts_id = ravine.workspace.inspector_facts_id(ui.Id.root())
+    let filter_id = ravine.workspace.filter_field(ui.Id.root())
+    // Real copyable node ID inside Traffic Inspector: field index 11 ("provider" -> "value")!
+    let copy_id = facts_id.index(11).child("value")
+    assert w.rect_of(filter_id) is .Some(_)
+    assert w.rect_of(copy_id) is .Some(_)
+
+    // 1. Focus Filter text input: Left/Right/Shift+Left/Shift+Right MUST NOT mutate Receipt span,
+    //    AND plain Up/Down MUST NOT step rows!
+    play_p2(mut w, mut h, mut shell, [
+        .Focus { id: filter_id }
+        .Key { key: .Left, mods: ui.Mods {} }
+        .Key { key: .Right, mods: ui.Mods {} }
+        .Key { key: .Left, mods: ui.Mods { shift: true } }
+        .Key { key: .Right, mods: ui.Mods { shift: true } }
+    ])
+    assert h.screen.has_text_focus()
+    assert h.s.span == .Receipt { from: 1, to: 2 }
+
+    // Switch to Record lens with nothing selected, focus Filter, press plain Down & Up -> selection stays None!
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    let _ = ravine.state.reduce(mut h.s, .Select(.None))
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    play_p2(mut w, mut h, mut shell, [
+        .Focus { id: filter_id }
+        .Key { key: .Down, mods: ui.Mods {} }
+        .Key { key: .Up, mods: ui.Mods {} }
+    ])
+    assert h.screen.has_text_focus()
+    assert h.s.rows[0].selected is .None
+
+    // Blur Filter (focus none) -> plain Down NOW steps into row 0 cleanly!
+    play_p2(mut w, mut h, mut shell, [
+        .Focus { id: ui.Id.none() }
+        .Key { key: .Down, mods: ui.Mods {} }
+    ])
+    assert !h.screen.has_text_focus()
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(230))
+
+    // 2. Focus a real wrapped `copyable` node in Record Inspector -> plain Up/Down AND Left/Right/Shift+arrows
+    //    MUST NOT move Record selection or mutate Receipt span!
+    h.inspected = .Some(ravine.workspace.Inspected.of(
+        make_inspected_line(
+            make_line(230, T_DAY1 + 30_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/very/long/wrapped/path/to/test/multiline/copyable/text/file_name_for_inspector.zig"}"#),
+            "",
+        ),
+        0,
+    ))
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    let rec_copy_id = facts_id.index(0).child("value")
+    assert w.rect_of(rec_copy_id) is .Some(_)
+    play_p2(mut w, mut h, mut shell, [
+        .Focus { id: rec_copy_id }
+        .Key { key: .Down, mods: ui.Mods {} }
+        .Key { key: .Up, mods: ui.Mods {} }
+        .Key { key: .Right, mods: ui.Mods {} }
+        .Key { key: .Right, mods: ui.Mods { shift: true } }
+    ])
+    assert h.screen.has_text_focus()
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(230))
+    assert h.s.span == .Receipt { from: 1, to: 2 }
+
+    // 3. Also test Traffic Inspector real copy_id (`facts_id.index(11).child("value")`) focus!
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(230))))
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    assert w.rect_of(copy_id) is .Some(_)
+    play_p2(mut w, mut h, mut shell, [
+        .Focus { id: copy_id }
+        .Key { key: .Right, mods: ui.Mods { shift: true } }
+        .Key { key: .Left, mods: ui.Mods {} }
+        .Key { key: .Down, mods: ui.Mods {} }
+    ])
+    assert h.screen.has_text_focus()
+    assert h.s.span == .Receipt { from: 1, to: 2 }
+
+    // 4. B1 unmount-proof focus: when Traffic reply arrives and replaces the selected call's seq
+    //    so Inspector shows "Nothing picked" (unmounting `copy_id` without `.Blur`), `.Down` MUST STILL WORK!
+    let reply_ex = ravine.workspace.Exchange {
+        call: "req-live", seq: 235, time_ns: T_DAY1 + 35_000_000_000
+        model: "claude-sonnet-4", status: "200", metric: "100 in · 50 out"
+        computer: .Some(1), provider: "anthropic"
+        row_key: ravine.workspace.scoped_row_key(.Some(1), 235)
+    }
+    h.exchanges = [reply_ex]
+    h.conversations = ravine.workspace.traffic_conversations(h.exchanges, "atlas")
+    redraw(mut w, h, mut shell)
+    play_p2(mut w, mut h, mut shell, [.Key { key: .Down, mods: ui.Mods {} }])
+    assert h.s.rows[3].selected == .Some(ravine.state.LineSelection.at(235))
+
+    // 5. B1 unmount-proof focus: Traffic PanelCard chip focused, then panel_cards clears -> `.Down` works!
+    let _ = ravine.state.reduce(mut h.s, .Span(.Live))
+    h.panel_cards = [ravine.workspace.PanelCard {
+        id: "cost", title: "Usage", widgets: [.Summary {
+            id: "s0", items: [ravine.workspace.PanelSummaryChip { label: "Spend", value: "$1.20" }]
+        }]
+    }]
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    let _ = h.apply_event(.TextFocus { target: .PanelChip { card: 0, widget: 0, item: 0 }, focused: true })
+    assert h.screen.has_text_focus()
+    h.panel_cards = []
+    redraw(mut w, h, mut shell)
+    let _ = ravine.state.reduce(mut h.s, .Select(.None))
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    play_p2(mut w, mut h, mut shell, [.Key { key: .Down, mods: ui.Mods {} }])
+    assert h.s.rows[3].selected == .Some(ravine.state.LineSelection.at(235))
+
+    // 6. B1 unmount-proof focus: Record Inspector becomes `.None` while copyable was focused -> `.Down` steps!
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(230))))
+    h.screen.settle(h.s)
+    redraw(mut w, h, mut shell)
+    let _ = h.apply_event(.TextFocus { target: .Inspector, focused: true })
+    h.inspected = .None
+    redraw(mut w, h, mut shell)
+    play_p2(mut w, mut h, mut shell, [.Key { key: .Down, mods: ui.Mods {} }])
+    assert h.s.rows[0].selected != .Some(ravine.state.LineSelection.at(230))
+
+    // 7. B1: ToggleFold + simultaneous filter+selection change + cross-fork Traffic selection reset + sync_focus!
+    let _ = h.apply_event(.TextFocus { target: .Inspector, focused: true })
+    let _ = h.apply_event(.ToggleFold(ravine.workspace.FoldAnchor { computer: .None, seq: 230 }))
+    assert !h.screen.has_text_focus()
+    let _ = h.apply_event(.TextFocus { target: .Filter, focused: true })
+    h.screen.sync_focus(ui.Id.none(), ui.Id.root())
+    assert !h.screen.has_text_focus()
+
+    // 8. B2: Five consecutive `.Arrived` shifts 10s apart with `next_wake_ns` -> `Tick` -> click 5s later: 5/5 accepted!
+    let clock_ns: u64 = 10_000_000_000u64
+    let _ = h.apply_event(.Tick(clock_ns))
+    let _ = ravine.state.reduce(mut h.s, .Select(.None))
+    h.screen.settle(h.s)
+    for round in 0..5u64 {
+        let base_t = clock_ns + round * 10_000_000_000u64
+        let _ = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 1 })
+        // next_wake_ns requests an immediate clock sample while shift is unsettled!
+        assert h.screen.next_wake_ns(base_t, false) is .Some(_)
+        let _ = h.apply_event(.Tick(base_t + 1_000_000u64))
+        // Click 50 ms later is still blocked:
+        let blocked_t = base_t + 51_000_000u64
+        let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 230, sub: 0 }, at_ns: blocked_t })
+        let blocked = h.apply_event(.GuardedPick { target: .RecordLine { seq: 230, sub: 0 }, clicked_ns: .Some(blocked_t) })
+        assert blocked.is_empty()
+        // Click 5 s later is ACCEPTED (5 of 5!):
+        let ok_t = base_t + 5_000_000_000u64
+        let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 230, sub: 0 }, at_ns: ok_t })
+        let ok = h.apply_event(.GuardedPick { target: .RecordLine { seq: 230, sub: 0 }, clicked_ns: .Some(ok_t) })
+        assert !ok.is_empty()
+    }
+
+    // 9. B2: Scroll-hold flush at top via `.Wheel` uses the flush timestamp: 50ms blocked, 60s ACCEPTED!
+    let flush_t: u64 = 100_000_000_000u64
+    let _ = h.apply_event(.Wheel {
+        dy: 0.0, count: 10, height: 400.0, phase: .Began, momentum_phase: .None, precise: true, time_ns: flush_t
+    })
+    let _ = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 2 })
+    let _ = h.apply_event(.Wheel {
+        dy: 0.0, count: 10, height: 400.0, phase: .Ended, momentum_phase: .None, precise: true, time_ns: flush_t + 10_000_000u64
+    })
+    let too_soon = flush_t + 60_000_000u64
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 230, sub: 0 }, at_ns: too_soon })
+    assert h.apply_event(.GuardedPick { target: .RecordLine { seq: 230, sub: 0 }, clicked_ns: .Some(too_soon) }).is_empty()
+    let minute_later = flush_t + 60_000_000_000u64
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 230, sub: 0 }, at_ns: minute_later })
+    assert !h.apply_event(.GuardedPick { target: .RecordLine { seq: 230, sub: 0 }, clicked_ns: .Some(minute_later) }).is_empty()
+}
+
+// 13. Folding rules, epistemic report/damage parity, Unreadable sub=1, arrival & LoadOlder persistence, 1-click deselect
+
+test "P2 folding never folds ModelCall/Control or mixed outcomes, preserves open runs on arrival/LoadOlder, and isolates Unreadable sub=1" {
+    let raw_mc = r#"{"kind":"model_call","is":"fact","call":"r1","model":"claude","side":"reply","status":200}"#
+    let raw_ctl = r#"{"kind":"control","is":"fact","op":"checkpoint"}"#
+    let raw_rep = r#"{"kind":"report","is":"report","say":"step"}"#
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        // 3 consecutive model_call -> NEVER folded
+        make_line(30, T_DAY1 + 30_000_000_000, .Fact, .ModelCall, raw_mc)
+        make_line(29, T_DAY1 + 29_000_000_000, .Fact, .ModelCall, raw_mc)
+        make_line(28, T_DAY1 + 28_000_000_000, .Fact, .ModelCall, raw_mc)
+        // 3 consecutive control -> NEVER folded
+        make_line(27, T_DAY1 + 27_000_000_000, .Fact, .Control, raw_ctl)
+        make_line(26, T_DAY1 + 26_000_000_000, .Fact, .Control, raw_ctl)
+        make_line(25, T_DAY1 + 25_000_000_000, .Fact, .Control, raw_ctl)
+        // Mixed host outcomes (reached vs refused) -> NOT folded together
+        make_line(24, T_DAY1 + 24_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#)
+        make_line(23, T_DAY1 + 23_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"refused"}"#)
+        make_line(22, T_DAY1 + 22_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#)
+        // Mixed file write vs delete -> NOT folded together
+        make_line(21, T_DAY1 + 21_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/a.zig"}"#)
+        make_line(20, T_DAY1 + 20_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"delete","path":"src/b.zig"}"#)
+        make_line(19, T_DAY1 + 19_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/c.zig"}"#)
+        // 3 consecutive reports -> FOLDED (anchor seq 16)
+        make_line(18, T_DAY1 + 18_000_000_000, .Report, .Report, raw_rep)
+        make_line(17, T_DAY1 + 17_000_000_000, .Report, .Report, raw_rep)
+        make_line(16, T_DAY1 + 16_000_000_000, .Report, .Report, raw_rep)
+        // Unreadable line with same seq=18, sub=1 -> MUST NOT match folded run
+        ravine.presenter.RecordLine {
+            seq: 18, sub: 1, computer: .Some(1), row: .None
+            unreadable: .Some("corrupt"), text: .Some("bad"), raw: "{bad"
+        }
+    ]
+    let win = ravine.workspace.Window.of(0, lines.len(), make_rows(lines.clone(), false, 3), 0)
+    // 12 standalone + 1 folded report run + 1 unreadable = 14 entries
+    assert win.entries.len() == 14
+    assert win.entries[12] is .Folded(rep_run) && rep_run.is_report && rep_run.anchor_seq == 16
+
+    let h = P2Harness.base(.Dark, win)
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+
+    // Unreadable (seq 18, sub 1) NEVER matches the folded run at seq 18!
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.of(18, 1))))
+    assert h.screen.selected_folded_index(h.s, h.window) is .None
+
+    // Selecting interior member (seq 17) shows FoldedRun report inspector with unverified note & italic style
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(17))))
+    assert h.screen.selected_folded_index(h.s, h.window) == .Some(12)
+    let (w, _) = step_scene(h)
+    assert scene_has_text(w, "Nobody checked it")
+    assert scene_lint_findings(w, h.look) == ""
+
+    // Clicking the collapsed run while interior member (17) is selected deselects in 1 click!
+    let anchor16 = ravine.workspace.FoldAnchor { computer: .Some(1), seq: 16 }
+    let _ = h.apply_event(.GuardedPick { target: .FoldedRun { anchor: anchor16, newest_seq: 18 }, clicked_ns: .None })
+    assert h.s.rows[0].selected is .None
+
+    // Expand run [18,17,16], then arrive new line 31 AND load older report line 15 -> stays open AND collapses in 1 ToggleFold!
+    let _ = h.apply_event(.ToggleFold(anchor16))
+    assert h.screen.active_entries(h.window).len() == 16
+    let extended_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(31, T_DAY1 + 31_000_000_000, .Fact, .FileChange, raw_fc("src/new.zig"))
+    ]
+    // Insert older report line 15 directly after report line 16 (before the trailing unreadable line) so [18,17,16,15] extends the run.
+    for idx in 0..15u64 { extended_lines.push(lines[idx].clone()) }
+    extended_lines.push(make_line(15, T_DAY1 + 15_000_000_000, .Report, .Report, raw_rep))
+    extended_lines.push(lines[15].clone())
+    let ext_win = ravine.workspace.Window.of(0, extended_lines.len(), make_rows(move extended_lines, false, 4), 0)
+    let .Some(swapped) = h.screen.offer_window(move ext_win) else { assert false; return }
+    h.window = swapped
+    // Run stayed expanded with new oldest anchor seq 15 (still open because 16 was in unfolded)!
+    let active_after = h.screen.active_entries(h.window)
+    assert active_after.any { e => e is .Line { anchor: .Some(a), .. } && a.seq == 15 }
+    // Collapsing via the new anchor (15) collapses cleanly in ONE toggle!
+    let _ = h.apply_event(.ToggleFold(ravine.workspace.FoldAnchor { computer: .Some(1), seq: 15 }))
+    assert h.screen.unfolded.is_empty()
+}
+
+// 14. Network uncounted & cross-fork TLS + Diff exact path, diff_lines=None, disk-only gap, JSON escaping
+
+test "P2 Network uncounted bytes & cross-fork TLS dedup, Diff exact path & disk-only gap, and RFC 8259 JSON escaping" {
+    // Uncounted host shows "—" (not "0 B") when bytes == 0, and "≥ ..." when bytes > 0
+    assert ravine.workspace.network_bytes_text(false, 0, 2) == "—"
+    assert ravine.workspace.network_bytes_text(false, 512, 1) == "≥ 512 B"
+
+    // Cross-fork TLS pair where child seq (1,2) < parent seq (100) still deduplicates properly
+    let net_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(2, T_DAY1 + 20_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"edge.io","outcome":"reached","way":"closed","id":7,"bytes_out":300,"bytes_in":900}"#, .Some(2))
+        make_line(1, T_DAY1 + 19_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"edge.io","outcome":"reached","way":"ended","id":7}"#, .Some(2))
+        make_line(100, T_DAY1 + 10_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"edge.io","outcome":"reached","way":"ended","id":99}"#, .Some(1))
+    ]
+    let totals = ravine.lens_reads.prepare_network(net_lines, 0)
+    assert totals.len() == 1 && totals[0].reached == 2 && totals[0].sent == 300 && totals[0].received == 900 && totals[0].uncounted == 1
+
+    // Exact normalized Diff path matching: docs/README.md MUST NOT match README.md!
+    let fl_docs = ravine.workspace.DiffFileLine { seq: 1, path: "docs/README.md", op: "wrote", summary: "wrote docs/README.md", time: "00:00:00" }
+    let fl_root = ravine.workspace.DiffFileLine { seq: 2, path: "/README.md", op: "wrote", summary: "wrote /README.md", time: "00:00:01" }
+    assert !ravine.workspace.diff_line_matches_path(fl_docs, "README.md")
+    assert ravine.workspace.diff_line_matches_path(fl_root, "README.md")
+
+    // diff_lines == .None omits "No recorded line for this path." AND unrelated window.has_gap doesn't trigger Diff caveat!
+    let rr = make_rows([make_line(1, T_DAY1, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"boundary"}"#)], true)
+    let win = ravine.workspace.Window.of(0, 1, rr, 0)
+    let h = P2Harness.base(.Dark, win)
+    h.diff_lines_loaded = false
+    h.diff_has_gap = false
+    h.diff = ravine.presenter.Kept<ravine.presenter.Diff> {
+        is_shown: true, code: 0
+        value: .Some(ravine.presenter.Diff { rows: [ravine.presenter.DiffRow { path: "weird\"\\line\n.txt", kind: .Added }] })
+    }
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Diff))
+    let _ = h.apply_event(.PickDiff(0))
+    let (w, shell) = step_scene(h)
+    assert !scene_has_text(w, "No recorded line for this path.")
+    assert !scene_has_text(w, ravine.copy.INSPECTOR_DIFF_GAP_CAVEAT)
+
+    // Fallback JSON for special path characters is valid escaped JSON
+    let (raw_txt, _) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert raw_txt.contains("\\\"\\\\line\\n.txt")
+    assert (try std.json.decode<std.json.Value>(raw_txt)).ok() is .Some(_)
+
+    // Enabling diff_has_gap triggers the Diff gap caveat
+    h.diff_has_gap = true
+    redraw(mut w, h, mut shell)
+    assert scene_has_text(w, ravine.copy.INSPECTOR_DIFF_GAP_CAVEAT)
+}
+
+// 15. Scroll-hold settle/monotonicity, ListScroll >64 rows, real pointer GuardedPick + notice button guard, nudge_span from=0
+
+test "P2 settle clears scroll holds, offer_window is monotonic, ListScroll handles >64 rows, and real clicks enforce 700ms standing" {
+    // 1. Stationary and MayBegin phases keep live-scroll hold active
+    assert ravine.workspace.is_scroll_phase_active(.MayBegin, .None)
+    assert ravine.workspace.is_scroll_phase_active(.Stationary, .None)
+
+    // 2. Monotonic offer_window & settle cleanup on lens/span/filter switch while preserving now_ns on computer switch
+    let lines = [make_line(10 - i, T_DAY1 + (10 - i).to_i64() * 1_000_000_000, .Fact, .FileChange, raw_fc("f$i.zig")) for i in 0..10u64]
+    let rr = make_rows(move lines)
+    let win = ravine.workspace.Window.of(0, 10, rr.clone(), 0)
+    let h = P2Harness.base(.Dark, win)
+    let _ = h.apply_event(.Wheel { dy: 24.0, count: 10, height: 200.0, phase: .Began, momentum_phase: .None, precise: true, time_ns: 9_000_000_000u64 })
+    assert h.screen.live_scroll_paused
+    assert h.screen.offer_window(ravine.workspace.Window.of(0, 20, rr.clone(), 0)) is .None
+    // Older/smaller snapshot (count 15 < 20) MUST NOT overwrite newer pending_window (count 20)
+    assert h.screen.offer_window(ravine.workspace.Window.of(0, 15, rr.clone(), 0)) is .None
+    assert h.screen.pending_window is .Some(pw) && pw.count == 20
+
+    // Switching lens clears live_scroll_paused & pending_window & highlighted_boundary_host
+    h.screen.highlighted_boundary_host = .Some("api.github.com")
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+    h.screen.settle(h.s)
+    assert !h.screen.live_scroll_paused && h.screen.pending_window is .None && h.screen.highlighted_boundary_host is .None
+
+    // Switching computer preserves now_ns
+    let _ = ravine.state.reduce(mut h.s, .Open(.Workspace { host: 0, computer: 2 }))
+    h.screen.settle(h.s)
+    assert h.screen.now_ns == 9_000_000_000u64
+    let _ = ravine.state.reduce(mut h.s, .Open(.Workspace { host: 0, computer: 1 }))
+    h.screen.settle(h.s)
+
+    // 3. ListScroll on >64 rows in Network lens scrolls past row 64
+    let many_hosts: Vec<ravine.workspace.HostTotal> = [
+        ravine.workspace.HostTotal { host: "h$i.example.com", reached: 100 - i, last_seq: i + 1 }
+        for i in 0..100u64
+    ]
+    h.hosts = many_hosts
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+    h.screen.settle(h.s)
+    let _ = h.apply_event(.ListScroll(.DragStart { grab_y: 0.0, content_height: 2800.0, time_ns: 10_000_000_000u64 }))
+    let _ = h.apply_event(.ListScroll(.ScrollTo { offset: 2240.0, time_ns: 10_010_000_000u64 }))
+    assert h.s.rows[2].top == 80 && h.screen.now_ns == 10_010_000_000u64
+
+    // 4. Real pointer click on a Record row & "Try again" notice button enforces 700ms LensStanding
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Record))
+    h.screen.settle(h.s)
+    h.window.answer.code = 1 // show "Try again" notice
+    let (w, _) = step_scene(h)
+    let row_pick = ui.key("workspace").child("lens").child("rows").child("Record").child("rows").index(9).child("pick")
+    let try_btn = ui.key("workspace").child("lens").child("rows").child("read_error").child("try_again").child("action")
+    let .Some(rr_rect) = w.rect_of(row_pick) else { assert false; return }
+    let .Some(tb_rect) = w.rect_of(try_btn) else { assert false; return }
+    assert rr_rect.w > 0.0 && tb_rect.w > 0.0
+
+    // Real pointer click via ui.Scene BEFORE any shift succeeds immediately!
+    let (rx, ry) = (rr_rect.x + rr_rect.w / 2.0, rr_rect.y + rr_rect.h / 2.0)
+    w.input_with(mut h, .Move { x: rx, y: ry }, draw_p2, on_p2)
+    w.input_with(mut h, .Down { x: rx, y: ry }, draw_p2, on_p2)
+    w.input_with(mut h, .Up { x: rx, y: ry }, draw_p2, on_p2)
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(10))
+    // Click again to deselect
+    w.input_with(mut h, .Down { x: rx, y: ry }, draw_p2, on_p2)
+    w.input_with(mut h, .Up { x: rx, y: ry }, draw_p2, on_p2)
+    assert h.s.rows[0].selected is .None
+
+    // Streaming Arrived at top arms LensStanding unsettled cleanly (even after idle seconds!)
+    let _ = h.apply_event(.Arrived { place: h.s.place, lens: .Record, lines: 1 })
+    assert h.screen.row_standing.has_shifted && h.screen.row_standing.pending_shift_arm
+    // Real ui.Scene pointer click on "Try again" notice button right after shift (time_ns=0 must NEVER disarm!) -> REJECTED!
+    let (tx, ty) = (tb_rect.x + tb_rect.w / 2.0, tb_rect.y + tb_rect.h / 2.0)
+    let before_acts = h.actions_sent.len()
+    w.input_with(mut h, .Move { x: tx, y: ty }, draw_p2, on_p2)
+    w.input_with(mut h, .Down { x: tx, y: ty }, draw_p2, on_p2)
+    w.input_with(mut h, .Up { x: tx, y: ty }, draw_p2, on_p2)
+    assert h.actions_sent.len() == before_acts && h.screen.row_standing.pending_shift_arm
+    // After 10 idle seconds (now_ns was 10.01s, next clock arrives at 20.00s), Tick reconciles shift at 20.00s
+    // and a click 50 ms later (20.05s) MUST STILL BE BLOCKED!
+    let _ = h.apply_event(.Tick(20_000_000_000u64))
+    assert !h.screen.row_standing.pending_shift_arm && h.screen.row_standing.last_shift_ns == 20_000_000_000u64
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 10, sub: 0 }, at_ns: 20_050_000_000u64 })
+    let early_pick = h.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(20_080_000_000u64) })
+    assert early_pick.is_empty() && h.s.rows[0].selected is .None
+    // Aiming at +200ms and holding until +900ms STILL rejects (aimed before standing elapsed)!
+    let _ = h.apply_event(.LensPressed { target: .TryAgain, at_ns: 20_200_000_000u64 })
+    let held_try = h.apply_event(.GuardedPick { target: .TryAgain, clicked_ns: .Some(20_900_000_000u64) })
+    assert held_try.is_empty()
+    // Keyboard activation bypasses standing even during the 700ms guard!
+    w.input_with(mut h, .Focus { id: try_btn }, draw_p2, on_p2)
+    w.input_with(mut h, .Key { key: .Enter, mods: ui.Mods {} }, draw_p2, on_p2)
+    assert h.actions_sent.len() == before_acts + 1
+    // Pointer click aimed after 700ms succeeds!
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 10, sub: 0 }, at_ns: 20_800_000_000u64 })
+    let ok_pick = h.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(20_820_000_000u64) })
+    assert !ok_pick.is_empty() && h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(10))
+
+    // Startup unsettled shift (now_ns == 0 before any clock sample) is never disarmed by reconcile_clock(0)
+    // and still guards the first real click!
+    let fresh = P2Harness.base(.Dark, win)
+    assert fresh.screen.now_ns == 0
+    let _ = fresh.apply_event(.Arrived { place: fresh.s.place, lens: .Record, lines: 1 })
+    let _ = fresh.apply_event(.Tick(0u64))
+    assert fresh.screen.row_standing.pending_shift_arm
+    let first_early = fresh.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(50_000_000_000u64) })
+    assert first_early.is_empty()
+    let after_stand = fresh.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(50_700_000_000u64) })
+    assert !after_stand.is_empty()
+
+    // 5. nudge_span resolves from == 0 cleanly before trimming
+    let _ = ravine.state.reduce(mut h.s, .Span(.Receipt { from: 0, to: 3 }))
+    let trim_prev = h.apply_event(.Shortcut(.SpanTrimPrev))
+    // from=0 resolves to before(3)=2, and before(3)=2 == cur_from, so trimming to empty span is refused!
+    assert trim_prev.is_empty() && h.s.span == .Receipt { from: 0, to: 3 }
+}
+
+// 16. C1: Paged 2,008-line Record vs Full-window 2,000-line Folded Record + entry-space arrival delta
+
+test "P2 C1 paged 2,008-line Record keeps all lines reachable without blank rows, and full-window 2,000-line Record folds cleanly with exact arrival delta" {
+    // 1. Paged 2,008-line record (256-row pages, has_more: true, newest 2,000 lines file_change in one folder).
+    let total_lines: u64 = 2008
+    let all_paged: Vec<ravine.presenter.RecordLine> = []
+    for i in 0..total_lines {
+        let seq = total_lines - i
+        if i < 2000 {
+            all_paged.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Fact, .FileChange, raw_fc("src/gen/f$seq.zig")))
+        } else {
+            all_paged.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"api.github.com","outcome":"reached"}"#))
+        }
+    }
+    let page_offsets: [u64; 4] = [0, 256, 1024, 1792]
+    for first in page_offsets {
+        let end = std.num.min(first + 256, total_lines)
+        let slice: Vec<ravine.presenter.RecordLine> = [all_paged[k].clone() for k in first..end]
+        let rr = ravine.presenter.RecordRows {
+            rows: move slice, has_more: end < total_lines, is_read: true, code: 0, held: total_lines
+            may_lack_lines: false, total_lines, total_reports: 0, disk: ravine.presenter.DiskReading {}
+        }
+        let win = ravine.workspace.Window.of(first, total_lines, move rr, 0)
+        assert win.is_paged()
+        assert win.entries.len() == end - first
+        let h = P2Harness.base(.Dark, win)
+        // Scroll to the top of this page and render: the exact line at `first` MUST be drawn (zero blank rows!).
+        let _ = ravine.state.reduce(mut h.s, .Scrolled { dy: first.to_f32() * ravine.theme.LAYOUT_ROW_HEIGHT, count: total_lines, height: 600.0 })
+        let (w, _) = step_scene(h)
+        let target_seq = total_lines - first
+        assert scene_has_text(w, ravine.parts.grouped(target_seq))
+        assert scene_lint_findings(w, h.look) == ""
+    }
+
+    // 2. Full-window 2,000-line folded record (`first: 0, has_more: false, count: 2000`):
+    //    run of 5 reports, gap, run of 40 hosts, gap, run of 1953 file_changes -> 5 unified entries!
+    let full_lines: Vec<ravine.presenter.RecordLine> = []
+    for i in 0..2000u64 {
+        let seq = 2000 - i
+        if i < 5 {
+            full_lines.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"step"}"#))
+        } else if i == 5 {
+            full_lines.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"missed"}"#))
+        } else if i < 46 {
+            full_lines.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"edge.io","outcome":"reached"}"#))
+        } else if i == 46 {
+            full_lines.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"missed"}"#))
+        } else {
+            full_lines.push(make_line(seq, T_DAY1 + seq.to_i64() * 1_000_000, .Fact, .FileChange, raw_fc("src/bulk/f$seq.zig")))
+        }
+    }
+    let full_win = ravine.workspace.Window.of(0, 2000, make_rows(full_lines.clone(), false, 5), 0)
+    assert !full_win.is_paged()
+    assert full_win.entries.len() == 5
+    assert full_win.entries[0] is .Folded(r5) && r5.count == 5
+    assert full_win.entries[2] is .Folded(r40) && r40.count == 40
+    assert full_win.entries[4] is .Folded(r_big) && r_big.count == 1953
+
+    // Verify top_anchor + Window.entry_index_of arrival delta: 20 arriving file_change lines fold into 1 new entry -> delta == +1 (NEVER +20)!
+    let before_top: u64 = 2 // currently anchored at the 40-host folded run (entry index 2)
+    let .Some((anc_comp, anc_seq)) = ravine.workspace.top_anchor(full_win.entries, before_top) else { assert false; return }
+    assert anc_comp == .Some(1) && anc_seq == 1955 // oldest member of the 40-host run
+
+    let arrived_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(2020 - k, T_DAY1 + (2020 - k).to_i64() * 1_000_000, .Fact, .FileChange, raw_fc("src/arrived/a$k.zig"))
+        for k in 0..20u64
+    ]
+    for l in full_lines { arrived_lines.push(l.clone()) }
+    let after_win = ravine.workspace.Window.of(0, 2020, make_rows(move arrived_lines, false, 5), 0)
+    assert !after_win.is_paged() && after_win.entries.len() == 6
+    let .Some(new_idx) = after_win.entry_index_of(after_win.entries, anc_comp, anc_seq) else { assert false; return }
+    assert new_idx == before_top + 1
+
+    // Also verify expanding the 5-report run persists across live arrivals and renders cleanly!
+    let h = P2Harness.base(.Dark, full_win)
+    let rep_anchor = ravine.workspace.FoldAnchor { computer: .Some(1), seq: 1996 }
+    let _ = h.apply_event(.ToggleFold(rep_anchor))
+    assert h.screen.active_entries(h.window).len() == 9
+    let .Some(swapped) = h.screen.offer_window(move after_win) else { assert false; return }
+    h.window = swapped
+    assert h.screen.active_entries(h.window).len() == 10
+    let (w, _) = step_scene(h)
+    assert scene_has_text(w, "×5 ⌄")
+    assert scene_lint_findings(w, h.look) == ""
+}
+
+// 17. H1: Native v.scroll("facts", ...) scrolls all the way to the bottom of long wrapped Record fields & Traffic SAME REQUEST links
+
+test "P2 H1 Inspector native v.scroll reaches the bottom of 2,000-char wrapped Record fields and long Traffic SAME REQUEST links" {
+    // 1. Record line with a 2,000-char wrapped field + "Show in Diff" jump at the bottom!
+    let long_path = "src/"
+    for i in 0..100u64 { long_path.push("segment_${i % 10}_abcdefgh/") }
+    long_path.push("end.zig")
+    assert long_path.len() >= 1900
+    let fc_long = make_line(50, T_DAY1 + 50_000_000_000, .Fact, .FileChange, "{\"kind\":\"file_change\",\"is\":\"fact\",\"op\":\"write\",\"path\":\"$long_path\"}")
+    let win1 = ravine.workspace.Window.of(0, 1, make_rows([fc_long.clone()]), 0)
+    let h1 = P2Harness.base(.Dark, win1)
+    h1.size = ui.Size { w: 1280.0, h: 480.0 }
+    let _ = ravine.state.reduce(mut h1.s, .Resized(ui.WindowInfo { w: 1280.0, h: 480.0, scale: 2.0, focused: true }))
+    h1.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fc_long, ""), 0))
+    let _ = ravine.state.reduce(mut h1.s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut h1.s, .Select(.Some(ravine.state.LineSelection.at(50))))
+    h1.screen.settle(h1.s)
+
+    let (w1, shell1) = step_scene(h1)
+    let facts_id = ravine.workspace.inspector_facts_id(ui.Id.root())
+    let diff_btn_id = facts_id.child("jumps").child("diff").child("action")
+    let .Some(fr1) = w1.rect_of(facts_id) else { assert false; return }
+    let .Some(before_btn) = w1.rect_of(diff_btn_id) else { assert false; return }
+    // Initially off-screen below the scroll viewport due to the 2,000-char wrapped field!
+    assert before_btn.y >= fr1.bottom()
+    // Wheel all the way to the bottom via native v.scroll!
+    w1.input_with(mut h1, .Wheel { x: fr1.x + 40.0, y: fr1.y + 40.0, dy: 8000.0 }, draw_p2, on_p2)
+    redraw(mut w1, h1, mut shell1)
+    assert w1.scroll_of(facts_id) > 0.0
+    let .Some(after_btn) = w1.rect_of(diff_btn_id) else { assert false; return }
+    assert after_btn.bottom() <= fr1.bottom() + 2.0 && after_btn.y >= fr1.y - 2.0
+    // Feed measured scroll into Screen.sync_inspector_scroll cleanly
+    h1.screen.sync_inspector_scroll(w1.scroll_of(facts_id), fr1.h, after_btn.bottom() - fr1.y + w1.scroll_of(facts_id), 1_000_000_000u64)
+    assert h1.screen.inspector_scroll_y == w1.scroll_of(facts_id)
+
+    // 2. Traffic exchange with 10+ SAME REQUEST lines -> scroll native v.scroll to bottom -> last SAME REQUEST link is visible!
+    let t_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(300, T_DAY1 + 1_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","conversation":"Deep","request":1,"provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":1000}"#)
+    ]
+    for i in 1..12u64 {
+        t_lines.push(make_line(300 + i, T_DAY1 + (1 + i).to_i64() * 1_000_000_000, .Fact, .ToolCall, "{\"kind\":\"tool_call\",\"is\":\"fact\",\"conversation\":\"Deep\",\"request\":1,\"side\":\"request\",\"tool\":\"step_$i\"}"))
+    }
+    t_lines.push(make_line(320, T_DAY1 + 20_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","conversation":"Deep","request":1,"model":"claude-3-7","side":"reply","status":200,"tokens_in":1200,"tokens_out":400,"duration_ms":900}"#))
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(t_lines, "atlas", 0)
+    let win2 = ravine.workspace.Window.of(0, t_lines.len(), make_rows(move t_lines), 0)
+    let h2 = P2Harness.base(.Dark, win2)
+    h2.size = ui.Size { w: 1280.0, h: 480.0 }
+    let _ = ravine.state.reduce(mut h2.s, .Resized(ui.WindowInfo { w: 1280.0, h: 480.0, scale: 2.0, focused: true }))
+    h2.exchanges = exs
+    h2.conversations = convs
+    let _ = ravine.state.reduce(mut h2.s, .Lens(.Traffic))
+    let _ = ravine.state.reduce(mut h2.s, .Select(.Some(ravine.state.LineSelection.at(320))))
+    h2.screen.settle(h2.s)
+
+    let (w2, shell2) = step_scene(h2)
+    let .Some(fr2) = w2.rect_of(facts_id) else { assert false; return }
+    // `draw_links` renders up to LINKS_SHOWN (8) items from `window.words` -> last rendered link is seq 307 (index 7 of t_lines)!
+    let last_same_id = facts_id.child("same").index(307).child("pick")
+    let .Some(before_same) = w2.rect_of(last_same_id) else { assert false; return }
+    assert before_same.y >= fr2.bottom()
+    w2.input_with(mut h2, .Wheel { x: fr2.x + 40.0, y: fr2.y + 40.0, dy: 8000.0 }, draw_p2, on_p2)
+    redraw(mut w2, h2, mut shell2)
+    assert w2.scroll_of(facts_id) > 0.0
+    let .Some(after_same) = w2.rect_of(last_same_id) else { assert false; return }
+    assert after_same.bottom() <= fr2.bottom() + 2.0 && after_same.y >= fr2.y - 2.0
+}
+
+// 18. H2 O(N) 2,000-line Traffic grouping + M1 cross-computer selection + M2 shared conversation header + M4 count_open + Neon #3/#4
+
+test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-computer selection, shared headers, high-bit keys, and settle fold reset" {
+    // 1. O(N) 2,000-line Traffic benchmark with count_open control marks (must finish well under 250 ms, NOT 1.7 s!)
+    let bench_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(1, T_DAY1 + 1_000_000, .Fact, .Control, r#"{"kind":"mark","is":"fact","mark":"count_open","count":{"id":"c1"},"process":"helper-42"}"#)
+        make_line(2, T_DAY1 + 2_000_000, .Fact, .Control, r#"{"kind":"mark","is":"fact","mark":"count_open","count":{"id":"c2"},"process":"helper-42"}"#)
+    ]
+    for i in 0..999u64 {
+        let base_seq = 10 + i * 2
+        let cid = if i % 2 == 0 { "c1" } else { "c2" }
+        let conn = (i % 10) + 1
+        let req = (i / 10) + 1
+        bench_lines.push(make_line(base_seq, T_DAY1 + base_seq.to_i64() * 1_000_000, .Fact, .ModelCall, "{\"kind\":\"model_call\",\"is\":\"fact\",\"id\":$conn,\"request\":$req,\"count\":{\"id\":\"$cid\"},\"conversation\":\"Run\",\"provider\":\"anthropic\",\"model\":\"claude-3-7\",\"side\":\"request\",\"bytes_out\":500}"))
+        bench_lines.push(make_line(base_seq + 1, T_DAY1 + (base_seq + 1).to_i64() * 1_000_000, .Fact, .ModelCall, "{\"kind\":\"model_call\",\"is\":\"fact\",\"id\":$conn,\"request\":$req,\"count\":{\"id\":\"$cid\"},\"conversation\":\"Run\",\"model\":\"claude-3-7\",\"side\":\"reply\",\"status\":200,\"tokens_in\":300,\"tokens_out\":100,\"duration_ms\":200}"))
+    }
+    let elapsed_ms: i64 = provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.wall().ns
+        let (b_exs, b_convs) = ravine.lens_reads.prepare_traffic(bench_lines, "atlas", 0)
+        let t1 = std.sys.Clock.wall().ns
+        // All 999 requests paired cleanly across count c1 & c2 under the same helper-42 process!
+        assert b_exs.len() == 999 && b_convs.len() == 1
+        (t1 - t0) / 1_000_000
+    }
+    assert elapsed_ms < 250
+
+    // Verify M4: count_open marks unify request (count c1) + reply (count c2) under the SAME helper process!
+    let split_count: Vec<ravine.presenter.RecordLine> = [
+        make_line(1, T_DAY1 + 1_000_000, .Fact, .Control, r#"{"kind":"mark","is":"fact","mark":"count_open","count":{"id":"c1"},"process":"helper-9"}"#)
+        make_line(2, T_DAY1 + 2_000_000, .Fact, .Control, r#"{"kind":"mark","is":"fact","mark":"count_open","count":{"id":"c2"},"process":"helper-9"}"#)
+        make_line(3, T_DAY1 + 3_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":5,"request":1,"count":{"id":"c1"},"provider":"anthropic","model":"claude-3-7","side":"request"}"#)
+        make_line(4, T_DAY1 + 4_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":5,"request":1,"count":{"id":"c2"},"model":"claude-3-7","side":"reply","status":200}"#)
+    ]
+    let (sc_exs, _) = ravine.lens_reads.prepare_traffic(split_count, "atlas", 0)
+    assert sc_exs.len() == 1 && sc_exs[0].req_seq == .Some(3) && sc_exs[0].rep_seq == .Some(4)
+    assert (ravine.lens_reads.KIND_TRAFFIC & ravine.lens_reads.KIND_CONTROL) != 0
+
+    // 2. M2: Untied calls ("—") with DIFFERENT providers/models MUST NOT claim one call's provider/model in header!
+    let mixed_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(10, T_DAY1 + 10_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#)
+        make_line(11, T_DAY1 + 11_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":2,"request":1,"provider":"openai","model":"gpt-4.1","side":"reply","status":200}"#)
+    ]
+    let (_, mixed_convs) = ravine.lens_reads.prepare_traffic(mixed_lines, "atlas", 0)
+    assert mixed_convs.len() == 1
+    assert mixed_convs[0].provider.is_empty() && mixed_convs[0].model_asked.is_empty()
+    assert !mixed_convs[0].header.contains("anthropic") && !mixed_convs[0].header.contains("openai")
+    assert !mixed_convs[0].header.contains("claude-3-7") && !mixed_convs[0].header.contains("gpt-4.1")
+
+    // 3. M1 + Neon #3: Cross-computer Traffic selection (computer 1 seq 50 vs computer 2 seq 50) & seq == 1_000_000 key safety!
+    let cross_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(50, T_DAY1 + 20_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Child","provider":"openai","model":"gpt-4.1","side":"reply","status":200}"#, .Some(2))
+        make_line(50, T_DAY1 + 10_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Parent","provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#, .Some(1))
+        make_line(1_000_000, T_DAY1 + 30_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":2,"request":1,"conversation":"HighSeq","provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#, .None)
+    ]
+    let (c_exs, c_convs) = ravine.lens_reads.prepare_traffic(cross_lines, "atlas", 0)
+    let c_win = ravine.workspace.Window.of(0, cross_lines.len(), make_rows(move cross_lines), 0)
+    let ch = P2Harness.base(.Dark, c_win)
+    ch.exchanges = c_exs
+    ch.conversations = c_convs
+    let _ = ravine.state.reduce(mut ch.s, .Lens(.Traffic))
+    ch.screen.settle(ch.s)
+
+    // Pick computer 1 seq 50 -> Inspector MUST show claude-3-7 (Parent), NOT gpt-4.1 (Child)!
+    let _ = ch.apply_event(.GuardedPick { target: .ExchangeRow { computer: .Some(1), seq: 50 }, clicked_ns: .None })
+    assert ch.screen.selected_traffic == .Some((.Some(1), 50))
+    let (cw, cshell) = step_scene(ch)
+    assert scene_has_text(cw, "Parent") && scene_has_text(cw, "anthropic")
+    assert scene_lint_findings(cw, ch.look) == "" // also proves seq == 1_000_000 has zero duplicate keys!
+
+    // Pick computer 2 seq 50 -> Inspector MUST switch to gpt-4.1 (Child)!
+    let _ = ch.apply_event(.GuardedPick { target: .ExchangeRow { computer: .Some(2), seq: 50 }, clicked_ns: .None })
+    assert ch.screen.selected_traffic == .Some((.Some(2), 50))
+    redraw(mut cw, ch, mut cshell)
+    assert scene_has_text(cw, "Child") && scene_has_text(cw, "openai")
+
+    // 4. Neon #4: Non-.App span/filter changes in Screen.settle clear unfolded on span switch & reset expanded_sig on filter switch
+    let fold_lines = [make_line(10 - i, T_DAY1 + (10 - i).to_i64() * 1_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"x"}"#) for i in 0..4u64]
+    let fwin = ravine.workspace.Window.of(0, 4, make_rows(move fold_lines, false, 4), 0)
+    let fh = P2Harness.base(.Dark, fwin)
+    let _ = fh.apply_event(.ToggleFold(ravine.workspace.FoldAnchor { computer: .Some(1), seq: 7 }))
+    assert !fh.screen.unfolded.is_empty() && fh.screen.expanded_sig.count == 4
+    // Direct state filter change + settle resets expanded_sig cleanly
+    let _ = ravine.state.reduce(mut fh.s, .Filter(ravine.presenter.Filter { search: "x" }))
+    fh.screen.settle(fh.s)
+    assert fh.screen.expanded_sig == ravine.workspace.FoldSig {}
+    // Direct state span change + settle clears unfolded AND expanded_entries cleanly
+    let _ = ravine.state.reduce(mut fh.s, .Span(.Receipt { from: 1, to: 2 }))
+    fh.screen.settle(fh.s)
+    assert fh.screen.unfolded.is_empty() && fh.screen.expanded_entries.is_empty()
+}

@@ -12,6 +12,57 @@ priv fn field(json: std.json.Value, name: str) -> str {
     ""
 }
 
+priv fn raw_field(json: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = json else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+priv fn str_field(json: std.json.Value, name: str) -> Option<str> {
+    let .Some(.Str(text)) = raw_field(json, name) else { return .None }
+    .Some(text)
+}
+
+priv fn bool_field(json: std.json.Value, name: str) -> Option<bool> {
+    let .Some(.Bool(flag)) = raw_field(json, name) else { return .None }
+    .Some(flag)
+}
+
+/// Strictly parses a non-negative integer JSON number (rejecting booleans, strings, floats, and negatives).
+priv fn json_u64(value: std.json.Value) -> Option<u64> {
+    let .Number(num) = value else { return .None }
+    let text = num.text
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn json_u32(value: std.json.Value) -> Option<u32> {
+    let n = json_u64(value)?
+    if n > std.u32.MAX_U64 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn json_i64(value: std.json.Value) -> Option<i64> {
+    let .Number(num) = value else { return .None }
+    let text = num.text
+    if text.is_empty() { return .None }
+    let start: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    if start >= text.len() { return .None }
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    (try std.num.parse_i64(text)).ok()
+}
+
+priv fn u64_field(json: std.json.Value, name: str) -> Option<u64> { json_u64(raw_field(json, name)?) }
+priv fn u32_field(json: std.json.Value, name: str) -> Option<u32> { json_u32(raw_field(json, name)?) }
+priv fn i64_field(json: std.json.Value, name: str) -> Option<i64> { json_i64(raw_field(json, name)?) }
+
 priv fn scalar(value: std.json.Value) -> str {
     match value {
         .Str(text) => text.clone()
@@ -35,7 +86,199 @@ pub fn size_words(n: u64) -> str {
     if tenths < 100 { "${tenths / 10}.${tenths % 10} $name" } else { "${(tenths + 5) / 10} $name" }
 }
 
-priv fn time_words(ms: u64) -> str { if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" } }
+/// `n` tokens formatted concisely (`840` or `1.4k`).
+pub fn tokens_words(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = std.f64.round(n.to_f64() / 100.0).to_u64()
+    "${tenths / 10}.${tenths % 10}k"
+}
+
+pub fn time_words(ms: u64) -> str { if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" } }
+
+/// Local calendar day label matching `WorkbenchFormat.day`: `"24 Dec"`, or `"24 Dec 2025"` when `ns` is in a
+/// different local year than `now_ns` (when `now_ns != 0`).
+pub fn format_day(ns: i64, now_ns: i64, utc_offset_s: i64) -> str {
+    let dt = std.time.at_offset(std.time.Timestamp { ns }, utc_offset_s).date
+    let mon = std.time.month_short(dt.month)
+    let day_num = dt.day.to_u64()
+    if now_ns != 0 {
+        let now_dt = std.time.at_offset(std.time.Timestamp { ns: now_ns }, utc_offset_s).date
+        if dt.year != now_dt.year {
+            return "$day_num $mon ${dt.year}"
+        }
+    }
+    "$day_num $mon"
+}
+
+/// Local calendar day ordinal at `utc_offset_s`, for detecting day transitions between lines.
+priv fn local_day_key(ns: i64, utc_offset_s: i64) -> i64 {
+    let d = std.time.at_offset(std.time.Timestamp { ns }, utc_offset_s).date
+    std.time.days_from_civil(d)
+}
+
+// Matcher opinions (`opinion-stored-apart`, `reports-matched-to-facts`, `never-shown-as-a-fact`)
+
+/// The record line an opinion targets. Each source numbers its own lines from 1 in each count, so only all three
+/// together name a line.
+@derive(Eq, Show)
+pub enum OpinionTarget {
+    Line { source: str, count: u64, number: u64 }
+    None
+}
+
+/// All seven matcher verdict shapes from `opinions.jsonl`, matching Swift `MatcherOpinion.Verdict`.
+/// An opinion is strictly never a verified fact.
+@derive(Eq, Show)
+pub enum OpinionVerdict {
+    FactMatched { run: u32 }
+    FactUnattributed { reason: str }
+    FactUnverifiedTouched
+    ReportMatched
+    ReportMismatch
+    ReportUnverified { reason: str }
+    Other(str)
+}
+
+/// One decoded matcher opinion stored apart from the record.
+@derive(Eq, Show)
+pub struct MatcherOpinion {
+    pub classifier: str
+    pub version: u32
+    pub process: u64
+    pub target: OpinionTarget
+    pub verdict: OpinionVerdict
+    pub raw: str
+}
+
+/// One pre-formatted display line in the Inspector's `"Opinion · unverified"` section.
+@derive(Eq, Show)
+pub struct OpinionField {
+    pub key: str
+    pub value: str
+    pub is_alert: bool = false
+    pub is_mismatch: bool = false
+}
+
+priv fn decode_opinion_target(json: std.json.Value, source_key: str, count_key: str, num_key: str) -> OpinionTarget {
+    let .Some(source) = str_field(json, source_key) else { return .None }
+    let .Some(count) = u64_field(json, count_key) else { return .None }
+    let .Some(number) = u64_field(json, num_key) else { return .None }
+    if number == 0 { return .None }
+    .Line { source, count, number }
+}
+
+priv fn decode_fact_verdict(value: std.json.Value) -> OpinionVerdict {
+    match value {
+        .Str(s) => if s == "unverified_touched" { .FactUnverifiedTouched } else { .Other(s.clone()) }
+        .Object { .. } => {
+            if u32_field(value, "matched") is .Some(run) { return .FactMatched { run } }
+            if str_field(value, "unattributed") is .Some(reason) { return .FactUnattributed { reason } }
+            .Other(scalar(value))
+        }
+        _ => .Other(scalar(value))
+    }
+}
+
+priv fn decode_report_verdict(value: std.json.Value) -> OpinionVerdict {
+    match value {
+        .Str(s) => if s == "matched" { .ReportMatched } else if s == "mismatch" { .ReportMismatch } else { .Other(s.clone()) }
+        .Object { .. } => {
+            if str_field(value, "unverified") is .Some(reason) { return .ReportUnverified { reason } }
+            .Other(scalar(value))
+        }
+        _ => .Other(scalar(value))
+    }
+}
+
+priv fn decode_presenter_verdict(json: std.json.Value) -> Option<OpinionVerdict> {
+    let .Object { keys, values } = json else { return .None }
+    if keys.len() != 1 { return .None }
+    let kind = keys[0]
+    let val = values[0]
+    let text = match val { .Str(s) => s.clone(), _ => "" }
+    if kind == "fact_matched" {
+        let run: u32 = match val {
+            .Number(num) => {
+                let n = (try std.num.parse_u64(num.text)).ok()?
+                if n > std.u32.MAX.to_u64() { return .None }
+                n.to_u32()
+            }
+            _ => return .None
+        }
+        return .Some(.FactMatched { run })
+    }
+    if kind == "fact_unattributed" { return .Some(.FactUnattributed { reason: text }) }
+    if kind == "fact_unverified_touched" { return .Some(.FactUnverifiedTouched) }
+    if kind == "report_matched" { return .Some(.ReportMatched) }
+    if kind == "report_mismatch" { return .Some(.ReportMismatch) }
+    if kind == "report_unverified" { return .Some(.ReportUnverified { reason: text }) }
+    if kind == "other" { return .Some(.Other(if text.is_empty() { scalar(val) } else { text })) }
+    .None
+}
+
+/// Decodes either the live presenter's single-key tagged verdict JSON (`{"fact_matched":2}`,
+/// `{"report_mismatch":{}}`, etc., per `engine/src/appcore/opinion_log.zig`) OR a full `opinions.jsonl`
+/// envelope line (`classifier`, `version`, `process`, target, `opinion`). Returns `.None` for empty, `null`,
+/// or malformed inputs.
+pub fn MatcherOpinion.decode(raw: str) -> Option<MatcherOpinion> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "null" { return .None }
+    let json = (try std.json.decode<std.json.Value>(trimmed)).ok()?
+    let .Object { .. } = json else { return .None }
+
+    // 1. Live presenter single-key tagged verdict object (`PresenterWire.swift:863-878`).
+    if decode_presenter_verdict(json) is .Some(verdict) {
+        return .Some(MatcherOpinion {
+            classifier: "", version: 0, process: 0, target: .None, verdict, raw: trimmed.clone()
+        })
+    }
+
+    // 2. Full `opinions.jsonl` envelope (`MatcherOpinion.swift`).
+    let classifier = str_field(json, "classifier")?
+    let version = u32_field(json, "version")?
+    let process = u64_field(json, "process")?
+    let opinion_raw = raw_field(json, "opinion")?
+
+    let (target, verdict): (OpinionTarget, OpinionVerdict) = if u32_field(json, "report_index") is .Some(_) {
+        (decode_opinion_target(json, "report_source", "report_count", "report_n"), decode_report_verdict(opinion_raw))
+    } else if u32_field(json, "fact_index") is .Some(_) {
+        (decode_opinion_target(json, "fact_source", "fact_count", "fact_line"), decode_fact_verdict(opinion_raw))
+    } else {
+        return .None
+    }
+    .Some(MatcherOpinion { classifier, version, process, target, verdict, raw: trimmed.clone() })
+}
+
+/// Formats `opinion` for `line` into the Inspector's `"Opinion · unverified"` fields, matching Swift
+/// `WorkbenchRecordFormatter.opinionFields`. Never returns fields for Gaps or Unreadable lines.
+pub fn opinion_fields(line: ravine.presenter.RecordLine, opinion: Option<MatcherOpinion>) -> Vec<OpinionField> {
+    let .Some(row) = line.row else { return [] }
+    let .Some(op) = opinion else { return [] }
+    let fields: Vec<OpinionField> = []
+    match row.shown {
+        .Report => match op.verdict {
+            .ReportMatched => fields.push(OpinionField { key: "matcher", value: "matched · still unverified" })
+            .ReportMismatch => fields.push(OpinionField { key: "matcher", value: "MISMATCH · disagrees with facts", is_alert: true, is_mismatch: true })
+            .ReportUnverified { reason } => fields.push(OpinionField { key: "matcher", value: "unverified · $reason" })
+            .Other(raw) => fields.push(OpinionField { key: "matcher", value: raw.clone() })
+            .FactMatched { .. } | .FactUnattributed { .. } | .FactUnverifiedTouched => return []
+        }
+        .Fact => match op.verdict {
+            .FactMatched { run } => fields.push(OpinionField { key: "matcher", value: "attributed to run $run · opinion, not fact" })
+            .FactUnattributed { reason } => fields.push(OpinionField { key: "matcher", value: "unattributed · $reason" })
+            .FactUnverifiedTouched => fields.push(OpinionField { key: "matcher", value: "unverified process touched", is_alert: true })
+            .Other(raw) => fields.push(OpinionField { key: "matcher", value: raw.clone() })
+            .ReportMatched | .ReportMismatch | .ReportUnverified { .. } => return []
+        }
+        .Gap => return []
+    }
+    if !op.classifier.is_empty() {
+        fields.push(OpinionField { key: "classifier", value: "${op.classifier} v${op.version}" })
+    }
+    fields
+}
+
+// Record line words
 
 /// A line of the record in words.
 @derive(Eq, Show)
@@ -80,10 +323,10 @@ pub fn Words.of(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> Words {
         .Some(.Model) => (ravine.copy.KINDS_MODEL_CALL_LABEL, if field(json, "status").is_empty() { first_of(json, ["model"]) } else { "reply ${field(json, "status")}" })
         .Some(.Tool) => (ravine.copy.KINDS_TOOL_CALL_LABEL, "${first_of(json, ["tool"])} ${field(json, "command")}${field(json, "path")}".trim())
         .Some(.File) => (ravine.copy.KINDS_FILE_CHANGE_LABEL, "${field(json, "op")} ${field(json, "path")}".trim())
-        .Some(.Host) => (ravine.copy.KINDS_HOST_REACHED_LABEL, field(json, "host"))
-        .Some(.Denied) => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${field(json, "host")} refused")
+        .Some(.Host) => (ravine.copy.KINDS_HOST_REACHED_LABEL, host_in(json))
+        .Some(.Denied) => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${host_in(json)} refused")
         // A connection that nobody answered reached no host, and Ravine refused none.
-        .None if line.row is .Some(row) && row.query == .HostReached => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${field(json, "host")} not reached")
+        .None if line.row is .Some(row) && row.query == .HostReached => (ravine.copy.KINDS_HOST_REACHED_LABEL, "${host_in(json)} not reached")
         .None => (ravine.copy.KINDS_CONTROL_LABEL, "${field(json, "kind").replace("_", " ")} ${first_of(json, ["host", "action", "reason", "name"])}".trim())
     }
     let tag = tag_words(line)
@@ -106,8 +349,416 @@ priv fn first_of(json: std.json.Value, names: [str]) -> str {
     ""
 }
 
+priv fn host_in(json: std.json.Value) -> str { first_of(json, ["host", "address"]) }
+
 /// How many lines a gap says are lost, when it says so.
 priv fn missing_in(json: std.json.Value) -> Option<u64> { number(json, ["missing", "lost"]) }
+
+// Run folding, day headers, and cross-fork segment headers
+
+/// Tree connector drawn beside an expanded run's rows.
+@derive(Copy, Eq, Show)
+pub enum FoldBracket { Top, Mid, Bot }
+
+/// One member of a collapsed `FoldedRun`, pre-formatted once on read for the Inspector.
+@derive(Eq, Show)
+pub struct FoldMember {
+    pub row_idx: u64
+    pub seq: u64
+    pub sub: u64 = 0
+    pub computer: Option<u64> = .None
+    pub summary: str
+    pub time: str
+    pub metric: str = ""
+}
+
+/// Cross-fork-safe anchor identifying a collapsible Record run by `(computer, anchor_seq)`.
+@derive(Copy, Eq, Show)
+pub struct FoldAnchor {
+    pub computer: Option<u64> = .None
+    pub seq: u64 = 0
+}
+
+/// >= 3 consecutive record lines sharing a `fold_key` on the same local day and computer segment.
+@derive(Eq, Show)
+pub struct FoldedRun {
+    /// Cross-fork-safe anchor identifying this run (`(oldest.computer, oldest.seq)`).
+    pub anchor: FoldAnchor = FoldAnchor {}
+    /// Stable anchor sequence number (oldest member's `seq`), scoped by `computer`.
+    pub anchor_seq: u64
+    pub newest_idx: u64
+    pub oldest_idx: u64
+    pub newest_seq: u64
+    pub oldest_seq: u64
+    pub computer: Option<u64> = .None
+    pub kind: str
+    pub summary: str
+    pub count: u64
+    pub count_badge: str
+    pub metric: str = ""
+    pub lines_range: str = ""
+    pub from_time: str = ""
+    pub to_time: str = ""
+    pub is_uniform: bool = true
+    pub is_report: bool = false
+    pub spoken: str = ""
+    pub spoken_unverified: str = ""
+    pub spoken_damaged: str = ""
+    /// Members stored oldest-first for the Inspector's `"Lines"` list.
+    pub members: Vec<FoldMember> = []
+}
+
+/// One visual entry in the Record lens list, newest-first.
+@derive(Eq, Show)
+pub enum RecordEntry {
+    /// Cross-fork segment header: `"Computer · <name> · <detail>"`.
+    Segment { id: str, computer: u64, name: str, detail: str, title: str }
+    /// Local calendar day transition divider (`WorkbenchFormat.day`).
+    Day { id: str, label: str, ns: i64 }
+    /// Collapsed run of >= 3 consecutive like rows (`×N folded`).
+    Folded(FoldedRun)
+    /// Single visible line (either standalone, or one member of an expanded run with `bracket`).
+    Line {
+        row_idx: u64, computer: Option<u64>, seq: u64
+        bracket: Option<FoldBracket>, anchor: Option<FoldAnchor>, fold_count: u64, fold_badge: str
+    }
+}
+
+/// Splits `path` into `(is_absolute, directory_components)` excluding the filename. Returns `.None` for bare filenames.
+priv fn file_dir_parts(path: str) -> Option<(bool, Vec<str>)> {
+    if path.is_empty() { return .None }
+    let absolute = path.byte(0) == '/'
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=end {
+        if i == end || path.byte(i) == '/' {
+            if i > start { parts.push(path[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if parts.len() < 2 { return .None }
+    let dirs: Vec<str> = []
+    for i in 0..parts.len() - 1 { dirs.push(parts[i].clone()) }
+    .Some((absolute, dirs))
+}
+
+/// Mechanical directory bucket for folding >= 3 consecutive `file_change` facts, matching Swift `WorkbenchFormat.fileFoldBucket`.
+pub fn file_fold_bucket(path: str) -> str {
+    let .Some((absolute, dirs)) = file_dir_parts(path) else { return "exact|$path" }
+    if absolute && dirs.len() >= 2 && (dirs[0] == "home" || dirs[0] == "Users") {
+        if dirs.len() == 2 { return "exact|$path" }
+        return "dir3|/${dirs[0]}/${dirs[1]}/${dirs[2]}"
+    }
+    let prefix = if absolute { "/" } else { "" }
+    if dirs.len() == 1 { return "dir1|$prefix${dirs[0]}" }
+    "dir2|$prefix${dirs[0]}/${dirs[1]}"
+}
+
+/// Longest common directory prefix shared by `paths`, or the single path when all match.
+pub fn common_file_prefix(paths: [str]) -> Option<(str, bool)> {
+    if paths.is_empty() || paths[0].is_empty() { return .None }
+    let first = paths[0]
+    let all_same = for p in paths { if p != first { break false } } else { true }
+    if all_same { return .Some((first.clone(), true)) }
+    let .Some((first_abs, first_dirs)) = file_dir_parts(first) else { return .Some((first.clone(), false)) }
+    let common = first_dirs
+    for i in 1..paths.len() {
+        let .Some((next_abs, next_dirs)) = file_dir_parts(paths[i]) else { return .None }
+        if next_abs != first_abs { return .None }
+        let k: u64 = 0
+        let limit = std.num.min(common.len(), next_dirs.len())
+        while k < limit && common[k] == next_dirs[k] { k += 1 }
+        if k == 0 { return .None }
+        let kept: Vec<str> = [common[idx].clone() for idx in 0..k]
+        common = kept
+    }
+    let prefix = if first_abs { "/" } else { "" }
+    .Some(("$prefix${std.text.join(common, "/")}/…", false))
+}
+
+/// Key for grouping >= 3 consecutive noisy record lines into a collapsible run, matching Swift
+/// `WorkbenchFormat.foldKey`. Reports use `r|` so an unverified report NEVER folds with a fact.
+/// `model_call`, `control` (checkpoints, operations, lifecycle), gaps, and unreadable lines never fold.
+pub fn fold_key(line: ravine.presenter.RecordLine, words: Words) -> Option<str> {
+    let _ = words
+    let .Some(row) = line.row else { return .None }
+    match row.shown {
+        .Gap => .None
+        .Report => .Some("r|report")
+        .Fact => {
+            let json = parsed(line.raw)
+            match row.query {
+                .HostReached => {
+                    let host = host_in(json)
+                    if host.is_empty() { return .None }
+                    let outcome: ravine.presenter.Outcome = match row.outcome {
+                        .Some(o) => o
+                        .None => {
+                            let raw_out = field(json, "outcome")
+                            if raw_out == "refused" { .Refused }
+                            else if raw_out == "failed" { .Failed }
+                            else { .Reached }
+                        }
+                    }
+                    let how = match outcome {
+                        .Reached => "false"
+                        .Refused => "true"
+                        .Failed => {
+                            let why = field(json, "why")
+                            if why.is_empty() { "failed" } else { "failed:$why" }
+                        }
+                    }
+                    .Some("h|$host|$how")
+                }
+                .ToolCall => {
+                    let tool = field(json, "tool")
+                    if tool.is_empty() { return .None }
+                    let side = field(json, "side")
+                    let target = first_of(json, ["command", "path"])
+                    .Some("t|$tool|$side|$target")
+                }
+                .FileChange => {
+                    let path = field(json, "path")
+                    if path.is_empty() { return .None }
+                    let op = field(json, "op")
+                    let removes = op == "unlink" || op == "delete"
+                    let mode = if removes { "rm" } else { "wr" }
+                    .Some("f|$mode|${file_fold_bucket(path)}")
+                }
+                .ModelCall | .Control | .Gap | .Report => .None
+            }
+        }
+    }
+}
+
+priv fn make_folded_run(
+    rows: [ravine.presenter.RecordLine],
+    words: [Words],
+    start_idx: u64,
+    end_idx: u64,
+    utc_offset_s: i64,
+) -> FoldedRun {
+    // `rows[start_idx..end_idx]` is newest-first: `start_idx` is newest, `end_idx - 1` is oldest.
+    let newest_idx = start_idx
+    let oldest_idx = end_idx - 1
+    let newest = rows[newest_idx]
+    let oldest = rows[oldest_idx]
+    let newest_w = words[newest_idx]
+    let count = end_idx - start_idx
+    let is_report = newest.row is .Some(r) && r.shown == .Report
+
+    let members: Vec<FoldMember> = []
+    let k = end_idx
+    while k > start_idx {
+        k -= 1
+        let l = rows[k]
+        let w = words[k]
+        let t = if l.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
+        members.push(FoldMember {
+            row_idx: k, seq: l.seq, sub: l.sub, computer: l.computer
+            summary: w.summary.clone(), time: t, metric: w.metric.clone()
+        })
+    }
+
+    let (summary, is_uniform, metric): (str, bool, str) = if is_report {
+        ("${ravine.parts.grouped(count)} reports", false, "")
+    } else if newest.row is .Some(r) && r.query == .HostReached {
+        let is_refused = r.outcome == .Some(.Refused)
+            || (r.outcome is .None && field(parsed(newest.raw), "outcome") == "refused")
+        if is_refused {
+            (newest_w.summary.clone(), true, "")
+        } else {
+            let (out_b, in_b, any_b): (u64, u64, bool) = (0, 0, false)
+            for idx in start_idx..end_idx {
+                let j = parsed(rows[idx].raw)
+                if number(j, ["bytes_out"]) is .Some(n) { out_b = out_b.saturating_add(n); any_b = true }
+                if number(j, ["bytes_in"]) is .Some(n) { in_b = in_b.saturating_add(n); any_b = true }
+            }
+            if any_b {
+                (newest_w.summary.clone(), true, "↑ ${size_words(out_b)}  ↓ ${size_words(in_b)}")
+            } else {
+                (newest_w.summary.clone(), true, newest_w.metric.clone())
+            }
+        }
+    } else if newest.row is .Some(r) && r.query == .FileChange {
+        let paths: Vec<str> = []
+        let unique: Vec<str> = []
+        for idx in start_idx..end_idx {
+            let p = field(parsed(rows[idx].raw), "path")
+            if !p.is_empty() {
+                paths.push(p.clone())
+                if !unique.contains(p) { unique.push(p) }
+            }
+        }
+        if common_file_prefix(paths) is .Some((prefix, is_single)) && !is_single {
+            (prefix, false, "${ravine.parts.grouped(unique.len())} files")
+        } else {
+            (newest_w.summary.clone(), true, newest_w.metric.clone())
+        }
+    } else {
+        (newest_w.summary.clone(), true, newest_w.metric.clone())
+    }
+
+    let from_time = if oldest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
+    let to_time = if newest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
+    let count_badge = "×${ravine.parts.grouped(count)} folded"
+    let lines_range = "${ravine.parts.grouped(oldest.seq)} – ${ravine.parts.grouped(newest.seq)}"
+    let spoken = "$summary, folded ${ravine.parts.grouped(count)} lines"
+    let spoken_unverified = if is_report { "unverified reports, nobody checked them, $spoken" } else { spoken.clone() }
+    let spoken_damaged = "$spoken_unverified, record damaged"
+    FoldedRun {
+        anchor: FoldAnchor { computer: oldest.computer, seq: oldest.seq }
+        anchor_seq: oldest.seq, newest_idx, oldest_idx, newest_seq: newest.seq, oldest_seq: oldest.seq
+        computer: newest.computer, kind: newest_w.kind.clone(), summary, count, count_badge, metric
+        lines_range, from_time, to_time, is_uniform, is_report, spoken, spoken_unverified, spoken_damaged, members
+    }
+}
+
+priv fn segment_detail(seg: ravine.presenter.ReceiptSegment) -> str {
+    let start = if seg.forked_at is .Some(f) {
+        "from fork at #$f"
+    } else if seg.after > 0 {
+        "after line ${ravine.parts.grouped(seg.after)}"
+    } else {
+        "from start"
+    }
+    let end = if seg.through > 0 { "line ${ravine.parts.grouped(seg.through)}" } else { "now" }
+    let cut = if seg.is_cut { " · incomplete" } else { "" }
+    "$start → $end$cut"
+}
+
+/// Builds newest-first `RecordEntry` items from `answer` + `words`, inserting cross-fork segment headers
+/// (`"Computer · <name> · <detail>"`), local day transition headers (`WorkbenchFormat.day`), and >= 3 run folding
+/// with `┌`/`│`/`└` brackets for anchors present in `unfolded`.
+pub fn build_record_entries(
+    answer: ravine.presenter.RecordRows,
+    words: [Words],
+    unfolded: [FoldAnchor],
+    utc_offset_s: i64,
+    now_ns: i64,
+) -> Vec<RecordEntry> {
+    let rows = answer.rows
+    if rows.is_empty() { return [] }
+    let ref_ns: i64 = if now_ns != 0 {
+        now_ns
+    } else {
+        let found: i64 = 0
+        for r in rows {
+            if r.row is .Some(rr) { found = rr.time_ns; break }
+        }
+        found
+    }
+
+    // Check whether lines actually span multiple computer scopes or explicit multi-segment receipts.
+    let distinct_computers: Vec<u64> = []
+    for r in rows {
+        let cid = r.computer ?? 0
+        if !distinct_computers.contains(cid) { distinct_computers.push(cid) }
+    }
+    let show_segments = distinct_computers.len() > 1 || (answer.segments.len() > 1 && rows.any { r => r.computer is .Some(_) })
+
+    let entries: Vec<RecordEntry> = []
+    let prev_day: Option<i64> = .None
+    let i: u64 = 0
+    while i < rows.len() {
+        // Determine contiguous slice for the same computer scope.
+        let scope_id = rows[i].computer ?? 0
+        let slice_end = i + 1
+        while slice_end < rows.len() && (rows[slice_end].computer ?? 0) == scope_id {
+            slice_end += 1
+        }
+
+        if show_segments {
+            let seg_name = "computer #$scope_id"
+            let seg_det = ""
+            for seg in answer.segments {
+                if seg.computer == scope_id {
+                    if !seg.name.is_empty() { seg_name = seg.name.clone() }
+                    seg_det = segment_detail(seg)
+                    break
+                }
+            }
+            let title = if seg_det.is_empty() { "Computer · $seg_name" } else { "Computer · $seg_name · $seg_det" }
+            entries.push(.Segment {
+                id: "seg:$scope_id:$i", computer: scope_id, name: seg_name, detail: seg_det, title
+            })
+        }
+
+        // Walk newest-first within this computer slice, grouping >= 3 consecutive same-day same-fold_key lines.
+        let cur = i
+        while cur < slice_end {
+            let cur_day: Option<i64> = if rows[cur].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s)) } else { .None }
+            let k = fold_key(rows[cur], words[cur])
+            let run_end = cur + 1
+            if k is .Some(key_str) {
+                while run_end < slice_end {
+                    let next_day: Option<i64> = if rows[run_end].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s)) } else { .None }
+                    if cur_day != next_day { break }
+                    if fold_key(rows[run_end], words[run_end]) != .Some(key_str.clone()) { break }
+                    run_end += 1
+                }
+            }
+
+            // Emit day divider when local calendar day changes from the previous emitted item.
+            if cur_day is .Some(d) {
+                if prev_day is .Some(pd) && pd != d {
+                    let ns = if rows[cur].row is .Some(rr) { rr.time_ns } else { 0 }
+                    entries.push(.Day { id: "day:$scope_id:${rows[cur].seq}", label: format_day(ns, ref_ns, utc_offset_s), ns })
+                }
+                prev_day = .Some(d)
+            }
+
+            let run_len = run_end - cur
+            if run_len >= 3 {
+                let anchor = FoldAnchor { computer: rows[run_end - 1].computer, seq: rows[run_end - 1].seq }
+                let is_open = unfolded.any { a => a == anchor }
+                if !is_open && !unfolded.is_empty() {
+                    for m in cur..run_end {
+                        let cand = FoldAnchor { computer: rows[m].computer, seq: rows[m].seq }
+                        if unfolded.any({ a => a == cand }) { is_open = true; break }
+                    }
+                }
+                if is_open {
+                    let badge = "×${ravine.parts.grouped(run_len)} ⌄"
+                    for m in cur..run_end {
+                        let bracket: FoldBracket = if m == cur { .Top } else if m + 1 == run_end { .Bot } else { .Mid }
+                        entries.push(.Line {
+                            row_idx: m, computer: rows[m].computer, seq: rows[m].seq
+                            bracket: .Some(bracket), anchor: .Some(anchor), fold_count: run_len
+                            fold_badge: if bracket == .Top { badge.clone() } else { "" }
+                        })
+                    }
+                } else {
+                    entries.push(.Folded(make_folded_run(rows, words, cur, run_end, utc_offset_s)))
+                }
+            } else {
+                for m in cur..run_end {
+                    entries.push(.Line {
+                        row_idx: m, computer: rows[m].computer, seq: rows[m].seq
+                        bracket: .None, anchor: .None, fold_count: 0, fold_badge: ""
+                    })
+                }
+            }
+            cur = run_end
+        }
+        i = slice_end
+    }
+    entries
+}
+
+/// Builds 1:1 un-folded entries for a partial paged raw-line window so `window.first..window.first + rows.len()`
+/// maps 1:1 into `0..window.count` with zero unreachable rows or blank trailing gaps.
+priv fn build_paged_entries(rows: [ravine.presenter.RecordLine]) -> Vec<RecordEntry> {
+    [
+        RecordEntry.Line {
+            row_idx: i, computer: rows[i].computer, seq: rows[i].seq
+            bracket: .None, anchor: .None, fold_count: 0, fold_badge: ""
+        }
+        for i in 0..rows.len()
+    ]
+}
 
 /// The lines read for the record's list, newest first: the list has `count`, and the first here is number `first`
 /// of them.
@@ -128,6 +779,10 @@ pub struct Window {
     /// Pre-formatted `"Use #P → #T"` label and span when `NotOnTheWay` has a causal parent `P`.
     pub receipt_fix_label: str = ""
     pub receipt_fix_span: Option<ravine.parts.Span> = .None
+    /// Pre-built visual entries (with folding, day dividers, and cross-fork segments) for zero-alloc frames.
+    pub entries: Vec<RecordEntry> = []
+    /// Clock offset used when formatting `words` and `entries`.
+    pub utc_offset_s: i64 = 0
 }
 
 priv fn fork_notice_of(segments: [ravine.presenter.ReceiptSegment]) -> (str, bool) {
@@ -160,18 +815,75 @@ priv fn default_receipt_notice(status: Option<ravine.presenter.ReceiptStatus>) -
     }
 }
 
+/// Whether `w` holds only a partial raw-line page of a larger record (`first > 0`, `has_more`, or `count > rows.len()`).
+/// Paged windows stay 1:1 raw-line indexed so every line in `0..w.count` stays reachable across page turns;
+/// full held records (`!w.is_paged()`) fold `>= 3` consecutive runs in one unified entry-index space (`0..entries.len()`).
+pub fn Window.is_paged(w: Window) -> bool {
+    w.first > 0 || w.answer.has_more || w.count > w.answer.rows.len()
+}
+
+/// Returns the entry-space index representing `(computer, seq)` in `entries` (offset by `w.first` when paged),
+/// matching both standalone/expanded lines and collapsed `FoldedRun` members.
+pub fn Window.entry_index_of(w: Window, entries: [RecordEntry], computer: Option<u64>, seq: u64) -> Option<u64> {
+    for eidx in 0..entries.len() {
+        match entries[eidx] {
+            .Line { computer: lc, seq: ls, .. } => {
+                if lc == computer && ls == seq { return .Some(w.first + eidx) }
+            }
+            .Folded(run) => {
+                if run.members.any({ m => m.computer == computer && m.seq == seq }) {
+                    return .Some(w.first + eidx)
+                }
+            }
+            .Day { .. } | .Segment { .. } => {}
+        }
+    }
+    .None
+}
+
+/// Stable `(computer, seq)` anchor for entry `top` (walking past divider headers), returning the oldest/anchor
+/// member for a `FoldedRun` so arrival deltas count entries (e.g. +1 for 20 newly folded lines, never +20).
+pub fn top_anchor(entries: [RecordEntry], top: u64) -> Option<(Option<u64>, u64)> {
+    let i = top
+    while i < entries.len() {
+        match entries[i] {
+            .Line { computer, seq, .. } => return .Some((computer, seq))
+            .Folded(run) => return .Some((run.anchor.computer, run.anchor.seq))
+            .Day { .. } | .Segment { .. } => { i += 1 }
+        }
+    }
+    .None
+}
+
 pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRows, utc_offset_s: i64) -> Window {
     let missing: u64 = 0
     let has_gap = answer.may_lack_lines
     for line in answer.rows {
         if line.kind() != .Some(.Gap) { continue }
         has_gap = true
-        missing += missing_in(parsed(line.raw)) ?? 0
+        missing = missing.saturating_add(missing_in(parsed(line.raw)) ?? 0)
     }
     let words = [Words.of(line, utc_offset_s) for line in answer.rows]
     let (fork_notice, fork_is_cut) = fork_notice_of(answer.segments)
     let receipt_notice = default_receipt_notice(answer.receipt_status)
-    Window { first, count, words, missing, has_gap, fork_notice, fork_is_cut, receipt_notice, answer }
+    let is_paged = first > 0 || answer.has_more || count > answer.rows.len()
+    let entries = if is_paged {
+        build_paged_entries(answer.rows)
+    } else {
+        let none_unfolded: [FoldAnchor; 0] = []
+        build_record_entries(answer, words, none_unfolded, utc_offset_s, 0)
+    }
+    Window { first, count, words, missing, has_gap, fork_notice, fork_is_cut, receipt_notice, entries, utc_offset_s, answer }
+}
+
+/// Rebuilds `window.entries` with `unfolded` anchors and optional `now_ns` reference year.
+pub fn Window.rebuild_entries(mut window: Window, unfolded: [FoldAnchor], utc_offset_s: i64, now_ns: i64) {
+    window.utc_offset_s = utc_offset_s
+    window.entries = if window.is_paged() {
+        build_paged_entries(window.answer.rows)
+    } else {
+        build_record_entries(window.answer, window.words, unfolded, utc_offset_s, now_ns)
+    }
 }
 
 /// Pre-formats the receipt diagnostic notice and optional causal parent fix for `span` and `bench`, once on read,
@@ -207,8 +919,48 @@ pub fn Window.row_of(window: Window, line: ravine.state.LineSelection) -> u64 {
     window.first + window.answer.rows[0].seq.saturating_sub(line.seq)
 }
 
-/// The line the inspector shows: the fields it holds, and its text as it is stored.
-pub struct Inspected { pub line: ravine.presenter.RecordLine, pub words: Words, pub fields: Vec<(str, str)> }
+/// Finds the visual `RecordEntry` index holding `line` (including inside a collapsed `FoldedRun`).
+pub fn entry_index_of(entries: [RecordEntry], rows: [ravine.presenter.RecordLine], line: ravine.state.LineSelection) -> Option<u64> {
+    for idx in 0..entries.len() {
+        match entries[idx] {
+            .Segment { .. } | .Day { .. } => {}
+            .Line { row_idx, .. } => {
+                if row_idx < rows.len() && rows[row_idx].seq == line.seq && rows[row_idx].sub == line.sub {
+                    return .Some(idx)
+                }
+            }
+            .Folded(run) => {
+                for m in run.members {
+                    if m.seq == line.seq && m.sub == line.sub { return .Some(idx) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The line the inspector shows: the fields it holds, its decoded matcher opinion (never a fact), cross-lens jump
+/// targets, and its text as it is stored.
+pub struct Inspected {
+    pub line: ravine.presenter.RecordLine
+    pub words: Words
+    pub fields: Vec<(str, str)>
+    /// Decoded matcher opinion from `InspectedLine.opinion` (0 or 1 item; strictly unverified, never shown as a fact).
+    pub opinions: Vec<MatcherOpinion> = []
+    /// Pre-formatted rows for the Inspector's `"Opinion · unverified"` section.
+    pub opinion_fields: Vec<OpinionField> = []
+    /// Cross-lens jump target for a fact `file_change` whose path was not cut (empty when none).
+    pub jump_diff_path: str = ""
+    /// Cross-lens jump target for a fact `host_reached` (empty when none).
+    pub jump_network_host: str = ""
+    /// Cross-lens jump flag for a fact `model_call` or `tool_call`.
+    pub jump_traffic: bool = false
+}
+
+/// Returns the decoded matcher opinion attached to `inspected`, if any.
+pub fn Inspected.opinion(inspected: Inspected) -> Option<MatcherOpinion> {
+    if inspected.opinions.is_empty() { .None } else { .Some(inspected.opinions[0].clone()) }
+}
 
 pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i64) -> Inspected {
     let line = ravine.presenter.RecordLine {
@@ -216,13 +968,45 @@ pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i
         text_more: answer.text_more, spoken: answer.spoken.clone(), spoken_more: answer.spoken_more, raw: answer.raw.clone()
     }
     let fields: Vec<(str, str)> = []
-    // A line that does not read has no fields: its stored bytes are not taken for any.
-    if line.row is .Some(_) && parsed(answer.raw) is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if !(keys[i] == "v" || keys[i] == "seq" || keys[i] == "is" || keys[i] == "kind" || keys[i] == "computer") { fields.push((keys[i].clone(), scalar(values[i]))) }
+    let opinions: Vec<MatcherOpinion> = []
+    let op_fields: Vec<OpinionField> = []
+    let jump_diff_path = ""
+    let jump_network_host = ""
+    let jump_traffic = false
+
+    // A line that does not read has no fields, no opinion, and no cross-lens targets: its stored bytes are never parsed.
+    if line.row is .Some(row) {
+        let json = parsed(answer.raw)
+        if json is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if !(keys[i] == "v" || keys[i] == "seq" || keys[i] == "is" || keys[i] == "kind" || keys[i] == "computer") {
+                    fields.push((keys[i].clone(), scalar(values[i])))
+                }
+            }
+        }
+        let op = MatcherOpinion.decode(answer.opinion)
+        op_fields = opinion_fields(line, op)
+        if !op_fields.is_empty() && op is .Some(decoded) { opinions.push(decoded) }
+        if row.shown == .Fact {
+            match row.query {
+                .FileChange => {
+                    let path_cut = bool_field(json, "path_cut") ?? false
+                    let path = field(json, "path")
+                    if !path_cut && !path.is_empty() { jump_diff_path = path }
+                }
+                .HostReached => {
+                    let host = host_in(json)
+                    if !host.is_empty() { jump_network_host = host }
+                }
+                .ModelCall | .ToolCall => jump_traffic = true
+                .Control | .Gap | .Report => {}
+            }
         }
     }
-    Inspected { words: Words.of(line, utc_offset_s), line, fields }
+    Inspected {
+        words: Words.of(line, utc_offset_s), line, fields
+        opinions, opinion_fields: op_fields, jump_diff_path, jump_network_host, jump_traffic
+    }
 }
 
 /// The text of the line inspected that the Mac's own text view shows and that Copy JSON copies: as it is
@@ -266,29 +1050,472 @@ pub fn contains_ci(text: str, query: str) -> bool {
     false
 }
 
-/// A host the record says a computer reached or was refused, and what passed. `last_seq` is the latest line
-/// that names it.
-@derive(Eq, Show)
-pub struct HostTotal { pub host: str, pub reached: u64 = 0, pub refused: u64 = 0, pub sent: u64 = 0, pub received: u64 = 0, pub last_seq: u64 = 0 }
+/// Lexicographical UTF-8 byte order (`< 0` if `a < b`, `0` if equal, `> 0` if `a > b`).
+priv fn cmp_str(a: str, b: str) -> i32 {
+    let limit = std.num.min(a.len(), b.len())
+    for i in 0..limit {
+        let (ba, bb) = (a.byte(i), b.byte(i))
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
 
-/// The hosts of `lines`, in the order they were last named.
-pub fn host_totals(lines: [ravine.presenter.RecordLine]) -> Vec<HostTotal> {
+// Network lens models
+
+/// One `host_reached` line belonging to a `HostTotal`, pre-formatted for the Network Inspector `"Lines"` list.
+@derive(Eq, Show)
+pub struct HostLine {
+    pub seq: u64
+    pub sub: u64 = 0
+    pub computer: Option<u64> = .None
+    pub word: str
+    pub trail: str
+    pub time_ns: i64 = 0
+    pub is_refused: bool = false
+    pub is_failed: bool = false
+    pub raw: str = ""
+}
+
+/// A host the record says a computer reached, was refused, or failed to reach, and what passed. `last_seq` is
+/// the latest line that names it.
+@derive(Eq, Show)
+pub struct HostTotal {
+    pub host: str
+    pub reached: u64 = 0
+    pub refused: u64 = 0
+    pub failed: u64 = 0
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub uncounted: u64 = 0
+    pub last_seq: u64 = 0
+    pub last_computer: Option<u64> = .None
+    pub lines: Vec<HostLine> = []
+}
+
+/// Formats bytes for a Network host column/field, accounting for both uncounted open TLS connections
+/// (`"—"` when 0, `"≥ ..."` otherwise, matching `NetworkHostTally.swift:109-120`) and record gaps.
+pub fn network_bytes_text(has_gap: bool, bytes: u64, uncounted: u64) -> str {
+    if uncounted > 0 {
+        return if bytes == 0 { "—" } else { "≥ ${size_words(bytes)}" }
+    }
+    if has_gap { "≥ ${size_words(bytes)}" } else { size_words(bytes) }
+}
+
+/// Detects whether `lines` is ordered newest-first without being fooled by cross-fork sequence resets
+/// (checks same-computer pairs first, falling back to timestamp comparison).
+priv fn is_descending_rows(lines: [ravine.presenter.RecordLine]) -> bool {
+    if lines.len() < 2 { return false }
+    for i in 0..lines.len() - 1 {
+        if lines[i].computer == lines[i + 1].computer && lines[i].seq != lines[i + 1].seq {
+            return lines[i].seq > lines[i + 1].seq
+        }
+    }
+    let first_ns: Option<i64> = .None
+    let last_ns: Option<i64> = .None
+    for l in lines {
+        if l.row is .Some(r) {
+            if first_ns is .None { first_ns = .Some(r.time_ns) }
+            last_ns = .Some(r.time_ns)
+        }
+    }
+    if first_ns is .Some(a) && last_ns is .Some(b) { return a > b }
+    false
+}
+
+/// Whether `a` sorts before `b` in `NetworkHostTally.of` order: most-reached first, then most-refused, then
+/// alphabetically by host name.
+priv fn host_before(a: HostTotal, b: HostTotal) -> bool {
+    if a.reached != b.reached { return a.reached > b.reached }
+    if a.refused != b.refused { return a.refused > b.refused }
+    cmp_str(a.host, b.host) < 0
+}
+
+/// The hosts of `lines`, sorted most-reached first (then most-refused, then alphabetically, matching Swift
+/// `NetworkHostTally.of`), tracking `failed` counts, deduplicating paired `ended`/`closed` TLS connections, and
+/// collecting matching `host_reached` lines for the Network Inspector.
+pub fn host_totals_at(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<HostTotal> {
     let totals: Vec<HostTotal> = []
-    for line in lines {
-        let kind = line.kind()
-        if !(kind is .Some(.Host) | .Some(.Denied)) { continue }
+    // Track open TLS connections `(host_idx, computer, conn_id)` so paired `way: "ended"` + `way: "closed"`
+    // count as one reach.
+    let begun: Vec<(u64, u64, u64)> = []
+    let ended_no_id: Vec<u64> = []
+
+    // Process in oldest-first order so paired `ended` -> `closed` match cleanly even on cross-fork receipts.
+    let is_desc = is_descending_rows(lines)
+    for step in 0..lines.len() {
+        let idx = if is_desc { lines.len() - 1 - step } else { step }
+        let line = lines[idx]
+        let .Some(row) = line.row else { continue }
+        if row.shown != .Fact || row.query != .HostReached { continue }
         let json = parsed(line.raw)
-        let host = field(json, "host")
+        let host = host_in(json)
+        if host.is_empty() { continue }
         let at = totals.find_index { total => total.host == host } ?? totals.len()
-        if at == totals.len() { totals.push(HostTotal { host, last_seq: line.seq }) }
-        if kind == .Some(.Denied) { totals[at].refused += 1 } else { totals[at].reached += 1 }
-        totals[at].sent += number(json, ["bytes_out"]) ?? 0
-        totals[at].received += number(json, ["bytes_in"]) ?? 0
+        if at == totals.len() {
+            totals.push(HostTotal { host: host.clone(), last_seq: line.seq, last_computer: line.computer })
+            ended_no_id.push(0)
+        }
+        // Oldest-first processing: each later line is newer for this host.
+        totals[at].last_seq = line.seq
+        totals[at].last_computer = line.computer
+        let outcome: ravine.presenter.Outcome = match row.outcome {
+            .Some(o) => o
+            .None => {
+                let raw_out = field(json, "outcome")
+                if raw_out == "refused" { .Refused }
+                else if raw_out == "failed" { .Failed }
+                else { .Reached }
+            }
+        }
+        let way = field(json, "way")
+        let out_b = number(json, ["bytes_out"])
+        let in_b = number(json, ["bytes_in"])
+        let moved = out_b is .Some(_) || in_b is .Some(_)
+        let clock = ravine.parts.clock(row.time_ns, utc_offset_s)
+
+        let word = match outcome {
+            .Refused => {
+                totals[at].refused = totals[at].refused.saturating_add(1)
+                "refused"
+            }
+            .Failed => {
+                totals[at].failed = totals[at].failed.saturating_add(1)
+                let why = field(json, "why")
+                if why.is_empty() { "not reached" } else { why.replace("_", " ") }
+            }
+            .Reached => {
+                if way == "ended" {
+                    totals[at].reached = totals[at].reached.saturating_add(1)
+                    if number(json, ["id"]) is .Some(cid) {
+                        let key = (at, line.computer ?? 0, cid)
+                        if begun.contains(key) {
+                            totals[at].uncounted = totals[at].uncounted.saturating_add(1)
+                        } else {
+                            begun.push(key)
+                        }
+                    } else {
+                        ended_no_id[at] = ended_no_id[at].saturating_add(1)
+                    }
+                    "reached"
+                } else if way == "closed" {
+                    let matched = false
+                    if number(json, ["id"]) is .Some(cid) {
+                        let key = (at, line.computer ?? 0, cid)
+                        if begun.find_index({ b => b == key }) is .Some(bi) {
+                            let _ = try { begun.remove(bi)? } catch { std.NotFound { .. } => (0u64, 0u64, 0u64) }
+                            matched = true
+                        }
+                    } else if ended_no_id[at] > 0 {
+                        ended_no_id[at] -= 1
+                        matched = true
+                    }
+                    if !matched { totals[at].reached = totals[at].reached.saturating_add(1) }
+                    totals[at].sent = totals[at].sent.saturating_add(out_b ?? 0)
+                    totals[at].received = totals[at].received.saturating_add(in_b ?? 0)
+                    "ended"
+                } else {
+                    totals[at].reached = totals[at].reached.saturating_add(1)
+                    totals[at].sent = totals[at].sent.saturating_add(out_b ?? 0)
+                    totals[at].received = totals[at].received.saturating_add(in_b ?? 0)
+                    "reached"
+                }
+            }
+        }
+        let trail = if outcome == .Refused || !moved {
+            clock
+        } else {
+            "↑ ${size_words(out_b ?? 0)} ↓ ${size_words(in_b ?? 0)}"
+        }
+        totals[at].lines.push(HostLine {
+            seq: line.seq, sub: line.sub, computer: line.computer, word, trail, time_ns: row.time_ns
+            is_refused: outcome == .Refused, is_failed: outcome == .Failed, raw: line.raw.clone()
+        })
+    }
+    for (at, _, _) in begun { totals[at].uncounted = totals[at].uncounted.saturating_add(1) }
+    for at in 0..totals.len() { totals[at].uncounted = totals[at].uncounted.saturating_add(ended_no_id[at]) }
+
+    // Stable insertion sort by most-reached first, then most-refused, then host ascending.
+    for i in 1..totals.len() {
+        let j = i
+        while j > 0 && host_before(totals[j], totals[j - 1]) {
+            totals.swap(j - 1, j)
+            j -= 1
+        }
     }
     totals
 }
 
-/// A call to a model: what was asked, what came back and how many tools it used.
+/// The hosts of `lines`, sorted most-reached first (tie-broken alphabetically) at UTC.
+pub fn host_totals(lines: [ravine.presenter.RecordLine]) -> Vec<HostTotal> { host_totals_at(lines, 0) }
+
+/// Whether a search for `query` finds the host.
+pub fn host_matches(total: HostTotal, query: str) -> bool { contains_ci(total.host, query) }
+
+// Diff recorded-change lines
+
+/// One recorded `file_change` fact line linked to a Diff path for the Diff Inspector `"Recorded changes"` section.
+@derive(Eq, Show)
+pub struct DiffFileLine {
+    pub seq: u64
+    pub sub: u64 = 0
+    pub computer: Option<u64> = .None
+    pub path: str
+    pub old_path: str = ""
+    pub op: str
+    pub size_text: str = "—"
+    pub summary: str = ""
+    pub time: str = ""
+    pub raw: str = ""
+}
+
+/// Extracts all fact `file_change` lines from `lines` (newest-first) for matching against Diff paths.
+pub fn diff_file_lines_of(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<DiffFileLine> {
+    let out: Vec<DiffFileLine> = []
+    for line in lines {
+        let .Some(row) = line.row else { continue }
+        if row.shown != .Fact || row.query != .FileChange { continue }
+        let json = parsed(line.raw)
+        let path = field(json, "path")
+        let old_path = field(json, "old_path")
+        if path.is_empty() && old_path.is_empty() { continue }
+        let op = field(json, "op")
+        let op_word = if op.is_empty() { "change" } else { op }
+        let removes = op_word == "unlink" || op_word == "delete"
+        let size_text = if removes { "—" } else if number(json, ["size"]) is .Some(n) { size_words(n) } else { "—" }
+        let summary = "$op_word · $size_text"
+        let time = ravine.parts.clock(row.time_ns, utc_offset_s)
+        out.push(DiffFileLine {
+            seq: line.seq, sub: line.sub, computer: line.computer, path, old_path, op: op_word, size_text, summary, time
+            raw: line.raw.clone()
+        })
+    }
+    out
+}
+
+priv fn exact_normalized_path_eq(a: str, b: str) -> bool {
+    let sa: u64 = 0
+    while sa < a.len() && a.byte(sa) == '/' { sa += 1 }
+    let sb: u64 = 0
+    while sb < b.len() && b.byte(sb) == '/' { sb += 1 }
+    let la = a.len() - sa
+    let lb = b.len() - sb
+    if la != lb || la == 0 { return false }
+    for i in 0..la {
+        if a.byte(sa + i) != b.byte(sb + i) { return false }
+    }
+    true
+}
+
+/// Whether `file_line` refers to Diff path `diff_path` by exact normalized path equality (ignoring leading `/`),
+/// allocation-free so warm Diff Inspector frames stay at 0 heap allocations.
+pub fn diff_line_matches_path(file_line: DiffFileLine, diff_path: str) -> bool {
+    if diff_path.is_empty() { return false }
+    exact_normalized_path_eq(file_line.path, diff_path)
+        || (!file_line.old_path.is_empty() && exact_normalized_path_eq(file_line.old_path, diff_path))
+}
+
+/// Escapes `s` as an RFC 8259 JSON string value (without surrounding quotes).
+pub fn json_escape(s: str) -> str {
+    let hex: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    let run_start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc = match b {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            _ => if b < 0x20u8 { "\\u00${hex[(b >> 4).to_u64()]}${hex[(b & 0x0fu8).to_u64()]}" } else { "" }
+        }
+        if !esc.is_empty() {
+            if i > run_start { out.push(s[run_start..i]) }
+            out.push(esc)
+            run_start = i + 1
+        }
+    }
+    if run_start < s.len() { out.push(s[run_start..s.len()]) }
+    out
+}
+
+// Traffic lens models
+
+/// Finds ASCII `needle` inside UTF-8 `haystack` starting at `from` using byte comparison only
+/// (safe for all multibyte UTF-8 text: ASCII bytes `< 0x80` never appear inside multibyte sequences).
+priv fn find_ascii(haystack: str, from: u64, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || from + nlen > haystack.len() { return .None }
+    let limit = haystack.len() - nlen
+    for i in from..=limit {
+        let matched = for j in 0..nlen {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn starts_with_ascii_at(haystack: str, at: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if at + plen > haystack.len() { return false }
+    for j in 0..plen {
+        if haystack.byte(at + j) != prefix.byte(j) { return false }
+    }
+    true
+}
+
+priv fn unquoted(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn fact_str(fact: str, prefix: str) -> Option<str> {
+    if !fact.starts_with(prefix) { return .None }
+    .Some(unquoted(fact[prefix.len()..fact.len()].clone()))
+}
+
+priv fn fact_u64(fact: str, prefix: str) -> Option<u64> {
+    if !fact.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    let end = start
+    while end < fact.len() && fact.byte(end) >= '0' && fact.byte(end) <= '9' { end += 1 }
+    if end == start { return .None }
+    (try std.num.parse_u64(fact[start..end])).ok()
+}
+
+/// UTF-8-safe port of Swift `TrafficFactParser.toolField(key, in: fact)`: walks `index`, `runs`, then
+/// `kind`/`id`/`name`, rejecting ambiguous delimiter marks that appear more than once in the tail.
+pub fn fact_tool_field(fact: str, key: str) -> Option<str> {
+    let keys: Vec<str> = if fact.starts_with("tool_call ") {
+        ["kind", "id", "name"]
+    } else if fact.starts_with("tool_declared ") {
+        ["kind", "name"]
+    } else {
+        return .None
+    }
+    let pos = find_ascii(fact, 0, " ")?
+    let fixed: [str; 2] = ["index", "runs"]
+    for name in fixed {
+        let mark = " $name="
+        if !starts_with_ascii_at(fact, pos, mark) { return .None }
+        pos += mark.len()
+        let val_end = find_ascii(fact, pos, " ") ?? fact.len()
+        if name == key { return .Some(fact[pos..val_end].clone()) }
+        pos = val_end
+    }
+    for at in 0..keys.len() {
+        let name = keys[at]
+        let mark = " $name="
+        if !starts_with_ascii_at(fact, pos, mark) { continue }
+        pos += mark.len()
+        // Find the first subsequent key delimiter present in `fact[pos..]`.
+        let next_pos: Option<u64> = .None
+        let next_mark = ""
+        for k in (at + 1)..keys.len() {
+            let cand = " ${keys[k]}="
+            if find_ascii(fact, pos, cand) is .Some(found) {
+                next_pos = .Some(found)
+                next_mark = cand
+                break
+            }
+        }
+        let val_end = fact.len()
+        let next_after = fact.len()
+        if next_pos is .Some(found) {
+            // Reject ambiguous delimiter appearing more than once in the rest of the fact.
+            if find_ascii(fact, found + next_mark.len(), next_mark) is .Some(_) { return .None }
+            val_end = found
+            next_after = found
+        } else if val_end >= pos + 9 && starts_with_ascii_at(fact, val_end - 9, " cut=true") {
+            val_end -= 9
+        }
+        if name == key {
+            let v = unquoted(fact[pos..val_end].clone())
+            return if v.is_empty() { .None } else { .Some(v) }
+        }
+        pos = next_after
+    }
+    .None
+}
+
+/// Extracts `name` from boundary `tool_call ... name=...` / `tool_declared ... name=...` facts safely.
+priv fn fact_tool_name(fact: str) -> Option<str> { fact_tool_field(fact, "name") }
+
+priv fn traffic_conversation_of(json: std.json.Value) -> str {
+    let direct = first_of(json, ["conversation_id", "conversation", "thread_id", "session_id"])
+    if !direct.is_empty() { return direct }
+    let fact = field(json, "fact")
+    fact_str(fact, "conversation=") ?? ""
+}
+
+priv fn traffic_request_of(json: std.json.Value) -> str {
+    let direct = first_of(json, ["request", "call", "request_id"])
+    if !direct.is_empty() { return direct }
+    let fact = field(json, "fact")
+    fact_str(fact, "request=") ?? (fact_str(fact, "request_id=") ?? "")
+}
+
+priv fn traffic_model_asked_of(json: std.json.Value) -> str {
+    let asked = field(json, "model_asked")
+    if !asked.is_empty() { return asked }
+    let side = field(json, "side")
+    let direct = field(json, "model")
+    if !direct.is_empty() && side != "reply" { return direct }
+    fact_str(field(json, "fact"), "model_asked=") ?? ""
+}
+
+priv fn traffic_model_answered_of(json: std.json.Value) -> str {
+    let ans = field(json, "model_answered")
+    if !ans.is_empty() { return ans }
+    let side = field(json, "side")
+    let direct = field(json, "model")
+    if !direct.is_empty() && side == "reply" { return direct }
+    fact_str(field(json, "fact"), "model_answered=") ?? ""
+}
+
+priv fn traffic_tokens_in_of(json: std.json.Value) -> Option<u64> {
+    if number(json, ["tokens_in"]) is .Some(n) { return .Some(n) }
+    let fact = field(json, "fact")
+    if fact_u64(fact, "tokens.input=") is .Some(n) { return .Some(n) }
+    fact_u64(fact, "tokens.in=")
+}
+
+priv fn traffic_tokens_out_of(json: std.json.Value) -> Option<u64> {
+    if number(json, ["tokens_out"]) is .Some(n) { return .Some(n) }
+    let fact = field(json, "fact")
+    if fact_u64(fact, "tokens.output=") is .Some(n) { return .Some(n) }
+    fact_u64(fact, "tokens.out=")
+}
+
+priv fn traffic_tool_name_of(json: std.json.Value) -> str {
+    let direct = field(json, "tool")
+    if !direct.is_empty() { return direct }
+    fact_tool_name(field(json, "fact")) ?? ""
+}
+
+/// One `tool_call` line associated with a model exchange, pre-formatted for the Traffic Inspector.
+@derive(Eq, Show)
+pub struct TrafficToolCall {
+    pub seq: u64
+    pub sub: u64 = 0
+    pub computer: Option<u64> = .None
+    pub name: str
+    pub side: str = ""
+    pub exit_code: Option<i64> = .None
+    pub target: str = ""
+    pub duration_ms: Option<u64> = .None
+    pub time_ns: i64 = 0
+    pub summary: str = ""
+    pub trail: str = ""
+    pub is_alert: bool = false
+}
+
+/// A call to a model: what was asked, what came back, and every tool call it made.
 @derive(Eq, Show)
 pub struct Exchange {
     pub call: str
@@ -302,39 +1529,607 @@ pub struct Exchange {
     /// The tools it used and what each was asked, as their lines say it: no row shows them, and a search finds the
     /// call by them.
     pub tool_names: str = ""
+    pub conversation: str = "—"
+    pub request_text: str = ""
+    pub computer: Option<u64> = .None
+    pub provider: str = ""
+    pub model_asked: str = ""
+    pub bytes_out: Option<u64> = .None
+    pub req_seq: Option<u64> = .None
+    pub req_time_ns: i64 = 0
+    pub req_time: str = ""
+    pub model_answered: str = ""
+    pub tokens_in: Option<u64> = .None
+    pub tokens_out: Option<u64> = .None
+    pub duration_ms: Option<u64> = .None
+    pub rep_seq: Option<u64> = .None
+    pub rep_time: str = ""
+    pub tool_calls: Vec<TrafficToolCall> = []
+    pub raw: str = ""
+    /// Collision-free row key combining `(computer, seq)` across cross-fork segments.
+    pub row_key: u64 = 0
 }
 
-/// Whether a search for `query` finds the host.
-pub fn host_matches(total: HostTotal, query: str) -> bool { contains_ci(total.host, query) }
+/// Packs `(computer, seq)` into a collision-free row key across cross-fork segments.
+pub fn scoped_row_key(computer: Option<u64>, seq: u64) -> u64 {
+    ((computer ?? 0) << 40) ^ seq
+}
+
+priv fn count_id_of(json: std.json.Value) -> str {
+    let .Some(cval) = raw_field(json, "count") else { return "" }
+    field(cval, "id")
+}
+
+priv struct HelperRunTable {
+    by_count: Map<str, str> = Map.new()
+    first_run: Map<u64, str> = Map.new()
+}
+
+/// Builds `(computer, count_id) -> helper_run_id` ONCE in O(N), parsing JSON only on `.Control` lines.
+priv fn build_helper_runs(lines: [ravine.presenter.RecordLine], is_desc: bool) -> HelperRunTable {
+    let table = HelperRunTable {}
+    let started: Map<u64, bool> = Map.new()
+    for step in 0..lines.len() {
+        let idx = if is_desc { lines.len() - 1 - step } else { step }
+        let l = lines[idx]
+        let .Some(r) = l.row else { continue }
+        if r.shown != .Fact || r.query != .Control { continue }
+        let comp = l.computer ?? 0
+        let j = parsed(l.raw)
+        let k = field(j, "kind")
+        if k == "mark" && field(j, "mark") == "count_open" {
+            let cid = count_id_of(j)
+            let proc = field(j, "process")
+            if !cid.is_empty() && !proc.is_empty() {
+                table.by_count.insert("$comp|$cid", proc.clone())
+                if (started.lookup(comp) ?? false) == false && table.first_run.get_view(comp) is .None {
+                    table.first_run.insert(comp, proc)
+                }
+            }
+        } else if k == "computer_state" {
+            let st = field(j, "state")
+            if st == "setting_up" || st == "starting" || st == "restoring" || st == "stopped" {
+                started.insert(comp, true)
+            }
+        }
+    }
+    table
+}
+
+priv fn helper_run_lookup(table: HelperRunTable, target_comp: Option<u64>, count_id: str) -> str {
+    if count_id.is_empty() { return "" }
+    let comp = target_comp ?? 0
+    if table.by_count.get_view("$comp|$count_id") is .Some(proc) { return proc.to_owned() }
+    if table.first_run.get_view(comp) is .Some(first) { return first.to_owned() }
+    "count $count_id"
+}
+
+/// Builds the scoped Traffic call key matching Swift `TrafficCallKey`:
+/// `(computer, connection_id, helper_run, request_id)` when a connection `id` is present;
+/// otherwise `(computer, conversation, request_id)` or `(computer, words.call)`.
+/// Never merges two connections or two computers sharing the same bare request number.
+priv fn traffic_call_identity(
+    line: ravine.presenter.RecordLine,
+    json: std.json.Value,
+    word_call: str,
+    runs: HelperRunTable,
+) -> Option<(str, str)> {
+    let comp = line.computer ?? 0
+    let req_raw = traffic_request_of(json)
+    let conn_id = field(json, "id")
+    if !req_raw.is_empty() {
+        if !conn_id.is_empty() {
+            let run = helper_run_lookup(runs, line.computer, count_id_of(json))
+            return .Some(("conn|$comp|$run|$conn_id|$req_raw", "$conn_id·$req_raw"))
+        }
+        let conv = traffic_conversation_of(json)
+        let scope_key = if !conv.is_empty() {
+            "conv|$comp|$conv|$req_raw"
+        } else if !word_call.is_empty() {
+            "w|$comp|$word_call"
+        } else {
+            "req|$comp|$req_raw"
+        }
+        return .Some((scope_key, req_raw))
+    }
+    if !word_call.is_empty() {
+        return .Some(("w|$comp|$word_call", word_call.clone()))
+    }
+    .None
+}
+
+/// One conversation group in the Traffic lens, holding its exchanges newest-first.
+@derive(Eq, Show)
+pub struct TrafficConversation {
+    pub id: str
+    pub computer: Option<u64> = .None
+    pub conversation: str
+    pub is_named: bool = false
+    pub provider: str = ""
+    pub model_asked: str = ""
+    pub model_answered: str = ""
+    pub header: str = ""
+    pub exchanges: Vec<Exchange> = []
+}
 
 /// Whether a search for `query` finds the call.
 pub fn exchange_matches(exchange: Exchange, query: str) -> bool {
-    contains_ci(exchange.call, query) || contains_ci(exchange.model, query) || contains_ci(exchange.status, query)
+    contains_ci(exchange.call, query) || contains_ci(exchange.model, query) || contains_ci(exchange.model_asked, query)
+        || contains_ci(exchange.model_answered, query) || contains_ci(exchange.provider, query)
+        || contains_ci(exchange.conversation, query) || contains_ci(exchange.status, query)
         || contains_ci(exchange.metric, query) || contains_ci(exchange.tool_names, query)
 }
 
-/// The model calls of `lines`, the latest first.
-pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Exchange> {
+/// Whether `conv` or any of its exchanges matches `query`.
+pub fn conversation_matches(conv: TrafficConversation, query: str) -> bool {
+    if contains_ci(conv.conversation, query) || contains_ci(conv.provider, query)
+        || contains_ci(conv.model_asked, query) || contains_ci(conv.model_answered, query)
+    {
+        return true
+    }
+    conv.exchanges.any { ex => exchange_matches(ex, query) }
+}
+
+priv fn format_exchange_metric(ex: Exchange) -> str {
+    let parts: Vec<str> = []
+    if ex.tokens_in is .Some(ti) { parts.push("${tokens_words(ti)} in") }
+    if ex.tokens_out is .Some(to) { parts.push("${tokens_words(to)} out") }
+    if ex.duration_ms is .Some(ms) { parts.push(time_words(ms)) }
+    if !parts.is_empty() { return std.text.join(parts, " · ") }
+    ex.metric.clone()
+}
+
+/// The model calls of `lines`, the latest first, populated with full Request, Reply, Tool calls, and raw JSON.
+/// Runs in O(N) using hash maps and a single `HelperRunTable` pre-pass, handling both oldest-first and newest-first
+/// input slices without cross-connection or cross-fork collisions.
+pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_offset_s: i64) -> Vec<Exchange> {
+    if lines.is_empty() { return [] }
     let calls: Vec<Exchange> = []
-    for i in 0..lines.len() {
+    let call_index: Map<str, u64> = Map.new()
+    let req_no_id_index: Map<str, u64> = Map.new()
+    let newest_order: Vec<u64> = []
+    let replied_keys: Map<str, bool> = Map.new()
+    let turn_counts: Map<str, u64> = Map.new()
+    let is_desc = is_descending_rows(lines)
+    let runs = build_helper_runs(lines, is_desc)
+
+    // O(N) pre-pass: record conversation names only for lines that mention a conversation/thread/session field.
+    let conv_by_key: Map<str, str> = Map.new()
+    for step in 0..lines.len() {
+        let i = if is_desc { lines.len() - 1 - step } else { step }
         let kind = lines[i].kind()
         let .Some(row) = lines[i].row else { continue }
-        if !(kind is .Some(.Model) | .Some(.Tool)) || words[i].call.is_empty() { continue }
-        let at = calls.find_index { call => call.call == words[i].call } ?? calls.len()
-        if at == calls.len() { calls.push(Exchange { call: words[i].call.clone(), seq: row.seq, time_ns: row.time_ns }) }
+        if row.shown != .Fact || !(kind is .Some(.Model) | .Some(.Tool)) { continue }
+        let raw = lines[i].raw
+        if !raw.contains("conversation") && !raw.contains("thread_id") && !raw.contains("session_id") { continue }
+        let json = parsed(raw)
+        let conv = traffic_conversation_of(json)
+        if conv.is_empty() { continue }
+        let .Some((ck, _)) = traffic_call_identity(lines[i], json, words[i].call, runs) else { continue }
+        conv_by_key.insert(ck, conv)
+    }
+
+    // Main chronological (oldest-first) O(N) pass: WebSocket turns, request/reply pairing, and newest seq/time.
+    for step in 0..lines.len() {
+        let i = if is_desc { lines.len() - 1 - step } else { step }
+        let kind = lines[i].kind()
+        let .Some(row) = lines[i].row else { continue }
+        if row.shown != .Fact { continue }
+        if !(kind is .Some(.Model) | .Some(.Tool)) { continue }
+        let json = parsed(lines[i].raw)
+        let .Some((base_key, req_disp)) = traffic_call_identity(lines[i], json, words[i].call, runs) else { continue }
+
+        // WebSocket turn splitting (`TrafficCallTurns` in `TrafficConversation.swift:200-213`).
+        let side = field(json, "side")
+        let fact = field(json, "fact")
+        if !fact.is_empty() {
+            if side == "request" {
+                if replied_keys.remove(base_key) is .Some(_) {
+                    let next_turn = (turn_counts.lookup(base_key) ?? 1) + 1
+                    turn_counts.insert(base_key.clone(), next_turn)
+                }
+            } else if side == "reply" && (fact.starts_with("tokens.") || fact.starts_with("stop=") || fact.starts_with("failure=")) {
+                replied_keys.insert(base_key.clone(), true)
+            }
+        }
+
+        let turn: u64 = turn_counts.lookup(base_key) ?? 1
+        let full_key = if turn > 1 { "$base_key#t$turn" } else { base_key.clone() }
+        let req_text = if turn > 1 { "$req_disp·$turn" } else { req_disp }
+
+        // Match an exchange in O(1); also match a tool_call omitting `conversation` when neither names connection `id`.
+        let at = call_index.lookup(full_key) ?? calls.len()
+        if at == calls.len() && kind == .Some(.Tool) && field(json, "id").is_empty() && traffic_conversation_of(json).is_empty() {
+            let req_only = traffic_request_of(json)
+            if !req_only.is_empty() {
+                let comp = lines[i].computer ?? 0
+                if req_no_id_index.lookup("$comp|$req_only") is .Some(ci) {
+                    at = ci
+                }
+            }
+        }
+
+        let conv_raw = traffic_conversation_of(json)
+        let known_conv = if !conv_raw.is_empty() {
+            conv_raw
+        } else if conv_by_key.get_view(base_key) is .Some(cv) {
+            cv.to_owned()
+        } else {
+            ""
+        }
+        let display_call = if !words[i].call.is_empty() {
+            words[i].call.clone()
+        } else {
+            req_text.clone()
+        }
+
+        if at == calls.len() {
+            let conv_label = if known_conv.is_empty() { "—" } else { known_conv.clone() }
+            calls.push(Exchange {
+                call: display_call, seq: row.seq, time_ns: row.time_ns, conversation: conv_label, request_text: req_text.clone()
+                computer: lines[i].computer, raw: lines[i].raw.clone(), row_key: scoped_row_key(lines[i].computer, row.seq)
+            })
+            call_index.insert(full_key, at)
+            if field(json, "id").is_empty() && !req_text.is_empty() {
+                let comp = lines[i].computer ?? 0
+                if req_no_id_index.lookup("$comp|$req_text") is .None {
+                    req_no_id_index.insert("$comp|$req_text", at)
+                }
+            }
+            newest_order.push(step)
+        } else {
+            if calls[at].conversation == "—" && !known_conv.is_empty() {
+                calls[at].conversation = known_conv
+            }
+            if step >= newest_order[at] {
+                newest_order[at] = step
+                calls[at].seq = row.seq
+                calls[at].time_ns = row.time_ns
+                calls[at].row_key = scoped_row_key(lines[i].computer, row.seq)
+            }
+        }
+
         if kind == .Some(.Tool) {
-            calls[at].tools += 1
+            if fact.starts_with("tool_declared ") { continue }
+            // Count each tool call once (never double-count reply lines and never count `tool_declared`).
+            let is_counted = if !fact.is_empty() {
+                fact.starts_with("tool_call ")
+            } else {
+                side == "request" || side.is_empty()
+            }
+            if is_counted { calls[at].tools = calls[at].tools.saturating_add(1) }
             if !calls[at].tool_names.is_empty() { calls[at].tool_names.push("\n") }
             calls[at].tool_names.push(words[i].summary)
+            let name = traffic_tool_name_of(json)
+            let tool_word = if name.is_empty() { "tool" } else { name }
+            let target = first_of(json, ["target", "command", "path"])
+            let exit_code: Option<i64> = if i64_field(json, "exit") is .Some(c) { .Some(c) } else { i64_field(json, "exit_code") }
+            let dur = number(json, ["ms", "duration_ms"])
+            let summary: str = if !fact.is_empty() {
+                if fact.starts_with("tool_call ") {
+                    if target.is_empty() { tool_word.clone() } else { "$tool_word · $target" }
+                } else {
+                    fact.clone()
+                }
+            } else if exit_code is .Some(c) {
+                if target.is_empty() { "$tool_word · reply · exit $c" } else { "$tool_word · exit $c · $target" }
+            } else if side == "reply" {
+                if target.is_empty() { "$tool_word · reply" } else { "$tool_word · reply · $target" }
+            } else {
+                let pieces: Vec<str> = [tool_word.clone()]
+                if !side.is_empty() { pieces.push(side.clone()) }
+                if !target.is_empty() { pieces.push(target.clone()) }
+                std.text.join(pieces, " · ")
+            }
+            let trail = if side == "reply" && dur is .Some(ms) { time_words(ms) } else { ravine.parts.clock(row.time_ns, utc_offset_s) }
+            let is_alert = (exit_code is .Some(c) && c != 0) || (bool_field(json, "denied") ?? false)
+            calls[at].tool_calls.push(TrafficToolCall {
+                seq: row.seq, sub: lines[i].sub, computer: lines[i].computer, name: tool_word, side, exit_code
+                target, duration_ms: dur, time_ns: row.time_ns, summary, trail, is_alert
+            })
             continue
         }
-        let json = parsed(lines[i].raw)
-        if calls[at].model.is_empty() { calls[at].model = field(json, "model") }
-        if calls[at].status.is_empty() { calls[at].status = field(json, "status") }
-        if calls[at].metric.is_empty() { calls[at].metric = words[i].metric.clone() }
+
+        let st = field(json, "status")
+        let provider = first_of(json, ["provider", "host"])
+        let m_asked = traffic_model_asked_of(json)
+        let m_ans = traffic_model_answered_of(json)
+        let b_out = number(json, ["bytes_out"])
+        let t_in = traffic_tokens_in_of(json)
+        let t_out = traffic_tokens_out_of(json)
+        let dur = number(json, ["ms", "duration_ms"])
+
+        if !provider.is_empty() { calls[at].provider = provider }
+        if !m_asked.is_empty() {
+            calls[at].model_asked = m_asked.clone()
+            calls[at].model = m_asked
+        }
+        if !m_ans.is_empty() { calls[at].model_answered = m_ans }
+        if !st.is_empty() { calls[at].status = st.clone() }
+        if b_out is .Some(_) { calls[at].bytes_out = b_out }
+        if t_in is .Some(_) { calls[at].tokens_in = t_in }
+        if t_out is .Some(_) { calls[at].tokens_out = t_out }
+        if dur is .Some(_) { calls[at].duration_ms = dur }
+        if calls[at].metric.is_empty() && !words[i].metric.is_empty() { calls[at].metric = words[i].metric.clone() }
+
+        let is_request_side = side == "request" || (side.is_empty() && st.is_empty())
+        if is_request_side {
+            if calls[at].req_seq is .None {
+                calls[at].req_seq = .Some(row.seq)
+                calls[at].req_time_ns = row.time_ns
+                calls[at].req_time = ravine.parts.clock(row.time_ns, utc_offset_s)
+                calls[at].raw = lines[i].raw.clone()
+            }
+        } else {
+            if fact.is_empty() || calls[at].rep_seq is .None {
+                calls[at].rep_seq = .Some(row.seq)
+                calls[at].rep_time = ravine.parts.clock(row.time_ns, utc_offset_s)
+            }
+        }
     }
-    calls
+
+    // O(N) bucket sort by `newest_order` descending (every exchange owns a distinct final `step` in `0..lines.len()`).
+    let bucket: Vec<Option<u64>> = Vec.filled(lines.len(), .None)
+    for ci in 0..calls.len() {
+        let ord = newest_order[ci]
+        if ord < bucket.len() { bucket[ord] = .Some(ci) }
+    }
+    let ordered: Vec<Exchange> = []
+    let pos = bucket.len()
+    while pos > 0 {
+        pos -= 1
+        if bucket[pos] is .Some(ci) {
+            let ex = calls[ci].clone()
+            if ex.model.is_empty() && !ex.model_answered.is_empty() { ex.model = ex.model_answered.clone() }
+            if ex.tokens_in is .Some(_) || ex.tokens_out is .Some(_) || ex.duration_ms is .Some(_) {
+                ex.metric = format_exchange_metric(ex)
+            }
+            ordered.push(move ex)
+        }
+    }
+    ordered
 }
+
+/// The model calls of `lines`, the latest first (at UTC).
+pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Exchange> { exchanges_at(lines, words, 0) }
+
+/// Returns the single non-empty value if all non-empty items agree, or `""` when none exist or values disagree.
+priv fn shared_non_empty(vals: [str]) -> str {
+    let found = ""
+    for v in vals {
+        if v.is_empty() { continue }
+        if found.is_empty() {
+            found = v.clone()
+        } else if found != v {
+            return ""
+        }
+    }
+    found
+}
+
+priv fn conversation_summary(
+    exs: [Exchange],
+    is_named: bool,
+    conversation: str,
+    computer_name: str,
+) -> (str, str, str, str) {
+    let providers = [ex.provider.clone() for ex in exs]
+    let asked_all = [ex.model_asked.clone() for ex in exs]
+    let ans_all = [ex.model_answered.clone() for ex in exs]
+    let shared_provider = shared_non_empty(providers)
+    let shared_asked = shared_non_empty(asked_all)
+    let shared_ans = shared_non_empty(ans_all)
+    // Both model names come from the newest call that names a model when all calls agree (matching Swift).
+    let model_call_idx: Option<u64> = exs.find_index { ex => !ex.model_asked.is_empty() || !ex.model_answered.is_empty() }
+    let m_asked = if model_call_idx is .Some(mi) && !shared_asked.is_empty() { exs[mi].model_asked.clone() } else { "" }
+    let m_ans = if model_call_idx is .Some(mi) && !shared_ans.is_empty() { exs[mi].model_answered.clone() } else { "" }
+    let n = exs.len()
+    let count_word = if n == 1 { "1 request" } else { "${ravine.parts.grouped(n)} requests" }
+    let parts: Vec<str> = [if is_named { "Conversation $conversation" } else { "Conversation —" }, count_word]
+    if !shared_provider.is_empty() { parts.push(shared_provider.clone()) }
+    if !computer_name.is_empty() { parts.push(computer_name.clone()) }
+    if !m_asked.is_empty() { parts.push("asks for $m_asked") }
+    if !m_ans.is_empty() && m_ans != m_asked { parts.push("answered by $m_ans") }
+    (shared_provider, m_asked, m_ans, std.text.join(parts, " · "))
+}
+
+/// Groups `exchanges` (newest-first) into `TrafficConversation` sections in O(N), newest-active conversation first.
+/// Only shows provider/model in the conversation header when all calls in the conversation agree (never misattributing
+/// one call's provider or model to mixed-provider/model calls).
+pub fn traffic_conversations(exchanges: [Exchange], computer_name: str) -> Vec<TrafficConversation> {
+    let groups: Vec<TrafficConversation> = []
+    let group_ix: Map<str, u64> = Map.new()
+    for ex in exchanges {
+        let cid = ex.computer ?? 0
+        let gid = "$cid|${ex.conversation}"
+        let at = group_ix.lookup(gid) ?? groups.len()
+        if at == groups.len() {
+            groups.push(TrafficConversation {
+                id: gid.clone(), computer: ex.computer, conversation: ex.conversation.clone()
+                is_named: ex.conversation != "—"
+                exchanges: []
+            })
+            group_ix.insert(gid, at)
+        }
+        groups[at].exchanges.push(ex.clone())
+    }
+    for g in mut groups {
+        let (provider, m_asked, m_ans, header) = conversation_summary(g.exchanges, g.is_named, g.conversation, computer_name)
+        g.provider = provider
+        g.model_asked = m_asked
+        g.model_answered = m_ans
+        g.header = header
+    }
+    groups
+}
+
+// Extension Strip panel cards
+
+/// One key/value chip of a `summary` widget, with optional `(N not priced)` suffix.
+@derive(Eq, Show)
+pub struct PanelSummaryChip {
+    pub id: str = ""
+    pub label: str
+    pub value: str
+    pub is_null: bool = false
+    pub unpriced_note: str = ""
+}
+
+/// One column of a `table` or `list` panel widget.
+@derive(Eq, Show)
+pub struct PanelGridColumn {
+    pub id: str = ""
+    pub label: str
+    pub right_align: bool = false
+}
+
+/// All three `PanelWidget` shapes pre-formatted for zero-alloc rendering in the Traffic lens Extension Strip.
+@derive(Eq, Show)
+pub enum PanelCardWidget {
+    Summary { id: str, items: Vec<PanelSummaryChip> }
+    Table { id: str, columns: Vec<PanelGridColumn>, rows: Vec<Vec<str>>, groups: u64, truncated: bool, more_badge: str }
+    List { id: str, columns: Vec<PanelGridColumn>, rows: Vec<Vec<str>>, seen: u64, truncated: bool, more_badge: str }
+}
+
+/// One panel card shown above Traffic calls.
+@derive(Eq, Show)
+pub struct PanelCard {
+    pub id: str = ""
+    pub extension: str = ""
+    pub badge: str = ""
+    pub title: str = ""
+    pub counted: u64 = 0
+    pub skipped: u64 = 0
+    pub calls_split: u64 = 0
+    pub unpriced: u64 = 0
+    pub notes: str = ""
+    pub is_empty: bool = false
+    pub widgets: Vec<PanelCardWidget> = []
+    pub error: str = ""
+}
+
+priv fn panel_value_text(value: std.json.Value) -> str {
+    match value {
+        .Null => "—"
+        .Str(text) => text.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(n) => n.text.clone()
+        .List(_) | .Object { .. } => std.json.encode(value)
+    }
+}
+
+priv fn panel_value_is_number(value: std.json.Value) -> bool { value is .Number(_) }
+
+priv fn panel_value_is_zero(value: std.json.Value) -> bool {
+    match value {
+        .Null => true
+        .Number(n) => n.text == "0" || n.text == "0.0" || n.text == "-0"
+        _ => false
+    }
+}
+
+priv fn panel_more_badge(truncated: bool, total: u64, shown: u64, capped: bool) -> str {
+    if !truncated { return "" }
+    if total > shown {
+        return "+${ravine.parts.grouped(total - shown)} ${ravine.copy.PANELS_MORE}"
+    }
+    if capped { ravine.copy.PANELS_MORE_CAPPED } else { ravine.copy.PANELS_MORE }
+}
+
+/// Converts a wire `PanelView` into a render-ready `PanelCard`, preserving `id`, `title`,
+/// `skipped`, `calls_split`, `unpriced`, and all three widget shapes (`summary`, `table`, `list`).
+pub fn PanelCard.of(view: ravine.presenter.PanelView, extension: str, badge: str) -> PanelCard {
+    let unpriced = view.unpriced_total()
+    let note_parts: Vec<str> = []
+    if view.skipped > 0 { note_parts.push("${ravine.parts.grouped(view.skipped)} skipped") }
+    if view.calls_split > 0 { note_parts.push("${ravine.parts.grouped(view.calls_split)} split") }
+    if unpriced > 0 { note_parts.push("${ravine.parts.grouped(unpriced)} ${ravine.copy.PANELS_NOT_PRICED}") }
+    let notes = std.text.join(note_parts, " · ")
+
+    let all_empty = true
+    let widgets: Vec<PanelCardWidget> = []
+    for w in view.widgets {
+        let wid = if w.id is .Some(s) { s.clone() } else { "" }
+        match w.widget_kind() {
+            .Summary => {
+                let chips: Vec<PanelSummaryChip> = []
+                for item in w.items {
+                    if !panel_value_is_zero(item.value) { all_empty = false }
+                    let unpriced_note = if item.unpriced is .Some(n) && n > 0 {
+                        "(${ravine.parts.grouped(n)} ${ravine.copy.PANELS_NOT_PRICED})"
+                    } else { "" }
+                    let item_id = if item.id is .Some(s) { s.clone() } else { "" }
+                    chips.push(PanelSummaryChip {
+                        id: item_id, label: item.label.clone(), value: panel_value_text(item.value)
+                        is_null: item.value is .Null, unpriced_note
+                    })
+                }
+                widgets.push(.Summary { id: wid, items: chips })
+            }
+            .Table => {
+                if !w.rows.is_empty() { all_empty = false }
+                let cols: Vec<PanelGridColumn> = []
+                for c in 0..w.columns.len() {
+                    let is_num = w.rows.any { r => c < r.len() && panel_value_is_number(r[c]) }
+                    let cid = if w.columns[c].id is .Some(s) { s.clone() } else { "" }
+                    cols.push(PanelGridColumn { id: cid, label: w.columns[c].label.clone(), right_align: is_num })
+                }
+                let text_rows: Vec<Vec<str>> = [
+                    [if c < r.len() { panel_value_text(r[c]) } else { "—" } for c in 0..w.columns.len()]
+                    for r in w.rows
+                ]
+                let more_badge = panel_more_badge(w.truncated, w.groups, w.rows.len(), true)
+                widgets.push(.Table { id: wid, columns: cols, rows: text_rows, groups: w.groups, truncated: w.truncated, more_badge })
+            }
+            .List => {
+                if !w.rows.is_empty() { all_empty = false }
+                let cols: Vec<PanelGridColumn> = []
+                for c in 0..w.columns.len() {
+                    let is_num = w.rows.any { r => c < r.len() && panel_value_is_number(r[c]) }
+                    let cid = if w.columns[c].id is .Some(s) { s.clone() } else { "" }
+                    cols.push(PanelGridColumn { id: cid, label: w.columns[c].label.clone(), right_align: is_num })
+                }
+                let text_rows: Vec<Vec<str>> = [
+                    [if c < r.len() { panel_value_text(r[c]) } else { "—" } for c in 0..w.columns.len()]
+                    for r in w.rows
+                ]
+                let more_badge = panel_more_badge(w.truncated, w.seen, w.rows.len(), false)
+                widgets.push(.List { id: wid, columns: cols, rows: text_rows, seen: w.seen, truncated: w.truncated, more_badge })
+            }
+            .Other => {}
+        }
+    }
+    let is_empty = view.counted == 0 && all_empty
+    let badge_text = if badge.is_empty() { extension.clone() } else { badge.clone() }
+    let title = if view.title.is_empty() { view.id.clone() } else { view.title.clone() }
+    PanelCard {
+        id: view.id.clone(), extension: extension.clone(), badge: badge_text, title
+        counted: view.counted, skipped: view.skipped, calls_split: view.calls_split, unpriced
+        notes, is_empty, widgets
+    }
+}
+
+/// Named fields for building an error/stale `PanelCard`.
+pub struct PanelError {
+    pub id: str
+    pub extension: str
+    pub badge: str = ""
+    pub title: str = ""
+    pub error: str
+}
+
+/// Creates a readable error/stale panel card when `Ask.Panel` returned an error code.
+pub fn PanelCard.error_card(info: PanelError) -> PanelCard {
+    PanelCard {
+        id: info.id.clone()
+        extension: info.extension.clone()
+        badge: if info.badge.is_empty() { info.extension.clone() } else { info.badge.clone() }
+        title: if info.title.is_empty() { info.id.clone() } else { info.title.clone() }
+        error: info.error.clone()
+    }
+}
+
+// Chamber, Diff gaps, Since, and Spine Bench
 
 /// The particles of the aperture's chamber, and the words of each.
 pub struct Chamber { pub counts: ravine.presenter.StratumCounts, pub marks: Vec<ravine.parts.Particle> = [], pub words: Vec<str> = [] }
@@ -601,6 +2396,16 @@ pub fn Bench.is_break(bench: Bench, computer: Option<u64>, seq: u64) -> bool {
 pub fn Bench.before(bench: Bench, number: u64) -> Option<u64> {
     for checkpoint in bench.checkpoints {
         if checkpoint.number == number { return checkpoint.parent }
+    }
+    .None
+}
+
+/// The next checkpoint after `number` along `bench.checkpoints` in chronological order.
+pub fn Bench.after(bench: Bench, number: u64) -> Option<u64> {
+    for i in 0..bench.checkpoints.len() {
+        if bench.checkpoints[i].number == number && i + 1 < bench.checkpoints.len() {
+            return .Some(bench.checkpoints[i + 1].number)
+        }
     }
     .None
 }
