@@ -83,93 +83,123 @@ fstab_field() {
   printf '%s' "${path//$'\t'/\\011}"
 }
 
-# Sets ownership and mode on an existing directory without following symlinks (O_DIRECTORY|O_NOFOLLOW
-# + fchown/fchmod when python3 is available, else verified chown -h / chmod fallback).
+# Refuses any path component (from / down to the final component) that is a symbolic link.
+refuse_symlink_components() {
+  local label="$1" path="$2" cur="" part
+  while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+    path="${path%/}"
+  done
+  case "$path" in
+    /*) ;;
+    *) die "$label ($path) must be an absolute path" ;;
+  esac
+  local IFS=/
+  for part in ${path#/}; do
+    [ -n "$part" ] || continue
+    [ "$part" != ".." ] || die "$label ($path) must not contain '..'"
+    cur="$cur/$part"
+    [ ! -L "$cur" ] || die "$label ($path) traverses symbolic link $cur"
+  done
+}
+
+# Sets ownership and mode on an existing directory by walking every component from `/` with
+# `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` so neither intermediate nor leaf symlinks
+# can ever be followed, then applying `fchown`/`fchmod` on the opened fd. When the optional 5th
+# argument is `1`, also requires `st.st_dev != parent_st.st_dev` (an actual mount point root).
 set_dir_owner_mode() {
-  local dir="$1" owner="$2" group="$3" mode="$4"
+  local dir="$1" owner="$2" group="$3" mode="$4" require_mountpoint="${5:-0}"
   check_path "DIR" "$dir"
-  refuse_symlink "DIR" "$dir"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$dir" "$owner" "$group" "$mode" <<'PY' || return 1
+  refuse_symlink_components "DIR" "$dir"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "linux-setup-xfs-store: python3 is required for TOCTOU-safe ownership/mode changes on $dir" >&2
+    return 1
+  fi
+  python3 - "$dir" "$owner" "$group" "$mode" "$require_mountpoint" <<'PY' || return 1
 import errno
-import fcntl
 import os
 import stat
 import sys
 
-path, uid_s, gid_s, mode_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+path, uid_s, gid_s, mode_s, req_mnt_s = sys.argv[1:6]
 uid, gid, mode = int(uid_s), int(gid_s), int(mode_s, 8)
-expected = os.path.realpath(path)
-flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-fd = os.open(path, flags)
+req_mnt = req_mnt_s == "1"
+
+if not path.startswith("/"):
+    raise OSError(errno.EINVAL, "path must be absolute", path)
+parts = [p for p in path.split("/") if p and p != "."]
+if not parts or ".." in parts:
+    raise OSError(errno.EINVAL, "invalid path components", path)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+dfd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+fd = -1
 try:
+    for part in parts[:-1]:
+        next_fd = os.open(part, dir_flags, dir_fd=dfd)
+        os.close(dfd)
+        dfd = next_fd
+    parent_st = os.fstat(dfd)
+    fd = os.open(parts[-1], dir_flags, dir_fd=dfd)
     st = os.fstat(fd)
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(errno.ENOTDIR, "not a directory", path)
-    if sys.platform.startswith("linux"):
-        fd_path = os.readlink(f"/proc/self/fd/{fd}")
-    elif sys.platform == "darwin":
-        buf = fcntl.fcntl(fd, 50, b"\x00" * 1024)  # F_GETPATH
-        fd_path = os.fsdecode(buf.split(b"\x00", 1)[0])
-    else:
-        fd_path = expected
-    if fd_path != expected:
-        raise OSError(errno.ELOOP, f"path changed during open ({fd_path} != {expected})", path)
+    if req_mnt and st.st_dev == parent_st.st_dev:
+        raise OSError(errno.EINVAL, "directory is not a mount point", path)
     os.fchown(fd, uid, gid)
     os.fchmod(fd, mode)
 finally:
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
+    os.close(dfd)
 PY
-    return 0
-  fi
-  [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
-  chown -h "$owner:$group" "$dir" || return 1
-  [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
-  chmod "$mode" "$dir"
 }
 
-# Sets ownership and mode on an existing regular file without following symlinks.
+# Sets ownership and mode on an existing regular file by walking every parent component from `/`
+# with `O_DIRECTORY | O_NOFOLLOW` and opening the leaf with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+# (so a FIFO never hangs), verifying `S_ISREG` before `fchown`/`fchmod`.
 set_file_owner_mode() {
   local file="$1" owner="$2" group="$3" mode="$4"
   check_path "FILE" "$file"
-  refuse_symlink "FILE" "$file"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$file" "$owner" "$group" "$mode" <<'PY' || return 1
+  refuse_symlink_components "FILE" "$file"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "linux-setup-xfs-store: python3 is required for TOCTOU-safe ownership/mode changes on $file" >&2
+    return 1
+  fi
+  python3 - "$file" "$owner" "$group" "$mode" <<'PY' || return 1
 import errno
-import fcntl
 import os
 import stat
 import sys
 
-path, uid_s, gid_s, mode_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+path, uid_s, gid_s, mode_s = sys.argv[1:5]
 uid, gid, mode = int(uid_s), int(gid_s), int(mode_s, 8)
-expected = os.path.realpath(path)
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-fd = os.open(path, flags)
+
+if not path.startswith("/"):
+    raise OSError(errno.EINVAL, "path must be absolute", path)
+parts = [p for p in path.split("/") if p and p != "."]
+if not parts or ".." in parts:
+    raise OSError(errno.EINVAL, "invalid path components", path)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+dfd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+fd = -1
 try:
+    for part in parts[:-1]:
+        next_fd = os.open(part, dir_flags, dir_fd=dfd)
+        os.close(dfd)
+        dfd = next_fd
+    fd = os.open(parts[-1], file_flags, dir_fd=dfd)
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "not a regular file", path)
-    if sys.platform.startswith("linux"):
-        fd_path = os.readlink(f"/proc/self/fd/{fd}")
-    elif sys.platform == "darwin":
-        buf = fcntl.fcntl(fd, 50, b"\x00" * 1024)  # F_GETPATH
-        fd_path = os.fsdecode(buf.split(b"\x00", 1)[0])
-    else:
-        fd_path = expected
-    if fd_path != expected:
-        raise OSError(errno.ELOOP, f"path changed during open ({fd_path} != {expected})", path)
     os.fchown(fd, uid, gid)
     os.fchmod(fd, mode)
 finally:
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
+    os.close(dfd)
 PY
-    return 0
-  fi
-  [ ! -L "$file" ] && [ -f "$file" ] || return 1
-  chown -h "$owner:$group" "$file" || return 1
-  [ ! -L "$file" ] && [ -f "$file" ] || return 1
-  chmod "$mode" "$file"
 }
 
 # How a store is mounted. Root mounts it, and what is in it is a user's: nothing of it is ever run as
@@ -248,7 +278,7 @@ init() {
     refuse_symlink "FILE" "$file"
   fi
   need_root "making"
-  need mkfs.xfs losetup findmnt fallocate numfmt mount setpriv awk
+  need mkfs.xfs losetup findmnt fallocate numfmt mount setpriv awk python3
   bytes="$(bytes_of "$2")"
   # A computer's disk is 8G: a smaller store holds none.
   [ "$bytes" -ge $((8 * 1024 * 1024 * 1024)) ] || die "a store is 8G at least, the size of one computer's disk: $2 is less"
@@ -300,8 +330,8 @@ init() {
   # The line may be there from an earlier store at the same place.
   secure "$file" "$dir" || die "the store is mounted on $dir, and not with nosuid and nodev"
   # Keep the mounted root private to root while probing reflink, then hand it to owner:group
-  # without following symlinks.
-  set_dir_owner_mode "$dir" 0 0 0700 || die "could not lock permissions on $dir"
+  # without following symlinks and verifying the opened fd is the mounted XFS root (st_dev != parent).
+  set_dir_owner_mode "$dir" 0 0 0700 1 || die "could not lock permissions on $dir"
 
   # Asked of the file system itself, as the engine asks it.
   : >"$dir/.ravine-reflink-probe.src"
@@ -310,7 +340,7 @@ init() {
     die "the store is mounted on $dir and shares no blocks: this kernel's XFS has no reflink"
   rm -f "$dir/.ravine-reflink-probe.src" "$dir/.ravine-reflink-probe.dst"
 
-  set_dir_owner_mode "$dir" "$owner" "$group" 0700 || die "could not set ownership on $dir"
+  set_dir_owner_mode "$dir" "$owner" "$group" 0700 1 || die "could not set ownership on $dir"
 
   echo "made a store of $bytes bytes at $file, mounted on $dir"
   status "$dir"
@@ -328,7 +358,7 @@ grow() {
   check_path "DIR" "$1"
   refuse_symlink "DIR" "$1"
   need_root "growing"
-  need xfs_growfs xfs_info losetup blockdev findmnt fallocate truncate flock numfmt df awk mount
+  need xfs_growfs xfs_info losetup blockdev findmnt fallocate truncate flock numfmt df awk mount python3
   dir="$(realpath "$1")"
   check_path "DIR" "$dir"
   loop="$(loop_of "$dir")"

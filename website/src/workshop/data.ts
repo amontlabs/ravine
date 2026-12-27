@@ -163,7 +163,7 @@ export function readBuildData(repository: string): BuildData {
 }
 
 export function readNotes(repository: string): Notes {
-  return notesFrom(planFilesIn(planDir(repository)));
+  return toNotes(readCheckedPlan(repository));
 }
 
 export function readClientNotes(repository: string): Notes {

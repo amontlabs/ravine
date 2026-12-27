@@ -208,6 +208,54 @@ test('planted fault (F-06): fake test declarations inside string literals and un
   assert.equal(hasTestDeclaration('a.md', '"foo"\n', 'foo', 'a.md::foo'), false);
 });
 
+test('planted fault (B-03): Swift interpolation comments/raw strings and JS regex literals do not desynchronize lexer', () => {
+  // Swift: comments and raw/multiline strings inside `\(...)` cannot break out of string blanking.
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(1 /* )" */) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(#"a")"#) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(1 // )"\n) @Test func smuggled() {}"\n', 'smuggled', 'a.swift::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration(
+      'a.swift',
+      'let s = "\\(1 /* )" */) \\(#"a")"#)"\n@Test func realAfterInterp() {}\n',
+      'realAfterInterp',
+      'a.swift::realAfterInterp',
+    ),
+    true,
+  );
+
+  // JS/TS: regex literals containing `}`, backticks, quotes, or `\/` inside `${...}` and statements.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const s = `${ /}`/ } test('smuggled', () => {})`;\n", 'smuggled', 'a.mjs::smuggled'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /`/;\ntest('realAfterBacktickRegex', () => {});\n", 'realAfterBacktickRegex', 'a.mjs::realAfterBacktickRegex'),
+    true,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /a\\/*b/;\ntest('realAfterEscapedSlashStar', () => {});\n", 'realAfterEscapedSlashStar', 'a.mjs::realAfterEscapedSlashStar'),
+    true,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const r = /[/`\"']/;\ntest('realAfterCharClass', () => {});\n", 'realAfterCharClass', 'a.mjs::realAfterCharClass'),
+    true,
+  );
+  // Division is not misclassified as a regex literal.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const x = a / b; const y = obj.return / 2;\ntest('realAfterDivision', () => {});\n", 'realAfterDivision', 'a.mjs::realAfterDivision'),
+    true,
+  );
+});
+
 test('CLI flag bounds check exits 2 on missing flag value and parseManifest conservatively merges duplicate at records', () => {
   for (const flag of ['--root', '--manifest', '--manifest-scope']) {
     const r = spawnSync(process.execPath, [VERIFY_CLI, flag], { encoding: 'utf8' });

@@ -69,21 +69,24 @@ describe('data.ts', () => {
       const propsPath = join(repo, 'plan', 'record', 'properties.json');
       const props = JSON.parse(readFileSync(propsPath, 'utf8'));
 
-      // Directory path in `at` must fail.
+      // Directory path in `at` must fail for both readCheckedPlan and readNotes (B-04).
       props[0].at = ['adir'];
       writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
       expect(() => readCheckedPlan(repo)).toThrow(/is not a regular file of the repository/);
+      expect(() => readNotes(repo)).toThrow(/is not a regular file of the repository/);
 
-      // Symlink pointing outside repository must fail.
+      // Symlink pointing outside repository must fail for both readCheckedPlan and readNotes (B-04).
       props[0].at = ['escape.txt'];
       writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
       expect(() => readCheckedPlan(repo)).toThrow(/is not a regular file of the repository/);
+      expect(() => readNotes(repo)).toThrow(/is not a regular file of the repository/);
 
       // Regular file inside repository succeeds.
       writeFileSync(join(repo, 'inside.txt'), 'ok\n');
       props[0].at = ['inside.txt'];
       writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
       expect(readCheckedPlan(repo).properties.length).toBeGreaterThan(0);
+      expect(typeof readNotes(repo)).toBe('object');
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });

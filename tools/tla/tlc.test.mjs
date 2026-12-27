@@ -32,21 +32,37 @@ function runTlc(args, env = {}) {
   });
 }
 
-test('F-04: refuses -continue, -tool, and -tool -continue even under --fault-run', () => {
+test('F-04/B-02: refuses -continue, -tool, -generateSpecTE, and -metadir -h bypasses', () => {
   const { tla } = writeSpec('NoToolContinue');
   for (const args of [
     ['-continue', tla],
     ['-tool', tla],
     ['-tool', '-continue', tla],
+    ['-generateSpecTE', tla],
+    ['-generateSpecTE', 'nomonolith', tla],
     ['--fault-run', '-continue', tla],
     ['--fault-run', '-tool', tla],
     ['--fault-run', '-tool', '-continue', tla],
+    ['--fault-run', '-generateSpecTE', tla],
+    ['--fault-run', '-generateSpecTE', 'nomonolith', tla],
   ]) {
     const r = runTlc(args);
     assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
     assert.match(r.stderr, /forbidden TLC option/);
     assert.doesNotMatch(r.stdout, /^TLC2 Version/m);
   }
+
+  // B-02: `-metadir -h -deadlock` must NOT trigger help-mode bypass; `-h` is the value of `-metadir`.
+  const rMetaHelp = runTlc(['-metadir', '-h', '-deadlock', tla]);
+  assert.equal(rMetaHelp.status, 2, `${rMetaHelp.stdout}${rMetaHelp.stderr}`);
+  assert.match(rMetaHelp.stderr, /-deadlock turns deadlock checking off/);
+  assert.doesNotMatch(rMetaHelp.stdout, /^TLC2 Version/m);
+
+  // B-02: real `-h` alongside other flags invokes ONLY `tlc2.TLC -h` (never runs model checking).
+  // Note: `tlc2.TLC -h` itself exits 1 after printing usage.
+  const rHelpWithDeadlock = runTlc(['-h', '-deadlock', tla]);
+  assert.match(rHelpWithDeadlock.stdout, /SYNOPSIS/);
+  assert.doesNotMatch(rHelpWithDeadlock.stdout, /^TLC2 Version|Model checking completed/m);
 });
 
 test('F-04: refuses --allow-dead-actions, unverified TLC_JAR, CONSTRAINT, and ACTION_CONSTRAINT without --fault-run', () => {

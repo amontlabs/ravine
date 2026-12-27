@@ -8,9 +8,8 @@
 #
 # Defaults: deadlock checking on, -cleanup, -difftrace, -coverage 1, -workers auto,
 # sandbox-safe temp dir ($ATELIER_TMP or /tmp), and a zero-dead-actions gate on passing runs.
-# -continue and -tool are always refused (together they can exit 0 on violated invariants without
-# human-readable Error lines), and any TLC error line (`^Error: ` or `@!@!@STARTMSG <code>:1 @!@!@`)
-# fails the run even if TLC exits 0.
+# -continue, -tool, and -generateSpecTE (which enables tool mode) are always refused, and any TLC
+# error line (`^Error: ` or `@!@!@STARTMSG <code>:1 @!@!@`) fails the run even if TLC exits 0.
 #
 # A run that can count as a trial's pass is refused before TLC starts when it passes -deadlock,
 # -simulate, -dfid, --allow-dead-actions, or an unverified TLC_JAR, or when its .cfg sets
@@ -154,6 +153,9 @@ config_of() {
       -aril|-checkpoint|-coverage|-depth|-dfid|-fp|-fpbits|-fpmem|-maxSetSize|-metadir|-recover|-seed|-userFile|-workers|-lncheck)
         if [ $# -gt 0 ]; then shift; fi
         ;;
+      -dumpTrace)
+        if [ $# -ge 2 ]; then shift 2; elif [ $# -gt 0 ]; then shift; fi
+        ;;
       -dump)
         # TLC 2.19: if >=2 args follow and the first starts with `dot`, consume both (`dot[,opts] file`);
         # otherwise consume one (`file`).
@@ -257,14 +259,43 @@ log_has_tlc_error() {
 }
 
 # refuse_forbidden_flags ARG...: refuses flags that undermine TLC error detection on EVERY run,
-# even under --fault-run (`-continue` and `-tool` together exit 0 on violated safety invariants
-# without printing a `^Error: ` prefix).
+# even under --fault-run (`-continue`, `-tool`, and `-generateSpecTE`, which enables tool mode).
+# Skips option values of value-taking TLC flags so e.g. `-metadir <path>` is parsed accurately.
 refuse_forbidden_flags() {
   local arg problems=()
-  for arg in "$@"; do
+  while [ $# -gt 0 ]; do
+    arg=$1
+    shift
     case "$arg" in
       -continue) problems+=("-continue continues past invariant violations and can exit 0") ;;
       -tool) problems+=("-tool switches TLC to machine-framed output that hides human error prefixes") ;;
+      -generateSpecTE)
+        problems+=("-generateSpecTE enables TLC tool mode and hides human error prefixes")
+        if [ $# -gt 0 ] && [ "$1" = "nomonolith" ]; then shift; fi
+        ;;
+      -config|-aril|-checkpoint|-coverage|-depth|-dfid|-fp|-fpbits|-fpmem|-maxSetSize|-metadir|-recover|-seed|-userFile|-workers|-lncheck)
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
+      -dump)
+        if [ $# -ge 2 ]; then
+          case "$1" in
+            dot*) shift 2 ;;
+            *) shift 1 ;;
+          esac
+        elif [ $# -gt 0 ]; then
+          shift
+        fi
+        ;;
+      -dumpTrace)
+        if [ $# -ge 2 ]; then shift 2; elif [ $# -gt 0 ]; then shift; fi
+        ;;
+      -simulate)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            *file=*|*num=*) shift ;;
+          esac
+        fi
+        ;;
     esac
   done
   if [ "${#problems[@]}" -gt 0 ]; then
@@ -280,17 +311,49 @@ refuse_forbidden_flags() {
 # prune states/transitions. A .cfg with no INVARIANT checks no safety, and one with no PROPERTY no
 # liveness, so TLC passes it without checking either.
 refuse_unsound_run() {
-  local arg cfg sections problems=()
-  for arg in "$@"; do
+  local orig_args=("$@") arg cfg sections problems=()
+  while [ $# -gt 0 ]; do
+    arg=$1
+    shift
     case "$arg" in
       -deadlock) problems+=("-deadlock turns deadlock checking off") ;;
-      -simulate) problems+=("-simulate checks random behaviours, not every state") ;;
-      -dfid) problems+=("-dfid checks states only to a bounded depth") ;;
+      -simulate)
+        problems+=("-simulate checks random behaviours, not every state")
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            *file=*|*num=*) shift ;;
+          esac
+        fi
+        ;;
+      -dfid)
+        problems+=("-dfid checks states only to a bounded depth")
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
       -continue) problems+=("-continue continues past invariant violations and can exit 0") ;;
       -tool) problems+=("-tool switches TLC to machine-framed output that hides human error prefixes") ;;
+      -generateSpecTE)
+        problems+=("-generateSpecTE enables TLC tool mode and hides human error prefixes")
+        if [ $# -gt 0 ] && [ "$1" = "nomonolith" ]; then shift; fi
+        ;;
+      -config|-aril|-checkpoint|-coverage|-depth|-fp|-fpbits|-fpmem|-maxSetSize|-metadir|-recover|-seed|-userFile|-workers|-lncheck)
+        if [ $# -gt 0 ]; then shift; fi
+        ;;
+      -dump)
+        if [ $# -ge 2 ]; then
+          case "$1" in
+            dot*) shift 2 ;;
+            *) shift 1 ;;
+          esac
+        elif [ $# -gt 0 ]; then
+          shift
+        fi
+        ;;
+      -dumpTrace)
+        if [ $# -ge 2 ]; then shift 2; elif [ $# -gt 0 ]; then shift; fi
+        ;;
     esac
   done
-  if ! cfg=$(config_of "$@"); then
+  if ! cfg=$(config_of "${orig_args[@]}"); then
     problems+=("ambiguous arguments: more than one positional argument")
   elif [ ! -r "$cfg" ]; then
     problems+=("$cfg cannot be read, so its INVARIANT and PROPERTY cannot be checked")
@@ -366,9 +429,53 @@ run_tlc() {
     case "$1" in
       --allow-dead-actions) allow_dead=1; shift ;;
       --fault-run) fault_run=1; allow_dead=1; shift ;;
-      -coverage) has_coverage=1; args+=("$1"); shift ;;
-      -metadir) has_metadir=1; args+=("$1"); shift ;;
-      -workers) has_workers=1; args+=("$1"); shift ;;
+      -coverage)
+        has_coverage=1; args+=("$1"); shift
+        if [ $# -gt 0 ]; then args+=("$1"); shift; fi
+        ;;
+      -metadir)
+        has_metadir=1; args+=("$1"); shift
+        if [ $# -gt 0 ]; then args+=("$1"); shift; fi
+        ;;
+      -workers)
+        has_workers=1; args+=("$1"); shift
+        if [ $# -gt 0 ]; then args+=("$1"); shift; fi
+        ;;
+      -config|-aril|-checkpoint|-depth|-dfid|-fp|-fpbits|-fpmem|-maxSetSize|-recover|-seed|-userFile|-lncheck)
+        args+=("$1"); shift
+        if [ $# -gt 0 ]; then args+=("$1"); shift; fi
+        ;;
+      -dump)
+        args+=("$1"); shift
+        if [ $# -ge 2 ]; then
+          case "$1" in
+            dot*) args+=("$1" "$2"); shift 2 ;;
+            *) args+=("$1"); shift 1 ;;
+          esac
+        elif [ $# -gt 0 ]; then
+          args+=("$1"); shift
+        fi
+        ;;
+      -dumpTrace)
+        args+=("$1"); shift
+        if [ $# -ge 2 ]; then
+          args+=("$1" "$2"); shift 2
+        elif [ $# -gt 0 ]; then
+          args+=("$1"); shift
+        fi
+        ;;
+      -generateSpecTE)
+        args+=("$1"); shift
+        if [ $# -gt 0 ] && [ "$1" = "nomonolith" ]; then args+=("$1"); shift; fi
+        ;;
+      -simulate)
+        args+=("$1"); shift
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            *file=*|*num=*) args+=("$1"); shift ;;
+          esac
+        fi
+        ;;
       -cleanup) has_cleanup=1; args+=("$1"); shift ;;
       -difftrace) has_difftrace=1; args+=("$1"); shift ;;
       -h|-help) has_help=1; args+=("$1"); shift ;;
@@ -412,14 +519,20 @@ run_tlc() {
   tmp_base=${ATELIER_TMP:-/tmp}
   WORKDIR=$(mktemp -d "${tmp_base}/ravine-tlc.XXXXXX") || die "cannot create temp dir under $tmp_base"
 
-  local tlc_args=()
-  if [ "$has_help" -eq 0 ]; then
-    [ "$has_cleanup" -eq 1 ] || tlc_args+=(-cleanup)
-    [ "$has_difftrace" -eq 1 ] || tlc_args+=(-difftrace)
-    [ "$has_coverage" -eq 1 ] || tlc_args+=(-coverage 1)
-    [ "$has_metadir" -eq 1 ] || tlc_args+=(-metadir "$WORKDIR/states")
-    [ "$has_workers" -eq 1 ] || tlc_args+=(-workers auto)
+  # Help mode invokes `tlc2.TLC -h` alone (never forwarding other args), so `-h` can never run
+  # model checking while bypassing soundness gates.
+  if [ "$has_help" -eq 1 ]; then
+    "$java_bin" -XX:+UseParallelGC ${java_opts[@]+"${java_opts[@]}"} "-Djava.io.tmpdir=$WORKDIR" \
+      -cp "$jar_path" tlc2.TLC -h
+    return $?
   fi
+
+  local tlc_args=()
+  [ "$has_cleanup" -eq 1 ] || tlc_args+=(-cleanup)
+  [ "$has_difftrace" -eq 1 ] || tlc_args+=(-difftrace)
+  [ "$has_coverage" -eq 1 ] || tlc_args+=(-coverage 1)
+  [ "$has_metadir" -eq 1 ] || tlc_args+=(-metadir "$WORKDIR/states")
+  [ "$has_workers" -eq 1 ] || tlc_args+=(-workers auto)
 
   local log="$WORKDIR/out.log"
   "$java_bin" -XX:+UseParallelGC ${java_opts[@]+"${java_opts[@]}"} "-Djava.io.tmpdir=$WORKDIR" \
@@ -669,6 +782,9 @@ EOF
   refused_up_front dfid-flag '-dfid checks states only to a bounded depth' -dfid 5 "$workdir/Clean.tla"
   refused_up_front continue-flag '-continue continues past invariant violations' -continue "$workdir/Clean.tla"
   refused_up_front tool-flag '-tool switches TLC to machine-framed output' -tool "$workdir/Clean.tla"
+  refused_up_front spec-te-flag '-generateSpecTE enables TLC tool mode' -generateSpecTE "$workdir/Clean.tla"
+  refused_up_front spec-te-fault '-generateSpecTE enables TLC tool mode' --fault-run -generateSpecTE nomonolith "$workdir/Clean.tla"
+  refused_up_front metadir-help-bypass '-deadlock turns deadlock checking off' -metadir -h -deadlock "$workdir/Clean.tla"
   refused_up_front tool-continue-fault '-continue continues past invariant violations' --fault-run -tool -continue "$workdir/Clean.tla"
   refused_up_front allow-dead-flag '--allow-dead-actions skips the zero-dead-actions gate' --allow-dead-actions "$workdir/Clean.tla"
 

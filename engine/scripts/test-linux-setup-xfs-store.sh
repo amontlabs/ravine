@@ -7,7 +7,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/linux-setup-xfs-store.sh"
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/ravine-xfs-store-test.XXXXXX")"
+tmp="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ravine-xfs-store-test.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 
 # 1. Newline / CR / control-character injection in DIR and FILE is refused up front across commands.
@@ -120,6 +120,64 @@ after_dir_mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_
 after_file_mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$real_file")"
 if [ "$after_dir_mode" != "0o700" ] || [ "$after_file_mode" != "0o600" ]; then
   echo "test-linux-setup-xfs-store.sh: real target mode not updated ($after_dir_mode, $after_file_mode)" >&2
+  exit 1
+fi
+
+# 5. B-01: parent-symlink component swap is refused (never modifies target under real parent).
+mkdir -p "$tmp/real-parent/nested-dir"
+chmod 755 "$tmp/real-parent/nested-dir"
+printf 'keep\n' >"$tmp/real-parent/nested-file"
+chmod 644 "$tmp/real-parent/nested-file"
+ln -s "$tmp/real-parent" "$tmp/parent-link"
+
+if bash -c 'source "$1"; set_dir_owner_mode "$2" "$3" "$4" 0700' _ "$script" "$tmp/parent-link/nested-dir" "$uid" "$gid" >/dev/null 2>&1; then
+  echo "test-linux-setup-xfs-store.sh: set_dir_owner_mode traversed parent symlink" >&2
+  exit 1
+fi
+if bash -c 'source "$1"; set_file_owner_mode "$2" "$3" "$4" 0600' _ "$script" "$tmp/parent-link/nested-file" "$uid" "$gid" >/dev/null 2>&1; then
+  echo "test-linux-setup-xfs-store.sh: set_file_owner_mode traversed parent symlink" >&2
+  exit 1
+fi
+nested_dir_mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$tmp/real-parent/nested-dir")"
+nested_file_mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$tmp/real-parent/nested-file")"
+if [ "$nested_dir_mode" != "0o755" ] || [ "$nested_file_mode" != "0o644" ]; then
+  echo "test-linux-setup-xfs-store.sh: parent-symlink target modes changed ($nested_dir_mode, $nested_file_mode)" >&2
+  exit 1
+fi
+
+# 6. B-01: FIFO path fails fast without hanging (O_NONBLOCK + S_ISREG check).
+mkfifo "$tmp/test.fifo"
+if bash -c 'source "$1"; set_file_owner_mode "$2" "$3" "$4" 0600' _ "$script" "$tmp/test.fifo" "$uid" "$gid" >/dev/null 2>&1; then
+  echo "test-linux-setup-xfs-store.sh: set_file_owner_mode accepted a FIFO" >&2
+  exit 1
+fi
+
+# 7. B-01: require_mountpoint=1 rejects an unmounted host directory (st_dev == parent_st.st_dev).
+if bash -c 'source "$1"; set_dir_owner_mode "$2" "$3" "$4" 0700 1' _ "$script" "$real_dir" "$uid" "$gid" >/dev/null 2>&1; then
+  echo "test-linux-setup-xfs-store.sh: set_dir_owner_mode require_mountpoint=1 accepted non-mountpoint dir" >&2
+  exit 1
+fi
+
+# 8. B-01: case-variant path works on case-insensitive filesystems (e.g. macOS APFS) without false ELOOP.
+mkdir -p "$tmp/CaseDir"
+chmod 755 "$tmp/CaseDir"
+if [ -d "$tmp/casedir" ]; then
+  bash -c 'source "$1"; set_dir_owner_mode "$2" "$3" "$4" 0700' _ "$script" "$tmp/casedir" "$uid" "$gid"
+  case_mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$tmp/CaseDir")"
+  if [ "$case_mode" != "0o700" ]; then
+    echo "test-linux-setup-xfs-store.sh: case-variant dir mode not updated ($case_mode)" >&2
+    exit 1
+  fi
+fi
+
+# 9. B-01: missing python3 fails closed (no unsafe shell chmod fallback).
+no_py="$tmp/no-py-bin"
+mkdir -p "$no_py"
+for cmd in bash dirname basename; do
+  if p="$(command -v "$cmd" 2>/dev/null)"; then ln -s "$p" "$no_py/$cmd"; fi
+done
+if PATH="$no_py" bash -c 'source "$1"; set_dir_owner_mode "$2" "$3" "$4" 0700' _ "$script" "$real_dir" "$uid" "$gid" >/dev/null 2>&1; then
+  echo "test-linux-setup-xfs-store.sh: set_dir_owner_mode succeeded without python3" >&2
   exit 1
 fi
 
