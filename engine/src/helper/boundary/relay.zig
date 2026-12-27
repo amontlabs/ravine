@@ -482,10 +482,24 @@ pub const Policies = struct {
         try self.kept_on.ensureUnusedCapacity(self.gpa, self.lingering.items.len + 1);
     }
 
-    /// Lets go of every older policy no connection holds any more.
+    /// Lets go of every older policy no connection holds any more, and once no cut connection
+    /// remains, promotes still-referenced lingering policies to `kept_on` and wipes every secret
+    /// value detached by `current` from them.
     pub fn sweep(self: *Policies) error{OutOfMemory}!void {
         _ = c.pthread_mutex_lock(&self.applying);
         defer _ = c.pthread_mutex_unlock(&self.applying);
+        if (self.lingering.items.len == 0 and self.kept_on.items.len == 0) return;
+        if (self.registry.counts().cut == 0) {
+            if (self.lingering.items.len > 0) {
+                try self.kept_on.ensureUnusedCapacity(self.gpa, self.lingering.items.len);
+                self.kept_on.appendSliceAssumeCapacity(self.lingering.items);
+                self.lingering.clearRetainingCapacity();
+                self.publish(&.{});
+            }
+            self.dropUnheld();
+            for (self.kept_on.items) |k| k.wipeDetached(&self.current.cfg);
+            return;
+        }
         self.publish(try self.gpa.alloc(*const match.Set, self.lingering.items.len));
         self.dropUnheld();
     }
@@ -5845,6 +5859,56 @@ test "a value a late detach could not wipe is wiped by the detach tried again" {
     try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
     try testing.expect(t.conn.applied.? == first);
     try testing.expect(std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
+}
+
+test "Policies.sweep wipes detached secret in lingering policy when cutting is zero while unrelated connection holds it" {
+    const secret_other =
+        \\{"name":"other","computer":"c1","placeholder":"PH-other-0123456789ab","value":"VAL-other-keep-0123456789","hosts":["other.example.com"],"places":["header:x-api-key"]}
+    ;
+    const h = try Harness.create("{\"computer\":\"c1\",\"epoch\":1," ++ two_hosts ++ ",\"secrets\":[" ++ secret_k ++ "," ++ secret_other ++ "]}", null);
+    defer h.destroy();
+    // Unrelated connection on other.example.com holds secret_other and keeps first.refs > 1.
+    const t = try TestConn.open(h, "other.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const initial = try t.once("GET /a HTTP/1.1\r\nHost: other.example.com\r\nx-api-key: PH-other-0123456789ab\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.find(u8, initial.host, "VAL-other-keep-0123456789") != null);
+
+    const first = h.shared.policies.current;
+    // Cut connection on api.example.com holds secret_k; detach its sockets so apply times out.
+    const s = try TestConn.open(h, "api.example.com");
+    var s_closed = false;
+    defer if (!s_closed) s.close();
+    h.shared.policies.registry.detach(&s.conn.entry, client_slot);
+    h.shared.policies.registry.detach(&s.conn.entry, upstream_slot);
+    const timed_out = h.apply("{\"computer\":\"c1\",\"epoch\":2," ++ two_hosts ++ ",\"secrets\":[" ++ secret_other ++ "]}", 50);
+    try testing.expectError(error.TimedOut, timed_out);
+
+    // While cut connection s has not left (cutting > 0), sweep must NOT wipe secret_k yet.
+    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().cut);
+    try h.shared.policies.sweep();
+    try testing.expect(!std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
+
+    // Cut connection leaves (cutting == 0), while unrelated connection t still holds first (refs > 1).
+    s.close();
+    s_closed = true;
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().cut);
+    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
+    try testing.expect(first.refs.load(.acquire) > 1);
+    try testing.expect(t.conn.applied.? == first);
+
+    // Sweep alone (without another apply) must wipe detached secret_k while preserving secret_other.
+    try h.shared.policies.sweep();
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.lingering.items.len);
+    try testing.expect(std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
+    try testing.expect(first.setFor("api.example.com") == null);
+    try testing.expectEqualStrings("VAL-other-keep-0123456789", first.cfg.secrets[1].value);
+    try testing.expect(first.setFor("other.example.com") != null);
+
+    // Unrelated connection t must continue swapping secret_other cleanly.
+    const after = try t.once("GET /b HTTP/1.1\r\nHost: other.example.com\r\nx-api-key: PH-other-0123456789ab\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.find(u8, after.host, "VAL-other-keep-0123456789") != null);
 }
 
 /// A computer's policy with `value` attached to `host`, as the helper writes it: a placeholder that

@@ -565,7 +565,13 @@ const World = struct {
     }
 
     fn setLease(w: *World, generation: u64, policy: lease.Policy) !void {
-        const l: lease.Lease = .{ .computer = w.id, .generation = generation, .run = true, .effect = generation, .policy = policy };
+        try w.setLeaseSecrets(generation, policy, &.{});
+    }
+
+    fn setLeaseSecrets(w: *World, generation: u64, policy: lease.Policy, secret_ids: []const u64) !void {
+        var l: lease.Lease = .{ .computer = w.id, .generation = generation, .run = true, .effect = generation, .policy = policy };
+        for (secret_ids, 0..) |sid, i| l.secrets[i] = sid;
+        l.secret_count = @intCast(secret_ids.len);
         try lease.write(w.dir(), &l);
     }
 
@@ -1871,10 +1877,11 @@ fn caseDetachBoundaryFailed(slot: usize) !void {
                 try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005") orelse return error.TestUnexpectedResult);
             },
             else => {
-                // In force at the boundary but not acknowledged: the helper keeps it until a retry
-                // succeeds.
-                try testing.expect(heldValue(run.r, 5) != null);
-                try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
+                // In force at the boundary: the helper wipes it immediately so nothing can
+                // resurrect it, while still tracking it as detaching until a retry succeeds.
+                try testing.expect(heldValue(run.r, 5) == null);
+                try testing.expect(!run.r.vault.holds(5));
+                try testing.expect(boundaryValue(run.r, "ravine-secret-0000000000000005") == null);
             },
         }
     }
@@ -5285,4 +5292,170 @@ test "a computer that did nothing yet takes little of the memory its tables have
     try testing.expectEqual(@as(usize, 0), marked.live);
     try testing.expect(marked.peak > 90 << 20);
     try testing.expect(marked.written < 16 << 20);
+}
+
+fn boundaryHostGetsSecret(r: *managed.Runner, host: []const u8) !bool {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    const shared = r.net.shared orelse return error.TestUnexpectedResult;
+    return shared.policies.current.cfg.hostGetsSecret(host);
+}
+
+test "revoke timed out followed by restartGvproxy or applyPolicy does not resurrect secret" {
+    const ph5 = "ravine-secret-0000000000000005";
+    const val5 = "value-five-0123456789";
+
+    // Part A: TimedOut during detach followed by applyPolicy (all platforms).
+    {
+        var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+        defer w.remove();
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{5});
+        var run: Running = undefined;
+        try run.start(&w, 1);
+        defer run.end();
+        try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = val5 } }));
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{});
+        plantFault(run.r, error.TimedOut, 2);
+        try expectErr(.failed, try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
+        // Secret must be wiped from vault immediately on TimedOut, never left stale.
+        try testing.expect(heldValue(run.r, 5) == null);
+        try testing.expect(!run.r.vault.holds(5));
+        for (&run.r.vault.slots) |*s| try testing.expect(std.mem.indexOf(u8, &s.value, val5) == null);
+        try testing.expect(boundaryValue(run.r, ph5) == null);
+        // Retry while cut connections still haven't drained must still fail, not return ok early.
+        try expectErr(.failed, try ask(run.r, .{ .wipe_secret = .{ .id = 5 } }));
+        // Subsequent applyPolicy must NOT resurrect the revoked secret.
+        try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "api.anthropic.com", "other.example.com" }, .narrowing = false } }));
+        try testing.expect(boundaryValue(run.r, ph5) == null);
+        try testing.expect(heldValue(run.r, 5) == null);
+        try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
+        try run.stop();
+    }
+
+    // Part B: TimedOut during detach followed by restartGvproxy on a fresh lifeline.
+    if (is_darwin) {
+        var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+        defer w.remove();
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{5});
+        var run: Running = undefined;
+        try run.startGvproxy(&w, 1);
+        defer run.end();
+        const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+        try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = val5 } }));
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{});
+        plantFault(run.r, error.TimedOut, 1);
+        try expectErr(.failed, try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
+        try testing.expect(processGone(first));
+        drainLingering(run.r);
+        _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+        try testing.expect(boundaryValue(run.r, ph5) == null);
+        try testing.expect(heldValue(run.r, 5) == null);
+        try testing.expect(!run.r.vault.holds(5));
+        try run.stop();
+    }
+
+    // Part C: restartGvproxy reconciles secrets against lease.read even before detach_secret arrives.
+    if (is_darwin) {
+        var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+        defer w.remove();
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{5});
+        var run: Running = undefined;
+        try run.startGvproxy(&w, 1);
+        defer run.end();
+        const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+        try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = val5 } }));
+        // Engine unleased secret 5 on disk; gvproxy dies before detach_secret arrives.
+        try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{});
+        {
+            run.r.mutex.lock();
+            run.r.net.killGvproxy();
+            run.r.mutex.unlock();
+        }
+        try testing.expect(processGone(first));
+        _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+        try testing.expect(boundaryValue(run.r, ph5) == null);
+        try testing.expect(heldValue(run.r, 5) == null);
+        try testing.expect(!run.r.vault.holds(5));
+        for (&run.r.vault.slots) |*s| try testing.expect(std.mem.indexOf(u8, &s.value, val5) == null);
+        try run.stop();
+    }
+}
+
+test "rotate timed out followed by restartGvproxy or applyPolicy does not roll back to stale value" {
+    const ph5 = "ravine-secret-0000000000000005";
+    const v1 = "secret-v1-0123456789abcdef";
+    const v2 = "secret-v2-9876543210fedcba";
+
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    try w.setLeaseSecrets(1, try limited(1, &.{"api.anthropic.com"}), &.{5});
+    var run: Running = undefined;
+    if (is_darwin) try run.startGvproxy(&w, 1) else try run.start(&w, 1);
+    defer run.end();
+    const first: ?c.pid_t = if (is_darwin) gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult else null;
+
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = v1 } }));
+    try testing.expectEqualStrings(v1, boundaryValue(run.r, ph5) orelse return error.TestUnexpectedResult);
+
+    plantFault(run.r, error.TimedOut, 1);
+    try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = v2 } }));
+    // Vault must already reflect v2 and have wiped v1.
+    try testing.expectEqualStrings(v2, heldValue(run.r, 5) orelse return error.TestUnexpectedResult);
+    for (&run.r.vault.slots) |*s| try testing.expect(std.mem.indexOf(u8, &s.value, v1) == null);
+
+    if (is_darwin) {
+        try testing.expect(processGone(first.?));
+        drainLingering(run.r);
+        _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+        // Fresh gvproxy lifeline must keep v2, never roll back to v1.
+        try testing.expectEqualStrings(v2, boundaryValue(run.r, ph5) orelse return error.TestUnexpectedResult);
+    }
+
+    // Subsequent applyPolicy must also keep v2, never roll back to v1.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "api.anthropic.com", "other.example.com" }, .narrowing = false } }));
+    try testing.expectEqualStrings(v2, boundaryValue(run.r, ph5) orelse return error.TestUnexpectedResult);
+    try run.stop();
+}
+
+test "host narrowing timed out followed by restartGvproxy or applyPolicy does not re-allow revoked host" {
+    const val5 = "value-five-0123456789";
+
+    var w = try World.make(1, try limited(1, &.{ "h1.example.com", "h2.example.com" }));
+    defer w.remove();
+    try w.setLeaseSecrets(1, try limited(1, &.{ "h1.example.com", "h2.example.com" }), &.{5});
+    var run: Running = undefined;
+    if (is_darwin) try run.startGvproxy(&w, 1) else try run.start(&w, 1);
+    defer run.end();
+    const first: ?c.pid_t = if (is_darwin) gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult else null;
+
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{ "h1.example.com", "h2.example.com" }, .value = val5 } }));
+    try testing.expect(try boundaryHostGetsSecret(run.r, "h1.example.com"));
+    try testing.expect(try boundaryHostGetsSecret(run.r, "h2.example.com"));
+
+    // Narrow hosts from {h1, h2} to {h1} with TimedOut.
+    plantFault(run.r, error.TimedOut, 1);
+    try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"h1.example.com"}, .value = val5 } }));
+
+    if (is_darwin) {
+        try testing.expect(processGone(first.?));
+        drainLingering(run.r);
+        const second = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+        try testing.expect(try boundaryHostGetsSecret(run.r, "h1.example.com"));
+        try testing.expect(!try boundaryHostGetsSecret(run.r, "h2.example.com"));
+
+        // Widening hosts back to {h1, h2} with TimedOut must not persist the unacknowledged widening.
+        plantFault(run.r, error.TimedOut, 1);
+        try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{ "h1.example.com", "h2.example.com" }, .value = val5 } }));
+        try testing.expect(processGone(second));
+        drainLingering(run.r);
+        _ = gvproxyOtherThan(run.r, second) orelse return error.TestUnexpectedResult;
+        try testing.expect(try boundaryHostGetsSecret(run.r, "h1.example.com"));
+        try testing.expect(!try boundaryHostGetsSecret(run.r, "h2.example.com"));
+    }
+
+    // Subsequent applyPolicy must not re-allow h2.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "h1.example.com", "h2.example.com", "h3.example.com" }, .narrowing = false } }));
+    try testing.expect(try boundaryHostGetsSecret(run.r, "h1.example.com"));
+    try testing.expect(!try boundaryHostGetsSecret(run.r, "h2.example.com"));
+    try run.stop();
 }
