@@ -3242,9 +3242,15 @@ pub const HelperDriver = struct {
         return storage.chain.Chain.load(posix.storage()) catch null;
     }
 
+    /// Whether `chain` holds checkpoint `id`: as a delta, or as a base once its empty delta was thinned.
+    fn chainHolds(chain: *const storage.chain.Chain, id: u64) bool {
+        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or
+            std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
+    }
+
     /// Why a computer that holds `held` cannot go back to checkpoint `target`, or null when it can.
     fn cannotRestore(held: *const storage.chain.Chain, target: u64) ?core.effects.DriverFailure {
-        if (std.mem.indexOfScalar(u64, held.deltaIds(), target) == null) return .unknown_checkpoint;
+        if (!chainHolds(held, target)) return .unknown_checkpoint;
         // The disk the restore replaces is put away beside the others.
         if (held.base_count >= storage.chain.bases_max) return .checkpoints_full;
         return null;
@@ -3443,7 +3449,7 @@ pub const HelperDriver = struct {
             if (storage.restore.finished(s, save) catch return .unsure) return .ran;
         }
         const chain = storage.chain.Chain.load(s) catch |err| return .{ .refused = storageFailure(err) };
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .refused = .{ .failed = .unknown_checkpoint } };
+        if (!chainHolds(&chain, target)) return .{ .refused = .{ .failed = .unknown_checkpoint } };
         var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
         defer store.deinit();
         return switch (storage.restore.swap(&store, target, save) catch |err| return .{ .refused = storageFailure(err) }) {
@@ -3550,9 +3556,7 @@ pub const HelperDriver = struct {
         const s = posix.storage();
         _ = storage.restore.recover(s) catch |err| return storageFailure(err);
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        const known = std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) != null or
-            std.mem.indexOfScalar(u64, chain.baseIds(), checkpoint_id) != null;
-        if (!known) return .{ .failed = .unknown_checkpoint };
+        if (!chainHolds(&chain, checkpoint_id)) return .{ .failed = .unknown_checkpoint };
         var name_buf: [storage.io.name_max]u8 = undefined;
         const made_name = storage.chain.fork_raw(&name_buf, fork);
         var from_buf: sys.PathBuf = undefined;

@@ -568,7 +568,13 @@ pub const Runtime = struct {
             .registered => |id| sink.answer(.{ .registered = id }),
             .reply => |reply| {
                 const had = if (addedBy(reply)) |id| rt.vault.has(id) else true;
-                try inputs.keepRepeatedValue(rt.store.state, &rt.vault, reply, secret_value);
+                inputs.keepRepeatedValue(rt.store.state, &rt.vault, &rt.recording, reply, secret_value) catch |err| switch (err) {
+                    error.WriteFailed => return error.WriteFailed,
+                    error.OutOfMemory => return error.CallNotTaken,
+                    error.ReadFailed => return error.RecordUnreadable,
+                    error.Damaged, error.NameTooLong => return rt.refuse(.log_damaged, sink),
+                    error.VersionUnsupported => return rt.refuse(.version_unsupported, sink),
+                };
                 rt.refreshGate();
                 // A repeat that gave a missing value back writes its item too.
                 if (addedBy(reply)) |id| if (!had and rt.vault.has(id)) rt.keepFirst(id, secret_value.?) catch |err| switch (err) {
@@ -2477,4 +2483,124 @@ test "a log of format 7 replays a fork of an open computer as it was made, and i
         try testing.expectEqual(@as(usize, 1), c.rt.store.replayed);
         try testing.expectEqual(api.NetworkMode.limited, callerRow(c, later).network_mode);
     }
+}
+
+test "a repeated secrets.add stays out of the vault when the record holds its value after the ring moved on" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+
+    // Session 1 adds a secret, then keeps that call as its last request so it can be replayed.
+    const secret_val = "repeat-leaked-42";
+    const add_session = c.session;
+    const add_number = c.number;
+    const add_call = try addSecret("tok", &.{"api.example.com"}, secret_val);
+    const id = (try c.accepted(add_call)).secret.secret;
+    try testing.expect(c.rt.vault.has(id));
+    try testing.expect(c.rt.vaultComplete());
+
+    // Keychain loses the secret across a restart (`!vault.has(id)`).
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
+    try restartAfterCrash(c);
+    try testing.expect(!c.rt.vault.has(id));
+    try testing.expect(!c.rt.vaultComplete());
+
+    // Another session writes the secret value into a checkpoint label (persisted plaintext into
+    // `main`'s `.ravinerec` segment while the vault lacks `id`), then rolls `state.ring` past it
+    // without evicting `add_session`.
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    c.session = @backingInt(c.answered.?.registered);
+    c.number = 1;
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("before " ++ secret_val) } } });
+    try c.drive();
+    const label_event = @backingInt(c.rt.state().lastEvent());
+    try testing.expectEqual(@as(usize, 1), try countLines(c, main, secret_val));
+
+    var closed = true;
+    while (c.rt.state().ring.oldest() <= label_event) {
+        _ = try c.accepted(.{ .network = .{ .set_mode = .{ .computer = main, .mode = if (closed) .closed else .limited } } });
+        try c.drive();
+        closed = !closed;
+    }
+    try testing.expect(c.rt.state().ring.oldest() > label_event);
+    try testing.expect(try c.rt.recording.holdsValue(secret_val));
+
+    // Replaying session 1's `secrets.add` still returns its first reply, but MUST NOT re-admit
+    // the value into `rt.vault` or Keychain because the on-disk record already holds it.
+    c.session = add_session;
+    c.number = add_number;
+    const repeated = try c.send(add_call);
+    switch (repeated) {
+        .reply => |r| switch (r) {
+            .accepted => |acc| switch (acc) {
+                .secret => |s| try testing.expectEqual(id, s.secret),
+                else => return error.TestUnexpectedResult,
+            },
+            .refused => return error.TestUnexpectedResult,
+        },
+        .refused, .registered => return error.TestUnexpectedResult,
+    }
+    try testing.expect(!c.rt.vault.has(id));
+    try testing.expect(!c.rt.vaultComplete());
+    try testing.expect(itemOf(c, id) == null);
+    try testing.expect(!c.rt.vault.appearsIn(secret_val));
+}
+
+test "a repeated secrets.add checks the record on Keychain loss, fails closed when unreadable, and recovers when absent" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.openWith(failing.allocator());
+    defer c.close();
+    _ = try setupMain(c);
+
+    const secret_val = "repeat-clean-77";
+    const add_session = c.session;
+    const add_number = c.number;
+    const add_call = try addSecret("tok", &.{"api.example.com"}, secret_val);
+    const id = (try c.accepted(add_call)).secret.secret;
+
+    // Lose the Keychain item and restart (using `failing.allocator()` so OOM on repeat can be tested).
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    try c.rt.open(failing.allocator(), &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    try testing.expect(!c.rt.vault.has(id));
+    try testing.expect(!c.rt.vaultComplete());
+
+    // Record unreadable during repeat: fails closed without re-admitting `id`.
+    c.session = add_session;
+    c.number = add_number;
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.pread) + 1, .op = .pread, .effect = .fail };
+    try testing.expectError(error.RecordUnreadable, c.send(add_call));
+    try testing.expect(c.sim.struck);
+    try testing.expect(!c.rt.vault.has(id));
+    try testing.expect(itemOf(c, id) == null);
+    c.sim.fault = null;
+
+    // OOM during the record scan on repeat: returns CallNotTaken without re-admitting `id`,
+    // and once memory is available, recovers `id` back into the vault and Keychain.
+    var allocations: usize = 0;
+    while (true) : (allocations += 1) {
+        c.session = add_session;
+        c.number = add_number;
+        failing.fail_index = failing.alloc_index + allocations;
+        const answer = c.send(add_call) catch |err| {
+            try testing.expectEqual(error.CallNotTaken, err);
+            try testing.expect(!c.rt.vault.has(id));
+            continue;
+        };
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(answer == .reply and answer.reply == .accepted);
+        break;
+    }
+    try testing.expect(allocations > 0);
+    try testing.expectEqualStrings(secret_val, c.rt.vault.value(id) orelse return error.TestUnexpectedResult);
+    try testing.expect(c.rt.vaultComplete());
+    try testing.expectEqualStrings(secret_val, itemOf(c, id).?.value);
 }
