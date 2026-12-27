@@ -1,28 +1,45 @@
 #!/usr/bin/env bash
 # Sets which commit of Ravine's fork of Blood ui-blood/ is built from: ui-blood/PIN, the `toolchain`,
-# `url` and `rev` values of ui-blood/package.blood, and ui-blood/package.lock.
+# `url` and `rev` values of ui-blood/package.blood, ui-blood/package.lock, and the pinned tag/commit
+# cited in ui-blood/resources/BLOOD_NOTICES.txt.
 #
-#   ui-blood/bump.sh <tag>                  pin a tag of the fork, as in ravine-v0.0.22-r1
+#   ui-blood/bump.sh [--upstream-tag <tag>] <tag>
+#   ui-blood/bump.sh --allow-unreleased --commit <40-hex-sha> [--upstream-tag <tag>] <tag>
 #   ui-blood/bump.sh --local-blood <path>   build from the HEAD commit of a local checkout of the fork
 #   ui-blood/bump.sh --reset                go back from a local checkout to what PIN names
-#   ui-blood/bump.sh --check                refuse a local checkout, or files that differ from PIN
+#   ui-blood/bump.sh --check [--verify-remote]
+#                                           refuse a local checkout, or files that differ from PIN
 #
-# A tag is named ravine-v<version>-r<N>, where <version> is both the upstream release it starts from
-# and the compiler that builds it.
+# A tag named ravine-v<version>-r<N> names both the upstream release (v<version>) it starts from
+# and the Blood compiler (<version>) that builds it. Any other tag needs --upstream-tag v<version>.
 #
-# BLOOD names the compiler to run; the default is `blood` on PATH. --check runs without it and
-# without the network. When a step fails, all three files are put back as they were.
+# A tag that does not exist on the fork remote (`git ls-remote --tags`) is refused unless
+# --allow-unreleased --commit <40-hex-sha> is passed; even then, an existing remote tag pointing to
+# a different commit is refused.
+#
+# BLOOD names the compiler to run; the default is `blood` on PATH. BLOOD_FORK_URL replaces the
+# remote git URL queried by `git ls-remote --tags`. `--check` runs without Blood and without the
+# network (unless `--verify-remote` is passed). When a step fails, all four managed files are
+# atomically restored to their exact prior contents.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pin="$here/PIN"
 manifest="$here/package.blood"
 lock="$here/package.lock"
+notices="$here/resources/BLOOD_NOTICES.txt"
 blood="${BLOOD:-blood}"
 local_mark="// LOCAL BLOOD: "
 
 usage() {
-  echo "usage: ui-blood/bump.sh <tag> | --local-blood <path> | --reset | --check   (tag: e.g. ravine-v0.0.22-r1)" >&2
+  cat >&2 <<'EOF'
+usage:
+  ui-blood/bump.sh [--upstream-tag <tag>] <tag>
+  ui-blood/bump.sh --allow-unreleased --commit <40-hex-sha> [--upstream-tag <tag>] <tag>
+  ui-blood/bump.sh --local-blood <path>
+  ui-blood/bump.sh --reset
+  ui-blood/bump.sh --check [--verify-remote]
+EOF
   exit 64
 }
 
@@ -32,12 +49,16 @@ die() {
 }
 
 pin_value() {
-  sed -n "s/^$1=//p" "$pin"
+  local key="$1" count
+  count="$(awk -v k="${key}=" 'index($0, k) == 1 { n++ } END { print n + 0 }' "$pin")"
+  [[ "$count" -eq 1 ]] || die "$pin must define $key exactly once (found $count)"
+  awk -v k="${key}=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$pin" | tr -d '\r'
 }
 
-# Reads PIN into toolchain, fork_url, fork_tag and commit, and refuses values that do not agree.
+# Reads PIN into toolchain, fork_repo, upstream_tag, fork_tag, commit, fork_url, and remote_url,
+# and refuses values that do not agree.
 read_pin() {
-  local fork_repo upstream_tag
+  [[ -f "$pin" ]] || die "$pin is missing"
   toolchain="$(pin_value BLOOD_TOOLCHAIN_VERSION)"
   fork_repo="$(pin_value BLOOD_FORK_REPO)"
   upstream_tag="$(pin_value BLOOD_UPSTREAM_TAG)"
@@ -46,10 +67,50 @@ read_pin() {
   [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$pin has no valid BLOOD_TOOLCHAIN_VERSION"
   [[ "$fork_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "$pin has no valid BLOOD_FORK_REPO"
   [[ "$upstream_tag" == "v$toolchain" ]] || die "$pin: BLOOD_UPSTREAM_TAG is not v$toolchain"
-  [[ "$fork_tag" =~ ^ravine-(v[0-9.]+)-r[0-9]+$ && "${BASH_REMATCH[1]}" == "$upstream_tag" ]] ||
-    die "$pin: BLOOD_FORK_TAG is not named ravine-$upstream_tag-r<N>"
+  [[ "$fork_tag" =~ ^ravine-(v[0-9]+\.[0-9]+\.[0-9]+)-r[0-9]+$ && "${BASH_REMATCH[1]}" == "$upstream_tag" ]] ||
+    die "$pin: BLOOD_FORK_TAG ($fork_tag) does not match ravine-${upstream_tag}-r<N>"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "$pin has no valid BLOOD_FORK_COMMIT"
   fork_url="https://github.com/$fork_repo.git"
+  remote_url="${BLOOD_FORK_URL:-$fork_url}"
+}
+
+# Extracts the target commit for TAG from `git ls-remote --tags` output on stdin, preferring
+# annotated tag target `^{}` over lightweight tag ref.
+extract_tag_commit() {
+  local tag="$1" refs="$2" resolved
+  resolved="$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }')"
+  if [[ -z "$resolved" ]]; then
+    resolved="$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')"
+  fi
+  printf '%s' "$resolved"
+}
+
+# Resolves TAG on REMOTE_URL via `git ls-remote --tags`, failing closed on query errors.
+resolve_remote_tag() {
+  local url="$1" tag="$2" refs
+  [[ -n "$url" && "$url" != -* ]] || die "refusing invalid git remote URL: $url"
+  refs="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags -- "$url" "refs/tags/$tag" "refs/tags/$tag^{}")" ||
+    die "cannot read the tags of $url"
+  extract_tag_commit "$tag" "$refs"
+}
+
+# Queries REMOTE_URL for TAG via `git ls-remote --tags`, setting PROBED_COMMIT and returning:
+#   0 = remote reachable and tag exists (PROBED_COMMIT populated)
+#   1 = remote reachable and tag is absent
+#   2 = remote query failed (unreachable, auth error, invalid URL)
+PROBED_COMMIT=""
+probe_remote_tag() {
+  local url="$1" tag="$2" refs=""
+  PROBED_COMMIT=""
+  [[ -n "$url" && "$url" != -* ]] || return 2
+  if ! refs="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags -- "$url" "refs/tags/$tag" "refs/tags/$tag^{}" 2>/dev/null)"; then
+    return 2
+  fi
+  PROBED_COMMIT="$(extract_tag_commit "$tag" "$refs")"
+  if [[ -n "$PROBED_COMMIT" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 # Each distinct value FILE gives KEY, one per line, comments left out.
@@ -68,8 +129,19 @@ expect_only() {
 Run ui-blood/bump.sh --reset."
 }
 
+# Ends the script unless FILE has exactly one line equal to PREFIX + WANT.
+expect_line() {
+  local file="$1" prefix="$2" want="$3" count got
+  count="$(awk -v p="$prefix" 'index($0, p) == 1 { n++ } END { print n + 0 }' "$file")"
+  [[ "$count" -eq 1 ]] || die "$file does not have exactly one line starting with \"$prefix\" (found $count)"
+  got="$(awk -v p="$prefix" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }' "$file" | tr -d '\r')"
+  [[ "$got" == "$want" ]] ||
+    die "$file: \"$prefix$got\" does not match PIN (expected \"$prefix$want\"). Run ui-blood/bump.sh --reset."
+}
+
 check() {
-  local file sources revs
+  local verify_remote="${1:-0}"
+  local file sources revs remote_commit
   read_pin
   for file in "$manifest" "$lock"; do
     [[ -f "$file" ]] || die "$file is missing"
@@ -86,6 +158,17 @@ check() {
   sources="$({ grep -vE '^[[:space:]]*//' "$manifest" || true; } | { grep -cE '\.Git[[:space:]]*\{' || true; })"
   revs="$({ grep -vE '^[[:space:]]*//' "$manifest" || true; } | { grep -oE '(^|[^A-Za-z_])rev: "' || true; } | wc -l | tr -d ' ')"
   [[ "$sources" == "$revs" ]] || die "$manifest: $sources Git sources and $revs \`rev\` values; each source needs one"
+
+  [[ -f "$notices" ]] || die "$notices is missing"
+  expect_line "$notices" "Pinned upstream Blood release: " "$upstream_tag"
+  expect_line "$notices" "Pinned Ravine fork tag: " "$fork_tag (commit $commit)"
+
+  if [[ "$verify_remote" -eq 1 ]]; then
+    remote_commit="$(resolve_remote_tag "$remote_url" "$fork_tag")"
+    [[ -n "$remote_commit" ]] || die "$remote_url has no tag $fork_tag"
+    [[ "$remote_commit" == "$commit" ]] ||
+      die "$remote_url tag $fork_tag points to $remote_commit, not PIN commit $commit"
+  fi
 }
 
 # Prints the manifest with every Git source at URL and REV and with TOOLCHAIN, after the line MARK when
@@ -109,77 +192,177 @@ render_manifest() {
   ' "$manifest" || die "$manifest needs one \`toolchain\` line, and each Git source on one line with its \`url\` and \`rev\`"
 }
 
-# Prints PIN with the one line that starts with PREFIX replaced by PREFIX and VALUE.
-set_pin_line() {
-  local prefix="$1" value="$2"
+work=""
+inflight_tmp=""
+rollback_armed=0
+finished=0
+
+# Writes SRC atomically into DST via a same-directory temporary file and rename.
+atomic_install() {
+  local src="$1" dst="$2" dst_dir tmp_dst
+  dst_dir="$(dirname -- "$dst")"
+  tmp_dst="$dst_dir/.$(basename -- "$dst").tmp.$$.${RANDOM}"
+  inflight_tmp="$tmp_dst"
+  cp -- "$src" "$tmp_dst" || die "failed to stage $dst"
+  mv -f -- "$tmp_dst" "$dst" || die "failed to replace $dst"
+  inflight_tmp=""
+}
+
+# Rewrites the one line in FILE starting with PREFIX to PREFIX + VALUE atomically.
+edit_line() {
+  local file="$1" prefix="$2" value="$3"
   awk -v prefix="$prefix" -v value="$value" '
     index($0, prefix) == 1 { print prefix value; n++; next }
     { print }
     END { exit n != 1 }
-  ' "$pin" > "$work/edited" || die "$pin does not have exactly one line starting with \"$prefix\""
-  cat "$work/edited" > "$pin"
+  ' "$file" > "$work/edited" || die "$file does not have exactly one line starting with \"$prefix\""
+  atomic_install "$work/edited" "$file"
 }
 
-work=""
-finished=0
-
-# Keeps a copy of the three files, which on_exit puts back unless the script reached its end.
+# Backs up all four managed files into $work. Rollback is armed ONLY after every backup succeeds,
+# and files that existed beforehand are never deleted on rollback.
 begin_edit() {
-  local file
+  local file base
   command -v "$blood" >/dev/null || die "no Blood compiler at \`$blood\`: put it on PATH or name it with BLOOD"
   work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-bump.XXXXXX")"
-  for file in "$pin" "$manifest" "$lock"; do
-    [[ ! -f "$file" ]] || cp "$file" "$work/$(basename "$file")"
+  for file in "$pin" "$manifest" "$lock" "$notices"; do
+    base="$(basename -- "$file")"
+    if [[ -e "$file" ]]; then
+      : > "$work/$base.existed"
+      cp -p -- "$file" "$work/$base.bak" || die "failed to back up $file"
+    fi
   done
+  rollback_armed=1
 }
 
 on_exit() {
-  local file saved
-  [[ -n "$work" ]] || return 0
-  if [[ $finished -eq 0 ]]; then
-    for file in "$pin" "$manifest" "$lock"; do
-      saved="$work/$(basename "$file")"
-      if [[ -f "$saved" ]]; then cat "$saved" > "$file"; else rm -f "$file"; fi
-    done
-    echo "ui-blood/bump.sh: nothing changed" >&2
+  set +e
+  local file base saved dst_dir tmp_restore restore_failed=0
+  local failed_files=()
+  if [[ -n "$inflight_tmp" ]]; then
+    rm -f -- "$inflight_tmp" 2>/dev/null || true
+    inflight_tmp=""
   fi
-  rm -rf "$work"
+  if [[ -n "$work" ]]; then
+    if [[ $finished -eq 0 && $rollback_armed -eq 1 ]]; then
+      for file in "$pin" "$manifest" "$lock" "$notices"; do
+        base="$(basename -- "$file")"
+        saved="$work/$base.bak"
+        if [[ -f "$saved" ]]; then
+          dst_dir="$(dirname -- "$file")"
+          tmp_restore="$dst_dir/.$base.restore.$$.${RANDOM}"
+          if cp -p -- "$saved" "$tmp_restore" 2>/dev/null && mv -f -- "$tmp_restore" "$file" 2>/dev/null; then
+            :
+          else
+            rm -f -- "$tmp_restore" 2>/dev/null || true
+            restore_failed=1
+            failed_files+=("$file")
+          fi
+        elif [[ ! -f "$work/$base.existed" ]]; then
+          if ! rm -f -- "$file" 2>/dev/null; then
+            restore_failed=1
+            failed_files+=("$file")
+          fi
+        fi
+      done
+      if [[ $restore_failed -eq 1 ]]; then
+        echo "ui-blood/bump.sh: ERROR: rollback failed; backups preserved at $work" >&2
+        for file in "${failed_files[@]}"; do
+          echo "ui-blood/bump.sh: failed to restore $file" >&2
+        done
+      else
+        echo "ui-blood/bump.sh: nothing changed" >&2
+      fi
+    fi
+    if [[ $restore_failed -eq 0 ]]; then
+      rm -rf -- "$work" 2>/dev/null || true
+    fi
+  fi
 }
 trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Writes the manifest for URL, REV and TOOLCHAIN, then has Blood fetch the packages and write the lock.
+# Writes the manifest for URL, REV and TOOLCHAIN atomically, then has Blood fetch and write the lock.
 apply() {
   render_manifest "$1" "$2" "$3" "${4:-}" > "$work/manifest"
-  cat "$work/manifest" > "$manifest"
+  atomic_install "$work/manifest" "$manifest"
   (cd "$here" && "$blood" pkg lock) || die "blood pkg lock failed"
 }
 
 bump() {
-  local tag="$1" version new_commit
-  [[ "$tag" =~ ^ravine-v([0-9]+\.[0-9]+\.[0-9]+)-r[0-9]+$ ]] || die "$tag is not named ravine-v<version>-r<N>"
-  version="${BASH_REMATCH[1]}"
-  read_pin
-  begin_edit
-  # An annotated tag has two refs: the tag object's own, and `^{}`, the commit it names.
-  git ls-remote "$fork_url" "refs/tags/$tag" "refs/tags/$tag^{}" > "$work/refs" || die "cannot read the tags of $fork_url"
-  new_commit="$(awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }' "$work/refs")"
-  if [[ -z "$new_commit" ]]; then
-    new_commit="$(awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' "$work/refs")"
+  local tag="$1" allow_unreleased="$2" explicit_upstream="$3" explicit_commit="$4"
+  local new_upstream version new_commit="" probe_rc=0
+
+  # Match tools/ci/install-blood.sh strict PIN tag contract so bump.sh never writes a PIN that
+  # install-blood.sh rejects.
+  [[ "$tag" =~ ^ravine-(v([0-9]+\.[0-9]+\.[0-9]+))-r[0-9]+$ ]] ||
+    die "$tag is not named ravine-v<major>.<minor>.<patch>-r<N>"
+  new_upstream="${BASH_REMATCH[1]}"
+  version="${BASH_REMATCH[2]}"
+  if [[ -n "$explicit_upstream" ]]; then
+    [[ "$explicit_upstream" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
+      die "--upstream-tag must be named v<major>.<minor>.<patch>, not $explicit_upstream"
+    [[ "$explicit_upstream" == "$new_upstream" ]] ||
+      die "--upstream-tag $explicit_upstream does not match tag $tag (expected $new_upstream)"
   fi
-  [[ -n "$new_commit" ]] || die "$fork_url has no tag $tag"
-  set_pin_line BLOOD_TOOLCHAIN_VERSION= "$version"
-  set_pin_line BLOOD_UPSTREAM_TAG= "v$version"
-  set_pin_line BLOOD_FORK_TAG= "$tag"
-  set_pin_line BLOOD_FORK_COMMIT= "$new_commit"
+  if [[ -n "$explicit_commit" ]]; then
+    [[ "$explicit_commit" =~ ^[0-9a-f]{40}$ ]] || die "--commit must be a 40-hex commit SHA, not $explicit_commit"
+  fi
+
+  read_pin
+  [[ -f "$notices" ]] || die "$notices is missing"
+
+  # Resolve and validate the target commit BEFORE entering begin_edit so missing/mismatched tags
+  # fail fast without touching any managed file.
+  if [[ "$allow_unreleased" -eq 0 ]]; then
+    new_commit="$(resolve_remote_tag "$remote_url" "$tag")"
+    [[ -n "$new_commit" ]] ||
+      die "$remote_url has no tag $tag. Push the tag to the fork first, or pass --allow-unreleased --commit <sha>."
+    [[ "$new_commit" =~ ^[0-9a-f]{40}$ ]] || die "tag $tag does not resolve to a commit: $new_commit"
+    if [[ -n "$explicit_commit" && "$explicit_commit" != "$new_commit" ]]; then
+      die "remote tag $tag on $remote_url points to $new_commit, not --commit $explicit_commit"
+    fi
+  else
+    [[ -n "$explicit_commit" ]] ||
+      die "--allow-unreleased requires explicit --commit <40-hex-sha>"
+    probe_rc=0
+    probe_remote_tag "$remote_url" "$tag" || probe_rc=$?
+    case "$probe_rc" in
+      0)
+        if [[ "$PROBED_COMMIT" != "$explicit_commit" ]]; then
+          die "remote tag $tag on $remote_url already exists at $PROBED_COMMIT, not --commit $explicit_commit"
+        fi
+        ;;
+      1) ;;
+      *)
+        die "cannot verify whether tag $tag exists on $remote_url (remote query failed); refusing --allow-unreleased"
+        ;;
+    esac
+    new_commit="$explicit_commit"
+    echo "note: $tag pinned with --allow-unreleased ($new_commit). Push the tag and re-run ui-blood/bump.sh $tag once published." >&2
+  fi
+
+  begin_edit
+
+  edit_line "$pin" BLOOD_TOOLCHAIN_VERSION= "$version"
+  edit_line "$pin" BLOOD_UPSTREAM_TAG= "$new_upstream"
+  edit_line "$pin" BLOOD_FORK_TAG= "$tag"
+  edit_line "$pin" BLOOD_FORK_COMMIT= "$new_commit"
+
+  edit_line "$notices" "Pinned upstream Blood release: " "$new_upstream"
+  edit_line "$notices" "Pinned Ravine fork tag: " "$tag (commit $new_commit)"
+
   apply "$fork_url" "$new_commit" "$version"
-  check
+  check 0
   finished=1
   echo "pinned $fork_url $tag ($new_commit), built with Blood $version"
 }
 
 local_blood() {
-  local checkout head
-  checkout="$(git -C "$1" rev-parse --show-toplevel)" || die "not a Git checkout: $1"
+  local given="$1" checkout head
+  [[ -n "$given" && "$given" != -* ]] || die "invalid local checkout path: $given"
+  checkout="$(git -C "$given" rev-parse --show-toplevel)" || die "not a Git checkout: $given"
   [[ -f "$checkout/pkg/ui/package.blood" ]] || die "$checkout is not a checkout of Blood: it has no pkg/ui/package.blood"
   # A Blood string gives these characters a meaning of their own.
   case "$checkout" in *[\"\\\$]*) die "the path of the checkout has a character a manifest cannot hold: $checkout" ;; esac
@@ -199,30 +382,90 @@ local_blood() {
 
 reset() {
   read_pin
+  [[ -f "$notices" ]] || die "$notices is missing"
   begin_edit
+  edit_line "$notices" "Pinned upstream Blood release: " "$upstream_tag"
+  edit_line "$notices" "Pinned Ravine fork tag: " "$fork_tag (commit $commit)"
   apply "$fork_url" "$commit" "$toolchain"
-  check
+  check 0
   finished=1
   echo "ui-blood builds from $fork_url $fork_tag ($commit)"
 }
 
-case "${1:-}" in
-  --check)
-    [[ $# -eq 1 ]] || usage
-    check
+mode=""
+allow_unreleased=0
+verify_remote=0
+explicit_upstream=""
+explicit_commit=""
+local_path=""
+tag_arg=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      [[ -z "$mode" ]] || usage
+      mode="check"
+      shift
+      ;;
+    --verify-remote)
+      verify_remote=1
+      shift
+      ;;
+    --reset)
+      [[ -z "$mode" ]] || usage
+      mode="reset"
+      shift
+      ;;
+    --local-blood)
+      [[ -z "$mode" && $# -ge 2 && -n "$2" ]] || usage
+      mode="local"
+      local_path="$2"
+      shift 2
+      ;;
+    --allow-unreleased)
+      allow_unreleased=1
+      shift
+      ;;
+    --upstream-tag)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      explicit_upstream="$2"
+      shift 2
+      ;;
+    --commit)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      explicit_commit="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      [[ -z "$tag_arg" ]] || usage
+      tag_arg="$1"
+      shift
+      ;;
+  esac
+done
+
+case "$mode" in
+  check)
+    [[ -z "$tag_arg" && "$allow_unreleased" -eq 0 && -z "$explicit_upstream" && -z "$explicit_commit" ]] || usage
+    check "$verify_remote"
     echo "ui-blood pin: ok ($fork_tag, $commit)"
     ;;
-  --reset)
-    [[ $# -eq 1 ]] || usage
+  reset)
+    [[ -z "$tag_arg" && "$allow_unreleased" -eq 0 && "$verify_remote" -eq 0 && -z "$explicit_upstream" && -z "$explicit_commit" ]] || usage
     reset
     ;;
-  --local-blood)
-    [[ $# -eq 2 && -n "$2" ]] || usage
-    local_blood "$2"
+  local)
+    [[ -z "$tag_arg" && "$allow_unreleased" -eq 0 && "$verify_remote" -eq 0 && -z "$explicit_upstream" && -z "$explicit_commit" ]] || usage
+    local_blood "$local_path"
     ;;
-  "" | -*) usage ;;
-  *)
-    [[ $# -eq 1 ]] || usage
-    bump "$1"
+  "")
+    [[ -n "$tag_arg" && "$verify_remote" -eq 0 ]] || usage
+    bump "$tag_arg" "$allow_unreleased" "$explicit_upstream" "$explicit_commit"
     ;;
 esac

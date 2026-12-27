@@ -109,11 +109,18 @@ trap "rm -rf $work_q" EXIT
 trap "rm -rf $work_q; exit 130" INT
 trap "rm -rf $work_q; exit 143" TERM
 
-# Stage all 4 bundled fonts identically to build-blood-app.sh.
+# Stage all 4 bundled fonts exclusively from ui-blood/resources/Fonts/ identically to build-blood-app.sh.
 fonts_dir="$work/fonts"
 mkdir -p "$fonts_dir"
-cp "$root/app/Sources/RavineAppUI/Resources/Fonts"/*.woff2 "$fonts_dir/"
-cp "$ui_blood/resources/Fonts"/*.woff2 "$fonts_dir/"
+for font_file in \
+  ibm-plex-sans-400-normal.woff2 \
+  ibm-plex-mono-400-normal.woff2 \
+  ibm-plex-mono-500-normal.woff2 \
+  ibm-plex-mono-400-italic.woff2 \
+  OFL.txt; do
+  [ -s "$ui_blood/resources/Fonts/$font_file" ] || die "missing font asset: $ui_blood/resources/Fonts/$font_file"
+  cp "$ui_blood/resources/Fonts/$font_file" "$fonts_dir/$font_file"
+done
 
 # Stage an ephemeral package copy (regular files, never symlinks) that loads e2e/visual_golden.blood
 # without altering ui-blood/package.blood.

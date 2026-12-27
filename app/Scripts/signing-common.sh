@@ -103,7 +103,7 @@ validate_engine_provisionprofile() {
   [[ -f "$profile" ]] || return 1
 
   local tmp_plist
-  tmp_plist="$(mktemp "${TMPDIR:-/tmp}/ravine-profile.XXXXXX.plist")"
+  tmp_plist="$(mktemp "${TMPDIR:-/tmp}/ravine-profile.XXXXXX")"
   if ! security cms -D -i "$profile" >"$tmp_plist" 2>/dev/null; then
     rm -f "$tmp_plist"
     return 1

@@ -9,7 +9,7 @@
 #                                     [--build | --no-build] [--nocache] [--wait]
 #
 # The app is started from its bundle's executable, RavineBlood.app/Contents/MacOS/Ravine: macOS
-# still knows it as com.ravine.RavineBlood, it keeps the environment it is given, and $! is its own
+# still knows it as com.amontlabs.ravine.blood, it keeps the environment it is given, and $! is its own
 # pid, which `kill -USR1` reaches.
 set -euo pipefail
 unset CDPATH
@@ -59,7 +59,7 @@ repo="$(cd -- "$ui_blood/.." && pwd -P)"
 app="$repo/app"
 bundle="$ui_blood/dist/RavineBlood.app"
 app_exe="$bundle/Contents/MacOS/Ravine"
-bundle_id="com.ravine.RavineBlood"
+bundle_id="com.amontlabs.ravine.blood"
 socket_name="/run/engine.sock"
 socket_path_max=103
 engine_ready_seconds=10
@@ -332,6 +332,12 @@ if [[ $need_mock_build -eq 1 ]]; then
 fi
 
 [[ -x "$app_exe" ]] || fail "$app_exe is not built: run ui-blood/Scripts/build-blood-app.sh, or omit --no-build"
+if [[ -f "$bundle/Contents/Info.plist" ]]; then
+  plist_bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$bundle/Contents/Info.plist" 2>/dev/null || true)"
+  if [[ -n "$plist_bundle_id" ]]; then
+    bundle_id="$plist_bundle_id"
+  fi
+fi
 
 engine_exe=""
 case "$engine" in

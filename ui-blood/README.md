@@ -1,39 +1,45 @@
 # Ravine's interface in Blood
 
 This folder is a [Blood](https://github.com/anomalyco/blood) package. Blood is a programming
-language, and its `ui` packages draw native windows.
+language, and its `ui` packages draw native windows without linking Swift or SwiftUI.
 
 Ravine builds those packages from its own fork,
 [`amontlabs/blood`](https://github.com/amontlabs/blood). Its `ravine` branch is an upstream release
 plus Ravine's commits. [`RAVINE.md`](https://github.com/amontlabs/blood/blob/ravine/RAVINE.md) in
 the fork lists each change and where it stands upstream.
 
-| File | Holds | Edited by hand? |
+| Path | Holds | Edited by hand? |
 |---|---|---|
-| `PIN` | The fork's tag, the commit that tag points to and the version of the compiler | No, `bump.sh` writes it |
-| `package.blood` | The package and what it depends on | Yes, except `toolchain`, `url` and `rev`, which `bump.sh` writes |
-| `package.lock` | The commit and the hash of each package | No, `blood pkg lock` writes it |
-| `src/theme.blood` | Colors, sizes, geometry and interface text | Yes. No tool writes it: change a value here and in `app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift` together |
-| `src/main.blood` | The three windows: what each shows, and one turn of them | Yes |
-| `src/app.blood`, `src/reads.blood`, `src/jobs.blood` | What the windows show: what is read of the engine, and what is asked of it, of this Mac and of its servers | Yes |
-| `mac/` | What only macOS can draw or answer, in Objective-C. `ravine_mac.h` says what each function does | Yes |
-| `lib/` | The engine's client library and its header, copied from `app/.zig-out`. Git ignores it | No, `Scripts/build-blood-app.sh` fills it |
-| `dist/` | The app. Git ignores it | No, `Scripts/build-blood-app.sh` makes it |
+| `PIN` | The fork's tag, the commit that tag points to, and the compiler version | No, `bump.sh` writes it |
+| `package.blood` | The package and its dependencies | Yes, except `toolchain`, `url` and `rev`, which `bump.sh` writes |
+| `package.lock` | The commit and hash of each package | No, `blood pkg lock` writes it |
+| `resources/Fonts/` | All four bundled IBM Plex `.woff2` fonts and `OFL.txt` | Only when updating fonts |
+| `resources/BLOOD_NOTICES.txt` | Blood MIT notice, pinned fork metadata, and IBM Plex OFL note | No for tag/commit lines (`bump.sh` updates them) |
+| `src/theme.blood` | Colors, sizes, geometry and interface text | Yes |
+| `src/main.blood` | The windows: what each shows, and one turn of them | Yes |
+| `src/app.blood`, `src/reads.blood`, `src/jobs.blood` | Window state, engine queries, and actions on this Mac and its servers | Yes |
+| `mac/` | macOS-specific AppKit, CoreText and Metal code (`ravine_mac.h` documents each function) | Yes |
+| `Scripts/build-blood-app.sh` | Builds debug or release `RavineBlood.app` / `Ravine.app` bundles | Yes |
+| `Scripts/release-dmg.sh` | Builds, signs, notarizes, staples and verifies a release DMG | Yes |
+| `Scripts/test-blood-bundle.sh` | Self-tests packaging guards, font relocation, `bump.sh`, and DMG checks | Yes |
+| `lib/` | Staged engine client library and header from `app/.zig-out` (git-ignored) | No, `Scripts/build-blood-app.sh` fills it |
+| `dist/` | Built `.app` bundles and `.dmg` images (git-ignored) | No, `Scripts/build-blood-app.sh` and `release-dmg.sh` write here |
 
 ## Check and test
 
-The package links the engine's client library, so put it in `lib/` first, and again each time the engine
-changes:
+The package links the engine's client library, so stage it into `lib/` first and rebuild whenever
+`engine/` changes:
 
 ```sh
-ui-blood/Scripts/build-blood-app.sh --stage-only
+ui-blood/Scripts/build-blood-app.sh --stage-only           # first time (builds engine if app/.zig-out is absent)
+ui-blood/Scripts/build-blood-app.sh --engine --stage-only  # whenever engine/ changes
 ```
 
-That builds the engine when `app/.zig-out` has none, and takes the debug symbols out of the library: Blood
-runs a test again each time when it links more than 16 MiB.
+`--engine --stage-only` rebuilds `app/.zig-out` in `safe` mode and strips debug symbols from
+`libravine_client.a` so the archive stays below Blood's 16 MiB test cache limit.
 
-Run `blood` from this folder. It looks for `package.blood` in the current folder and the ones above
-it, not at the path you give it.
+Run `blood` from inside `ui-blood/`. Blood searches the current folder and its parents for
+`package.blood`, not the path passed as an argument.
 
 ```sh
 cd ui-blood
@@ -43,82 +49,154 @@ blood test src/state_tests.blood
 sh refusals/check.sh
 ```
 
-Each `src/*_tests.blood` is a suite, and several can run at once. `src/live_tests.blood` starts the
-`ravine-engine` of `app/.zig-out` on a folder of its own under `/tmp`, with its secrets in memory, and
-opens windows that are not shown.
+Each `src/*_tests.blood` file is a test suite, and several can run at once. `src/live_tests.blood`
+starts `ravine-engine` from `app/.zig-out` against an isolated folder under `/tmp` with in-memory
+secrets and hidden windows.
 
-`refusals/check.sh` holds what `blood check` must refuse of a secret's bytes, one mistake in each file of
-`refusals/`: to drop them, use them twice, print them or read them outside `src/secret.blood`. Then it searches
-the sources for ways to those bytes that the compiler accepts, such as `std.hot`. It takes the compiler as its
-argument, from `BLOOD` or from your `PATH`. `tools/ci/check.sh` does not run it, because a machine that runs that
-may have no `blood`: run it yourself after a change to `src/`.
+`refusals/check.sh` verifies that `blood check` rejects every mistake in `refusals/` around linear
+secret bytes (dropping them, using them twice, printing them, or reading them outside
+`src/secret.blood`) and scans `src/` for bypasses such as `std.hot`.
 
-`mac/shim_tests.m` judges `mac/` alone. Its first lines say how to build and run it.
+`mac/shim_tests.m` tests `mac/` on its own; its top comment gives the compile and run commands.
+`Scripts/test-blood-bundle.sh` verifies shell syntax, font layout, `bump.sh` lockstep, release
+preflight guards, inside-out signing checks, and `release-dmg.sh` guards without needing network
+access or Apple Developer ID certificates.
 
-If you name a store with `--db`, use one that no other checkout uses. `blood` works on the project
-the store was created for, and only warns when you are in another one.
+If you pass `--db <dir>`, use a store dedicated to this checkout.
 
 ## Build the app
+
+### Local debug build
 
 ```sh
 ui-blood/Scripts/build-blood-app.sh
 ```
 
-The script makes `ui-blood/dist/RavineBlood.app` with the engine inside, signs it for this Mac alone,
-and checks the signature and that the app links nothing but macOS's own libraries. It runs the `blood`
-on your `PATH`; set `BLOOD` to use another one. `--engine` builds the engine again first.
+This builds `ui-blood/dist/RavineBlood.app` (bundle ID `com.amontlabs.ravine.blood`) with the engine,
+precompiled `ravine_materials.metallib`, all four IBM Plex fonts, and third-party notices inside,
+signs it ad hoc inside-out, verifies the signature and hypervisor entitlement, and checks that
+`Contents/MacOS/Ravine` links only macOS system libraries and zero Swift or SwiftUI libraries.
 
-The app is named `com.ravine.RavineBlood`, so its settings are not those of `Ravine.app`. The engine's
-data is the same folder for both: set `RAVINE_DATA` to try the app on another. Without the VM runtime in
-`app/.vm-out`, which `vm/stage.sh` puts there, the app opens and sets up no computer.
+Pass `--product-name Ravine` to build `ui-blood/dist/Ravine.app` (`com.amontlabs.ravine`),
+`--bundle-id <id>` to override `CFBundleIdentifier` explicitly, `--engine` to rebuild `engine/`
+first, or `BLOOD=/path/to/blood` to select a specific Blood compiler binary.
 
-## The pinned version
+`RavineBlood.app` uses `com.amontlabs.ravine.blood`, so macOS stores its preferences separately
+from `Ravine.app` (`com.amontlabs.ravine`). Both share the engine data directory; set `RAVINE_DATA`
+to test against an isolated folder. Without the VM runtime in `app/.vm-out` (staged by
+`vm/stage.sh`), a debug app opens but creates no Linux computer. A stale `app/.linux-x86_64-out`
+whose `.source` hash does not match the current tree is skipped in debug builds; set
+`RAVINE_BUNDLE_LINUX=1` to require a fresh Linux server bundle in debug.
 
-To move to another tag of the fork:
+### Production release build and notarized DMG
+
+Stage the macOS VM runtime and Linux x86_64 server payload first:
 
 ```sh
-ui-blood/bump.sh ravine-v0.0.22-r1
+vm/stage.sh --target darwin-arm64
+app/Scripts/stage-linux-server.sh
 ```
 
-The script finds the tag's commit, rewrites `PIN` and `package.blood`, and has Blood fetch the
-packages and write `package.lock`. The version in the tag's name is both the upstream release the
-fork starts from and the compiler that builds it. If a step fails, the script puts the three files
-back as they were. It runs the `blood` on your `PATH`; set `BLOOD` to use another one.
-
-`ui-blood/bump.sh --check` refuses a manifest or a lock that differs from `PIN`, or that names a
-folder of your computer. It needs neither Blood nor the network.
-
-## Working on the fork
-
-With a checkout of the fork next to this repository:
+Build a hardened, Developer ID signed release app directly:
 
 ```sh
-ui-blood/bump.sh --local-blood ../blood      # again after each commit in the checkout
+RAVINE_SIGN_IDENTITY=auto \
+RAVINE_ENGINE_PROVISIONING_PROFILE=~/.config/ravine/profiles/RavineEngine.provisionprofile \
+  ui-blood/Scripts/build-blood-app.sh release --product-name Ravine
+```
+
+Or build, package into a compressed UDZO DMG with an `/Applications` symlink, notarize, staple,
+verify with `spctl`, and generate the `.sha256` checksum in one command:
+
+```sh
+ui-blood/Scripts/release-dmg.sh --product-name Ravine
+```
+
+`release-dmg.sh` also accepts `--product-name RavineBlood` (default), `--app <path.app>`,
+`--skip-build`, `--skip-notarize`, `--version <X.Y.Z>`, `--build-number <N>`, `--out <path.dmg>`,
+`--identity <id|auto>`, and `--notary-profile <name>` (default `ravine-notary`). For CI, set
+`RAVINE_NOTARY_KEY`, `RAVINE_NOTARY_KEY_ID`, and `RAVINE_NOTARY_ISSUER` to authenticate with an App
+Store Connect API key instead of a Keychain profile.
+
+Release mode enforces the same fail-closed guards as `app/Scripts/bundle-app.sh`:
+
+- Release builds always rebuild `engine/` in `safe` mode (unless `RAVINE_SKIP_ENGINE_LIB=1` is set)
+  and verify that `ravine --version` matches the release version.
+- The release version must match `.version` in `engine/build.zig.zon` and must not already be
+  tagged at an earlier commit. `CFBundleShortVersionString`, `CFBundleVersion`, and
+  `RavineConfiguration` are stamped into both the outer `Contents/Info.plist` and
+  `Contents/Helpers/RavineEngine.app/Contents/Info.plist`.
+- `RAVINE_BUNDLE_*` overrides are forbidden, `app/.vm-out` must pass
+  `vm/stage.sh --target darwin-arm64 --check` with pinned `libkrun` (never local), and
+  `app/.linux-x86_64-out` must pass `app/Scripts/stage-linux-server.sh --check` and match
+  `--source-hash`.
+- The pinned `BLOOD_FORK_COMMIT` from `ui-blood/PIN` is verified (and auto-fetched from
+  `BLOOD_FORK_REPO` if absent) and sealed into a fresh `std-store`, so release builds never fall
+  back to an unpatched upstream standard library.
+- Developer ID signing embeds the `com.amontlabs.ravine.engine` provisioning profile and Data
+  Protection Keychain entitlements into `Contents/Helpers/RavineEngine.app` (via
+  `RAVINE_ENGINE_PROVISIONING_PROFILE` or `RAVINE_ENGINE_PROVISIONPROFILE`), signs every library,
+  helper, nested app, and outer bundle strictly inside-out with `--options runtime --timestamp`
+  (never `--deep`), runs `verify_hardened_bundle`, and verifies zero Swift or SwiftUI links in
+  `otool -L Contents/MacOS/Ravine`.
+
+## Fork workflow and `RAVINE.md` ledger
+
+Ravine tracks every patch on top of upstream Blood in
+[`RAVINE.md`](https://github.com/amontlabs/blood/blob/ravine/RAVINE.md) on the `ravine` branch of
+`amontlabs/blood` (mirroring `vm/libkrun/`). Before tagging a new release in the fork, record each
+commit and its upstream status in `RAVINE.md`, push an annotated tag named
+`ravine-v<version>-r<N>`, and pin it in this repository:
+
+```sh
+ui-blood/bump.sh ravine-v0.0.22-r4
+```
+
+`bump.sh` checks that the tag exists on the remote via `git ls-remote --tags`, resolves its target
+commit before modifying any file, atomically updates `PIN`, `package.blood`, `package.lock` (via
+`blood pkg lock`), and `resources/BLOOD_NOTICES.txt`, and restores all four files if any step
+fails (preserving backups if rollback itself fails). Tags follow `ravine-v<major>.<minor>.<patch>-r<N>`
+(matching `tools/ci/install-blood.sh`); `--upstream-tag v<version>` optionally cross-checks the
+embedded upstream version. To pin a commit before pushing its remote tag, pass
+`--allow-unreleased --commit <40-hex-sha>` (it queries the remote and refuses both unreachable
+remotes and existing tags at a different commit) and re-run `ui-blood/bump.sh <tag>` once the tag
+is published.
+
+`ui-blood/bump.sh --check` runs offline with no Blood binary and fails if `PIN`, `package.blood`,
+`package.lock`, and `resources/BLOOD_NOTICES.txt` disagree or reference a local checkout. Pass
+`--check --verify-remote` to also confirm the remote tag still points to `BLOOD_FORK_COMMIT`.
+
+### Developing against a local fork checkout
+
+With a checkout of `amontlabs/blood` beside this repository:
+
+```sh
+ui-blood/bump.sh --local-blood ../blood      # re-run after each commit in ../blood
 export BLOOD_PKG_ALLOW_LOCAL=1
 ```
 
-`package.blood` and `package.lock` then name the checkout's last commit, so commit your change there
-first. Every `blood` command needs the variable, because the `ui` packages depend on other packages
-of the same checkout. `package.blood` starts with a `LOCAL BLOOD` line, and `--check` refuses it.
-
-To go back to the pinned commit:
+`package.blood` and `package.lock` then point at the local checkout's `HEAD`, and `package.blood`
+carries a `// LOCAL BLOOD:` marker that `bump.sh --check` rejects before commit. Return to the
+pinned fork tag with:
 
 ```sh
 ui-blood/bump.sh --reset
 ```
 
-## The license notice
+## Fonts and third-party notices
 
-Blood is under the MIT License, Copyright (c) 2026 Anomaly. An app built from this folder contains
-code of Blood, so `app/Resources/THIRD_PARTY_NOTICES.txt` needs an entry for it before such an app
-ships. The entry gives:
+All four bundled IBM Plex fonts and their SIL Open Font License live directly under
+`ui-blood/resources/Fonts/` so Blood builds and visual tests have no dependency on `app/Sources/`:
 
-- the upstream repository, the fork, and the tag and commit from `PIN`;
-- the text of Blood's [`LICENSE`](https://github.com/amontlabs/blood/blob/ravine/LICENSE);
-- each part of Blood's
-  [`THIRD-PARTY-NOTICES.md`](https://github.com/amontlabs/blood/blob/ravine/THIRD-PARTY-NOTICES.md)
-  whose files the app contains, for example the Unicode data in `std/unicode.blood`.
+- `ibm-plex-sans-400-normal.woff2`
+- `ibm-plex-mono-400-normal.woff2`
+- `ibm-plex-mono-500-normal.woff2`
+- `ibm-plex-mono-400-italic.woff2`
+- `OFL.txt`
 
-The entry is not there yet. That file counts in the `vm/` tree hash, so any change to it needs a new
-VM runtime. Add the entry in the change that first ships this interface. Until then
-`Scripts/build-blood-app.sh` writes it in the copy that `RavineBlood.app` holds.
+`app/Resources/THIRD_PARTY_NOTICES.txt` is hashed by `vm/stage.sh` into `vm/release-sums.sha256`
+and is never edited for Blood changes. Instead, `ui-blood/resources/BLOOD_NOTICES.txt` holds Blood's
+MIT license, pinned fork tag and commit, and the IBM Plex OFL note. When `build-blood-app.sh`
+assembles an app bundle, it concatenates `app/Resources/THIRD_PARTY_NOTICES.txt`,
+`ui-blood/resources/BLOOD_NOTICES.txt`, and the Blood toolchain archive's `THIRD-PARTY-NOTICES.md`
+and `UNICODE-LICENSE.txt` into `Contents/Resources/THIRD_PARTY_NOTICES.txt`.
