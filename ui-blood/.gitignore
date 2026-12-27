@@ -1,5 +1,7 @@
 # What `blood` writes beside the manifest: links to the fetched packages and its build store
 /.blood/
+# Dev-only hot-reload host, sealed std-store, incremental DB and generated dylibs (`Scripts/dev-hot.sh`)
+/.blood-dev/
 # The engine's client library and its header, staged from `app/.zig-out`, and the app the bundler makes
 /lib/
 /dist/
