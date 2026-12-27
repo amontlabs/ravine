@@ -427,7 +427,7 @@ priv fn count_of(s: ravine.state.State, first: u64, answer: ravine.presenter.Rec
 
 /// Whether `window` holds every line that the list draws where it is scrolled to.
 priv fn covers(s: ravine.state.State, window: ravine.workspace.Window) -> bool {
-    let at = ravine.state.list_at(s.rows[0], window.count)
+    let at = s.list_at(s.rows[0], window.count)
     let end = window.first + window.answer.rows.len()
     at.first >= window.first && (at.end <= end || end >= window.count)
 }
@@ -437,8 +437,9 @@ priv fn read_window(s: ravine.state.State, offset: i64, count: u64, mut scratch:
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
     let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
     let .RecordRows(asked) = query else { return .None }
-    let top = std.num.min(s.rows[0].top, asked.first.to_u64() + LINES_BEFORE)
-    let first = top.saturating_sub(LINES_BEFORE)
+    let before = std.num.min(LINES_BEFORE, std.u64.saturating_sub(LINES_READ.to_u64(), ravine.state.list_realized(s.viewport_h)))
+    let top = std.num.min(s.rows[0].top, asked.first.to_u64() + before)
+    let first = top.saturating_sub(before)
     let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
         host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: first.to_u32(), count: LINES_READ, filter: asked.filter.clone()
     }), mut scratch)?

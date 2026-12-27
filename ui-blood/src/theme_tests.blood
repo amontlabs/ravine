@@ -99,3 +99,24 @@ test "a look is drawn in the palette of its appearance, the one way to a palette
     assert ravine.parts.Look.of(.DarkHighContrast).palette.line != ravine.parts.Look.of(.Dark).palette.line
     assert ravine.parts.Look.of(.Dark).palette.e1 == ravine.theme.DARK.e1 && ravine.parts.Look.of(.Light).palette.e1 == ravine.theme.LIGHT.e1
 }
+
+test "copy constants exist verbatim for HostRegistry, Boundary, Secrets, Strips, Spine, Extensions, History, and Inspector" {
+    assert ravine.copy.ONBOARDING_REFUSE_COMPUTER_REMOTE.contains("is a computer of a registered server")
+    assert ravine.copy.ONBOARDING_GROW_SIZE_LABEL == "New size in GiB"
+    assert ravine.copy.ONBOARDING_GROW_SIZE_PLACEHOLDER == "200"
+    assert ravine.copy.HOSTS_SEEN_TITLE == "Seen, not on the list"
+    assert ravine.copy.HOSTS_LEAVE_OUT == "Leave out"
+    assert ravine.copy.SECRETS_ALL_LINK == "All secrets"
+    assert ravine.copy.SECRETS_ROOT_ON == "Root on {host} can read these secrets."
+    assert ravine.copy.SECRETS_VALUE_LOST_ONE.contains("Delete it and add it again.")
+    assert ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST == "NO PLAIN HOST"
+    assert ravine.copy.HEALTH_TRY_AGAIN == "Try again" && ravine.copy.HEALTH_RECHECK == "Recheck"
+    assert ravine.copy.HEALTH_SHOW == "Show" && ravine.copy.HEALTH_OUTCOME_UNKNOWN == "Outcome unknown"
+    assert ravine.copy.SPINE_RECORDER_BEHIND == "Recorder behind" && ravine.copy.SPINE_OPEN_FORK == "Open "
+    assert ravine.copy.EXTENSIONS_NO_COMPUTER == "Makes no computer"
+    assert ravine.copy.HISTORY_EARLIER == "Earlier histories of the engine"
+    assert ravine.copy.INSPECTOR_OPINION_UNVERIFIED == "Opinion · unverified"
+    assert ravine.copy.PORTS_BY_PRE_GRANT == "pre-granted" && ravine.copy.PORTS_BY_LINK == "sign-in"
+    assert ravine.copy.PORTS_GONE == "no listener" && ravine.copy.PORTS_BROWSER == "Open in browser"
+    assert ravine.copy.ONBOARDING_GROW_STORE == "Grow store"
+}

@@ -493,6 +493,7 @@ priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outsid
         }
         .SetLook(look) => ravine.presenter.MacShellApi.set_appearance(look)
         .Shortcut(shortcut) => tell_workspace(mut app, .Shortcut(shortcut))
+        .StopRecipe => ravine.presenter.MacShellApi.stop_recipe()
         .Quit(mode) => app.leaving = .Some(mode)
         .AnswerQuit(quits) => if app.leaving is .Some(_) { app.answer = .Some(quits) } else { let _ = ravine.presenter.MacShellApi.answer_quit(quits) }
     }
@@ -719,7 +720,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
 /// does: when it does not, the next lines that come or another scroll ask again.
 priv fn read_older(s: ravine.state.State, window: ravine.workspace.Window, host: u32) -> bool needs { ravine.presenter.PresenterApi } {
     let disk = window.answer.disk
-    let at = ravine.state.list_at(s.rows[0], window.count)
+    let at = s.list_at(s.rows[0], window.count)
     if s.lens != .Record || at.end < window.count || window.answer.has_more || !disk.has_older || disk.is_reading { return false }
     let none: [u8; 0] = []
     (try ravine.presenter.act(ravine.presenter.Action { host, do: .ReadOlder(ravine.presenter.Lines { lines: LINES_OLDER }) }, mut none)).is_ok()

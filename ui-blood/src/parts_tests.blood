@@ -1475,3 +1475,229 @@ test "VoiceOver hygiene: cut_text exposes full untruncated label, field caption 
     assert spoken(w, empty_action) == ("atlas, Stopped", "No recent activity")
     assert findings(w) == ""
 }
+
+// Responsive parts: text_line (TextCut), copyable (selectable_text), heading, and scroller.
+
+@derive(Copy, Eq)
+priv enum ResponsiveMsg {
+    ScrollEv(ui.kit.ScrollerEvent)
+}
+
+priv struct ResponsivePage {
+    look: ravine.parts.Look
+    scroller: ui.kit.ScrollerState = ui.kit.ScrollerState.new()
+    offset: f32 = 120.0
+    viewport_h: f32 = 240.0
+    content_h: f32 = 1200.0
+    now_ns: u64 = 1_000_000_000u64
+    events: u64 = 0
+}
+
+priv fn draw_responsive(page: ResponsivePage, mut v: ui.View<ResponsiveMsg>) {
+    let look = page.look
+    let p = look.palette
+    let body_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+    let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
+    v.col("w0", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+        ravine.parts.heading(mut v, "h2", "Section Heading Title", 2u32, title_font, p.ink)
+        ravine.parts.heading(mut v, "h_clamp", "Clamped Level", 9u32, title_font, p.ink, .Middle)
+        ravine.parts.text_line(mut v, "cut_end", "https://api.example.com/v1/projects/alpha/deployments/production", mono_font, p.ink, .End)
+        ravine.parts.text_line(mut v, "cut_mid", "/Users/developer/workspace/ravine/engine/src/appcore/presenter_read.zig", mono_font, p.ink2, .Middle)
+        ravine.parts.copyable(mut v, "sel", "ssh -F ~/.ravine/ssh.conf api-refactor", mono_font, p.ink, look)
+        ravine.parts.copyable(mut v, "sel_cut", "http://3000.c7.localhost:49152/api/v1/health/check", mono_font, p.ink2, look, .Fill, .Middle)
+        v.stack("pane", ui.Box { w: .Fill, h: .Fixed(page.viewport_h), style: v.style(ui.Style { bg: .Some(p.e2) }) }) { mut v =>
+            v.col("content", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+                ravine.parts.copyable(mut v, "inside", "Selectable line inside scrollable pane", body_font, p.ink, look)
+            }
+            ravine.parts.scroller(mut v, "bar", page.scroller, page.offset, page.viewport_h, page.content_h, page.now_ns, look) { ev =>
+                .ScrollEv(ev)
+            }
+        }
+    }
+}
+
+priv fn on_responsive(mut page: ResponsivePage, move msg: ResponsiveMsg, move cmds: ui.Cmds<ResponsiveMsg>) -> ui.Cmds<ResponsiveMsg> {
+    page.events += 1
+    match msg {
+        .ScrollEv(ev) => if page.scroller.apply(ev) is .Some(next) { page.offset = next }
+    }
+    cmds
+}
+
+priv fn responsive_findings(w: ui.Scene<ResponsiveMsg>, appearance: ravine.theme.Appearance) -> str {
+    let out = ""
+    for f in ui.lint_layout(w, ui.LayoutLintConfig.strict()) { out.push("${f.rule.slug()}: ${f.detail}\n") }
+    let contrast_out: Vec<ui.LayoutFinding> = []
+    let theme: ui.tokens.Theme = if appearance.is_dark() { .Dark } else { .Light }
+    ui.lint_contrast(w, ui.ContrastConfig { theme }, mut contrast_out)
+    for f in contrast_out { out.push("contrast:${f.rule.slug()}: ${f.detail}\n") }
+    out
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_responsive(mut w: ui.Scene<ResponsiveMsg>, page: ResponsivePage, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+    }
+}
+
+priv fn rel_lum(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn wcag_ratio(a: ui.Color, b: ui.Color) -> f32 {
+    let (la, lb) = (rel_lum(a), rel_lum(b))
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la <= lb { la } else { lb }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn blend_linear(bg: ui.Color, fg: ui.Color) -> ui.Color {
+    // Emitted GPU quad `fill` values are already premultiplied linear RGBA.
+    let inv = 1.0 - fg.a
+    ui.Color { r: fg.r + bg.r * inv, g: fg.g + bg.g * inv, b: fg.b + bg.b * inv, a: 1.0 }
+}
+
+test "responsive parts (copyable, heading, text_line, scroller) pass strict layout & contrast lint across all 4 appearances with 0 warm allocs" {
+    for appearance in APPEARANCES {
+        let page = ResponsivePage { look: ravine.parts.Look.of(appearance) }
+        page.scroller.on_scroll(page.now_ns)
+        let w = ui.Scene.open<ResponsiveMsg>(128, 480.0, 480.0)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+        assert responsive_findings(w, appearance) == ""
+        for _ in 0..3u64 {
+            w.invalidate()
+            let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+        }
+        warm_responsive(mut w, page, mut shell)
+    }
+}
+
+test "copyable selection fill achieves >= 4.5:1 WCAG contrast for ink and ink2 over e0, e1, and e2 in all 4 appearances" {
+    for appearance in APPEARANCES {
+        let look = ravine.parts.Look.of(appearance)
+        let page = ResponsivePage { look }
+        let w = ui.Scene.open<ResponsiveMsg>(128, 480.0, 480.0)
+        w.prefer(.Instant)
+        let theme: ui.tokens.Theme = if appearance.is_dark() { .Dark } else { .Light }
+        let shell = ui.Window.headless(theme)
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+        let sel_id = ui.key("w0").child("sel")
+        let r = w.rect_of(sel_id) ?? ui.Rect.zero()
+        let (cx, cy) = (r.x + 12.0, r.y + r.h / 2.0)
+        let _ = ui.Tape { steps: [
+            .Move { x: cx, y: cy }, .Down { x: cx, y: cy }, .Up { x: cx, y: cy }
+            .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }
+        ] }.run_with(mut w, mut page, mut shell, ui.OutlineText {}, draw_responsive, on_responsive)
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+
+        let mark: Option<ui.Color> = .None
+        for q in shell.core.fb.quads {
+            if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 {
+                let fill = std.simd.f16x4.to_array(q.fill)
+                mark = .Some(ui.Color { r: fill[0].to_f32(), g: fill[1].to_f32(), b: fill[2].to_f32(), a: fill[3].to_f32() })
+                break
+            }
+        }
+        let .Some(sel_fill) = mark else { assert false; return }
+        let p = page.look.palette
+        for surface in [p.e0, p.e1, p.e2] {
+            let comp = blend_linear(surface, sel_fill)
+            assert wcag_ratio(p.ink, comp) >= 4.5
+            assert wcag_ratio(p.ink2, comp) >= 4.5
+        }
+    }
+}
+
+test "heading sets Role.Heading with clamped 1..=6 level, and copyable supports Cmd+A selection as static Label skipped by Tab" {
+    let page = ResponsivePage { look: ravine.parts.Look.of(.Dark) }
+    let w = ui.Scene.open<ResponsiveMsg>(128, 480.0, 480.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive)
+    let root = ui.key("w0")
+
+    let .Some(h2) = w.a11y.node(root.child("h2")) else { assert false; return }
+    assert h2.role is .Heading && h2.pos_in_set == 2u32
+    let .Some(hc) = w.a11y.node(root.child("h_clamp")) else { assert false; return }
+    assert hc.role is .Heading && hc.pos_in_set == 6u32
+
+    // copyable stays Role.Label with full untruncated string and supports click + Cmd+A selection.
+    let sel_id = root.child("sel")
+    let .Some(sel_node) = w.a11y.node(sel_id) else { assert false; return }
+    assert sel_node.role is .Label
+    let r = w.rect_of(sel_id) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + 12.0, r.y + r.h / 2.0)
+    let _ = ui.Tape { steps: [
+        .Move { x: cx, y: cy }, .Down { x: cx, y: cy }, .Up { x: cx, y: cy }
+        .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }
+    ] }.run_with(mut w, mut page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive, on_responsive)
+    assert w.selected_text() == .Some("ssh -F ~/.ravine/ssh.conf api-refactor")
+}
+
+priv fn draw_responsive_forbidden(_page: ResponsivePage, mut _v: ui.View<ResponsiveMsg>) {
+    assert false
+}
+
+test "text_line recomputes TextCut.End and TextCut.Middle across 400 -> 200 -> 400 relayout without re-running draw" {
+    let page = ResponsivePage { look: ravine.parts.Look.of(.Dark) }
+    let w = ui.Scene.open<ResponsiveMsg>(128, 400.0, 480.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive)
+    let root = ui.key("w0")
+    let end_id = root.child("cut_end")
+    let mid_id = root.child("cut_mid")
+    let w400_end = (w.rect_of(end_id) ?? ui.Rect.zero()).w
+    let w400_mid = (w.rect_of(mid_id) ?? ui.Rect.zero()).w
+    assert w400_end > 300.0 && w400_mid > 300.0
+
+    // Resize to 200pt and back to 400pt using draw_responsive_forbidden: proves Relayout runs with NO draw!
+    w.input_with(mut page, ui.Input.Resize { width: 200.0, height: 480.0 }, draw_responsive_forbidden) { _, move _, move c => c }
+    let k200 = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive_forbidden)
+    assert k200 == ui.engine.FrameKind.Relayout
+    assert (w.rect_of(end_id) ?? ui.Rect.zero()).w < 200.0
+    assert (w.rect_of(mid_id) ?? ui.Rect.zero()).w < 200.0
+    assert !w.slab.shown.text_cuts.is_empty()
+
+    w.input_with(mut page, ui.Input.Resize { width: 400.0, height: 480.0 }, draw_responsive_forbidden) { _, move _, move c => c }
+    let k400 = w.step_with(page, mut shell, ui.OutlineText {}, draw_responsive_forbidden)
+    assert k400 == ui.engine.FrameKind.Relayout
+    assert (w.rect_of(end_id) ?? ui.Rect.zero()).w == w400_end
+    assert (w.rect_of(mid_id) ?? ui.Rect.zero()).w == w400_mid
+    let .Some(end_node) = w.a11y.node(end_id) else { assert false; return }
+    assert end_node.role is .Label
+}
+
+test "scroller and scroller_rubber_band page on track click and respect look.reduce_motion" {
+    let dark = ravine.parts.Look.of(.Dark)
+    let reduced = ravine.parts.Look { reduce_motion: true, ..ravine.parts.Look.of(.Dark) }
+    let pull = ravine.parts.scroller_rubber_band(0.0, 80.0, 240.0, dark)
+    assert pull > 0.0 && pull < 80.0
+    assert ravine.parts.scroller_rubber_band(0.0, 80.0, 240.0, reduced) == 0.0
+
+    let page = ResponsivePage { look: dark, offset: 0.0 }
+    page.scroller.on_scroll(page.now_ns)
+    let w = ui.Scene.open<ResponsiveMsg>(128, 480.0, 480.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive)
+    let track_id = ui.key("w0").child("pane").child("bar").child("track")
+    let tr = w.rect_of(track_id) ?? ui.Rect.zero()
+    assert tr.w > 0.0 && tr.h > 0.0
+    // Clicking lower track pages down smoothly.
+    let (px, py) = (tr.x + tr.w / 2.0, tr.bottom() - 20.0)
+    let _ = ui.Tape { steps: [.Move { x: px, y: py }, .Down { x: px, y: py }, .Up { x: px, y: py }] }.run_with(
+        mut w, mut page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive, on_responsive
+    )
+    assert page.offset > 0.0 && page.events >= 1
+
+    // Under reduce_motion, opacity snaps to 0 immediately once idle_hold_ns elapses and track unmounts.
+    page.look = reduced
+    page.scroller = ui.kit.ScrollerState.new()
+    page.scroller.on_scroll(1_000_000_000u64)
+    page.now_ns = 1_000_000_000u64 + ui.kit.SCROLLER_IDLE_HOLD_NS
+    w.invalidate()
+    let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive)
+    assert w.rect_of(track_id) is .None
+}

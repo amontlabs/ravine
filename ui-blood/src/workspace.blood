@@ -266,6 +266,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
                 let count = if s.lens == .Record { window.count } else { shown.top + 1 }
                 .Some(.Scrolled { dy: 0.0 - (shown.top + 1).to_f32() * row_height, count, height: 0.0 })
             }
+            .RowUp | .RowDown | .SpanPrev | .SpanNext | .SpanTrimPrev | .SpanTrimNext | .PeerPrev | .PeerNext | .FoldToggle => .None
         }
         .PickDiff(index) => {
             let .Some(diff) = reads.diff else { return [] }
@@ -1108,7 +1109,7 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
     let rows = s.rows[lens_index(s.lens)]
     let (count, none) = rows_of(s, data)
     let head = if s.lens == .Network { HEAD } else if s.lens == .Traffic && !data.panels.is_empty() { NOTICE } else { 0.0 }
-    let at = ravine.state.list_at(rows, count)
+    let at = s.list_at(rows, count)
     v.col(LENSES[lens_index(s.lens)], ui.Box { h: .Fill }) { mut v =>
         if s.lens == .Network { draw_network_head(mut v, inks) }
         if s.lens == .Traffic && head > 0.0 { draw_panels(mut v, data, width, inks, look) }

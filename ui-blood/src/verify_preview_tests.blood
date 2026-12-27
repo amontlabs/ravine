@@ -598,9 +598,20 @@ priv layer PreviewMock(move init_h: PreviewHarness): ravine.presenter.PresenterA
     fn folder(_which: ravine.presenter.Folder) -> str { "/tmp/rv" }
     fn quit_policy() -> ravine.state.QuitPolicy { .Ask }
     fn keep_quit_policy(_policy: ravine.state.QuitPolicy) {}
+    fn history_height(fallback: f32) -> f32 { fallback }
+    fn set_history_height(_height: f32) {}
     fn start_engine(_data: str) -> bool { false }
+    fn engine_answered() {}
+    fn stop_unconnected_engine() -> bool { false }
     fn run_recipe(_p: str, _d: str, _r: str, _s: str, _n: str, _m: str) -> bool { false }
+    fn recipe_is_running() -> bool { false }
+    fn stop_recipe() {}
     fn recipe_error() -> str { "" }
+    fn text_check(_kind: ravine.presenter.TextCheckKind, _text: str) -> Result<(), str> { .Ok(()) }
+    fn hosts_infer_name(_ssh_target: str) -> str { "" }
+    fn version_info() -> str { "" }
+    fn extension_files_check(_manifest_path: str, _manifest_json: str) -> str { "" }
+    fn extension_refusal_about(_manifest_path: str, _manifest_json: str, _reason: str, _field: str) -> str { "" }
 }
 
 priv fn hist_gen_of(h: str) -> u8 {

@@ -214,7 +214,6 @@ pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: 
 pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, ax_id: str, move msg: Msg, look: Look) {
     let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
     let radius = TOGGLE_KNOB / 2.0
-    let label_w = ui.nonneg_f32(width - TOGGLE_WIDTH - 8.0)
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT) }) { mut v =>
         plate_recess(mut v, track, radius + 2.0, look)
         let knob = toggle_knob(track, setting.done)
@@ -224,14 +223,13 @@ pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progres
             plate_raised(mut v, knob, radius, look)
         }
         let font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
-        let text_style = v.style(ui.Style { color: .Some(look.palette.ink2), font })
         if setting.in_flight() {
             action_area(mut v, label, progress, move msg)
             v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, "")
             if !ax_id.is_empty() { v.identify(ax_id) }
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
-                cut_text(mut v, "text", label, label_w, text_style)
+                text_line(mut v, "text", label, font, look.palette.ink2, .End)
             }
             ghost_knob(mut v, "sent", toggle_knob(track, setting.sent), radius, look)
         } else {
@@ -240,7 +238,7 @@ pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progres
             if !ax_id.is_empty() { v.identify(ax_id) }
             v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
                 v.decorative()
-                cut_text(mut v, "text", label, label_w, text_style)
+                text_line(mut v, "text", label, font, look.palette.ink2, .End)
             }
         }
     }
@@ -1783,6 +1781,92 @@ priv fn label_font(look: Look) -> ui.Font { ui.Font.aligned(ravine.theme.FONT_SI
 
 /// How wide a button of these parts is for `label`.
 pub fn button_width<Msg>(mut v: ui.View<Msg>, label: str, look: Look) -> f32 { control_width(mut v, label, label_font(look)) }
+
+/// Single-line text with native layout-time ellipsis (`ui.TextCut`). Recomputes truncation on live
+/// resize without re-running `draw`, keeping the full untruncated string in VoiceOver.
+pub fn text_line<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    cut: ui.TextCut = .End,
+) {
+    let style = v.style(ui.Style { color: .Some(color), font, text_cut: cut })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+/// Read-only GPU selectable text (`View.selectable_text`) styled with Ravine's semantic selection wash
+/// and typography. Supports drag-select, double/triple click, Shift+arrows, Cmd+A, and Cmd+C without
+/// entering Tab order; VoiceOver reads the full untruncated string as static text. Selection fill keeps
+/// >= 4.5:1 WCAG contrast for both `ink` and `ink2` over `e0`/`e1`/`e2` in linear-light compositing.
+pub fn copyable<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    font: ui.Font,
+    color: ui.Color,
+    look: Look,
+    w: ui.Sizing = .Fill,
+    cut: ui.TextCut = .None,
+) {
+    let sel_bg = match look.appearance {
+        .Dark => ui.Color.from_rgb(0x8c3718, 0.36)
+        .DarkHighContrast => ui.Color.from_rgb(0x8c3718, 0.44)
+        .Light => look.palette.clay.with_alpha(0.18)
+        .LightHighContrast => look.palette.clay.with_alpha(0.24)
+    }
+    let style = v.style(ui.Style { color: .Some(color), font, text_cut: cut })
+    v.selectable_text(key, text, ui.SelectableSpec {
+        w, h: .Hug, style, selection_bg: .Some(sel_bg)
+    })
+}
+
+/// Single-line semantic heading exposed to VoiceOver's Headings rotor at outline `level` (`1..=6`),
+/// preserving the full untruncated string in accessibility even when `cut` truncates visually.
+pub fn heading<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    level: u32,
+    font: ui.Font,
+    color: ui.Color,
+    cut: ui.TextCut = .End,
+) {
+    let style = v.style(ui.Style { color: .Some(color), font, text_cut: cut })
+    v.text_box(key, text, .Fill, .Hug, style)
+    v.heading(level)
+}
+
+/// Thin Ravine overlay scrollbar wrapper over `ui.kit.scroller_with`: pairs `ui.kit.ScrollerState`
+/// and `ui.kit.ScrollerEvent` with Ravine's appearance (`Dark`/`Light`) and `look.reduce_motion`.
+pub fn scroller<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    state: ui.kit.ScrollerState,
+    offset: f32,
+    viewport_height: f32,
+    content_height: f32,
+    now_ns: u64,
+    look: Look,
+    on_event: |ui.kit.ScrollerEvent| -> Msg,
+) {
+    let theme: ui.tokens.Theme = if look.appearance.is_dark() { .Dark } else { .Light }
+    let spec = ui.kit.ScrollerSpec {
+        offset
+        viewport_height
+        content_height
+        reduce_motion: look.reduce_motion
+    }
+    ui.kit.scroller_with(mut v, key, state, spec, theme, now_ns, on_event)
+}
+
+/// Applies Apple UIScrollView-style asymptotic overscroll resistance (`ui.kit.rubber_band`),
+/// collapsing overscroll cleanly to `0.0` when `look.reduce_motion` is active.
+pub fn scroller_rubber_band(offset: f32, delta: f32, viewport: f32, look: Look) -> f32 {
+    if look.reduce_motion { return 0.0 }
+    ui.kit.rubber_band(offset, delta, viewport)
+}
 
 /// `text` on one line `width` wide. One that is longer is cut after a whole letter, as a person reads
 /// letters, and an ellipsis after it says so. A width below nothing is nothing.

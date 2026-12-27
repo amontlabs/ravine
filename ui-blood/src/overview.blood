@@ -1208,7 +1208,7 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
     let row = ravine.theme.LAYOUT_ROW_HEIGHT
     let y = std.num.clamp<f32>(data.screen.history_top, 0.0, std.num.max<f32>(count.to_f32() * row - size.h, 0.0))
     let top = (y / row).to_u64()
-    let at = ravine.state.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, count)
+    let at = s.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, count)
     v.col("history", ui.Box { h: tall }) { mut v =>
         v.landmark("ravine.overview.history", "History")
         v.list("list", ui.Box.fill(), at) { mut v =>

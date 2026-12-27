@@ -137,6 +137,10 @@ priv struct FakePresenter {
     priv export_file_override: Option<str> = .None
     /// When set, `recipes_list` local job returns this raw JSON result instead of the default fixture.
     priv recipes_override: Option<str> = .None
+    /// Optional raw JSON overrides for `Ask.Extensions`, `Ask.Extension`, and `Ask.Panel` (`Kept<T>`).
+    priv extensions_override: Option<str> = .None
+    priv extension_inspect_override: Option<str> = .None
+    priv panel_view_override: Option<str> = .None
     /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
     /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
     /// and holding `PreviewKey` jobs in `UnderWay` until released.
@@ -380,10 +384,18 @@ priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad
     let first = std.num.min(q.first.to_u64(), listed.len())
     let end = std.num.min(first + q.count.to_u64(), listed.len())
     let has_more = listed.len() > end
-    versioned(std.json.encode(HistoryRows { has_more, rows: listed.slice(first, end), is_partial: false }))
+    let computer_names: Map<str, str> = Map.new()
+    if of_mac {
+        computer_names.insert("7", "api-refactor")
+        computer_names.insert("8", "api-refactor-try")
+    }
+    versioned(std.json.encode(HistoryRows { has_more, rows: listed.slice(first, end), is_partial: false, computer_names }))
 }
 
-priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool) -> str {
+priv fn fake_kept(
+    host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool,
+    extensions_override: Option<str>, extension_inspect_override: Option<str>, panel_view_override: Option<str>,
+) -> str {
     if host == 1 {
         return match ask {
             .Checkpoints(of) if poll_fleet && of.computer == 3 => CHECKPOINTS_3
@@ -400,8 +412,10 @@ priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool) -> str {
         .Hosts(of) => if of.computer == 7 { HOSTS_7 } else { NOT_SHOWN }
         .Diff(of) => if of.computer == 7 && cut_at(of.to) > 0 { DIFF_7 } else { NOT_SHOWN }
         .Secrets => SECRETS
-        .SshInfo(_) | .RecordHead(_) | .Receipts(_) | .Receipt(_) => NOT_SHOWN
-        .Extensions | .Extension(_) | .Panels | .Panel(_) => NOT_SHOWN
+        .Extensions => extensions_override.clone() ?? NOT_SHOWN
+        .Extension(_) => extension_inspect_override.clone() ?? NOT_SHOWN
+        .Panel(_) => panel_view_override.clone() ?? NOT_SHOWN
+        .SshInfo(_) | .RecordHead(_) | .Receipts(_) | .Receipt(_) | .Panels => NOT_SHOWN
     }
 }
 
@@ -422,6 +436,7 @@ priv fn with_ports(projection: str, ports_json: str) -> str {
 priv fn fake_answer(
     q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
     preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
+    extensions_override: Option<str>, extension_inspect_override: Option<str>, panel_view_override: Option<str>,
 ) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
@@ -472,10 +487,10 @@ priv fn fake_answer(
             if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
             fake_history(rows, rebuilds) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
         }
-        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet)
-        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet)
+        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet, .None, .None, .None)
+        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet, .None, .None, .None)
         .Traffic(_) => NOT_SHOWN
-        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet)
+        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet, extensions_override, extension_inspect_override, panel_view_override)
         .JobResult(_) => fail Error { code: INVALID_ARGUMENT }
     }
 }
@@ -510,6 +525,12 @@ pub service PresenterApi.FakeControl {
     fn set_export_file_result(raw: Option<str>)
     /// Overrides the JSON result returned for a `recipes_list` local job.
     fn set_recipes_result(raw: Option<str>)
+    /// Overrides the `Kept<ExtensionList>` JSON returned for `Ask.Extensions` on host 0.
+    fn set_extensions_result(raw: Option<str>)
+    /// Overrides the `Kept<ExtensionInspect>` JSON returned for `Ask.Extension` on host 0.
+    fn set_extension_inspect_result(raw: Option<str>)
+    /// Overrides the `Kept<PanelView>` JSON returned for `Ask.Panel` on host 0.
+    fn set_panel_view_result(raw: Option<str>)
     /// When enabled, `Do.Preview` automatically opens a preview proxy port (id=9, host_port=49152) on host 0.
     fn set_preview_auto(on: bool)
     /// Overrides the `ports` array returned for host 0, optionally keeping it after `rebuild*`.
@@ -570,6 +591,15 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn clear_reads() { state.with_mutex { s => s.reads.clear() } }
     fn set_export_file_result(raw: Option<str>) { state.with_mutex { s => s.export_file_override = raw.clone() } }
     fn set_recipes_result(raw: Option<str>) { state.with_mutex { s => s.recipes_override = raw.clone() } }
+    fn set_extensions_result(raw: Option<str>) {
+        state.with_mutex { s => s.extensions_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
+    fn set_extension_inspect_result(raw: Option<str>) {
+        state.with_mutex { s => s.extension_inspect_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
+    fn set_panel_view_result(raw: Option<str>) {
+        state.with_mutex { s => s.panel_view_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
     fn set_preview_auto(on: bool) { state.with_mutex { s => s.auto_open_preview = on } }
     fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool) {
         state.with_mutex { s =>
@@ -731,16 +761,17 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy) = state.with_mutex { s =>
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, panel_view) = state.with_mutex { s =>
             (
                 Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
                 [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
                 s.shown.contains("\"poll_fleet\":true"),
                 s.preview_ports.clone(), s.keep_ports_on_rebuild,
                 [seq for seq in s.preview_sequences], s.computer_busy,
+                s.extensions_override.clone(), s.extension_inspect_override.clone(), s.panel_view_override.clone(),
             )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, panel_view)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?
@@ -814,9 +845,19 @@ priv struct FakeMac {
     /// How many quits the Mac waits on.
     priv quits: u32 = 0
     priv quit_policy: ravine.state.QuitPolicy = .Ask
+    priv history_height: Option<f32> = .None
     priv data: str = "/fake/data"
     priv font_count: u32 = 6
+    priv unconnected_engine_started: bool = false
+    priv engine_answered: bool = false
+    priv recipe_running: bool = false
+    priv recipe_stop_requested: bool = false
     priv recipe_error: str = ""
+    priv text_check_error: Option<str> = .None
+    priv inferred_host_name: Option<str> = .None
+    priv version_info: str = "{\"v\":10,\"version\":\"0.0.0-fake\",\"protocol\":10,\"min_protocol\":8,\"versions\":[8,9,10]}"
+    priv extension_files_check_error: str = ""
+    priv extension_refusal_about: Option<str> = .None
     priv preview_open_ok: bool = true
     priv expected_preview_key: str = ""
     priv preview_opens: Vec<PreviewOpened> = []
@@ -843,6 +884,24 @@ pub service MacShellApi.FakeControl {
     fn set_font_count(n: u32)
     /// Sets the error text returned by `recipe_error`.
     fn set_recipe_error(text: str)
+    /// Sets whether `recipe_is_running` reports a running recipe.
+    fn set_recipe_running(running: bool)
+    /// Whether `stop_recipe` was called.
+    fn recipe_stop_requested() -> bool
+    /// Whether `engine_answered` was called.
+    fn was_engine_answered() -> bool
+    /// Sets the persisted history split height returned by `history_height`.
+    fn set_history_height_stored(height: Option<f32>)
+    /// Overrides the error returned by `text_check` (`.None` uses deterministic default validation).
+    fn set_text_check_error(err: Option<str>)
+    /// Overrides the name returned by `hosts_infer_name` (`.None` uses deterministic default inference).
+    fn set_inferred_host_name(name: Option<str>)
+    /// Overrides the JSON string returned by `version_info`.
+    fn set_version_info(raw: str)
+    /// Overrides the refusal JSON returned by `extension_files_check` (`""` means valid).
+    fn set_extension_files_check(raw: str)
+    /// Overrides the text returned by `extension_refusal_about`.
+    fn set_extension_refusal_about(text: Option<str>)
     /// Sets whether `preview_open` returns true or false.
     fn set_preview_open_ok(ok: bool)
     /// Sets the exact key string `preview_open` checks received key bytes against before wiping.
@@ -865,6 +924,7 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn tell(event: MacEvent) {
         state.with_mutex { s =>
             if event is .Quit { .. } { s.quits += 1 }
+            if event is .RecipeDone { .. } { s.recipe_running = false }
             s.events.push(event)
         }
     }
@@ -872,6 +932,15 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     fn leave_fonts_out() { state.with_mutex { s => s.font_count = 0 } }
     fn set_font_count(n: u32) { state.with_mutex { s => s.font_count = n } }
     fn set_recipe_error(text: str) { state.with_mutex { s => s.recipe_error = text.clone() } }
+    fn set_recipe_running(running: bool) { state.with_mutex { s => s.recipe_running = running } }
+    fn recipe_stop_requested() -> bool { state.with_mutex { s => s.recipe_stop_requested } }
+    fn was_engine_answered() -> bool { state.with_mutex { s => s.engine_answered } }
+    fn set_history_height_stored(height: Option<f32>) { state.with_mutex { s => s.history_height = height } }
+    fn set_text_check_error(err: Option<str>) { state.with_mutex { s => s.text_check_error = err.clone() } }
+    fn set_inferred_host_name(name: Option<str>) { state.with_mutex { s => s.inferred_host_name = name.clone() } }
+    fn set_version_info(raw: str) { state.with_mutex { s => s.version_info = raw.clone() } }
+    fn set_extension_files_check(raw: str) { state.with_mutex { s => s.extension_files_check_error = raw.clone() } }
+    fn set_extension_refusal_about(text: Option<str>) { state.with_mutex { s => s.extension_refusal_about = text.clone() } }
     fn set_preview_open_ok(ok: bool) { state.with_mutex { s => s.preview_open_ok = ok } }
     fn expect_preview_key(expected: str) { state.with_mutex { s => s.expected_preview_key = expected.clone() } }
     fn preview_opens() -> Vec<PreviewOpened> {
@@ -949,7 +1018,8 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         }
     }
     fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
-        note(state, "text_pane_show ${if wrap == .Mono { "mono" } else { "wrap" }} $text")
+        let mode = match wrap { .Wrap => "wrap", .Mono => "mono", .Json => "json" }
+        note(state, "text_pane_show $mode $text")
     }
     fn text_pane_hide(host: u64) { note(state, "text_pane_hide") }
     fn preview_open(preview: Preview, mut key: [u8]) -> bool {
@@ -987,14 +1057,521 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     }
     fn quit_policy() -> ravine.state.QuitPolicy { state.with_mutex { s => s.quit_policy } }
     fn keep_quit_policy(policy: ravine.state.QuitPolicy) { state.with_mutex { s => s.quit_policy = policy } }
+    fn history_height(fallback: f32) -> f32 {
+        state.with_mutex { s => s.history_height ?? fallback }
+    }
+    fn set_history_height(height: f32) {
+        note(state, "set_history_height $height")
+        if std.f32.is_finite(height) && height > 0.0 {
+            state.with_mutex { s => s.history_height = .Some(height) }
+        }
+    }
     fn start_engine(data: str) -> bool {
         note(state, "start_engine $data")
+        state.with_mutex { s =>
+            s.unconnected_engine_started = true
+            s.engine_answered = false
+        }
         true
+    }
+    fn engine_answered() {
+        note(state, "engine_answered")
+        state.with_mutex { s =>
+            s.engine_answered = true
+            s.unconnected_engine_started = false
+        }
+    }
+    fn stop_unconnected_engine() -> bool {
+        note(state, "stop_unconnected_engine")
+        state.with_mutex { s =>
+            if s.unconnected_engine_started && !s.engine_answered {
+                s.unconnected_engine_started = false
+                true
+            } else {
+                false
+            }
+        }
     }
     fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool {
         if ravine_path.is_empty() || data_dir.is_empty() || recipe.is_empty() || name.is_empty() || mode.is_empty() { return false }
+        let busy = state.with_mutex { s =>
+            if s.recipe_running { return true }
+            s.recipe_running = true
+            s.recipe_stop_requested = false
+            false
+        }
+        if busy { return false }
         note(state, "run_recipe $ravine_path $data_dir $recipe $server $name $mode")
         true
     }
+    fn recipe_is_running() -> bool { state.with_mutex { s => s.recipe_running } }
+    fn stop_recipe() {
+        note(state, "stop_recipe")
+        state.with_mutex { s =>
+            s.recipe_stop_requested = true
+            s.recipe_running = false
+        }
+    }
     fn recipe_error() -> str { state.with_mutex { s => s.recipe_error.clone() } }
+    fn text_check(kind: TextCheckKind, text: str) -> Result<(), str> {
+        let over = state.with_mutex { s => s.text_check_error.clone() }
+        if over is .Some(reason) { return .Err(reason) }
+        fake_text_check(kind, text)
+    }
+    fn hosts_infer_name(ssh_target: str) -> str {
+        let over = state.with_mutex { s => s.inferred_host_name.clone() }
+        if over is .Some(name) { return name }
+        fake_infer_host_name(ssh_target)
+    }
+    fn version_info() -> str { state.with_mutex { s => s.version_info.clone() } }
+    fn extension_files_check(_manifest_path: str, _manifest_json: str) -> str {
+        state.with_mutex { s => s.extension_files_check_error.clone() }
+    }
+    fn extension_refusal_about(manifest_path: str, _manifest_json: str, reason: str, field: str) -> str {
+        let over = state.with_mutex { s => s.extension_refusal_about.clone() }
+        if over is .Some(text) { return text }
+        if reason.is_empty() { return "" }
+        if field.is_empty() { "$manifest_path: $reason" } else { "$manifest_path: $reason ($field)" }
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn starts_with_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        if ascii_lower(s.byte(i)) != prefix_lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn parse_u16_digits(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65535 { return .None }
+    }
+    .Some(val.to_u16())
+}
+
+priv fn trim_spaces_tabs(s: str) -> view str {
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t') { lo += 1 }
+    while hi > lo && (s.byte(hi - 1) == ' ' || s.byte(hi - 1) == '\t') { hi -= 1 }
+    s[lo..hi]
+}
+
+priv fn trim_ws(s: str) -> view str {
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t' || s.byte(lo) == '\r' || s.byte(lo) == '\n') { lo += 1 }
+    while hi > lo && (s.byte(hi - 1) == ' ' || s.byte(hi - 1) == '\t' || s.byte(hi - 1) == '\r' || s.byte(hi - 1) == '\n') { hi -= 1 }
+    s[lo..hi]
+}
+
+priv fn fake_port_in(s: str, lowest: u16) -> Option<u16> {
+    let .Some(p) = parse_u16_digits(trim_spaces_tabs(s)) else { return .None }
+    if p >= lowest { .Some(p) } else { .None }
+}
+
+priv fn fake_valid_field_text(t: str) -> bool {
+    if t.is_empty() || t.len() > 64 { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b <= 0x20 || b >= 0x7f || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn fake_rule_path_check(path: str) -> Result<(), str> {
+    if path.len() > 256 { return .Err("too_long") }
+    if path.is_empty() { return .Ok(()) }
+    if path.byte(0) != '/' { return .Err("not_absolute") }
+    let has_unseen = false
+    let valid = true
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 0x20 || b >= 0x7f { has_unseen = true; valid = false }
+        else if b == '"' || b == '\\' || b == ';' || b == '?' || b == '#' { valid = false }
+    }
+    // Check percent escapes: every '%' must be followed by 2 hex digits and never %2f / %5c.
+    if valid {
+        let i: u64 = 0
+        while i < path.len() {
+            if path.byte(i) == '%' {
+                if path.len() - i < 3 || !is_ascii_hex(path.byte(i + 1)) || !is_ascii_hex(path.byte(i + 2)) {
+                    valid = false
+                    break
+                }
+                let h1 = ascii_lower(path.byte(i + 1))
+                let h2 = ascii_lower(path.byte(i + 2))
+                if (h1 == '2' && h2 == 'f') || (h1 == '5' && h2 == 'c') {
+                    valid = false
+                    break
+                }
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+    }
+    // Reject any path segment that decodes to "." or ".." (including %2e/%2E).
+    if valid {
+        let seg_start: u64 = 0
+        let pos: u64 = 0
+        while pos <= path.len() {
+            if pos == path.len() || path.byte(pos) == '/' {
+                let seg = path[seg_start..pos]
+                let j: u64 = 0
+                let dots: u64 = 0
+                let only_dots = true
+                while j < seg.len() {
+                    if seg.byte(j) == '.' {
+                        j += 1
+                        dots += 1
+                    } else if seg.len() - j >= 3 && seg.byte(j) == '%' && seg.byte(j + 1) == '2' && ascii_lower(seg.byte(j + 2)) == 'e' {
+                        j += 3
+                        dots += 1
+                    } else {
+                        only_dots = false
+                        break
+                    }
+                }
+                if only_dots && (dots == 1 || dots == 2) { valid = false; break }
+                seg_start = pos + 1
+            }
+            pos += 1
+        }
+    }
+    if valid { .Ok(()) } else if has_unseen { .Err("unseen") } else { .Err("ambiguous") }
+}
+
+priv fn fake_guest_path_check(path: str) -> Result<(), str> {
+    if path.is_empty() { return .Err("empty") }
+    if path.len() > 255 { return .Err("too_long") }
+    if path.byte(0) == '/' { return .Err("absolute") }
+    let first_end = path.len()
+    for i in 0..path.len() { if path.byte(i) == '/' { first_end = i; break } }
+    if path[0..first_end] == ".ravine" { return .Err("reserved") }
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    while pos <= path.len() {
+        if pos == path.len() || path.byte(pos) == '/' {
+            let seg = path[seg_start..pos]
+            if seg.is_empty() || seg.byte(0) == '-' || seg == "." || seg == ".." { return .Err("bad_name") }
+            for i in 0..seg.len() {
+                let b = seg.byte(i)
+                if b < 0x20 || b == 0x7f { return .Err("bad_name") }
+            }
+            seg_start = pos + 1
+        }
+        pos += 1
+    }
+    .Ok(())
+}
+
+priv fn fake_is_port_range(text: str) -> bool {
+    let ports = trim_ws(text)
+    if ports.is_empty() { return false }
+    // Cut on first UTF-8 en-dash (U+2013: 0xE2 0x80 0x93), else first ASCII '-'.
+    let sep_at: Option<(u64, u64)> = .None
+    for i in 0..ports.len() {
+        if i + 3 <= ports.len() && ports.byte(i) == 0xe2u8 && ports.byte(i + 1) == 0x80u8 && ports.byte(i + 2) == 0x93u8 {
+            sep_at = .Some((i, 3u64))
+            break
+        }
+    }
+    if sep_at is .None {
+        for i in 0..ports.len() {
+            if ports.byte(i) == '-' { sep_at = .Some((i, 1u64)); break }
+        }
+    }
+    let (first, last): (view str, view str) = match sep_at {
+        .Some((at, w)) => (ports[0..at], ports[at + w..])
+        .None => (ports, ports)
+    }
+    let .Some(from) = fake_port_in(first, 1024) else { return false }
+    let .Some(to) = fake_port_in(last, 1024) else { return false }
+    from <= to
+}
+
+priv fn fake_is_dotted_quad(host: str) -> bool {
+    let count: u64 = 0
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    while pos <= host.len() {
+        if pos == host.len() || host.byte(pos) == '.' {
+            let part = host[seg_start..pos]
+            if part.len() > 1 && part.byte(0) == '0' { return false }
+            let .Some(n) = parse_u16_digits(part) else { return false }
+            if n > 255 { return false }
+            count += 1
+            seg_start = pos + 1
+        }
+        pos += 1
+    }
+    count == 4
+}
+
+priv fn fake_is_plain_link(url: str) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 || b >= 0x7f || b == '\\' || b == '@' { return false }
+    }
+    let rest: view str = if starts_with_ci(url, "https://") {
+        url[8..]
+    } else if starts_with_ci(url, "http://") {
+        url[7..]
+    } else {
+        return false
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { auth_end = i; break }
+    }
+    let authority = rest[0..auth_end]
+    let colon: Option<u64> = .None
+    for i in 0..authority.len() { if authority.byte(i) == ':' { colon = .Some(i); break } }
+    let host: view str = match colon {
+        .Some(at) => {
+            let port_part = authority[at + 1..]
+            if !port_part.is_empty() && parse_u16_digits(port_part) is .None { return false }
+            authority[0..at]
+        }
+        .None => authority
+    }
+    let bare: view str = if !host.is_empty() && host.byte(host.len() - 1) == '.' { host[0..host.len() - 1] } else { host }
+    if bare.is_empty() { return false }
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    let last_start: u64 = 0
+    let last_end: u64 = 0
+    while pos <= bare.len() {
+        if pos == bare.len() || bare.byte(pos) == '.' {
+            let label = bare[seg_start..pos]
+            if label.is_empty() || starts_with_ci(label, "xn--") { return false }
+            for i in 0..label.len() {
+                let b = label.byte(i)
+                let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+                if !ok { return false }
+            }
+            last_start = seg_start
+            last_end = pos
+            seg_start = pos + 1
+        }
+        pos += 1
+    }
+    let last = bare[last_start..last_end]
+    let last0 = last.byte(0)
+    if last0 >= '0' && last0 <= '9' { fake_is_dotted_quad(host) } else { true }
+}
+
+priv fn fake_text_check(kind: TextCheckKind, text: str) -> Result<(), str> {
+    match kind {
+        .EnvVar => {
+            if text.is_empty() || text.len() > 63 { return .Err("invalid") }
+            let first = text.byte(0)
+            if !((first >= 'A' && first <= 'Z') || first == '_') { return .Err("invalid") }
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return .Err("invalid") }
+            }
+            .Ok(())
+        }
+        .ServicePort => if fake_port_in(text, 1024) is .Some(_) { .Ok(()) } else { .Err("invalid") }
+        .ServiceName => {
+            if text.is_empty() || text.len() > 32 { return .Err("invalid") }
+            let first = text.byte(0)
+            if !(first >= 'a' && first <= 'z') { return .Err("invalid") }
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return .Err("invalid") }
+            }
+            .Ok(())
+        }
+        .RuleMethod => {
+            if text.is_empty() || text.len() > 16 { return .Err("invalid") }
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if !(b >= 'A' && b <= 'Z') { return .Err("invalid") }
+            }
+            .Ok(())
+        }
+        .RulePath => fake_rule_path_check(text)
+        .RuleField => if fake_valid_field_text(text) { .Ok(()) } else { .Err("invalid") }
+        .NamedTool => {
+            if !fake_valid_field_text(text) { return .Err("invalid") }
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if b == '?' || b == '*' { return .Err("invalid") }
+            }
+            .Ok(())
+        }
+        .GuestPath => fake_guest_path_check(text)
+        .PortRange => if fake_is_port_range(text) { .Ok(()) } else { .Err("invalid") }
+        .Link => if fake_is_plain_link(text) { .Ok(()) } else { .Err("invalid") }
+    }
+}
+
+priv fn fake_infer_host_name(ssh_target: str) -> str {
+    let trimmed = ssh_target.trim()
+    if trimmed.is_empty() { return "" }
+    let after_at: u64 = 0
+    for i in 0..trimmed.len() { if trimmed.byte(i) == '@' { after_at = i + 1 } }
+    let host = trimmed[after_at..]
+    let end = host.len()
+    for i in 0..host.len() { if host.byte(i) == '.' || host.byte(i) == ':' { end = i; break } }
+    let buf: Vec<u8> = []
+    for i in 0..end {
+        let b = host.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') || lower == '-' {
+            buf.push(lower)
+        }
+    }
+    let out = std.text.from_utf8_slice(buf) ?? ""
+    if out.is_empty() || !(out.byte(0) >= 'a' && out.byte(0) <= 'z') || out == "local" || out == "localhost" { return "" }
+    out
+}
+
+priv struct FakeHot {
+    priv fd: i32 = -1
+    priv cmds: Vec<HotCmd> = []
+    priv toast: str = ""
+    priv materials_ready: bool = false
+    priv reload_materials_ok: bool = true
+    priv handoff: Option<std.bytes.Bytes> = .None
+    priv detached: Vec<DetachedWinInfo> = []
+    priv calls: Vec<str> = []
+}
+
+priv fn clone_detached(list: [DetachedWinInfo]) -> Vec<DetachedWinInfo> {
+    let out: Vec<DetachedWinInfo> = []
+    for win in list {
+        let morph = std.bytes.Bytes.new()
+        morph.push_bytes(win.morph.view_of())
+        out.push(DetachedWinInfo {
+            win_id: win.win_id, handle: win.handle, visible: win.visible
+            width: win.width, height: win.height, focused: win.focused, morph
+        })
+    }
+    out
+}
+
+/// Steers `HotHostApi.Fake` and inspects what a hot-reload session staged.
+pub service HotHostApi.FakeControl {
+    fn set_fd(fd: i32)
+    fn push_cmd(cmd: HotCmd)
+    fn set_toast(text: str)
+    fn set_reload_materials_ok(ok: bool)
+    fn seed_handoff(data: [u8])
+    fn handoff() -> Option<std.bytes.Bytes>
+    fn detached() -> Vec<DetachedWinInfo>
+    fn calls() -> Vec<str>
+}
+
+/// In-memory `HotHostApi` for deterministic hot-reload unit tests without linking `mac/hot_host.m`.
+pub layer HotHostApi.Fake: HotHostApi, HotHostApi.FakeControl {
+    let state: Shared<Mutex<FakeHot>> = Shared.new_mutex(FakeHot {})
+
+    fn set_fd(fd: i32) { state.with_mutex { s => s.fd = fd } }
+    fn push_cmd(cmd: HotCmd) { state.with_mutex { s => s.cmds.push(cmd) } }
+    fn set_toast(text: str) { state.with_mutex { s => s.toast = text.clone() } }
+    fn set_reload_materials_ok(ok: bool) { state.with_mutex { s => s.reload_materials_ok = ok } }
+    fn seed_handoff(data: [u8]) {
+        state.with_mutex { s =>
+            let buf = std.bytes.Bytes.new()
+            buf.push_bytes(data)
+            s.handoff = if buf.is_empty() { .None } else { .Some(buf) }
+        }
+    }
+    fn handoff() -> Option<std.bytes.Bytes> {
+        state.with_mutex { s =>
+            if s.handoff is .Some(b) {
+                let copy = std.bytes.Bytes.new()
+                copy.push_bytes(b.view_of())
+                .Some(copy)
+            } else { .None }
+        }
+    }
+    fn detached() -> Vec<DetachedWinInfo> { state.with_mutex { s => clone_detached(s.detached) } }
+    fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
+
+    fn hot_fd() -> i32 { state.with_mutex { s => s.fd } }
+    fn poll_cmd() -> HotCmd {
+        state.with_mutex { s =>
+            if s.cmds.is_empty() { return .None }
+            let cmd = s.cmds[0]
+            s.cmds.drop_front(1)
+            cmd
+        }
+    }
+    fn toast() -> str { state.with_mutex { s => s.toast.clone() } }
+    fn materials_ready() -> bool { state.with_mutex { s => s.materials_ready } }
+    fn set_materials_ready(ready: bool) {
+        state.with_mutex { s =>
+            s.materials_ready = ready
+            s.calls.push("set_materials_ready $ready")
+        }
+    }
+    fn reload_materials(host: u64) -> bool {
+        state.with_mutex { s =>
+            s.calls.push("reload_materials $host")
+            if s.reload_materials_ok { s.materials_ready = true }
+            s.reload_materials_ok
+        }
+    }
+    fn take_handoff() -> Option<std.bytes.Bytes> {
+        state.with_mutex { s =>
+            s.calls.push("take_handoff")
+            std.mem.take(mut s.handoff)
+        }
+    }
+    fn put_handoff(data: [u8]) -> bool {
+        state.with_mutex { s =>
+            s.calls.push("put_handoff ${data.len()}")
+            if data.is_empty() {
+                s.handoff = .None
+            } else {
+                let buf = std.bytes.Bytes.new()
+                buf.push_bytes(data)
+                s.handoff = .Some(buf)
+            }
+            true
+        }
+    }
+    fn clear_detached() {
+        state.with_mutex { s =>
+            s.calls.push("clear_detached")
+            s.detached.clear()
+        }
+    }
+    fn put_detached(win: DetachedWinInfo) -> bool {
+        state.with_mutex { s =>
+            s.calls.push("put_detached ${win.win_id} ${win.handle}")
+            s.detached.retain { existing => existing.win_id != win.win_id }
+            let morph = std.bytes.Bytes.new()
+            morph.push_bytes(win.morph.view_of())
+            s.detached.push(DetachedWinInfo {
+                win_id: win.win_id, handle: win.handle, visible: win.visible
+                width: win.width, height: win.height, focused: win.focused, morph
+            })
+            true
+        }
+    }
+    fn take_detached() -> Vec<DetachedWinInfo> {
+        state.with_mutex { s =>
+            s.calls.push("take_detached")
+            std.mem.take(mut s.detached)
+        }
+    }
 }

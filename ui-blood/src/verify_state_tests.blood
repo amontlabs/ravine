@@ -665,14 +665,14 @@ impl verify.Named<QuitAct> for QuitSpec {
 }
 
 priv fn model_enter_stop(s: QuitModelState) -> QuitModelState {
+    if s.comp == .Stopped {
+        return QuitModelState { phase: .QuitDone, failure: .None, ..s }
+    }
     if !s.connected {
         return QuitModelState { phase: .Asking, failure: .Disconnected, ..s }
     }
     if s.comp == .SettingUp {
         return QuitModelState { phase: .Asking, failure: .SettingUp, ..s }
-    }
-    if s.comp == .Stopped {
-        return QuitModelState { phase: .QuitDone, failure: .None, ..s }
     }
     QuitModelState { phase: .Stopping, failure: .None, ..s }
 }

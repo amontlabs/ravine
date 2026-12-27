@@ -275,6 +275,12 @@ pub enum MacEvent {
     PreviewClosed(u64)
     /// `ravine_mac_run_recipe` ended (`ok` is true on exit 0).
     RecipeDone { ok: bool }
+    /// The Mac is about to sleep.
+    WillSleep
+    /// The Mac woke: catch up and reconnect hosts that are not live.
+    DidWake
+    /// The app came forward: read the servers again.
+    BecameActive
     NewComputer
     Servers
     Settings
@@ -309,6 +315,9 @@ priv fn mac_event(kind: u32, arg: u64) -> Option<MacEvent> {
         8 => .Some(.PaneKey(native_key(arg)?))
         9 => .Some(.PreviewClosed(arg))
         10 => .Some(.RecipeDone { ok: arg == 1 })
+        11 => .Some(.WillSleep)
+        12 => .Some(.DidWake)
+        13 => .Some(.BecameActive)
         32 => .Some(.NewComputer)
         33 => .Some(.Servers)
         34 => .Some(.Settings)
@@ -341,9 +350,39 @@ pub struct Preview {
     pub ports: Vec<u32>, pub name: str, pub url: str
 }
 
-/// How the text pane lays its text out: wrapped, or each line kept whole and scrolled sideways.
+/// How the text pane lays its text out: wrapped, mono scrolled sideways, or syntax-highlighted JSON.
 @derive(Copy, Eq, Show)
-pub enum TextPaneWrap { Wrap, Mono }
+pub enum TextPaneWrap { Wrap, Mono, Json }
+
+/// What `MacShellApi.text_check` validates a text as (`RavineTextKind` in `ravine_client.h`).
+@derive(Copy, Eq, Show)
+pub enum TextCheckKind {
+    EnvVar
+    ServicePort
+    ServiceName
+    RuleMethod
+    RulePath
+    RuleField
+    NamedTool
+    GuestPath
+    PortRange
+    Link
+}
+
+priv fn text_check_code(kind: TextCheckKind) -> u32 {
+    match kind {
+        .EnvVar => 1
+        .ServicePort => 2
+        .ServiceName => 3
+        .RuleMethod => 4
+        .RulePath => 5
+        .RuleField => 6
+        .NamedTool => 7
+        .GuestPath => 8
+        .PortRange => 9
+        .Link => 10
+    }
+}
 
 /// The parts of Ravine's window that only macOS can draw or answer: all of `mac/ravine_mac.h`, and the
 /// clipboard. `host` is Blood's window handle, and a frame is in the window's points from its top left.
@@ -396,13 +435,34 @@ pub service MacShellApi {
     /// What quitting does while computers are active, as it was last kept.
     fn quit_policy() -> ravine.state.QuitPolicy
     fn keep_quit_policy(policy: ravine.state.QuitPolicy)
+    /// Saved height in points of the Overview history split, or `fallback` when automatic/unset.
+    fn history_height(fallback: f32) -> f32
+    fn set_history_height(height: f32)
     /// Starts the engine the app holds on `data`, unless one runs there: whether it started one.
     fn start_engine(data: str) -> bool
+    /// Notes that the local engine answered a client, clearing any unconnected-engine handle.
+    fn engine_answered()
+    /// Sends SIGTERM to an app-launched local engine that has not yet answered: whether a signal was sent.
+    fn stop_unconnected_engine() -> bool
     /// Runs `ravine computers setup --recipe ...` off the main thread. Answers false when another
     /// recipe is already running or a required argument is empty.
     fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool
+    /// Whether a recipe started by `run_recipe` is still running.
+    fn recipe_is_running() -> bool
+    /// Requests that an active recipe run and its process group stop.
+    fn stop_recipe()
     /// The error text of the last failed `run_recipe`, empty when none.
     fn recipe_error() -> str
+    /// Validates `text` as a canonical `TextCheckKind`; returns `.Err(reason)` when refused.
+    fn text_check(kind: TextCheckKind, text: str) -> Result<(), str>
+    /// Canonical server name inferred from `ssh_target`, or empty when none can be inferred.
+    fn hosts_infer_name(ssh_target: str) -> str
+    /// Built client/protocol version info JSON (`{"v":10,"version":...}`), or empty on failure.
+    fn version_info() -> str
+    /// Checks reading maps and panels referenced by a manifest; empty when valid, refusal JSON otherwise.
+    fn extension_files_check(manifest_path: str, manifest_json: str) -> str
+    /// Formats a line-numbered refusal diagnostic for a refused manifest import.
+    fn extension_refusal_about(manifest_path: str, manifest_json: str, reason: str, field: str) -> str
 }
 
 /// The Mac's time in nanoseconds since 1970, and how many seconds its clock is ahead of UTC.
@@ -432,6 +492,8 @@ pub extern service MacSys {
     fn secret_take(host: u64, mut out: [u8], mut out_len: u64) -> u32 = "ravine_mac_secret_take"
     fn text_pane_show(host: u64, x: f32, y: f32, w: f32, h: f32, text: [u8], mono: bool, dark: bool)
         = "ravine_mac_text_pane_show"
+    fn text_pane_show_styled(host: u64, x: f32, y: f32, w: f32, h: f32, text: [u8], dark: u32, style: u32)
+        = "ravine_mac_text_pane_show_styled"
     fn text_pane_hide(host: u64) = "ravine_mac_text_pane_hide"
     fn preview_open(
         preview: u64, computer: u64, store: [u8], proxy_port: u16, key: [u8], ports: [u32], name: [u8], url: [u8],
@@ -446,9 +508,23 @@ pub extern service MacSys {
     fn folder(which: u32, mut out: [u8]) -> u64 = "ravine_mac_folder"
     fn quit_choice() -> u32 = "ravine_mac_quit_choice"
     fn keep_quit_choice(choice: u32) = "ravine_mac_keep_quit_choice"
+    fn history_height(fallback: f32) -> f32 = "ravine_mac_history_height"
+    fn set_history_height(h: f32) = "ravine_mac_set_history_height"
     fn start_engine(data_dir: [u8]) -> u32 = "ravine_mac_start_engine"
+    fn engine_answered() = "ravine_mac_engine_answered"
+    fn stop_unconnected_engine() -> u32 = "ravine_mac_stop_unconnected_engine"
     fn run_recipe(ravine_path: [u8], data_dir: [u8], recipe: [u8], server: [u8], name: [u8], mode: [u8]) -> u32 = "ravine_mac_run_recipe"
+    fn recipe_is_running() -> u32 = "ravine_mac_recipe_is_running"
+    fn stop_recipe() = "ravine_mac_stop_recipe"
     fn recipe_error(mut out: [u8]) -> u64 = "ravine_mac_recipe_error"
+    fn text_check(kind: u32, text: [u8], mut out: [u8]) -> u64 = "ravine_mac_text_check"
+    fn hosts_infer_name(target: [u8], mut out: [u8]) -> u64 = "ravine_mac_hosts_infer_name"
+    fn version_info(mut out: [u8]) -> u64 = "ravine_mac_version_info"
+    fn extension_files_check(manifest_path: [u8], manifest_json: [u8], mut out: [u8]) -> u64
+        = "ravine_mac_extension_files_check"
+    fn extension_refusal_about(
+        manifest_path: [u8], manifest_json: [u8], reason: [u8], field: [u8], mut out: [u8],
+    ) -> u64 = "ravine_mac_extension_refusal_about"
 }
 
 /// What the shim is given of `menus`: the numbers of their computers, the names, one a line, and the bits of
@@ -513,7 +589,8 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
         taken_secret(is_taken, len, mut out)
     }
     fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
-        MacSys.text_pane_show(host, frame.x, frame.y, frame.w, frame.h, text, wrap == .Mono, dark)
+        let style: u32 = match wrap { .Wrap => 0, .Mono => 1, .Json => 2 }
+        MacSys.text_pane_show_styled(host, frame.x, frame.y, frame.w, frame.h, text, if dark { 1u32 } else { 0u32 }, style)
     }
     fn text_pane_hide(host: u64) { MacSys.text_pane_hide(host) }
     fn preview_open(preview: Preview, mut key: [u8]) -> bool {
@@ -556,14 +633,259 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn keep_quit_policy(policy: ravine.state.QuitPolicy) {
         MacSys.keep_quit_choice(match policy { .Ask => 0, .KeepRunning => 1, .StopComputers => 2 })
     }
+    fn history_height(fallback: f32) -> f32 { MacSys.history_height(fallback) }
+    fn set_history_height(height: f32) { MacSys.set_history_height(height) }
     fn start_engine(data: str) -> bool { MacSys.start_engine(data) != 0 }
+    fn engine_answered() { MacSys.engine_answered() }
+    fn stop_unconnected_engine() -> bool { MacSys.stop_unconnected_engine() != 0 }
     fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool {
         MacSys.run_recipe(ravine_path, data_dir, recipe, server, name, mode) != 0
     }
+    fn recipe_is_running() -> bool { MacSys.recipe_is_running() != 0 }
+    fn stop_recipe() { MacSys.stop_recipe() }
     fn recipe_error() -> str {
         let out: [u8; 4096] = [0; 4096]
         let len = MacSys.recipe_error(mut out)
         text_in(out, len)
+    }
+    fn text_check(kind: TextCheckKind, text: str) -> Result<(), str> {
+        let code = text_check_code(kind)
+        let out: [u8; 256] = [0; 256]
+        let n = MacSys.text_check(code, text, mut out)
+        if n == 0 { return .Ok(()) }
+        if n == std.u64.MAX { return .Err("invalid") }
+        if n <= out.len() { return .Err(text_in(out, n)) }
+        if n > 65_536 { return .Err("invalid") }
+        let grown = std.bytes.Bytes.new()
+        grown.resize(n, 0)
+        let got = MacSys.text_check(code, text, mut grown.slice_mut(0, n))
+        if got == 0 { .Ok(()) }
+        else if got != std.u64.MAX && got <= n { .Err(text_in(grown.view_of(), got)) }
+        else { .Err("invalid") }
+    }
+    fn hosts_infer_name(ssh_target: str) -> str {
+        let out: [u8; 256] = [0; 256]
+        let len = MacSys.hosts_infer_name(ssh_target, mut out)
+        text_in(out, len)
+    }
+    fn version_info() -> str {
+        let out: [u8; 512] = [0; 512]
+        let len = MacSys.version_info(mut out)
+        text_in(out, len)
+    }
+    fn extension_files_check(manifest_path: str, manifest_json: str) -> str {
+        let out: [u8; 4096] = [0; 4096]
+        let n = MacSys.extension_files_check(manifest_path, manifest_json, mut out)
+        if n == 0 { return "" }
+        if n == std.u64.MAX { return "{\"error\":\"invalid\",\"field\":\"\",\"file\":\"\",\"about\":\"\"}" }
+        if n <= out.len() { return text_in(out, n) }
+        if n > 65_536 { return "{\"error\":\"invalid\",\"field\":\"\",\"file\":\"\",\"about\":\"\"}" }
+        let grown = std.bytes.Bytes.new()
+        grown.resize(n, 0)
+        let got = MacSys.extension_files_check(manifest_path, manifest_json, mut grown.slice_mut(0, n))
+        if got == 0 { "" }
+        else if got != std.u64.MAX && got <= n { text_in(grown.view_of(), got) }
+        else { "{\"error\":\"invalid\",\"field\":\"\",\"file\":\"\",\"about\":\"\"}" }
+    }
+    fn extension_refusal_about(manifest_path: str, manifest_json: str, reason: str, field: str) -> str {
+        let out: [u8; 4096] = [0; 4096]
+        let len = MacSys.extension_refusal_about(manifest_path, manifest_json, reason, field, mut out)
+        text_in(out, len)
+    }
+}
+
+// Dev-only hot-reload host controller (`mac/hot_host.h`). Never referenced by production `ravine.main`,
+// so production `RavineBlood.app` links zero `ravine_mac_hot_*` symbols.
+
+/// Exit codes returned by the hot-reloaded dylib entry point (`RAVINE_HOT_EXIT_*`).
+pub const HOT_EXIT_QUIT: i32 = 0
+pub const HOT_EXIT_RELOAD: i32 = 10
+pub const HOT_EXIT_CHECKPOINT: i32 = 11
+
+priv const HOT_MAX_HANDOFF_BYTES: u64 = 8 * 1024 * 1024
+priv const HOT_MAX_MORPH_BYTES: u64 = 2 * 1024 * 1024
+
+/// Commands polled from the dev hot-reload host (`RAVINE_HOT_CMD_*`).
+@derive(Copy, Eq, Show)
+pub enum HotCmd { None, Reload, Materials, Checkpoint, Toast }
+
+priv fn hot_cmd_of(code: u32) -> HotCmd {
+    match code {
+        1 => .Reload
+        2 => .Materials
+        3 => .Checkpoint
+        4 => .Toast
+        _ => .None
+    }
+}
+
+/// A detached live window handle and its encoded `MorphSnapshot` bytes carried across a hot reload.
+pub struct DetachedWinInfo {
+    pub win_id: u32
+    pub handle: u64
+    pub visible: bool
+    pub width: f32
+    pub height: f32
+    pub focused: bool
+    pub morph: std.bytes.Bytes
+}
+
+/// The dev hot-reload host's C functions as `mac/hot_host.h` declares them.
+pub extern service HotSys {
+    fn fd() -> i32 = "ravine_mac_hot_fd"
+    fn poll_cmd() -> u32 = "ravine_mac_hot_poll_cmd"
+    fn toast(mut out: [u8]) -> u64 = "ravine_mac_hot_toast"
+    fn presenter_get() -> u64 = "ravine_mac_hot_presenter_get"
+    fn presenter_set(presenter: u64) = "ravine_mac_hot_presenter_set"
+    fn materials_ready() -> u32 = "ravine_mac_hot_materials_ready"
+    fn set_materials_ready(ready: u32) = "ravine_mac_hot_set_materials_ready"
+    fn reload_materials(host: u64) -> u32 = "ravine_mac_hot_reload_materials"
+    fn handoff_len() -> u64 = "ravine_mac_hot_handoff_len"
+    fn take_handoff(mut out: [u8]) -> u64 = "ravine_mac_hot_take_handoff"
+    fn put_handoff(data: [u8]) -> u32 = "ravine_mac_hot_put_handoff"
+    fn detached_clear() = "ravine_mac_hot_detached_clear"
+    fn detached_put(
+        win_id: u32, handle: u64, visible: u32, width: f32, height: f32, focused: u32, morph: [u8],
+    ) -> u32 = "ravine_mac_hot_detached_put"
+    fn detached_count() -> u32 = "ravine_mac_hot_detached_count"
+    fn detached_win_id(idx: u32) -> u32 = "ravine_mac_hot_detached_win_id"
+    fn detached_handle(idx: u32) -> u64 = "ravine_mac_hot_detached_handle"
+    fn detached_visible(idx: u32) -> u32 = "ravine_mac_hot_detached_visible"
+    fn detached_width(idx: u32) -> f32 = "ravine_mac_hot_detached_width"
+    fn detached_height(idx: u32) -> f32 = "ravine_mac_hot_detached_height"
+    fn detached_focused(idx: u32) -> u32 = "ravine_mac_hot_detached_focused"
+    fn detached_morph_len(idx: u32) -> u64 = "ravine_mac_hot_detached_morph_len"
+    fn detached_morph_copy(idx: u32, mut out: [u8]) -> u64 = "ravine_mac_hot_detached_morph_copy"
+}
+
+/// Blood-typed dev hot-reload host controller service.
+pub service HotHostApi {
+    fn hot_fd() -> i32
+    fn poll_cmd() -> HotCmd
+    fn toast() -> str
+    fn materials_ready() -> bool
+    fn set_materials_ready(ready: bool)
+    fn reload_materials(host: u64) -> bool
+    fn take_handoff() -> Option<std.bytes.Bytes>
+    fn put_handoff(data: [u8]) -> bool
+    fn clear_detached()
+    fn put_detached(win: DetachedWinInfo) -> bool
+    fn take_detached() -> Vec<DetachedWinInfo>
+}
+
+pub layer HotHostApi.Live: HotHostApi needs { HotSys } {
+    fn hot_fd() -> i32 { HotSys.fd() }
+    fn poll_cmd() -> HotCmd { hot_cmd_of(HotSys.poll_cmd()) }
+    fn toast() -> str {
+        let out: [u8; 1024] = [0; 1024]
+        let len = HotSys.toast(mut out)
+        text_in(out, len)
+    }
+    fn materials_ready() -> bool { HotSys.materials_ready() != 0 }
+    fn set_materials_ready(ready: bool) { HotSys.set_materials_ready(if ready { 1u32 } else { 0u32 }) }
+    fn reload_materials(host: u64) -> bool { HotSys.reload_materials(host) != 0 }
+    fn take_handoff() -> Option<std.bytes.Bytes> {
+        let len = HotSys.handoff_len()
+        if len == 0 || len > HOT_MAX_HANDOFF_BYTES { return .None }
+        let buf = std.bytes.Bytes.new()
+        buf.resize(len, 0)
+        let got = HotSys.take_handoff(mut buf.slice_mut(0, len))
+        if got == 0 || got > len { return .None }
+        buf.truncate(got)
+        .Some(buf)
+    }
+    fn put_handoff(data: [u8]) -> bool { HotSys.put_handoff(data) != 0 }
+    fn clear_detached() { HotSys.detached_clear() }
+    fn put_detached(win: DetachedWinInfo) -> bool {
+        HotSys.detached_put(
+            win.win_id, win.handle, if win.visible { 1u32 } else { 0u32 },
+            win.width, win.height, if win.focused { 1u32 } else { 0u32 },
+            win.morph.view_of(),
+        ) != 0
+    }
+    fn take_detached() -> Vec<DetachedWinInfo> {
+        let count = HotSys.detached_count()
+        let out: Vec<DetachedWinInfo> = []
+        for idx in 0u32..count {
+            let morph_len = HotSys.detached_morph_len(idx)
+            let morph = std.bytes.Bytes.new()
+            if morph_len > 0 && morph_len <= HOT_MAX_MORPH_BYTES {
+                morph.resize(morph_len, 0)
+                let copied = HotSys.detached_morph_copy(idx, mut morph.slice_mut(0, morph_len))
+                morph.truncate(std.num.min(copied, morph_len))
+            }
+            out.push(DetachedWinInfo {
+                win_id: HotSys.detached_win_id(idx)
+                handle: HotSys.detached_handle(idx)
+                visible: HotSys.detached_visible(idx) != 0
+                width: HotSys.detached_width(idx)
+                height: HotSys.detached_height(idx)
+                focused: HotSys.detached_focused(idx) != 0
+                morph
+            })
+        }
+        HotSys.detached_clear()
+        out
+    }
+}
+
+/// Presenter layer for dev hot reload: keeps the live `RavinePresenter` handle resident in `HotSys`
+/// across dylib swaps so `open` is an instant no-op when already connected and only real quit calls `close`.
+pub layer PresenterApi.Hot: PresenterApi needs { PresenterSys, HotSys } {
+    fn open(config: str) fails { Error } {
+        if HotSys.presenter_get() != 0 { return }
+        let p: u64 = 0
+        checked(PresenterSys.open(config, mut p))?
+        HotSys.presenter_set(p)
+    }
+    fn wake_fd() -> i32 { PresenterSys.wake_fd(HotSys.presenter_get()) }
+    fn poll_versions() -> Versions fails { Error } {
+        let out = Versions {}
+        checked(PresenterSys.poll_versions(HotSys.presenter_get(), mut out))?
+        out
+    }
+    fn show(view: str) fails { Error } { checked(PresenterSys.show(HotSys.presenter_get(), view))? }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { Error } {
+        let id: u64 = 0
+        checked(PresenterSys.act(HotSys.presenter_get(), action, mut secret, mut id))?
+        id
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error } {
+        let p = HotSys.presenter_get()
+        checked(read_growing(mut out) { room, len => PresenterSys.read(p, query, mut room, mut len) })?
+    }
+    fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
+        let filled: u64 = 0
+        checked(PresenterSys.grain_project(HotSys.presenter_get(), request, mut columns, mut filled))?
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
+    ) -> (StratumCounts, u64) fails { Error } {
+        let p = HotSys.presenter_get()
+        let counts = StratumCounts {}
+        let n: u64 = 0
+        checked(PresenterSys.stratum_counts(p, host, computer, now_ns, mut counts, mut particles, mut n))?
+        (counts, written(n, particles.len()))
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
+    ) -> (StratumCounts, u64) fails { Error } {
+        let (p, from, to) = (HotSys.presenter_get(), from_checkpoint, to_checkpoint)
+        let counts = StratumCounts {}
+        let n: u64 = 0
+        checked(PresenterSys.receipt_aperture(p, host, computer, from, to, mut counts, mut slots, mut n))?
+        (counts, written(n, slots.len()))
+    }
+    fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
+        let out = FeedMeta {}
+        checked(PresenterSys.feed_meta(HotSys.presenter_get(), host, computer, mut out))?
+        out
+    }
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } {
+        let quit_mode: i32 = match mode { .Detach => 0, .StopIdle => 1, .StopAll => 2 }
+        let p = HotSys.presenter_get()
+        HotSys.presenter_set(0)
+        checked(PresenterSys.close(p, quit_mode, timeout_ms))?
     }
 }
 
@@ -704,6 +1026,9 @@ pub struct SetMode { pub computer: u64, pub mode: NetworkMode }
 pub struct HostChange { pub computer: u64, pub host: str }
 
 @derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
+pub struct RuleAdd { pub computer: u64, pub rule: Rule }
+
+@derive(std.Json, Eq, Show) @std.Json(deny_unknown_fields: true)
 pub struct RuleRef { pub computer: u64, pub id: str }
 
 @derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
@@ -730,7 +1055,7 @@ pub struct ServiceGrant { pub computer: u64, pub port: u16, pub name: str }
 @derive(std.Json, Copy, Eq, Show) @std.Json(deny_unknown_fields: true)
 pub struct ServiceRef { pub computer: u64, pub port: u16 }
 
-/// The changes of a computer's boundary. Adding a rule is not here: only an extension adds one.
+/// The changes of a computer's boundary, including custom host and service rules.
 @derive(std.Json, Eq, Show) @std.Json(rename_all: "snake_case", tag: "kind", deny_unknown_fields: true)
 pub enum NetworkCall {
     SetMode { data: SetMode }
@@ -738,6 +1063,7 @@ pub enum NetworkCall {
     RevokeHost { data: HostChange }
     ReadHost { data: HostChange }
     UnreadHost { data: HostChange }
+    AddRule { data: RuleAdd }
     RemoveRule { data: RuleRef }
     AskUnlisted { data: AskUnlisted }
     AnswerAsk { data: AskAnswer }
@@ -932,13 +1258,15 @@ pub enum Do {
     ReadAgain
     Reconnect
     DismissImport { data: OfComputer }
+    /// Retries an integrity check of a computer's record (0 for the engine's own). History-pinned.
+    VerifyRecord { data: OfComputer }
 }
 
 /// Whether it changes an engine's state, or is a job that names things of it by number. Such an action
 /// is asked in the history the person saw and in no other: the presenter holds a job to its host's
 /// history as it does a call.
 pub fn Do.changes_state(d: Do) -> bool {
-    d is .Call(_) | .Sequence(_) | .Attach(_) | .Preview(_) | .PreviewKey(_) | .ExportReceipt(_) | .StopEngine(_)
+    d is .Call(_) | .Sequence(_) | .Attach(_) | .Preview(_) | .PreviewKey(_) | .ExportReceipt(_) | .StopEngine(_) | .VerifyRecord(_)
 }
 
 /// What `ravine_presenter_act` takes: `do`, asked of host `host` in `history`, the 32 hex digits the
@@ -1129,12 +1457,17 @@ pub struct LinkRow {
     pub id: u64, pub computer: u64, pub url: str, pub callback_port: Option<u16> = .None, pub requested_awake_ns: u64
 }
 
+/// What opened a port (`api.PortGrantedBy`): you, a pre-grant you made, or a sign-in link.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PortGrantedBy { You, PreGrant, Link }
+
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum PortState { Opening, Open, Closing }
 
-@derive(std.Json, Copy)
+@derive(std.Json, Copy, Eq, Show)
 pub struct PortRow {
     pub id: u64, pub computer: u64, pub guest_port: u16, pub host_port: u16, pub kind: PortKind, pub state: PortState
+    pub expires_awake_ns: u64 = 0, pub granted_by: PortGrantedBy = .You
 }
 
 /// An operation under way, with the engine's name for what it does.
@@ -1224,8 +1557,16 @@ pub enum RuleAction { Allow, Hold, Deny }
 @derive(std.Json, Eq, Show) @std.Json(tag: "kind", rename_all: "snake_case")
 pub enum ToolMatch { None, Any, Equals { data: str }, VersionedPrefix { data: str } }
 
+/// How a field match compares the value a body's field holds with each value the rule names (`api.FieldOp`).
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum FieldOp { Equals, Prefix, Suffix }
+
+/// A top-level field of a call's JSON body matched by a service rule (`api.FieldMatch`).
+@derive(std.Json, Eq, Show)
+pub struct FieldMatch { pub key: str, pub op: FieldOp, pub values: Vec<str> }
+
 /// A rule of a computer: of the port `service` of this Mac when that is not 0.
-@derive(std.Json)
+@derive(std.Json, Eq, Show)
 pub struct Rule {
     pub id: str = ""
     pub action: RuleAction = .Allow
@@ -1236,6 +1577,7 @@ pub struct Rule {
     pub tool: ToolMatch = .None
     pub extension: str = ""
     pub service: u16 = 0
+    pub field: Option<FieldMatch> = .None
 }
 
 @derive(std.Json)
@@ -1340,6 +1682,8 @@ pub enum ImportState { Copying, Ended, Unseen }
 @derive(std.Json)
 pub struct ImportRow {
     pub computer: u64, pub op: u64, pub state: ImportState
+    @std.Json(raw: true, omit_empty: true)
+    pub event: str = ""
     pub ignored_folder_copied: Option<bool> = .None, pub why: Option<str> = .None
 }
 
@@ -1579,12 +1923,24 @@ pub struct HistoryRow {
     pub seq: u64, pub history: Option<str> = .None
     @std.Json(omit_empty: true)
     pub time_ns: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub line_seq: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub record_of: Option<u64> = .None
     pub computer: Option<u64> = .None, pub category: HistoryCategory, pub title: str, pub revert: Option<Call> = .None
 }
 
-/// What `Query.HistoryRows` answers. `is_partial` when it may miss events.
+/// What `Query.HistoryRows` answers. `is_partial` when it may miss events; `computer_names` maps
+/// stringified computer ids of the history shown to their names.
 @derive(std.Json)
-pub struct HistoryRows { pub rows: Vec<HistoryRow>, pub has_more: bool, pub is_partial: bool }
+pub struct HistoryRows {
+    pub rows: Vec<HistoryRow>, pub has_more: bool, pub is_partial: bool
+    pub computer_names: Map<str, str> = Map.new()
+}
+
+pub fn HistoryRows.computer_name(h: HistoryRows, id: u64) -> Option<str> {
+    if h.computer_names.get_view("$id") is .Some(name) { .Some(name.to_owned()) } else { .None }
+}
 
 /// What an engine last answered to a read the window shows: `value` once it did, and `code` why the
 /// last read gave none. `is_shown` when a view asks for it.
@@ -1654,58 +2010,192 @@ pub struct SshInfo {
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum ExtensionOrigin { Shipped, Imported, Missing }
 
-/// How many rules an extension brings, by what they do.
-@derive(std.Json, Copy)
-pub struct RuleGrants { pub allow: u32 = 0, pub hold: u32 = 0, pub deny: u32 = 0 }
+/// The engine's store of imported extensions: whether it was read, and why not when it was not.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionStore { pub loaded: bool = true, pub refused: Option<str> = .None }
+
+/// An extension installed on one computer as listed by `Ask.Extensions`.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionInstallation { pub computer: u64, pub digest: str = "", pub enabled: bool = false }
+
+/// A secret template offered by an extension manifest (never holds a secret value).
+@derive(std.Json, Eq, Show)
+pub struct ExtensionSecretTemplate {
+    pub template: str, pub env_var: str, pub hosts: Vec<str> = [], pub places: Vec<str> = []
+    pub known_prefix: str = ""
+}
+
+/// One rule listed inside `ExtensionGrants.rules.list` (`manifest.zig:GrantSummary.writeJson`).
+@derive(std.Json, Eq, Show)
+pub struct ExtensionGrantRule {
+    pub id: str
+    pub action: RuleAction
+    pub host: str = ""
+    pub fact: str = ""
+    pub versioned_prefix: Option<str> = .None
+    pub equals: Option<str> = .None
+    pub ask: Option<str> = .None
+    pub service: u16 = 0
+    pub method: Option<str> = .None
+    pub path: Option<str> = .None
+    pub field: Option<FieldMatch> = .None
+}
+
+/// How many rules an extension brings, by what they do, plus each rule grant.
+@derive(std.Json, Eq, Show)
+pub struct RuleGrants { pub allow: u32 = 0, pub hold: u32 = 0, pub deny: u32 = 0, pub list: Vec<ExtensionGrantRule> = [] }
 
 /// A service preset requested by an extension: lowercase wire `id`, display `name`, and `port`.
-@derive(std.Json)
+@derive(std.Json, Eq, Show)
 pub struct ServicePresetRow { pub id: str = "", pub port: u16, pub name: str }
 
-/// What installing an extension would grant.
-@derive(std.Json)
+/// A service of this Mac an extension asks to reach in `ExtensionEnablePlan.services_to_reach`.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionServiceGrant { pub id: str = "", pub port: u16, pub name: str }
+
+/// What installing an extension would grant (`manifest.zig:GrantSummary.writeJson`).
+@derive(std.Json, Eq, Show)
 pub struct ExtensionGrants {
-    pub hosts_to_allow: Vec<str> = [], pub hosts_to_read: Vec<str> = [], pub rules: RuleGrants = RuleGrants {}
+    pub id: str = "", pub name: str = "", pub digest: str = "", pub kind: str = ""
+    pub needs_computer: bool = false
+    pub hosts_to_allow: Vec<str> = [], pub hosts_to_read: Vec<str> = []
+    pub secret_templates: Vec<ExtensionSecretTemplate> = []
+    pub rules: RuleGrants = RuleGrants {}
+    pub decoders: Vec<str> = [], pub panels: Vec<str> = [], pub tools: Vec<str> = []
     pub services: Vec<ServicePresetRow> = []
 }
 
-/// An extension the engine holds. One that is `Missing` has no more than its id.
-@derive(std.Json)
+/// An extension the engine holds. One that is `Missing` has no more than its id and installations.
+@derive(std.Json, Eq, Show)
 pub struct ExtensionSummary {
-    pub id: str, pub origin: ExtensionOrigin, pub name: Option<str> = .None, pub digest: Option<str> = .None
-    pub grants: Option<ExtensionGrants> = .None
+    pub id: str, pub origin: ExtensionOrigin, pub name: Option<str> = .None
+    pub about: Option<str> = .None, pub digest: Option<str> = .None
+    pub grants: Option<ExtensionGrants> = .None, pub installations: Vec<ExtensionInstallation> = []
 }
 
 /// What `Ask.Extensions` reads.
-@derive(std.Json)
-pub struct ExtensionList { pub extensions: Vec<ExtensionSummary> }
+@derive(std.Json, Eq, Show)
+pub struct ExtensionList { pub store: ExtensionStore = ExtensionStore {}, pub extensions: Vec<ExtensionSummary> }
 
-/// The screen a panel is of.
+/// A file bundled in an extension (`manifest.json` and shipped `.rvn`/panel files).
+@derive(std.Json, Eq, Show)
+pub struct ExtensionFile { pub name: str, pub text: str }
+
+/// A rule that installing or enabling an extension would add to a computer.
+@derive(std.Json, Eq, Show)
+pub struct PlannedRule { pub id: str, pub action: RuleAction, pub host: str = "", pub service: u16 = 0 }
+
+/// An existing rule whose id an extension's rule would replace.
+@derive(std.Json, Eq, Show)
+pub struct ReplacedRule { pub id: str, pub action: RuleAction }
+
+/// What installing or enabling an extension on a computer would change (`server.zig:writeInspect`).
+@derive(std.Json, Eq, Show)
+pub struct ExtensionEnablePlan {
+    pub computer: u64
+    pub installed: bool = false
+    pub enabled: bool = false
+    pub hosts_to_allow: Vec<str> = []
+    pub hosts_to_read: Vec<str> = []
+    pub services_to_reach: Vec<ExtensionServiceGrant> = []
+    pub rules_to_add: Vec<PlannedRule> = []
+    pub rules_replaced: Vec<ReplacedRule> = []
+}
+
+/// What `Ask.Extension` reads (`server.zig:writeInspect`): full manifest, grants, bundled files, and plan.
+@derive(std.Json, Eq, Show)
+pub struct ExtensionInspect {
+    pub id: str
+    pub origin: ExtensionOrigin
+    pub digest: str
+    @std.Json(raw: true)
+    pub manifest: str = ""
+    pub grants: ExtensionGrants
+    pub grants_text: str = ""
+    pub files: Vec<ExtensionFile> = []
+    pub plan: Option<ExtensionEnablePlan> = .None
+}
+
+/// The screen a panel is shown on.
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum PanelScreen { Traffic, Computer, Overview }
 
-@derive(std.Json)
+/// What a panel folds over: joined model calls or raw record lines.
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+pub enum PanelRows { Calls, Lines }
+
+@derive(std.Json, Eq, Show)
 pub struct PanelRow {
     pub extension: str, pub panel: str
+    pub title: Option<str> = .None
     @std.Json(rename: "where")
     pub screen: Option<PanelScreen> = .None
+    pub refused: Option<str> = .None
 }
 
 /// What `Ask.Panels` and `Query.Traffic` read.
-@derive(std.Json)
+@derive(std.Json, Eq, Show)
 pub struct PanelList { pub panels: Vec<PanelRow> }
 
-/// A figure of a panel, whose value is a number, a text, a yes or no, or nothing.
-@derive(std.Json)
-pub struct PanelItem { pub label: str, pub value: std.json.Value }
+/// A column of a panel table or list widget.
+@derive(std.Json, Eq, Show)
+pub struct PanelColumn { pub id: Option<str> = .None, pub label: str }
 
-/// One part of a panel. Only a `summary` has items: a table and a list have rows, which nothing here reads.
+/// A figure of a summary panel widget, whose value is a number, text, bool, or null.
 @derive(std.Json)
-pub struct PanelWidget { pub kind: str, pub items: Vec<PanelItem> = [] }
+pub struct PanelItem {
+    pub id: Option<str> = .None, pub label: str, pub value: std.json.Value, pub unpriced: Option<u64> = .None
+}
 
-/// What `Ask.Panel` reads: what the panel makes of a computer's record, `counted` rows of it.
+/// Discriminator of a `PanelWidget` by its wire `kind`.
+@derive(Copy, Eq, Show)
+pub enum PanelWidgetKind { Summary, Table, List, Other }
+
+/// One widget of a panel (`summary`, `table`, or `list` as written by `engine/src/panels/eval.zig`).
 @derive(std.Json)
-pub struct PanelView { pub counted: u64, pub widgets: Vec<PanelWidget> }
+pub struct PanelWidget {
+    pub kind: str
+    pub id: Option<str> = .None
+    pub items: Vec<PanelItem> = []
+    pub columns: Vec<PanelColumn> = []
+    pub rows: Vec<Vec<std.json.Value>> = []
+    pub groups: u64 = 0
+    pub seen: u64 = 0
+    pub truncated: bool = false
+}
+
+pub fn PanelWidget.widget_kind(w: PanelWidget) -> PanelWidgetKind {
+    if w.kind == "summary" { .Summary }
+    else if w.kind == "table" { .Table }
+    else if w.kind == "list" { .List }
+    else { .Other }
+}
+
+/// What `Ask.Panel` reads: what the panel makes of a computer's record (`engine/src/panels/eval.zig`).
+@derive(std.Json)
+pub struct PanelView {
+    pub id: str = ""
+    pub title: str = ""
+    @std.Json(rename: "where")
+    pub screen: Option<PanelScreen> = .None
+    pub rows: PanelRows = .Calls
+    pub read: u64 = 0
+    pub skipped: u64 = 0
+    pub counted: u64
+    pub calls_split: u64 = 0
+    pub widgets: Vec<PanelWidget>
+}
+
+/// Total unpriced items summed across all summary widgets in `view`.
+pub fn PanelView.unpriced_total(view: PanelView) -> u64 {
+    let total: u64 = 0
+    for widget in view.widgets {
+        for item in widget.items {
+            if item.unpriced is .Some(n) { total += n }
+        }
+    }
+    total
+}
 
 /// Says what the window shows.
 pub fn show(view: View) needs { PresenterApi } fails { Error } {
