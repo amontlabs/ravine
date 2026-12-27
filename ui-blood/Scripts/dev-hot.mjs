@@ -28,13 +28,14 @@ const ZIG_OUT = path.join(APP_DIR, '.zig-out');
 const DEV_ROOT = path.join(UI_BLOOD, '.blood-dev');
 const SESSION_LOCK = path.join(DEV_ROOT, 'session.lock');
 const XDG_CACHE_DIR = path.join(DEV_ROOT, 'xdg-cache');
-const UI_PKG_STAMP = path.join(DEV_ROOT, 'pkg-fetch-ui.stamp');
 const HOST_PKG_STAMP = path.join(DEV_ROOT, 'pkg-fetch-host.stamp');
+const DYLIB_PKG_STAMP = path.join(DEV_ROOT, 'pkg-fetch-dylib.stamp');
 const DB_DIR = path.join(DEV_ROOT, 'db');
 const HOST_DB_DIR = path.join(DEV_ROOT, 'host-db');
 const STD_STORE_DIR = path.join(DEV_ROOT, 'std-store');
 const STD_STAMP_FILE = path.join(DEV_ROOT, 'std-store.pin');
 const HOST_PKG_DIR = path.join(DEV_ROOT, 'host');
+const DYLIB_PKG_DIR = path.join(DEV_ROOT, 'dylib');
 const HOST_BIN = path.join(DEV_ROOT, 'RavineHost');
 const HOST_FP_FILE = path.join(DEV_ROOT, 'host.fingerprint');
 const GEN_DIR = path.join(DEV_ROOT, 'gen');
@@ -603,7 +604,11 @@ function ensurePackagesFetchedFor(pkgDir, stampFile, bloodBin, pin, forkSrc) {
 
   const localUrls = lockUsesLocalFileUrls(pkgDir);
   const env = makeDaemonEnv('', false, localUrls);
-  const label = pkgDir === UI_BLOOD ? 'ui-blood' : '.blood-dev/host';
+  const label = pkgDir === UI_BLOOD
+    ? 'ui-blood'
+    : pkgDir === DYLIB_PKG_DIR
+      ? '.blood-dev/dylib'
+      : '.blood-dev/host';
   if (localUrls) {
     log('pkg', `fetching ${label} packages (local file:// lock)...`);
     runSyncOrFail(bloodBin, ['pkg', 'fetch'], { cwd: pkgDir, env });
@@ -854,6 +859,142 @@ pub fn main() -> u8 {
   if (lockChanged) copyFast(srcLock, dstLock);
 
   ensurePackagesFetchedFor(HOST_PKG_DIR, HOST_PKG_STAMP, bloodBin, pin, forkSrc);
+}
+
+const HOT_ENTRY_FILENAME = 'zz_hot_entry.blood';
+const HOT_ENTRY_SOURCE = `/// Generated dev-only hot-reload dylib entry (do not commit).
+/// Lives inside gitignored \`.blood-dev/dylib/\` so \`ui-blood/src/\` holds zero \`@export\`
+/// definitions and Blood's FFI \`native_callbacks\` scanner never roots \`HotSys\` into
+/// \`blood test\` or production \`RavineBlood.app\` builds.
+namespace ravine
+
+@export("ravine_mac_hot_run")
+pub fn hot_run() -> i32 {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterSys, ravine.presenter.MacSys, ravine.presenter.HotSys
+        ravine.presenter.PresenterApi.Hot, ravine.presenter.MacShellApi.Live, ravine.presenter.HotHostApi.Live
+        ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host
+    } {
+        ravine.hot.run_session()
+    }
+}
+`;
+
+function writeFileIfChanged(filePath, content) {
+  const next = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  try {
+    const prev = fs.readFileSync(filePath);
+    if (prev.equals(next)) return false;
+  } catch {}
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, next);
+  return true;
+}
+
+// Incrementally mirror non-test `ui-blood/src/**/*.blood` into `.blood-dev/dylib/src/`, touching
+// ONLY files whose bytes changed (and pruning deleted files/dirs) so `BLOOD_DAEMON=1` keeps warm
+// shard caches. Tolerates atomic-save `ENOENT` races during rapid editor writes.
+function syncDylibSources() {
+  const srcRoot = path.join(UI_BLOOD, 'src');
+  const dstRoot = path.join(DYLIB_PKG_DIR, 'src');
+  fs.mkdirSync(dstRoot, { recursive: true });
+
+  const wantedRel = new Set([HOT_ENTRY_FILENAME]);
+
+  function walkCopy(relDir) {
+    const srcDir = relDir ? path.join(srcRoot, relDir) : srcRoot;
+    const dstDir = relDir ? path.join(dstRoot, relDir) : dstRoot;
+    let entries;
+    try {
+      entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const rel = relDir ? path.join(relDir, ent.name) : ent.name;
+      if (ent.isDirectory()) {
+        walkCopy(rel);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (!ent.name.endsWith('.blood') || ent.name.endsWith('_tests.blood')) continue;
+      if (rel === HOT_ENTRY_FILENAME) continue;
+      const srcPath = path.join(srcDir, ent.name);
+      let data;
+      try {
+        data = fs.readFileSync(srcPath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        throw err;
+      }
+      wantedRel.add(rel);
+      writeFileIfChanged(path.join(dstDir, ent.name), data);
+    }
+  }
+
+  walkCopy('');
+  writeFileIfChanged(path.join(dstRoot, HOT_ENTRY_FILENAME), HOT_ENTRY_SOURCE);
+
+  function pruneExtra(relDir) {
+    const dstDir = relDir ? path.join(dstRoot, relDir) : dstRoot;
+    let entries;
+    try {
+      entries = fs.readdirSync(dstDir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') return false;
+      throw err;
+    }
+    let keptAny = false;
+    for (const ent of entries) {
+      const rel = relDir ? path.join(relDir, ent.name) : ent.name;
+      const full = path.join(dstDir, ent.name);
+      if (ent.isDirectory()) {
+        if (!pruneExtra(rel)) {
+          fs.rmSync(full, { recursive: true, force: true });
+        } else {
+          keptAny = true;
+        }
+      } else if (!wantedRel.has(rel)) {
+        fs.rmSync(full, { recursive: true, force: true });
+      } else {
+        keptAny = true;
+      }
+    }
+    return keptAny;
+  }
+
+  pruneExtra('');
+}
+
+// Prepare/refresh `.blood-dev/dylib/`: manifest (without `c_sources` since `--emit dylib` skips
+// native inputs and resolves host FFI dynamically), lockfile, verified `.blood/pkgs`, and
+// incremental `src/**/*.blood` mirror + generated `@export("ravine_mac_hot_run")` entry.
+function syncDylibPackage(bloodBin, pin, forkSrc) {
+  const manifest = parseUiBloodManifest();
+  fs.mkdirSync(path.join(DYLIB_PKG_DIR, 'src'), { recursive: true });
+
+  const testDepsSection = manifest.testDepsBlock ? `\n    test_deps: ${manifest.testDepsBlock}` : '';
+  const pkgBlood = `/// Generated dev-only hot-reload dylib package (do not commit).
+Package {
+    name: "ravine"
+    entry: "ravine.main"
+    toolchain: ${JSON.stringify(manifest.toolchain)}
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["ravine_presenter_*", "ravine_mac_*"]
+    }
+    deps: ${manifest.depsBlock}${testDepsSection}
+}
+`;
+  writeFileIfChanged(path.join(DYLIB_PKG_DIR, 'package.blood'), pkgBlood);
+  writeFileIfChanged(
+    path.join(DYLIB_PKG_DIR, 'package.lock'),
+    fs.readFileSync(path.join(UI_BLOOD, 'package.lock')),
+  );
+  ensurePackagesFetchedFor(DYLIB_PKG_DIR, DYLIB_PKG_STAMP, bloodBin, pin, forkSrc);
+  syncDylibSources();
 }
 
 function adhocSign(target, identifier, entitlements = '') {
@@ -1256,11 +1397,14 @@ async function main() {
       const resolved = realpathNearest(opts.dataDir);
       checkDataDirSafety(resolved);
       dataDir = resolved;
-      fs.mkdirSync(dataDir, { recursive: true });
+      const existed = fs.existsSync(dataDir);
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      if (!existed) fs.chmodSync(dataDir, 0o700);
       checkDataDirSafety(dataDir);
     } else {
       dataDir = path.join(state.runDir, 'd');
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dataDir, 0o700);
     }
     checkSocketLength(dataDir);
 
@@ -1344,16 +1488,16 @@ async function main() {
       }
     });
     const stdStorePath = ensureStdStore(bloodBin, pin, forkSrc);
-    ensurePackagesFetchedFor(UI_BLOOD, UI_PKG_STAMP, bloodBin, pin, forkSrc);
+    syncDylibPackage(bloodBin, pin, forkSrc);
 
-    const localFileUrls = lockUsesLocalFileUrls(UI_BLOOD);
+    const localFileUrls = lockUsesLocalFileUrls(DYLIB_PKG_DIR);
     const useDaemon = !opts.noDaemon && !localFileUrls;
     if (localFileUrls) {
       log('daemon', 'package.lock uses local file:// URLs; enabling BLOOD_PKG_ALLOW_LOCAL=1 (daemon disabled)', ANSI.yellow);
     }
     const daemonEnv = makeDaemonEnv(stdStorePath, useDaemon, localFileUrls);
     if (useDaemon) {
-      const startRes = await runAsync(bloodBin, ['--db', DB_DIR, 'daemon', 'start'], { cwd: UI_BLOOD, env: daemonEnv });
+      const startRes = await runAsync(bloodBin, ['--db', DB_DIR, 'daemon', 'start'], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
       if (startRes.code === 0) {
         log('daemon', `blood daemon warm (${DB_DIR})`, ANSI.green);
       } else {
@@ -1385,13 +1529,14 @@ async function main() {
     const hostOk = await buildHostIfNeeded(bloodBin, pin, forkSrc, stdStorePath, initialMetallib, false, localFileUrls);
     if (!hostOk) fail('initial host build failed');
 
-    // Build Gen 1 UI dylib.
+    // Build Gen 1 UI dylib from `.blood-dev/dylib/`.
+    syncDylibSources();
     let gen = 1;
     let latestDylib = path.join(GEN_DIR, `ui_gen${gen}.dylib`);
     log('build', `building gen ${gen} (${useDaemon ? 'BLOOD_DAEMON=1' : 'in-process'})...`);
     const gen1 = await runAsync(bloodBin, [
       '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', latestDylib,
-    ], { cwd: UI_BLOOD, env: daemonEnv });
+    ], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
     if (gen1.code !== 0) {
       if (gen1.stdout) process.stderr.write(gen1.stdout);
       if (gen1.stderr) process.stderr.write(gen1.stderr);
@@ -1491,11 +1636,12 @@ async function main() {
     }
 
     async function rebuildUiDylib() {
+      syncDylibPackage(bloodBin, pin, forkSrc);
       gen += 1;
       const outPath = path.join(GEN_DIR, `ui_gen${gen}.dylib`);
       const res = await runAsync(bloodBin, [
         '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', outPath,
-      ], { cwd: UI_BLOOD, env: daemonEnv });
+      ], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
 
       if (res.code !== 0) {
         fs.rmSync(outPath, { force: true });

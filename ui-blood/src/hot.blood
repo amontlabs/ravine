@@ -1,0 +1,1438 @@
+/// Dev-only live hot-reload session engine and schema-safe `BUI1` state/morph handoff.
+///
+/// Reuses `ravine.declare`, `ravine.draw`, `ravine.open`, `ravine.ready`, and `ravine.turn` so the
+/// hot-reloaded dylib runs the exact same windowing loop as production while preserving resident
+/// OS windows, live engine connections, GPU materials, and non-secret UI state across generations.
+namespace ravine.hot
+
+/// Current `BUI1` state handoff schema version.
+pub const HANDOFF_SCHEMA_VER: u32 = 1u32
+priv const MORPH_SCHEMA_VER: u32 = 1u32
+priv const MORPH_RECORD_BYTES: u64 = 120u64
+priv const MAX_MORPH_SNAPSHOTS: u64 = 16_384u64
+priv const MAX_KEPT_ENTRIES: u64 = 1024u64
+priv const MAX_OPEN_PREVIEWS: u64 = 64u64
+priv const MAX_PREVIEW_HISTORY_BYTES: u64 = 64u64
+priv const MAX_ROWS_TOP: u64 = 1_000_000_000u64
+priv const FILTER_SEARCH_MAX_BYTES: u64 = 256u64
+priv const HOT_TOASTS_MOST: u64 = 3u64
+priv const HOT_NOTICE_NS: u64 = 6_000_000_000u64
+priv const I64_SIGN_BIT: u64 = 0x8000_0000_0000_0000u64
+
+// Stable `BUI1` v1 field tags (nonzero, unique). Adding/removing tags keeps forward/backward safety.
+priv const TAG_PLACE_KIND: u32 = 1u32
+priv const TAG_PLACE_HOST: u32 = 2u32
+priv const TAG_PLACE_COMPUTER: u32 = 3u32
+priv const TAG_LENS: u32 = 4u32
+priv const TAG_SPAN_KIND: u32 = 5u32
+priv const TAG_SPAN_FROM: u32 = 6u32
+priv const TAG_SPAN_TO: u32 = 7u32
+
+// Per-lens `Rows` occupy tags `10 + slot * 10 ..= 15 + slot * 10` for slots `0..4` (`10..45`).
+priv const TAG_ROWS_BASE: u32 = 10u32
+priv const TAG_ROWS_STRIDE: u32 = 10u32
+
+priv const TAG_FILTER_HAS_KINDS: u32 = 50u32
+priv const TAG_FILTER_KINDS: u32 = 51u32
+priv const TAG_FILTER_SHOWN: u32 = 52u32
+priv const TAG_FILTER_SEARCH: u32 = 53u32
+priv const TAG_FILTER_HAS_SINCE: u32 = 54u32
+priv const TAG_FILTER_SINCE_NS: u32 = 55u32
+priv const TAG_FILTER_HAS_UNTIL: u32 = 56u32
+priv const TAG_FILTER_UNTIL_NS: u32 = 57u32
+
+priv const TAG_DOCK_KIND: u32 = 60u32
+priv const TAG_DOCK_OVER_BOUNDARY: u32 = 61u32
+priv const TAG_DOCK_FORM_KIND: u32 = 62u32
+priv const TAG_DOCK_FORM_ARG: u32 = 63u32
+priv const TAG_OVERLAY: u32 = 64u32
+priv const TAG_HAS_SELECTED_EXT: u32 = 65u32
+priv const TAG_SELECTED_EXT: u32 = 66u32
+priv const TAG_HAS_EXT_COMPUTER: u32 = 67u32
+priv const TAG_EXT_COMPUTER_HOST: u32 = 68u32
+priv const TAG_EXT_COMPUTER_ID: u32 = 69u32
+priv const TAG_POPOVER_KIND: u32 = 70u32
+priv const TAG_POPOVER_A: u32 = 71u32
+priv const TAG_POPOVER_B: u32 = 72u32
+priv const TAG_KEPT: u32 = 75u32
+
+priv const TAG_SEARCH: u32 = 80u32
+priv const TAG_DARK: u32 = 81u32
+priv const TAG_MORE_CONTRAST: u32 = 82u32
+priv const TAG_REDUCED_MOTION: u32 = 83u32
+priv const TAG_LOOK: u32 = 84u32
+priv const TAG_WINDOW_VISIBLE: u32 = 85u32
+priv const TAG_DECK_OPEN: u32 = 86u32
+priv const TAG_SETTINGS_OPEN: u32 = 87u32
+priv const TAG_ASKS_ALL: u32 = 88u32
+priv const TAG_HAS_ASK_READ: u32 = 89u32
+priv const TAG_ASK_READ_HOST: u32 = 90u32
+priv const TAG_ASK_READ_KIND: u32 = 91u32
+priv const TAG_ASK_READ_ID: u32 = 92u32
+priv const TAG_ASK_READ_LINE: u32 = 93u32
+priv const TAG_VIEWPORT_H: u32 = 94u32
+priv const TAG_APP_SIZE_W: u32 = 95u32
+priv const TAG_APP_SIZE_H: u32 = 96u32
+priv const TAG_UNINSTALLING: u32 = 97u32
+priv const TAG_HAS_UNINSTALLING_HOST: u32 = 98u32
+priv const TAG_UNINSTALLING_HOST: u32 = 99u32
+priv const TAG_OPEN_PREVIEWS: u32 = 100u32
+
+// Nested `OpenPreviewMeta` BUI1 tags (non-secret metadata only; proxy keys never cross handoff).
+priv const TAG_PREVIEW_ID: u32 = 1u32
+priv const TAG_PREVIEW_HOST: u32 = 2u32
+priv const TAG_PREVIEW_COMPUTER: u32 = 3u32
+priv const TAG_PREVIEW_HISTORY: u32 = 4u32
+
+// Morph snapshot BUI1 tags.
+priv const TAG_MORPH_COUNT: u32 = 1u32
+priv const TAG_MORPH_RECORDS: u32 = 2u32
+
+// Window identifier codes exchanged with `DetachedWinInfo.win_id`.
+priv const WIN_ID_MAIN: u32 = 1u32
+priv const WIN_ID_DECK: u32 = 2u32
+priv const WIN_ID_SETTINGS: u32 = 3u32
+
+/// Non-secret metadata for an open preview window preserved across hot reloads (proxy keys are never stored).
+@derive(Eq, Show)
+pub struct OpenPreviewMeta {
+    pub id: u64
+    pub host: u32
+    pub computer: u64
+    pub history: str
+}
+
+priv fn win_to_id(win: ravine.Win) -> u32 {
+    match win {
+        .Main => WIN_ID_MAIN
+        .Deck => WIN_ID_DECK
+        .Settings => WIN_ID_SETTINGS
+    }
+}
+
+priv fn id_to_win(id: u32) -> Option<ravine.Win> {
+    match id {
+        WIN_ID_MAIN => .Some(.Main)
+        WIN_ID_DECK => .Some(.Deck)
+        WIN_ID_SETTINGS => .Some(.Settings)
+        _ => .None
+    }
+}
+
+/// Lossless, non-trapping order-preserving bijection between `i64` and `u64`.
+priv fn encode_i64(v: i64) -> u64 {
+    if v >= 0i64 {
+        I64_SIGN_BIT + v.to_u64()
+    } else if v == std.i64.MIN {
+        0u64
+    } else {
+        I64_SIGN_BIT - (0i64 - v).to_u64()
+    }
+}
+
+priv fn decode_i64(u: u64) -> i64 {
+    if u >= I64_SIGN_BIT {
+        (u - I64_SIGN_BIT).to_i64()
+    } else if u == 0u64 {
+        std.i64.MIN
+    } else {
+        0i64 - (I64_SIGN_BIT - u).to_i64()
+    }
+}
+
+priv fn clamp_u32(v: u64) -> Option<u32> {
+    if v <= std.u32.MAX_U64 { .Some(v.to_u32()) } else { .None }
+}
+
+priv fn clamp_rows_top(v: u64) -> u64 {
+    std.num.min(v, MAX_ROWS_TOP)
+}
+
+priv fn clamp_nonneg_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v >= 0.0 { v } else { 0.0 }
+}
+
+priv fn clamp_pos_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { fallback }
+}
+
+priv fn clamp_filter_search(s: str) -> str {
+    if s.len() <= FILTER_SEARCH_MAX_BYTES { return s.clone() }
+    let at = ui.snap_utf8_cluster(s, 0, s.len(), FILTER_SEARCH_MAX_BYTES)
+    let cut = if at == 0 { s.floor_char_boundary(FILTER_SEARCH_MAX_BYTES) } else { at }
+    s[0..cut].clone()
+}
+
+priv fn breakpoint_of(width: f32) -> ravine.state.Breakpoint {
+    if width < ravine.theme.LAYOUT_EXTRA_NARROW_BREAKPOINT { .ExtraNarrow }
+    else if width < ravine.theme.LAYOUT_NARROW_BREAKPOINT { .Narrow }
+    else if width < ravine.theme.LAYOUT_NARROW_DOCK_BREAKPOINT { .Medium }
+    else { .Wide }
+}
+
+priv fn fresh_rows() -> [ravine.state.Rows; 4] {
+    [
+        ravine.state.Rows { inspector: false }
+        ravine.state.Rows { inspector: true }
+        ravine.state.Rows { inspector: true }
+        ravine.state.Rows { inspector: true }
+    ]
+}
+
+// Enum tag codecs
+
+priv fn lens_to_u64(lens: ravine.presenter.Lens) -> u64 {
+    match lens {
+        .Record => 0u64
+        .Diff => 1u64
+        .Network => 2u64
+        .Traffic => 3u64
+    }
+}
+
+priv fn u64_to_lens(code: u64) -> ravine.presenter.Lens {
+    match code {
+        1u64 => .Diff
+        2u64 => .Network
+        3u64 => .Traffic
+        _ => .Record
+    }
+}
+
+priv fn record_is_to_u64(shown: ravine.presenter.RecordIs) -> u64 {
+    match shown {
+        .All => 0u64
+        .Fact => 1u64
+        .Report => 2u64
+    }
+}
+
+priv fn u64_to_record_is(code: u64) -> ravine.presenter.RecordIs {
+    match code {
+        1u64 => .Fact
+        2u64 => .Report
+        _ => .All
+    }
+}
+
+priv fn look_to_u64(look: ravine.presenter.Look) -> u64 {
+    match look {
+        .System => 0u64
+        .Dark => 1u64
+        .Light => 2u64
+    }
+}
+
+priv fn u64_to_look(code: u64) -> ravine.presenter.Look {
+    match code {
+        1u64 => .Dark
+        2u64 => .Light
+        _ => .System
+    }
+}
+
+priv fn dock_form_to_pair(form: Option<ravine.state.DockForm>) -> (u64, u64) {
+    match form {
+        .None => (0u64, 0u64)
+        .Some(.AllowHost) => (1u64, 0u64)
+        .Some(.ForwardPort) => (2u64, 0u64)
+        .Some(.AttachSecret) => (3u64, 0u64)
+        .Some(.AddSecret) => (4u64, 0u64)
+        .Some(.GrantService) => (5u64, 0u64)
+        .Some(.ServiceRule { port }) => (6u64, port.to_u64())
+        .Some(.HostPreset) => (7u64, 0u64)
+        .Some(.AttachToComputer { secret }) => (8u64, secret)
+    }
+}
+
+priv fn pair_to_dock_form(kind: u64, arg: u64) -> Option<ravine.state.DockForm> {
+    match kind {
+        1u64 => .Some(.AllowHost)
+        2u64 => .Some(.ForwardPort)
+        3u64 => .Some(.AttachSecret)
+        4u64 => .Some(.AddSecret)
+        5u64 => .Some(.GrantService)
+        6u64 => if arg <= 65_535u64 { .Some(.ServiceRule { port: arg.to_u16() }) } else { .None }
+        7u64 => .Some(.HostPreset)
+        8u64 => .Some(.AttachToComputer { secret: arg })
+        _ => .None
+    }
+}
+
+/// Encodes `overlay`, explicitly omitting `QuitConfirm` so a quit prompt never survives reload.
+priv fn overlay_to_u64(overlay: Option<ravine.state.Overlay>) -> u64 {
+    match overlay {
+        .Some(.JumpTo) => 1u64
+        .Some(.Switcher) => 2u64
+        .Some(.NewComputer) => 3u64
+        .Some(.Servers) => 4u64
+        .Some(.Extensions) => 5u64
+        .Some(.Import) => 6u64
+        .Some(.QuitConfirm) | .None => 0u64
+    }
+}
+
+priv fn u64_to_overlay(code: u64) -> Option<ravine.state.Overlay> {
+    match code {
+        1u64 => .Some(.JumpTo)
+        2u64 => .Some(.Switcher)
+        3u64 => .Some(.NewComputer)
+        4u64 => .Some(.Servers)
+        5u64 => .Some(.Extensions)
+        6u64 => .Some(.Import)
+        _ => .None
+    }
+}
+
+// Typed `ui.handoff.Reader` helpers
+
+priv fn read_u64(r: ui.handoff.Reader, tag: u32, fallback: u64) -> u64 fails { ui.handoff.DecodeError } {
+    match r.get(tag, .U64(fallback))? {
+        .U64(v) => v
+        _ => fail ui.handoff.DecodeError.TypeMismatch
+    }
+}
+
+priv fn read_finite_f32(r: ui.handoff.Reader, tag: u32, fallback: f32) -> f32 fails { ui.handoff.DecodeError } {
+    let v = match r.get(tag, .F32(fallback))? {
+        .F32(v) => v
+        _ => fail ui.handoff.DecodeError.TypeMismatch
+    }
+    if !std.f32.is_finite(v) { fail ui.handoff.DecodeError.Length }
+    v
+}
+
+priv fn read_bool(r: ui.handoff.Reader, tag: u32, fallback: bool) -> bool fails { ui.handoff.DecodeError } {
+    match r.get(tag, .Bool(fallback))? {
+        .Bool(v) => v
+        _ => fail ui.handoff.DecodeError.TypeMismatch
+    }
+}
+
+priv fn read_text(r: ui.handoff.Reader, tag: u32, fallback: str) -> str fails { ui.handoff.DecodeError } {
+    match r.get(tag, .Text(fallback.clone()))? {
+        .Text(v) => v
+        _ => fail ui.handoff.DecodeError.TypeMismatch
+    }
+}
+
+priv fn read_bytes(r: ui.handoff.Reader, tag: u32) -> std.bytes.Bytes fails { ui.handoff.DecodeError } {
+    match r.get(tag, .Bytes(std.bytes.Bytes.new()))? {
+        .Bytes(v) => v
+        _ => fail ui.handoff.DecodeError.TypeMismatch
+    }
+}
+
+// Shared sub-writers / sub-readers for `Place`, `Span`, `Rows[4]`, `Dock` (used by both top-level state and `kept`)
+
+priv fn write_place(mut w: ui.handoff.Writer, place: ravine.state.Place) {
+    match place {
+        .Overview => {
+            let _ = w.put(TAG_PLACE_KIND, .U64(0u64))
+        }
+        .Workspace { host, computer } => {
+            let _ = w.put(TAG_PLACE_KIND, .U64(1u64))
+            let _ = w.put(TAG_PLACE_HOST, .U64(host.to_u64()))
+            let _ = w.put(TAG_PLACE_COMPUTER, .U64(computer))
+        }
+    }
+}
+
+priv fn read_place(r: ui.handoff.Reader) -> ravine.state.Place fails { ui.handoff.DecodeError } {
+    let kind = read_u64(r, TAG_PLACE_KIND, 0u64)?
+    if kind != 1u64 { return .Overview }
+    let host_raw = read_u64(r, TAG_PLACE_HOST, 0u64)?
+    let computer = read_u64(r, TAG_PLACE_COMPUTER, 0u64)?
+    match clamp_u32(host_raw) {
+        .Some(host) => .Workspace { host, computer }
+        .None => .Overview
+    }
+}
+
+priv fn write_span(mut w: ui.handoff.Writer, span: ravine.state.Span) {
+    match span {
+        .Live => {
+            let _ = w.put(TAG_SPAN_KIND, .U64(0u64))
+        }
+        .Receipt { from, to } => {
+            let _ = w.put(TAG_SPAN_KIND, .U64(1u64))
+            let _ = w.put(TAG_SPAN_FROM, .U64(from))
+            let _ = w.put(TAG_SPAN_TO, .U64(to))
+        }
+    }
+}
+
+priv fn read_span(r: ui.handoff.Reader) -> ravine.state.Span fails { ui.handoff.DecodeError } {
+    let kind = read_u64(r, TAG_SPAN_KIND, 0u64)?
+    if kind != 1u64 { return .Live }
+    let from = read_u64(r, TAG_SPAN_FROM, 0u64)?
+    let to = read_u64(r, TAG_SPAN_TO, 0u64)?
+    if to == 0u64 || from == to { .Live } else { .Receipt { from, to } }
+}
+
+priv fn write_rows(mut w: ui.handoff.Writer, rows: [ravine.state.Rows; 4]) {
+    for i in 0u64..4u64 {
+        let base = TAG_ROWS_BASE + i.to_u32() * TAG_ROWS_STRIDE
+        let row = rows[i]
+        let _ = w.put(base + 0u32, .U64(clamp_rows_top(row.top)))
+        let _ = w.put(base + 1u32, .F32(clamp_nonneg_f32(row.within)))
+        match row.selected {
+            .Some(sel) => {
+                let _ = w.put(base + 2u32, .Bool(true))
+                let _ = w.put(base + 3u32, .U64(sel.seq))
+                let _ = w.put(base + 4u32, .U64(sel.sub))
+            }
+            .None => {
+                let _ = w.put(base + 2u32, .Bool(false))
+            }
+        }
+        let _ = w.put(base + 5u32, .Bool(row.inspector))
+    }
+}
+
+priv fn read_rows(r: ui.handoff.Reader) -> [ravine.state.Rows; 4] fails { ui.handoff.DecodeError } {
+    let out = fresh_rows()
+    for i in 0u64..4u64 {
+        let base = TAG_ROWS_BASE + i.to_u32() * TAG_ROWS_STRIDE
+        let default_inspector = i != 0u64
+        let top = clamp_rows_top(read_u64(r, base + 0u32, 0u64)?)
+        let within = clamp_nonneg_f32(read_finite_f32(r, base + 1u32, 0.0)?)
+        let has_sel = read_bool(r, base + 2u32, false)?
+        let selected: Option<ravine.state.LineSelection> = if has_sel {
+            let seq = read_u64(r, base + 3u32, 0u64)?
+            let sub = read_u64(r, base + 4u32, 0u64)?
+            .Some(ravine.state.LineSelection.of(seq, sub))
+        } else {
+            .None
+        }
+        let inspector = read_bool(r, base + 5u32, default_inspector)?
+        out[i] = ravine.state.Rows { top, within, selected, inspector }
+    }
+    out
+}
+
+priv fn write_dock(mut w: ui.handoff.Writer, dock: Option<ravine.state.Dock>) {
+    match dock {
+        .None => {
+            let _ = w.put(TAG_DOCK_KIND, .U64(0u64))
+        }
+        .Some(.Boundary) => {
+            let _ = w.put(TAG_DOCK_KIND, .U64(1u64))
+        }
+        .Some(.Secrets { over_boundary }) => {
+            let _ = w.put(TAG_DOCK_KIND, .U64(2u64))
+            let _ = w.put(TAG_DOCK_OVER_BOUNDARY, .Bool(over_boundary))
+        }
+    }
+}
+
+priv fn read_dock(r: ui.handoff.Reader) -> Option<ravine.state.Dock> fails { ui.handoff.DecodeError } {
+    let kind = read_u64(r, TAG_DOCK_KIND, 0u64)?
+    match kind {
+        1u64 => .Some(.Boundary)
+        2u64 => .Some(.Secrets { over_boundary: read_bool(r, TAG_DOCK_OVER_BOUNDARY, false)? })
+        _ => .None
+    }
+}
+
+priv fn clone_kept(src: Map<ravine.state.Place, ravine.state.Kept>) -> Map<ravine.state.Place, ravine.state.Kept> {
+    let out: Map<ravine.state.Place, ravine.state.Kept> = Map.new()
+    for place in src.keys() {
+        if src.get_view(place) is .Some(entry) {
+            out.insert(place, ravine.state.Kept {
+                lens: entry.lens, span: entry.span, rows: entry.rows, dock: entry.dock
+            })
+        }
+    }
+    out
+}
+
+priv fn encode_kept(kept: Map<ravine.state.Place, ravine.state.Kept>) -> std.bytes.Bytes {
+    let keys = kept.keys()
+    let entries: Vec<std.bytes.Bytes> = []
+    for place in keys {
+        if entries.len() >= MAX_KEPT_ENTRIES { break }
+        if kept.get_view(place) is .Some(entry) {
+            let sub = ui.handoff.Writer.new(HANDOFF_SCHEMA_VER)
+            write_place(mut sub, place)
+            let _ = sub.put(TAG_LENS, .U64(lens_to_u64(entry.lens)))
+            write_span(mut sub, entry.span)
+            write_rows(mut sub, entry.rows)
+            write_dock(mut sub, entry.dock)
+            let finished = ui.handoff.Writer.finish(move sub)
+            entries.push(move finished.bytes)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(entries.len().to_u32())
+    for item in entries {
+        out.push_u32_le(item.len().to_u32())
+        out.push_bytes(item.view_of())
+    }
+    out
+}
+
+priv fn decode_kept(raw: [u8]) -> Map<ravine.state.Place, ravine.state.Kept> fails { ui.handoff.DecodeError } {
+    let out: Map<ravine.state.Place, ravine.state.Kept> = Map.new()
+    if raw.len() == 0u64 { return out }
+    if raw.len() < 4u64 { fail ui.handoff.DecodeError.Truncated }
+    let count = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    if count > MAX_KEPT_ENTRIES { fail ui.handoff.DecodeError.Length }
+    let at: u64 = 4u64
+    let idx: u64 = 0u64
+    while idx < count {
+        if raw.len() - at < 4u64 { fail ui.handoff.DecodeError.Truncated }
+        let len = std.bytes.load_u32_le(raw, at).to_u64()
+        at += 4u64
+        if raw.len() - at < len { fail ui.handoff.DecodeError.Truncated }
+        let sub_bytes = std.bytes.Bytes.with_capacity(len)
+        sub_bytes.push_bytes(raw[at..at + len])
+        at += len
+        let sub_reader = ui.handoff.Reader.open(ui.handoff.Buf { bytes: move sub_bytes }, HANDOFF_SCHEMA_VER, HANDOFF_SCHEMA_VER)?
+        let place = read_place(sub_reader)?
+        let lens = u64_to_lens(read_u64(sub_reader, TAG_LENS, 0u64)?)
+        let span = read_span(sub_reader)?
+        let rows = read_rows(sub_reader)?
+        let dock = read_dock(sub_reader)?
+        out.insert(place, ravine.state.Kept { lens, span, rows, dock })
+        idx += 1u64
+    }
+    if at != raw.len() { fail ui.handoff.DecodeError.Length }
+    out
+}
+
+/// Encodes non-secret `OpenPreviewMeta` records into a bounded, `BUI1`-framed blob.
+pub fn encode_open_previews(previews: [OpenPreviewMeta]) -> std.bytes.Bytes {
+    let entries: Vec<std.bytes.Bytes> = []
+    for item in previews {
+        if entries.len() >= MAX_OPEN_PREVIEWS { break }
+        if item.id == 0u64 || item.history.len() > MAX_PREVIEW_HISTORY_BYTES { continue }
+        let sub = ui.handoff.Writer.new(HANDOFF_SCHEMA_VER)
+        let _ = sub.put(TAG_PREVIEW_ID, .U64(item.id))
+        let _ = sub.put(TAG_PREVIEW_HOST, .U64(item.host.to_u64()))
+        let _ = sub.put(TAG_PREVIEW_COMPUTER, .U64(item.computer))
+        let _ = sub.put(TAG_PREVIEW_HISTORY, .Text(item.history.clone()))
+        let finished = ui.handoff.Writer.finish(move sub)
+        entries.push(move finished.bytes)
+    }
+    if entries.is_empty() { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(entries.len().to_u32())
+    for item in entries {
+        out.push_u32_le(item.len().to_u32())
+        out.push_bytes(item.view_of())
+    }
+    out
+}
+
+/// Decodes a bounded, `BUI1`-framed `OpenPreviewMeta` blob. Rejects malformed/oversized input.
+pub fn decode_open_previews(raw: [u8]) -> Vec<OpenPreviewMeta> fails { ui.handoff.DecodeError } {
+    let out: Vec<OpenPreviewMeta> = []
+    if raw.len() == 0u64 { return out }
+    if raw.len() < 4u64 { fail ui.handoff.DecodeError.Truncated }
+    let count = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    if count > MAX_OPEN_PREVIEWS { fail ui.handoff.DecodeError.Length }
+    let at: u64 = 4u64
+    let idx: u64 = 0u64
+    while idx < count {
+        if raw.len() - at < 4u64 { fail ui.handoff.DecodeError.Truncated }
+        let len = std.bytes.load_u32_le(raw, at).to_u64()
+        at += 4u64
+        if raw.len() - at < len { fail ui.handoff.DecodeError.Truncated }
+        let sub_bytes = std.bytes.Bytes.with_capacity(len)
+        sub_bytes.push_bytes(raw[at..at + len])
+        at += len
+        let sub_reader = ui.handoff.Reader.open(ui.handoff.Buf { bytes: move sub_bytes }, HANDOFF_SCHEMA_VER, HANDOFF_SCHEMA_VER)?
+        let id = read_u64(sub_reader, TAG_PREVIEW_ID, 0u64)?
+        let host_raw = read_u64(sub_reader, TAG_PREVIEW_HOST, 0u64)?
+        let computer = read_u64(sub_reader, TAG_PREVIEW_COMPUTER, 0u64)?
+        let history = read_text(sub_reader, TAG_PREVIEW_HISTORY, "")?
+        if history.len() > MAX_PREVIEW_HISTORY_BYTES { fail ui.handoff.DecodeError.Length }
+        let .Some(host) = clamp_u32(host_raw) else { fail ui.handoff.DecodeError.Length }
+        if id != 0u64 {
+            out.push(OpenPreviewMeta { id, host, computer, history })
+        }
+        idx += 1u64
+    }
+    if at != raw.len() { fail ui.handoff.DecodeError.Length }
+    out
+}
+
+/// Decoded snapshot staged prior to atomic application onto `ravine.app.App`.
+priv struct DecodedState {
+    place: ravine.state.Place
+    lens: ravine.presenter.Lens
+    span: ravine.state.Span
+    rows: [ravine.state.Rows; 4]
+    filter: ravine.presenter.Filter
+    dock: Option<ravine.state.Dock>
+    dock_form: Option<ravine.state.DockForm>
+    overlay: Option<ravine.state.Overlay>
+    selected_extension: Option<str>
+    extension_computer: Option<(u32, u64)>
+    popover: Option<ravine.state.Popover>
+    kept: Map<ravine.state.Place, ravine.state.Kept>
+    search: str
+    dark: bool
+    more_contrast: bool
+    reduced_motion: bool
+    look: ravine.presenter.Look
+    window_visible: bool
+    deck_open: bool
+    settings_open: bool
+    asks_all: bool
+    ask_read: Option<ravine.state.AskKey>
+    viewport_h: f32
+    size: ui.Size
+    uninstalling: bool
+    uninstalling_host: Option<u32>
+    open_previews: Vec<OpenPreviewMeta>
+}
+
+/// Deferred cold-start workspace restore held until its target host delivers its first live history.
+priv struct PendingRestore {
+    target_host: u32
+    place: ravine.state.Place
+    lens: ravine.presenter.Lens
+    span: ravine.state.Span
+    rows: [ravine.state.Rows; 4]
+    filter: ravine.presenter.Filter
+    dock: Option<ravine.state.Dock>
+    dock_form: Option<ravine.state.DockForm>
+    overlay: Option<ravine.state.Overlay>
+    selected_extension: Option<str>
+    extension_computer: Option<(u32, u64)>
+    kept: Map<ravine.state.Place, ravine.state.Kept>
+}
+
+/// Serializes all non-secret UI state from `app` into a versioned `BUI1` handoff buffer.
+/// Sensitive field values live solely in the adopted macOS window and never enter this buffer.
+pub fn encode_handoff(app: ravine.app.App) -> ui.handoff.Buf {
+    let s = app.s
+    let w = ui.handoff.Writer.new(HANDOFF_SCHEMA_VER)
+
+    write_place(mut w, s.place)
+    let _ = w.put(TAG_LENS, .U64(lens_to_u64(s.lens)))
+    write_span(mut w, s.span)
+    write_rows(mut w, s.rows)
+
+    match s.filter.kinds {
+        .Some(kinds) => {
+            let _ = w.put(TAG_FILTER_HAS_KINDS, .Bool(true))
+            let _ = w.put(TAG_FILTER_KINDS, .U64(kinds))
+        }
+        .None => {
+            let _ = w.put(TAG_FILTER_HAS_KINDS, .Bool(false))
+        }
+    }
+    let _ = w.put(TAG_FILTER_SHOWN, .U64(record_is_to_u64(s.filter.shown)))
+    let _ = w.put(TAG_FILTER_SEARCH, .Text(s.filter.search.clone()))
+    match s.filter.since_ns {
+        .Some(since) => {
+            let _ = w.put(TAG_FILTER_HAS_SINCE, .Bool(true))
+            let _ = w.put(TAG_FILTER_SINCE_NS, .U64(encode_i64(since)))
+        }
+        .None => {
+            let _ = w.put(TAG_FILTER_HAS_SINCE, .Bool(false))
+        }
+    }
+    match s.filter.until_ns {
+        .Some(until) => {
+            let _ = w.put(TAG_FILTER_HAS_UNTIL, .Bool(true))
+            let _ = w.put(TAG_FILTER_UNTIL_NS, .U64(encode_i64(until)))
+        }
+        .None => {
+            let _ = w.put(TAG_FILTER_HAS_UNTIL, .Bool(false))
+        }
+    }
+
+    write_dock(mut w, s.dock)
+    let (form_kind, form_arg) = dock_form_to_pair(s.dock_form)
+    let _ = w.put(TAG_DOCK_FORM_KIND, .U64(form_kind))
+    if form_kind != 0u64 {
+        let _ = w.put(TAG_DOCK_FORM_ARG, .U64(form_arg))
+    }
+
+    let _ = w.put(TAG_OVERLAY, .U64(overlay_to_u64(s.overlay)))
+    match s.selected_extension {
+        .Some(ext) => {
+            let _ = w.put(TAG_HAS_SELECTED_EXT, .Bool(true))
+            let _ = w.put(TAG_SELECTED_EXT, .Text(ext.clone()))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_SELECTED_EXT, .Bool(false))
+        }
+    }
+    match s.extension_computer {
+        .Some((host, computer)) => {
+            let _ = w.put(TAG_HAS_EXT_COMPUTER, .Bool(true))
+            let _ = w.put(TAG_EXT_COMPUTER_HOST, .U64(host.to_u64()))
+            let _ = w.put(TAG_EXT_COMPUTER_ID, .U64(computer))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_EXT_COMPUTER, .Bool(false))
+        }
+    }
+
+    match s.popover {
+        .None => {
+            let _ = w.put(TAG_POPOVER_KIND, .U64(0u64))
+        }
+        .Some(.Aperture { host, computer }) => {
+            let _ = w.put(TAG_POPOVER_KIND, .U64(1u64))
+            let _ = w.put(TAG_POPOVER_A, .U64(host.to_u64()))
+            let _ = w.put(TAG_POPOVER_B, .U64(computer))
+        }
+        .Some(.Menu(id)) => {
+            let _ = w.put(TAG_POPOVER_KIND, .U64(2u64))
+            let _ = w.put(TAG_POPOVER_A, .U64(id))
+        }
+    }
+
+    let kept_bytes = encode_kept(s.kept)
+    let _ = w.put(TAG_KEPT, .Bytes(move kept_bytes))
+
+    let _ = w.put(TAG_SEARCH, .Text(s.search.clone()))
+    let _ = w.put(TAG_DARK, .Bool(s.dark))
+    let _ = w.put(TAG_MORE_CONTRAST, .Bool(s.more_contrast))
+    let _ = w.put(TAG_REDUCED_MOTION, .Bool(s.reduced_motion))
+    let _ = w.put(TAG_LOOK, .U64(look_to_u64(s.look)))
+    let _ = w.put(TAG_WINDOW_VISIBLE, .Bool(s.window_visible))
+    let _ = w.put(TAG_DECK_OPEN, .Bool(s.deck_open))
+    let _ = w.put(TAG_SETTINGS_OPEN, .Bool(s.settings_open))
+    let _ = w.put(TAG_ASKS_ALL, .Bool(s.asks_all))
+    match s.ask_read {
+        .Some(ask) => {
+            let _ = w.put(TAG_HAS_ASK_READ, .Bool(true))
+            let _ = w.put(TAG_ASK_READ_HOST, .U64(ask.host.to_u64()))
+            let _ = w.put(TAG_ASK_READ_KIND, .U64(match ask.kind { .Line => 0u64, .Link => 1u64 }))
+            let _ = w.put(TAG_ASK_READ_ID, .U64(ask.id))
+            let _ = w.put(TAG_ASK_READ_LINE, .U64(ask.line.to_u64()))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_ASK_READ, .Bool(false))
+        }
+    }
+    let _ = w.put(TAG_VIEWPORT_H, .F32(clamp_nonneg_f32(s.viewport_h)))
+    let _ = w.put(TAG_APP_SIZE_W, .F32(clamp_pos_f32(app.size.w, ravine.app.MAIN_SIZE.w)))
+    let _ = w.put(TAG_APP_SIZE_H, .F32(clamp_pos_f32(app.size.h, ravine.app.MAIN_SIZE.h)))
+    let _ = w.put(TAG_UNINSTALLING, .Bool(s.uninstalling))
+    match app.links.uninstalling {
+        .Some(host) => {
+            let _ = w.put(TAG_HAS_UNINSTALLING_HOST, .Bool(true))
+            let _ = w.put(TAG_UNINSTALLING_HOST, .U64(host.to_u64()))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_UNINSTALLING_HOST, .Bool(false))
+        }
+    }
+    let preview_bytes = encode_open_previews([])
+    let _ = w.put(TAG_OPEN_PREVIEWS, .Bytes(move preview_bytes))
+
+    ui.handoff.Writer.finish(move w)
+}
+
+priv fn decode_state(r: ui.handoff.Reader) -> DecodedState fails { ui.handoff.DecodeError } {
+    let place = read_place(r)?
+    let lens = u64_to_lens(read_u64(r, TAG_LENS, 0u64)?)
+    let span = read_span(r)?
+    let rows = read_rows(r)?
+
+    let has_kinds = read_bool(r, TAG_FILTER_HAS_KINDS, false)?
+    let kinds: Option<u64> = if has_kinds { .Some(read_u64(r, TAG_FILTER_KINDS, 0u64)?) } else { .None }
+    let shown = u64_to_record_is(read_u64(r, TAG_FILTER_SHOWN, 0u64)?)
+    let filter_search = clamp_filter_search(read_text(r, TAG_FILTER_SEARCH, "")?)
+    let has_since = read_bool(r, TAG_FILTER_HAS_SINCE, false)?
+    let since_ns: Option<i64> = if has_since { .Some(decode_i64(read_u64(r, TAG_FILTER_SINCE_NS, I64_SIGN_BIT)?)) } else { .None }
+    let has_until = read_bool(r, TAG_FILTER_HAS_UNTIL, false)?
+    let until_ns: Option<i64> = if has_until { .Some(decode_i64(read_u64(r, TAG_FILTER_UNTIL_NS, I64_SIGN_BIT)?)) } else { .None }
+    let filter = ravine.presenter.Filter { kinds, shown, search: filter_search, since_ns, until_ns }
+
+    let dock = read_dock(r)?
+    let form_kind = read_u64(r, TAG_DOCK_FORM_KIND, 0u64)?
+    let form_arg = read_u64(r, TAG_DOCK_FORM_ARG, 0u64)?
+    let dock_form: Option<ravine.state.DockForm> = if dock is .Some(_) { pair_to_dock_form(form_kind, form_arg) } else { .None }
+
+    let overlay = u64_to_overlay(read_u64(r, TAG_OVERLAY, 0u64)?)
+    let has_selected_ext = read_bool(r, TAG_HAS_SELECTED_EXT, false)?
+    let selected_extension: Option<str> = if has_selected_ext { .Some(read_text(r, TAG_SELECTED_EXT, "")?) } else { .None }
+    let has_ext_comp = read_bool(r, TAG_HAS_EXT_COMPUTER, false)?
+    let extension_computer: Option<(u32, u64)> = if has_ext_comp {
+        let host_raw = read_u64(r, TAG_EXT_COMPUTER_HOST, 0u64)?
+        let comp = read_u64(r, TAG_EXT_COMPUTER_ID, 0u64)?
+        match clamp_u32(host_raw) {
+            .Some(host) => .Some((host, comp))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let popover_kind = read_u64(r, TAG_POPOVER_KIND, 0u64)?
+    let popover: Option<ravine.state.Popover> = match popover_kind {
+        1u64 => {
+            let host_raw = read_u64(r, TAG_POPOVER_A, 0u64)?
+            let comp = read_u64(r, TAG_POPOVER_B, 0u64)?
+            match clamp_u32(host_raw) {
+                .Some(host) => .Some(.Aperture { host, computer: comp })
+                .None => .None
+            }
+        }
+        2u64 => .Some(.Menu(read_u64(r, TAG_POPOVER_A, 0u64)?))
+        _ => .None
+    }
+
+    let kept_bytes = read_bytes(r, TAG_KEPT)?
+    let kept = decode_kept(kept_bytes.view_of())?
+
+    let search = read_text(r, TAG_SEARCH, "")?
+    let dark = read_bool(r, TAG_DARK, true)?
+    let more_contrast = read_bool(r, TAG_MORE_CONTRAST, false)?
+    let reduced_motion = read_bool(r, TAG_REDUCED_MOTION, false)?
+    let look = u64_to_look(read_u64(r, TAG_LOOK, 0u64)?)
+    let window_visible = read_bool(r, TAG_WINDOW_VISIBLE, true)?
+    let deck_open = read_bool(r, TAG_DECK_OPEN, false)?
+    let settings_open = read_bool(r, TAG_SETTINGS_OPEN, false)?
+    let asks_all = read_bool(r, TAG_ASKS_ALL, false)?
+    let has_ask_read = read_bool(r, TAG_HAS_ASK_READ, false)?
+    let ask_read: Option<ravine.state.AskKey> = if has_ask_read {
+        let host_raw = read_u64(r, TAG_ASK_READ_HOST, 0u64)?
+        let kind_raw = read_u64(r, TAG_ASK_READ_KIND, 0u64)?
+        let id = read_u64(r, TAG_ASK_READ_ID, 0u64)?
+        let line_raw = read_u64(r, TAG_ASK_READ_LINE, 0u64)?
+        match (clamp_u32(host_raw), clamp_u32(line_raw)) {
+            (.Some(host), .Some(line)) => .Some(ravine.state.AskKey {
+                host, kind: if kind_raw == 1u64 { .Link } else { .Line }, id, line
+            })
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let viewport_h = clamp_nonneg_f32(read_finite_f32(r, TAG_VIEWPORT_H, 0.0)?)
+    let size_w = clamp_pos_f32(read_finite_f32(r, TAG_APP_SIZE_W, ravine.app.MAIN_SIZE.w)?, ravine.app.MAIN_SIZE.w)
+    let size_h = clamp_pos_f32(read_finite_f32(r, TAG_APP_SIZE_H, ravine.app.MAIN_SIZE.h)?, ravine.app.MAIN_SIZE.h)
+    let uninstalling = read_bool(r, TAG_UNINSTALLING, false)?
+    let has_uninstalling_host = read_bool(r, TAG_HAS_UNINSTALLING_HOST, false)?
+    let uninstalling_host: Option<u32> = if has_uninstalling_host {
+        clamp_u32(read_u64(r, TAG_UNINSTALLING_HOST, 0u64)?)
+    } else {
+        .None
+    }
+    let preview_bytes = read_bytes(r, TAG_OPEN_PREVIEWS)?
+    let open_previews = decode_open_previews(preview_bytes.view_of())?
+
+    DecodedState {
+        place, lens, span, rows, filter, dock, dock_form, overlay, selected_extension, extension_computer
+        popover, kept, search, dark, more_contrast, reduced_motion, look, window_visible, deck_open
+        settings_open, asks_all, ask_read, viewport_h, size: ui.Size { w: size_w, h: size_h }
+        uninstalling, uninstalling_host, open_previews
+    }
+}
+
+priv fn apply_decoded_state(move decoded: DecodedState, mut app: ravine.app.App) {
+    let _ = decoded.open_previews.len()
+    app.s.place = decoded.place
+    app.s.lens = decoded.lens
+    app.s.span = decoded.span
+    app.s.rows = decoded.rows
+    app.s.filter = move decoded.filter
+    app.s.dock = decoded.dock
+    app.s.dock_form = decoded.dock_form
+    app.s.overlay = decoded.overlay
+    app.s.selected_extension = move decoded.selected_extension
+    app.s.extension_computer = decoded.extension_computer
+    app.s.popover = decoded.popover
+    app.s.kept = move decoded.kept
+    app.s.search = move decoded.search
+    app.s.dark = decoded.dark
+    app.s.more_contrast = decoded.more_contrast
+    app.s.reduced_motion = decoded.reduced_motion
+    app.s.look = decoded.look
+    app.s.window_visible = decoded.window_visible
+    app.s.deck_open = decoded.deck_open
+    app.s.settings_open = decoded.settings_open
+    app.s.asks_all = decoded.asks_all
+    app.s.ask_read = decoded.ask_read
+    app.s.viewport_h = decoded.viewport_h
+    app.size = decoded.size
+    app.s.breakpoint = breakpoint_of(decoded.size.w)
+    app.s.uninstalling = decoded.uninstalling
+    app.links.uninstalling = if decoded.uninstalling { decoded.uninstalling_host } else { .None }
+    let faces = (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face)
+    app.look = ravine.parts.Look {
+        materials: app.look.materials, reduce_motion: app.s.reduced_motion
+        text_face: faces.0, label_face: faces.1, mono_face: faces.2, italic_face: faces.3
+        ..ravine.parts.Look.of(app.s.appearance())
+    }
+}
+
+/// Atomically decodes a `BUI1` handoff buffer into `app`. Returns `false` and leaves `app` untouched
+/// when the buffer is malformed, truncated, incompatible, non-finite, or has type mismatches.
+pub fn decode_handoff(move buf: ui.handoff.Buf, mut app: ravine.app.App) -> bool {
+    let .Ok(reader) = try ui.handoff.Reader.open(move buf, HANDOFF_SCHEMA_VER, HANDOFF_SCHEMA_VER) else { return false }
+    let .Ok(decoded) = try decode_state(reader) else { return false }
+    apply_decoded_state(move decoded, mut app)
+    true
+}
+
+// Fleet-reconciliation helpers for cold-start checkpoint recovery
+
+priv fn host_has_live_history(app: ravine.app.App, host: u32) -> bool {
+    app.s.histories.get_view(host) is .Some(_)
+}
+
+priv fn has_computer(app: ravine.app.App, host: u32, computer: u64) -> bool {
+    app.s.computers.any { seen => seen.host == host && seen.id == computer }
+}
+
+priv fn is_local_host(app: ravine.app.App, host: u32) -> bool {
+    app.fleet.hosts.any { h => h.index == host && h.name is .None }
+}
+
+priv fn reset_to_overview(mut app: ravine.app.App) {
+    app.s.place = .Overview
+    app.s.lens = .Record
+    app.s.span = .Live
+    app.s.rows = fresh_rows()
+    app.s.dock = .None
+    app.s.dock_form = .None
+    app.s.popover = .None
+    app.s.selected_extension = .None
+    app.s.extension_computer = .None
+    if app.s.overlay == .Some(.Import) { app.s.overlay = .None }
+}
+
+/// Reconciles restored cold-start state against any hosts whose live history is already known,
+/// ensuring deleted computers never leave a blank workspace stage or stale `.Import` overlay.
+priv fn reconcile_restored_against_fleet(mut app: ravine.app.App) {
+    for place in app.s.kept.keys() {
+        if place is .Workspace { host, computer } && host_has_live_history(app, host) && !has_computer(app, host, computer) {
+            let _ = app.s.kept.remove(place)
+        }
+    }
+    if app.s.extension_computer is .Some((h, c)) && host_has_live_history(app, h) && !has_computer(app, h, c) {
+        app.s.extension_computer = .None
+    }
+    if app.s.place is .Workspace { host, computer } && host_has_live_history(app, host) && !has_computer(app, host, computer) {
+        reset_to_overview(mut app)
+    }
+    if app.s.overlay == .Some(.Import) {
+        let ok_local = match app.s.place {
+            .Workspace { host, .. } => is_local_host(app, host)
+            .Overview => false
+        }
+        if !ok_local { app.s.overlay = .None }
+    }
+}
+
+// MorphSnapshot codec (wrapped in `BUI1` v1 for magic/version/length validation)
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+priv fn load_f32_le(raw: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(raw, at))
+}
+
+priv fn push_style_target(mut out: std.bytes.Bytes, t: ui.handoff.StyleTarget) {
+    push_f32_le(mut out, t.radius)
+    push_f32_le(mut out, t.border_w)
+    for i in 0u64..4u64 { push_f32_le(mut out, t.fill_rgba[i]) }
+    push_f32_le(mut out, t.alpha)
+}
+
+priv fn load_style_target(raw: [u8], at: u64) -> ui.handoff.StyleTarget {
+    ui.handoff.StyleTarget {
+        radius: load_f32_le(raw, at)
+        border_w: load_f32_le(raw, at + 4u64)
+        fill_rgba: [
+            load_f32_le(raw, at + 8u64)
+            load_f32_le(raw, at + 12u64)
+            load_f32_le(raw, at + 16u64)
+            load_f32_le(raw, at + 20u64)
+        ]
+        alpha: load_f32_le(raw, at + 24u64)
+    }
+}
+
+priv fn style_target_finite(t: ui.handoff.StyleTarget) -> bool {
+    std.f32.is_finite(t.radius)
+        && std.f32.is_finite(t.border_w)
+        && std.f32.is_finite(t.alpha)
+        && std.f32.is_finite(t.fill_rgba[0])
+        && std.f32.is_finite(t.fill_rgba[1])
+        && std.f32.is_finite(t.fill_rgba[2])
+        && std.f32.is_finite(t.fill_rgba[3])
+}
+
+priv fn morph_snapshot_finite(s: ui.handoff.MorphSnapshot) -> bool {
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(s.bounds[i]) || !std.f32.is_finite(s.bounds_velocity[i]) { return false }
+    }
+    style_target_finite(s.style) && style_target_finite(s.style_velocity)
+}
+
+/// Encodes `samples` into a `BUI1`-framed byte buffer for `DetachedWinInfo.morph`.
+pub fn encode_morphs(samples: [ui.handoff.MorphSnapshot]) -> std.bytes.Bytes {
+    let count = std.num.min(samples.len(), MAX_MORPH_SNAPSHOTS)
+    if count == 0u64 { return std.bytes.Bytes.new() }
+    let packed = std.bytes.Bytes.with_capacity(count * MORPH_RECORD_BYTES)
+    for i in 0u64..count {
+        let s = samples[i]
+        packed.push_u64_le(s.key.window)
+        packed.push_u64_le(s.key.id)
+        packed.push_u64_le(s.key.owner_gen)
+        packed.push_u64_le(s.sampled_ns)
+        for j in 0u64..4u64 { push_f32_le(mut packed, s.bounds[j]) }
+        for j in 0u64..4u64 { push_f32_le(mut packed, s.bounds_velocity[j]) }
+        push_style_target(mut packed, s.style)
+        push_style_target(mut packed, s.style_velocity)
+    }
+    let w = ui.handoff.Writer.new(MORPH_SCHEMA_VER)
+    let _ = w.put(TAG_MORPH_COUNT, .U64(count))
+    let _ = w.put(TAG_MORPH_RECORDS, .Bytes(move packed))
+    let finished = ui.handoff.Writer.finish(move w)
+    finished.bytes
+}
+
+/// Decodes a `BUI1`-framed morph buffer back into `Vec<ui.handoff.MorphSnapshot>`.
+/// Corrupt, truncated, non-finite, or incompatible inputs return an empty vector without trapping.
+pub fn decode_morphs(raw: [u8]) -> Vec<ui.handoff.MorphSnapshot> {
+    if raw.len() == 0u64 { return [] }
+    let copy = std.bytes.Bytes.with_capacity(raw.len())
+    copy.push_bytes(raw)
+    let .Ok(reader) = try ui.handoff.Reader.open(ui.handoff.Buf { bytes: move copy }, MORPH_SCHEMA_VER, MORPH_SCHEMA_VER) else {
+        return []
+    }
+    let .Ok(count) = try read_u64(reader, TAG_MORPH_COUNT, 0u64) else { return [] }
+    if count == 0u64 || count > MAX_MORPH_SNAPSHOTS { return [] }
+    let .Ok(records) = try read_bytes(reader, TAG_MORPH_RECORDS) else { return [] }
+    let bytes = records.view_of()
+    if bytes.len() != count * MORPH_RECORD_BYTES { return [] }
+
+    let out = Vec.with_capacity<ui.handoff.MorphSnapshot>(count)
+    for i in 0u64..count {
+        let base = i * MORPH_RECORD_BYTES
+        let key = ui.handoff.StyleKey {
+            window: std.bytes.load_u64_le(bytes, base)
+            id: std.bytes.load_u64_le(bytes, base + 8u64)
+            owner_gen: std.bytes.load_u64_le(bytes, base + 16u64)
+        }
+        let sampled_ns = std.bytes.load_u64_le(bytes, base + 24u64)
+        let bounds: [f32; 4] = [
+            load_f32_le(bytes, base + 32u64)
+            load_f32_le(bytes, base + 36u64)
+            load_f32_le(bytes, base + 40u64)
+            load_f32_le(bytes, base + 44u64)
+        ]
+        let bounds_velocity: [f32; 4] = [
+            load_f32_le(bytes, base + 48u64)
+            load_f32_le(bytes, base + 52u64)
+            load_f32_le(bytes, base + 56u64)
+            load_f32_le(bytes, base + 60u64)
+        ]
+        let style = load_style_target(bytes, base + 64u64)
+        let style_velocity = load_style_target(bytes, base + 92u64)
+        let snap = ui.handoff.MorphSnapshot {
+            key, sampled_ns, bounds, bounds_velocity, style, style_velocity
+        }
+        if !morph_snapshot_finite(snap) { return [] }
+        out.push(snap)
+    }
+    out
+}
+
+// Live hot-reload session state machine
+
+/// Active dev hot-reload generation state.
+pub struct Session {
+    pub w: ravine.Windows
+    pub is_reload: bool = false
+    priv pending_materials: bool = false
+    priv synced_materials: bool = false
+    priv deferred_cmd: Option<i32> = .None
+    priv pending_restore: Option<PendingRestore> = .None
+    priv active_notices: Vec<str> = []
+}
+
+priv fn show_notice(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+    text: str,
+) needs { ui.WindowHost, ravine.presenter.MacShellApi } {
+    if text.is_empty() { return }
+    if sess.w.app.toasts.len() >= HOT_TOASTS_MOST { sess.w.app.toasts.drop_front(1) }
+    sess.w.app.toasts.push(text.clone())
+    sess.active_notices.push(text.clone())
+    sess.w.hot_notice_until_ns = ui.WindowHost.now_ns().saturating_add(HOT_NOTICE_NS)
+    sess.w.app.has_moved = true
+    if sess.w.app.window != 0u64 {
+        ravine.presenter.MacShellApi.a11y_announce(sess.w.app.window, text, true)
+    }
+    r.invalidate_all()
+}
+
+priv fn apply_materials_reload(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+    main_handle: u64,
+) needs { ui.WindowHost, ravine.presenter.MacShellApi, ravine.presenter.HotHostApi } {
+    let ok = ravine.presenter.HotHostApi.reload_materials(main_handle)
+    if ok {
+        sess.w.asked_materials = true
+        sess.synced_materials = true
+        sess.w.app.look.materials = true
+        show_notice(mut r, mut sess, "Materials shader reloaded")
+    } else {
+        show_notice(mut r, mut sess, "Materials shader reload failed")
+    }
+    r.invalidate_all()
+}
+
+/// Saves `BUI1` state and detaches live windows without closing the resident presenter.
+/// Returns `false` (leaving the current generation running undisturbed) if `put_handoff` fails.
+priv fn handoff_and_detach(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+) -> bool needs { ui.WindowHost, ravine.presenter.MacShellApi, ravine.presenter.HotHostApi } {
+    let buf = encode_handoff(sess.w.app)
+    if !ravine.presenter.HotHostApi.put_handoff(buf.bytes.view_of()) {
+        show_notice(mut r, mut sess, "Hot reload aborted: failed to save session state")
+        return false
+    }
+    if sess.w.asked_materials {
+        ravine.presenter.HotHostApi.set_materials_ready(sess.w.app.look.materials)
+        sess.synced_materials = true
+    }
+    // Defense-in-depth: never detach while AppKit waits on an unanswered quit confirmation.
+    if sess.w.app.s.mac_quit_pending {
+        let _ = ravine.presenter.MacShellApi.answer_quit(false)
+        sess.w.app.s.mac_quit_pending = false
+    }
+    ravine.presenter.HotHostApi.clear_detached()
+    let detached = r.detach_all()
+    for dw in move detached {
+        if dw.handle == 0u64 { continue }
+        let morph = encode_morphs(dw.morph.view_of())
+        let had_morph = !morph.is_empty()
+        let stored = ravine.presenter.HotHostApi.put_detached(ravine.presenter.DetachedWinInfo {
+            win_id: win_to_id(dw.id)
+            handle: dw.handle
+            visible: dw.visible
+            width: dw.width
+            height: dw.height
+            focused: dw.focused
+            morph
+        })
+        if !stored && had_morph {
+            stored = ravine.presenter.HotHostApi.put_detached(ravine.presenter.DetachedWinInfo {
+                win_id: win_to_id(dw.id)
+                handle: dw.handle
+                visible: dw.visible
+                width: dw.width
+                height: dw.height
+                focused: dw.focused
+                morph: std.bytes.Bytes.new()
+            })
+        }
+        if !stored {
+            // Host could not retain this detached window; close it so no native OS window leaks.
+            let _ = ui.WindowHost.close(dw.handle)
+        }
+    }
+    true
+}
+
+priv fn cleanup_orphaned_native_views(app: ravine.app.App, main_handle: u64) needs { ravine.presenter.MacShellApi } {
+    if main_handle == 0u64 { return }
+    // Keep an active, visible `AddSecret` native field resident so typed secret bytes survive reload.
+    if !app.s.window_visible || ravine.dock.secret_slot(app.s) is .None {
+        ravine.presenter.MacShellApi.secret_hide(main_handle)
+    }
+    let keeps_pane = if app.workspace_data() is .Some(data) {
+        ravine.workspace.raw_pane(app.s, data) is .Some(_)
+    } else {
+        false
+    }
+    if !app.s.window_visible || !keeps_pane {
+        ravine.presenter.MacShellApi.text_pane_hide(main_handle)
+    }
+}
+
+/// Initializes a cold-start or hot-reloaded generation on `r`.
+/// On reload, decodes `BUI1` state, stages detached live handles + morphs, adopts the resident
+/// presenter via `ravine.open`, restores window/material/recipe readiness, and hides any orphaned
+/// native subviews that the restored screen no longer owns.
+pub fn start_session(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+) -> Session needs { ravine.Outside, ravine.presenter.HotHostApi } fails { ravine.presenter.Error } {
+    let handoff = ravine.presenter.HotHostApi.take_handoff()
+    let detached = ravine.presenter.HotHostApi.take_detached()
+    let w = ravine.Windows.new()
+
+    let has_detached = false
+    let has_detached_main = false
+    let has_detached_deck = false
+    let main_handle: u64 = 0u64
+    for info in move detached {
+        if info.handle == 0u64 { continue }
+        let .Some(win) = id_to_win(info.win_id) else { continue }
+        let morph = decode_morphs(info.morph.view_of())
+        if win == .Main {
+            has_detached_main = true
+            main_handle = info.handle
+        }
+        if win == .Deck && info.visible { has_detached_deck = true }
+        r.stage_adopt(ui.app.DetachedWindow<ravine.Win> {
+            id: win
+            handle: info.handle
+            visible: info.visible
+            width: info.width
+            height: info.height
+            focused: info.focused
+            dismissed: false
+            morph
+        })
+        has_detached = true
+    }
+
+    let handoff_corrupt = false
+    let pending_restore: Option<PendingRestore> = .None
+
+    if has_detached {
+        if move handoff is .Some(bytes) {
+            if !decode_handoff(ui.handoff.Buf { bytes }, mut w.app) {
+                handoff_corrupt = true
+            }
+        }
+        ravine.open(mut r, mut w)?
+        if ravine.presenter.MacShellApi.recipe_is_running() {
+            w.app.s.active_recipe = true
+            w.app.recipe_busy = true
+        }
+        if has_detached_main {
+            w.is_ready = true
+            w.mac_fd = ravine.presenter.MacShellApi.open_events()
+            w.asked_materials = ravine.presenter.HotHostApi.materials_ready()
+            w.app.look.materials = w.asked_materials
+            cleanup_orphaned_native_views(w.app, main_handle)
+        }
+        w.is_deck_placed = has_detached_deck && w.app.s.deck_open
+        w.app.has_moved = true
+    } else {
+        ravine.open(mut r, mut w)?
+        if ravine.presenter.MacShellApi.recipe_is_running() {
+            w.app.s.active_recipe = true
+            w.app.recipe_busy = true
+        }
+        if move handoff is .Some(bytes) {
+            let .Ok(reader) = try ui.handoff.Reader.open(ui.handoff.Buf { bytes }, HANDOFF_SCHEMA_VER, HANDOFF_SCHEMA_VER) else {
+                handoff_corrupt = true
+                w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
+                let sess = Session { w, is_reload: false, synced_materials: false }
+                show_notice(mut r, mut sess, "Saved dev session state could not be restored; started fresh")
+                return sess
+            }
+            let .Ok(decoded) = try decode_state(reader) else {
+                handoff_corrupt = true
+                w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
+                let sess = Session { w, is_reload: false, synced_materials: false }
+                show_notice(mut r, mut sess, "Saved dev session state could not be restored; started fresh")
+                return sess
+            }
+            apply_decoded_state(move decoded, mut w.app)
+            // A cold process has no in-flight uninstall job in `links.waited`, so never restore a lock.
+            w.app.s.uninstalling = false
+            w.app.links.uninstalling = .None
+            if w.app.s.place is .Workspace { host: target_host, .. } && !host_has_live_history(w.app, target_host) {
+                // Target host has not reported its first live history yet: hold workspace restore
+                // until it connects, and render Overview cleanly in the meantime.
+                pending_restore = .Some(PendingRestore {
+                    target_host
+                    place: w.app.s.place
+                    lens: w.app.s.lens
+                    span: w.app.s.span
+                    rows: w.app.s.rows
+                    filter: w.app.s.filter.clone()
+                    dock: w.app.s.dock
+                    dock_form: w.app.s.dock_form
+                    overlay: w.app.s.overlay
+                    selected_extension: w.app.s.selected_extension.clone()
+                    extension_computer: w.app.s.extension_computer
+                    kept: clone_kept(w.app.s.kept)
+                })
+                reset_to_overview(mut w.app)
+                reconcile_restored_against_fleet(mut w.app)
+            } else {
+                reconcile_restored_against_fleet(mut w.app)
+            }
+            let cmds = ui.Cmds.new<ravine.app.Msg>()
+            ravine.app.update(mut w.app, .Woken, mut cmds)
+        }
+    }
+
+    w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
+    let sess = Session {
+        w, is_reload: has_detached, synced_materials: has_detached && w.asked_materials, pending_restore
+    }
+    if handoff_corrupt {
+        show_notice(mut r, mut sess, "Hot reload state could not be restored; started fresh")
+    }
+    sess
+}
+
+priv fn merge_exit_cmd(prev: Option<i32>, next: Option<i32>) -> Option<i32> {
+    match (prev, next) {
+        (_, .Some(code)) if code == ravine.presenter.HOT_EXIT_CHECKPOINT => .Some(code)
+        (.Some(code), _) if code == ravine.presenter.HOT_EXIT_CHECKPOINT => .Some(code)
+        (_, .Some(code)) => .Some(code)
+        (.Some(code), .None) => .Some(code)
+        (.None, .None) => .None
+    }
+}
+
+/// Drains pending hot-reload host commands and refreshes `sess.w.hot_fd` (so socket EOF drops to `-1`).
+/// Never preempts an in-flight quit (`leaving` or `QuitPhase.Asking`/`.Stopping`): defers reload
+/// until quit is cancelled, and returns `.Some(HOT_EXIT_RELOAD)` / `.Some(HOT_EXIT_CHECKPOINT)` only
+/// after `put_handoff` succeeds and live windows are detached cleanly.
+pub fn poll_hot(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+) -> Option<i32> needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    if sess.w.app.leaving is .Some(_) { return .None }
+    let polled_exit: Option<i32> = .None
+    loop {
+        match ravine.presenter.HotHostApi.poll_cmd() {
+            .None => break
+            .Materials => {
+                let main = r.window_handle(.Main)
+                if main != 0u64 {
+                    sess.pending_materials = false
+                    apply_materials_reload(mut r, mut sess, main)
+                } else {
+                    sess.pending_materials = true
+                }
+            }
+            .Toast => {
+                let msg = ravine.presenter.HotHostApi.toast()
+                if !msg.is_empty() {
+                    show_notice(mut r, mut sess, msg)
+                }
+            }
+            .Reload => {
+                polled_exit = merge_exit_cmd(polled_exit, .Some(ravine.presenter.HOT_EXIT_RELOAD))
+            }
+            .Checkpoint => {
+                polled_exit = .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
+            }
+        }
+    }
+    sess.w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
+    let wanted = merge_exit_cmd(sess.deferred_cmd, polled_exit)
+    if sess.w.app.s.quit_phase != .Running || sess.w.app.s.uninstalling || sess.w.app.links.uninstalling is .Some(_) {
+        sess.deferred_cmd = wanted
+        return .None
+    }
+    sess.deferred_cmd = .None
+    if wanted is .Some(code) {
+        if handoff_and_detach(mut r, mut sess) { return .Some(code) }
+    }
+    .None
+}
+
+/// Post-turn housekeeping: syncs initial material readiness back to the host, flushes deferred
+/// material reloads once `.Main` is live, applies deferred cold-start restore once its host
+/// reports a live history, and expires transient dev notices after `HOT_NOTICE_NS`.
+pub fn after_turn(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+) needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    if sess.w.asked_materials && !sess.synced_materials {
+        ravine.presenter.HotHostApi.set_materials_ready(sess.w.app.look.materials)
+        sess.synced_materials = true
+    }
+    if sess.pending_materials {
+        let main = r.window_handle(.Main)
+        if main != 0u64 {
+            sess.pending_materials = false
+            apply_materials_reload(mut r, mut sess, main)
+        }
+    }
+    if sess.pending_restore is .Some(pending) {
+        if sess.w.app.s.place != .Overview {
+            sess.pending_restore = .None
+        } else if host_has_live_history(sess.w.app, pending.target_host) {
+            if move std.mem.take(mut sess.pending_restore) is .Some(rest) {
+                for place in rest.kept.keys() {
+                    let keep = match place {
+                        .Overview => true
+                        .Workspace { host, computer } => !host_has_live_history(sess.w.app, host) || has_computer(sess.w.app, host, computer)
+                    }
+                    if keep {
+                        if rest.kept.get_view(place) is .Some(entry) {
+                            sess.w.app.s.kept.insert(place, ravine.state.Kept {
+                                lens: entry.lens, span: entry.span, rows: entry.rows, dock: entry.dock
+                            })
+                        }
+                    }
+                }
+                if rest.place is .Workspace { host, computer } && has_computer(sess.w.app, host, computer) {
+                    sess.w.app.s.place = rest.place
+                    sess.w.app.s.lens = rest.lens
+                    sess.w.app.s.span = rest.span
+                    sess.w.app.s.rows = rest.rows
+                    sess.w.app.s.filter = move rest.filter
+                    sess.w.app.s.dock = rest.dock
+                    sess.w.app.s.dock_form = rest.dock_form
+                    sess.w.app.s.selected_extension = move rest.selected_extension
+                    if rest.extension_computer is .Some((eh, ec)) && (!host_has_live_history(sess.w.app, eh) || has_computer(sess.w.app, eh, ec)) {
+                        sess.w.app.s.extension_computer = .Some((eh, ec))
+                    }
+                    if sess.w.app.s.overlay is .None {
+                        let ok_overlay = match rest.overlay {
+                            .Some(.Import) => is_local_host(sess.w.app, host)
+                            .Some(.QuitConfirm) => false
+                            _ => true
+                        }
+                        if ok_overlay { sess.w.app.s.overlay = rest.overlay }
+                    }
+                    let cmds = ui.Cmds.new<ravine.app.Msg>()
+                    ravine.app.update(mut sess.w.app, .Woken, mut cmds)
+                    r.invalidate_all()
+                }
+            }
+        }
+    }
+    if sess.w.hot_notice_until_ns < std.u64.MAX && ui.WindowHost.now_ns() >= sess.w.hot_notice_until_ns {
+        let notices = std.mem.take(mut sess.active_notices)
+        sess.w.app.toasts.retain { toast => !notices.contains(toast) }
+        sess.w.hot_notice_until_ns = std.u64.MAX
+        r.invalidate(.Main)
+    }
+}
+
+/// Runs one hot-reload generation on the given `Runner` (used by both native `run_session` and headless tests).
+pub fn run_session_in(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+) -> i32 needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    let .Ok(sess) = try start_session(mut r) else {
+        r.close()
+        return 1
+    }
+    loop {
+        if poll_hot(mut r, mut sess) is .Some(exit_code) { return exit_code }
+        if !ravine.turn(mut r, mut sess.w) {
+            r.close()
+            return ravine.presenter.HOT_EXIT_QUIT
+        }
+        after_turn(mut r, mut sess)
+    }
+}
+
+/// Native hot-reload session entry invoked by `ravine.hot_run` (`@export("ravine_mac_hot_run")`).
+pub fn run_session() -> i32 needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    let r = ui.app.Runner.open<ravine.Win, ravine.app.Msg>()
+    run_session_in(mut r)
+}

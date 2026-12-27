@@ -12,12 +12,16 @@ pub struct Windows {
     /// The presenter's descriptor and the Mac's, -1 for none.
     pub presenter_fd: i32 = -1
     pub mac_fd: i32 = -1
+    /// Optional dev hot-reload control descriptor (-1 in production or when disconnected).
+    pub hot_fd: i32 = -1
+    /// Optional monotonic deadline (window ns) to clear transient dev hot-reload notices.
+    pub hot_notice_until_ns: u64 = std.u64.MAX
     /// The main window's chrome is in place, so it can show; the same of the deck, which hangs under the menu bar's
     /// item each time it opens.
-    priv is_ready: bool = false
-    priv is_deck_placed: bool = false
+    pub is_ready: bool = false
+    pub is_deck_placed: bool = false
     /// Ravine's materials were asked for, whether the Mac has them or not.
-    priv asked_materials: bool = false
+    pub asked_materials: bool = false
 }
 
 pub fn Windows.new() -> Windows { Windows { app: ravine.app.App.new() } }
@@ -31,13 +35,13 @@ priv const FACE_LABEL: u8 = ui.FACE_USER + 1
 priv const FACE_MONO: u8 = ui.FACE_USER + 2
 priv const FACE_ITALIC: u8 = ui.FACE_USER + 3
 
-priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
+pub fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     let s = w.app.s
     let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
     let motion: ui.MotionPref = if s.reduced_motion { .Reduced } else { .Full }
     // Closed, it hides, and goes on under the menu bar's item: ⌘Q reaches a window that is there.
     sh.window_with(.Main, "Ravine", ui.app.WindowSpec {
-        theme, motion, capacity: 4096
+        theme, motion, first_click: .Activates, capacity: 4096
         kind: .Standard {
             initial_size: ui.app.Size { w: ravine.app.MAIN_SIZE.w, h: ravine.app.MAIN_SIZE.h }, min: .Some(MAIN_MIN), toolbar: .Unified {}
             close: .Hide, visible: w.is_ready && s.window_visible
@@ -47,7 +51,7 @@ priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     sh.on_change { window => .State(.Resized(window)) }
     if s.deck_open {
         sh.window_with(.Deck, "Ravine", ui.app.WindowSpec {
-            theme, motion, capacity: 1024
+            theme, motion, first_click: .Acts, capacity: 1024
             kind: .FloatingPanel { size: ui.app.Size { w: ravine.chrome.DECK_WIDTH, h: DECK_HEIGHT }, visible: w.is_deck_placed }
         })
         sh.on_close(.State(.Deck(false)))
@@ -55,7 +59,7 @@ priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     }
     if s.settings_open {
         sh.window_with(.Settings, "Settings", ui.app.WindowSpec {
-            theme, motion
+            theme, motion, first_click: .Activates
             kind: .Standard { initial_size: ui.app.Size { w: ravine.chrome.SETTINGS_SIZE.w, h: ravine.chrome.SETTINGS_SIZE.h } }
         })
         sh.on_close(.State(.Settings(false)))
@@ -68,14 +72,16 @@ priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
         return
     }
     if w.presenter_fd >= 0 { sh.fd(w.presenter_fd, .Woken) }
+    if w.hot_fd >= 0 { sh.fd(w.hot_fd, .Woken) }
     if !w.is_ready || (s.deck_open && !w.is_deck_placed) { sh.frame() }
     if s.window_visible || s.deck_open {
         let due = w.app.due_ns()
         if due < std.u64.MAX { sh.at("due", due, .Due) }
     }
+    if w.hot_notice_until_ns < std.u64.MAX { sh.at("hot_notice", w.hot_notice_until_ns, .Due) }
 }
 
-priv fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
+pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     match win {
         .Main => draw_main(app, mut v)
         .Deck => {
@@ -145,7 +151,7 @@ priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     }
 }
 
-bundle Outside = { ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs }
+pub bundle Outside = { ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs }
 
 /// The italic face name to register given how many bundled font files were registered: only use
 /// `IBMPlexMono-Italic` when all 4 bundled fonts (including italic) are present; fall back to `Menlo-Italic`.
@@ -198,7 +204,7 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
 
 /// Has the Mac do its part for the windows that are open now: the chrome, the menus and the materials of the main
 /// one, and the place of the deck.
-priv fn ready(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
+pub fn ready(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
     let main = r.window_handle(.Main)
     w.app.window = main
     if main != 0 && !w.is_ready {
@@ -243,5 +249,20 @@ pub fn main() -> u8 {
         if (try open(mut r, mut w)).is_err() { return 1 }
         while turn(mut r, mut w) {}
         0
+    }
+}
+
+/// Dev-only hot-reload session entry wiring `ravine.hot.run_session` with `HotSys` / `PresenterApi.Hot`.
+/// Intentionally unexported so Blood's FFI callback scanner never roots `ravine_mac_hot_*` into
+/// `blood test` or production `ravine.main` builds; `Scripts/dev-hot.mjs` exposes the dylib
+/// `@export("ravine_mac_hot_run")` wrapper inside `.blood-dev/dylib/`.
+pub fn hot.main() -> u8 {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterSys, ravine.presenter.MacSys, ravine.presenter.HotSys
+        ravine.presenter.PresenterApi.Hot, ravine.presenter.MacShellApi.Live, ravine.presenter.HotHostApi.Live
+        ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host
+    } {
+        let rc = ravine.hot.run_session()
+        if rc < 0 || rc > 255 { 1u8 } else { rc.to_u8() }
     }
 }

@@ -1,0 +1,1063 @@
+/// Unit and multi-generation integration tests for `ravine.hot` (`BUI1` state handoff, morph
+/// serialization, `OpenPreviewMeta` codec, live window adoption/detachment, quit deferral,
+/// cold-start recovery, fault tolerance, material shader reload, EOF safety, and `first_click`).
+namespace ravine.hot_tests
+
+priv struct HotPresenterState {
+    opens: u64 = 0
+    closes: u64 = 0
+    is_open: bool = false
+}
+
+priv service HotPresenterSpy {
+    fn open_calls() -> u64
+    fn close_calls() -> u64
+    fn is_open() -> bool
+}
+
+/// Wraps `PresenterApi.Fake` with the same resident-handle semantics as `PresenterApi.Hot`:
+/// `open` succeeds as a no-op once already open, and `close` is recorded to verify reloads never close it.
+priv layer HotFakePresenter: ravine.presenter.PresenterApi, HotPresenterSpy needs { ravine.presenter.PresenterApi } {
+    let state: Shared<Mutex<HotPresenterState>> = Shared.new_mutex(HotPresenterState {})
+
+    fn open_calls() -> u64 { state.with_mutex { s => s.opens } }
+    fn close_calls() -> u64 { state.with_mutex { s => s.closes } }
+    fn is_open() -> bool { state.with_mutex { s => s.is_open } }
+
+    fn open(config: str) fails { ravine.presenter.Error } {
+        state.with_mutex { s => s.opens += 1 }
+        if (state.with_mutex { s => s.is_open }) { return }
+        ravine.presenter.PresenterApi.open(config)?
+        state.with_mutex { s => s.is_open = true }
+    }
+    fn wake_fd() -> i32 { ravine.presenter.PresenterApi.wake_fd() }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.poll_versions()?
+    }
+    fn show(view: str) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.show(view)? }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.act(action, mut secret)?
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.read_into(query, mut out)?
+    }
+    fn grain_project(
+        request: ravine.presenter.GrainRequest, mut columns: [ravine.presenter.GrainColumn],
+    ) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.grain_project(request, mut columns)?
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ravine.presenter.ApertureParticle],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.stratum_counts(host, computer, now_ns, mut particles)?
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ravine.presenter.ReceiptSlot],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.receipt_aperture(host, computer, from_checkpoint, to_checkpoint, mut slots)?
+    }
+    fn feed_meta(host: u32, computer: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.feed_meta(host, computer)?
+    }
+    fn close(mode: ravine.presenter.QuitMode, timeout_ms: u32) fails { ravine.presenter.Error } {
+        state.with_mutex { s =>
+            s.closes += 1
+            s.is_open = false
+        }
+        ravine.presenter.PresenterApi.close(mode, timeout_ms)?
+    }
+}
+
+priv layer FailingOpenPresenter: ravine.presenter.PresenterApi needs { ravine.presenter.PresenterApi } {
+    fn open(_config: str) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.ENGINE_UNREACHABLE }
+    }
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn show(_view: str) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn act(_action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } {
+        std.mem.volatile_zero(mut secret)
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn read_into(_query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        out.clear()
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn grain_project(_request: ravine.presenter.GrainRequest, mut _columns: [ravine.presenter.GrainColumn]) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn stratum_counts(
+        _host: u32, _computer: u64, _now_ns: i64, mut _particles: [ravine.presenter.ApertureParticle],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn receipt_aperture(
+        _host: u32, _computer: u64, _from_checkpoint: u64, _to_checkpoint: u64, mut _slots: [ravine.presenter.ReceiptSlot],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn feed_meta(_host: u32, _computer: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+    fn close(_mode: ravine.presenter.QuitMode, _timeout_ms: u32) fails { ravine.presenter.Error } {
+        fail ravine.presenter.Error { code: ravine.presenter.INVALID_HANDLE }
+    }
+}
+
+priv struct LateFleetState {
+    connected: bool = false
+    dirty: u64 = 0
+}
+
+priv service LateFleetControl {
+    fn connect()
+}
+
+priv const CONNECTING_FLEET: str = r#"{"v":10,"hosts":[{"index":0,"is_followed":true,"phase":"connecting","reason":"none","code":0,"engine_version":10,"recorder_state":"running","recorder_lag":0,"history":null,"secrets":0,"computers":[],"held_asks":[]}]}"#
+
+/// Holds host 0 in `connecting` (`history: null`) until `LateFleetControl.connect()` is called,
+/// then exposes the underlying live `PresenterApi.Fake` fleet.
+priv layer LateFleetPresenter: ravine.presenter.PresenterApi, LateFleetControl needs { ravine.presenter.PresenterApi } {
+    let state: Shared<Mutex<LateFleetState>> = Shared.new_mutex(LateFleetState {})
+
+    fn connect() {
+        state.with_mutex { s =>
+            s.connected = true
+            s.dirty |= ravine.presenter.TOPIC_ALL
+        }
+    }
+
+    fn open(config: str) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.open(config)? }
+    fn wake_fd() -> i32 { ravine.presenter.PresenterApi.wake_fd() }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } {
+        let v = ravine.presenter.PresenterApi.poll_versions()?
+        let extra = state.with_mutex { s => std.mem.replace(mut s.dirty, 0u64) }
+        v.dirty_mask |= extra
+        v
+    }
+    fn show(view: str) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.show(view)? }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.act(action, mut secret)?
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        let connected = state.with_mutex { s => s.connected }
+        if !connected && query.contains("\"kind\":\"fleet\"") {
+            out.clear()
+            out.push_str(CONNECTING_FLEET)
+            return
+        }
+        ravine.presenter.PresenterApi.read_into(query, mut out)?
+    }
+    fn grain_project(
+        request: ravine.presenter.GrainRequest, mut columns: [ravine.presenter.GrainColumn],
+    ) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.grain_project(request, mut columns)?
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ravine.presenter.ApertureParticle],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.stratum_counts(host, computer, now_ns, mut particles)?
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ravine.presenter.ReceiptSlot],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.receipt_aperture(host, computer, from_checkpoint, to_checkpoint, mut slots)?
+    }
+    fn feed_meta(host: u32, computer: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.feed_meta(host, computer)?
+    }
+    fn close(mode: ravine.presenter.QuitMode, timeout_ms: u32) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.close(mode, timeout_ms)?
+    }
+}
+
+priv struct FaultHotState {
+    fail_put_handoff: bool = false
+    reject_nonempty_morph: bool = false
+    fail_put_detached: bool = false
+    put_detached_attempts: u64 = 0
+}
+
+priv service FaultHotControl {
+    fn set_fail_put_handoff(fail: bool)
+    fn set_reject_nonempty_morph(reject: bool)
+    fn set_fail_put_detached(fail: bool)
+    fn put_detached_attempts() -> u64
+    fn reset_attempts()
+}
+
+/// Fault-injecting wrapper around `HotHostApi.Fake` to test `put_handoff` and `put_detached` failures.
+priv layer FaultHotHost: ravine.presenter.HotHostApi, FaultHotControl needs { ravine.presenter.HotHostApi } {
+    let state: Shared<Mutex<FaultHotState>> = Shared.new_mutex(FaultHotState {})
+
+    fn set_fail_put_handoff(fail: bool) { state.with_mutex { s => s.fail_put_handoff = fail } }
+    fn set_reject_nonempty_morph(reject: bool) { state.with_mutex { s => s.reject_nonempty_morph = reject } }
+    fn set_fail_put_detached(fail: bool) { state.with_mutex { s => s.fail_put_detached = fail } }
+    fn put_detached_attempts() -> u64 { state.with_mutex { s => s.put_detached_attempts } }
+    fn reset_attempts() { state.with_mutex { s => s.put_detached_attempts = 0u64 } }
+
+    fn hot_fd() -> i32 { ravine.presenter.HotHostApi.hot_fd() }
+    fn poll_cmd() -> ravine.presenter.HotCmd { ravine.presenter.HotHostApi.poll_cmd() }
+    fn toast() -> str { ravine.presenter.HotHostApi.toast() }
+    fn materials_ready() -> bool { ravine.presenter.HotHostApi.materials_ready() }
+    fn set_materials_ready(ready: bool) { ravine.presenter.HotHostApi.set_materials_ready(ready) }
+    fn reload_materials(host: u64) -> bool { ravine.presenter.HotHostApi.reload_materials(host) }
+    fn take_handoff() -> Option<std.bytes.Bytes> { ravine.presenter.HotHostApi.take_handoff() }
+    fn put_handoff(data: [u8]) -> bool {
+        if (state.with_mutex { s => s.fail_put_handoff }) { return false }
+        ravine.presenter.HotHostApi.put_handoff(data)
+    }
+    fn clear_detached() { ravine.presenter.HotHostApi.clear_detached() }
+    fn put_detached(win: ravine.presenter.DetachedWinInfo) -> bool {
+        let (fail_all, reject_morph) = state.with_mutex { s =>
+            s.put_detached_attempts += 1u64
+            (s.fail_put_detached, s.reject_nonempty_morph)
+        }
+        if fail_all { return false }
+        if reject_morph && !win.morph.is_empty() { return false }
+        ravine.presenter.HotHostApi.put_detached(win)
+    }
+    fn take_detached() -> Vec<ravine.presenter.DetachedWinInfo> { ravine.presenter.HotHostApi.take_detached() }
+}
+
+priv fn make_buf(data: [u8]) -> ui.handoff.Buf {
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    bytes.push_bytes(data)
+    ui.handoff.Buf { bytes }
+}
+
+priv fn send_msg(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut w: ravine.Windows,
+    move msg: ravine.app.Msg,
+) needs { ravine.Outside } {
+    assert r.send(mut w, .Main, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+    assert ravine.turn(mut r, mut w)
+}
+
+priv fn slot_first_click(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    win: ravine.Win,
+) -> Option<ui.FirstClick> {
+    let .Some(ix) = r.find_slot(win) else { return .None }
+    let .Some(lw) = r.take_slot(ix) else { return .None }
+    let fc = lw.session.scene.first_click()
+    r.restore_slot(ix, move lw)
+    .Some(fc)
+}
+
+test "BUI1 handoff round-trips complete non-secret State, uninstalling, and skips QuitConfirm" {
+    let src = ravine.app.App.new()
+    src.s.place = .Workspace { host: 1u32, computer: 42u64 }
+    src.s.lens = .Traffic
+    src.s.span = .Receipt { from: 2u64, to: 9u64 }
+    src.s.rows = [
+        ravine.state.Rows { top: 14u64, within: 6.5, selected: .Some(ravine.state.LineSelection.of(99u64, 2u64)), inspector: true }
+        ravine.state.Rows { top: 3u64, within: 1.25, selected: .None, inspector: false }
+        ravine.state.Rows { top: 7u64, within: 0.0, selected: .Some(ravine.state.LineSelection.at(5u64)), inspector: true }
+        ravine.state.Rows { top: 21u64, within: 11.75, selected: .Some(ravine.state.LineSelection.of(108u64, 1u64)), inspector: false }
+    ]
+    src.s.filter = ravine.presenter.Filter {
+        kinds: .Some(0x15u64)
+        shown: .Report
+        search: "api.github.com"
+        since_ns: .Some(-1_000_000i64)
+        until_ns: .Some(9_876_543_210i64)
+    }
+    src.s.dock = .Some(.Secrets { over_boundary: true })
+    src.s.dock_form = .Some(.ServiceRule { port: 8443u16 })
+    src.s.overlay = .Some(.Extensions)
+    src.s.selected_extension = .Some("ext.github.reader")
+    src.s.extension_computer = .Some((1u32, 42u64))
+    src.s.popover = .Some(.Aperture { host: 0u32, computer: 7u64 })
+    src.s.kept.insert(.Overview, ravine.state.Kept {
+        lens: .Diff
+        span: .Live
+        rows: [
+            ravine.state.Rows { top: 2u64, within: 4.0, selected: .Some(ravine.state.LineSelection.at(12u64)), inspector: true }
+            ravine.state.Rows { top: 0u64, within: 0.0, selected: .None, inspector: true }
+            ravine.state.Rows { top: 0u64, within: 0.0, selected: .None, inspector: false }
+            ravine.state.Rows { top: 5u64, within: 2.5, selected: .None, inspector: true }
+        ]
+        dock: .Some(.Boundary)
+    })
+    src.s.kept.insert(.Workspace { host: 0u32, computer: 7u64 }, ravine.state.Kept {
+        lens: .Network
+        span: .Receipt { from: 1u64, to: 3u64 }
+        rows: src.s.rows
+        dock: .None
+    })
+    src.s.search = "refactor"
+    src.s.dark = false
+    src.s.more_contrast = true
+    src.s.reduced_motion = true
+    src.s.look = .Light
+    src.s.window_visible = false
+    src.s.deck_open = true
+    src.s.settings_open = true
+    src.s.asks_all = true
+    src.s.ask_read = .Some(ravine.state.AskKey { host: 0u32, kind: .Link, id: 55u64, line: 3u32 })
+    src.s.viewport_h = 912.5
+    src.size = ui.Size { w: 940.0, h: 912.5 }
+    src.s.uninstalling = true
+    src.links.uninstalling = .Some(1u32)
+
+    let encoded = ravine.hot.encode_handoff(src)
+    let dst = ravine.app.App.new()
+    assert ravine.hot.decode_handoff(move encoded, mut dst)
+
+    assert dst.s.place == .Workspace { host: 1u32, computer: 42u64 }
+    assert dst.s.lens == .Traffic
+    assert dst.s.span == .Receipt { from: 2u64, to: 9u64 }
+    for i in 0u64..4u64 {
+        assert dst.s.rows[i] == src.s.rows[i]
+    }
+    assert dst.s.filter == src.s.filter
+    assert dst.s.dock == .Some(.Secrets { over_boundary: true })
+    assert dst.s.dock_form == .Some(.ServiceRule { port: 8443u16 })
+    assert dst.s.overlay == .Some(.Extensions)
+    assert dst.s.selected_extension == .Some("ext.github.reader")
+    assert dst.s.extension_computer == .Some((1u32, 42u64))
+    assert dst.s.popover == .Some(.Aperture { host: 0u32, computer: 7u64 })
+    assert dst.s.kept.len() == 2
+    assert dst.s.kept.get_view(.Overview) is .Some(ov_kept)
+        && ov_kept.lens == .Diff
+        && ov_kept.dock == .Some(.Boundary)
+        && ov_kept.rows[0].top == 2u64
+        && ov_kept.rows[0].selected == .Some(ravine.state.LineSelection.at(12u64))
+    assert dst.s.kept.get_view(.Workspace { host: 0u32, computer: 7u64 }) is .Some(ws_kept)
+        && ws_kept.lens == .Network
+        && ws_kept.span == .Receipt { from: 1u64, to: 3u64 }
+        && ws_kept.dock is .None
+    assert dst.s.search == "refactor"
+    assert !dst.s.dark && dst.s.more_contrast && dst.s.reduced_motion && dst.s.look == .Light
+    assert !dst.s.window_visible && dst.s.deck_open && dst.s.settings_open
+    assert dst.s.asks_all && dst.s.ask_read == .Some(ravine.state.AskKey { host: 0u32, kind: .Link, id: 55u64, line: 3u32 })
+    assert dst.s.viewport_h == 912.5
+    assert dst.size == ui.Size { w: 940.0, h: 912.5 }
+    assert dst.s.breakpoint == .ExtraNarrow
+    assert dst.s.uninstalling && dst.links.uninstalling == .Some(1u32)
+    assert dst.look.reduce_motion
+
+    // Confirm `QuitConfirm` is NEVER persisted across reload, and `Popover.Menu` + `AttachToComputer` round-trip.
+    let qsrc = ravine.app.App.new()
+    qsrc.s.overlay = .Some(.QuitConfirm)
+    qsrc.s.dock = .Some(.Boundary)
+    qsrc.s.dock_form = .Some(.AttachToComputer { secret: 77u64 })
+    qsrc.s.popover = .Some(.Menu(19u64))
+    qsrc.s.filter.since_ns = .Some(std.i64.MIN)
+    qsrc.s.filter.until_ns = .Some(std.i64.MAX)
+    let qbuf = ravine.hot.encode_handoff(qsrc)
+    let qdst = ravine.app.App.new()
+    assert ravine.hot.decode_handoff(move qbuf, mut qdst)
+    assert qdst.s.overlay is .None
+    assert qdst.s.dock == .Some(.Boundary)
+    assert qdst.s.dock_form == .Some(.AttachToComputer { secret: 77u64 })
+    assert qdst.s.popover == .Some(.Menu(19u64))
+    assert qdst.s.filter.since_ns == .Some(std.i64.MIN)
+    assert qdst.s.filter.until_ns == .Some(std.i64.MAX)
+}
+
+test "BUI1 handoff clamps Rows.top, skips unknown tags, and rejects NaN/Inf and malformed TAG_KEPT" {
+    // Minimal buffer containing `TAG_LENS = 2 (.Network)`, `Rows[0].top = u64.MAX`, and unknown tag 9999.
+    let w = ui.handoff.Writer.new(ravine.hot.HANDOFF_SCHEMA_VER)
+    assert w.put(4u32, .U64(2u64))
+    assert w.put(10u32, .U64(std.u64.MAX))
+    assert w.put(9999u32, .Text("future-schema-field"))
+    let minimal = ui.handoff.Writer.finish(move w)
+    let app = ravine.app.App.new()
+    assert ravine.hot.decode_handoff(move minimal, mut app)
+    assert app.s.lens == .Network
+    assert app.s.rows[0].top == 1_000_000_000u64
+    assert app.s.place == .Overview
+    assert app.s.dark && app.s.window_visible && !app.s.deck_open
+    assert !app.s.rows[0].inspector && app.s.rows[1].inspector
+
+    // Hand-built packet with an unknown wire kind (254) ahead of `TAG_DARK = false` (tag 81 = 0x51).
+    let future_kind = make_buf(
+        b"BUI1\x01\x00\x00\x00\x15\x00\x00\x00\x0f\x27\x00\x00\xfe\x02\x00\x00\x00\xde\xad\x51\x00\x00\x00\x03\x01\x00\x00\x00\x00"
+    )
+    let app2 = ravine.app.App.new()
+    assert ravine.hot.decode_handoff(move future_kind, mut app2)
+    assert !app2.s.dark
+
+    // Corrupt buffers must return false without mutating existing state.
+    let guard = ravine.app.App.new()
+    guard.s.lens = .Traffic
+    guard.s.search = "keep-me"
+    assert !ravine.hot.decode_handoff(make_buf(b""), mut guard)
+    assert !ravine.hot.decode_handoff(make_buf(b"NOPE\x01\x00\x00\x00\x00\x00\x00\x00"), mut guard)
+    assert !ravine.hot.decode_handoff(make_buf(b"BUI1\x99\x00\x00\x00\x00\x00\x00\x00"), mut guard)
+    assert !ravine.hot.decode_handoff(make_buf(b"BUI1\x01\x00\x00\x00\x0a\x00\x00\x00\x04\x00\x00\x00"), mut guard)
+
+    // NaN, +Inf, and -Inf in any f32 tag (`Rows.within`, `viewport_h`, `size.w`) must be rejected atomically.
+    let nonfinite_bits: [u32; 3] = [0x7fc0_0000u32, 0x7f80_0000u32, 0xff80_0000u32]
+    let f32_tags: [u32; 3] = [11u32, 94u32, 95u32]
+    for bits in nonfinite_bits {
+        for tag in f32_tags {
+            let bw = ui.handoff.Writer.new(ravine.hot.HANDOFF_SCHEMA_VER)
+            assert bw.put(4u32, .U64(1u64))
+            assert bw.put(tag, .F32(std.f32.from_bits(bits)))
+            assert !ravine.hot.decode_handoff(ui.handoff.Writer.finish(move bw), mut guard)
+        }
+    }
+
+    // Malformed `TAG_KEPT` (tag 75): truncated count, oversized count (> 1024), truncated entry, trailing bytes.
+    let bad_kepts: Vec<std.bytes.Bytes> = []
+    let k1 = std.bytes.Bytes.new(); k1.push_bytes(b"\x01\x00")
+    bad_kepts.push(move k1)
+    let k2 = std.bytes.Bytes.new(); k2.push_u32_le(2000u32)
+    bad_kepts.push(move k2)
+    let k3 = std.bytes.Bytes.new(); k3.push_u32_le(1u32); k3.push_u32_le(99u32); k3.push_bytes(b"BUI1")
+    bad_kepts.push(move k3)
+    let k4 = std.bytes.Bytes.new(); k4.push_u32_le(0u32); k4.push_byte(0xffu8)
+    bad_kepts.push(move k4)
+    for bad in move bad_kepts {
+        let kw = ui.handoff.Writer.new(ravine.hot.HANDOFF_SCHEMA_VER)
+        assert kw.put(75u32, .Bytes(move bad))
+        assert !ravine.hot.decode_handoff(ui.handoff.Writer.finish(move kw), mut guard)
+    }
+
+    // Type mismatch on a known tag (`TAG_DARK` encoded as U64 instead of Bool) fails atomically.
+    let bad_type_w = ui.handoff.Writer.new(ravine.hot.HANDOFF_SCHEMA_VER)
+    assert bad_type_w.put(4u32, .U64(1u64))
+    assert bad_type_w.put(81u32, .U64(1u64))
+    let bad_type = ui.handoff.Writer.finish(move bad_type_w)
+    assert !ravine.hot.decode_handoff(move bad_type, mut guard)
+    assert guard.s.lens == .Traffic && guard.s.search == "keep-me"
+}
+
+test "OpenPreviewMeta BUI1 codec round-trips metadata and enforces bounds" {
+    let previews: Vec<ravine.hot.OpenPreviewMeta> = [
+        ravine.hot.OpenPreviewMeta { id: 9u64, host: 0u32, computer: 7u64, history: "000000000000000000000000000000a1" }
+        ravine.hot.OpenPreviewMeta { id: 12u64, host: 1u32, computer: 3u64, history: "000000000000000000000000000000b1" }
+    ]
+    let encoded = ravine.hot.encode_open_previews(previews)
+    let decoded = ravine.hot.decode_open_previews(encoded.view_of())?
+    assert decoded == previews
+
+    // Empty slice encodes empty bytes and decodes empty vec.
+    assert ravine.hot.encode_open_previews([]).is_empty()
+    assert (ravine.hot.decode_open_previews(b"")?).is_empty()
+
+    // Malformed / oversized preview blobs fail cleanly with DecodeError.
+    let too_many = std.bytes.Bytes.new(); too_many.push_u32_le(65u32)
+    assert (try ravine.hot.decode_open_previews(too_many.view_of())) is .Err(.Length)
+    let trailing = std.bytes.Bytes.new(); trailing.push_u32_le(0u32); trailing.push_byte(1u8)
+    assert (try ravine.hot.decode_open_previews(trailing.view_of())) is .Err(.Length)
+    assert (try ravine.hot.decode_open_previews(encoded.view_of()[0..encoded.len() - 3])) is .Err(.Truncated)
+}
+
+test "MorphSnapshot codec round-trips bit-exact geometry, velocities, and rejects corrupt or non-finite blobs" {
+    let s1 = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { window: 1u64, id: 101u64, owner_gen: 4u64 }
+        sampled_ns: 123_456_789u64
+        bounds: [10.0, 20.5, 320.0, 48.0]
+        bounds_velocity: [-12.5, 3.25, 0.0, -0.0]
+        style: ui.handoff.StyleTarget { radius: 8.0, border_w: 1.5, fill_rgba: [0.1, 0.2, 0.3, 0.9], alpha: 0.85 }
+        style_velocity: ui.handoff.StyleTarget { radius: -1.0, border_w: 0.25, fill_rgba: [0.0, -0.5, 0.5, 0.0], alpha: -0.25 }
+    }
+    let s2 = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { window: 2u64, id: 202u64, owner_gen: 7u64 }
+        sampled_ns: 987_654_321u64
+        bounds: [0.0, 12.0, 640.0, 480.0]
+        bounds_velocity: [4.0, -8.0, 1.0, 2.0]
+        style: ui.handoff.StyleTarget { radius: 12.0, border_w: 0.0, fill_rgba: [1.0, 0.5, 0.25, 1.0], alpha: 1.0 }
+        style_velocity: ui.handoff.StyleTarget { radius: 0.0, border_w: 0.0, fill_rgba: [0.0, 0.0, 0.0, 0.0], alpha: 0.0 }
+    }
+    let encoded = ravine.hot.encode_morphs([s1, s2])
+    let decoded = ravine.hot.decode_morphs(encoded.view_of())
+    assert decoded.len() == 2
+    assert decoded[0].key == s1.key && decoded[0].sampled_ns == s1.sampled_ns
+    for i in 0u64..4u64 {
+        assert decoded[0].bounds[i].to_bits() == s1.bounds[i].to_bits()
+        assert decoded[0].bounds_velocity[i].to_bits() == s1.bounds_velocity[i].to_bits()
+        assert decoded[0].style.fill_rgba[i].to_bits() == s1.style.fill_rgba[i].to_bits()
+        assert decoded[0].style_velocity.fill_rgba[i].to_bits() == s1.style_velocity.fill_rgba[i].to_bits()
+    }
+    assert decoded[0].style.radius.to_bits() == s1.style.radius.to_bits()
+    assert decoded[0].style.border_w.to_bits() == s1.style.border_w.to_bits()
+    assert decoded[0].style.alpha.to_bits() == s1.style.alpha.to_bits()
+    assert decoded[0].style_velocity.alpha.to_bits() == s1.style_velocity.alpha.to_bits()
+    assert decoded[1].key == s2.key && decoded[1].sampled_ns == s2.sampled_ns
+
+    // Non-finite morph snapshots are rejected cleanly on decode.
+    let nan_snap = ui.handoff.MorphSnapshot {
+        bounds: [std.f32.from_bits(0x7fc0_0000u32), 0.0, 10.0, 10.0]
+        ..s1
+    }
+    let bad_morph = ravine.hot.encode_morphs([nan_snap])
+    assert ravine.hot.decode_morphs(bad_morph.view_of()).is_empty()
+
+    // Empty and corrupt inputs fail safely to an empty vector.
+    assert ravine.hot.encode_morphs([]).is_empty()
+    assert ravine.hot.decode_morphs(b"").is_empty()
+    assert ravine.hot.decode_morphs(b"BAD!").is_empty()
+    assert ravine.hot.decode_morphs(encoded.view_of()[0..encoded.len() - 5]).is_empty()
+}
+
+test "multi-generation hot reload preserves handles, BUI1 state, materials, active_recipe, fallback toast, checkpoint, and clean quit" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            // --- Gen 1: cold start ---
+            ravine.presenter.HotHostApi.FakeControl.set_fd(17)
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            assert !sess1.is_reload && sess1.w.hot_fd == 17
+            for _ in 0..3 {
+                assert ravine.turn(mut r1, mut sess1.w)
+                ravine.hot.after_turn(mut r1, mut sess1)
+            }
+            assert sess1.w.is_ready && sess1.w.asked_materials && sess1.w.app.look.materials
+            assert ravine.presenter.HotHostApi.materials_ready()
+            assert HotPresenterSpy.open_calls() == 1 && HotPresenterSpy.close_calls() == 0 && HotPresenterSpy.is_open()
+
+            // Navigate into a Workspace, pick Network lens, open Boundary dock and Settings window, start a recipe.
+            send_msg(mut r1, mut sess1.w, .State(.Open(.Workspace { host: 0u32, computer: 7u64 })))
+            send_msg(mut r1, mut sess1.w, .State(.Lens(.Network)))
+            send_msg(mut r1, mut sess1.w, .State(.ToggleBoundary))
+            send_msg(mut r1, mut sess1.w, .State(.Settings(true)))
+            ravine.presenter.MacShellApi.FakeControl.set_recipe_running(true)
+            assert ravine.turn(mut r1, mut sess1.w)
+
+            let main_handle_1 = r1.window_handle(.Main)
+            let settings_handle_1 = r1.window_handle(.Settings)
+            assert main_handle_1 != 0u64 && settings_handle_1 != 0u64
+
+            // Trigger live Metal shader reload first, then live dylib reload.
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) is .None
+            assert ravine.presenter.HotHostApi.FakeControl.calls().contains("reload_materials $main_handle_1")
+            assert sess1.w.app.look.materials
+
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+            assert HotPresenterSpy.close_calls() == 0 && HotPresenterSpy.is_open()
+            assert ravine.presenter.HotHostApi.FakeControl.handoff() is .Some(_)
+            let staged1 = ravine.presenter.HotHostApi.FakeControl.detached()
+            assert staged1.len() == 2
+
+            // --- Gen 2: hot reload + fallback toast + active_recipe preserved + checkpoint ---
+            ravine.presenter.HotHostApi.FakeControl.set_toast("Hot reload failed to load dylib; restored previous generation")
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Toast)
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert sess2.is_reload && sess2.w.is_ready && sess2.w.asked_materials && sess2.w.app.look.materials
+            assert sess2.w.app.s.active_recipe
+            assert HotPresenterSpy.open_calls() == 2 && HotPresenterSpy.close_calls() == 0
+            assert ravine.hot.poll_hot(mut r2, mut sess2) is .None
+            assert sess2.w.app.toasts.any { t => t.contains("restored previous generation") }
+            assert ravine.turn(mut r2, mut sess2.w)
+            ravine.hot.after_turn(mut r2, mut sess2)
+
+            assert r2.window_handle(.Main) == main_handle_1
+            assert r2.window_handle(.Settings) == settings_handle_1
+            assert sess2.w.app.s.place == .Workspace { host: 0u32, computer: 7u64 }
+            assert sess2.w.app.s.lens == .Network
+            assert sess2.w.app.s.dock == .Some(.Boundary)
+            assert sess2.w.app.s.settings_open
+
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+            assert ravine.hot.poll_hot(mut r2, mut sess2) == .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
+            assert HotPresenterSpy.close_calls() == 0 && HotPresenterSpy.is_open()
+            assert ravine.presenter.HotHostApi.FakeControl.handoff() is .Some(_)
+
+            // --- Gen 3: hot reload followed by real quit ---
+            ravine.presenter.MacShellApi.FakeControl.set_recipe_running(false)
+            let r3 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r3.set_idle_wait_ms(0)
+            let sess3 = ravine.hot.start_session(mut r3)?
+            assert sess3.is_reload && !sess3.w.app.s.active_recipe
+            assert ravine.turn(mut r3, mut sess3.w)
+            assert r3.window_handle(.Main) == main_handle_1
+            assert r3.window_handle(.Settings) == settings_handle_1
+
+            assert r3.send(mut sess3.w, .Main, .State(.Quit), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+            assert r3.send(mut sess3.w, .Main, .State(.QuitChoice(.KeepRunning { remember: false })), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+            assert sess3.w.app.leaving == .Some(.Detach)
+            assert !ravine.turn(mut r3, mut sess3.w)
+            r3.close()
+            assert HotPresenterSpy.close_calls() == 1 && !HotPresenterSpy.is_open()
+        }
+    }
+}
+
+test "in-flight quit (Asking, Stopping, leaving) is never preempted and deferred reload flushes on cancel" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            for _ in 0..3 {
+                assert ravine.turn(mut r, mut sess.w)
+                ravine.hot.after_turn(mut r, mut sess)
+            }
+
+            // 1. Mac quit opens QuitConfirm (`QuitPhase.Asking`, `mac_quit_pending == true`).
+            send_msg(mut r, mut sess.w, .State(.Mac(.Quit { leaving: false })))
+            assert sess.w.app.s.quit_phase == .Asking && sess.w.app.s.mac_quit_pending
+
+            // Reload arriving during `.Asking` is drained (preventing hot_fd spin) and deferred.
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None
+            assert r.window_handle(.Main) != 0u64 && HotPresenterSpy.is_open()
+
+            // Cancel quit -> `answer_quit false` sent and next `poll_hot` flushes the deferred `.Reload`!
+            send_msg(mut r, mut sess.w, .State(.QuitChoice(.Cancel)))
+            assert sess.w.app.s.quit_phase == .Running && !sess.w.app.s.mac_quit_pending
+            assert ravine.presenter.MacShellApi.FakeControl.calls().contains("answer_quit false")
+            assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+
+            // 2. Adopt in Gen 2 and verify `.Stopping` and `.leaving` are never preempted by Checkpoint/Reload.
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert ravine.turn(mut r2, mut sess2.w)
+
+            send_msg(mut r2, mut sess2.w, .State(.Mac(.Quit { leaving: false })))
+            send_msg(mut r2, mut sess2.w, .State(.QuitChoice(.StopComputers { remember: false })))
+            assert sess2.w.app.s.quit_phase == .Stopping
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+            assert ravine.hot.poll_hot(mut r2, mut sess2) is .None
+
+            // Second quit during Stopping triggers immediate `leaving = .Some(.Detach)`; poll_hot must NOT hijack it.
+            assert r2.send(mut sess2.w, .Main, .State(.Quit), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+            assert sess2.w.app.leaving == .Some(.Detach)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r2, mut sess2) is .None
+            assert !ravine.turn(mut r2, mut sess2.w)
+            assert HotPresenterSpy.close_calls() == 1 && !HotPresenterSpy.is_open()
+        }
+    }
+
+    // 3. Defense-in-depth: even if `mac_quit_pending` were left true during `.Running`, `handoff_and_detach` answers false.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert ravine.turn(mut r, mut sess.w)
+        sess.w.app.s.mac_quit_pending = true
+        ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+        assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+        assert !sess.w.app.s.mac_quit_pending
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("answer_quit false")
+        // Close detached handles cleanly so test leaks nothing.
+        for info in ravine.presenter.HotHostApi.take_detached() {
+            if info.handle != 0u64 { let _ = ui.WindowHost.close(info.handle) }
+        }
+    }
+}
+
+test "cold restore reconciles already-live deleted computers and defers restore for late-connecting hosts" {
+    // 1. Already-live host missing computer 999 falls back immediately to Overview and prunes deleted kept entries.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let seed = ravine.app.App.new()
+        seed.s.place = .Workspace { host: 0u32, computer: 999u64 }
+        seed.s.lens = .Traffic
+        seed.s.overlay = .Some(.Import)
+        seed.s.kept.insert(.Workspace { host: 0u32, computer: 7u64 }, ravine.state.Kept {
+            lens: .Diff, span: .Live, rows: seed.s.rows, dock: .Some(.Boundary)
+        })
+        seed.s.kept.insert(.Workspace { host: 0u32, computer: 888u64 }, ravine.state.Kept {
+            lens: .Network, span: .Live, rows: seed.s.rows, dock: .None
+        })
+        let buf = ravine.hot.encode_handoff(seed)
+        ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert sess.w.app.s.place == .Overview
+        assert sess.w.app.s.overlay is .None
+        assert sess.w.app.s.kept.get_view(.Workspace { host: 0u32, computer: 7u64 }) is .Some(_)
+        assert sess.w.app.s.kept.get_view(.Workspace { host: 0u32, computer: 888u64 }) is .None
+    }
+
+    // 2. Late-connecting host starts cleanly on Overview, then restores Workspace once host 0 comes live.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { LateFleetPresenter } {
+            let seed = ravine.app.App.new()
+            seed.s.place = .Workspace { host: 0u32, computer: 7u64 }
+            seed.s.lens = .Network
+            seed.s.dock = .Some(.Boundary)
+            seed.s.kept.insert(.Workspace { host: 1u32, computer: 3u64 }, ravine.state.Kept {
+                lens: .Diff, span: .Live, rows: seed.s.rows, dock: .None
+            })
+            let buf = ravine.hot.encode_handoff(seed)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.s.place == .Overview
+            assert ravine.turn(mut r, mut sess.w)
+            ravine.hot.after_turn(mut r, mut sess)
+            assert sess.w.app.s.place == .Overview
+
+            // Host 0 connects -> Woken refreshes Fleet -> after_turn restores saved Workspace + lens + dock!
+            LateFleetControl.connect()
+            send_msg(mut r, mut sess.w, .Woken)
+            ravine.hot.after_turn(mut r, mut sess)
+            assert sess.w.app.s.place == .Workspace { host: 0u32, computer: 7u64 }
+            assert sess.w.app.s.lens == .Network
+            assert sess.w.app.s.dock == .Some(.Boundary)
+            assert sess.w.app.s.kept.get_view(.Workspace { host: 1u32, computer: 3u64 }) is .Some(_)
+        }
+    }
+
+    // 3. If user explicitly navigates away before the late-connecting host reports, pending_restore is dropped.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { LateFleetPresenter } {
+            let seed = ravine.app.App.new()
+            seed.s.place = .Workspace { host: 0u32, computer: 7u64 }
+            seed.s.lens = .Traffic
+            let buf = ravine.hot.encode_handoff(seed)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.s.place == .Overview
+            assert ravine.turn(mut r, mut sess.w)
+            // User explicitly navigates to computer 8 before host 0 connects.
+            sess.w.app.s.place = .Workspace { host: 0u32, computer: 8u64 }
+            ravine.hot.after_turn(mut r, mut sess)
+            // Now host 0 connects: pending_restore was dropped, so user stays on computer 8!
+            LateFleetControl.connect()
+            send_msg(mut r, mut sess.w, .Woken)
+            ravine.hot.after_turn(mut r, mut sess)
+            assert sess.w.app.s.place == .Workspace { host: 0u32, computer: 8u64 }
+            assert sess.w.app.s.lens == .Record
+        }
+    }
+}
+
+test "failed Materials before initial registration leaves asked_materials false and corrupt handoff hides orphaned native views" {
+    // 1. Failed Materials reload before initial registration must NOT block built-in register_materials.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        ravine.presenter.HotHostApi.FakeControl.set_reload_materials_ok(false)
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        // First turn opens `.Main` and marks `is_ready = true`, leaving `asked_materials = false`.
+        assert ravine.turn(mut r, mut sess.w)
+        assert sess.w.is_ready && !sess.w.asked_materials
+
+        ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+        assert ravine.hot.poll_hot(mut r, mut sess) is .None
+        assert !sess.w.asked_materials
+        assert sess.w.app.toasts.any { t => t.contains("reload failed") }
+
+        // Next turn runs `ready()` which STILL calls built-in `MacShellApi.register_materials`!
+        assert ravine.turn(mut r, mut sess.w)
+        assert sess.w.asked_materials && sess.w.app.look.materials
+        assert ravine.presenter.MacShellApi.FakeControl.calls().contains("register_materials")
+    }
+
+    // 2. Corrupt handoff on reload hides orphaned secret field and text pane and posts a dev notice.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            assert ravine.turn(mut r1, mut sess1.w)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+
+            // Corrupt the staged handoff bytes before Gen 2 starts.
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(b"CORRUPT")
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert sess2.is_reload
+            assert sess2.w.app.toasts.any { t => t.contains("could not be restored") }
+            let calls = ravine.presenter.MacShellApi.FakeControl.calls()
+            assert calls.contains("secret_hide")
+            assert calls.contains("text_pane_hide")
+            assert ravine.turn(mut r2, mut sess2.w)
+        }
+    }
+
+    // 3. Valid visible AddSecret reload preserves native secret field (does NOT call secret_hide) while hiding text pane.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            for _ in 0..2 { assert ravine.turn(mut r1, mut sess1.w) }
+            send_msg(mut r1, mut sess1.w, .State(.ToggleSecrets))
+            send_msg(mut r1, mut sess1.w, .State(.Form(.Some(.AddSecret))))
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+
+            let hide_before = ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "secret_hide" }).len()
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            let hide_after = ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "secret_hide" }).len()
+            assert hide_after == hide_before
+            assert sess2.w.app.s.dock_form == .Some(.AddSecret)
+            assert ravine.turn(mut r2, mut sess2.w)
+        }
+    }
+}
+
+test "put_handoff failure aborts reload, put_detached retries without morph and closes on hard failure, invisible deck stays unplaced" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { FaultHotHost } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert ravine.turn(mut r, mut sess.w)
+            let live_main = r.window_handle(.Main)
+            assert live_main != 0u64
+
+            // 1. `put_handoff` returning false aborts reload & checkpoint without detaching!
+            FaultHotControl.set_fail_put_handoff(true)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None
+            assert r.window_handle(.Main) == live_main
+            assert sess.w.app.toasts.any { t => t.contains("Hot reload aborted") }
+
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None
+            assert r.window_handle(.Main) == live_main
+
+            // 2. Hard `put_detached` failure closes the detached handle so no OS window leaks.
+            FaultHotControl.set_fail_put_handoff(false)
+            FaultHotControl.set_fail_put_detached(true)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+            assert ravine.presenter.HotHostApi.FakeControl.detached().is_empty()
+            // Adopting the closed handle fails cleanly (proving `WindowHost.close` ran on it).
+            let probe = ui.Window.adopt(live_main, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+            assert !probe.is_open()
+        }
+    }
+
+    // 3. `put_detached` rejecting non-empty morph retries with empty morph and preserves the handle;
+    //    invisible detached `.Deck` keeps `w.is_deck_placed == false`.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter, FaultHotHost } {
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            sess1.w.app.s.deck_open = true
+            // Single turn: `.Main` opens, `.Deck` opens BEFORE `is_deck_placed` is true (invisible!).
+            assert ravine.turn(mut r1, mut sess1.w)
+            let main_h = r1.window_handle(.Main)
+            let deck_h = r1.window_handle(.Deck)
+            assert main_h != 0u64 && deck_h != 0u64
+
+            FaultHotControl.set_reject_nonempty_morph(true)
+            FaultHotControl.reset_attempts()
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+            // `.Main` has mounted morph owners, so rejecting non-empty morph triggers an empty-morph retry (>= 3 attempts for 2 windows).
+            assert FaultHotControl.put_detached_attempts() >= 3u64
+            let saved_detached = ravine.presenter.HotHostApi.FakeControl.detached()
+            assert saved_detached.len() == 2
+
+            // Explicitly stage an invisible `.Deck` and verify `w.is_deck_placed` stays `false` on Gen 2.
+            ravine.presenter.HotHostApi.FakeControl.set_fd(-1)
+            ravine.presenter.HotHostApi.clear_detached()
+            for info in move saved_detached {
+                let vis = if info.win_id == 2u32 { false } else { info.visible }
+                let _ = ravine.presenter.HotHostApi.put_detached(ravine.presenter.DetachedWinInfo {
+                    win_id: info.win_id, handle: info.handle, visible: vis
+                    width: info.width, height: info.height, focused: info.focused, morph: info.morph
+                })
+            }
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert sess2.is_reload && !sess2.w.is_deck_placed
+            assert ravine.turn(mut r2, mut sess2.w)
+            assert r2.window_handle(.Main) == main_h
+            assert r2.window_handle(.Deck) == deck_h
+        }
+    }
+}
+
+test "run_session_in handles cold-start crash recovery, full loop exit codes, and open failure cleanly" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let seed = ravine.app.App.new()
+            seed.s.place = .Workspace { host: 0u32, computer: 7u64 }
+            seed.s.lens = .Diff
+            seed.s.dock = .Some(.Boundary)
+            let buf = ravine.hot.encode_handoff(seed)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r.set_idle_wait_ms(0)
+            let rc = ravine.hot.run_session_in(mut r)
+            assert rc == ravine.presenter.HOT_EXIT_CHECKPOINT
+            assert HotPresenterSpy.close_calls() == 0 && HotPresenterSpy.is_open()
+            let .Some(saved) = ravine.presenter.HotHostApi.FakeControl.handoff() else { assert false; return }
+            let check = ravine.app.App.new()
+            assert ravine.hot.decode_handoff(ui.handoff.Buf { bytes: saved }, mut check)
+            assert check.s.place == .Workspace { host: 0u32, computer: 7u64 }
+            assert check.s.lens == .Diff && check.s.dock == .Some(.Boundary)
+
+            let _ = try ravine.presenter.PresenterApi.close(.Detach, 0u32)
+        }
+    }
+
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { FailingOpenPresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r.set_idle_wait_ms(0)
+            assert ravine.hot.run_session_in(mut r) == 1
+        }
+    }
+}
+
+test "hot_fd EOF drops control descriptor from declare without busy-spinning" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        ravine.presenter.HotHostApi.FakeControl.set_fd(29)
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert sess.w.hot_fd == 29
+
+        let sh = ui.app.Shell.new<ravine.Win, ravine.app.Msg>()
+        sess.w.mac_fd = -1
+        sess.w.presenter_fd = -1
+        ravine.declare(sess.w, mut sh)
+        assert sh.fd_len() == 1
+
+        ravine.presenter.HotHostApi.FakeControl.set_fd(-1)
+        assert ravine.hot.poll_hot(mut r, mut sess) is .None
+        assert sess.w.hot_fd == -1
+
+        sh.clear()
+        ravine.declare(sess.w, mut sh)
+        assert sh.fd_len() == 0
+    }
+}
+
+test "window first_click policy uses Activates on Main and Settings and Acts on floating Deck" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let w = ravine.Windows.new()
+        ravine.open(mut r, mut w)?
+        w.app.s.deck_open = true
+        w.app.s.settings_open = true
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+
+        assert slot_first_click(mut r, .Main) == .Some(.Activates)
+        assert slot_first_click(mut r, .Settings) == .Some(.Activates)
+        assert slot_first_click(mut r, .Deck) == .Some(.Acts)
+    }
+}
+
+test "reload defers during active server uninstall and cold start clears stale uninstall lock" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        // 1. Live reload defers while uninstalling, then executes once the uninstall finishes.
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert ravine.turn(mut r, mut sess.w)
+        sess.w.app.s.uninstalling = true
+        sess.w.app.links.uninstalling = .Some(1u32)
+
+        ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+        assert ravine.hot.poll_hot(mut r, mut sess) is .None
+        assert ravine.presenter.HotHostApi.FakeControl.detached().is_empty()
+
+        // Uninstall completes -> deferred reload now runs cleanly without stranding any lock.
+        sess.w.app.s.uninstalling = false
+        sess.w.app.links.uninstalling = .None
+        assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+        assert !ravine.presenter.HotHostApi.FakeControl.detached().is_empty()
+    }
+
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        // 2. Cold start from a checkpoint carrying uninstalling=true clears the lock so the window stays usable.
+        let a = ravine.app.App.new()
+        a.s.uninstalling = true
+        a.links.uninstalling = .Some(1u32)
+        let buf = ravine.hot.encode_handoff(a)
+        ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes)
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert !sess.w.app.s.uninstalling
+        assert sess.w.app.links.uninstalling is .None
+    }
+}
