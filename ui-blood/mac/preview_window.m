@@ -1,8 +1,8 @@
 // The windows that preview a computer's ports, one a computer. Each web view keeps web data of its own
 // and sends every request through the computer's preview proxy, so through the computer's rules. Its main
 // frame loads only the computer's open forwards, `<guest port>.c<computer>.localhost:<port of this Mac>`.
-// It opens no window and shows no dialog of the page, and uploads no file of the Mac: WebKit refuses each
-// of these when its delegate does not answer for it. It downloads nothing: a download is cancelled.
+// It opens no window and shows no dialog of the page, and uploads no file of the Mac: its WKUIDelegate
+// methods refuse each explicitly. It downloads nothing: a download is cancelled.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
 #endif
@@ -315,12 +315,56 @@ static NSMutableArray<RavinePreview *> *g_previews;
     [self fail:@"The page stopped unexpectedly." short:@"Not loaded"];
 }
 
+// MARK: WKUIDelegate — refuse popups, JavaScript dialogs, file uploads and media capture explicitly.
+
+- (WKWebView *)webView:(WKWebView *)web createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+    forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    (void)web, (void)configuration, (void)action, (void)features;
+    return nil;
+}
+
+- (void)webView:(WKWebView *)web runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+    (void)web, (void)message, (void)frame;
+    completionHandler();
+}
+
+- (void)webView:(WKWebView *)web runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
+    (void)web, (void)message, (void)frame;
+    completionHandler(NO);
+}
+
+- (void)webView:(WKWebView *)web runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame
+    completionHandler:(void (^)(NSString *))completionHandler {
+    (void)web, (void)prompt, (void)defaultText, (void)frame;
+    completionHandler(nil);
+}
+
+// No file of the Mac goes into the page.
+- (void)webView:(WKWebView *)web runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))completionHandler {
+    (void)web, (void)parameters, (void)frame;
+    completionHandler(nil);
+}
+
 // Left unanswered, WebKit would ask the person for the camera or the microphone.
 - (void)webView:(WKWebView *)web requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
     initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))decide {
     (void)web, (void)origin, (void)frame, (void)type;
     decide(WKPermissionDecisionDeny);
 }
+
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+// Refuse geolocation permission explicitly on SDKs that expose the WKUIDelegate callback.
+- (void)webView:(WKWebView *)web requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+    initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))decide
+    API_AVAILABLE(macos(27.0)) {
+    (void)web, (void)origin, (void)frame;
+    decide(WKPermissionDecisionDeny);
+}
+#endif
 
 // The content rules stay: a service worker outlives the window, and WebKit gives the workers of the
 // computer's next preview the rules of this one. Without them a worker would reach the ports of the Mac.

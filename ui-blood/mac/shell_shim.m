@@ -11,6 +11,9 @@
 #import <QuartzCore/QuartzCore.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
 #include <os/lock.h>
 #include <poll.h>
 #include <signal.h>
@@ -32,38 +35,53 @@ static void wake_locked(void) {
     while (g_wake >= 0 && write(g_wake, "\1", 1) < 0 && errno == EINTR) {}
 }
 
-// An appearance replaces the one that still waits, so a queue nobody reads fills only with what a
-// person did, and past EVENT_CAP of those the new ones are dropped. A quit, a closed preview and a finished
-// recipe are said once and waited for, so they take the place of the oldest event that is none of them.
+// An appearance replaces a trailing appearance, and consecutive sleep/wake/active notices coalesce,
+// so a queue nobody reads does not fill with duplicates. On overflow: critical events (quit, closed
+// preview, finished recipe) and sleep/wake/active events evict the oldest ordinary event first, and
+// fall back to evicting the oldest sleep/wake/active event so neither critical events nor fresh
+// sleep/wake/active transitions are dropped while never starving a quit.
 static bool must_arrive(uint32_t kind) {
     return kind == RAVINE_MAC_QUIT || kind == RAVINE_MAC_PREVIEW_CLOSED || kind == RAVINE_MAC_RECIPE_DONE;
 }
 
-static void evict_locked(void) {
+static bool is_lifecycle(uint32_t kind) {
+    return kind == RAVINE_MAC_WILL_SLEEP || kind == RAVINE_MAC_DID_WAKE || kind == RAVINE_MAC_BECAME_ACTIVE;
+}
+
+static bool evict_matching_locked(bool include_lifecycle) {
     uint32_t gone = 0;
-    while (gone < g_count && must_arrive(g_events[(g_first + gone) % EVENT_CAP].kind)) gone++;
-    if (gone == g_count) return;
+    while (gone < g_count) {
+        uint32_t k = g_events[(g_first + gone) % EVENT_CAP].kind;
+        if (!must_arrive(k) && (include_lifecycle || !is_lifecycle(k))) break;
+        gone++;
+    }
+    if (gone == g_count) return false;
     for (uint32_t i = gone; i + 1 < g_count; i++) {
         g_events[(g_first + i) % EVENT_CAP] = g_events[(g_first + i + 1) % EVENT_CAP];
     }
     g_count--;
+    return true;
 }
 
 static bool push_locked(uint32_t kind, uint64_t arg) {
-    bool queued = true;
-    if (g_count == EVENT_CAP && must_arrive(kind)) evict_locked();
-    uint32_t last = (g_first + g_count + EVENT_CAP - 1) % EVENT_CAP;
-    if (g_count > 0 && kind == RAVINE_MAC_APPEARANCE && g_events[last].kind == kind) {
-        g_events[last].arg = arg;
-    } else if (g_count < EVENT_CAP) {
+    if (g_count > 0) {
+        uint32_t last = (g_first + g_count + EVENT_CAP - 1) % EVENT_CAP;
+        if (g_events[last].kind == kind && (kind == RAVINE_MAC_APPEARANCE || is_lifecycle(kind))) {
+            g_events[last].arg = arg;
+            return true;
+        }
+    }
+    if (g_count == EVENT_CAP && (must_arrive(kind) || is_lifecycle(kind))) {
+        if (!evict_matching_locked(false)) (void)evict_matching_locked(true);
+    }
+    if (g_count < EVENT_CAP) {
         uint32_t at = (g_first + g_count++) % EVENT_CAP;
         g_events[at].kind = kind;
         g_events[at].arg = arg;
         if (g_count == 1) wake_locked();
-    } else {
-        queued = false;
+        return true;
     }
-    return queued;
+    return false;
 }
 
 bool rv_push(uint32_t kind, uint64_t arg) {
@@ -405,6 +423,18 @@ static void watch_clicks(void);
     (void)note;
     push_appearance();
 }
+- (void)willSleep:(NSNotification *)note {
+    (void)note;
+    rv_push(RAVINE_MAC_WILL_SLEEP, 0);
+}
+- (void)didWake:(NSNotification *)note {
+    (void)note;
+    rv_push(RAVINE_MAC_DID_WAKE, 0);
+}
+- (void)didBecomeActive:(NSNotification *)note {
+    (void)note;
+    rv_push(RAVINE_MAC_BECAME_ACTIVE, 0);
+}
 // A toolbar would lay a band of its own over the top bar of a full-screen window.
 - (void)fullScreenChanged:(NSNotification *)note {
     ((NSWindow *)note.object).toolbar.visible = ![note.name isEqualToString:NSWindowWillEnterFullScreenNotification];
@@ -626,20 +656,40 @@ static NSMenuItem *add_find(NSMenu *edit, NSString *title, NSString *key, NSText
 // Blood's bar is App, Edit, View, Window, and it tells its Edit menu by the pointer to keep ⌘C and its
 // like for its own fields, so items go into the menus that are there and none is replaced.
 static bool build_menus(NSMenu *bar) {
-    NSInteger edit_at = -1, view_at = -1;
+    NSInteger edit_at = -1, view_at = -1, win_at = -1;
     for (NSInteger i = 0; i < bar.numberOfItems; i++) {
         NSString *title = [bar itemAtIndex:i].submenu.title;
         if ([title isEqualToString:@"Edit"]) edit_at = i;
         if ([title isEqualToString:@"View"]) view_at = i;
+        if ([title isEqualToString:@"Window"]) win_at = i;
     }
     if (edit_at < 1 || view_at < 0) return false;
 
     NSMenu *app = [bar itemAtIndex:0].submenu, *edit = [bar itemAtIndex:edit_at].submenu, *view = [bar itemAtIndex:view_at].submenu;
-    add(app, 0, RAVINE_MAC_SETTINGS, @"Settings…", @",");
+    NSMenu *win = win_at >= 0 ? [bar itemAtIndex:win_at].submenu : nil;
+
+    NSMenu *services = [[NSMenu alloc] initWithTitle:@"Services"];
+    [app insertItemWithTitle:@"About Ravine" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@"" atIndex:0];
     [app insertItem:NSMenuItem.separatorItem atIndex:1];
+    add(app, 2, RAVINE_MAC_SETTINGS, @"Settings…", @",");
+    [app insertItem:NSMenuItem.separatorItem atIndex:3];
+    [app insertItemWithTitle:@"Services" action:nil keyEquivalent:@"" atIndex:4].submenu = services;
+    [NSApp setServicesMenu:services];
+    [app insertItem:NSMenuItem.separatorItem atIndex:5];
     add(app, app.numberOfItems, RAVINE_MAC_QUIT_OTHER, @"Stop Computers and Quit", @"q").keyEquivalentModifierMask =
         NSEventModifierFlagCommand | NSEventModifierFlagOption;
 
+    bool has_delete = false;
+    NSInteger paste_at = -1;
+    for (NSInteger i = 0; i < edit.numberOfItems; i++) {
+        SEL act = [edit itemAtIndex:i].action;
+        if (act == @selector(delete:)) has_delete = true;
+        if (act == @selector(paste:)) paste_at = i;
+    }
+    if (!has_delete) {
+        NSInteger delete_at = paste_at >= 0 ? paste_at + 1 : edit.numberOfItems;
+        [edit insertItemWithTitle:@"Delete" action:@selector(delete:) keyEquivalent:@"" atIndex:delete_at];
+    }
     [edit addItem:NSMenuItem.separatorItem];
     add_find(edit, @"Find…", @"f", NSTextFinderActionShowFindInterface);
     add_find(edit, @"Find Next", @"g", NSTextFinderActionNextMatch);
@@ -653,6 +703,12 @@ static bool build_menus(NSMenu *bar) {
         add(looks, looks.numberOfItems, (uint32_t)looks.numberOfItems, name.capitalizedString, @"").action = @selector(look:);
     }
     [view insertItem:NSMenuItem.separatorItem atIndex:3];
+
+    if (win) {
+        [win addItem:NSMenuItem.separatorItem];
+        add(win, win.numberOfItems, RAVINE_MAC_REOPEN, @"Ravine", @"");
+        [win addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    }
 
     g_go = add_menu(bar, view_at + 1, @"Go");
     add(g_go, 0, RAVINE_MAC_OVERVIEW, @"Overview", @"1");
@@ -700,8 +756,15 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
 
         answer_signal();
         [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:&kAppearanceKVO];
-        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:shim() selector:@selector(displayOptionsChanged:)
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        [workspace addObserver:shim() selector:@selector(displayOptionsChanged:)
             name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+        [workspace addObserver:shim() selector:@selector(willSleep:)
+            name:NSWorkspaceWillSleepNotification object:nil];
+        [workspace addObserver:shim() selector:@selector(didWake:)
+            name:NSWorkspaceDidWakeNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(didBecomeActive:)
+            name:NSApplicationDidBecomeActiveNotification object:NSApp];
         NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
         [events setEventHandler:shim() andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
         [events setEventHandler:shim() andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
@@ -951,10 +1014,77 @@ void ravine_mac_keep_quit_choice(uint32_t choice) {
     }
 }
 
+static NSString *const HISTORY_HEIGHT_KEY = @"ravine.overview.historyHeight";
+static NSString *const HISTORY_AUTO_KEY = @"ravine.overview.historyAuto";
+
+float ravine_mac_history_height(float fallback) {
+    @autoreleasepool {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        // Match OverviewView.swift: an absent or non-false ravine.overview.historyAuto means automatic sizing.
+        id auto_val = [defaults objectForKey:HISTORY_AUTO_KEY];
+        if (![auto_val isKindOfClass:NSNumber.class] || ((NSNumber *)auto_val).boolValue) return fallback;
+        id value = [defaults objectForKey:HISTORY_HEIGHT_KEY];
+        if (![value isKindOfClass:NSNumber.class]) return fallback;
+        if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return fallback;
+        double h = ((NSNumber *)value).doubleValue;
+        if (!isfinite(h) || h <= 0.0 || h > (double)FLT_MAX) return fallback;
+        float f = (float)h;
+        return isfinite(f) && f > 0.0f ? f : fallback;
+    }
+}
+
+void ravine_mac_set_history_height(float h) {
+    @autoreleasepool {
+        if (!isfinite(h) || h <= 0.0f) return;
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        [defaults setDouble:(double)h forKey:HISTORY_HEIGHT_KEY];
+        [defaults setBool:NO forKey:HISTORY_AUTO_KEY];
+    }
+}
+
 // MARK: The engine
+
+@interface RavineEngineChild : NSObject {
+@public
+    pid_t _pid;
+    bool _reaped;
+    dispatch_source_t _source;
+}
+@end
+
+@implementation RavineEngineChild
+@end
+
+static os_unfair_lock g_engine_lock = OS_UNFAIR_LOCK_INIT;
+static RavineEngineChild *g_launched_engine;
+
+// Must be called with g_engine_lock held. Returns true when box is reaped (or invalid), false if still alive.
+// Moves any dispatch source to cancel into *cancel_out so the caller cancels after unlocking.
+static bool reap_engine_child_locked(RavineEngineChild *box, dispatch_source_t *cancel_out) {
+    *cancel_out = nil;
+    if (!box || box->_reaped || box->_pid <= 0) return true;
+    pid_t rc;
+    do { rc = waitpid(box->_pid, NULL, WNOHANG); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) return false;
+    if (rc > 0 || (rc < 0 && errno == ECHILD)) {
+        box->_reaped = true;
+        if (g_launched_engine == box) g_launched_engine = nil;
+        *cancel_out = box->_source;
+        box->_source = nil;
+        return true;
+    }
+    return false;
+}
 
 uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
     @autoreleasepool {
+        dispatch_source_t stale_src = nil;
+        os_unfair_lock_lock(&g_engine_lock);
+        bool already_running = g_launched_engine != nil && !reap_engine_child_locked(g_launched_engine, &stale_src);
+        os_unfair_lock_unlock(&g_engine_lock);
+        if (stale_src) dispatch_source_cancel(stale_src);
+        if (already_running) return 0;
+
         NSString *data = rv_text(data_dir, data_dir_len);
         bool is_free = false;
         RavineStatus asked = ravine_launcher_lock_free((RavineStr){ .ptr = (const char *)data_dir, .len = data_dir_len }, &is_free);
@@ -980,22 +1110,64 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
         RavineStatus started = ravine_launcher_spawn(
             rv_str(command), errors ? rv_str(errors) : (RavineStr){ .ptr = NULL, .len = 0 }, rv_str(given), &pid);
         ravine_buf_free(&started.message);
-        if (started.code != 0) return 0;
+        if (started.code != 0 || pid <= 0) return 0;
+
         // It is this process's child for as long as both run, and one that ended is waited for.
+        // Wrapped in RavineEngineChild under g_engine_lock so waitpid runs once and stop never signals a reused PID.
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
         dispatch_source_t ended = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, queue);
         if (ended) {
-            dispatch_source_set_event_handler(ended, ^{
-                waitpid(pid, NULL, 0);
-                dispatch_source_cancel(ended);
-            });
+            RavineEngineChild *box = [RavineEngineChild new];
+            box->_pid = (pid_t)pid;
+            box->_reaped = false;
+            box->_source = ended;
+            os_unfair_lock_lock(&g_engine_lock);
+            g_launched_engine = box;
+            os_unfair_lock_unlock(&g_engine_lock);
+
+            void (^reap)(void) = ^{
+                dispatch_source_t src = nil;
+                os_unfair_lock_lock(&g_engine_lock);
+                reap_engine_child_locked(box, &src);
+                os_unfair_lock_unlock(&g_engine_lock);
+                if (src) dispatch_source_cancel(src);
+            };
+            dispatch_source_set_event_handler(ended, reap);
             dispatch_resume(ended);
+            // Reap immediately in case the child exited before the kqueue filter attached.
+            dispatch_async(queue, reap);
         } else {
+            // Fallback without kqueue source: do not expose g_launched_engine so blocking waitpid never races kill().
             dispatch_async(queue, ^{
-                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+                while (waitpid((pid_t)pid, NULL, 0) < 0 && errno == EINTR) {}
             });
         }
         return 1;
+    }
+}
+
+void ravine_mac_engine_answered(void) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_engine_lock);
+        g_launched_engine = nil;
+        os_unfair_lock_unlock(&g_engine_lock);
+    }
+}
+
+uint32_t ravine_mac_stop_unconnected_engine(void) {
+    @autoreleasepool {
+        bool sent = false;
+        dispatch_source_t src = nil;
+        os_unfair_lock_lock(&g_engine_lock);
+        RavineEngineChild *box = g_launched_engine;
+        g_launched_engine = nil;
+        if (box && !reap_engine_child_locked(box, &src)) {
+            // Still holding g_engine_lock so the reaper cannot concurrently reap and release this PID.
+            sent = (kill(box->_pid, SIGTERM) == 0);
+        }
+        os_unfair_lock_unlock(&g_engine_lock);
+        if (src) dispatch_source_cancel(src);
+        return sent ? 1u : 0u;
     }
 }
 
@@ -1014,6 +1186,8 @@ enum {
     RECIPE_DRAIN_MS = 250,
 };
 static bool g_recipe_running;
+static bool g_recipe_stop_requested;
+static int g_recipe_wake_fd = -1;
 static uint8_t g_recipe_error[RECIPE_ERROR_CAP];
 static size_t g_recipe_error_len;
 
@@ -1103,7 +1277,7 @@ static NSData *timed_out_text(int limit_ms, Tail *tail) {
     return text;
 }
 
-typedef enum { RECIPE_ENDED, RECIPE_TIMED_OUT, RECIPE_NOT_STARTED } RecipeEnd;
+typedef enum { RECIPE_ENDED, RECIPE_TIMED_OUT, RECIPE_STOPPED, RECIPE_NOT_STARTED } RecipeEnd;
 
 // Whether the child `pid` has ended, which it may have before NSTask hears of it.
 static bool has_exited(pid_t pid) {
@@ -1112,10 +1286,18 @@ static bool has_exited(pid_t pid) {
     return answer == 0 ? info.si_pid == pid : errno == ECHILD;
 }
 
-// Runs `task` until it ends, or until `limit_ms` have passed and it was stopped, with the end of what it prints in
-// `tail`. A program that `task` leaves behind may hold its output open for ever, so its own end is waited for beside
-// that of the output, on a pipe that the terminationHandler writes to. NSTask has it lead a process group of its own:
-// when it is stopped, so is what it started and left in that group.
+static bool recipe_stop_pending(void) {
+    os_unfair_lock_lock(&g_lock);
+    bool stop = g_recipe_stop_requested;
+    os_unfair_lock_unlock(&g_lock);
+    return stop;
+}
+
+// Runs `task` until it ends, is asked to stop by ravine_mac_stop_recipe, or `limit_ms` passes and it is stopped,
+// with the end of what it prints in `tail`. A program that `task` leaves behind may hold its output open for ever,
+// so its own end is waited for beside that of the output, on a pipe that the terminationHandler writes '\1' to and
+// ravine_mac_stop_recipe writes '\2' to (zero extra FDs, immediate wakeup, all process-group signals owned here).
+// NSTask has it lead a process group of its own: when it is stopped, so is what it started and left in that group.
 static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **error) {
     NSPipe *output NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
     NSPipe *ended NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
@@ -1127,12 +1309,31 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         [ended.fileHandleForWriting closeAndReturnError:nil];
         return RECIPE_NOT_STARTED;
     }
+    if (recipe_stop_pending()) {
+        [output.fileHandleForReading closeAndReturnError:nil];
+        [output.fileHandleForWriting closeAndReturnError:nil];
+        [ended.fileHandleForReading closeAndReturnError:nil];
+        [ended.fileHandleForWriting closeAndReturnError:nil];
+        return RECIPE_STOPPED;
+    }
+    int wake_w = ended.fileHandleForWriting.fileDescriptor;
+    int wflags = fcntl(wake_w, F_GETFL);
+    if (wflags >= 0) (void)fcntl(wake_w, F_SETFL, wflags | O_NONBLOCK);
+    (void)fcntl(wake_w, F_SETNOSIGPIPE, 1);
+    int wake_r = ended.fileHandleForReading.fileDescriptor;
+    int rflags = fcntl(wake_r, F_GETFL);
+    if (rflags >= 0) (void)fcntl(wake_r, F_SETFL, rflags | O_NONBLOCK);
+
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     task.standardOutput = output;
     task.standardError = output;
     // It holds both ends of the pipe, so that a write that comes after this returned has a reader.
+    __block bool exited_zero = false;
     task.terminationHandler = ^(NSTask *one) {
-        (void)one;
+        bool zero = one.terminationReason == NSTaskTerminationReasonExit && one.terminationStatus == 0;
+        os_unfair_lock_lock(&g_lock);
+        exited_zero = zero;
+        os_unfair_lock_unlock(&g_lock);
         while (write(ended.fileHandleForWriting.fileDescriptor, "\1", 1) < 0 && errno == EINTR) {}
     };
     bool started = [task launchAndReturnError:error];
@@ -1149,13 +1350,35 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
     int stop_ms = limit_ms < RECIPE_STOP_MS ? limit_ms : RECIPE_STOP_MS;
     uint64_t deadline = awake_ms() + (uint64_t)limit_ms, kill_at = 0;
     enum { RUNNING, ASKED_TO_END, KILLED } stage = RUNNING;
-    bool has_ended = false, is_ending = false;
+    bool has_ended = false, ended_before_stop = false, is_ending = false, stopped_by_app = false, timed_out = false;
+
+    os_unfair_lock_lock(&g_lock);
+    g_recipe_wake_fd = wake_w;
+    bool early_stop = g_recipe_stop_requested;
+    os_unfair_lock_unlock(&g_lock);
+    if (early_stop) {
+        uint64_t now = awake_ms();
+        stopped_by_app = true;
+        stage = ASKED_TO_END;
+        kill_at = now + (uint64_t)stop_ms;
+        deadline = kill_at;
+        kill(-pid, SIGTERM);
+    }
+
     struct pollfd on[2] = {
         { .fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN },
-        { .fd = ended.fileHandleForReading.fileDescriptor, .events = POLLIN },
+        { .fd = wake_r, .events = POLLIN },
     };
     while (!has_ended || (on[0].fd >= 0 && stage == RUNNING)) {
         uint64_t now = awake_ms();
+        if (stage == RUNNING && recipe_stop_pending()) {
+            stopped_by_app = true;
+            stage = ASKED_TO_END;
+            kill_at = now + (uint64_t)stop_ms;
+            deadline = kill_at;
+            kill(-pid, SIGTERM);
+            continue;
+        }
         if (now >= deadline) {
             if (has_ended || stage == KILLED) break;
             // One that ends as its time runs out is not stopped. Its end is heard of a moment after it, and its output
@@ -1167,6 +1390,7 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
                 if (is_ending) continue;
             }
             if (stage == RUNNING) {
+                timed_out = true;
                 [task terminate];
                 kill_at = now + (uint64_t)stop_ms;
             } else {
@@ -1177,7 +1401,9 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
             deadline = now + (uint64_t)stop_ms;
             continue;
         }
-        if (poll(on, 2, (int)(deadline - now)) <= 0) continue;
+        uint64_t left = deadline - now;
+        int wait_ms = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+        if (poll(on, 2, wait_ms) <= 0) continue;
         if (on[0].fd >= 0 && on[0].revents) {
             uint8_t chunk[RECIPE_ERROR_CAP];
             ssize_t n = read(on[0].fd, chunk, sizeof chunk);
@@ -1185,15 +1411,44 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
             else if (n == 0 || errno != EINTR) on[0].fd = -1;
         }
         if (on[1].fd >= 0 && on[1].revents) {
-            has_ended = true;
-            on[1].fd = -1;
-            deadline = awake_ms() + RECIPE_DRAIN_MS;
+            uint8_t sigs[16];
+            ssize_t n = read(on[1].fd, sigs, sizeof sigs);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; i++) {
+                    if (sigs[i] == 1 && !has_ended) {
+                        has_ended = true;
+                        if (stage == RUNNING) {
+                            ended_before_stop = true;
+                            deadline = awake_ms() + RECIPE_DRAIN_MS;
+                        }
+                    }
+                }
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                on[1].fd = -1;
+            }
         }
     }
+    os_unfair_lock_lock(&g_lock);
+    if (g_recipe_wake_fd == wake_w) g_recipe_wake_fd = -1;
+    bool natural_exit_zero = ended_before_stop && exited_zero;
+    bool stop_was_asked = g_recipe_stop_requested;
+    os_unfair_lock_unlock(&g_lock);
     [output.fileHandleForReading closeAndReturnError:nil];
-    if (stage == RUNNING) return RECIPE_ENDED;
-    // What it started in its process group was asked to end when it was, and has as long to; repeat SIGKILL briefly
-    // if survivors keep forking past the stop deadline.
+
+    // If a stop arrived in the same poll batch as leader exit and the recipe did not naturally exit 0, still sweep the group.
+    if (stage == RUNNING && stop_was_asked && !natural_exit_zero) {
+        stopped_by_app = true;
+        stage = ASKED_TO_END;
+        kill_at = awake_ms() + (uint64_t)stop_ms;
+    }
+    if (stage == RUNNING) {
+        if (has_ended) [task waitUntilExit];
+        return RECIPE_ENDED;
+    }
+
+    // Re-signal the group once before the grace loop so a child forked concurrently with the first SIGTERM
+    // does not sit through the entire stop grace; then repeat SIGKILL briefly for fork-racing survivors.
+    kill(-pid, SIGTERM);
     uint64_t kill_end = 0;
     while (kill(-pid, 0) == 0) {
         uint64_t now = awake_ms();
@@ -1204,7 +1459,10 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         }
         usleep(20 * 1000);
     }
-    return RECIPE_TIMED_OUT;
+    if (has_ended) [task waitUntilExit];
+    if (natural_exit_zero) return RECIPE_ENDED;
+    if (timed_out) return RECIPE_TIMED_OUT;
+    return stopped_by_app ? RECIPE_STOPPED : RECIPE_TIMED_OUT;
 }
 
 uint32_t ravine_mac_run_recipe(
@@ -1232,6 +1490,8 @@ uint32_t ravine_mac_run_recipe(
             return 0;
         }
         g_recipe_running = true;
+        g_recipe_stop_requested = false;
+        g_recipe_wake_fd = -1;
         g_recipe_error_len = 0;
         os_unfair_lock_unlock(&g_lock);
 
@@ -1261,6 +1521,8 @@ uint32_t ravine_mac_run_recipe(
                     NSString *text = nil;
                     if (end == RECIPE_TIMED_OUT) {
                         why = timed_out_text(limit_ms, &tail);
+                    } else if (end == RECIPE_STOPPED) {
+                        text = @"The recipe was stopped.";
                     } else if (end == RECIPE_NOT_STARTED) {
                         text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
                     } else {
@@ -1274,12 +1536,34 @@ uint32_t ravine_mac_run_recipe(
                 os_unfair_lock_lock(&g_lock);
                 if (why_len > 0) memcpy(g_recipe_error, why.bytes, why_len);
                 g_recipe_error_len = why_len;
+                g_recipe_wake_fd = -1;
+                g_recipe_stop_requested = false;
                 g_recipe_running = false;
                 push_locked(RAVINE_MAC_RECIPE_DONE, ok ? 1 : 0);
                 os_unfair_lock_unlock(&g_lock);
             }
         });
         return 1;
+    }
+}
+
+uint32_t ravine_mac_recipe_is_running(void) {
+    os_unfair_lock_lock(&g_lock);
+    bool running = g_recipe_running;
+    os_unfair_lock_unlock(&g_lock);
+    return running ? 1u : 0u;
+}
+
+void ravine_mac_stop_recipe(void) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_lock);
+        if (g_recipe_running && !g_recipe_stop_requested) {
+            g_recipe_stop_requested = true;
+            if (g_recipe_wake_fd >= 0) {
+                while (write(g_recipe_wake_fd, "\2", 1) < 0 && errno == EINTR) {}
+            }
+        }
+        os_unfair_lock_unlock(&g_lock);
     }
 }
 
@@ -1292,4 +1576,101 @@ uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap) {
         os_unfair_lock_unlock(&g_lock);
         return fits ? (uint64_t)len : 0;
     }
+}
+
+// MARK: Stateless libravine_client wrappers
+
+static uint64_t rv_copy_buf(const RavineBuf *buf, uint8_t *out, size_t cap) {
+    if (!out || !buf->ptr || buf->len == 0 || buf->len > cap) return 0;
+    memcpy(out, buf->ptr, buf->len);
+    return (uint64_t)buf->len;
+}
+
+uint64_t ravine_mac_text_check(uint32_t kind, const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+    if (kind > (uint32_t)INT32_MAX || (!text && len > 0) || (!out && cap > 0)) return UINT64_MAX;
+    RavineStatus st = ravine_text_check((int32_t)kind, (RavineStr){ .ptr = (const char *)text, .len = len });
+    uint64_t result = 0;
+    if (st.code == RAVINE_OK) {
+        result = 0;
+    } else if (st.code == (int32_t)RAVINE_INVALID_INPUT) {
+        if (st.message.ptr && st.message.len > 0) {
+            if (out && st.message.len <= cap) memcpy(out, st.message.ptr, st.message.len);
+            result = (uint64_t)st.message.len;
+        } else {
+            result = UINT64_MAX;
+        }
+    } else {
+        result = UINT64_MAX;
+    }
+    ravine_buf_free(&st.message);
+    return result;
+}
+
+uint64_t ravine_mac_hosts_infer_name(const uint8_t *target, size_t len, uint8_t *out, size_t cap) {
+    if ((!target && len > 0) || !out || cap == 0) return 0;
+    RavineBuf name = { 0 };
+    RavineStatus st = ravine_hosts_infer_name((RavineStr){ .ptr = (const char *)target, .len = len }, &name);
+    uint64_t written = st.code == RAVINE_OK ? rv_copy_buf(&name, out, cap) : 0;
+    ravine_buf_free(&name);
+    ravine_buf_free(&st.message);
+    return written;
+}
+
+uint64_t ravine_mac_version_info(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    RavineBuf info = { 0 };
+    RavineStatus st = ravine_version_info(&info);
+    uint64_t written = st.code == RAVINE_OK ? rv_copy_buf(&info, out, cap) : 0;
+    ravine_buf_free(&info);
+    ravine_buf_free(&st.message);
+    return written;
+}
+
+uint64_t ravine_mac_extension_files_check(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    uint8_t *out, size_t cap) {
+    if ((!manifest_path && path_len > 0) || (!manifest_json && json_len > 0) || (!out && cap > 0)) {
+        return UINT64_MAX;
+    }
+    RavineStatus st = ravine_extension_files_check(
+        (RavineStr){ .ptr = (const char *)manifest_path, .len = path_len },
+        (RavineStr){ .ptr = (const char *)manifest_json, .len = json_len });
+    uint64_t result = 0;
+    if (st.code == RAVINE_OK) {
+        result = 0;
+    } else if (st.code == (int32_t)RAVINE_INVALID_INPUT) {
+        if (st.message.ptr && st.message.len > 0) {
+            if (out && st.message.len <= cap) memcpy(out, st.message.ptr, st.message.len);
+            result = (uint64_t)st.message.len;
+        } else {
+            result = UINT64_MAX;
+        }
+    } else {
+        result = UINT64_MAX;
+    }
+    ravine_buf_free(&st.message);
+    return result;
+}
+
+uint64_t ravine_mac_extension_refusal_about(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    const uint8_t *reason, size_t reason_len,
+    const uint8_t *field, size_t field_len,
+    uint8_t *out, size_t cap) {
+    if ((!manifest_path && path_len > 0) || (!manifest_json && json_len > 0)
+        || (!reason && reason_len > 0) || (!field && field_len > 0)
+        || !out || cap == 0) return 0;
+    RavineBuf about = { 0 };
+    RavineStatus st = ravine_extension_refusal_about(
+        (RavineStr){ .ptr = (const char *)manifest_path, .len = path_len },
+        (RavineStr){ .ptr = (const char *)manifest_json, .len = json_len },
+        (RavineStr){ .ptr = (const char *)reason, .len = reason_len },
+        (RavineStr){ .ptr = (const char *)field, .len = field_len },
+        &about);
+    uint64_t written = st.code == RAVINE_OK ? rv_copy_buf(&about, out, cap) : 0;
+    ravine_buf_free(&about);
+    ravine_buf_free(&st.message);
+    return written;
 }

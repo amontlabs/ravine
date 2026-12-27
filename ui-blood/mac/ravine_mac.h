@@ -1,8 +1,11 @@
 // The parts of Ravine's window that only macOS can draw or answer, called from Blood.
 //
-// Every function runs on the main thread. Text is UTF-8, given as a pointer and a length and copied
-// before the call returns. `host` is Blood's window handle; a window with no NSWindow (a headless one)
-// is left alone. A function that answers `uint32_t` answers 0 when it did nothing.
+// Every UI and event function runs on the main thread; the stateless libravine_client wrappers
+// (ravine_mac_text_check, ravine_mac_hosts_infer_name, ravine_mac_version_info,
+// ravine_mac_extension_files_check and ravine_mac_extension_refusal_about) may run off the main thread.
+// Text is UTF-8, given as a pointer and a length and copied before the call returns. `host` is Blood's
+// window handle; a window with no NSWindow (a headless one) is left alone. A function that answers
+// `uint32_t` answers 0 when it did nothing.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,7 +15,7 @@
 enum {
     RAVINE_MAC_NONE = 0,
     RAVINE_MAC_APPEARANCE = 1,     // RAVINE_MAC_DARK and the bits after it: how the app must look now
-    RAVINE_MAC_REOPEN = 2,         // the Dock icon was clicked
+    RAVINE_MAC_REOPEN = 2,         // the Dock icon was clicked or Window > Ravine was chosen
     RAVINE_MAC_QUIT = 3,           // 1 when the Mac logs out, restarts or shuts down; wants ravine_mac_answer_quit
     RAVINE_MAC_STATUS_ITEM = 4,    // the menu bar item was clicked
     RAVINE_MAC_SECRET_KEY = 5,     // Return 13, Escape 27, Tab 9 or Shift-Tab 25 in the secret field
@@ -21,6 +24,9 @@ enum {
     RAVINE_MAC_PANE_KEY = 8,       // Escape 27, Tab 9 or Shift-Tab 25 in the text pane
     RAVINE_MAC_PREVIEW_CLOSED = 9, // the `preview` whose window the person closed
     RAVINE_MAC_RECIPE_DONE = 10,   // 1 when ravine_mac_run_recipe succeeded, 0 when it failed
+    RAVINE_MAC_WILL_SLEEP = 11,    // the Mac is about to sleep
+    RAVINE_MAC_DID_WAKE = 12,      // the Mac woke: catch up, reconnect hosts that are not live
+    RAVINE_MAC_BECAME_ACTIVE = 13, // the app came forward: read the servers again
     // Menu commands. ⌘Q is Blood's own item, and reaches Shell.on_quit.
     RAVINE_MAC_NEW_COMPUTER = 32,
     RAVINE_MAC_SERVERS,
@@ -99,11 +105,17 @@ void ravine_mac_secret_resign(uint64_t host);
 void ravine_mac_secret_hide(uint64_t host);
 uint32_t ravine_mac_secret_take(uint64_t host, uint8_t *out, size_t cap, uint64_t *out_len);
 
-// The read-only text pane, placed as the secret field is, and as tall as the window lets it. `mono` text
-// keeps its lines and scrolls sideways; other text wraps.
+// The read-only text pane, in window points from the top left; unlike the secret field it stays
+// anchored to the bottom-right (NSViewMaxYMargin) during resize so it never grows over the inspector.
+// `style` selects how text is drawn: WRAP wraps in IBM Plex Sans, MONO scrolls sideways in IBM Plex Mono,
+// and JSON highlights JSON tokens in IBM Plex Mono up to 16 KiB (falling back to plain mono above 16 KiB).
+enum { RAVINE_MAC_PANE_WRAP = 0, RAVINE_MAC_PANE_MONO = 1, RAVINE_MAC_PANE_JSON = 2 };
 void ravine_mac_text_pane_show(
     uint64_t host, float x, float y, float w, float h,
     const uint8_t *text, size_t text_len, bool mono, bool dark);
+void ravine_mac_text_pane_show_styled(
+    uint64_t handle, float x, float y, float w, float h,
+    const uint8_t *text, size_t len, uint32_t dark, uint32_t style);
 void ravine_mac_text_pane_hide(uint64_t host);
 
 // Opens or brings forward the window that previews a computer's ports at `url`.
@@ -144,9 +156,24 @@ uint64_t ravine_mac_folder(uint32_t which, uint8_t *out, size_t cap);
 uint32_t ravine_mac_quit_choice(void);
 void ravine_mac_keep_quit_choice(uint32_t choice);
 
-// Starts the engine the app holds on `data_dir`, as ravine_launcher_resolve plans it, unless one runs there.
-// Answers 1 when it started one. The engine goes on after the app.
+// Saved height in points of the Overview history split, kept in NSUserDefaults under
+// "ravine.overview.historyHeight" (with "ravine.overview.historyAuto" tracking automatic sizing).
+// Returns `fallback` when unset, automatic, or invalid.
+float ravine_mac_history_height(float fallback);
+void ravine_mac_set_history_height(float h);
+
+// Starts the engine the app holds on `data_dir`, as ravine_launcher_resolve plans it, unless one runs there
+// or a previously launched engine child is still alive and unconnected. Answers 1 when it started one.
+// The engine goes on after the app unless ravine_mac_stop_unconnected_engine ends it before a connection is live.
 uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len);
+
+// Notes that the local engine answered a client (reached live state), clearing the unconnected-engine handle
+// so a later disconnect + quit will never send SIGTERM to a live engine.
+void ravine_mac_engine_answered(void);
+
+// Sends SIGTERM to the engine last started by ravine_mac_start_engine if it has not yet answered and is still
+// our live child, and forgets its handle. For quitting while unconnected; answers 1 when a signal was sent, 0 otherwise.
+uint32_t ravine_mac_stop_unconnected_engine(void);
 
 // Runs `ravine computers setup --recipe ...` off the main thread. Answers 1 when started, 0 when another
 // recipe is already running or a required argument is empty. RAVINE_CLI_BIN overrides `ravine_path` when
@@ -162,14 +189,55 @@ uint32_t ravine_mac_run_recipe(
     const uint8_t *name, size_t name_len,
     const uint8_t *mode, size_t mode_len);
 
+// Answers 1 while a recipe started by ravine_mac_run_recipe is still running, 0 otherwise.
+uint32_t ravine_mac_recipe_is_running(void);
+
+// Requests that an active recipe run and its process group stop (SIGTERM, escalating to SIGKILL if needed).
+// Safe no-op when no recipe is running. Callers quitting the app should wait until
+// ravine_mac_recipe_is_running() == 0 so background process-group cleanup finishes before exit.
+void ravine_mac_stop_recipe(void);
+
 // Writes in `out` the error text of the last failed ravine_mac_run_recipe, 4096 bytes at most and always UTF-8, and
 // answers its length: 0 when empty or `cap` is shorter. It is the end of what the recipe printed, after a line that
 // says so when it was stopped for its time.
 uint64_t ravine_mac_recipe_error(uint8_t *out, size_t cap);
 
+// Buffer-safe wrappers over stateless libravine_client helpers (need no engine, no ravine_client_init, and
+// may run off the main thread). Every RavineBuf is freed before returning.
+//
+// ravine_mac_text_check validates `text` as a RavineTextKind (`kind`):
+//   0          when valid;
+//   1..cap     when refused: writes the refusal reason word (e.g. "invalid", "too_long", "reserved") into `out`;
+//   > cap      when refused and `out` is NULL or `cap` is too small: returns the required byte length;
+//   UINT64_MAX on invalid arguments (unknown `kind`, NULL pointer with nonzero length, `out == NULL && cap > 0`)
+//              or internal error.
+uint64_t ravine_mac_text_check(uint32_t kind, const uint8_t *text, size_t len, uint8_t *out, size_t cap);
+// Output functions copy UTF-8 into `out` and answer its byte length, or 0 when empty, unknown or `cap` is shorter.
+uint64_t ravine_mac_hosts_infer_name(const uint8_t *target, size_t len, uint8_t *out, size_t cap);
+uint64_t ravine_mac_version_info(uint8_t *out, size_t cap);
+// Checks the reading maps and panels a manifest names (fail-closed):
+//   0          when nothing is refused;
+//   1..cap     when refused: writes the refusal JSON {"error","field","file","about"} into `out`;
+//   > cap      when refused and `out` is NULL or `cap` is too small: returns the required byte length;
+//   UINT64_MAX on invalid arguments (NULL pointer with nonzero length) or internal error.
+uint64_t ravine_mac_extension_files_check(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    uint8_t *out, size_t cap);
+uint64_t ravine_mac_extension_refusal_about(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    const uint8_t *reason, size_t reason_len,
+    const uint8_t *field, size_t field_len,
+    uint8_t *out, size_t cap);
+
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
+#if __has_include("../lib/ravine_client.h")
 #include "../lib/ravine_client.h"
+#else
+#include "../../engine/include/ravine_client.h"
+#endif
 
 // Blood's own C interface (pkg/ui/mac/ui_abi.h).
 void *blood_mac_nswindow(uint64_t host);

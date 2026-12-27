@@ -4,7 +4,7 @@
 //   xcrun clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -I$BLOOD/mac shim_tests.m shell_shim.m text_pane.m ../lib/libravine_client.a \
 //     $BLOOD/mac/{shell,metal,a11y}_mac.m -Wl,-framework,{Cocoa,Metal,QuartzCore,CoreText,ImageIO,Carbon} \
 //     -Wl,-framework,{UniformTypeIdentifiers,CoreVideo,IOSurface,Network,WebKit} -o "$OUT/shim_tests"
-//   "$OUT/shim_tests" ../../app/Sources/RavineAppUI/Resources/Fonts [materials.png [test_name]]
+//   "$OUT/shim_tests" ../resources/Fonts [materials.png [test_name]]
 //
 // It answers 0 when every check holds, and names each one that does not. secret_field.m and
 // preview_window.m are included, so that what they keep to themselves can be checked. A whole run ends by
@@ -98,7 +98,7 @@ static bool leaves_objects(void (^call)(void)) {
     CHECK(!leaves); \
 } while (0)
 
-// The fonts this package holds itself, beside those of app/.
+// The fonts this package holds itself in ui-blood/resources/Fonts.
 static const char *own_fonts(void) {
     return [@(__FILE__).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"../resources/Fonts"].UTF8String;
 }
@@ -129,8 +129,12 @@ static bool face_is(NSString *family, double asked, NSString *name, double weigh
 
 static void test_fonts(const char *dir) {
     uint32_t files = ravine_mac_register_fonts((const uint8_t *)dir, strlen(dir));
-    CHECK(files >= 3 && ravine_mac_register_fonts((const uint8_t *)dir, strlen(dir)) == files);
+    CHECK(files >= 4 && ravine_mac_register_fonts((const uint8_t *)dir, strlen(dir)) == files);
     CHECK(ravine_mac_register_fonts(NULL, 0) == 0);
+    // All four IBM Plex font files now live directly in ui-blood/resources/Fonts (no app/ fallback).
+    const char *own = own_fonts();
+    uint32_t own_files = ravine_mac_register_fonts((const uint8_t *)own, strlen(own));
+    CHECK(own_files >= 4 && ravine_mac_register_fonts((const uint8_t *)own, strlen(own)) == own_files);
     // By family and weight, as Blood asks: never the Thin face a variable font has first.
     NSArray *faces = @[@"IBMPlexSans-Regular", @"IBMPlexSans-Medium", @"IBMPlexSans-SemiBold"];
     NSArray *weights = @[@(NSFontWeightRegular), @(NSFontWeightMedium), @(NSFontWeightSemibold)];
@@ -141,9 +145,6 @@ static void test_fonts(const char *dir) {
     }
     CHECK([rv_font(@"IBMPlexMono-Regular", 12).familyName isEqualToString:@"IBM Plex Mono"]);
 
-    // The italic, which this package holds itself. With it there, the family's own face stays upright.
-    const char *own = own_fonts();
-    CHECK(ravine_mac_register_fonts((const uint8_t *)own, strlen(own)) == 1);
     CTFontRef italic = CTFontCreateWithName(CFSTR("IBMPlexMono-Italic"), 12, NULL);
     CHECK([(NSString *)CFBridgingRelease(CTFontCopyPostScriptName(italic)) isEqualToString:@"IBMPlexMono-Italic"]);
     CHECK((CTFontGetSymbolicTraits(italic) & kCTFontTraitItalic) != 0);
@@ -527,13 +528,36 @@ static bool press(CGKeyCode code, CGEventFlags flags) {
 }
 
 static void test_menus(NSMenu *edit, NSInteger edit_items) {
-    CHECK(menu(@"Edit") == edit && [edit itemAtIndex:0].action == @selector(undo:) && edit.numberOfItems == edit_items + 4);
+    CHECK(menu(@"Edit") == edit && [edit itemAtIndex:0].action == @selector(undo:) && edit.numberOfItems == edit_items + 5);
+    NSInteger paste_at = [edit indexOfItemWithTitle:@"Paste"];
+    NSInteger del_at = [edit indexOfItemWithTitle:@"Delete"];
+    NSInteger sel_at = [edit indexOfItemWithTitle:@"Select All"];
+    CHECK(paste_at >= 0 && del_at == paste_at + 1 && sel_at == del_at + 1);
+    CHECK([edit itemAtIndex:del_at].action == @selector(delete:) && [edit itemAtIndex:del_at].target == nil);
+
     NSMutableArray *titles = [NSMutableArray new];
     for (NSMenuItem *item in NSApp.mainMenu.itemArray) [titles addObject:item.submenu.title];
     [titles removeObjectAtIndex:0];
     CHECK([titles isEqual:@[@"File", @"Edit", @"View", @"Go", @"Window"]]);
     CHECK([menu(@"View") indexOfItemWithTitle:@"Enter Full Screen"] > 0);
     CHECK([edit itemWithTitle:@"Find Previous"].keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+
+    NSMenu *app = [NSApp.mainMenu itemAtIndex:0].submenu;
+    NSMenuItem *about = [app itemAtIndex:0];
+    CHECK([about.title isEqualToString:@"About Ravine"] && about.action == @selector(orderFrontStandardAboutPanel:) && about.target == nil);
+    NSMenuItem *services = [app itemWithTitle:@"Services"];
+    CHECK(services != nil && services.submenu != nil && NSApp.servicesMenu == services.submenu);
+    CHECK([app itemWithTitle:@"Settings…"].tag == RAVINE_MAC_SETTINGS);
+
+    NSMenu *win = menu(@"Window");
+    CHECK(win != nil);
+    NSMenuItem *front = [win itemWithTitle:@"Bring All to Front"];
+    CHECK(front != nil && front.action == @selector(arrangeInFront:) && front.target == nil);
+    NSInteger ravine_at = [win indexOfItemWithTitle:@"Ravine"];
+    CHECK(ravine_at >= 0 && [win itemAtIndex:ravine_at].tag == RAVINE_MAC_REOPEN);
+    drain();
+    [win performActionForItemAtIndex:ravine_at];
+    CHECK(next_is(RAVINE_MAC_REOPEN, 0));
 
     uint64_t ids[9] = {70, 71, 72, 73, 74, 75, 76, 77, 78};
     const char *names = "a\nb\nc\nd\ne\nf\ng\nh\ni";
@@ -561,9 +585,61 @@ static void test_menus(NSMenu *edit, NSInteger edit_items) {
     ravine_mac_set_menus(ids, 2, NULL, 0, RAVINE_MAC_CAN_RECONNECT | RAVINE_MAC_QUIT_STOPS);
     CHECK(menu(@"Go").numberOfItems == 5);
     CHECK(press(kVK_ANSI_R, kCGEventFlagMaskCommand) && next_is(RAVINE_MAC_RECONNECT, 0));
-    NSMenu *app = [NSApp.mainMenu itemAtIndex:0].submenu;
     [app update];
     CHECK([app indexOfItemWithTitle:@"Quit and Keep Running"] == app.numberOfItems - 1);
+}
+
+static void test_power_and_activation(void) {
+    CHECK(RAVINE_MAC_WILL_SLEEP == 11 && RAVINE_MAC_DID_WAKE == 12 && RAVINE_MAC_BECAME_ACTIVE == 13);
+    drain();
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspace postNotificationName:NSWorkspaceWillSleepNotification object:NSWorkspace.sharedWorkspace];
+    [workspace postNotificationName:NSWorkspaceDidWakeNotification object:NSWorkspace.sharedWorkspace];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:[NSObject new]];
+    CHECK(next_is(RAVINE_MAC_WILL_SLEEP, 0));
+    CHECK(next_is(RAVINE_MAC_DID_WAKE, 0));
+    CHECK(next_is(RAVINE_MAC_BECAME_ACTIVE, 0));
+    CHECK(next_is(RAVINE_MAC_NONE, 0));
+
+    // Consecutive duplicates of lifecycle events coalesce into one.
+    [workspace postNotificationName:NSWorkspaceDidWakeNotification object:NSWorkspace.sharedWorkspace];
+    [workspace postNotificationName:NSWorkspaceDidWakeNotification object:NSWorkspace.sharedWorkspace];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+    CHECK(next_is(RAVINE_MAC_DID_WAKE, 0));
+    CHECK(next_is(RAVINE_MAC_BECAME_ACTIVE, 0));
+    CHECK(next_is(RAVINE_MAC_NONE, 0));
+
+    // When the queue is full of ordinary events, DID_WAKE evicts the oldest ordinary event and still arrives.
+    for (uint32_t i = 0; i < 256; i++) rv_push(RAVINE_MAC_PANE_KEY, i);
+    [workspace postNotificationName:NSWorkspaceDidWakeNotification object:NSWorkspace.sharedWorkspace];
+    CHECK(next_is(RAVINE_MAC_PANE_KEY, 1));
+    bool keys_ok = true;
+    for (uint32_t i = 2; i < 256; i++) keys_ok = keys_ok && next_is(RAVINE_MAC_PANE_KEY, i);
+    CHECK(keys_ok && next_is(RAVINE_MAC_DID_WAKE, 0) && next_is(RAVINE_MAC_NONE, 0));
+
+    // Even when the queue is full of lifecycle events, a new lifecycle event evicts the oldest lifecycle
+    // event so the latest DID_WAKE always lands, and critical events can still evict them too.
+    for (uint32_t i = 0; i < 256; i++) rv_push(i % 2 ? RAVINE_MAC_WILL_SLEEP : RAVINE_MAC_DID_WAKE, 0);
+    CHECK(rv_push(RAVINE_MAC_BECAME_ACTIVE, 0));
+    // Oldest lifecycle event (index 0: DID_WAKE) was evicted, leaving WILL_SLEEP at front and BECAME_ACTIVE at tail.
+    CHECK(next_is(RAVINE_MAC_WILL_SLEEP, 0));
+    uint32_t last_kind = RAVINE_MAC_NONE;
+    for (uint64_t a = 0, k = 0; (k = ravine_mac_poll_event(&a)) != RAVINE_MAC_NONE;) last_kind = k;
+    CHECK(last_kind == RAVINE_MAC_BECAME_ACTIVE);
+
+    for (uint32_t i = 0; i < 256; i++) rv_push(i % 2 ? RAVINE_MAC_WILL_SLEEP : RAVINE_MAC_DID_WAKE, 0);
+    CHECK(rv_push(RAVINE_MAC_RECIPE_DONE, 1));
+    drain();
+
+    // Critical events prefer evicting ordinary events before older lifecycle events.
+    CHECK(rv_push(RAVINE_MAC_WILL_SLEEP, 0));
+    for (uint32_t i = 1; i < 256; i++) rv_push(RAVINE_MAC_PANE_KEY, i);
+    CHECK(rv_push(RAVINE_MAC_RECIPE_DONE, 1));
+    CHECK(next_is(RAVINE_MAC_WILL_SLEEP, 0));
+    CHECK(next_is(RAVINE_MAC_PANE_KEY, 2)); // PANE_KEY 1 evicted, not WILL_SLEEP
+    drain();
 }
 
 // Events reach Blood's loop through the pipe it watches: one byte for any number of them.
@@ -896,6 +972,22 @@ static void draw(NSView *view) {
     [view cacheDisplayInRect:view.bounds toBitmapImageRep:[view bitmapImageRepForCachingDisplayInRect:view.bounds]];
 }
 
+static uint32_t srgb_hex(NSColor *color) {
+    NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!c) return 0xffffffffu;
+    uint32_t r = (uint32_t)lround(c.redComponent * 255.0);
+    uint32_t g = (uint32_t)lround(c.greenComponent * 255.0);
+    uint32_t b = (uint32_t)lround(c.blueComponent * 255.0);
+    return (r << 16) | (g << 8) | b;
+}
+
+static uint32_t token_hex(NSTextView *view, NSString *needle) {
+    NSRange at = [view.string rangeOfString:needle];
+    if (at.location == NSNotFound) return 0xffffffffu;
+    NSColor *col = [view.textStorage attribute:NSForegroundColorAttributeName atIndex:at.location effectiveRange:NULL];
+    return srgb_hex(col);
+}
+
 static void test_pane(void) {
     NSMutableString *log = [NSMutableString new];
     for (int i = 0; i < 400; i++) [log appendFormat:@"{\"line\": %d, \"text\": \"%@\"}\n", i, [@"" stringByPaddingToLength:300 withString:@"wide " startingAtIndex:0]];
@@ -906,6 +998,13 @@ static void test_pane(void) {
     NSTextView *view = pane.documentView;
     CHECK([view.string isEqualToString:log] && !view.editable && view.selectable && view.usesFindBar);
     CHECK([view.font.familyName isEqualToString:@"IBM Plex Mono"]);
+    // Live-resize safety: anchored bottom-right (NSViewMinXMargin | NSViewMaxYMargin), never NSViewHeightSizable.
+    CHECK(pane.autoresizingMask == (NSViewMinXMargin | NSViewMaxYMargin));
+    NSRect was_win = window().frame;
+    CGFloat x_before = NSMinX(pane.frame), y_before = NSMinY(pane.frame), h_before = NSHeight(pane.frame);
+    [window() setFrame:NSMakeRect(NSMinX(was_win), NSMinY(was_win), NSWidth(was_win) + 60, NSHeight(was_win) + 120) display:NO];
+    CHECK(NSHeight(pane.frame) == h_before && NSMinY(pane.frame) == y_before && NSMinX(pane.frame) == x_before + 60);
+    [window() setFrame:was_win display:NO];
     draw(pane);
     CHECK(NSWidth(view.frame) > 1000 && NSHeight(view.frame) > 4000);
     view.selectedRange = NSMakeRange(5, 7);
@@ -944,6 +1043,110 @@ static void test_pane(void) {
     ravine_mac_text_pane_show(0, 440, 100, 340, 400, text, log.length, true, true);
     ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, NULL, 9, true, true);
     CHECK([((NSTextView *)((NSScrollView *)rv_overlay(g_host, kind)).documentView).string isEqualToString:@""]);
+    ravine_mac_text_pane_hide(g_host);
+}
+
+static void test_pane_json_highlight(void) {
+    Class kind = NSClassFromString(@"RavineTextPane");
+    const char *sample = "{\"key\":\"val\\\"q\",\"num\":-42.5e2,\"ok\":true,\"no\":false,\"nil\":null,\"arr\":[1,2]}";
+    size_t slen = strlen(sample);
+    bool hc = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    uint32_t dark_punct = hc ? 0xB4BBC8 : 0xA1A8B5;
+    uint32_t light_punct = hc ? 0x3F4654 : 0x525965;
+
+    // Dark JSON palette (Palette.swift: ink2=A1A8B5/HC B4BBC8, synFn=93C5FD, synStr=86EFAC, synNum=FDBA74, synKw=F9A8D4).
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)sample, slen, 1, RAVINE_MAC_PANE_JSON);
+    NSScrollView *pane = rv_overlay(g_host, kind);
+    NSTextView *view = pane.documentView;
+    CHECK(pane != nil && pane.autoresizingMask == (NSViewMinXMargin | NSViewMaxYMargin));
+    CHECK(view.richText && [view.font.familyName isEqualToString:@"IBM Plex Mono"]);
+    CHECK([view.writablePasteboardTypes isEqual:@[NSPasteboardTypeString]]);
+    CHECK(token_hex(view, @"{") == dark_punct);
+    CHECK(token_hex(view, @"\"key\"") == 0x93C5FD);
+    CHECK(token_hex(view, @"\"val\\\"q\"") == 0x86EFAC);
+    CHECK(token_hex(view, @"-42.5e2") == 0xFDBA74);
+    CHECK(token_hex(view, @"true") == 0xF9A8D4);
+    CHECK(token_hex(view, @"false") == 0xF9A8D4);
+    CHECK(token_hex(view, @"null") == 0xF9A8D4);
+
+    // Light JSON palette (ink2=525965/HC 3F4654, synFn=1A46C4, synStr=15603A, synNum=9A3412, synKw=9D174D), preserving selection.
+    view.selectedRange = NSMakeRange(2, 3);
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)sample, slen, 0, RAVINE_MAC_PANE_JSON);
+    CHECK(NSEqualRanges(view.selectedRange, NSMakeRange(2, 3)));
+    CHECK(token_hex(view, @"{") == light_punct);
+    CHECK(token_hex(view, @"\"key\"") == 0x1A46C4);
+    CHECK(token_hex(view, @"\"val\\\"q\"") == 0x15603A);
+    CHECK(token_hex(view, @"-42.5e2") == 0x9A3412);
+    CHECK(token_hex(view, @"true") == 0x9D174D);
+    CHECK(token_hex(view, @"false") == 0x9D174D);
+    CHECK(token_hex(view, @"null") == 0x9D174D);
+
+    // UTF-16 surrogate pairs / emoji / ZWJ sequences, escaped backslashes/quotes/unicode, colons inside URLs,
+    // and truncated JSON with trailing lone backslash.
+    const char *tricky = "{\"🔑\":\"🚀👨\u200d👩\u200d👧\u200d👦\",\"bs\":\"a\\\\b\",\"u\":\"http://a:80\",\"esc\":\"\\u00e9\"}";
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)tricky, strlen(tricky), 1, RAVINE_MAC_PANE_JSON);
+    CHECK(token_hex(view, @"\"🔑\"") == 0x93C5FD);
+    CHECK(token_hex(view, @"\"🚀") == 0x86EFAC);
+    CHECK(token_hex(view, @"\"bs\"") == 0x93C5FD);
+    CHECK(token_hex(view, @"\"a\\\\b\"") == 0x86EFAC);
+    CHECK(token_hex(view, @"\"u\"") == 0x93C5FD);
+    CHECK(token_hex(view, @"\"http://a:80\"") == 0x86EFAC);
+    CHECK(token_hex(view, @"\"esc\"") == 0x93C5FD);
+    CHECK(token_hex(view, @"\"\\u00e9\"") == 0x86EFAC);
+
+    const char *trunc = "{\"a\":\"unterminated\\";
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)trunc, strlen(trunc), 1, RAVINE_MAC_PANE_JSON);
+    CHECK(view.richText && token_hex(view, @"\"a\"") == 0x93C5FD && token_hex(view, @"\"unterminated") == 0x86EFAC);
+
+    // Switching the same text from JSON to plain mono (style 1) clears EVERY syntax color attribute across textStorage.
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)sample, slen, 1, RAVINE_MAC_PANE_JSON);
+    CHECK(view.richText && token_hex(view, @"\"key\"") == 0x93C5FD);
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)sample, slen, 1, RAVINE_MAC_PANE_MONO);
+    CHECK(!view.richText && [view.font.familyName isEqualToString:@"IBM Plex Mono"]);
+    __block NSUInteger color_runs = 0;
+    [view.textStorage enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0, view.textStorage.length) options:0
+        usingBlock:^(id val, NSRange range, BOOL *stop) { (void)val, (void)range, (void)stop; color_runs++; }];
+    CHECK(color_runs == 1);
+    CHECK(token_hex(view, @"\"key\"") != 0x93C5FD && token_hex(view, @"true") != 0xF9A8D4);
+
+    // Exact 16 KiB boundary (16384 bytes) highlights; 16385 bytes falls back cleanly to plain mono.
+    NSMutableString *exact = [NSMutableString stringWithString:@"{\"k\":\""];
+    while (exact.length < 16384 - 2) [exact appendString:@"a"];
+    [exact appendString:@"\"}"];
+    CHECK(exact.length == 16384);
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)exact.UTF8String, exact.length, 1, RAVINE_MAC_PANE_JSON);
+    CHECK(view.richText && token_hex(view, @"\"k\"") == 0x93C5FD && token_hex(view, @"\"aaa") == 0x86EFAC);
+
+    NSMutableString *over = [NSMutableString stringWithString:@"{\"k\":\""];
+    while (over.length < 16385 - 2) [over appendString:@"a"];
+    [over appendString:@"\"}"];
+    CHECK(over.length == 16385);
+    ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)over.UTF8String, over.length, 1, RAVINE_MAC_PANE_JSON);
+    CHECK(!view.richText && [view.font.familyName isEqualToString:@"IBM Plex Mono"] && view.horizontallyResizable);
+
+    // Real [view copy:nil] into a private pasteboard (never generalPasteboard) writes exact plain text
+    // and ZERO RTF/RTFD in all three styles: JSON, MONO, and WRAP.
+    {
+        NSPasteboard *priv = [NSPasteboard pasteboardWithUniqueName];
+        Method gp = class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard));
+        IMP orig_gp = method_getImplementation(gp);
+        uint32_t styles[3] = { RAVINE_MAC_PANE_JSON, RAVINE_MAC_PANE_MONO, RAVINE_MAC_PANE_WRAP };
+        for (int s = 0; s < 3; s++) {
+            ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)sample, slen, 1, styles[s]);
+            NSRange sel = [view.string rangeOfString:@"\"key\":\"val\\\"q\""];
+            CHECK(sel.location != NSNotFound);
+            view.selectedRange = sel;
+            [priv clearContents];
+            method_setImplementation(gp, imp_implementationWithBlock(^NSPasteboard *(id cls) { (void)cls; return priv; }));
+            [view copy:nil];
+            method_setImplementation(gp, orig_gp);
+            NSString *copied = [priv stringForType:NSPasteboardTypeString];
+            CHECK([copied isEqualToString:@"\"key\":\"val\\\"q\""]);
+            CHECK([priv dataForType:NSPasteboardTypeRTF] == nil && [priv dataForType:NSPasteboardTypeRTFD] == nil);
+        }
+        [priv releaseGlobally];
+    }
+
     ravine_mac_text_pane_hide(g_host);
 }
 
@@ -1338,10 +1541,208 @@ static void test_mac_answers(void) {
     ravine_mac_keep_quit_choice(3);
     CHECK(ravine_mac_quit_choice() == 2);
 
+    // History split height persisted under ravine.overview.historyHeight & historyAuto.
+    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+    [defs removeObjectForKey:@"ravine.overview.historyHeight"];
+    [defs removeObjectForKey:@"ravine.overview.historyAuto"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    // Parity with OverviewView.swift: height present with absent historyAuto (or non-NSNumber) stays automatic (fallback).
+    [defs setDouble:300.0 forKey:@"ravine.overview.historyHeight"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    [defs setObject:@"false" forKey:@"ravine.overview.historyAuto"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    [defs removeObjectForKey:@"ravine.overview.historyAuto"];
+    ravine_mac_set_history_height(312.5f);
+    CHECK(ravine_mac_history_height(240.0f) == 312.5f);
+    CHECK([defs doubleForKey:@"ravine.overview.historyHeight"] == 312.5);
+    CHECK([defs objectForKey:@"ravine.overview.historyAuto"] != nil && ![defs boolForKey:@"ravine.overview.historyAuto"]);
+    ravine_mac_set_history_height(0.0f);
+    ravine_mac_set_history_height(-12.0f);
+    ravine_mac_set_history_height(NAN);
+    ravine_mac_set_history_height(INFINITY);
+    CHECK(ravine_mac_history_height(240.0f) == 312.5f);
+    // Reject non-numeric, boolean, overflow, underflow-to-zero, and historyAuto == YES.
+    [defs setObject:@YES forKey:@"ravine.overview.historyHeight"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    [defs setObject:@"bad" forKey:@"ravine.overview.historyHeight"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    [defs setDouble:1e300 forKey:@"ravine.overview.historyHeight"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    [defs setDouble:1e-300 forKey:@"ravine.overview.historyHeight"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    ravine_mac_set_history_height(312.5f);
+    [defs setBool:YES forKey:@"ravine.overview.historyAuto"];
+    CHECK(ravine_mac_history_height(240.0f) == 240.0f);
+    ravine_mac_set_history_height(280.0f);
+    CHECK(ravine_mac_history_height(240.0f) == 280.0f);
+
     // No engine is started where the person says none is.
     setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
     CHECK(ravine_mac_start_engine((const uint8_t *)"/tmp/ravine-shim-tests", 22) == 0);
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+}
+
+static void test_unconnected_engine_stop(void) {
+    CHECK(ravine_mac_stop_unconnected_engine() == 0);
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *dataDir = [folder stringByAppendingPathComponent:@"data"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dataDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *script = [folder stringByAppendingPathComponent:@"fake-engine.sh"];
+    NSString *startedFile = [dataDir stringByAppendingPathComponent:@"started"];
+    NSString *stoppedFile = [dataDir stringByAppendingPathComponent:@"stopped"];
+    NSString *body = @"#!/bin/sh\n"
+                     "DATA=\"$2\"\n"
+                     "trap 'touch \"$DATA/stopped\"; exit 0' TERM\n"
+                     "echo $$ > \"$DATA/started\"\n"
+                     "i=0\n"
+                     "while [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n";
+    CHECK([body writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(chmod(script.UTF8String, 0700) == 0);
+
+    unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+    setenv("RAVINE_ENGINE_BIN", script.UTF8String, 1);
+    CHECK(ravine_mac_start_engine((const uint8_t *)dataDir.UTF8String, strlen(dataDir.UTF8String)) == 1);
+    CHECK(wait_for(^bool { return [NSFileManager.defaultManager fileExistsAtPath:startedFile]; }));
+    // Duplicate start while first child lives must be rejected so we never lose track of the first child.
+    CHECK(ravine_mac_start_engine((const uint8_t *)dataDir.UTF8String, strlen(dataDir.UTF8String)) == 0);
+    CHECK(ravine_mac_stop_unconnected_engine() == 1);
+    CHECK(wait_for(^bool { return [NSFileManager.defaultManager fileExistsAtPath:stoppedFile]; }));
+    // Second call is a clean no-op: stored handle was cleared.
+    CHECK(ravine_mac_stop_unconnected_engine() == 0);
+
+    // Once the engine goes live (ravine_mac_engine_answered), a later stop_unconnected_engine must NEVER signal it.
+    [NSFileManager.defaultManager removeItemAtPath:startedFile error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:stoppedFile error:nil];
+    CHECK(ravine_mac_start_engine((const uint8_t *)dataDir.UTF8String, strlen(dataDir.UTF8String)) == 1);
+    CHECK(wait_for(^bool {
+        return [NSString stringWithContentsOfFile:startedFile encoding:NSUTF8StringEncoding error:nil].intValue > 1;
+    }));
+    pid_t live_pid = [NSString stringWithContentsOfFile:startedFile encoding:NSUTF8StringEncoding error:nil].intValue;
+    CHECK(live_pid > 1 && kill(live_pid, 0) == 0);
+    ravine_mac_engine_answered();
+    CHECK(ravine_mac_stop_unconnected_engine() == 0);
+    wait_up_to(0.1, ^bool { return false; });
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:stoppedFile] && kill(live_pid, 0) == 0);
+    if (live_pid > 1) kill(live_pid, SIGTERM);
+    CHECK(live_pid > 1 && wait_for(^bool { return kill(live_pid, 0) != 0; }));
+
+    // A child that already exited on its own is reaped deterministically and not signalled.
+    NSString *fastScript = [folder stringByAppendingPathComponent:@"fast-engine.sh"];
+    NSString *fastPidFile = [dataDir stringByAppendingPathComponent:@"fast.pid"];
+    NSString *fastBody = [NSString stringWithFormat:@"#!/bin/sh\necho $$ > '%@'\nexit 0\n", fastPidFile];
+    CHECK([fastBody writeToFile:fastScript atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(chmod(fastScript.UTF8String, 0700) == 0);
+    setenv("RAVINE_ENGINE_BIN", fastScript.UTF8String, 1);
+    CHECK(ravine_mac_start_engine((const uint8_t *)dataDir.UTF8String, strlen(dataDir.UTF8String)) == 1);
+    CHECK(wait_for(^bool {
+        return [NSString stringWithContentsOfFile:fastPidFile encoding:NSUTF8StringEncoding error:nil].intValue > 1;
+    }));
+    pid_t fast_pid = [NSString stringWithContentsOfFile:fastPidFile encoding:NSUTF8StringEncoding error:nil].intValue;
+    CHECK(fast_pid > 1 && wait_for(^bool { return kill(fast_pid, 0) != 0; }));
+    CHECK(ravine_mac_stop_unconnected_engine() == 0);
+
+    unsetenv("RAVINE_ENGINE_BIN");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+static void test_client_wrappers(void) {
+    uint8_t out[4096];
+    uint64_t n = 0;
+
+    // 1. ravine_mac_text_check (0 = valid, 1..cap = refusal reason written, >cap = too small, UINT64_MAX = bad args)
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"STRIPE_KEY", 10, out, sizeof out) == 0);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"STRIPE_KEY", 10, NULL, 0) == 0);
+    n = ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"bad-var", 7, out, sizeof out);
+    CHECK(n > 0 && n <= sizeof out && [rv_text(out, n) isEqualToString:@"invalid"]);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"bad-var", 7, NULL, 0) == n);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_SERVICE_PORT, (const uint8_t *)"8080", 4, out, sizeof out) == 0);
+    n = ravine_mac_text_check(RAVINE_TEXT_SERVICE_PORT, (const uint8_t *)"80", 2, out, sizeof out);
+    CHECK(n > 0 && [rv_text(out, n) isEqualToString:@"invalid"]);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)"proj/app", 8, out, sizeof out) == 0);
+    n = ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)".ravine/x", 9, out, sizeof out);
+    CHECK(n == 8 && [rv_text(out, n) isEqualToString:@"reserved"]);
+    // Short cap on refusal returns full required length (> cap), never 0!
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)".ravine/x", 9, out, 3) == 8);
+    n = ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)"/etc/passwd", 11, out, sizeof out);
+    CHECK(n == 8 && [rv_text(out, n) isEqualToString:@"absolute"]);
+    n = ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)"", 0, out, sizeof out);
+    CHECK(n == 5 && [rv_text(out, n) isEqualToString:@"empty"]);
+    NSMutableString *longPath = [NSMutableString new];
+    while (longPath.length < 300) [longPath appendString:@"a"];
+    n = ravine_mac_text_check(RAVINE_TEXT_GUEST_PATH, (const uint8_t *)longPath.UTF8String, longPath.length, out, sizeof out);
+    CHECK(n == 8 && [rv_text(out, n) isEqualToString:@"too_long"]);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_PORT_RANGE, (const uint8_t *)"5170-5180", 9, out, sizeof out) == 0);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_PORT_RANGE, (const uint8_t *)"abc", 3, NULL, 0) > 0);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_LINK, (const uint8_t *)"https://example.com", 19, out, sizeof out) == 0);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_LINK, (const uint8_t *)"javascript:alert(1)", 19, NULL, 0) > 0);
+    CHECK(ravine_mac_text_check(0, (const uint8_t *)"x", 1, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_mac_text_check(UINT32_MAX, (const uint8_t *)"x", 1, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, NULL, 5, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"FOO", 3, NULL, 16) == UINT64_MAX);
+
+    // 2. ravine_mac_hosts_infer_name
+    n = ravine_mac_hosts_infer_name((const uint8_t *)"me@atlas.example.com", 20, out, sizeof out);
+    CHECK(n == 5 && [rv_text(out, n) isEqualToString:@"atlas"]);
+    n = ravine_mac_hosts_infer_name((const uint8_t *)"me@dev.example.com", 18, out, sizeof out);
+    CHECK(n == 7 && [rv_text(out, n) isEqualToString:@"dev-box"]);
+    CHECK(ravine_mac_hosts_infer_name((const uint8_t *)"!!!", 3, out, sizeof out) == 0);
+    CHECK(ravine_mac_hosts_infer_name((const uint8_t *)"me@dev.example.com", 18, out, 2) == 0);
+    CHECK(ravine_mac_hosts_infer_name((const uint8_t *)"me@dev.example.com", 18, NULL, sizeof out) == 0);
+    CHECK(ravine_mac_hosts_infer_name(NULL, 5, out, sizeof out) == 0);
+
+    // 3. ravine_mac_version_info
+    n = ravine_mac_version_info(out, sizeof out);
+    CHECK(n > 0);
+    NSDictionary *ver = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:n] options:0 error:nil];
+    CHECK([ver isKindOfClass:NSDictionary.class] && ver[@"version"] != nil && ver[@"protocol"] != nil && ver[@"min_protocol"] != nil && [ver[@"versions"] isKindOfClass:NSArray.class]);
+    CHECK(ravine_mac_version_info(out, 4) == 0 && ravine_mac_version_info(NULL, sizeof out) == 0);
+
+    // 4. ravine_mac_extension_files_check
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *mpath = [folder stringByAppendingPathComponent:@"ext.json"];
+    const char *manifest = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"ext\",\"name\":\"Ext\",\"decoders\":[\"a.rvn\"]}";
+    CHECK(ravine_mac_extension_files_check((const uint8_t *)mpath.UTF8String, strlen(mpath.UTF8String),
+        (const uint8_t *)manifest, strlen(manifest), out, sizeof out) == 0);
+    NSString *badRvn = @"reading t\nroute ends \"/t\"\nframing json,\nrequest { on string a { } }\n";
+    CHECK([badRvn writeToFile:[folder stringByAppendingPathComponent:@"a.rvn"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    n = ravine_mac_extension_files_check((const uint8_t *)mpath.UTF8String, strlen(mpath.UTF8String),
+        (const uint8_t *)manifest, strlen(manifest), out, sizeof out);
+    CHECK(n > 0);
+    NSDictionary *ref = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:n] options:0 error:nil];
+    CHECK([ref isKindOfClass:NSDictionary.class] && [ref[@"error"] isEqualToString:@"syntax"]
+        && [ref[@"file"] isEqualToString:@"a.rvn"] && [ref[@"about"] isKindOfClass:NSString.class] && [ref[@"about"] length] > 0);
+    // Buffer too small on a refused manifest must NEVER fail open (returns required size > cap, never 0!).
+    CHECK(ravine_mac_extension_files_check((const uint8_t *)mpath.UTF8String, strlen(mpath.UTF8String),
+        (const uint8_t *)manifest, strlen(manifest), out, 4) == n);
+    CHECK(ravine_mac_extension_files_check((const uint8_t *)mpath.UTF8String, strlen(mpath.UTF8String),
+        (const uint8_t *)manifest, strlen(manifest), NULL, 0) == n);
+    CHECK(ravine_mac_extension_files_check((const uint8_t *)mpath.UTF8String, strlen(mpath.UTF8String),
+        (const uint8_t *)manifest, strlen(manifest), NULL, sizeof out) == UINT64_MAX);
+    CHECK(ravine_mac_extension_files_check(NULL, 3, (const uint8_t *)manifest, strlen(manifest), out, sizeof out) == UINT64_MAX);
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+
+    // 5. ravine_mac_extension_refusal_about
+    const char *bad_host = "{\n  \"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme\",\"presets\":{\"hosts\":[\"not a host\"]}\n}";
+    n = ravine_mac_extension_refusal_about(
+        (const uint8_t *)"acme.json", 9,
+        (const uint8_t *)bad_host, strlen(bad_host),
+        (const uint8_t *)"badHost", 7,
+        (const uint8_t *)"presets.hosts[0]", 16,
+        out, sizeof out);
+    CHECK(n > 0 && [rv_text(out, n) hasPrefix:@"acme.json, line 2 (badHost at presets.hosts[0]): "]);
+    CHECK(ravine_mac_extension_refusal_about(
+        (const uint8_t *)"acme.json", 9, (const uint8_t *)bad_host, strlen(bad_host),
+        (const uint8_t *)"unknownReason", 13, (const uint8_t *)"", 0, out, sizeof out) == 0);
+    CHECK(ravine_mac_extension_refusal_about(
+        (const uint8_t *)"acme.json", 9, (const uint8_t *)bad_host, strlen(bad_host),
+        (const uint8_t *)"badHost", 7, (const uint8_t *)"presets.hosts[0]", 16, out, 4) == 0);
+    CHECK(ravine_mac_extension_refusal_about(
+        (const uint8_t *)"acme.json", 9, (const uint8_t *)bad_host, strlen(bad_host),
+        (const uint8_t *)"badHost", 7, (const uint8_t *)"presets.hosts[0]", 16, NULL, sizeof out) == 0);
+    CHECK(ravine_mac_extension_refusal_about(
+        NULL, 2, (const uint8_t *)bad_host, strlen(bad_host),
+        (const uint8_t *)"badHost", 7, (const uint8_t *)"", 0, out, sizeof out) == 0);
 }
 
 // What the preview proxy at `port` answers for `path`: a page that looks for a port of the Mac, then puts what
@@ -1459,6 +1860,7 @@ static void test_leaves_nothing(void) {
     memset_s(out, sizeof out, 0, sizeof out);
     LEAVES_NOTHING(ravine_mac_secret_hide(g_host));
     LEAVES_NOTHING(ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, text, 3, true, true));
+    LEAVES_NOTHING(ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)"{\"a\":1}", 7, 1, RAVINE_MAC_PANE_JSON));
     LEAVES_NOTHING(ravine_mac_text_pane_hide(g_host));
     uint32_t ports[] = {3000u << 16 | 49152}, *port = ports;
     LEAVES_NOTHING(open_preview(8, 1, "", "http://3000.c7.localhost:49152/"));
@@ -1475,11 +1877,22 @@ static void test_leaves_nothing(void) {
     LEAVES_NOTHING(ravine_mac_folder(RAVINE_MAC_FOLDER_PROGRAMS, into, 256));
     LEAVES_NOTHING(ravine_mac_quit_choice());
     LEAVES_NOTHING(ravine_mac_keep_quit_choice(0));
+    LEAVES_NOTHING(ravine_mac_history_height(200.0f));
+    LEAVES_NOTHING(ravine_mac_set_history_height(250.0f));
     setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
     LEAVES_NOTHING(ravine_mac_start_engine((const uint8_t *)"/tmp/ravine-shim-tests", 22));
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+    LEAVES_NOTHING(ravine_mac_engine_answered());
+    LEAVES_NOTHING(ravine_mac_stop_unconnected_engine());
     LEAVES_NOTHING(ravine_mac_run_recipe(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0));
+    LEAVES_NOTHING(ravine_mac_recipe_is_running());
+    LEAVES_NOTHING(ravine_mac_stop_recipe());
     LEAVES_NOTHING(ravine_mac_recipe_error(into, 256));
+    LEAVES_NOTHING(ravine_mac_text_check(RAVINE_TEXT_ENV_VAR, (const uint8_t *)"FOO", 3, into, 256));
+    LEAVES_NOTHING(ravine_mac_hosts_infer_name((const uint8_t *)"me@dev.example.com", 18, into, 256));
+    LEAVES_NOTHING(ravine_mac_version_info(into, 256));
+    LEAVES_NOTHING(ravine_mac_extension_files_check(NULL, 0, (const uint8_t *)"{}", 2, into, 256));
+    LEAVES_NOTHING(ravine_mac_extension_refusal_about((const uint8_t *)"a.json", 6, (const uint8_t *)"{}", 2, (const uint8_t *)"badHost", 7, NULL, 0, into, 256));
     drain();
 }
 
@@ -1898,6 +2311,93 @@ static void test_recipe_limit(void) {
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
+static void test_recipe_stop(void) {
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    ravine_mac_stop_recipe(); // safe no-op when idle
+    CHECK(ravine_mac_recipe_is_running() == 0);
+
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    bool ok = false;
+
+    // Active recipe with a grandchild in its process group: stop_recipe terminates the whole group cleanly.
+    CHECK(begun_recipe(folder, NULL, @"(exec sh -c 'echo $$ > pid; touch begun; sleep 30') &\nwait\nsleep 30\n"));
+    CHECK(ravine_mac_recipe_is_running() == 1);
+    pid_t child = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:@"pid"] encoding:NSUTF8StringEncoding error:nil].intValue;
+    CHECK(child > 1 && kill(child, 0) == 0);
+    ravine_mac_stop_recipe();
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    CHECK([recipe_said() isEqualToString:@"The recipe was stopped."]);
+    bool child_gone = child > 1 && wait_up_to(1, ^bool { return kill(child, 0) != 0; });
+    CHECK(child_gone);
+    if (child > 1 && !child_gone) kill(-getpgid(child), SIGKILL);
+
+    // Even a SIGTERM-ignoring recipe is escalated to SIGKILL and cleaned up by stop_recipe.
+    // Hold the shim clock while /bin/sh starts (as in test_recipe_group) so stop_recipe, not timeout, triggers the stop.
+    g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CHECK(begun_recipe(folder, "400", @"trap '' TERM\n(trap '' TERM; exec sh -c 'echo $$ > pid2; touch begun; sleep 30') &\nwait\nsleep 30\n"));
+    CHECK(ravine_mac_recipe_is_running() == 1);
+    pid_t stubborn = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:@"pid2"] encoding:NSUTF8StringEncoding error:nil].intValue;
+    CHECK(stubborn > 1 && kill(stubborn, 0) == 0);
+    ravine_mac_stop_recipe();
+    g_held_ns = 0;
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    CHECK([recipe_said() isEqualToString:@"The recipe was stopped."]);
+    bool stubborn_gone = stubborn > 1 && wait_up_to(1, ^bool { return kill(stubborn, 0) != 0; });
+    CHECK(stubborn_gone);
+    if (stubborn > 1 && !stubborn_gone) kill(-getpgid(stubborn), SIGKILL);
+
+    // Leader closes stdout and exits immediately on SIGTERM while a SIGTERM-ignoring grandchild stays alive:
+    // stop_recipe must STILL run the SIGKILL sweep and never orphan the grandchild.
+    g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CHECK(begun_recipe(folder, "400", @"(trap '' TERM; exec sh -c 'echo $$ > pid3; touch begun; exec sleep 30' </dev/null >/dev/null 2>&1) &\nexec >/dev/null 2>&1\nexec sleep 30\n"));
+    CHECK(ravine_mac_recipe_is_running() == 1);
+    pid_t orphan = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:@"pid3"] encoding:NSUTF8StringEncoding error:nil].intValue;
+    CHECK(orphan > 1 && kill(orphan, 0) == 0);
+    ravine_mac_stop_recipe();
+    g_held_ns = 0;
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    CHECK([recipe_said() isEqualToString:@"The recipe was stopped."]);
+    bool orphan_gone = orphan > 1 && wait_up_to(1, ^bool { return kill(orphan, 0) != 0; });
+    CHECK(orphan_gone);
+    if (orphan > 1 && !orphan_gone) kill(-getpgid(orphan), SIGKILL);
+
+    // Immediate stop right after start must finish promptly (no 10s hang).
+    NSString *immScript = [folder stringByAppendingPathComponent:@"imm.sh"];
+    CHECK([@"#!/bin/sh\nsleep 30\n" writeToFile:immScript atomically:YES encoding:NSUTF8StringEncoding error:nil] && chmod(immScript.UTF8String, 0700) == 0);
+    setenv("RAVINE_CLI_BIN", immScript.UTF8String, 1);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    drain();
+    NSDate *immStart = NSDate.now;
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    ravine_mac_stop_recipe();
+    CHECK(recipe_ends(3, &ok) && !ok && -immStart.timeIntervalSinceNow < 2.0);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+
+    // Stop arriving during the 250 ms drain after leader already exited 0 must report RECIPE_ENDED (ok == 1).
+    NSString *drainScript = [folder stringByAppendingPathComponent:@"drain.sh"];
+    NSString *exitedMark = [folder stringByAppendingPathComponent:@"exited"];
+    NSString *drainBody = [NSString stringWithFormat:@"#!/bin/sh\n(sleep 2) &\ntouch '%@'\nexit 0\n", exitedMark];
+    CHECK([drainBody writeToFile:drainScript atomically:YES encoding:NSUTF8StringEncoding error:nil] && chmod(drainScript.UTF8String, 0700) == 0);
+    setenv("RAVINE_CLI_BIN", drainScript.UTF8String, 1);
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "400", 1);
+    drain();
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    CHECK(wait_for(^bool { return [NSFileManager.defaultManager fileExistsAtPath:exitedMark]; }));
+    wait_up_to(0.05, ^bool { return false; });
+    ravine_mac_stop_recipe();
+    CHECK(recipe_ends(3, &ok) && ok);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    CHECK(recipe_said().length == 0);
+
+    unsetenv("RAVINE_CLI_BIN");
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
 // How a recipe that this process starts ends, with no window to run: 1 when it was done, 0 when it failed.
 static uint64_t recipe_alone(void) {
     uint64_t arg = 99;
@@ -2282,6 +2782,86 @@ static void test_preview_reopened(void) {
     }));
 }
 
+static void test_preview_ui_delegate(void) {
+    CHECK(open_preview(12, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    RavinePreview *p = find(12);
+    CHECK(p != nil);
+    if (!p) return;
+
+    CHECK([p respondsToSelector:@selector(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:)]);
+    CHECK([p respondsToSelector:@selector(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:)]);
+    CHECK([p respondsToSelector:@selector(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:)]);
+    CHECK([p respondsToSelector:@selector(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:)]);
+    CHECK([p respondsToSelector:@selector(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:)]);
+    CHECK([p respondsToSelector:@selector(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:)]);
+
+    WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+    id dummy = [NSObject new];
+
+    // 1. createWebViewWithConfiguration -> nil (no popups)
+    CHECK([p webView:p->_web createWebViewWithConfiguration:cfg forNavigationAction:dummy windowFeatures:dummy] == nil);
+
+    // 2. JS alert -> completionHandler() called immediately
+    __block bool alert_done = false;
+    [p webView:p->_web runJavaScriptAlertPanelWithMessage:@"alert" initiatedByFrame:dummy completionHandler:^{ alert_done = true; }];
+    CHECK(alert_done);
+
+    // 3. JS confirm -> completionHandler(NO)
+    __block bool confirm_done = false;
+    __block BOOL confirm_val = YES;
+    [p webView:p->_web runJavaScriptConfirmPanelWithMessage:@"confirm" initiatedByFrame:dummy completionHandler:^(BOOL ans) {
+        confirm_done = true;
+        confirm_val = ans;
+    }];
+    CHECK(confirm_done && confirm_val == NO);
+
+    // 4. JS text input prompt -> completionHandler(nil)
+    __block bool prompt_done = false;
+    __block NSString *prompt_val = @"keep";
+    [p webView:p->_web runJavaScriptTextInputPanelWithPrompt:@"prompt" defaultText:@"x" initiatedByFrame:dummy completionHandler:^(NSString *ans) {
+        prompt_done = true;
+        prompt_val = ans;
+    }];
+    CHECK(prompt_done && prompt_val == nil);
+
+    // 5. Open panel (file upload) -> completionHandler(nil)
+    __block bool open_done = false;
+    __block NSArray<NSURL *> *open_val = @[];
+    [p webView:p->_web runOpenPanelWithParameters:dummy initiatedByFrame:dummy completionHandler:^(NSArray<NSURL *> *urls) {
+        open_done = true;
+        open_val = urls;
+    }];
+    CHECK(open_done && open_val == nil);
+
+    // 6. Media capture -> WKPermissionDecisionDeny
+    __block bool media_done = false;
+    __block WKPermissionDecision media_val = WKPermissionDecisionPrompt;
+    [p webView:p->_web requestMediaCapturePermissionForOrigin:dummy initiatedByFrame:dummy
+        type:WKMediaCaptureTypeCameraAndMicrophone decisionHandler:^(WKPermissionDecision d) {
+            media_done = true;
+            media_val = d;
+        }];
+    CHECK(media_done && media_val == WKPermissionDecisionDeny);
+
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    // 7. Geolocation -> WKPermissionDecisionDeny (macOS 27+ SDK)
+    CHECK([p respondsToSelector:@selector(webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:)]);
+    if (@available(macOS 27.0, *)) {
+        __block bool geo_done = false;
+        __block WKPermissionDecision geo_val = WKPermissionDecisionPrompt;
+        [p webView:p->_web requestGeolocationPermissionForOrigin:dummy initiatedByFrame:dummy
+            decisionHandler:^(WKPermissionDecision d) {
+                geo_done = true;
+                geo_val = d;
+            }];
+        CHECK(geo_done && geo_val == WKPermissionDecisionDeny);
+    }
+#endif
+
+    ravine_mac_preview_close(12);
+    CHECK(!find(12));
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
@@ -2312,15 +2892,20 @@ int main(int argc, char **argv) {
         RUN(test_material_ridge_on_surface());
         RUN(test_window());
         RUN(test_menus(edit, edit_items));
+        RUN(test_power_and_activation());
         RUN(test_wake(wake[0]));
         RUN(test_quit());
         RUN(test_secret());
         RUN(test_secret_window_goes());
         RUN(test_pane());
+        RUN(test_pane_json_highlight());
         RUN(test_deck());
         RUN(test_deck_outside_click());
         RUN(test_mac_answers());
+        RUN(test_unconnected_engine_stop());
+        RUN(test_client_wrappers());
         RUN(test_recipe());
+        RUN(test_recipe_stop());
         RUN(test_recipe_ends());
         RUN(test_recipe_group());
         RUN(test_recipe_fork_race());
@@ -2330,6 +2915,7 @@ int main(int argc, char **argv) {
         RUN(test_leaves_nothing());
         RUN(test_signal());
         RUN(test_preview_policy());
+        RUN(test_preview_ui_delegate());
         RUN(test_preview());
         RUN(test_preview_sweep());
         RUN(test_preview_reopened());
