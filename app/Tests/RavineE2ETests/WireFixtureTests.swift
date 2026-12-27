@@ -5,6 +5,7 @@ import Testing
 
 @testable import RavineAppCore
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 // ---------------------------------------------------------------------------------------------
 // The wire fixtures of `RavineClientTests`, taken from the engines themselves

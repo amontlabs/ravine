@@ -53,7 +53,20 @@ public struct PresenterVersions: Equatable, Sendable {
     public var aux: UInt64 = 0
     public var jobs: UInt64 = 0
 
-    public init() {}
+    public init(
+        total: UInt64 = 0, dirty: PresenterTopics = [], fleet: UInt64 = 0, projection: UInt64 = 0,
+        actions: UInt64 = 0, record: UInt64 = 0, history: UInt64 = 0, aux: UInt64 = 0, jobs: UInt64 = 0
+    ) {
+        self.total = total
+        self.dirty = dirty
+        self.fleet = fleet
+        self.projection = projection
+        self.actions = actions
+        self.record = record
+        self.history = history
+        self.aux = aux
+        self.jobs = jobs
+    }
 
     init(_ c: RavineVersions) {
         total = c.total
@@ -104,6 +117,17 @@ public struct PresenterGrainColumn: Equatable, Sendable {
     public let isUnreadable: Bool
     public let isGap: Bool
 
+    public init(
+        counts: (model: UInt64, tool: UInt64, file: UInt64, host: UInt64, report: UInt64) = (0, 0, 0, 0, 0),
+        isDenied: Bool = false, isControl: Bool = false, isUnreadable: Bool = false, isGap: Bool = false
+    ) {
+        self.counts = counts
+        self.isDenied = isDenied
+        self.isControl = isControl
+        self.isUnreadable = isUnreadable
+        self.isGap = isGap
+    }
+
     init(_ c: RavineGrainCol) {
         counts = (c.counts.0, c.counts.1, c.counts.2, c.counts.3, c.counts.4)
         func has(_ flag: RavineGrainFlag) -> Bool { UInt32(c.flags) & UInt32(flag.rawValue) != 0 }
@@ -131,6 +155,18 @@ public struct PresenterStratumCounts: Equatable, Sendable {
     public let isIdle: Bool
     public let hasGap: Bool
 
+    public init(
+        ofKind: [Int] = Array(repeating: 0, count: 8), total: Int = 0, overflow: Int = 0,
+        nextChangeNs: Int64? = nil, isIdle: Bool = true, hasGap: Bool = false
+    ) {
+        self.ofKind = ofKind
+        self.total = total
+        self.overflow = overflow
+        self.nextChangeNs = nextChangeNs
+        self.isIdle = isIdle
+        self.hasGap = hasGap
+    }
+
     init(_ c: RavineStratumCounts) {
         ofKind = withUnsafeBytes(of: c.of_kind) { $0.bindMemory(to: UInt32.self).map(Int.init) }
         total = Int(c.total)
@@ -153,6 +189,15 @@ public struct PresenterParticle: Equatable, Sendable {
     public let kind: UInt32
     public let summary: String
 
+    public init(seq: UInt64, computer: UInt64, u: Double, v: Double, kind: UInt32, summary: String) {
+        self.seq = seq
+        self.computer = computer
+        self.u = u
+        self.v = v
+        self.kind = kind
+        self.summary = summary
+    }
+
     init(_ c: RavineApertureParticle) {
         seq = c.seq
         computer = c.computer
@@ -169,6 +214,12 @@ public struct PresenterReceiptSlot: Equatable, Sendable {
     public let v: Float
     /// The number of its kind (`RavineLineKind`).
     public let kind: UInt32
+
+    public init(u: Float, v: Float, kind: UInt32) {
+        self.u = u
+        self.v = v
+        self.kind = kind
+    }
 
     init(_ c: RavineReceiptSlot) { (u, v, kind) = (c.u, c.v, c.kind) }
 }
@@ -196,6 +247,26 @@ public struct PresenterFeedMeta: Equatable, Sendable {
     public let isUnchecked: Bool
     public let mayLackLines: Bool
 
+    public init(
+        logVersion: UInt64 = 0, grainVersion: UInt64 = 0, lastSeq: UInt64? = nil, firstNs: Int64? = nil,
+        badSeq: UInt64? = nil, lines: Int = 0, reports: Int = 0, pulses: UInt32 = 0, pulseStratum: Int = 0,
+        denials: UInt32 = 0, isBad: Bool = false, isUnchecked: Bool = false, mayLackLines: Bool = false
+    ) {
+        self.logVersion = logVersion
+        self.grainVersion = grainVersion
+        self.lastSeq = lastSeq
+        self.firstNs = firstNs
+        self.badSeq = badSeq
+        self.lines = lines
+        self.reports = reports
+        self.pulses = pulses
+        self.pulseStratum = pulseStratum
+        self.denials = denials
+        self.isBad = isBad
+        self.isUnchecked = isUnchecked
+        self.mayLackLines = mayLackLines
+    }
+
     init(_ c: RavineFeedMeta) {
         logVersion = c.log_version
         grainVersion = c.grain_version
@@ -222,13 +293,34 @@ public enum PresenterActed: Equatable, Sendable {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The handle
+// The client seam & handle
 // ---------------------------------------------------------------------------------------------
+
+/// The 12-method interface of `PresenterHandle`, allowing `PresenterBridge` to run over either a live
+/// Zig `RavinePresenter` or an in-memory test double.
+public protocol PresenterClient: AnyObject, Sendable {
+    var isClosed: Bool { get }
+    func watch(on queue: DispatchQueue, _ onWake: @escaping @Sendable (PresenterVersions) -> Void) throws(RavineError)
+    func show(viewJSON: Data) throws(RavineError)
+    func act(actionJSON: Data, secret: SecretBytes?) throws(RavineError) -> PresenterActed
+    func read<T>(queryJSON: Data, _ body: (UnsafeRawBufferPointer) throws(RavineError) -> T) throws(RavineError) -> T
+    func grainProject(request: PresenterGrainRequest, capacity: Int) throws(RavineError) -> [PresenterGrainColumn]
+    func stratumCounts(
+        host: UInt32, computer: UInt64, nowNs: Int64
+    ) throws(RavineError) -> (counts: PresenterStratumCounts, particles: [PresenterParticle])
+    func receiptAperture(
+        host: UInt32, computer: UInt64, from: UInt64, to: UInt64
+    ) throws(RavineError) -> (counts: PresenterStratumCounts, slots: [PresenterReceiptSlot])
+    func feedMeta(host: UInt32, computer: UInt64) throws(RavineError) -> PresenterFeedMeta
+    func beginClose(quitMode: PresenterQuitMode, timeoutMs: UInt32)
+    func close(quitMode: PresenterQuitMode, timeoutMs: UInt32) async throws(RavineError)
+    func pollVersions() throws(RavineError) -> PresenterVersions
+}
 
 /// One presenter of `libravine_client`: its eleven functions, and nothing decided about what they say.
 ///
-/// Every call but `close` returns at once and may come from any thread. It needs no `RavineLibrary`: a
-/// presenter is no handle of that library's table.
+/// Every call but `close` returns at once and may come from any thread. It needs no global client
+/// initialization: a presenter owns its own lifecycle.
 ///
 /// `watch` is the one way to wait for what moved on. The presenter owns the descriptor it waits on and
 /// closes it with itself, and a descriptor closed while a dispatch source still watches it is a crash, or
@@ -551,6 +643,8 @@ public final class PresenterHandle: @unchecked Sendable {
         _ = memset_s(base, memory.count, 0, min(count, memory.count))
     }
 }
+
+extension PresenterHandle: PresenterClient {}
 
 /// A dispatch source that reads one descriptor, and says when it let go of it.
 private final class Watch: @unchecked Sendable {

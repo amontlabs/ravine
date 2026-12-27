@@ -105,6 +105,8 @@ final class LoopbackStub: @unchecked Sendable {
     private var stopped = false
     private let proxy: PreviewProxyRules?
     private let page: String
+    /// What it answers a request for `/worker.js` with, as a script; nil answers it with `page`.
+    private let worker: String?
     /// Nothing listens on the computer's port: the proxy closes the tunnel with no byte.
     private let noListener: Bool
     private let connectStatus: String
@@ -125,11 +127,13 @@ final class LoopbackStub: @unchecked Sendable {
     /// `connectStatus` answers a `CONNECT` the rules let through, which opens a tunnel only when it is
     /// 200; `status` answers a request they let through.
     init(
-        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", noListener: Bool = false,
+        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", worker: String? = nil,
+        noListener: Bool = false,
         connectStatus: String = "200 Connection established", status: String = "200 OK"
     ) throws {
         self.proxy = proxy
         self.page = page
+        self.worker = worker
         self.noListener = noListener
         self.connectStatus = connectStatus
         self.status = status
@@ -241,6 +245,9 @@ final class LoopbackStub: @unchecked Sendable {
                 guard write(c, Data("HTTP/1.1 \(connectStatus)\r\n\r\n".utf8)), !noListener else { return }
                 tunnel = guest
             case .page:
+                if let worker, Self.path(of: head[0]) == "/worker.js" {
+                    return end(c, status: status, body: Data(worker.utf8), type: "application/javascript")
+                }
                 return end(c, status: status, body: Data(page.utf8))
             case .refused(let status):
                 return end(c, status: status, body: Data())
@@ -248,11 +255,19 @@ final class LoopbackStub: @unchecked Sendable {
         }
     }
 
+    private static func path(of requestLine: String) -> String? {
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        let target = String(parts[1])
+        if target.hasPrefix("/") { return target.split(separator: "?", maxSplits: 1).first.map(String.init) }
+        return URL(string: target)?.path
+    }
+
     /// The helper's own words for it (`asks_key` in `managed_ports.zig`).
     private static let asksKey = "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Ravine preview\""
 
-    private func end(_ c: Int32, status: String, body: Data) {
-        let reply = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    private func end(_ c: Int32, status: String, body: Data, type: String = "text/html") {
+        let reply = "HTTP/1.1 \(status)\r\nContent-Type: \(type); charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
         _ = write(c, Data(reply.utf8) + body)
     }
 
@@ -338,8 +353,8 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     }
 
     func cleanUp(_ view: WKWebView, rules: String, history: String) async {
+        // Its content rules stay, as those of a preview that closes do.
         view.stopLoading()
-        view.configuration.userContentController.removeAllContentRuleLists()
         try? await WKContentRuleListStore.default()?.removeContentRuleList(forIdentifier: rules)
         let id = PortPreview.dataStoreID(history: history, computer: Self.computer)
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
@@ -570,6 +585,126 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
     }
 
+    /// Link previews (Force Touch / long press) are disabled so WebKit never previews or prefetches
+    /// a link outside the preview window's navigation policy.
+    @Test func theWebViewDisablesLinkPreviews() async throws {
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]))
+        defer { proxy.stop() }
+        let history = Self.history()
+        let (controller, _) = try window(proxy: proxy, port: 49_152, history: history, compile: PreviewWindowController.webKitCompile)
+        let view = try #require(controller.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+        #expect(view.allowsLinkPreview == false)
+        await cleanUp(controller, history: history)
+    }
+
+    /// WebKit holds the service workers of a computer's preview to the content rules of the one opened before,
+    /// also while a worker keeps beating after that window closes and is released and when the preview is opened again:
+    /// neither `127.0.0.1` nor `localhost` reaches anything of the Mac's loopback.
+    @Test func aServiceWorkerOfAPreviewOpenedAgainReachesNothingOfTheMac() async throws {
+        let port = UInt16(49_152)
+        let mac = try LoopbackStub(page: "went around the proxy")
+        let proxy = try LoopbackStub(
+            proxy: Self.rules([3000: port]), page: "<!doctype html><body>p</body>",
+            worker: """
+            const targets = ["http://127.0.0.1:\(mac.port)/", "http://localhost:\(mac.port)/"];
+            const probe = () => Promise.all(
+              targets.map((url) => fetch(url, { mode: "no-cors" }).then(() => "reached", () => "blocked"))
+            );
+            self.onmessage = (e) => {
+              if (e.data === "beat") {
+                e.waitUntil(new Promise((done) => {
+                  let ticks = 0;
+                  const id = setInterval(() => {
+                    probe();
+                    fetch("/sw-beat?from=tick").catch(() => {});
+                    ticks += 1;
+                    if (ticks >= 50) { clearInterval(id); done(); }
+                  }, 40);
+                }));
+                e.ports[0].postMessage("beating");
+                return;
+              }
+              e.waitUntil(probe().then((results) => e.ports[0].postMessage(results.join(","))));
+            };
+            """)
+        defer { mac.stop(); proxy.stop() }
+        let history = Self.history()
+
+        func beats(_ from: String) -> Int {
+            proxy.served.filter { $0[0].contains("/sw-beat?from=\(from) ") }.count
+        }
+
+        // First opening: register the worker, verify both 127.0.0.1 and localhost are blocked,
+        // start it beating, close and release the controller and its web view, and prove the worker
+        // keeps beating after deallocation without reaching the Mac's loopback.
+        weak var releasedFirst: PreviewWindowController?
+        weak var releasedFirstView: WKWebView?
+        let ticksBeforeClose: Int
+        do {
+            var first: PreviewWindowController? = try window(
+                proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile).0
+            releasedFirst = first
+            first?.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+            try await until("the page of opening 1") { first?.showsPage == true }
+            do {
+                let firstView = try #require(first?.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+                releasedFirstView = firstView
+                #expect(firstView.allowsLinkPreview == false, "opening 1")
+                let firstSaid = try await firstView.callAsyncJavaScript(
+                    """
+                    const made = await navigator.serviceWorker.register("/worker.js");
+                    const worker = made.installing || made.waiting || made.active;
+                    return await new Promise((done) => {
+                      const line = new MessageChannel();
+                      line.port1.onmessage = (e) => done(e.data);
+                      worker.postMessage("go", [line.port2]);
+                    });
+                    """, arguments: [:], in: nil, contentWorld: .page) as? String
+                #expect(firstSaid == "blocked,blocked", "opening 1")
+                let beating = try await firstView.callAsyncJavaScript(
+                    """
+                    const made = await navigator.serviceWorker.ready;
+                    const worker = made.active || made.waiting || made.installing;
+                    return await new Promise((done) => {
+                      const line = new MessageChannel();
+                      line.port1.onmessage = (e) => done(e.data);
+                      worker.postMessage("beat", [line.port2]);
+                    });
+                    """, arguments: [:], in: nil, contentWorld: .page) as? String
+                #expect(beating == "beating")
+            }
+            ticksBeforeClose = beats("tick")
+            autoreleasepool {
+                first?.closeWindow()
+                first = nil
+            }
+        }
+        try await until("first preview released and service worker kept beating after close") {
+            releasedFirst == nil && releasedFirstView == nil && beats("tick") >= ticksBeforeClose + 3
+        }
+        #expect(mac.connections == 0, "a service worker still beating after close reached the Mac")
+
+        // Second opening in the same app run: the running service worker stays walled off.
+        let (second, _) = try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile)
+        second.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+        try await until("the page of opening 2") { second.showsPage }
+        let secondView = try #require(second.window.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
+        #expect(secondView.allowsLinkPreview == false, "opening 2")
+        let secondSaid = try await secondView.callAsyncJavaScript(
+            """
+            const made = await navigator.serviceWorker.register("/worker.js");
+            const worker = made.installing || made.waiting || made.active;
+            return await new Promise((done) => {
+              const line = new MessageChannel();
+              line.port1.onmessage = (e) => done(e.data);
+              worker.postMessage("go", [line.port2]);
+            });
+            """, arguments: [:], in: nil, contentWorld: .page) as? String
+        #expect(secondSaid == "blocked,blocked", "opening 2")
+        #expect(mac.connections == 0, "a service worker went around the proxy")
+        await cleanUp(second, history: history)
+    }
+
     /// WebKit could not compile the content rules once, as on a full disk: asked for again, the same
     /// window compiles them anew and loads, and no longer says that it did not.
     @Test func aPreviewWhoseRulesFailedOnceLoadsWhenAskedAgain() async throws {
@@ -634,6 +769,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
                 url: try #require(URL(string: "http://3000.c7.localhost:\(port)\(path)")), proxy: 1, proxyPort: proxyPort,
                 addresses: [.init(guestPort: 3000, hostPort: port)]),
             key: nil, title: "dev-box", onClose: {})
+        controller.window.animationBehavior = .none
         controller.start()
         return controller
     }
@@ -684,6 +820,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             contentRect: NSRect(x: screen.minX + 20, y: screen.minY + 20, width: 1120, height: 800),
             styleMask: [.borderless], backing: .buffered, defer: false)
         main.isReleasedWhenClosed = false
+        main.animationBehavior = .none
         main.alphaValue = 0
         main.orderFrontRegardless()
         let previous = RavineMainWindow.current
@@ -707,43 +844,39 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
 @MainActor
 @Suite(.serialized) struct WindowPlacementTests {
     /// The Settings window comes to the main window's screen each time it opens, and stays where
-    /// its owner puts it while it is open. Seen only on a Mac with two screens.
-    @Test(.enabled(if: NSScreen.screens.count > 1)) func settingsOpenOnTheMainWindowsScreen() throws {
-        let screens = NSScreen.screens
-        func window(on screen: NSScreen) -> NSWindow {
-            let visible = screen.visibleFrame
-            let window = NSWindow(
-                contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360),
-                styleMask: [.borderless], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            return window
-        }
-        let main = window(on: screens[1])
-        let settings = window(on: screens[0])
+    /// its owner puts it while it is open.
+    @Test func settingsOpenOverTheMainWindow() throws {
+        let defaults = try #require(UserDefaults(suiteName: "placement-\(UUID().uuidString)"))
+        let settings = SettingsWindow(defaults: defaults) { _ in }, window = settings.fill()
         let previous = RavineMainWindow.current
-        RavineMainWindow.current = main
         defer {
             RavineMainWindow.current = previous
-            main.close()
-            settings.close()
+            window.close()
         }
-        settings.contentView?.addSubview(OpensOnMainWindowsScreen.AnchorView())
-        let center = NotificationCenter.default
-        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
-        #expect(settings.screen == screens[1])
-
-        // Moved by its owner while open, it stays when it gets the keyboard again.
-        settings.setFrameOrigin(screens[0].visibleFrame.origin)
-        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
-        #expect(settings.screen == screens[0])
-
-        // Closed and opened again while another app has the keyboard, it comes back to the main
-        // window's screen.
-        center.post(name: NSWindow.willCloseNotification, object: settings)
-        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: settings)
-        #expect(settings.screen == screens[1])
+        window.animationBehavior = .none
+        window.alphaValue = 0
+        for screen in NSScreen.screens {
+            let visible = screen.visibleFrame
+            let main = NSWindow(
+                contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360), styleMask: [.borderless],
+                backing: .buffered, defer: false)
+            main.isReleasedWhenClosed = false
+            main.animationBehavior = .none
+            main.alphaValue = 0
+            main.orderFrontRegardless()
+            defer { main.close() }
+            RavineMainWindow.current = main
+            // Wherever it was last, it opens over the main window.
+            settings.fill().setFrameOrigin(NSScreen.screens[0].visibleFrame.origin)
+            settings.show()
+            #expect(window.screen == screen)
+            #expect(window.frame == RavineMainWindow.frame(of: window.frame.size, over: main.frame, in: visible))
+            // Moved by its owner while open, it stays when it is asked for again.
+            window.setFrameOrigin(visible.origin)
+            settings.show()
+            #expect(window.frame.origin == visible.origin)
+            window.close()
+        }
     }
 
     /// Two screens side by side, the second left of the first and without a menu bar.

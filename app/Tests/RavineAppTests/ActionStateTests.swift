@@ -7,6 +7,21 @@ import Testing
 // `ActionStates` keeps (`OneCallPerKey`, `EndIsFinal`, the last end of a key, the bound on ends).
 
 @Suite struct ActionStateTests {
+    /// No action removes a checkpoint: a computer that holds as many as Ravine keeps is told the way
+    /// on, a fork, and never to remove one. The same code of a call refused keeps the engine's words.
+    @Test func aCheckpointOrARestorePastTheMostSaysToForkAndNotToRemoveOne() {
+        for (kind, words) in [
+            (UserAction.Kind.createCheckpoint, "This computer holds 256 checkpoints, the most Ravine keeps of one. Fork a checkpoint to go on in a new computer."),
+            (.restoreCheckpoint, "Ravine keeps at most 256 checkpoints and 128 restores of a computer, and this one is at that limit. Fork the checkpoint to go back to it in a new computer."),
+        ] {
+            let ended = ActionEnded(id: ActionID(value: 1), key: .computer(1), kind: kind, end: .failed(.tableFull))
+            #expect(ended.text == words)
+            #expect(kind.words(for: .tableFull) == nil)
+        }
+        #expect(UserAction.Kind.allCases.filter { $0.words(ofFailure: .tableFull) != nil } == [.createCheckpoint, .restoreCheckpoint])
+        #expect(UserAction.Kind.allCases.allSatisfy { $0.words(ofFailure: .driverFailed) == nil })
+    }
+
     /// One action of each kind.
     static let everyAction: [UserAction] = [
         .setUpComputer(name: "dev", networkMode: .open), .start(computer: 1), .stop(computer: 1), .pause(computer: 1),

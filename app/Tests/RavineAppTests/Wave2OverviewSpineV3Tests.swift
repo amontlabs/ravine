@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -23,7 +22,7 @@ import Testing
     }
 
     /// One line of each stratum, a refused host, and a gap.
-    static func series() -> GrainSeries {
+    static func series() -> AppKitCanvasesTests.TestGrain {
         let lines = [
             line(1, at: 1, kind: "model_call"),
             line(2, at: 2, kind: "tool_call"),
@@ -34,9 +33,7 @@ import Testing
             line(7, at: 7, kind: "gap"),
             line(8, at: 8, kind: "model_call"),
         ]
-        var series = GrainSeries()
-        series.append(lines: lines[...], unreadableTimes: [])
-        return series
+        return AppKitCanvasesTests.TestGrain(lines)
     }
 
     static let axis = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 6), GrainKnot(timeNs: 10 * second, x: 406)])
@@ -45,16 +42,31 @@ import Testing
 
     /// A restore is drawn to the checkpoint it names as that checkpoint is now, though the record
     /// has not changed: once its row lands, at its time, and no more once it is gone.
-    @Test func aRestoreArcFollowsItsCheckpoint() throws {
-        let feed = ComputerFeed(id: 1)
-        var record = ReceiptCutTests.Builder(1)
-        record.taken(7)
-        record.wentBack(7)
-        let restoreNs = try #require(record.lines.last?.timeNs)
-        feed.settle(log: RecordLog(lines: record.lines), changed: true, update: RecordFeedRead(before: nil, base: nil, observedAt: 0), nowNs: 0)
+    @Test func aRestoreArcFollowsItsCheckpoint() async throws {
+        let h = try PresenterHarness()
+        let history = PresenterTestWire.historyHex(1)
+        let restoreNs = 25 * Self.second
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: 1, name: "web", state: .running)]))
+        h.backend.modifyRecord(computer: 1) { rec in
+            rec.rows = [
+                PresenterTestWire.recordRow(
+                    seq: 2, computer: 1, timeNs: restoreNs, kind: "computer_checkpoint",
+                    fields: ["computer_id": .uint(1), "checkpoint": .uint(7), "taken": .bool(false)],
+                    outside: nil, eventSeq: 2, history: history),
+                PresenterTestWire.recordRow(
+                    seq: 1, computer: 1, timeNs: 10 * Self.second, kind: "computer_checkpoint",
+                    fields: ["computer_id": .uint(1), "checkpoint": .uint(7), "taken": .bool(true)],
+                    outside: nil, eventSeq: 1, history: history),
+            ]
+        }
+        h.backend.bump(.record, notify: false)
+        h.sync()
+
         let cache = OverviewRestoreArcCache()
         func arcs(_ row: CheckpointRow) -> [OverviewWorkbenchModel.RestoreArc] {
-            cache.arcs(for: 1, feed: feed, allCheckpointsById: [row.id: row])
+            cache.arcs(for: 1, in: h.bridge, allCheckpointsById: [row.id: row])
         }
         func row(_ id: UInt64, at seconds: Int64) -> CheckpointRow {
             Wire.decode(CheckpointRow.self, [
@@ -66,6 +78,7 @@ import Testing
         #expect(arcs(row(7, at: 10)) == [.init(restoreNs: restoreNs, targetCheckpointId: 7, targetNs: 10 * Self.second)])
         #expect(arcs(row(7, at: 11)).map(\.targetNs) == [11 * Self.second])
         #expect(arcs(row(8, at: 20)).isEmpty)
+        await h.close()
     }
 
     // MARK: Grain bench
@@ -81,33 +94,32 @@ import Testing
     }
 
     @Test func theGrainHoldsALineInItsStratumAndDrawsItInInk() throws {
-        let palette = Palette(scheme: .dark)
-        let columns = GrainBenchColumns.project(sources: [GrainBenchSource(series: Self.series())], axis: Self.axis, columnPitch: 2)
+        let palette = Palette(isDark: true)
+        let columns = GrainBenchColumns.project(sources: [Self.series().benchSource()], axis: Self.axis, columnPitch: 2)
         #expect(columns.own[0].reduce(0, +) == 2)
         for stratum in 1...4 { #expect(columns.own[stratum].reduce(0, +) >= 1, "stratum \(stratum)") }
         #expect(columns.denied.contains(true))
-        for stratum in 0...4 {
-            let image = try #require(GrainBenchRaster.image(
-                stratum: stratum, columns: columns, style: .opticalSpine, palette: palette, width: 412, scale: 2))
-            #expect(Self.pixels(in: image, near: palette.swatch(.ink)) > 0, "stratum \(stratum)")
+        var raster = GrainRaster()
+        let images = raster.redraw(columns, width: 412, palette: palette, scale: 2)
+        #expect(images.map(\.stratum) == [0, 1, 2, 3, 4])
+        for (stratum, image) in images {
+            #expect(Self.pixels(in: try #require(image), near: palette.swatch(.ink)) > 0, "stratum \(stratum)")
         }
     }
 
     @Test func theAxisPlacesMomentsBetweenItsKnots() {
+        // Three lines, in the middle of the first stretch, at the knot and in the middle of the second.
+        let source = AppKitCanvasesTests.grainBenchSource(
+            [(1, 5), (2, 10), (3, 15)].map { Self.line($0, at: $1, kind: "model_call") })
         let axis = GrainAxis(knots: [
-            GrainKnot(timeNs: 0, x: 10), GrainKnot(timeNs: 10, x: 110), GrainKnot(timeNs: 20, x: 130),
+            GrainKnot(timeNs: 0, x: 10), GrainKnot(timeNs: 10 * Self.second, x: 110), GrainKnot(timeNs: 20 * Self.second, x: 130),
         ])
-        #expect(axis.x(for: 5) == 60)
-        #expect(axis.x(for: 15) == 120)
-        #expect(axis.x(for: -5) == 10)
-        #expect(axis.x(for: 99) == 130)
-        #expect(axis.time(at: 60) == 5)
-        #expect(axis.time(at: 120) == 15)
+        let columns = GrainBenchColumns.project(sources: [source], axis: axis, columnPitch: 2)
+        let places = zip(columns.xs, columns.own[0]).filter { $0.1 > 0 }.map(\.0)
+        #expect(places.count == 3)
+        for (place, wanted) in zip(places, [60, 110, 120] as [CGFloat]) { #expect(abs(place - wanted) <= 4, "\(places)") }
         // A knot that turns time back is dropped.
         #expect(GrainAxis(knots: [GrainKnot(timeNs: 10, x: 0), GrainKnot(timeNs: 5, x: 20)]).knots.count == 1)
-        // The live end replaces a knot already at its place and comes after the last otherwise.
-        #expect(axis.withLiveEnd(nowNs: 40, x: 130).knots.last == GrainKnot(timeNs: 40, x: 130))
-        #expect(axis.withLiveEnd(nowNs: 40, x: 200).knots.count == 4)
     }
 
     // MARK: Overview
@@ -124,9 +136,10 @@ import Testing
             startNs: 40 * Self.second, endNs: 1_200 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
             waitingLinkCount: 0, checkpoints: rows, restoreArcs: [], grainVersion: 0)
         let model = OverviewWorkbenchModel(lanes: [lane], range: range)
+        let canvas = Self.canvas(model, width: 900, height: 48)
         for row in rows {
-            let point = CGPoint(x: range.x(for: row.createdAtNs, width: 900), y: TimelineLayout.lineOffset + 4)
-            #expect(OverviewTimelineCanvasNSView.hitTest(point: point, model: model, width: 900)?.checkpoint?.id == row.id)
+            let point = CGPoint(x: range.x(for: row.createdAtNs, width: 900), y: DesignGeometry.OverviewTimeline.railOffset + 4)
+            #expect(canvas.hit(at: point)?.checkpoint?.id == row.id)
         }
         // Between two checkpoints, the moment under the crosshair is the moment it was put at.
         for ns in [130 * Self.second, 500 * Self.second, 1_010 * Self.second] {
@@ -147,7 +160,7 @@ import Testing
             recentRefusedCount: 3, hasRecentGap: true, hasVerifyFailure: true)
         let alerts = OverviewLaneAlerts(summary: summary).alerts
         #expect(alerts.map(\.text) == ["2 links", "3 refused", "gap", "damaged"])
-        #expect(alerts.map(\.tone) == [.amber, .carmine, .amber, .carmine])
+        #expect(alerts.map(\.tone) == [.attention, .alert, .attention, .alert])
         #expect(!alerts.contains { $0.text.localizedCaseInsensitiveContains("running") || $0.text.contains("limited") })
         let quiet = FleetComputerSummary(
             id: 2, name: "idle", state: .stopped, networkMode: .closed, sshAlias: nil, waitingLinkCount: 0,
@@ -168,7 +181,6 @@ import Testing
         // Baseline leaves ridge room above and checkpoint labels below inside the 48pt lane.
         let rail = DesignGeometry.OverviewTimeline.railOffset
         let topInset = DesignGeometry.OverviewTimeline.ridgeTopInset
-        #expect(TimelineLayout.lineOffset == rail)
         #expect(rail > topInset && rail < TimelineLayout.laneHeight)
         #expect(rail + 8 < TimelineLayout.laneHeight)
         #expect(DesignGeometry.OverviewTimeline.checkpointHitMinY < rail)
@@ -194,28 +206,28 @@ import Testing
 
     // MARK: History
 
-    @Test func aReportTitleIsSetSlantedByItsFont() throws {
-        #expect(HistoryRowText.titleUsesItalic(.of(.report)))
-        #expect(!HistoryRowText.titleUsesItalic(.of(.fact)))
-        // The slant is the font's, which `.italic()` cannot give a family with no italic face.
-        let upright = RavineFonts.nsFont(size: 13, weight: .regular, italic: false)
-        let slanted = RavineFonts.nsFont(size: 13, weight: .regular, italic: true)
-        #expect(upright != slanted)
-
-        // No `.italic(` call is left in Overview's code.
-        let folder = TerminologyTests.repository.appendingPathComponent("app/Sources/RavineAppUI/Overview")
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "swift" }
-        #expect(!files.isEmpty)
-        for file in files {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            let code = text.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-            #expect(!code.contains { $0.contains(".italic(") }, "\(file.lastPathComponent) calls .italic(")
+    /// The title of what a program reports leans by its font: Plex is bundled without an italic face.
+    @Test func aReportTitleIsSetSlantedByItsFont() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]))
+        let pane = HistoryPane(bridge: h.bridge, window: h.window, shell: ShellState())
+        func title(_ kind: EpistemicKind) throws -> OpticalLabel {
+            let row = HistoryEntryRow(pane, bridge: h.bridge)
+            row.entry = HistoryEntry(
+                id: "h1:1", eventSeq: 1, time: nil, computer: c, category: .lifecycle, title: "Backup finished", kind: kind,
+                source: .record(lineSeq: 1, of: nil), revert: nil)
+            let hosted = HostedView(row, width: 960, height: HistoryEntryRow.height)
+            defer { hosted.close() }
+            return try #require(hosted.views(OpticalLabel.self).first { $0.text == "Backup finished" })
         }
-        let history = try String(
-            contentsOf: folder.appendingPathComponent("OverviewHistoryView.swift"), encoding: .utf8)
-        #expect(history.contains("HistoryRowText.titleFont(spec)"))
-        #expect(history.contains("italic: titleUsesItalic(spec)"))
+        func lean(_ label: OpticalLabel) throws -> CGFloat { CTFontGetMatrix(try #require(label.font) as CTFont).c }
+        let report = try title(.report), fact = try title(.fact)
+        #expect(try lean(report) == RavineFonts.obliqueness && report.paint == .ink2)
+        #expect(try lean(fact) == 0 && fact.paint == .ink)
+        #expect(report.font?.familyName == fact.font?.familyName && report.font?.pointSize == fact.font?.pointSize)
+        await h.close()
     }
 
     // MARK: Spine
@@ -245,11 +257,15 @@ import Testing
         let computer = Wire.decode(ComputerRow.self, [
             "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 4, "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0, "services": [Any](),
         ])
-        var log = RecordLog()
-        log.merge([Self.line(1, at: 1, kind: "model_call"), Self.line(2, at: 2, kind: "tool_call")])
-        let slots = ReceiptApertureSlots.compute(
-            segments: [(segment: ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: 2), log: log)],
-            computerId: 1, toCheckpoint: 4)
+        let slots = ReceiptApertureSlots(
+            slots: [
+                .init(kind: .model, u: -0.3, v: -0.5),
+                .init(kind: .tool, u: 0.1, v: 0.02),
+            ],
+            counts: Dictionary(uniqueKeysWithValues: ApertureKind.allCases.map { kind in
+                (kind, (kind == .model || kind == .tool) ? 1 : 0)
+            }),
+            total: 2)
         let receipt = ApertureModel(computer: computer, receipt: slots, spanText: "#2 → #4")
         #expect(receipt.isReceipt)
         #expect(receipt.receiptSpanText == "#2 → #4")
@@ -258,7 +274,7 @@ import Testing
         #expect(!live.isReceipt)
 
         // The receipt's aperture carries Clay at its corners; the live one has none.
-        let palette = Palette(scheme: .dark)
+        let palette = Palette(isDark: true)
         let clay = palette.swatch(.clay)
         let size = DesignGeometry.Aperture.spineCapSize
         #expect(Self.pixels(in: try Self.render(receipt, size: size, palette: palette), near: clay) > 0)
@@ -275,17 +291,16 @@ import Testing
     }
 
     @Test func theSpineFindsTheMomentOfALineThatFailedTheCheck() {
-        var log = RecordLog()
-        log.merge([
+        let lines = [
             Self.line(1, at: 10, kind: "model_call"),
             Self.line(3, at: 30, kind: "tool_call"),
             Self.line(5, at: 50, kind: "file_change"),
-        ])
-        #expect(SpineBench.timeNs(forSeq: 1, in: log) == 10 * Self.second)
-        #expect(SpineBench.timeNs(forSeq: 3, in: log) == 30 * Self.second)
+        ]
+        #expect(SpineBench.timeNs(forSeq: 1, in: lines) == 10 * Self.second)
+        #expect(SpineBench.timeNs(forSeq: 3, in: lines) == 30 * Self.second)
         // Missing seq anchors to the preceding readable line.
-        #expect(SpineBench.timeNs(forSeq: 4, in: log) == 30 * Self.second)
-        #expect(SpineBench.timeNs(forSeq: 1, in: RecordLog()) == nil)
+        #expect(SpineBench.timeNs(forSeq: 4, in: lines) == 30 * Self.second)
+        #expect(SpineBench.timeNs(forSeq: 1, in: []) == nil)
     }
 
     @Test func overviewShiftClickSpanAndHistoryDoubleClickOpenTarget() {
@@ -317,12 +332,27 @@ import Testing
         #expect(!HistoryRowOpen.matchesHistory(ckpt, current: "h2"))
     }
 
-    @Test func timelineAxisPreservesFractionalViewportWidthAndOffsetsCheckpointLabels() {
+    /// The number of a checkpoint starts past its 2pt stem, never on it.
+    @Test func theNumberOfACheckpointStandsBesideItsStem() throws {
+        let row = Wire.decode(CheckpointRow.self, [
+            "id": 1, "created_at_ns": 50 * Self.second, "trigger": "asked", "label": NSNull(), "parent": NSNull(),
+        ] as [String: Any])
+        let lane = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil, startNs: 0, endNs: 100 * Self.second,
+            parentComputerId: nil, parentCheckpointId: nil, waitingLinkCount: 0, checkpoints: [row], restoreArcs: [], grainVersion: 0)
+        let canvas = Self.canvas(
+            OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 100 * Self.second)), width: 600, height: 48)
+        let pixels = try AppKitCanvasesTests.Pixels(canvas)
+        let x = canvas.model.range.x(for: row.createdAtNs, width: 600).rounded(), under = DesignGeometry.OverviewTimeline.railOffset + 2
+        func inked(_ left: CGFloat, _ width: CGFloat) -> Int { pixels.inked(in: CGRect(x: left, y: under, width: width, height: 8)) }
+        #expect(inked(x - 1, 2) > 0, "its stem")
+        #expect(inked(x + 1, 1.5) == 0, "a gap after it")
+        #expect(inked(x + 3, 12) > 0, "its number")
+    }
+
+    @Test func timelineAxisPreservesFractionalViewportWidth() {
         let range = OverviewTimeRange(t0Ns: 0, t1Ns: 100 * Self.second)
         #expect(range.x(for: 100 * Self.second, width: 883.5) == 883.5 - OverviewTimeRange.rightMargin)
-        // The number of a checkpoint starts past its 2pt stem, never on it.
-        let label = OverviewTimelineCanvasNSView.numberOffset(of: WorkspaceReviewTests.checkpoint(1, parent: nil))
-        #expect(label > 1)
     }
 
     @Test func overviewTimeRangeMapsLinearTimeAndPicksAdaptiveTicks() {
@@ -380,10 +410,12 @@ import Testing
                 == nil
         )
 
-        let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
-            model: model, store: nil, width: 600, height: 144, scale: 2, palette: Palette(scheme: .dark)
-        ))
-        #expect(image.width == 1200 && image.height == 288)
+        let canvas = Self.canvas(model, width: 600, height: 144)
+        #expect(canvas.strips.count == 3)
+        for (_, layer) in canvas.strips.values {
+            let image = try #require(layer.contents) as! CGImage
+            #expect(CGFloat(image.width) == 600 * canvas.pixelScale && CGFloat(image.height) == 48 * canvas.pixelScale)
+        }
     }
 
     @Test func overviewRidgeProfileBuildsSmoothDensityContoursAndClampsToLaneBounds() throws {
@@ -418,13 +450,14 @@ import Testing
         }
 
         // Unverified reports, unreadable lines, gaps and control lines never raise the fact ridge.
-        var nonFactSeries = GrainSeries()
-        nonFactSeries.append(lines: [
-            Self.line(1, at: 10, kind: "report", epistemic: "report"),
-            Self.line(2, at: 20, kind: "gap"),
-            Self.line(3, at: 30, kind: "control"),
-        ][...], unreadableTimes: [40 * Self.second])
-        let nonFactProj = nonFactSeries.project(columnCount: 20, t0: 0, t1: 60 * Self.second)
+        let nonFactGrain = AppKitCanvasesTests.TestGrain(
+            [
+                Self.line(1, at: 10, kind: "report", epistemic: "report"),
+                Self.line(2, at: 20, kind: "gap"),
+                Self.line(3, at: 30, kind: "control"),
+            ],
+            unreadable: [40 * Self.second])
+        let nonFactProj = nonFactGrain.project(columnCount: 20, t0: 0, t1: 60 * Self.second)
         let nonFactBins = OverviewRidgeProfile.bins(from: nonFactProj)
         #expect(nonFactBins.allSatisfy { $0 == 0 })
         #expect(OverviewRidgeProfile.build(left: 10, right: 200, bins: nonFactBins, maxHeight: maxH) == nil)
@@ -433,36 +466,25 @@ import Testing
         #expect(nonFactProj.control.contains(true))
 
         // Rendered image of a non-fact-only lane keeps the upper ridge zone completely empty.
-        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-            throw RavineError.failed(.engineUnreachable, message: "unused")
-        })
-        let feed = store.feed(9)
-        let entries: [RecordEntry] = [
-            .line(Self.line(1, at: 10, kind: "report", epistemic: "report")),
-            .line(Self.line(2, at: 30, kind: "control")),
-            .unreadable(UnreadableRecordLine(seq: 3, after: 2, ordinal: 0, raw: "{bad", reason: "bad", bytes: Data([0xFF]))),
-        ]
-        let log = RecordLog(entries: entries)
-        var update = RecordFeedRead(before: nil, base: nil, observedAt: 60 * Self.second)
-        update.append(entries)
-        update.finish(log: log, changed: true)
-        feed.settle(log: log, changed: true, update: update, nowNs: 60 * Self.second)
-
+        let renderGrain = AppKitCanvasesTests.TestGrain(
+            [
+                Self.line(1, at: 10, kind: "report", epistemic: "report"),
+                Self.line(3, at: 30, kind: "control"),
+            ],
+            unreadable: [40 * Self.second])
         let lane = OverviewWorkbenchModel.Lane(
             id: "c-9", computerId: 9, name: "report-only", state: .running, isGhost: false, ghostSubtitle: nil,
             startNs: 0, endNs: 60 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
             waitingLinkCount: 0, checkpoints: [], restoreArcs: [], grainVersion: 1
         )
         let model = OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 60 * Self.second))
-        let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
-            model: model, store: store, width: 400, height: 48, scale: 2, palette: Palette(scheme: .dark)
-        ))
-        // Upper ridge area (y = 5..28pt -> 10..56px at 2x) must remain empty of fact-ridge ink.
-        let upperRidge = try #require(image.cropping(to: CGRect(x: 20, y: 10, width: 700, height: 46)))
-        #expect(Self.nonTransparentPixels(in: upperRidge) == 0)
-        // Below/on baseline (y = 34..42pt -> 68..84px at 2x) holds the dotted report / control / unreadable marks.
-        let belowBaseline = try #require(image.cropping(to: CGRect(x: 20, y: 70, width: 700, height: 16)))
-        #expect(Self.nonTransparentPixels(in: belowBaseline) > 0)
+        let pixels = try AppKitCanvasesTests.Pixels(Self.canvas(model, width: 400, height: 48) { id in
+            id == 9 ? renderGrain.timelineSource : .empty
+        })
+        // Before the line of now, the ridge's room over the rail holds no ink, and the dotted report, the control line and the one that
+        // cannot be read have their marks on it and under it.
+        #expect(pixels.inked(in: CGRect(x: 10, y: 5, width: 330, height: 23)) == 0)
+        #expect(pixels.inked(in: CGRect(x: 10, y: 35, width: 350, height: 8)) > 0)
     }
 
     @Test func overviewForkCurveProducesMonotonicBranchingPathsAcrossLeadCases() throws {
@@ -506,22 +528,7 @@ import Testing
         #expect(midX > wide.fx && midX < wide.curveEndX)
     }
 
-    @Test func overviewStaticRasterDrawsRidgesForksGapsRefusedAndPreservesHoverPerformance() throws {
-        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-            throw RavineError.failed(.engineUnreachable, message: "unused")
-        })
-        let feed1 = store.feed(1)
-        let feed2 = store.feed(2)
-
-        func seed(_ feed: ComputerFeed, lines: [RecordLine], nowNs: Int64) {
-            let entries = lines.map(RecordEntry.line)
-            let log = RecordLog(entries: entries)
-            var update = RecordFeedRead(before: nil, base: nil, observedAt: nowNs)
-            update.append(entries)
-            update.finish(log: log, changed: true)
-            feed.settle(log: log, changed: true, update: update, nowNs: nowNs)
-        }
-
+    @Test func overviewStaticRasterDrawsRidgesForksGapsRefusedAndPreservesHoverPerformance() async throws {
         // Populate computer 1 with bursts of activity, a refused host, and a record gap.
         var lines1: [RecordLine] = []
         var seq: UInt64 = 1
@@ -532,7 +539,6 @@ import Testing
         }
         lines1.append(Self.line(seq, at: 150, kind: "gap")); seq += 1
         lines1.append(Self.line(seq, at: 210, kind: "host_reached", fields: ["host": "blocked.example", "denied": true])); seq += 1
-        seed(feed1, lines: lines1, nowNs: 300 * Self.second)
 
         // Populate forked computer 2 with its own activity burst.
         var lines2: [RecordLine] = []
@@ -540,7 +546,22 @@ import Testing
             lines2.append(Self.line(seq, at: sec, kind: "tool_call")); seq += 1
             lines2.append(Self.line(seq, at: sec + 1, kind: "file_change")); seq += 1
         }
-        seed(feed2, lines: lines2, nowNs: 300 * Self.second)
+
+        let grain1 = AppKitCanvasesTests.TestGrain(lines1)
+        let grain2 = AppKitCanvasesTests.TestGrain(lines2)
+        let h = try PresenterHarness()
+        h.backend.stageGrainGaps(grain1.gapTimes, computer: 1)
+        h.backend.stageGrainGaps(grain2.gapTimes, computer: 2)
+        h.backend.setGrainProjectHandler { request, capacity in
+            let g = request.computer == 1 ? grain1 : request.computer == 2 ? grain2 : AppKitCanvasesTests.TestGrain([])
+            let proj = g.project(columnCount: capacity, t0: request.fromNs, t1: request.toNs, keepsLater: request.keepsLater)
+            return (0..<capacity).map { col in
+                PresenterGrainColumn(
+                    counts: (proj.densities[0][col], proj.densities[1][col], proj.densities[2][col], proj.densities[3][col], proj.densities[4][col]),
+                    isDenied: proj.denied[col], isControl: proj.control[col], isUnreadable: proj.unreadable[col], isGap: proj.gap[col])
+            }
+        }
+        h.sync()
 
         let cp1 = Wire.decode(CheckpointRow.self, [
             "id": 1, "created_at_ns": 100 * Self.second, "trigger": "asked", "label": "base", "parent": NSNull(),
@@ -567,55 +588,40 @@ import Testing
             range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second)
         )
 
-        for scheme in [ColorScheme.dark, .light] {
-            let palette = Palette(scheme: scheme)
-            let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
-                model: model, store: store, width: 600, height: 96, scale: 2, palette: palette
-            ))
-            // Ridge area above lane 0's baseline (y in 5..31pt -> 10..62px at 2x) holds visible activity pixels.
-            let ridgeCrop = try #require(image.cropping(to: CGRect(x: 40, y: 12, width: 1000, height: 48)))
-            #expect(Self.nonTransparentPixels(in: ridgeCrop) > 200, "\(scheme) ridge area was empty")
-
-            // Fork corridor between lane 0 baseline and lane 1 baseline holds the branching line.
-            let fxPx = Int(model.range.x(for: 100 * Self.second, width: 600) * 2)
-            let forkCrop = try #require(image.cropping(to: CGRect(x: max(0, fxPx - 4), y: 74, width: 60, height: 80)))
-            #expect(Self.nonTransparentPixels(in: forkCrop) > 40, "\(scheme) fork curve missing")
-
-            // Gap amber and refused host carmine marks are both rendered.
-            #expect(Self.pixels(in: image, near: palette.swatch(.amber)) > 0, "\(scheme) gap mark missing")
-            #expect(Self.pixels(in: image, near: palette.swatch(.carmine)) > 0, "\(scheme) refused host mark missing")
+        for isDark in [true, false] {
+            let canvas = Self.canvas(model, bridge: h.bridge, width: 600, height: 96, dark: isDark), palette = Palette(isDark: isDark)
+            let pixels = try AppKitCanvasesTests.Pixels(canvas), scheme = isDark ? "dark" : "light"
+            // The room over the first rail holds the ridge of what its computer did.
+            #expect(pixels.inked(in: CGRect(x: 20, y: 6, width: 500, height: 24)) > 200, "\(scheme) ridge area was empty")
+            // Between the two rails the line of the fork goes from its checkpoint down.
+            let from = model.range.x(for: 100 * Self.second, width: 600)
+            #expect(pixels.inked(in: CGRect(x: max(0, from - 2), y: 37, width: 30, height: 40)) > 40, "\(scheme) fork curve missing")
+            #expect(pixels.near(palette.swatch(.amber)) > 0, "\(scheme) gap mark missing")
+            #expect(pixels.near(palette.swatch(.carmine)) > 0, "\(scheme) refused host mark missing")
         }
 
         // Checkpoint hit-testing targets the baseline/checkpoint strip below y = 27, while ridge hits open the lane.
         let cp1X = model.range.x(for: cp1.createdAtNs, width: 600)
-        let cpHit = try #require(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 38), model: model, width: 600))
-        #expect(cpHit.laneIndex == 0 && cpHit.checkpoint?.id == 1)
-        let ridgeHit = try #require(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 14), model: model, width: 600))
-        #expect(ridgeHit.laneIndex == 0 && ridgeHit.checkpoint == nil)
-        #expect(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 120), model: model, width: 600) == nil)
+        let canvas = Self.canvas(model, bridge: h.bridge, width: 600, height: 96)
+        let cpHit = try #require(canvas.hit(at: CGPoint(x: cp1X, y: 38)))
+        #expect(cpHit.lane == 0 && cpHit.checkpoint?.id == 1)
+        let ridgeHit = try #require(canvas.hit(at: CGPoint(x: cp1X, y: 14)))
+        #expect(ridgeHit.lane == 0 && ridgeHit.checkpoint == nil)
+        #expect(canvas.hit(at: CGPoint(x: cp1X, y: 120)) == nil)
 
-        // Hover & crosshair updates never trigger a static re-raster.
-        let view = OverviewTimelineCanvasNSView(frame: CGRect(x: 0, y: 0, width: 600, height: 96))
-        view.apply(
-            store: store, model: model, externalHoverLane: nil, shiftAnchor: nil,
-            crosshairNs: nil, crosshairComputer: nil, palette: Palette(scheme: .dark)
-        )
-        let rastersAfterInit = view.staticRasterCount
-        #expect(rastersAfterInit == 1)
-        view.setExternalHoverLane(0)
-        view.apply(
-            store: store, model: model, externalHoverLane: 1,
-            shiftAnchor: TimelineNodeKey(lane: 1, checkpoint: 1),
-            crosshairNs: 150 * Self.second, crosshairComputer: 1,
-            palette: Palette(scheme: .dark)
-        )
-        #expect(view.staticRasterCount == rastersAfterInit)
+        // What is pointed at or picked draws no lane again.
+        #expect(canvas.drawnStrips == 2)
+        canvas.litLane = 0
+        canvas.anchor = TimelineNodeKey(lane: 1, checkpoint: 1)
+        canvas.crosshair = TimelineCrosshair(timeNs: 150 * Self.second, computer: 1)
+        canvas.apply(model, bridge: h.bridge)
+        #expect(canvas.drawnStrips == 2)
+        await h.close()
     }
 
     /// Every lane in view holds a strip wherever the timeline is scrolled to, by a point or by lanes,
     /// and after lanes came and went under a clip that did not move.
-    @Test func everyLaneInViewHoldsAStripWhileScrolling() throws {
-        let store = Harness().store
+    @Test func everyLaneInViewHoldsAStripWhileScrolling() {
         let laneH = TimelineLayout.laneHeight
         func model(_ count: Int) -> OverviewWorkbenchModel {
             let lanes = (0..<count).map { i in
@@ -627,32 +633,28 @@ import Testing
             return OverviewWorkbenchModel(lanes: lanes, range: OverviewTimeRange(t0Ns: 0, t1Ns: 100 * Self.second))
         }
         let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 600, height: 4 * laneH))
-        let canvas = OverviewTimelineCanvasNSView()
+        let canvas = TimelineCanvas()
         func show(_ count: Int) {
             canvas.frame = CGRect(x: 0, y: 0, width: 600, height: CGFloat(count) * laneH)
-            canvas.apply(
-                store: store, model: model(count), externalHoverLane: nil, shiftAnchor: nil,
-                crosshairNs: nil, crosshairComputer: nil, palette: Palette(scheme: .dark))
+            canvas.apply(model(count)) { _ in .empty }
         }
         scroll.documentView = canvas
         show(40)
-        func expectStripsInView() throws {
+        func expectStripsInView() {
             let visible = canvas.convert(scroll.contentView.bounds, from: scroll.contentView)
-            let top = canvas.bounds.height - visible.maxY
-            let first = max(0, Int((top / laneH).rounded(.down)))
-            let last = min(Int(canvas.bounds.height / laneH), Int(((top + visible.height) / laneH).rounded(.up)))
-            let strips = try #require(canvas.rasteredLanes)
-            #expect(strips.lowerBound <= first && strips.upperBound >= last)
-            #expect(canvas.laneStripCount == strips.count)
+            let first = max(0, Int((visible.minY / laneH).rounded(.down)))
+            let last = min(Int(canvas.bounds.height / laneH), Int((visible.maxY / laneH).rounded(.up)))
+            #expect(Set(canvas.strips.keys).isSuperset(of: first..<last), "\(visible)")
+            #expect(canvas.strips.values.allSatisfy { $0.layer.contents != nil && $0.layer.superlayer != nil })
         }
         for y in [0, 1, laneH - 1, laneH, 7.5 * laneH, 7.5 * laneH + 1, 30 * laneH, 36 * laneH, 2 * laneH] {
             scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
-            try expectStripsInView()
+            expectStripsInView()
         }
         show(6)
-        try expectStripsInView()
+        expectStripsInView()
         show(40)
-        try expectStripsInView()
+        expectStripsInView()
     }
 
     @Test func historyDisplayKindsAndQueryFilterMatchWorkbenchCategories() {
@@ -709,16 +711,24 @@ import Testing
         return count
     }
 
-    static func nonTransparentPixels(in image: CGImage) -> Int {
-        let width = image.width, height = image.height
-        var data = [UInt8](repeating: 0, count: width * height * 4)
-        guard let ctx = CGContext(
-            data: &data, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return 0 }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        var count = 0
-        for i in stride(from: 3, to: data.count, by: 4) where data[i] > 20 { count += 1 }
-        return count
+    /// The lanes of `model` as Overview draws them, with optional grain projection.
+    static func canvas(
+        _ model: OverviewWorkbenchModel,
+        bridge: PresenterBridge? = nil,
+        width: CGFloat,
+        height: CGFloat,
+        dark: Bool = true,
+        grain: ((UInt64) -> TimelineCanvas.GrainSource)? = nil
+    ) -> TimelineCanvas {
+        let canvas = TimelineCanvas(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        if let grain {
+            canvas.apply(model, grain: grain)
+        } else if let bridge {
+            canvas.apply(model, bridge: bridge)
+        } else {
+            canvas.apply(model) { _ in .empty }
+        }
+        return canvas
     }
 }

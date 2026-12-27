@@ -7,8 +7,7 @@ import Synchronization
 
 /// Dedicated concurrent queue for blocking `FleetStore` I/O (SSH probes, server installs/uninstalls,
 /// and per-host SSH config sync/drop). Blocking C FFI / subprocess calls must never run on Swift's
-/// bounded cooperative thread pool, and this queue is separate from `CallQueue`'s `clientIO` queue
-/// so stalled remote SSH probes cannot starve live engine RPCs.
+/// bounded cooperative thread pool, so stalled remote SSH probes cannot starve cooperative tasks.
 private let fleetIO = DispatchQueue(label: "dev.ravine.fleet-io", qos: .utility, attributes: .concurrent)
 
 /// Whether a host's engine is reached, as the app shows it beside the host.
@@ -176,9 +175,9 @@ public struct FleetComputerRef: Hashable, Sendable {
     }
 }
 
-/// A notice and the server whose store holds it.
+/// A notice and the host whose window state holds it.
 public struct FleetNotice: Hashable, Identifiable, Sendable {
-    /// Each store numbers its own notices.
+    /// Each window numbers its own notices.
     public struct ID: Hashable, Sendable {
         let host: HostID
         let number: UInt64
@@ -264,19 +263,18 @@ public struct FleetSshDetails: Equatable, Sendable {
     }
 }
 
-/// Every host the app follows: this Mac and each registered remote host, one independent
-/// `RavineStore` and engine connection each (`multi-host-fleet`). Nothing is shared between
-/// hosts: no fork, budget or secret crosses from one to another. The fleet only puts their
-/// states side by side, tagged with their host, and sends each action to its host's store.
+/// Every host the app follows: this Mac and each registered remote host, multiplexed through one
+/// `PresenterBridge` and paired with per-host `WindowState` (`multi-host-fleet`). Nothing is shared
+/// between hosts: no fork, budget or secret crosses from one to another. The fleet puts their states
+/// side by side, tagged with their host, and sends each action to its host's engine through `bridge`.
 @MainActor
 @Observable
 public final class FleetStore {
-    public typealias TransportFactory = @Sendable (HostEntry) -> any RemoteHostTransport
-    public typealias StoreFactory = @MainActor (HostEntry, any RemoteHostTransport) -> RavineStore
     public typealias SshIncludeReader = @Sendable () -> LocalSshIncludeState
     public typealias CliLinkReader = @Sendable () -> LocalCliLinkState
     public typealias HostSshSyncer = @Sendable (_ hostName: String) -> HostSshSyncResult
     public typealias HostSshDropper = @Sendable (_ hostName: String) -> HostSshDropResult
+    public typealias HostPlatformProber = @Sendable (_ sshTarget: String) throws(RavineError) -> HostPlatformProbeResult
     public typealias ServerChecker = @Sendable (
         _ sshTarget: String,
         _ remoteDataDir: String?,
@@ -294,8 +292,9 @@ public final class FleetStore {
         _ remoteDataDir: String?
     ) throws(RavineError) -> ServerUninstallResult
     public typealias BundleDirectoryProvider = @Sendable () -> URL?
-    /// Makes the presenter that follows this Mac's engine and `servers`.
-    public typealias PresenterFactory = @MainActor (_ servers: [HostEntry]) throws(RavineError) -> PresenterBridge
+    /// Reopens a presenter bridge following this Mac's engine and `servers` (e.g. after staying open
+    /// following a failed "Stop Computers and Quit").
+    public typealias BridgeFactory = @MainActor (_ servers: [HostEntry]) throws(RavineError) -> PresenterBridge
 
     private nonisolated static let linuxPayloadFiles = [
         "ravine",
@@ -306,13 +305,20 @@ public final class FleetStore {
         "vmlinux",
     ]
 
-    public let local: RavineStore
+    /// The presenter bridge following this Mac and every registered remote server.
+    public private(set) var bridge: PresenterBridge
     /// This Mac app's Ravine release version.
     public private(set) var localVersion: String
     /// The registered remote hosts, by name.
     public private(set) var remoteHosts: [HostEntry] = []
-    private var remoteStores: [String: RavineStore] = [:]
-    public private(set) var selectedHost: HostID = .local
+    /// Currently selected host shown in the main window.
+    public var selectedHost: HostID = .local {
+        didSet {
+            guard selectedHost != oldValue else { return }
+            syncSelectedView()
+            reconcileSelectedWindow()
+        }
+    }
     /// When each host was last reached, kept in `hosts.json` for remote hosts.
     public private(set) var lastSeenNs: [HostID: Int64] = [:]
     /// Observed remote platforms so views re-render as soon as a host reports its OS.
@@ -362,14 +368,25 @@ public final class FleetStore {
     /// True while an Add server submission (adding or installing) is in flight.
     public private(set) var addServerSubmitting: Bool = false
 
+    /// Called whenever this Mac's engine reaches `.live` (used by `RavineAppDelegate` to inform
+    /// `EngineLauncher.noteEngineAnswered()`).
+    @ObservationIgnored public var onLocalLive: (@MainActor () -> Void)?
+
+    /// Starts this Mac's engine where none answers; nil for a fleet that starts none.
+    @ObservationIgnored public var localEngineStarter: LocalEngineStarter?
+    /// The try to start this Mac's engine under way, and the wait for the next one. At most one of them is.
+    @ObservationIgnored private var localEngineTry: Task<Void, Never>?
+    @ObservationIgnored private var localEngineWait: Task<Void, Never>?
+
     private typealias SshIncludeOp = @Sendable () -> Result<LocalSshIncludeState, RavineError>
     private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
-    @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
-    @ObservationIgnored private let presenterFactory: PresenterFactory?
-    /// The presenter, once something asked for it, and whether the app is done with it.
-    @ObservationIgnored private var openPresenter: PresenterBridge?
-    @ObservationIgnored private var isPresenterClosed = false
+    /// Per-host window state (navigation, lenses, scopes, peer tabs, history filters, toasts).
+    private var windows: [HostID: WindowState] = [:]
+    @ObservationIgnored private let defaults: UserDefaults?
+    @ObservationIgnored private let tracer: AppTracer?
+    @ObservationIgnored private let bridgeFactory: BridgeFactory?
+    @ObservationIgnored private let usesLiveBridge: Bool
     @ObservationIgnored let registry: HostRegistry?
     /// Whether the servers of `hosts.json` were read. Until they are, that they could not be stays said.
     @ObservationIgnored private var registryLoaded = false
@@ -377,8 +394,6 @@ public final class FleetStore {
     /// nothing of them.
     @ObservationIgnored private var registryChanges: UInt64 = 0
     @ObservationIgnored private var registryReread: Task<Void, Never>?
-    @ObservationIgnored private let transportFactory: TransportFactory
-    @ObservationIgnored private let storeFactory: StoreFactory
     @ObservationIgnored private let sshIncludeReaderOp: SshIncludeOp
     @ObservationIgnored private let sshIncludeInstallerOp: SshIncludeOp
     @ObservationIgnored private let sshIncludeUninstallerOp: SshIncludeOp
@@ -387,12 +402,15 @@ public final class FleetStore {
     @ObservationIgnored private let cliLinkRemoverOp: CliLinkOp
     @ObservationIgnored private let hostSshSyncer: HostSshSyncer?
     @ObservationIgnored private let hostSshDropper: HostSshDropper?
+    @ObservationIgnored private let hostPlatformProber: HostPlatformProber?
     @ObservationIgnored private let serverChecker: ServerChecker
     @ObservationIgnored private let serverInstaller: ServerInstaller
     @ObservationIgnored private let serverUninstaller: ServerUninstaller
     @ObservationIgnored private let bundleDirectoryProvider: BundleDirectoryProvider
     @ObservationIgnored private let hasCustomServerChecker: Bool
     @ObservationIgnored private let hasCustomServerInstaller: Bool
+    @ObservationIgnored private var observedArchs: [HostID: String] = [:]
+    @ObservationIgnored private var platformProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     /// A clock that stands still while this Mac sleeps.
     @ObservationIgnored private let awakeNs: @Sendable () -> UInt64
@@ -406,6 +424,7 @@ public final class FleetStore {
     @ObservationIgnored private var slept: [HostID: Slept] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
+    @ObservationIgnored private var isObservingBridge = false
     /// Holds each add until `hosts.json` holds it, each removal until the host's SSH entries are
     /// gone too, and each change of this Mac's SSH include or CLI link until it is made.
     @ObservationIgnored private let hostChanges = DispatchGroup()
@@ -433,6 +452,7 @@ public final class FleetStore {
     /// answered, or that failed its update, is asked once every `recheckAfter`, any other at each try.
     @ObservationIgnored private var nextVersionChecks: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private let recheckAfter: Duration
+    @ObservationIgnored private let versionProbeRetry: Duration
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     /// Looks for a cut install on each server that is offline: once, after `recheckAfter`, and again after
     /// each look the server did not answer. Kept until the server is reached.
@@ -454,6 +474,25 @@ public final class FleetStore {
     /// order they were asked for, on `fleetIO`'s threads.
     @ObservationIgnored private let registryQueue = DispatchQueue(
         label: "dev.ravine.hosts-json", qos: .utility, target: fleetIO)
+
+    private struct ComputerSyncKey: Equatable {
+        let id: UInt64
+        let name: String
+        let state: ComputerState
+    }
+
+    private struct HostObservation {
+        var wasLive = false
+        var wasRefused = false
+        var lastComputers: [ComputerSyncKey]?
+        var lastHistory: String?
+        var lastProjectionSeq: UInt64?
+        var pauseTold: Set<UInt64> = []
+    }
+
+    @ObservationIgnored private var hostObs: [HostID: HostObservation] = [:]
+    @ObservationIgnored private var seenEndedActions: [HostID: Set<UInt64>] = [:]
+    @ObservationIgnored private var seenFailedOps: [HostID: Set<UInt64>] = [:]
 
     /// Resolves the current user's home directory, falling back to `NSHomeDirectory()` when
     /// `HOME` is absent or empty (e.g. Finder-launched app bundles).
@@ -564,13 +603,15 @@ public final class FleetStore {
         return "0.0.0"
     }
 
+    /// Designated initializer accepting an already-constructed `PresenterBridge` (live or backed by a
+    /// test double), optional `HostRegistry`, and injectable host-setup / SSH closures.
     public init(
-        local: RavineStore,
-        registry: HostRegistry?,
-        transportFactory: @escaping TransportFactory,
-        storeFactory: @escaping StoreFactory = FleetStore.defaultStore,
+        bridge: PresenterBridge,
+        registry: HostRegistry? = nil,
         dataDirectory: String? = nil,
         userSshConfig: String? = nil,
+        defaults: UserDefaults? = .standard,
+        tracer: AppTracer? = nil,
         sshIncludeReader: SshIncludeReader? = nil,
         sshIncludeInstaller: SshIncludeReader? = nil,
         sshIncludeUninstaller: SshIncludeReader? = nil,
@@ -579,24 +620,28 @@ public final class FleetStore {
         cliLinkRemover: CliLinkReader? = nil,
         hostSshSyncer: HostSshSyncer? = nil,
         hostSshDropper: HostSshDropper? = nil,
+        hostPlatformProber: HostPlatformProber? = nil,
         serverChecker: ServerChecker? = nil,
         serverInstaller: ServerInstaller? = nil,
         serverUninstaller: ServerUninstaller? = nil,
         bundleDirectoryProvider: BundleDirectoryProvider? = nil,
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
-        presenterFactory: PresenterFactory? = nil,
+        bridgeFactory: BridgeFactory? = nil,
+        usesLiveBridge: Bool = false,
         recheckAfter: Duration = .seconds(60),
+        versionProbeRetry: Duration = .milliseconds(50),
         syncAgainAfter: [Duration] = [.seconds(5), .seconds(10), .seconds(20), .seconds(40)],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
         awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     ) {
-        self.local = local
+        self.bridge = bridge
         self.localVersion = Self.resolveLocalVersion(override: localVersion)
         self.registry = registry
-        self.transportFactory = transportFactory
-        self.storeFactory = storeFactory
-        self.presenterFactory = presenterFactory
+        self.defaults = defaults
+        self.tracer = tracer
+        self.bridgeFactory = bridgeFactory
+        self.usesLiveBridge = usesLiveBridge
         let resolvedData = dataDirectory ?? registry?.fileURL.deletingLastPathComponent().path
         let resolvedHome = Self.resolvedHomeDirectory()
         let resolvedUserSshConfig = userSshConfig
@@ -656,6 +701,14 @@ public final class FleetStore {
             },
             onFailure: { HostSshDropResult(ok: false, error: "drop_failed", message: $0) })
 
+        if let hostPlatformProber {
+            self.hostPlatformProber = hostPlatformProber
+        } else if usesLiveBridge {
+            self.hostPlatformProber = { target throws(RavineError) in try probeHostPlatform(sshTarget: target) }
+        } else {
+            self.hostPlatformProber = nil
+        }
+
         self.hasCustomServerChecker = serverChecker != nil
         self.hasCustomServerInstaller = serverInstaller != nil
         if let serverChecker { self.serverChecker = serverChecker }
@@ -669,14 +722,18 @@ public final class FleetStore {
         self.nowNs = nowNs
         self.awakeNs = awakeNs
         self.recheckAfter = recheckAfter
+        self.versionProbeRetry = versionProbeRetry
         self.syncAgainAfter = syncAgainAfter
+
+        windows[.local] = WindowState(host: .local, defaults: defaults, tracer: tracer)
+
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
         let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
         firstLocalSetupRead = Task {
             await sshRead.value
             await cliRead.value
         }
-        observe(local, as: .local)
+
         if let registry {
             do {
                 for entry in try registry.load() { attach(entry) }
@@ -685,45 +742,122 @@ public final class FleetStore {
                 registryError = error
             }
         }
+        for host in bridge.hosts where windows[host] == nil {
+            windows[host] = makeWindow(for: host)
+        }
+        observeBridge()
     }
 
-    /// The transport each registered host gets in the app: one `ssh` per connection.
-    public static let sshTransports: TransportFactory = { SSHRelayTransport(endpoint: $0.endpoint) }
-
-    /// A store of its own for a remote host: no tracer (the trace follows this Mac's store) and no
-    /// base image status, which is read from this Mac's data directory.
-    public static func defaultStore(_ entry: HostEntry, _ transport: any RemoteHostTransport) -> RavineStore {
-        RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-            defaults: .standard, peerTabOrderKey: "ravine.peerTabOrder.\(entry.name)")
+    /// Production convenience initializer: reads `hosts.json` from `dataDirectory` and opens a live
+    /// `PresenterBridge` following this Mac's engine and every registered remote server.
+    public convenience init(
+        dataDirectory: String,
+        registry: HostRegistry? = nil,
+        userSshConfig: String? = nil,
+        defaults: UserDefaults? = .standard,
+        tracer: AppTracer? = nil,
+        sshIncludeReader: SshIncludeReader? = nil,
+        sshIncludeInstaller: SshIncludeReader? = nil,
+        sshIncludeUninstaller: SshIncludeReader? = nil,
+        cliLinkReader: CliLinkReader? = nil,
+        cliLinkInstaller: CliLinkReader? = nil,
+        cliLinkRemover: CliLinkReader? = nil,
+        hostSshSyncer: HostSshSyncer? = nil,
+        hostSshDropper: HostSshDropper? = nil,
+        hostPlatformProber: HostPlatformProber? = nil,
+        serverChecker: ServerChecker? = nil,
+        serverInstaller: ServerInstaller? = nil,
+        serverUninstaller: ServerUninstaller? = nil,
+        bundleDirectoryProvider: BundleDirectoryProvider? = nil,
+        ravineProgramPath: String? = nil,
+        localVersion: String? = nil
+    ) throws(RavineError) {
+        let resolvedRegistry = registry ?? HostRegistry(dataDirectory: dataDirectory)
+        let initialServers = (try? resolvedRegistry.load()) ?? []
+        let bridge = try PresenterBridge(dataDirectory: dataDirectory, servers: initialServers)
+        self.init(
+            bridge: bridge,
+            registry: resolvedRegistry,
+            dataDirectory: dataDirectory,
+            userSshConfig: userSshConfig,
+            defaults: defaults,
+            tracer: tracer,
+            sshIncludeReader: sshIncludeReader,
+            sshIncludeInstaller: sshIncludeInstaller,
+            sshIncludeUninstaller: sshIncludeUninstaller,
+            cliLinkReader: cliLinkReader,
+            cliLinkInstaller: cliLinkInstaller,
+            cliLinkRemover: cliLinkRemover,
+            hostSshSyncer: hostSshSyncer,
+            hostSshDropper: hostSshDropper,
+            hostPlatformProber: hostPlatformProber,
+            serverChecker: serverChecker,
+            serverInstaller: serverInstaller,
+            serverUninstaller: serverUninstaller,
+            bundleDirectoryProvider: bundleDirectoryProvider,
+            ravineProgramPath: ravineProgramPath,
+            localVersion: localVersion,
+            bridgeFactory: { servers throws(RavineError) in try PresenterBridge(dataDirectory: dataDirectory, servers: servers) },
+            usesLiveBridge: true)
     }
 
     // -----------------------------------------------------------------------------------------
-    // Hosts
+    // Hosts & per-host windows
     // -----------------------------------------------------------------------------------------
 
-    /// This Mac, then each remote host by name.
-    public var hosts: [HostID] { [.local] + remoteHosts.map(\.id) }
+    /// This Mac, then each registered or followed remote host in sorted order.
+    public var hosts: [HostID] {
+        var all: Set<HostID> = [.local]
+        for entry in remoteHosts { all.insert(entry.id) }
+        for host in bridge.hosts { all.insert(host) }
+        return all.sorted()
+    }
 
-    public func store(for host: HostID) -> RavineStore? {
+    /// Hosts currently followed by `bridge`, ordered with `.local` first.
+    public var followedHosts: [HostID] { bridge.hosts }
+
+    /// The `WindowState` of the currently selected host.
+    public var selectedWindow: WindowState { window(for: selectedHost) }
+
+    /// Returns the per-host `WindowState` for `host`, creating it lazily when `host` is known.
+    public func window(for host: HostID) -> WindowState {
+        if let existing = windows[host] { return existing }
+        let created = makeWindow(for: host)
+        if isKnownHost(host) { windows[host] = created }
+        return created
+    }
+
+    /// What `bridge.fleet` currently reports for `host`; nil while not followed or before first read.
+    public func hostState(for host: HostID) -> PresenterHost? { bridge.host(host) }
+
+    private func makeWindow(for host: HostID) -> WindowState {
         switch host {
-        case .local: local
-        case .remote(let name): remoteStores[name]
+        case .local:
+            return WindowState(host: .local, defaults: defaults, tracer: tracer)
+        case .remote(let name):
+            return WindowState(host: host, defaults: defaults, peerTabOrderKey: "ravine.peerTabOrder.\(name)")
         }
     }
 
-    /// The store of the host selected: every screen of a computer reads and acts on it.
-    public var selectedStore: RavineStore { store(for: selectedHost) ?? local }
+    private func isKnownHost(_ host: HostID) -> Bool {
+        if host == .local { return true }
+        if remoteHosts.contains(where: { $0.id == host }) { return true }
+        return bridge.hosts.contains(host)
+    }
+
+    private func hasRemoteHost(_ name: String) -> Bool {
+        remoteHosts.contains(where: { $0.name == name })
+    }
 
     /// The notices the window shows: those of the selected server, newest last, and before them
     /// every other server's notice of a computer paused for its disk. Such a notice names its server
     /// and asks for a resume, which nobody would know of until they chose that server.
     public var notices: [FleetNotice] {
-        let shown = store(for: selectedHost) == nil ? .local : selectedHost
+        let shown = isKnownHost(selectedHost) ? selectedHost : .local
         let elsewhere = hosts.filter { $0 != shown }.flatMap { host in
-            (store(for: host)?.toasts.items ?? []).filter { $0.about != nil }.map { FleetNotice(host: host, item: $0) }
+            window(for: host).toasts.items.filter { $0.about != nil }.map { FleetNotice(host: host, item: $0) }
         }
-        return elsewhere + selectedStore.toasts.items.map { FleetNotice(host: shown, item: $0) }
+        return elsewhere + window(for: shown).toasts.items.map { FleetNotice(host: shown, item: $0) }
     }
 
     public func entry(for host: HostID) -> HostEntry? {
@@ -735,8 +869,12 @@ public final class FleetStore {
         if case .updating(let from, let to) = serverUpdateState[host] {
             return .updating(from: from, to: to)
         }
-        guard let store = store(for: host) else { return .offline(lastSeenNs: nil) }
-        if case .disconnected(let error) = store.connectionState {
+        guard isKnownHost(host) else { return .offline(lastSeenNs: nil) }
+        let seen = lastSeenNs[host] ?? entry(for: host)?.lastSeenNs
+        if presenterErrors[host] != nil { return .offline(lastSeenNs: seen) }
+        guard bridge.host(host) != nil else { return .connecting }
+        let connState = bridge.connectionState(on: host)
+        if case .disconnected(let error) = connState {
             if case .updateFailed(let from, let to, let needs, let why) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
                 return .updateFailed(from: from, to: to, needs: needs, why: why)
             }
@@ -751,7 +889,7 @@ public final class FleetStore {
             }
             if let error, Self.isVersionUnsupportedError(error) { return .noSharedProtocol(localVersion: localVersion) }
         }
-        return HostReachability(store.connectionState, lastSeenNs: lastSeenNs[host] ?? entry(for: host)?.lastSeenNs)
+        return HostReachability(connState, lastSeenNs: seen)
     }
 
     /// The badge of `host` in the list of servers: how it is reached, or what became of its update where
@@ -775,6 +913,11 @@ public final class FleetStore {
         }
     }
 
+    private func isVersionUnsupportedDisconnected(_ host: HostID) -> Bool {
+        guard let h = bridge.host(host), case .disconnected(let error?) = h.connectionState else { return false }
+        return Self.isVersionUnsupportedError(error)
+    }
+
     /// Whether an action may be sent to `host` now.
     public func canAct(on host: HostID) -> Bool { reachability(of: host).isLive }
 
@@ -782,7 +925,7 @@ public final class FleetStore {
     public func platform(of host: HostID) -> RemotePlatform? {
         switch host {
         case .local: .mac
-        case .remote(let name): observedPlatforms[host] ?? transports[name]?.remotePlatform ?? entry(for: host)?.cachedPlatform
+        case .remote: observedPlatforms[host] ?? entry(for: host)?.cachedPlatform
         }
     }
 
@@ -812,10 +955,10 @@ public final class FleetStore {
         return "ssh -t \(entry.sshTarget) 'sudo \"\(ravine)\" store grow \(gib ?? "SIZE_IN_GIB") --data \"\(data)\"'"
     }
 
-    /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
-    /// were stopped before it was written.
+    /// Registers a remote host in `hosts.json` and starts following it through `bridge`, unless the
+    /// remote hosts were stopped before it was written.
     public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
-        if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        if hasRemoteHost(entry.name) { throw .duplicate(entry.name) }
         hostChanges.enter()
         defer { hostChanges.leave() }
         // The host that had the name goes first: its last sync and the removal of its SSH entries,
@@ -824,7 +967,7 @@ public final class FleetStore {
             _ = await ending.value
             if removals[entry.name] == ending { removals[entry.name] = nil }
         }
-        if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        if hasRemoteHost(entry.name) { throw .duplicate(entry.name) }
         var stamped = entry
         if let registry {
             let now = nowNs()
@@ -836,9 +979,9 @@ public final class FleetStore {
         noteRegistryWritten()
         registryChanges += 1
         // `rereadRegistry` can have found it in the file first.
-        guard !remoteHostsStopped, !remoteHosts.contains(where: { $0.name == entry.name }) else { return }
+        guard !remoteHostsStopped, !hasRemoteHost(entry.name) else { return }
         attach(stamped)
-        if started { remoteStores[entry.name]?.start() }
+        if started { handleBridgeUpdate() }
     }
 
     /// Stops following a remote host, takes it out of `hosts.json`, and removes its kept SSH
@@ -907,10 +1050,10 @@ public final class FleetStore {
             _ = await removal.value
             if removals[held.name] == removal { removals[held.name] = nil }
         }
-        for entry in hosts where removals[entry.name] == nil && !remoteHosts.contains(where: { $0.name == entry.name }) {
+        for entry in hosts where removals[entry.name] == nil && !hasRemoteHost(entry.name) {
             guard !remoteHostsStopped, registryChanges == readAt else { return }
             attach(entry)
-            if started { remoteStores[entry.name]?.start() }
+            if started { handleBridgeUpdate() }
         }
     }
 
@@ -941,34 +1084,34 @@ public final class FleetStore {
         updateEndKnown(name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         nextVersionChecks.removeValue(forKey: name)
+        platformProbeTasks.removeValue(forKey: name)?.cancel()
         sshSyncErrors[host] = nil
         serversWithNamesTaken.remove(host)
         observedPlatforms[host] = nil
+        observedArchs[host] = nil
         remoteVersions[host] = nil
         serverUpdateState[host] = nil
         failedUpdates[host] = nil
         cutUpdates.remove(host)
         cutLooks.removeValue(forKey: name)?.cancel()
+        hostObs.removeValue(forKey: host)
+        seenEndedActions.removeValue(forKey: host)
+        seenFailedOps.removeValue(forKey: host)
         if selectedHost == host { selectedHost = .local }
         remoteHosts.remove(at: index)
+        windows.removeValue(forKey: host)
         lastSeenNs[host] = nil
         slept[host] = nil
         presenterErrors[host] = nil
-        if let openPresenter, !openPresenter.isClosed {
-            do throws(RavineError) { try openPresenter.unfollow(host) } catch {
+        if !bridge.isClosed {
+            do throws(RavineError) { try bridge.unfollow(host) } catch {
                 // The fleet has no such host any more, and so nobody to say it to.
             }
         }
-        let store = remoteStores.removeValue(forKey: name)
-        store?.connectionObserver = nil
-        store?.projectionObserver = nil
-        let transport = transports.removeValue(forKey: name)
         for sync in inflightSyncs { await sync?.value }
         if let dropper = hostSshDropper {
             _ = await Self.runBlockingIO { dropper(name) }
         }
-        await store?.stop()
-        transport?.shutDown()
     }
 
     /// Uninstalls Ravine's three user-owned paths on `name` over SSH (keeping its data folder),
@@ -988,8 +1131,7 @@ public final class FleetStore {
     }
 
     /// Runs synchronously blocking `FleetStore` I/O on `fleetIO`, or a queue that targets it, off
-    /// Swift's cooperative thread pool and off `CallQueue`'s `clientIO` queue, resuming directly on
-    /// the main actor.
+    /// Swift's cooperative thread pool, resuming directly on the main actor.
     private static func runBlockingIO<T: Sendable, E: Error>(
         on queue: DispatchQueue = fleetIO,
         _ work: @escaping @Sendable () throws(E) -> T
@@ -1003,147 +1145,328 @@ public final class FleetStore {
     }
 
     private func attach(_ entry: HostEntry) {
-        let transport = transportFactory(entry)
-        let store = storeFactory(entry, transport)
-        store.host = entry.id
-        transports[entry.name] = transport
-        remoteStores[entry.name] = store
+        if windows[entry.id] == nil { windows[entry.id] = makeWindow(for: entry.id) }
         remoteHosts.append(entry)
         remoteHosts.sort { $0.name < $1.name }
         if let seen = entry.lastSeenNs { lastSeenNs[entry.id] = seen }
         if let cached = entry.cachedPlatform { observedPlatforms[entry.id] = cached }
-        observe(store, as: entry.id)
-        followInPresenter(entry)
+        followInBridge(entry)
     }
 
     // -----------------------------------------------------------------------------------------
-    // The presenter
+    // Bridge lifecycle & observation
     // -----------------------------------------------------------------------------------------
 
-    /// The one presenter of every host of the fleet, made the first time it is asked for, which follows from then
-    /// on the servers the fleet does. It has a connection of its own to each engine beside that of the host's
-    /// store, so nothing makes it before a view reads from it. Nil once the fleet let go of it, and for a fleet
-    /// made with none.
-    public func presenter() throws(RavineError) -> PresenterBridge? {
-        // One a quit closed is let go of when the person stayed after all.
-        if let openPresenter, !openPresenter.isClosed { return openPresenter }
-        guard !isPresenterClosed, let presenterFactory else { return nil }
-        let made = try presenterFactory(remoteHosts)
-        openPresenter = made
-        // What was said is of the one before it.
-        if !presenterErrors.isEmpty { presenterErrors.removeAll() }
-        return made
+    /// Reopens `bridge` using `bridgeFactory` when it was closed (for example, after a user chooses
+    /// "Stay Open" following a failed "Stop Computers and Quit").
+    public func reopenBridge() throws(RavineError) {
+        guard bridge.isClosed, let bridgeFactory else { return }
+        let fresh = try bridgeFactory(remoteHosts)
+        bridge = fresh
+        presenterErrors.removeAll()
+        hostObs.removeAll()
+        seenEndedActions.removeAll()
+        seenFailedOps.removeAll()
+        isObservingBridge = false
+        syncSelectedView()
+        observeBridge()
     }
 
-    /// Closes the presenter, if there is one, and makes no other until the fleet starts again. This Mac's engine is
-    /// left to whoever stops it.
-    public func closePresenter() async {
-        isPresenterClosed = true
-        guard let open = openPresenter else { return }
-        openPresenter = nil
-        do throws(RavineError) { try await open.close() } catch {
-            // It is closed whatever it says, and it was asked to stop no engine.
+    /// Whether a try to start this Mac's engine is under way.
+    var isStartingLocalEngine: Bool { localEngineTry != nil }
+
+    /// Connects to `host` again now, without waiting for the next try. This Mac's engine is started first
+    /// where none runs: nothing else would answer.
+    public func reconnect(_ host: HostID) {
+        guard !bridge.isClosed else { return }
+        try? bridge.reconnect(host)
+        guard host == .local else { return }
+        localEngineWait?.cancel()
+        localEngineWait = nil
+        startLocalEngine()
+    }
+
+    /// Has this Mac's engine started where none answers, and connects to it. While it stays away, another try
+    /// follows each time `retryAfter` is over: one that ended, or was slow to answer, is not given up on.
+    private func startLocalEngine() {
+        guard let starter = localEngineStarter, localEngineTry == nil, localEngineWait == nil, !bridge.isClosed else { return }
+        let launched: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.localEngineIsLaunched() }
+        }
+        localEngineTry = Task { @MainActor [weak self] in
+            var failure: RavineError?
+            do throws(RavineError) { try await starter.start(launched) } catch { failure = error }
+            guard let self, !Task.isCancelled else { return }
+            localEngineTry = nil
+            guard !bridge.isClosed, !isLocalLive else { return }
+            bridge.localStartError = failure
+            if failure == nil { try? bridge.reconnect(.local) }
+            localEngineWait = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: starter.retryAfter) } catch { return }
+                guard let self else { return }
+                localEngineWait = nil
+                if !isLocalLive { startLocalEngine() }
+            }
         }
     }
 
-    /// Has the presenter reach `entry` as it says, once there is one. Where it cannot, whoever looks for the host
-    /// there finds why. One that is closed follows nobody: the next is made with the servers there are then.
-    private func followInPresenter(_ entry: HostEntry) {
-        guard let openPresenter, !openPresenter.isClosed else { return }
+    /// An engine was launched and is waited for: it is starting, whatever the presenter finds until it answers.
+    private func localEngineIsLaunched() {
+        if isStartingLocalEngine, !bridge.isClosed, !isLocalLive { bridge.localStartError = .stillStarting }
+    }
+
+    private var isLocalLive: Bool { bridge.host(.local)?.phase == .live }
+
+    /// Starts this Mac's engine no more, as while the app quits.
+    public func stopStartingLocalEngine() {
+        localEngineStarter = nil
+        localEngineTry?.cancel()
+        localEngineTry = nil
+        localEngineWait?.cancel()
+        localEngineWait = nil
+    }
+
+    /// Has `bridge` follow `entry` by its current `presenterConfig`. Where it cannot, `presenterErrors`
+    /// records why.
+    private func followInBridge(_ entry: HostEntry) {
+        guard !bridge.isClosed else { return }
         do throws(RavineError) {
-            try openPresenter.follow(entry.id, entry.presenterConfig)
+            try bridge.follow(entry.id, entry.presenterConfig)
             if presenterErrors[entry.id] != nil { presenterErrors[entry.id] = nil }
-        } catch { presenterErrors[entry.id] = error }
+        } catch {
+            presenterErrors[entry.id] = error
+        }
     }
 
-    private struct ComputerSyncKey: Equatable {
-        let id: UInt64
-        let name: String
-        let state: ComputerState
+    private func syncSelectedView() {
+        guard !bridge.isClosed, isKnownHost(selectedHost), bridge.hosts.contains(selectedHost) else { return }
+        try? window(for: selectedHost).syncView(to: bridge, host: selectedHost)
     }
 
-    /// Keeps when `host` was last reached, updates its observed platform, and schedules
-    /// coalesced SSH entry syncs when a remote host connects or its computer list changes.
-    private func observe(_ store: RavineStore, as host: HostID) {
-        let previousConn = store.connectionObserver
-        var wasLive = false
-        var wasRefused = false
-        var lastComputers: [ComputerSyncKey]? = nil
+    private func reconcileSelectedWindow() {
+        guard let shown = bridge.shownHost, shown == selectedHost else { return }
+        window(for: shown).reconcile(with: bridge.projection)
+    }
 
-        store.connectionObserver = { [weak self, weak store] state in
-            previousConn?(state)
-            guard let self else { return }
-            if state.isLive || wasLive {
-                self.refreshPlatform(for: host)
+    private func observeBridge() {
+        guard !isObservingBridge, !bridge.isClosed else { return }
+        isObservingBridge = true
+        let observed = bridge
+        withObservationTracking {
+            handleBridgeUpdate()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.bridge === observed else { return }
+                self.isObservingBridge = false
+                self.observeBridge()
+            }
+        }
+    }
+
+    /// Pulls pending updates from `bridge` synchronously and runs all host state-machine reactions.
+    public func sync() {
+        bridge.sync()
+        handleBridgeUpdate()
+    }
+
+    private func handleBridgeUpdate() {
+        _ = bridge.fleet
+        _ = bridge.projection
+        _ = bridge.actions
+        _ = bridge.activity
+        _ = bridge.isClosed
+
+        if let shown = bridge.shownHost {
+            let win = window(for: shown)
+            win.reconcile(with: bridge.projection)
+            reconcileActionToasts(on: shown, into: win)
+            if let seq = bridge.projection?.seq {
+                var obs = hostObs[shown] ?? HostObservation()
+                if obs.lastProjectionSeq != seq {
+                    if slept[shown] != nil { slept[shown]?.heardNs = nowNs() }
+                    obs.lastProjectionSeq = seq
+                    hostObs[shown] = obs
+                }
+            }
+        }
+
+        for host in hosts {
+            guard let h = bridge.host(host) else { continue }
+            if host != bridge.shownHost {
+                reconcileNonSelectedPauseToasts(host: host, presenterHost: h)
+            }
+            reconcileHostTransitions(host: host, presenterHost: h)
+        }
+    }
+
+    private func reconcileNonSelectedPauseToasts(host: HostID, presenterHost h: PresenterHost) {
+        var obs = hostObs[host] ?? HostObservation()
+        let win = window(for: host)
+        if let history = h.history, obs.lastHistory != history {
+            obs.lastHistory = history
+            obs.pauseTold = []
+        }
+        let computers = h.computers ?? []
+        let pausedById = Dictionary(computers.compactMap { c in c.pauseCause.map { (c.id, (c.name, $0)) } }, uniquingKeysWith: { a, _ in a })
+        for item in win.toasts.items {
+            if case .paused(let id) = item.about, pausedById[id] == nil {
+                win.dismissToast(item.id)
+            }
+        }
+        obs.pauseTold = obs.pauseTold.filter { pausedById[$0] != nil }
+        for (id, (name, cause)) in pausedById {
+            if obs.pauseTold.insert(id).inserted {
+                win.pushToast(.warning, UserText.paused(name, for: cause, on: host), about: .paused(computer: id))
+            }
+        }
+        hostObs[host] = obs
+    }
+
+    private func reconcileActionToasts(on host: HostID, into win: WindowState) {
+        let activity = bridge.activity
+        var seen = seenEndedActions[host] ?? []
+        for raw in activity.ended where seen.insert(raw.id).inserted {
+            guard let ended = bridge.actions[ActionID(value: raw.id)], case .ended(let finished) = ended else { continue }
+            switch finished.end {
+            case .done(let accepted):
+                if let details = accepted.secretDetails, let placeholder = details.placeholder {
+                    win.pushToast(
+                        .success, UserText.placeholderReady(name: details.secretName),
+                        detail: ToastItem.CopyableDetail(title: "Placeholder", text: placeholder))
+                }
+            case .refused(let error):
+                let notSent = error.code == .handleClosed || error.code == .historyChanged
+                win.pushToast(notSent ? .warning : .error, host.placed(bridge.text(of: finished) ?? error.userMessage))
+            case .failed(let code):
+                let fallback = host.placed(bridge.text(of: finished) ?? UserText.operationFailed(code))
+                if (finished.kind == .setUpComputer || finished.kind == .setUpComputerWithCopyIn),
+                   code == .driverFailed, host == .local,
+                   let diagnostic = bridge.fleet.baseImageStatus?.failureDiagnostic
+                {
+                    win.pushToast(.error, diagnostic)
+                } else {
+                    win.pushToast(.error, fallback)
+                }
+            case .unknown:
+                win.pushToast(.warning, UserText.unknownActionOutcome)
+            }
+        }
+        seenEndedActions[host] = seen
+
+        var seenFailed = seenFailedOps[host] ?? []
+        for failed in activity.failed where !failed.isWaitedFor && seenFailed.insert(failed.op).inserted {
+            if failed.kind == .openLink, failed.code != .outcomeUnknown {
+                win.pushToast(.error, UserText.linkNotOpened(in: failed.computer.flatMap { bridge.computerName($0, on: host) }))
+            }
+        }
+        seenFailedOps[host] = seenFailed
+    }
+
+    private func reconcileHostTransitions(host: HostID, presenterHost h: PresenterHost) {
+        var obs = hostObs[host] ?? HostObservation()
+        let state = h.connectionState
+        let isLive = state.isLive
+
+        if isLive != obs.wasLive {
+            if isLive || obs.wasLive {
                 // Found lost a while after this Mac woke: it was last seen as the Mac went to sleep, or as
                 // something came from it since.
-                if !state.isLive, let slept = self.slept[host], self.mayBeGoneSince(slept) {
-                    if let heard = slept.heardNs { self.noteSeen(host, at: heard) }
+                if !isLive, let slept = slept[host], mayBeGoneSince(slept) {
+                    if let heard = slept.heardNs { noteSeen(host, at: heard) }
                 } else {
-                    self.noteSeen(host)
+                    noteSeen(host)
                 }
             }
-            self.slept[host] = nil
-            let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
-            if case .disconnected(let error?) = state {
-                wasRefused = Self.isVersionUnsupportedError(error)
-                if !wasRefused, case .remote(let name) = host { self.lookForCutInstall(on: name) }
-            }
-            if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
-                let asks: Bool
-                switch self.serverUpdateState[host] {
-                case .newer: asks = false
-                // Someone else may update it since.
-                case .older, .updateFailed, .otherEngine: asks = true
-                case .unread, .same, .updating, nil:
-                    self.remoteVersions[host] = nil
-                    self.serverUpdateState[host] = .unread
-                    asks = true
-                }
-                if asks, case .remote(let name) = host { self.scheduleNewerVersionProbeIfNeeded(for: name) }
-            }
-            if state.isLive, !wasLive, case .remote(let name) = host {
-                self.timesReached[name, default: 0] += 1
-                self.nextVersionChecks.removeValue(forKey: name)
-                self.versionProbeTasks.removeValue(forKey: name)?.cancel()
-                self.cutLooks.removeValue(forKey: name)?.cancel()
-                self.cutUpdates.remove(host)
-                // One that shares a protocol again has another Ravine than the one that was not updated.
-                if wasRefused { self.failedUpdates[host] = nil } else { self.recheckFailedUpdate(of: name) }
-                wasRefused = false
-                switch self.serverUpdateState[host] {
-                case .newer, .unread, .older, .updateFailed, .otherEngine: self.serverUpdateState[host] = .same
-                case .same, .updating, nil: break
-                }
-                if let p = store?.projection {
-                    lastComputers = p.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
-                }
-                self.scheduleSshSync(for: name)
-                self.scheduleAutoUpdateCheckIfNeeded(for: name)
-            }
-            wasLive = state.isLive
+            slept[host] = nil
         }
 
-        if case .remote(let name) = host {
-            let previousProj = store.projectionObserver
-            store.projectionObserver = { [weak self, weak store] projection in
-                previousProj?(projection)
-                guard let self, let store else { return }
-                if self.slept[host] != nil { self.slept[host]?.heardNs = self.nowNs() }
-                let current = projection.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
-                let changed = lastComputers != current
-                lastComputers = current
-                if changed, store.connectionState.isLive {
-                    self.scheduleSshSync(for: name)
-                }
+        if host == .local {
+            if isLive, !obs.wasLive {
+                onLocalLive?()
+                bridge.localStartError = nil
+                localEngineWait?.cancel()
+                localEngineWait = nil
+            } else if h.phase == .disconnected {
+                startLocalEngine()
             }
         }
+
+        let updating = if case .remote(let name) = host { updateTasks[name] != nil } else { false }
+        if case .disconnected(let error?) = state {
+            obs.wasRefused = Self.isVersionUnsupportedError(error)
+            if !obs.wasRefused, case .remote(let name) = host { lookForCutInstall(on: name) }
+        }
+        if !updating, case .disconnected(let error?) = state, Self.isVersionUnsupportedError(error) {
+            let asks: Bool
+            switch serverUpdateState[host] {
+            case .newer: asks = false
+            // Someone else may update it since.
+            case .older, .updateFailed, .otherEngine: asks = true
+            case .unread, .same, .updating, nil:
+                remoteVersions[host] = nil
+                serverUpdateState[host] = .unread
+                asks = true
+            }
+            if asks, started, case .remote(let name) = host {
+                scheduleNewerVersionProbeIfNeeded(for: name)
+            }
+        }
+
+        if isLive, !obs.wasLive, case .remote(let name) = host {
+            timesReached[name, default: 0] += 1
+            nextVersionChecks.removeValue(forKey: name)
+            versionProbeTasks.removeValue(forKey: name)?.cancel()
+            cutLooks.removeValue(forKey: name)?.cancel()
+            cutUpdates.remove(host)
+            // One that shares a protocol again has another Ravine than the one that was not updated.
+            if obs.wasRefused { failedUpdates[host] = nil } else if started { recheckFailedUpdate(of: name) }
+            obs.wasRefused = false
+            switch serverUpdateState[host] {
+            case .newer, .unread, .older, .updateFailed, .otherEngine: serverUpdateState[host] = .same
+            case .same, .updating, nil: break
+            }
+            if let computers = h.computers {
+                obs.lastComputers = computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
+            }
+            if started {
+                schedulePlatformProbeIfNeeded(for: name)
+                scheduleSshSync(for: name)
+                scheduleAutoUpdateCheckIfNeeded(for: name)
+            }
+        }
+
+        if case .remote(let name) = host, let computers = h.computers {
+            let current = computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
+            let changed = obs.lastComputers != nil && obs.lastComputers != current
+            if changed, slept[host] != nil { slept[host]?.heardNs = nowNs() }
+            if obs.lastComputers != current { obs.lastComputers = current }
+            if changed, isLive, started {
+                scheduleSshSync(for: name)
+            }
+        }
+
+        obs.wasLive = isLive
+        hostObs[host] = obs
     }
 
-    private func refreshPlatform(for host: HostID) {
-        guard case .remote(let name) = host else { return }
-        if let plat = transports[name]?.remotePlatform {
-            observedPlatforms[host] = plat
+    private func schedulePlatformProbeIfNeeded(for hostName: String) {
+        let host = HostID.remote(hostName)
+        guard observedPlatforms[host] == nil,
+              entry(for: host)?.cachedPlatform == nil,
+              platformProbeTasks[hostName] == nil,
+              let prober = hostPlatformProber,
+              let hostEntry = entry(for: host)
+        else { return }
+        let target = hostEntry.sshTarget
+        platformProbeTasks[hostName] = Task { @MainActor [weak self] in
+            defer { self?.platformProbeTasks.removeValue(forKey: hostName) }
+            let answer = await Self.runBlockingIO { try? prober(target) }
+            guard !Task.isCancelled, let self, self.hasRemoteHost(hostName), let answer else { return }
+            if let plat = answer.platform { self.observedPlatforms[host] = plat }
+            if let arch = answer.arch { self.observedArchs[host] = arch }
+            if self.bridge.connectionState(on: host).isLive {
+                self.noteSeen(host)
+            }
         }
     }
 
@@ -1160,7 +1483,7 @@ public final class FleetStore {
     private func syncSshLater(_ hostName: String, after result: HostSshSyncResult) {
         guard result.ok || result.error == "unreachable", canAct(on: .remote(hostName)),
               // One that does not run makes no key, however often its server is asked.
-              remoteStores[hostName]?.projection?.computers.contains(where: {
+              bridge.host(.remote(hostName))?.computers?.contains(where: {
                   ($0.state == .starting || $0.state == .running) && !(result.ok && result.keyed.contains($0.id))
               }) == true
         else { return }
@@ -1183,7 +1506,7 @@ public final class FleetStore {
     }
 
     private func syncSsh(for hostName: String) {
-        guard let syncer = hostSshSyncer, remoteStores[hostName] != nil else { return }
+        guard let syncer = hostSshSyncer, hasRemoteHost(hostName) else { return }
         if syncTasks[hostName] != nil {
             syncDirty.insert(hostName)
             return
@@ -1197,7 +1520,7 @@ public final class FleetStore {
                 guard !Task.isCancelled else { return }
             }
             self.syncTasks.removeValue(forKey: hostName)
-            guard self.remoteStores[hostName] != nil else {
+            guard self.hasRemoteHost(hostName) else {
                 self.syncDirty.remove(hostName)
                 return
             }
@@ -1217,11 +1540,11 @@ public final class FleetStore {
     }
 
     private func runSshSyncNow(for hostName: String) async {
-        guard hostSshSyncer != nil, remoteStores[hostName] != nil else { return }
+        guard hostSshSyncer != nil, hasRemoteHost(hostName) else { return }
         if syncTasks[hostName] != nil {
             syncDirty.insert(hostName)
             while let task = syncTasks[hostName] { await task.value }
-            if !canAct(on: .remote(hostName)), remoteStores[hostName] != nil {
+            if !canAct(on: .remote(hostName)), hasRemoteHost(hostName) {
                 scheduleSshSync(for: hostName)
                 while let task = syncTasks[hostName] { await task.value }
             }
@@ -1257,7 +1580,7 @@ public final class FleetStore {
             return info.versions.contains(installedProtocol)
                 || (installedProtocol >= info.minProtocol && installedProtocol <= info.protocolVersion)
         }
-        return (8...9).contains(installedProtocol)
+        return (8...10).contains(installedProtocol)
     }
 
     private nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
@@ -1308,7 +1631,7 @@ public final class FleetStore {
         let resolvedName = (trimmedName?.isEmpty == false ? trimmedName! : HostRegistry.inferName(from: trimmedTarget))
         let trimmedDir = remoteDataDir?.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = HostEntry(name: resolvedName, sshTarget: trimmedTarget, remoteDataDir: trimmedDir?.isEmpty == false ? trimmedDir : nil)
-        if remoteHosts.contains(where: { $0.name == resolvedName }) { return .failure(.duplicate(resolvedName)) }
+        if hasRemoteHost(resolvedName) { return .failure(.duplicate(resolvedName)) }
         return .success(candidate)
     }
 
@@ -1598,6 +1921,7 @@ public final class FleetStore {
     }
 
     private var hasServerFiles: Bool { hasCustomServerInstaller || bundleDirectoryProvider() != nil }
+    private var canCheckServers: Bool { hasCustomServerChecker || usesLiveBridge }
 
     private func checkVersionLater(_ hostName: String) {
         nextVersionChecks[hostName] = ContinuousClock.now + recheckAfter
@@ -1647,7 +1971,7 @@ public final class FleetStore {
         let checker = serverChecker, version = localVersion
         Task { @MainActor [weak self] in
             let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
-            guard let self, self.remoteStores[hostName] != nil, self.updateTasks[hostName] == nil,
+            guard let self, self.hasRemoteHost(hostName), self.updateTasks[hostName] == nil,
                   let check, check.outcome != .unreachable else { return }
             self.noteFailedUpdate(of: hostName, check)
         }
@@ -1657,8 +1981,7 @@ public final class FleetStore {
     /// says why it is offline.
     private func lookForCutInstall(on hostName: String) {
         let host = HostID.remote(hostName)
-        guard started, cutLooks[hostName] == nil, platform(of: host) != .mac, hasServerFiles,
-              hasCustomServerChecker || transports[hostName] is SSHRelayTransport else { return }
+        guard started, cutLooks[hostName] == nil, platform(of: host) != .mac, hasServerFiles, canCheckServers else { return }
         let checker = serverChecker, version = localVersion, wait = recheckAfter
         cutLooks[hostName] = Task { @MainActor [weak self] in
             while true {
@@ -1681,7 +2004,7 @@ public final class FleetStore {
         checkVersionLater(hostName)
         noteFailedUpdate(of: hostName, check)
         let host = HostID.remote(hostName)
-        if remoteStores[hostName]?.connectionState.isLive == true {
+        if bridge.connectionState(on: host).isLive {
             remoteVersions[host] = check.installedVersion
             serverUpdateState[host] = .same
         } else if check.outcome == .newerInstalled {
@@ -1703,34 +2026,66 @@ public final class FleetStore {
         }
     }
 
-    private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
+    private func scheduleNewerVersionProbeIfNeeded(for hostName: String, initialDelay: Duration? = nil) {
         let host = HostID.remote(hostName)
-        guard nextVersionChecks[hostName].map({ ContinuousClock.now >= $0 }) ?? true, versionProbeTasks[hostName] == nil,
+        guard versionProbeTasks[hostName] == nil,
               updateFollowUps[hostName] == nil,
-              hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
-              let hostEntry = entry(for: host) else { return }
+              canCheckServers,
+              entry(for: host) != nil
+        else { return }
         // Asked no more often when it does not answer either.
-        if case .updateFailed = serverUpdateState[host] { checkVersionLater(hostName) }
+        if case .updateFailed = serverUpdateState[host], nextVersionChecks[hostName] == nil {
+            checkVersionLater(hostName)
+        }
         let checker = serverChecker, version = localVersion
         versionProbeTasks[hostName] = Task { @MainActor [weak self] in
-            guard !Task.isCancelled else { return }
-            defer { if !Task.isCancelled { self?.versionProbeTasks.removeValue(forKey: hostName) } }
-            let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
-            // Without an answer nothing was learned: the next try to connect asks again.
-            guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil,
-                  let check, check.outcome != .unreachable else { return }
-            switch self.serverUpdateState[host] {
-            case .unread, .older, .updateFailed, .otherEngine: break
-            case .same, .updating, .newer, nil: return
+            defer {
+                if let self, !Task.isCancelled { self.versionProbeTasks.removeValue(forKey: hostName) }
             }
-            if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
-               self.hasServerFiles {
-                // It is this Mac that is newer: the server is updated as any older one.
-                self.serverUpdateState[host] = .older(remoteVersion: check.installedVersion)
-                self.remoteVersions[host] = check.installedVersion
-                await self.updateServer(hostName)
-            } else {
-                self.showUnupdated(hostName, check)
+            if let initialDelay {
+                do { try await Task.sleep(for: initialDelay) } catch { return }
+            }
+            while !Task.isCancelled {
+                guard let self, self.hasRemoteHost(hostName) else { return }
+                if let next = self.nextVersionChecks[hostName], ContinuousClock.now < next {
+                    let delay = next - ContinuousClock.now
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    guard !Task.isCancelled, self.hasRemoteHost(hostName) else { return }
+                }
+                guard self.isVersionUnsupportedDisconnected(host), self.updateFollowUps[hostName] == nil else { return }
+                switch self.serverUpdateState[host] {
+                case .unread, .older, .updateFailed, .otherEngine: break
+                case .same, .updating, .newer, nil: return
+                }
+                if case .updateFailed = self.serverUpdateState[host] { self.checkVersionLater(hostName) }
+                guard let hostEntry = self.entry(for: host) else { return }
+                let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
+                guard !Task.isCancelled, self.hasRemoteHost(hostName) else { return }
+                guard self.isVersionUnsupportedDisconnected(host) else { return }
+                guard let check, check.outcome != .unreachable else {
+                    if self.nextVersionChecks[hostName] == nil {
+                        do { try await Task.sleep(for: self.versionProbeRetry) } catch { return }
+                    }
+                    continue
+                }
+                switch self.serverUpdateState[host] {
+                case .unread, .older, .updateFailed, .otherEngine: break
+                case .same, .updating, .newer, nil: return
+                }
+                if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
+                   self.hasServerFiles {
+                    // It is this Mac that is newer: the server is updated as any older one.
+                    self.serverUpdateState[host] = .older(remoteVersion: check.installedVersion)
+                    self.remoteVersions[host] = check.installedVersion
+                    await self.updateServer(hostName)
+                    if case .newer = self.serverUpdateState[host] { return }
+                    if self.nextVersionChecks[hostName] == nil, self.updateFollowUps[hostName] == nil {
+                        do { try await Task.sleep(for: self.versionProbeRetry) } catch { return }
+                    }
+                } else {
+                    self.showUnupdated(hostName, check)
+                    if case .newer = self.serverUpdateState[host] { return }
+                }
             }
         }
     }
@@ -1756,7 +2111,7 @@ public final class FleetStore {
                 }
                 askedAt = self?.timesReached[hostName]
                 answer = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
-                guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil else { return }
+                guard !Task.isCancelled, let self, self.hasRemoteHost(hostName) else { return }
             } while answer == nil || answer?.outcome == .unreachable
             guard let self, let check = answer else { return }
             if let installed = check.installedVersion { self.remoteVersions[host] = installed }
@@ -1788,7 +2143,7 @@ public final class FleetStore {
     /// `before` is what was known of it.
     private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?, mayBeDoneLater: Bool = false) {
         let host = HostID.remote(hostName)
-        let live = remoteStores[hostName]?.connectionState.isLive == true
+        let live = bridge.connectionState(on: host).isLive
         attemptedAutoUpdateVersions[hostName] = nil
         nextVersionChecks[hostName] = nil
         if live || mayBeDoneLater { followUpdate(hostName) }
@@ -1810,7 +2165,7 @@ public final class FleetStore {
         // is known to be: a connected server takes no action meanwhile.
         let checker = serverChecker
         let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
-        guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+        guard !Task.isCancelled, hasRemoteHost(hostName) else { return }
         guard let check, check.outcome != .unreachable else {
             updateUnanswered(hostName, fromVersion: fromVersion, before: before)
             return
@@ -1823,7 +2178,14 @@ public final class FleetStore {
             // Another Mac may have updated it to this release: it connects then.
             if check.outcome == .installed || serverUpdateState[host] == .same {
                 nextVersionChecks[hostName] = nil
-                remoteStores[hostName]?.reconnectNow()
+                try? bridge.reconnect(host)
+            }
+            if started, isVersionUnsupportedDisconnected(host) {
+                if case .newer = serverUpdateState[host] {} else {
+                    scheduleNewerVersionProbeIfNeeded(
+                        for: hostName,
+                        initialDelay: nextVersionChecks[hostName] == nil ? versionProbeRetry : nil)
+                }
             }
             return
         }
@@ -1838,7 +2200,7 @@ public final class FleetStore {
                 if progress.bytesSent > 0 { sent.withLock { $0 = true } }
             }
         }
-        guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+        guard !Task.isCancelled, hasRemoteHost(hostName) else { return }
         if result?.outcome == .unreachable {
             // Tried again as a check without an answer is. One cut while the files were on their way
             // has them all to send again, so a server that keeps cutting it is given up on.
@@ -1866,22 +2228,31 @@ public final class FleetStore {
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {
+            // Capture reachability before `keepPaths` may re-follow the host onto a fresh presenter connection.
+            let wasLive = bridge.connectionState(on: host).isLive
+            let wasVersionUnsupported = isVersionUnsupportedDisconnected(host)
             await keepPaths(of: hostEntry, ravinePath: result?.remoteRavinePath, keptDataDir: result?.keptDataDir)
-            guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+            guard !Task.isCancelled, hasRemoteHost(hostName) else { return }
             remoteVersions[host] = targetVersion
             failedUpdates[host] = nil
             cutUpdates.remove(host)
             // Until it connects, the engine from before the install can be the one that runs.
-            let live = remoteStores[hostName]?.connectionState.isLive == true
+            let live = wasLive || bridge.connectionState(on: host).isLive
             serverUpdateState[host] = live ? .same : .older(remoteVersion: check.installedVersion)
             nextVersionChecks[hostName] = nil
-            remoteStores[hostName]?.reconnectNow()
+            try? bridge.reconnect(host)
             scheduleSshSync(for: hostName)
+            if started, !live, wasVersionUnsupported || isVersionUnsupportedDisconnected(host) {
+                scheduleNewerVersionProbeIfNeeded(for: hostName, initialDelay: versionProbeRetry)
+            }
         } else {
             checkVersionLater(hostName)
             serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion, why: result)
             failedUpdates[host] = ServerUpdateFailure(from: check.installedVersion, to: targetVersion, needs: nil, why: result)
             cutUpdates.remove(host)
+            if started, isVersionUnsupportedDisconnected(host) {
+                scheduleNewerVersionProbeIfNeeded(for: hostName)
+            }
         }
     }
 
@@ -1898,8 +2269,7 @@ public final class FleetStore {
         // A read of `hosts.json` under way has the folder from before, and would take the server for another one.
         if kept.remoteDataDir != remoteHosts[index].remoteDataDir { registryChanges += 1 }
         if kept != remoteHosts[index] { remoteHosts[index] = kept }
-        transports[host.name]?.updateEndpoint(kept.endpoint)
-        followInPresenter(kept)
+        followInBridge(kept)
         guard let registry else { return }
         do throws(HostRegistryError) {
             let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
@@ -1974,7 +2344,7 @@ public final class FleetStore {
         guard self[keyPath: path] != next else { return }
         self[keyPath: path] = next
         // What the engine says of how each computer is reached rests on what the person's settings include.
-        if path == \FleetStore.localSshInclude { local.rereadSshInfo() }
+        if path == \FleetStore.localSshInclude, !bridge.isClosed { try? bridge.readAgain(.local) }
     }
 
     @discardableResult public func enableLocalSsh() -> Task<LocalSshIncludeState, Never> {
@@ -2003,7 +2373,7 @@ public final class FleetStore {
     /// This Mac is about to sleep: each server connected was last seen now. One that no longer answers once
     /// the Mac is awake is found out only after a while, and was not seen in between.
     public func macWillSleep() {
-        for host in remoteHosts.map(\.id) where store(for: host)?.connectionState.isLive == true {
+        for host in remoteHosts.map(\.id) where bridge.connectionState(on: host).isLive {
             noteSeen(host)
             slept[host] = Slept(awakeNs: awakeNs())
         }
@@ -2022,7 +2392,7 @@ public final class FleetStore {
         lastSeenNs[host] = now
         guard let registry, let entry = entry(for: host) else { return }
         let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }
-        let archWord = (transports[entry.name] as? SSHRelayTransport)?.remoteArch
+        let archWord = observedArchs[host]
         registryQueue.async { [weak self] in
             do throws(HostRegistryError) {
                 guard try registry.noteSeen(name: entry.name, sshTarget: entry.sshTarget, nowNs: now, os: osWord, arch: archWord) else { return }
@@ -2060,13 +2430,27 @@ public final class FleetStore {
     // Running
     // -----------------------------------------------------------------------------------------
 
-    /// Connects to every host. Each follows its own engine and tries again on its own.
+    /// Begins remote host follow-up tasks (SSH sync, auto-update, version probes) and syncs the
+    /// active view to `bridge`.
     public func start() {
         started = true
         remoteHostsStopped = false
-        isPresenterClosed = false
-        local.start()
-        for host in remoteHosts { remoteStores[host.name]?.start() }
+        syncSelectedView()
+        for entry in remoteHosts {
+            let host = entry.id
+            if bridge.connectionState(on: host).isLive {
+                schedulePlatformProbeIfNeeded(for: entry.name)
+                scheduleSshSync(for: entry.name)
+                scheduleAutoUpdateCheckIfNeeded(for: entry.name)
+            } else if isVersionUnsupportedDisconnected(host) {
+                if serverUpdateState[host] == nil || serverUpdateState[host] == .same {
+                    serverUpdateState[host] = .unread
+                }
+                scheduleNewerVersionProbeIfNeeded(for: entry.name)
+            }
+        }
+        handleBridgeUpdate()
+        observeBridge()
     }
 
     /// Re-reads whether this Mac's `~/.ssh/config` includes Ravine's SSH entries files; the task
@@ -2078,12 +2462,12 @@ public final class FleetStore {
         }
     }
 
-    /// Stops following the remote hosts and ends their relays, then waits for the changes queued for
-    /// `hosts.json`, for the adds and removals already asked for, and for a change of this Mac's setup
-    /// under way: the app may exit right after. Another process can hold the lock of `hosts.json` for
-    /// as long as it likes, so the caller bounds the wait. This Mac's store is left to its owner,
-    /// which stops it with its own engine.
+    /// Stops starting this Mac's engine and the remote-host background tasks (SSH syncs, update checks, version probes), records
+    /// `lastSeenNs` for every live server, and waits for the changes queued for `hosts.json`, for
+    /// the adds and removals already asked for, and for a change of this Mac's setup under way.
+    /// Closing `bridge` itself is left to `QuitWork`.
     public func stopRemoteHosts() async {
+        stopStartingLocalEngine()
         started = false
         remoteHostsStopped = true
         for (name, task) in syncTasks {
@@ -2101,20 +2485,14 @@ public final class FleetStore {
         attemptedAutoUpdateVersions.removeAll()
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()
+        for (_, task) in platformProbeTasks { task.cancel() }
+        platformProbeTasks.removeAll()
         for (_, task) in cutLooks { task.cancel() }
         cutLooks.removeAll()
         nextVersionChecks.removeAll()
-        // Side by side: one that waits for a server that does not answer takes no time from the others,
-        // each of which was last seen now.
-        let stopping = remoteHosts.map { host in
-            let store = remoteStores[host.name], transport = transports[host.name]
-            return Task {
-                await store?.stop()
-                transport?.shutDown()
-            }
+        for host in remoteHosts.map(\.id) where bridge.connectionState(on: host).isLive {
+            noteSeen(host)
         }
-        for host in stopping { await host.value }
-        // Stopping a live host's store notes when it was last reached, so this comes last.
         await flushRegistry()
         await withCheckedContinuation { written in
             hostChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
@@ -2142,7 +2520,7 @@ public final class FleetStore {
             await run.ended()
             recipeRuns.removeAll { $0 === run }
             guard case .failed(let why) = run.phase, !run.isShown else { return }
-            (store(for: host) ?? local).recipeFailed(computer: computer, recipe: recipe, why)
+            window(for: isKnownHost(host) ? host : .local).recipeFailed(computer: computer, recipe: recipe, why)
         }
     }
 
@@ -2162,21 +2540,15 @@ public final class FleetStore {
     public var groups: [FleetHostGroup] {
         hosts.map { host in
             let reach = reachability(of: host)
-            let projection = store(for: host)?.projection
-            var waitingByComputer: [UInt64: Int] = [:]
-            if let asks = projection?.askLines, !asks.isEmpty {
-                for ask in asks where ask.status == .held {
-                    waitingByComputer[ask.computer, default: 0] += 1
-                }
-            }
-            let rows = (projection?.computers ?? []).map { c in
+            let computers = bridge.host(host)?.computers ?? []
+            let rows = computers.map { c in
                 FleetComputerRow(
                     ref: FleetComputerRef(host: host, computer: c.id),
                     name: c.name,
                     qualifiedName: host.qualifiedName(c.name),
                     state: c.state,
                     pauseCause: c.pauseCause,
-                    waitingAsks: waitingByComputer[c.id, default: 0],
+                    waitingAsks: c.waitingAsks,
                     actionsEnabled: reach.isLive)
             }
             return FleetHostGroup(host: host, sshTarget: entry(for: host)?.sshTarget, reachability: reach, computers: rows)
@@ -2186,11 +2558,9 @@ public final class FleetStore {
     /// Every held line of every reached host, each tagged with its host: one queue of asks.
     public var pendingAsks: [FleetAsk] {
         hosts.flatMap { host -> [FleetAsk] in
-            guard reachability(of: host).isLive, let p = store(for: host)?.projection else { return [] }
-            let held = p.askLines.filter { $0.status == .held }
-            guard !held.isEmpty else { return [] }
-            let names = Dictionary(p.computers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            return held.map { line in
+            guard reachability(of: host).isLive, let h = bridge.host(host), !h.heldAsks.isEmpty else { return [] }
+            let names = Dictionary((h.computers ?? []).map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            return h.heldAsks.map { line in
                 FleetAsk(host: host, computerName: names[line.computer] ?? "#\(line.computer)", line: line)
             }
         }
@@ -2199,20 +2569,20 @@ public final class FleetStore {
     /// The command that reaches a computer from this Mac; nil while that is not known, and for a name no
     /// command can have.
     public func sshCommand(_ ref: FleetComputerRef) -> String? {
-        guard let store = store(for: ref.host) else { return nil }
-        return sshCommand(
-            ref.host, name: store.projection?.computer(ref.computer)?.name, info: store.sshInfoByComputer[ref.computer]?.value)
+        guard isKnownHost(ref.host) else { return nil }
+        let info = (try? bridge.kept(.sshInfo(computer: ref.computer), on: ref.host).value) ?? nil
+        return sshCommand(ref.host, name: bridge.computerName(ref.computer, on: ref.host), info: info)
     }
 
     /// The command of a computer once this Mac's SSH includes Ravine's entries: what enabling it gives.
     public func sshCommandOnceEnabled(_ ref: FleetComputerRef) -> String? {
-        guard let store = store(for: ref.host) else { return nil }
-        let info = store.sshInfoByComputer[ref.computer]?.value
+        guard isKnownHost(ref.host) else { return nil }
+        let info = (try? bridge.kept(.sshInfo(computer: ref.computer), on: ref.host).value) ?? nil
         if ref.host == .local {
             guard let info else { return nil }
             if info.isSetAside { return info.sshCommand }
         }
-        guard let alias = info?.sshAlias ?? store.projection?.computer(ref.computer)?.name, SshInfo.validAlias(alias) else { return nil }
+        guard let alias = info?.sshAlias ?? bridge.computerName(ref.computer, on: ref.host), SshInfo.validAlias(alias) else { return nil }
         if serversWithNamesTaken.contains(ref.host) { return sshCommandFor(host: ref.host, bareAlias: alias, readsSettings: false) }
         return "ssh \(ref.host.qualifiedName(alias))"
     }
@@ -2282,16 +2652,35 @@ public final class FleetStore {
             nameTaken: ref.host == .local && sshInfo?.isSetAside == true ? FleetSshDetails.nameTaken(bareAlias) : nil)
     }
 
-    public func select(host: HostID) { if store(for: host) != nil { selectedHost = host } }
+    public func select(host: HostID) {
+        guard isKnownHost(host) else { return }
+        selectedHost = host
+    }
+
+    /// Switches `selectedHost` to `ref.host`, opens `ref.computer` in that host's `WindowState`,
+    /// and syncs the updated view to `bridge`.
     public func open(_ ref: FleetComputerRef) {
-        guard let store = store(for: ref.host) else { return }
-        selectedHost = ref.host; store.openComputer(ref.computer)
+        guard isKnownHost(ref.host) else { return }
+        if selectedHost != ref.host {
+            selectedHost = ref.host
+        } else {
+            reconcileSelectedWindow()
+        }
+        let win = window(for: ref.host)
+        let projection = (bridge.shownHost == ref.host) ? bridge.projection : nil
+        win.openComputer(ref.computer, in: projection)
+        syncSelectedView()
     }
 
     @discardableResult
     public func submit(_ action: UserAction, on host: HostID, history: String? = nil) -> FleetSubmission {
-        guard let store = store(for: host) else { action.discard(); return .unknownHost(host) }
+        guard isKnownHost(host) else { action.discard(); return .unknownHost(host) }
         guard canAct(on: host) else { action.discard(); return .hostUnreachable(host) }
-        return .submitted(host, store.submit(action, history: history))
+        do throws(RavineError) {
+            return .submitted(host, try bridge.act(action, on: host, history: history))
+        } catch {
+            window(for: host).pushToast(.error, host.placed(error.userMessage))
+            return .submitted(host, .notStarted(.refused(error)))
+        }
     }
 }

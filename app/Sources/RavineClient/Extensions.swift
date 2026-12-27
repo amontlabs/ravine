@@ -214,7 +214,7 @@ public struct ExtensionInspect: Hashable, Sendable {
 
     /// Reads the engine's answer in two passes: a key strategy renames the keys of every object it
     /// reads, a manifest's own among them, so the manifest is read apart with none.
-    static func decode(_ data: Data) throws(RavineError) -> ExtensionInspect {
+    package static func decode(_ data: Data) throws(RavineError) -> ExtensionInspect {
         let rest = try RavineJSON.decodeText(Rest.self, from: data)
         let manifest: Manifest
         do {
@@ -334,7 +334,7 @@ public struct ExtensionImportRefusal: Hashable, Sendable {
     }
 
     /// The refusal a failed import says, or nil for a failure that is not one.
-    static func of(_ error: RavineError) -> ExtensionImportRefusal? {
+    package static func of(_ error: RavineError) -> ExtensionImportRefusal? {
         guard case .failed(let code, let message) = error, codes.contains(code),
               let m = try? JSONDecoder().decode(Message.self, from: Data(message.utf8))
         else { return nil }
@@ -343,9 +343,9 @@ public struct ExtensionImportRefusal: Hashable, Sendable {
 }
 
 /// An import's answer: `{"v":10,"id":...,"digest":...}`.
-struct ExtensionImported: Decodable {
-    let id: String
-    let digest: String
+package struct ExtensionImported: Decodable {
+    package let id: String
+    package let digest: String
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -359,7 +359,7 @@ public enum PanelWhere: String, Codable, Sendable, CaseIterable {
     case overview
 
     /// Its number in `ravine_client.h` (`RavinePanelWhere`).
-    var rawCode: Int32 {
+    package var rawCode: Int32 {
         switch self {
         case .traffic: 1
         case .computer: 2

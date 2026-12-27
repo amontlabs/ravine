@@ -1,6 +1,5 @@
 import Foundation
 import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -149,13 +148,19 @@ import Testing
     }
 
     /// The tooltip of a checkpoint with a long name, near the right edge, stays whole in the lanes.
-    @Test func aWideTooltipStaysInsideTheLanes() {
-        let tooltip = OverviewTooltipState(
-            checkpointNumber: 7, headline: String(repeating: "long name ", count: 6), meta: "· web",
-            position: CGPoint(x: 780, y: 10), paneWidth: 800)
-        #expect(tooltip.x(width: 480) == 316)
-        #expect(tooltip.x(width: 10) == 780)
-        #expect(tooltip.x(width: 900) == 4, "wider than the lanes: its start shows")
+    @MainActor @Test func aWideTooltipStaysInsideTheLanes() throws {
+        typealias Canvases = AppKitCanvasesTests
+        let long = Canvases.checkpoint(7, at: 290 * Canvases.second, label: String(repeating: "long name ", count: 6))
+        let lanes = Canvases.Lanes(.dark, OverviewWorkbenchModel(
+            lanes: [Canvases.Lanes.lane(1, "web", checkpoints: [long])], range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Canvases.second)))
+        lanes.move(to: CGPoint(x: lanes.x(290), y: 38))
+        let wide = try #require(lanes.tooltip)
+        #expect(wide.width > 300 && abs(wide.maxX - 596) <= 1)
+        lanes.move(to: CGPoint(x: lanes.x(20), y: 10))
+        #expect(try #require(lanes.tooltip).minX == (lanes.x(20) + 12).rounded(), "one with room stands beside the pointer")
+        lanes.canvas.setFrameSize(NSSize(width: 200, height: 144))
+        lanes.move(to: CGPoint(x: lanes.x(290), y: 38))
+        #expect(try #require(lanes.tooltip).minX == 4, "wider than the lanes: its start shows")
     }
 
     // MARK: Kinds of change
@@ -283,71 +288,136 @@ import Testing
     /// The bar of History is as wide as its pane, however many filters are picked.
     @MainActor
     @Test func theHistoryBarIsNoWiderThanItsPane() async throws {
-        let h = Harness()
-        try await h.start()
-        struct Bar: View {
-            let store: RavineStore
-            let chips: [HistoryFilterChip]
-            @State private var query = ""
-            @FocusState private var focused: Bool
-
-            var body: some View {
-                OverviewHistoryHeaderBar(
-                    store: store, totalCount: 1_204, shownCount: 87, latestEntry: nil, collapsed: .constant(false), chips: chips,
-                    searchQuery: $query, searchFocused: $focused, onRemoveChip: { _ in }, onBackspaceEmpty: {}, onSubmitSearch: {},
-                    onEscapeSearch: {}, computerName: { "a-computer-with-a-long-name-\($0)" })
-            }
+        let h = try PresenterHarness()
+        let rows = (1...4).map { n in
+            PresenterTestWire.computerRow(id: UInt64(n), name: "a-computer-with-a-long-name-\(n)", state: .running)
         }
-        let many = HistoryDisplayKind.allCases.map(HistoryFilterChip.kind) + (1...4).map(HistoryFilterChip.computer)
-        for chips in [[], [.kind(.network)], many] as [[HistoryFilterChip]] {
-            let host = NSHostingController(rootView: Bar(store: h.store, chips: chips))
+        h.stageProjection(PresenterTestWire.projection(computers: rows))
+        let computers: Set<UInt64> = [1, 2, 3, 4]
+        for (kinds, picked) in [([], []), ([.network], []), (Set(HistoryDisplayKind.allCases), computers)] as [(Set<HistoryDisplayKind>, Set<UInt64>)] {
+            (h.window.historyDisplayKinds, h.window.historyComputers) = (kinds, picked)
             for width in [691.0, 440, 1_260] {
-                #expect(host.sizeThatFits(in: CGSize(width: width, height: 32)).width <= width, "\(chips.count) filters in \(width)")
+                let pane = HistoryPane(bridge: h.bridge, window: h.window, shell: ShellState())
+                let hosted = HostedView(pane, width: width, height: 320)
+                await hosted.settle(for: 2)
+                #expect(pane.filter.title == (kinds.isEmpty ? "Filter" : "Filter · \(kinds.count + picked.count)"))
+                #expect(pane.search.frame.width >= 120)
+                let bar = try #require(pane.search.superview?.superview)
+                for view in hosted.seen where view.isDescendant(of: bar) {
+                    let place = view.convert(view.bounds, to: pane)
+                    #expect(place.maxX <= width && place.minX >= 0, "\(type(of: view)) with \(kinds.count) filters in \(width)")
+                }
+                hosted.close()
             }
         }
-        await h.stop()
+        await h.close()
     }
 
     /// The question a row asked before a restore is answered once the restore is done: it does not come back
     /// when the row can offer the restore again.
     @MainActor
     @Test func aRestoreThatIsDoneIsNotAskedAgain() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("web")
-        h.engine.autoFinish = true
-        for _ in 0..<2 {
-            // The second is refused while the first is under way.
-            await h.store.submitAnswered(.createCheckpoint(computer: c))
-            try await h.converge("a checkpoint")
-            try await h.eventually("the computer is free") { h.store.actions.underWay.isEmpty }
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        let first: UInt64 = 1
+        let restoreAction = UserAction.restoreCheckpoint(computer: c, checkpoint: first)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .stopped, lastCheckpoint: 2)]))
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: 1_764_000_000_000_000_000),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: 1_764_000_060_000_000_000, parent: 1),
+        ], computer: c)
+        h.backend.stageHistory(
+            rows: [
+                PresenterTestWire.historyRow(
+                    seq: 2, history: history, timeNs: 1_764_000_060_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #2 of web"),
+                PresenterTestWire.historyRow(
+                    seq: 1, history: history, timeNs: 1_764_000_000_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #1 of web", revert: restoreAction.engineCall),
+            ],
+            computerNames: [c: "web"])
+        h.sync()
+
+        h.backend.setActHandler { recorded, backend in
+            if recorded.kind == "call" {
+                backend.stageActions(.members([
+                    "v": .int(10),
+                    "under_way": .array([.members([
+                        "id": .uint(10), "call": restoreAction.engineCall, "phase": .string("accepted"), "op": .uint(7), "is_past": .bool(false),
+                    ])]),
+                    "ended": .array([]), "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+                ]), notify: true)
+                return .queued(10)
+            }
+            return .queued(0)
         }
-        _ = await h.store.loadCheckpoints(computer: c)
-        let taken = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id))
-        try #require(taken.count == 2)
-        let first = try #require(taken.min())
-        let hosted = HostedView(OverviewContainerView(store: h.store, onOpenNewComputer: {}), width: 1_100, height: 760)
+
+        let suite = "overview-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let hosted = HostedView(
+            OverviewView(bridge: h.bridge, window: h.window, shell: ShellState(), defaults: defaults),
+            width: 1_100, height: 760)
         await hosted.settle { hosted.reads("Restore #\(first)…") }
         let question = "Restore web to #\(first)?"
         #expect(hosted.press("Restore #\(first)…"))
         await hosted.settle { hosted.reads(question) }
         #expect(hosted.reads(question))
-        h.engine.autoFinish = false
         #expect(hosted.press("Restore"))
-        try await h.eventually("the restore runs") { h.store.projection?.computer(c)?.op != nil }
+        // Simulate engine op running: row no longer offers revert while restoring.
+        h.stageProjection(PresenterTestWire.projection(
+            history: history, seq: 2,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .restoring, lastCheckpoint: 2, op: 7)],
+            operations: [PresenterTestWire.operationRow(id: 7, computer: c, kind: .restoreCheckpoint)]))
+        h.backend.stageHistory(
+            rows: [
+                PresenterTestWire.historyRow(
+                    seq: 2, history: history, timeNs: 1_764_000_060_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #2 of web"),
+                PresenterTestWire.historyRow(
+                    seq: 1, history: history, timeNs: 1_764_000_000_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #1 of web"),
+            ],
+            computerNames: [c: "web"])
+        h.sync()
         await hosted.settle { !hosted.reads(question) }
         #expect(!hosted.reads(question), "the row offers none while it runs")
-        h.engine.finishAll()
-        try await h.converge("restored")
-        await hosted.settle(for: 6)
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.createCheckpoint(computer: c))
-        try await h.converge("another checkpoint")
+
+        // Restore ends done, then a new checkpoint lets #1 offer restore again — question does NOT reopen.
+        h.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array([]),
+            "ended": .array([.members([
+                "id": .uint(10), "call": restoreAction.engineCall, "phase": .string("accepted"),
+                "op": .uint(7), "end": .string("done"), "is_past": .bool(false),
+            ])]),
+            "sequences": .array([]), "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]))
+        h.stageProjection(PresenterTestWire.projection(
+            history: history, seq: 3,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .stopped, lastCheckpoint: 3)]))
+        h.backend.stageHistory(
+            rows: [
+                PresenterTestWire.historyRow(
+                    seq: 3, history: history, timeNs: 1_764_000_120_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #3 of web"),
+                PresenterTestWire.historyRow(
+                    seq: 2, history: history, timeNs: 1_764_000_060_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #2 of web"),
+                PresenterTestWire.historyRow(
+                    seq: 1, history: history, timeNs: 1_764_000_000_000_000_000, computer: c,
+                    category: .checkpoint, title: "Checkpoint #1 of web", revert: restoreAction.engineCall),
+            ],
+            computerNames: [c: "web"])
+        h.sync()
         await hosted.settle { hosted.reads("Restore #\(first)…") }
         #expect(hosted.reads("Restore #\(first)…"), "the row can offer it again")
         #expect(!hosted.reads(question))
         hosted.close()
-        await h.stop()
+        await h.close()
     }
 
     // MARK: Opening
@@ -355,24 +425,25 @@ import Testing
     /// Each record numbers its lines apart: an entry whose line is held of the engine's own record alone opens
     /// its computer with no line picked, never another line that has its number there.
     @MainActor @Test func anEntryOpensALineOfItsComputersOwnRecordOnly() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer("web")
-        let history = h.engine.history
-        func entry(in computer: UInt64?) throws -> HistoryEntry {
-            let line = Wire.recordLine(
-                seq: 14_050, history: history, eventSeq: 900, computer: computer, timeNs: 1_764_000_000_000_000_000,
-                kind: "host_allowed", fields: ["computer_id": c, "host": "api.github.com"])
-            return try #require(HistoryBuilder.build(
-                recordItems: HistoryBuilder.recordItems([line]), liveEvents: [], projection: nil, names: [c: "web"]).first)
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let history = PresenterTestWire.historyHex(1)
+        h.stageProjection(PresenterTestWire.projection(
+            history: history,
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]))
+        func row(in recordOf: UInt64?) -> PresenterHistoryRow {
+            PresenterHistoryRow(
+                seq: 900, history: history, timeNs: 1_764_000_000_000_000_000,
+                lineSeq: 14_050, recordOf: recordOf, computer: c,
+                category: HistoryCategory.boundary.rawValue, title: "Allowed api.github.com on web")
         }
         let shell = ShellState()
-        HistoryRowOpen.open(try entry(in: nil), in: h.store, shell: shell)
-        #expect(h.store.activeView == .computer(c) && h.store.lens(of: c) == .record)
+        HistoryRowOpen.open(row(in: nil), bridge: h.bridge, window: h.window, shell: shell)
+        #expect(h.window.activeView == .computer(c) && h.window.lens(of: c) == .record)
         #expect(shell.pendingRecordNavigation == nil)
-        HistoryRowOpen.open(try entry(in: c), in: h.store, shell: shell)
+        HistoryRowOpen.open(row(in: c), bridge: h.bridge, window: h.window, shell: shell)
         #expect(shell.pendingRecordNavigation?.action == .jump(14_050))
-        await h.stop()
+        await h.close()
     }
 
     // MARK: The way

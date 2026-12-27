@@ -220,64 +220,55 @@ import Testing
         #expect(onlyLeftOut.countText == "0+ facts")
     }
 
-    /// History is made of engine events, which are facts; a report never enters it.
+    /// History is made of engine events, which are facts: an entry is shown as one, and a row of a kind
+    /// History does not have, a report's among them, makes none.
     @Test func historyHoldsNoReport() {
-        let report = Self.line(1, kind: "report", is: "report")
-        let summary = Self.line(2, kind: "agent_summary", is: "report")
-        let event = Wire.recordLine(
-            seq: 3, history: Self.h, eventSeq: 7, computer: 1, timeNs: 1_764_000_000_000_000_003,
-            kind: "host_allowed", fields: ["computer_id": 1, "host": "a.example"])
-        let entries = HistoryBuilder.build(
-            recordItems: HistoryBuilder.recordItems([report, summary, event]), liveEvents: [], projection: Wire.projection(FakeState(history: Self.h, seq: 7)),
-            names: [1: "dev-box"])
-        #expect(entries.count == 1)
+        let rows = (HistoryCategory.allCases.map(\.rawValue) + ["report", "agent_summary", "gap"]).enumerated().map {
+            PresenterHistoryRow(seq: UInt64($0.offset + 1), history: Self.h, computer: 1, category: $0.element, title: "x")
+        }
+        let entries = rows.compactMap { $0.historyEntry(in: Self.h) }
+        #expect(entries.map(\.category) == HistoryCategory.allCases)
         #expect(entries.allSatisfy { $0.kind == .fact })
     }
 
-    /// A secret's value is in nothing the store keeps or shows.
-    @Test @MainActor func aSecretsValueIsNowhereInTheStore() async throws {
-        let h = Harness()
-        try await h.start()
+    /// A secret's value is in nothing the app keeps or shows once it was sent.
+    @Test @MainActor func aSecretsValueIsNowhereInWhatTheAppKeeps() async throws {
+        let h = try PresenterHarness()
+        let history = PresenterTestWire.historyHex(3)
+        func stage(secrets: [JSONValue]) {
+            h.stageProjection(PresenterTestWire.projection(
+                history: history, computers: [PresenterTestWire.computerRow(id: 1, name: "dev-box", state: .running)], secrets: secrets))
+        }
+        stage(secrets: [])
         let secret = "hunter2-value-never-shown"
         let value = SecretBytes(copying: Array(secret.utf8))
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
-        await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
-        try await h.converge("secret added")
-        guard let c = h.store.projection?.computers.first?.id, let s = h.store.projection?.secrets.first?.id else {
-            throw TimedOut(description: "no rows")
-        }
-        await h.store.submitAnswered(.attachSecret(secret: s, computer: c, envVar: "GITHUB_TOKEN"))
-        try await h.converge("attached")
-        await h.store.loadRecords(computer: c)
-        await h.store.loadCheckpoints(computer: c)
-        await h.store.loadHosts(computer: c)
-        await h.store.loadReceipt(.receipt(1))
-        await h.store.loadReceipts(ReceiptQueryKey(computer: c))
-        await h.store.loadDiff(DiffKey(computer: c, from: 1, to: 2))
-        await h.store.loadEngineStatus()
+        let add = UserAction.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value)
+        guard case .started(let id) = try h.bridge.act(add) else { throw TimedOut(description: "the secret was not sent") }
+        #expect(h.backend.recordedActions.last?.matchesSecret(secret.utf8) == true, "the engine was not given it")
         #expect(value.isWiped)
         value.withUnsafeBytes { #expect($0.allSatisfy { $0 == 0 }) }
-
-        var everything = ""
-        dump(h.store.projection, to: &everything)
-        dump(h.store.toasts, to: &everything)
-        dump(h.store.actions.underWay, to: &everything)
-        dump(h.store.historyEntries, to: &everything)
-        dump(h.store.recordsByComputer, to: &everything)
-        dump(h.store.checkpointsByComputer, to: &everything)
-        dump(h.store.hostsByComputer, to: &everything)
-        dump(h.store.receiptDetailCache, to: &everything)
-        dump(h.store.receiptsByQuery, to: &everything)
-        dump(h.store.diffCache, to: &everything)
-        dump(h.store.engineStatus, to: &everything)
-        dump(h.store.completedOpsInHistory, to: &everything)
-        dump(h.store.connectionState, to: &everything)
-        dump(UserAction.addSecret(name: "n", allowedHosts: [], value: SecretBytes(copying: Array(secret.utf8))), to: &everything)
-        #expect(!everything.contains(secret))
-        #expect(everything.contains("ravine-secret-"), "the placeholder can be copied")
-        #expect(UserAction.addSecret(name: "n", allowedHosts: [], value: value).key == .newSecret(name: "n"))
-        await h.stop()
+        // Under way, then done and shown.
+        for ended in [false, true] {
+            let action = JSONValue.members(["id": .uint(id.value), "call": add.engineCall, "phase": .string("sending")]
+                .merging(ended ? ["end": .string("done"), "code": .int(0), "is_past": .bool(false)] : [:]) { $1 })
+            h.backend.stageActions(.members([
+                "ended": .array(ended ? [action] : []), "under_way": .array(ended ? [] : [action]),
+            ]))
+            if ended { stage(secrets: [PresenterTestWire.secretRow(id: 4, name: "github", hosts: ["api.github.com"])]) }
+            h.sync()
+            #expect((h.bridge.actions[id] != nil) && (h.bridge.projection?.secrets.isEmpty == !ended))
+            var everything = ""
+            dump(h.bridge.projection, to: &everything)
+            dump(h.bridge.fleet, to: &everything)
+            dump(h.bridge.actions, to: &everything)
+            dump(h.bridge.activity, to: &everything)
+            dump(h.window.toasts, to: &everything)
+            dump(add, to: &everything)
+            for sent in h.backend.recordedActions { everything += String(decoding: sent.raw, as: UTF8.self) }
+            #expect(!everything.contains(secret))
+            #expect(everything.contains("github"), "what is kept was looked through")
+        }
+        #expect(add.key == .newSecret(name: "github"))
+        await h.close()
     }
 }
-

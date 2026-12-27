@@ -194,56 +194,6 @@ public enum UserAction: Sendable {
         }
     }
 
-    /// Makes the call. Blocks: run it off the main actor.
-    func call(on client: any RavineClientProtocol) throws(RavineError) -> RavineAcceptedResult {
-        switch self {
-        case .setUpComputer(let name, let mode): try client.computersSetup(name: name, networkMode: mode)
-        case .setUpComputerWithCopyIn(let name, let mode, let copyIn):
-            try client.computersSetup(name: name, networkMode: mode, copyIn: copyIn)
-        case .importFiles(let c, let spec): try client.computersImport(computer: c, spec: spec)
-        case .start(let c): try client.computersStart(computer: c)
-        case .stop(let c): try client.computersStop(computer: c)
-        case .pause(let c): try client.computersPause(computer: c)
-        case .resume(let c): try client.computersResume(computer: c)
-        case .drop(let c): try client.computersDrop(computer: c)
-        case .setNetworkMode(let c, let mode): try client.networkSetMode(computer: c, mode: mode)
-        case .allowHost(let c, let host): try client.networkAllowHost(computer: c, host: host)
-        case .revokeHost(let c, let host): try client.networkRevokeHost(computer: c, host: host)
-        case .readHost(let c, let host): try client.networkReadHost(computer: c, host: host)
-        case .unreadHost(let c, let host): try client.networkUnreadHost(computer: c, host: host)
-        case .addSecret(let name, let hosts, let value): try client.secretsAdd(name: name, allowedHosts: hosts, value: value)
-        case .attachSecret(let s, let c, let env): try client.secretsAttach(secret: s, computer: c, envVar: env)
-        case .detachSecret(let s, let c): try client.secretsDetach(secret: s, computer: c)
-        case .deleteSecret(let s): try client.secretsDelete(secret: s)
-        case .createCheckpoint(let c, let name): try client.checkpointsCreate(computer: c, label: name)
-        case .restoreCheckpoint(let c, let cp): try client.checkpointsRestore(computer: c, checkpoint: cp)
-        case .fork(let c, let cp, let name): try client.checkpointsFork(computer: c, checkpoint: cp, name: name)
-        case .approveLink(let l): try client.linksApprove(link: l)
-        case .denyLink(let l): try client.linksDeny(link: l)
-        case .openPort(let c, let port, let kind): try client.portsOpen(computer: c, guestPort: port, kind: kind)
-        case .closePort(let p): try client.portsClose(port: p)
-        case .grantPorts(let c, let first, let last): try client.portsGrant(computer: c, first: first, last: last)
-        case .revokePorts(let c, let first, let last): try client.portsRevoke(computer: c, first: first, last: last)
-        case .setAskUnlisted(let c, let on): try client.networkAskUnlisted(computer: c, on: on)
-        case .answerAsk(let c, let fingerprint, let line, let action, let revision):
-            try client.networkAnswerAsk(computer: c, fingerprint: fingerprint, line: line, action: action, revision: revision)
-        case .dismissAsk(let c, let fingerprint, let line):
-            try client.networkDismissAsk(computer: c, fingerprint: fingerprint, line: line)
-        case .installExtension(let c, let id, let digest):
-            try client.extensionsInstall(computer: c, id: id, shownDigest: digest)
-        case .enableExtension(let c, let id, let digest):
-            try client.extensionsEnable(computer: c, id: id, shownDigest: digest)
-        case .disableExtension(let c, let id):
-            try client.extensionsDisable(computer: c, id: id)
-        case .removeExtension(let id):
-            try client.extensionsRemove(id: id)
-        case .grantService(let c, let port, let name): try client.networkGrantService(computer: c, port: port, name: name)
-        case .revokeService(let c, let port): try client.networkRevokeService(computer: c, port: port)
-        case .addServiceRule(let c, let rule): try client.networkAddRule(computer: c, rule: rule)
-        case .removeServiceRule(let c, let id): try client.networkRemoveRule(computer: c, id: id)
-        }
-    }
-
     /// The secret's value the action holds, if any.
     var secretValue: SecretBytes? {
         if case .addSecret(_, _, let value) = self { return value }
@@ -251,7 +201,7 @@ public enum UserAction: Sendable {
     }
 
     /// Wipes a secret's value the action holds: once its call returned, or when it is not sent.
-    func discard() {
+    public func discard() {
         if case .addSecret(_, _, let value) = self { value.wipe() }
     }
 

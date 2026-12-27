@@ -3,6 +3,7 @@ import RavineTestSupport
 import Testing
 
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 /// Every test of this target that calls `libravine_client`. The library is one per process, so
 /// these run one at a time, and never beside another target's suite that starts or stops it
@@ -17,7 +18,7 @@ import Testing
     /// Stops the library and checks it found nothing open and no free was refused.
     static func stopClean() {
         #expect(throws: Never.self) { try RavineLibrary.shutdown() }
-        #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == 0)
+        #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == 0)
     }
 
     static func code(_ body: () throws -> Void) -> RavineErrorCode? {
@@ -253,7 +254,7 @@ import Testing
                     client.close()
                 }
                 #expect(actual == expected, "seed \(seed) step \(step) op \(what)")
-                #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == 0, "seed \(seed) step \(step)")
+                #expect(RavineBuffers.refusedFrees.load(ordering: .relaxed) == 0, "seed \(seed) step \(step)")
             }
             if !started { try RavineLibrary.initialize() }
             FFI.stopClean()

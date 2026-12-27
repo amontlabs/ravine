@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RavineClient
 import Testing
 
@@ -13,49 +14,91 @@ import Testing
 
 @MainActor
 @Suite struct HistoryPinningTests {
-    /// The store, shown a new history whose computer has the number of the one before.
-    func rebuilt(_ h: Harness) async throws -> (before: String, now: String, computer: UInt64) {
-        let c = try await h.setUpComputer("dev-box")
-        let before = try #require(h.store.projection?.history)
-        h.engine.rebuild()
-        try await h.converge("new history")
-        let now = try #require(h.store.projection?.history)
-        #expect(now != before)
-        #expect(h.store.projection?.computer(c) != nil, "the new history has no computer \(c)")
+    /// Installs Zig's `NoCrossHistoryMutation` check on `h.backend` and returns the old history,
+    /// new history, and computer ID that both histories share.
+    func rebuilt(_ h: PresenterHarness) throws -> (before: String, now: String, computer: UInt64) {
+        let c: UInt64 = 1
+        let before = PresenterTestWire.historyHex(1)
+        let now = PresenterTestWire.historyHex(2)
+        h.stageProjection(PresenterTestWire.projection(
+            history: before,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running)]))
+        h.stageProjection(PresenterTestWire.projection(
+            history: now,
+            computers: [PresenterTestWire.computerRow(id: c, name: "dev-box", state: .running)]))
+        #expect(h.bridge.projection?.history == now && now != before)
+        #expect(h.bridge.projection?.computer(c) != nil, "the new history has no computer \(c)")
+
+        let nextId = OSAllocatedUnfairLock(initialState: UInt64(1))
+        h.backend.setActHandler { recorded, _ throws(RavineError) in
+            if recorded.kind == "call", let call = recorded.data, let action = UserAction(engineCall: call),
+               action.namesByNumber, let seen = recorded.history, seen != now
+            {
+                throw .failed(.historyChanged, message: "history_changed")
+            }
+            let id = nextId.withLock { v in defer { v += 1 }; return v }
+            return .queued(id)
+        }
         return (before, now, c)
     }
 
-    @Test func anActionThatNamesANumberIsSentOnlyInTheHistoryItWasAskedIn() async throws {
-        let h = Harness()
-        try await h.start()
-        let (before, now, c) = try await rebuilt(h)
-        let calls = h.engine.locked { h.engine.clientCalls }
+    /// What was offered with no history named computers nobody can place: it is refused like one of the history
+    /// before. A check and a dismissal of that history are, too, and the reason of any other refusal is kept.
+    @Test func nothingIsAskedOfAnotherHistoryOrOfNone() async throws {
+        let h = try PresenterHarness()
+        let (before, now, c) = try rebuilt(h)
+        h.backend.setActHandler(nil)
+        h.backend.clearRecordedActions()
+        for kind in [UserAction.Kind.stop, .drop] {
+            #expect(DestructiveConfirmation(kind: kind, computer: c, history: nil).send(in: h.bridge) == .notStarted(.otherHistory))
+        }
+        for history in [before, nil] {
+            #expect(h.bridge.send(.pause(computer: c), window: h.window, history: history) == .notStarted(.otherHistory))
+        }
+        #expect(h.window.toasts.items.last?.message == UserText.otherHistory)
+        #expect(throws: RavineError.failed(.historyChanged, message: "dismiss_import")) { try h.bridge.dismissImport(computer: c, history: before) }
+        #expect(h.backend.recordedActions.isEmpty)
+        do throws(RavineError) {
+            try h.bridge.verifyRecord(computer: c, history: before)
+            Issue.record("a record of the history before was checked")
+        } catch { #expect(error.code == .historyChanged) }
+        #expect(h.backend.verifiedRecords.isEmpty)
 
-        #expect(await h.store.submitAnswered(.drop(computer: c), history: before) == nil)
-        #expect(await h.store.submitAnswered(.allowHost(computer: c, host: "api.example.com"), history: before) == nil)
-        #expect(h.engine.locked { h.engine.clientCalls } == calls, "a call of the history before reached the engine")
-        #expect(h.store.toasts.items.filter { $0.message == UserText.otherHistory }.count == 2)
-        #expect(h.store.actions.isEmpty)
+        try h.bridge.dismissImport(computer: c, history: now)
+        try h.bridge.verifyRecord(computer: c, history: now)
+        #expect(h.backend.recordedActions.filter { $0.kind == "dismiss_import" }.map(\.history) == [now])
+        #expect(h.backend.verifiedRecords.map(\.computer) == [c])
+
+        h.backend.setActHandler { _, _ throws(RavineError) in throw .failed(.tableFull, message: "") }
+        let refused = DestructiveConfirmation(kind: .stop, computer: c, history: now).send(in: h.bridge)
+        #expect(refused == .notStarted(.refused(.failed(.tableFull, message: ""))))
+        #expect(NotStarted.refused(.failed(.tableFull, message: "")).text != UserText.otherHistory)
+        await h.close()
+    }
+
+    @Test func anActionThatNamesANumberIsSentOnlyInTheHistoryItWasAskedIn() async throws {
+        let h = try PresenterHarness()
+        let (before, now, c) = try rebuilt(h)
+
+        #expect(try h.bridge.act(.drop(computer: c), history: before) == .notStarted(.otherHistory))
+        #expect(try h.bridge.act(.allowHost(computer: c, host: "api.example.com"), history: before) == .notStarted(.otherHistory))
+        #expect(h.bridge.actions.isEmpty)
 
         // In the history shown it is sent; one that names no number is sent in any.
-        h.engine.autoFinish = true
-        #expect(await h.store.submitAnswered(.stop(computer: c), history: now) != nil)
-        #expect(await h.store.submitAnswered(.setUpComputer(name: "made-anew", networkMode: .open), history: before) != nil)
-        h.engine.autoFinish = false
-        try await h.converge("the new computer")
-        #expect(h.store.projection?.computers.contains { $0.name == "made-anew" } == true)
-        await h.stop()
+        let stop = try h.bridge.act(.stop(computer: c), history: now)
+        let setup = try h.bridge.act(.setUpComputer(name: "made-anew", networkMode: .open), history: before)
+        if case .started = stop {} else { Issue.record("expected stop to start in current history, got \(stop)") }
+        if case .started = setup {} else { Issue.record("expected setUpComputer to start in any history, got \(setup)") }
+        await h.close()
     }
 
     @Test func aRevertOfAnotherHistoryIsNotSent() async throws {
-        let h = Harness()
-        try await h.start()
-        let (before, _, c) = try await rebuilt(h)
-        let calls = h.engine.locked { h.engine.clientCalls }
+        let h = try PresenterHarness()
+        let (before, _, c) = try rebuilt(h)
         let revert = HistoryRevertAction(history: before, call: .setNetworkMode(computer: c, mode: .limited))
-        #expect(await h.store.submitRevertAnswered(revert) == nil)
-        #expect(h.engine.locked { h.engine.clientCalls } == calls)
-        await h.stop()
+        #expect(try h.bridge.submitRevert(revert) == .notStarted(.otherHistory))
+        #expect(h.bridge.actions.isEmpty)
+        await h.close()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -95,8 +138,8 @@ import Testing
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Sources/RavineAppUI")
 
-    /// Every call of `submit`, `exportReceipt` and `exportReceiptBetween` in the views names
-    /// the history it was asked in. A call spread over several lines is read to its end.
+    /// Every presenter action submission in the views names the history it was asked in. A call spread
+    /// over several lines is read to its end.
     @Test func everyViewPassesTheHistoryItWasDrawnIn() throws {
         let files = try #require(FileManager.default.enumerator(at: Self.views, includingPropertiesForKeys: nil))
         var calls = 0
@@ -104,7 +147,10 @@ import Testing
         var liveReads: [String] = []
         for case let url as URL in files where url.pathExtension == "swift" {
             let text = try String(contentsOf: url, encoding: .utf8)
-            for call in ["store.submit(", "store.exportReceipt(", "store.exportReceiptBetween("] {
+            for call in [
+                "bridge.act(", "bridge.send(", "bridge.sendAttach(", "fleet.submit(", "bridge.attach(", "bridge.preview(",
+                "bridge.verifyRecord(", "bridge.verifyEngineRecord(", "bridge.dismissImport(",
+            ] {
                 var from = text.startIndex
                 while let r = text.range(of: call, range: from..<text.endIndex) {
                     calls += 1
@@ -116,16 +162,19 @@ import Testing
                     }
                     let slice = String(text[r.lowerBound..<i])
                     let line = text[..<r.lowerBound].filter { $0 == "\n" }.count + 1
+                    let compact = slice.replacingOccurrences(of: " ", with: "")
                     if !slice.contains("history:") {
                         missing.append("\(url.lastPathComponent):\(line)")
-                    } else if slice.replacingOccurrences(of: " ", with: "").contains("history:store.projection?.history") {
+                    } else if compact.contains("history:bridge.projection?.history")
+                        || compact.contains("history:model.bridge.projection?.history")
+                    {
                         liveReads.append("\(url.lastPathComponent):\(line)")
                     }
                     from = i
                 }
             }
         }
-        #expect(calls >= 14, "the views were not found: \(calls) calls")
+        #expect(calls >= 40, "the views were not found: \(calls) calls")
         #expect(missing == [], "these calls do not name their history")
         #expect(liveReads == [], "these calls read the live history instead of pinning what was drawn")
     }

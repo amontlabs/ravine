@@ -334,7 +334,7 @@ public enum FollowResult: Hashable, Sendable {
 
     /// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` and `"import_notes":[...]` when
     /// there is one.
-    static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
+    package static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         let told = try RavineJSON.decode(Events.self, from: data)
         let ignored = told.ignoredFoldersCopied ?? [], notes = told.importNotes ?? []
         guard !ignored.isEmpty || !notes.isEmpty else { return told.events }

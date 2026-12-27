@@ -1,79 +1,76 @@
 import Foundation
-import RavineClient
+@testable import RavineAppCore
+@testable import RavineAppUI
+@testable import RavineClient
 import Testing
 
-@testable import RavineAppCore
-
-/// How the app tells whether a record read changed what it holds: by the bytes of the lines read,
-/// never by the whole log, and never by `String ==`.
+/// How the app tells two lines of a record apart, by their bytes and never by `String ==`, and how it
+/// shows the bytes of one it cannot read.
 @Suite struct RecordBytesTests {
-    static func line(_ seq: UInt64, _ text: String) -> RecordLine {
-        let raw = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(String(repeating: "0", count: 64))\",\"time\":\"2026-12-01T00:00:0\(seq % 10).000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"\(text)\"}"
-        return try! RecordLine.decode(line: raw)
-    }
-
-    @Test func aReadOfTheSameBytesChangesNothing() {
-        var log = RecordLog(lines: (1...5).map { Self.line($0, "line \($0)") })
-        var changed: Bool
-        changed = log.merge([Self.line(5, "line 5")])
-        #expect(!changed, "the last line read again, byte for byte")
-        changed = log.merge([])
-        #expect(!changed)
-        #expect(log.lines.count == 5)
-    }
-
-    @Test func aNewLineOrOtherBytesAreAChange() {
-        var log = RecordLog(lines: (1...5).map { Self.line($0, "line \($0)") })
-        var changed: Bool
-        changed = log.merge([Self.line(5, "line 5"), Self.line(6, "line 6")])
-        #expect(changed)
-        changed = log.merge([Self.line(6, "other")])
-        #expect(changed)
-        #expect(log.lines.last?.raw.contains("other") == true)
-        // The same text written another way: `String ==` takes it as equal, the bytes differ.
-        var accents = RecordLog(lines: [Self.line(1, "caf\u{E9}")])
-        changed = accents.merge([Self.line(1, "cafe\u{301}")])
-        #expect(changed)
-        #expect(accents.lines[0].raw.utf8.elementsEqual(Self.line(1, "cafe\u{301}").raw.utf8))
-    }
-
-    @Test func aLogFullAndReadAgainIsAChangeOnlyWhenALineCame() {
-        var log = RecordLog(lines: (1...UInt64(RecordLog.capacity)).map { Self.line($0, "x") })
-        var changed: Bool
-        changed = log.merge([Self.line(UInt64(RecordLog.capacity), "x")])
-        #expect(!changed)
-        #expect(!log.isTruncated)
-        changed = log.merge([Self.line(UInt64(RecordLog.capacity) + 1, "x")])
-        #expect(changed)
-        #expect(log.isTruncated && log.lines.count == RecordLog.capacity)
+    static func unreadable(_ text: String) -> UnreadableRecordLine {
+        UnreadableRecordLine(seq: 1, after: nil, raw: text, reason: "RecordLine: no prev")
     }
 
     @Test func textsAreComparedByTheirBytes() {
         let long = String(repeating: "abc", count: 20_000)
         let copy = String(decoding: Array(long.utf8), as: UTF8.self)
-        #expect(RecordLog.sameBytes(long, long), "one storage")
-        #expect(RecordLog.sameBytes(long, copy), "two storages, the same bytes")
-        #expect(!RecordLog.sameBytes(long, long + "d"))
-        #expect(!RecordLog.sameBytes(long, String(long.dropLast()) + "d"))
-        #expect(RecordLog.sameBytes("", ""))
-        #expect(RecordLog.sameBytes("short", "short"))
-        #expect(!RecordLog.sameBytes("caf\u{E9}", "cafe\u{301}"))
+        #expect(RecorderModel.sameBytes(long, long), "one storage")
+        #expect(RecorderModel.sameBytes(long, copy), "two storages, the same bytes")
+        #expect(!RecorderModel.sameBytes(long, long + "d"))
+        #expect(!RecorderModel.sameBytes(long, String(long.dropLast()) + "d"))
+        #expect(RecorderModel.sameBytes("", ""))
+        #expect(RecorderModel.sameBytes("short", "short"))
+        // The same text written another way: `String ==` takes it as equal, the bytes differ.
+        #expect("caf\u{E9}" == "cafe\u{301}")
+        #expect(!RecorderModel.sameBytes("caf\u{E9}", "cafe\u{301}"))
         // Text bridged from Foundation may hold no contiguous UTF-8.
         let bridged = NSString(string: "caf\u{E9} " + long) as String
-        #expect(RecordLog.sameBytes(bridged, "caf\u{E9} " + long))
-        #expect(!RecordLog.sameBytes(bridged, "cafe\u{301} " + long))
+        #expect(RecorderModel.sameBytes(bridged, "caf\u{E9} " + long))
+        #expect(!RecorderModel.sameBytes(bridged, "cafe\u{301} " + long))
     }
 
-    /// A log read again holds the lines it held: the comparison with the log before is the same
-    /// as before, byte for byte.
-    @Test func wholeLogsCompareByTheirLinesBytes() {
-        let held = RecordLog(lines: (1...50).map { Self.line($0, "line \($0)") })
-        var again = held
-        again.merge([Self.line(50, "line 50")])
-        #expect(again.sameBytes(as: held))
-        var changed = held
-        changed.merge([Self.line(10, "caf\u{E9}")])
-        #expect(!changed.sameBytes(as: held))
-        #expect(!held.sameBytes(as: nil))
+    /// Bytes that are not UTF-8 grow to the three bytes of U+FFFD each when held, and are counted as
+    /// they are held. They are shown as the bytes they are, and those left out counted as stored.
+    @Test func bytesThatAreNotUTF8CountAsTheyAreHeld() {
+        let entries = RecordLine.decodeEntries(Data(repeating: 0xFF, count: 1_000))
+        guard case .unreadable(let u)? = entries.first, entries.count == 1 else {
+            Issue.record("not one unreadable line")
+            return
+        }
+        #expect(u.raw.utf8.count == 3_000)
+        #expect(u.byteCount == 3_000)
+        #expect(u.shownText.hasPrefix(#"\xff\xff"#))
+        let shownBytes = UnreadableRecordLine.shownCharacters / 4
+        #expect(u.shownText.hasSuffix("… (\((1_000 - shownBytes).formatted()) more bytes)"))
+    }
+
+    /// Every character `engine/src/io/printable.zig` does not show as itself is escaped.
+    @Test func invisibleAndTurningCharactersAreEscaped() {
+        let cases: [(String, String)] = [
+            ("a\u{2028}b", #"a\u{2028}b"#), ("a\u{2029}b", #"a\u{2029}b"#), ("a\u{61C}b", #"a\u{61c}b"#),
+            ("a\u{AD}b", #"a\u{ad}b"#), ("a\u{2060}b", #"a\u{2060}b"#), ("a\u{E0041}b", #"a\u{e0041}b"#),
+            ("a\u{FE0F}b", #"a\u{fe0f}b"#), ("a\u{202E}b", #"a\u{202e}b"#), ("a\u{7F}\u{85}b", #"a\u{7f}\u{85}b"#),
+            ("\u{1B}[2Jnot json", #"\u{1b}[2Jnot json"#), ("tab\there\\", #"tab\there\\"#), ("café ✓", "café ✓"),
+        ]
+        for (raw, shown) in cases { #expect(Self.unreadable(raw).shownText == shown, "\(shown)") }
+    }
+
+    /// A large line shows only its start, and says how much is left out.
+    @Test func aLargeUnreadableLineShowsItsStart() {
+        let u = Self.unreadable(String(repeating: "x", count: 1_048_576))
+        let shown = PresentedUnreadableLine(u, scope: .computer(1))
+        #expect(shown.text.count < UnreadableRecordLine.shownCharacters + 40)
+        #expect(shown.text.hasSuffix("… (\((1_048_576 - UnreadableRecordLine.shownCharacters).formatted()) more bytes)"))
+        #expect(shown.spokenText.count < UnreadableRecordLine.spokenCharacters + 40)
+    }
+
+    /// A line that cannot be read is shown as its own kind: never a fact, a report or a gap.
+    @Test func anUnreadableLineIsShownAsItsOwnKind() {
+        for text in [#"{"v":1,"seq":2,"time":"not a time"}"#, "{\"seq\":", "\u{1B}[2Jnot json"] {
+            let shown = PresentedUnreadableLine(Self.unreadable(text), scope: .computer(1))
+            #expect(shown.kind == .unreadable)
+            #expect(!shown.visual.isVerifiedFact)
+            #expect(shown.visual.badgeText == "UNREADABLE LINE")
+        }
     }
 }

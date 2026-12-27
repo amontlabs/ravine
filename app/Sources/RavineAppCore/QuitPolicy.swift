@@ -135,7 +135,7 @@ public struct ActiveComputersSummary: Equatable, Sendable {
 
 /// Immediate plan computed when a quit is requested.
 public enum QuitPlan: Equatable, Sendable {
-    /// Not connected to a live engine: close the store, stop an app-launched engine that is still
+    /// Not connected to a live engine: close the presenter, stop an app-launched engine that is still
     /// starting, then exit.
     case quitUnconnected
     /// Connected and completely idle: stop an app-launched engine cleanly, then exit.
@@ -245,7 +245,7 @@ public enum TerminationPhase: Equatable, Sendable {
     case stoppingComputers
     /// Stopping an idle app-launched engine and waiting for it to release its lock.
     case stoppingEngine
-    /// Closing the store's client connection before replying `true` to AppKit.
+    /// Closing the presenter's connections before replying `true` to AppKit.
     case quittingApp
     /// AppKit was told to quit (`true`). Terminal state.
     case replied
@@ -334,10 +334,24 @@ public enum StopAllOutcome: Equatable, Sendable {
     case failed(String)
 }
 
-/// Why computers could not all be stopped, whoever stops them.
+/// How far stopping all computers is, and why they could not all be stopped, whoever stops them.
 private enum StopAllWords {
     static let lostConnection = "Lost connection to Ravine's engine."
     static let otherHistory = "Ravine's engine switched to a different history while stopping computers."
+
+    static let connecting = "Connecting to Ravine's engine…"
+
+    /// How many still stop, and of how many once some did.
+    static func stopping(_ left: Int, of all: Int) -> String {
+        if left == 0 { return "Waiting for engine operations to finish…" }
+        return left == all ? "Stopping \(left) \(left == 1 ? "computer" : "computers")…" : "Stopping \(left) of \(all) computers…"
+    }
+
+    static func timedOut(_ names: [String]) -> String {
+        names.isEmpty ? "Timed out waiting for engine operations to finish." : "Timed out waiting for \(names.joined(separator: ", ")) to stop."
+    }
+
+    static func notStopped(_ name: String, _ why: String?) -> String { "Could not stop \(name): \(why ?? "The stop did not finish.")" }
 
     static func settingUp(_ names: [String]) -> String {
         "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") still setting up and cannot be stopped until setup finishes."
@@ -348,7 +362,7 @@ extension QuitPlan {
     /// How a presenter closes to carry this out; nil while something is still to be asked. An engine out of reach
     /// is waited for only to stop computers that may run: `stopAll` reaches for it until the time is over, where
     /// `stopIdle` lets it be.
-    var presenterQuitMode: PresenterQuitMode? {
+    public var presenterQuitMode: PresenterQuitMode? {
         switch self {
         case .quitUnconnected, .stopIdleEngineAndQuit: .stopIdle
         case .keepRunningAndQuit: .detach
@@ -359,9 +373,9 @@ extension QuitPlan {
 }
 
 extension PresenterBridge {
-    /// Closes as `plan` says, and says what a stop came to, as `QuitStopCoordinator` does. The bridge is closed
-    /// whatever it says: a person who stays has the fleet open another. `cancelled`, with nothing closed, for a
-    /// plan that is still to be asked about.
+    /// Closes as `plan` says, and says what a stop came to. The bridge is closed whatever it says: a
+    /// person who stays has the fleet reopen another. `cancelled`, with nothing closed, for a plan
+    /// that is still to be asked about.
     public func close(carryingOut plan: QuitPlan, within limit: Duration) async -> StopAllOutcome {
         guard let mode = plan.presenterQuitMode else { return .cancelled }
         let settingUp = computersNow(of: .local).filter { $0.state == .settingUp }.map(\.name)
@@ -398,122 +412,6 @@ extension PresenterBridge {
     }
 }
 
-/// Coordinates stopping every active computer through `RavineStore` during "Stop Computers and Quit".
-///
-/// Reads live `store.projection` on each tick so computers started concurrently (e.g. by CLI) are
-/// also stopped, fails fast on `.settingUp` computers or failed stop actions, and never silently
-/// claims success if the connection drops or the engine switches history. An engine that is away as it is
-/// asked is waited for, up to `timeout`.
-@MainActor
-public enum QuitStopCoordinator {
-    public static func stopAllComputers(
-        in store: RavineStore,
-        timeout: Duration = .seconds(20),
-        pollInterval: Duration = .milliseconds(50),
-        onProgress: @MainActor (String) -> Void = { _ in }
-    ) async -> StopAllOutcome {
-        // The engine may be starting, or starting again: the stop is sent once it is there.
-        let connectBy = ContinuousClock.now + timeout
-        while !store.connectionState.isLive || store.projection == nil {
-            if Task.isCancelled { return .cancelled }
-            guard ContinuousClock.now < connectBy else { return .failed(UserText.notConnected) }
-            onProgress("Connecting to Ravine's engine…")
-            do { try await Task.sleep(for: pollInterval) } catch { return .cancelled }
-        }
-        let initialHistory = store.projection?.history
-        let deadline = ContinuousClock.now + timeout
-        var tracked: [UInt64: (row: ComputerRow, actionId: ActionID, askedAt: UInt64)] = [:]
-        // Computers another client held or moved before the app heard of it, with the state of the
-        // engine they were asked to stop at: they are asked again at any newer one that shows them free.
-        var movedElsewhere: [UInt64: UInt64] = [:]
-
-        while true {
-            if Task.isCancelled { return .cancelled }
-            guard store.connectionState.isLive, let projection = store.projection else {
-                return .failed(StopAllWords.lostConnection)
-            }
-            if projection.history != initialHistory {
-                return .failed(StopAllWords.otherHistory)
-            }
-
-            // Inspect every stop action we submitted so any refusal, failure, or unknown outcome
-            // surfaces immediately instead of timing out silently.
-            for (computerId, entry) in tracked {
-                if case .ended(let ended)? = store.actions[entry.actionId] {
-                    switch ended.end {
-                    case .done:
-                        tracked.removeValue(forKey: computerId)
-                    case .refused(let error) where Self.isOfAnEarlierState(error):
-                        tracked.removeValue(forKey: computerId)
-                        movedElsewhere[computerId] = entry.askedAt
-                    case .refused, .failed, .unknown:
-                        let detail = ended.end.text ?? "The stop did not finish."
-                        return .failed("Could not stop \(entry.row.name): \(detail)")
-                    }
-                }
-            }
-
-            let summary = ActiveComputersSummary(projection: projection)
-            if summary.isIdle {
-                return .allStopped
-            }
-
-            if !summary.settingUp.isEmpty {
-                return .failed(StopAllWords.settingUp(summary.settingUp.map(\.name)))
-            }
-
-            for computer in summary.stoppable
-            where tracked[computer.id] == nil && !store.computerIsHeld(computer.id)
-                && movedElsewhere[computer.id].map({ projection.seq > $0 }) != false {
-                switch store.submit(.stop(computer: computer.id), history: projection.history) {
-                case .started(let actionId):
-                    tracked[computer.id] = (computer, actionId, projection.seq)
-                case .notStarted(.alreadyUnderWay(let existingId)):
-                    tracked[computer.id] = (computer, existingId, projection.seq)
-                case .notStarted(.notConnected):
-                    return .failed(StopAllWords.lostConnection)
-                case .notStarted(.otherHistory):
-                    return .failed(StopAllWords.otherHistory)
-                case .notStarted(.secretValueInUse), .notStarted(.attachRefused):
-                    break
-                }
-            }
-
-            if summary.activeCount > 0 {
-                let noun = summary.activeCount == 1 ? "computer" : "computers"
-                onProgress("Stopping \(summary.activeCount) \(noun)…")
-            } else {
-                onProgress("Waiting for engine operations to finish…")
-            }
-
-            if ContinuousClock.now >= deadline {
-                if summary.allActive.isEmpty {
-                    return .failed("Timed out waiting for engine operations to finish.")
-                }
-                let names = summary.allActive.map(\.name).joined(separator: ", ")
-                return .failed("Timed out waiting for \(names) to stop.")
-            }
-
-            do {
-                try await Task.sleep(for: pollInterval)
-            } catch {
-                return .cancelled
-            }
-        }
-    }
-}
-
-extension QuitStopCoordinator {
-    /// Whether a stop was refused because the computer is no longer as the app showed it: another
-    /// client is stopping it, has stopped it, or dropped it.
-    private static func isOfAnEarlierState(_ error: RavineError) -> Bool {
-        switch error.code {
-        case .operationUnderWay, .invalidState, .unknownComputer: true
-        default: false
-        }
-    }
-}
-
 /// What a quit does once nothing is left to ask. This Mac's engine and the remote hosts end side by
 /// side: either can wait on another process for as long as the caller lets the quit last, and
 /// neither may take the other's time. Remote engines are their hosts' own and go on running. A computer
@@ -521,39 +419,126 @@ extension QuitStopCoordinator {
 @MainActor
 public enum QuitWork {
     /// Stops an engine this app launched if it is idle, waits for its exit, and closes every
-    /// connection.
+    /// connection (`PresenterBridge`, remote host tasks/registry writes, and recipe runs).
     public static func stopEngine(
-        store: RavineStore, fleet: FleetStore, waitForEngineExit: @MainActor () async -> Void
+        fleet: FleetStore,
+        within limit: Duration = .seconds(2),
+        waitForEngineExit: @MainActor () async -> Void
     ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
-        async let presenter: Void = fleet.closePresenter()
-        let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
-        await store.stop()
-        if stopError == nil { await waitForEngineExit() }
+        let outcome = await fleet.bridge.close(carryingOut: .stopIdleEngineAndQuit, within: limit)
+        if outcome == .allStopped { await waitForEngineExit() }
         await remoteHosts
         await recipes
-        await presenter
     }
 
-    /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
-    /// if it is idle, waits for its exit, and closes every connection.
+    /// Stops every active computer of this Mac, by the same actions the window sends, after ending the recipe
+    /// runs: one could make a computer once the others are stopped. It closes nothing: `stopEngine` follows once
+    /// all have stopped, and until then the person can go on with the app as it is.
+    ///
+    /// The state is read anew each time around, so a computer started meanwhile, as by `ravine`, is stopped too.
+    /// An engine that is away as this is asked is waited for, up to `limit`. Cancelled, it asks nothing more to
+    /// stop.
+    public static func stopComputers(
+        fleet: FleetStore,
+        within limit: Duration = .seconds(20),
+        every interval: Duration = .milliseconds(50),
+        onProgress: @MainActor (String) -> Void = { _ in }
+    ) async -> StopAllOutcome {
+        await fleet.stopRecipeRuns()
+        let bridge = fleet.bridge
+        func isThere() -> Bool { !bridge.isClosed && bridge.connectionState(on: .local).isLive && bridge.projection(of: .local) != nil }
+        let connectBy = ContinuousClock.now + limit
+        while !isThere() {
+            if Task.isCancelled { return .cancelled }
+            guard !bridge.isClosed, ContinuousClock.now < connectBy else { return .failed(UserText.notConnected) }
+            onProgress(StopAllWords.connecting)
+            do { try await Task.sleep(for: interval) } catch { return .cancelled }
+        }
+        var stop = StopRound(history: bridge.projection(of: .local)?.history)
+        let deadline = ContinuousClock.now + limit
+        while true {
+            if Task.isCancelled { return .cancelled }
+            guard isThere(), let projection = bridge.projection(of: .local) else { return .failed(StopAllWords.lostConnection) }
+            let active = ActiveComputersSummary(projection: projection)
+            if let outcome = stop.goOn(projection, active, on: bridge) { return outcome }
+            onProgress(StopAllWords.stopping(active.activeCount, of: stop.most))
+            guard ContinuousClock.now < deadline else { return .failed(StopAllWords.timedOut(active.allActive.map(\.name))) }
+            do { try await Task.sleep(for: interval) } catch { return .cancelled }
+        }
+    }
+
+    /// The computers of one history as they are stopped, each asked once in the state it can be stopped in.
+    @MainActor private struct StopRound {
+        let history: String?
+        /// The most that were active at once.
+        private(set) var most = 0
+        private var asked: [UInt64: (name: String, action: ActionID, seq: UInt64)] = [:]
+        /// Those another client moved before the app heard of it, with the state they were asked in: they are
+        /// asked again in a later one.
+        private var movedElsewhere: [UInt64: UInt64] = [:]
+
+        init(history: String?) { self.history = history }
+
+        /// Asks what can stop now to. What it came to once nothing is left to wait for.
+        mutating func goOn(_ projection: RavineProjection, _ active: ActiveComputersSummary, on bridge: PresenterBridge) -> StopAllOutcome? {
+            // An engine rebuilt since has other computers, which nobody asked to stop.
+            guard projection.history == history else { return .failed(StopAllWords.otherHistory) }
+            let actions = bridge.actions(of: .local)
+            for (computer, of) in asked {
+                guard case .ended(let ended)? = actions[of.action] else { continue }
+                switch ended.end {
+                case .done: asked[computer] = nil
+                case .refused(let error) where [.operationUnderWay, .invalidState, .unknownComputer].contains(error.code):
+                    asked[computer] = nil
+                    movedElsewhere[computer] = of.seq
+                case .refused, .failed, .unknown: return .failed(StopAllWords.notStopped(of.name, ended.end.text))
+                }
+            }
+            if active.isIdle { return .allStopped }
+            guard active.settingUp.isEmpty else { return .failed(StopAllWords.settingUp(active.settingUp.map(\.name))) }
+            most = max(most, active.activeCount)
+            for computer in active.stoppable where asked[computer.id] == nil && !bridge.computerIsHeld(computer.id, on: .local) {
+                if let seq = movedElsewhere[computer.id], projection.seq <= seq { continue }
+                do throws(RavineError) {
+                    switch try bridge.act(.stop(computer: computer.id), on: .local, history: history) {
+                    case .started(let id), .notStarted(.alreadyUnderWay(let id)): asked[computer.id] = (computer.name, id, projection.seq)
+                    case .notStarted(.notConnected): return .failed(StopAllWords.lostConnection)
+                    case .notStarted(.otherHistory): return .failed(StopAllWords.otherHistory)
+                    case .notStarted(.refused(let error)): return .failed(StopAllWords.notStopped(computer.name, error.userMessage))
+                    case .notStarted(.secretValueInUse), .notStarted(.attachRefused): break
+                    }
+                } catch {
+                    return .failed(StopAllWords.notStopped(computer.name, error.userMessage))
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Quits while not connected to this Mac's engine: an engine of this app may still be starting.
+    /// Stops it if it is idle (or ends a starting child that never answered), waits for its exit,
+    /// and closes every connection.
     public static func stopUnconnectedEngine(
-        store: RavineStore, fleet: FleetStore, launcher: EngineLauncher, within limit: Duration
+        fleet: FleetStore,
+        launcher: EngineLauncher,
+        within limit: Duration
     ) async {
         async let engine: Void = launcher.stopIdleEngine(within: limit)
-        await leaveEngine(store: store, fleet: fleet)
+        await leaveEngine(fleet: fleet, within: limit)
         await engine
     }
 
     /// Closes every connection and leaves every engine running.
-    public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
+    public static func leaveEngine(
+        fleet: FleetStore,
+        within limit: Duration = .seconds(2)
+    ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
-        async let presenter: Void = fleet.closePresenter()
-        await store.stop()
+        _ = await fleet.bridge.close(carryingOut: .keepRunningAndQuit, within: limit)
         await remoteHosts
         await recipes
-        await presenter
     }
 }

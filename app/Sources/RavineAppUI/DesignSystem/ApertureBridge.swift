@@ -118,7 +118,7 @@ extension ApertureModel {
         )
     }
 
-    /// Frozen Receipt aperture from `ReceiptApertureSlots` computed over a `ReceiptCut`.
+    /// Frozen Receipt aperture from `ReceiptApertureSlots`.
     init(
         computer: ComputerRow,
         receipt: ReceiptApertureSlots,
@@ -151,5 +151,25 @@ extension ApertureModel {
         particles
             .sorted { $0.seq < $1.seq }
             .map(ApertureParticleItem.init)
+    }
+}
+
+/// The aperture of a computer in the lists of the shell.
+@MainActor
+enum ShellAperture {
+    static func model(
+        _ computer: FleetComputerSummary,
+        waiting: Int? = nil,
+        in bridge: PresenterBridge,
+        on host: HostID? = nil,
+        nowNs: Int64 = GrainBenchClock.nowNs()
+    ) -> ApertureModel {
+        _ = FleetFollow.clock.tick
+        let profile = (try? bridge.stratumCounts(computer: computer.id, nowNs: nowNs, on: host)) ?? .empty
+        return ApertureModel(
+            summary: computer,
+            profile: profile,
+            waiting: waiting ?? bridge.waitingByComputer(on: host)[computer.id, default: 0],
+            connected: bridge.connectionState(on: host).isConnected)
     }
 }

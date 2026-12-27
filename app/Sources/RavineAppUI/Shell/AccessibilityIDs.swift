@@ -1,5 +1,3 @@
-import SwiftUI
-
 /// The accessibility identifiers of the shell's controls, in one place. Tools that drive the app
 /// and tests find a control by its identifier, which stays the same whatever the control shows
 /// or wherever it is. VoiceOver does not read them.
@@ -10,11 +8,19 @@ enum RavineAccessibilityID {
     static let topBarNewComputer = "ravine.topBar.newComputer"
     static let topBarSecrets = "ravine.topBar.secrets"
     static let topBarJumpTo = "ravine.topBar.jumpTo"
-    static let topBarConnection = "ravine.topBar.connection"
     static let topBarSwitcher = "ravine.topBar.switcher"
     static let topBarWaiting = "ravine.topBar.waiting"
     static let topBarSshCopy = "ravine.topBar.sshCopy"
     static let topBarSshPopover = "ravine.topBar.sshPopover"
+
+    // The overview.
+    static let overviewMode = "ravine.overview.mode"
+    static let overviewNewComputer = "ravine.overview.newComputer"
+    static let overviewForkName = "ravine.overview.fork.name"
+    static let overviewHistory = "ravine.overview.history"
+    static let overviewHistoryFold = "ravine.overview.history.fold"
+    static let overviewHistoryFilter = "ravine.overview.history.filter"
+    static let overviewHistorySearch = "ravine.overview.history.search"
 
     // Docks and forms.
     static let dockSecrets = "ravine.dock.secrets"
@@ -107,8 +113,10 @@ enum RavineAccessibilityID {
 
     /// Every static identifier of a shell control.
     static let allStatic: [String] = [
-        topBar, topBarOverview, topBarNewComputer, topBarSecrets, topBarJumpTo, topBarConnection,
+        topBar, topBarOverview, topBarNewComputer, topBarSecrets, topBarJumpTo,
         topBarSwitcher, topBarWaiting, topBarSshCopy, topBarSshPopover,
+        overviewMode, overviewNewComputer, overviewForkName,
+        overviewHistory, overviewHistoryFold, overviewHistoryFilter, overviewHistorySearch,
         dockSecrets, dockBoundary, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
@@ -118,24 +126,17 @@ enum RavineAccessibilityID {
         panelImport, panelImportOpen, panelImportChoose, panelImportRemove, panelImportDestField, panelImportIgnored,
         panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
+        panelExtensions, panelExtensionsClose, panelExtensionsImport, panelExtensionsSignInWarning,
         panelHosts, panelHostsClose, panelHostsBack, panelHostsThisMac, panelHostsAddServer,
         panelHostsNameField, panelHostsTargetField, panelHostsDataDirField, panelHostsAdd,
-        panelHostsRemove, panelHostsRemoveFromMac, panelHostsUninstall, panelHostsGrowStore,
+        panelHostsRemove, panelHostsRemoveFromMac, panelHostsUninstall, panelHostsGrowStore, panelHostsGrowSize,
         panelHostsInstallAndAdd, panelHostsCheckAgain, panelHostsOpenHost,
         panelHostsEnableSsh, panelHostsDisableSsh, panelHostsInstallCli, panelHostsRemoveCli,
         hostSidebar, hostSidebarManage, panelNewComputerHostPicker,
         panelNewComputerSource, panelNewComputerRecipeSummary, panelNewComputerRecipeFailure,
-        secretsRootDisclosure,
+        secretsRootDisclosure, boundaryExtensionsOpen,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
         boundaryPortsGrantField, previewWindow, previewFailure, previewRetry,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]
-}
-
-extension View {
-    /// Sets `id` as the accessibility identifier, or an empty one when there is none. One
-    /// modifier either way, so the view keeps its identity when `id` comes or goes.
-    func accessibilityIdentifier(ifSet id: String?) -> some View {
-        accessibilityIdentifier(id ?? "")
-    }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Foundation
 import Observation
 import RavineClient
 import Synchronization
@@ -9,6 +10,34 @@ import Testing
 @testable import RavineAppUI
 
 @Suite @MainActor struct Wave2ShellV3Tests {
+    @MainActor private final class ShellFixture {
+        let harness: PresenterHarness
+        let fleet: FleetStore
+        var bridge: PresenterBridge { harness.bridge }
+        var window: WindowState { fleet.selectedWindow }
+        var backend: TestPresenterBackend { harness.backend }
+
+        init(computers: [JSONValue] = []) throws {
+            harness = try PresenterHarness(hosts: [.local])
+            fleet = FleetStore(
+                bridge: harness.bridge,
+                registry: nil,
+                defaults: nil,
+                cliLinkReader: FleetHarness.noCliLink)
+            harness.stageProjection(PresenterTestWire.projection(computers: computers), on: .local)
+            fleet.sync()
+        }
+
+        func model(_ shell: ShellState = ShellState()) -> ShellModel {
+            ShellModel(fleet: fleet, shell: shell)
+        }
+
+        func close() async {
+            await fleet.stopRemoteHosts()
+            await harness.close()
+        }
+    }
+
     @Test(arguments: [DockContent.boundary, .secrets(returnToBoundary: true)])
     func overlaysOpenAndCloseWithoutChangingTheDock(content: DockContent) {
         let shell = ShellState()
@@ -51,44 +80,40 @@ import Testing
     }
 
     @Test func escapeUnwindsOnlyTheCurrentHostsDockBetweenOverlayAndReceipt() async throws {
-        let harness = Harness()
-        try await harness.start()
-        let id = try await harness.setUpComputer()
-        let store = harness.store
+        let id: UInt64 = 1
+        let f = try ShellFixture(computers: [PresenterTestWire.computerRow(id: id, name: "worker")])
         let shell = ShellState()
-        shell.toggleSecrets(for: shell.currentDockHost(for: store))
-        #expect(store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4)))
-        let host = shell.currentDockHost(for: store)
+        shell.toggleSecrets(for: shell.currentDockHost(for: f.window))
+        #expect(f.window.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4), in: f.bridge.projection))
+        let host = shell.currentDockHost(for: f.window)
         #expect(host == .computer(id))
         shell.openDock(.secrets(returnToBoundary: true), for: host)
-        store.showOverview()
-        #expect(shell.dock(for: shell.currentDockHost(for: store)) == .secrets(returnToBoundary: false))
-        #expect(store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4)))
+        f.window.showOverview()
+        #expect(shell.dock(for: shell.currentDockHost(for: f.window)) == .secrets(returnToBoundary: false))
+        #expect(f.window.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4), in: f.bridge.projection))
 
         shell.open(.jumpTo)
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.overlay == .none)
         #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
-        #expect(!store.scope(of: id).isLive)
-        shell.unwindEscape(in: store)
+        #expect(!f.window.scope(of: id).isLive)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == .boundary)
-        #expect(!store.scope(of: id).isLive)
-        shell.unwindEscape(in: store)
+        #expect(!f.window.scope(of: id).isLive)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == nil)
-        #expect(!store.scope(of: id).isLive)
-        shell.unwindEscape(in: store)
-        #expect(store.scope(of: id).isLive)
+        #expect(!f.window.scope(of: id).isLive)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
+        #expect(f.window.scope(of: id).isLive)
         #expect(shell.dock(for: .overview) == .secrets(returnToBoundary: false))
-        await harness.stop()
+        await f.close()
     }
 
     @Test func escapeUnwindsInlineDockModeBeforeReturningToBoundaryClosingAndLive() async throws {
-        let harness = Harness()
-        try await harness.start()
-        let id = try await harness.setUpComputer()
-        let store = harness.store
+        let id: UInt64 = 1
+        let f = try ShellFixture(computers: [PresenterTestWire.computerRow(id: id, name: "worker")])
         let shell = ShellState()
-        #expect(store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4)))
+        #expect(f.window.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4), in: f.bridge.projection))
         let host = DockHost.computer(id)
         shell.openBoundary(for: id)
         shell.openDock(.secrets(returnToBoundary: true), for: host)
@@ -102,48 +127,48 @@ import Testing
         }
 
         // 1. Inline delete confirm cancelled first; dock stays on Secrets.
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(inlineBox.mode == .none)
         #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
 
         // 2. Inline add form cancelled before Secrets closes.
         inlineBox.mode = .adding
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(inlineBox.mode == .none)
         #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
 
         // 3. No inline mode -> returns from Secrets to Boundary.
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == .boundary)
 
         // 4. Boundary closes.
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == nil)
-        #expect(!store.scope(of: id).isLive)
+        #expect(!f.window.scope(of: id).isLive)
 
         // 5. Receipt returns to Live.
-        shell.unwindEscape(in: store)
-        #expect(store.scope(of: id).isLive)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
+        #expect(f.window.scope(of: id).isLive)
 
         // 6. Open Record Inspector unwinds before Boundary dock on wide windows, and after on narrow windows.
         shell.setInspectorOpen(true, computer: id, lens: .record)
         shell.openBoundary(for: id)
         shell.isNarrowDock = false
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(!shell.isInspectorOpen(computer: id, lens: .record))
         #expect(shell.dock(for: host) == .boundary)
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == nil)
 
         shell.setInspectorOpen(true, computer: id, lens: .record)
         shell.openBoundary(for: id)
         shell.isNarrowDock = true
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(shell.dock(for: host) == nil)
         #expect(shell.isInspectorOpen(computer: id, lens: .record))
-        shell.unwindEscape(in: store)
+        shell.unwindEscape(bridge: f.bridge, window: f.window, host: .local)
         #expect(!shell.isInspectorOpen(computer: id, lens: .record))
-        await harness.stop()
+        await f.close()
     }
 
     @Test func recordNavigationHandoffTargetsOneComputerAndConsumesOnce() {
@@ -178,72 +203,74 @@ import Testing
         #expect(JumpToPalette.parseReceiptSpan("#2") == nil)
     }
 
-    @Test func theBridgeChecksOnlyTheCurrentDockAndCatchesAnExtraMount() {
-        let tracer = AppTracer(config: TracerConfig(enabled: true, categories: .all, enableValidation: true,
-                                                    retainInMemory: true))
-        let bridge = AppKitTracerBridge()
-        let shell = ShellState()
-        let content = DockContent.secrets(returnToBoundary: false)
-        _ = NSApplication.shared
-        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { bridge.uninstall(); window.close() }
-
-        bridge.bind(shell: shell, store: nil, tracer: tracer)
-        bridge.windowIsShown = { _ in true }
+    /// The dock that shows is that of the stage, whatever docks other computers have open.
+    @Test func theWindowShowsTheDockOfItsStageAlone() async throws {
+        let f = try ShellFixture(), shell = ShellState()
+        final class Dock: NSView {}
+        let model = f.model(shell)
+        let root = RootView(model, slots: ShellSlots(
+            overview: { NSView() }, workspace: { _ in NSView() }, dock: { _, _ in Dock() }, panel: { _ in nil }, receipt: { _, _ in false }))
+        let hosted = HostedView(root, width: 1_260, height: 760)
+        defer { hosted.close() }
+        root.showStage()
         shell.openBoundary(for: 17)
-        shell.openDock(content, for: .overview)
-
-        bridge.checkInvariantsNow(window: window, trigger: "settle")
-        #expect(tracer.failures.count == 1)
-        #expect(tracer.failures.first?.message.contains("dockLifecycleMismatch") == true)
-        bridge.noteDockMounted(host: .overview, content: content, mounted: true)
-        #expect(bridge.mountedDocks == [AppKitTracerBridge.DockMount(host: .overview, content: content)])
-        bridge.checkInvariantsNow(window: window, trigger: "settle")
-        #expect(tracer.failures.count == 1)
-
-        bridge.noteDockMounted(host: .overview, content: content, mounted: true)
-        bridge.checkInvariantsNow(window: window, trigger: "settle")
-        #expect(tracer.failures.count == 2)
-        bridge.noteDockMounted(host: .overview, content: content, mounted: false)
-        #expect(bridge.mountedDocks.count == 1)
-        bridge.noteDockMounted(host: .overview, content: content, mounted: false)
-        #expect(bridge.mountedDocks.isEmpty)
+        await hosted.settle(for: 4)
+        #expect(root.dock == nil && hosted.views(Dock.self).isEmpty)
+        let content = DockContent.secrets(returnToBoundary: false)
+        for _ in 0..<2 {
+            shell.openDock(content, for: .overview)
+            #expect(await hosted.settle { root.dock?.host == .overview && root.dock?.content == content })
+            #expect(hosted.views(Dock.self).count == 1)
+            shell.closeDock(for: .overview)
+            #expect(await hosted.settle { root.dock == nil && hosted.views(Dock.self).isEmpty })
+        }
+        await f.close()
     }
 
     @Test func aPeersRecordChangesNeitherTheFleetNorTheActiveApertureUntilAnAlertChanges() async throws {
-        let harness = Harness()
-        try await harness.start()
-        let active = try await harness.setUpComputer("active")
-        let peer = try await harness.setUpComputer("peer")
-        let store = harness.store
-        store.openComputer(active)
+        let active: UInt64 = 1, peer: UInt64 = 2
+        let f = try ShellFixture(computers: [
+            PresenterTestWire.computerRow(id: active, name: "active"),
+            PresenterTestWire.computerRow(id: peer, name: "peer"),
+        ])
+        f.window.openComputer(active, in: f.bridge.projection)
         let changes = Mutex(0)
         withObservationTracking {
-            let fleet = store.fleetSummary
-            if let computer = fleet.computers.first(where: { $0.id == store.activeComputerId }) {
-                _ = ShellAperture(store: store, computer: computer).body
+            let fleet = f.bridge.fleetSummary
+            if let computer = fleet.computers.first(where: { $0.id == f.window.activeComputerId }) {
+                _ = ShellAperture.model(computer, waiting: nil, in: f.bridge)
             }
         } onChange: {
             changes.withLock { $0 += 1 }
         }
 
-        let time = Int64(Date().timeIntervalSince1970) * 1_000_000_000
-        let model = Wire.recordLine(seq: 10_000, history: Wire.historyHex(1), eventSeq: 10_000,
-                                    computer: peer, timeNs: time, kind: "model_call", is: "fact", fields: [:], outside: "test")
-        harness.engine.locked { harness.engine.extraRecordLines[peer] = [model] }
-        #expect(await store.loadRecords(computer: peer))
-        #expect(store.feed(peer).aperture.modelCount == 1)
+        // Non-alert activity in peer's stratum leaves fleet unchanged.
+        f.backend.modifyRecord(computer: peer) { record in
+            record.stratum = (
+                PresenterStratumCounts(ofKind: [1, 0, 0, 0, 0, 0, 0, 0], total: 1, overflow: 0, nextChangeNs: nil, isIdle: false, hasGap: false),
+                []
+            )
+        }
+        f.bridge.sync()
+        #expect((try? f.bridge.stratumCounts(computer: peer, nowNs: 0).modelCount) == 1)
         #expect(changes.withLock { $0 } == 0)
 
-        let refusal = Wire.recordLine(seq: 10_001, history: Wire.historyHex(1), eventSeq: 10_001,
-                                      computer: peer, timeNs: time, kind: "host_reached", is: "fact",
-                                      fields: ["denied": true], outside: "test")
-        harness.engine.locked { harness.engine.extraRecordLines[peer]?.append(refusal) }
-        #expect(await store.loadRecords(computer: peer))
-        #expect(store.fleetSummary.computers.first { $0.id == peer }?.recentRefusedCount == 1)
+        // An alert change (recent refusal count on peer) updates fleet and notifies observers.
+        f.backend.modifyHost(0) { h in
+            h.computers = h.computers?.map { c in
+                guard c.id == peer else { return c }
+                return PresenterComputer(
+                    id: c.id, name: c.name, state: c.state, networkMode: c.networkMode,
+                    pauseCause: c.pauseCause, waitingLinks: c.waitingLinks, waitingAsks: c.waitingAsks,
+                    askRevision: c.askRevision, refused: 1, hasGap: c.hasGap, recordCode: c.recordCode,
+                    check: c.check, damagedAbove: c.damagedAbove)
+            }
+        }
+        f.backend.bump(.fleet, notify: false)
+        f.bridge.sync()
+        #expect(f.bridge.fleetSummary.computers.first { $0.id == peer }?.recentRefusedCount == 1)
         #expect(changes.withLock { $0 } == 1)
-        await harness.stop()
+        await f.close()
     }
 
     @Test func theSecretsDockProjectsDisplayIntentsWithoutTheValue() throws {
@@ -273,12 +300,7 @@ import Testing
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
             styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let previousWindow = RavineMainWindow.current
-        RavineMainWindow.current = window
-        defer {
-            RavineMainWindow.current = previousWindow
-            window.close()
-        }
+        defer { window.close() }
 
         let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 22))
         window.contentView?.addSubview(field)
@@ -286,6 +308,7 @@ import Testing
         #expect(window.firstResponder !== window.contentView && window.firstResponder !== window)
 
         let shell = ShellState()
+        shell.window = window
         shell.open(.jumpTo)
         #expect(shell.panel == .jumpTo)
         #expect(window.firstResponder === window.contentView || window.firstResponder === window)
@@ -298,58 +321,64 @@ import Testing
         #expect(window.firstResponder === window.contentView || window.firstResponder === window)
     }
 
-    @Test func shellEscapeMonitorClosesOverlayOverFocusedTextFieldAndUnwindsDockFromWindowFocus() throws {
-        final class VisiblePopoverPanel: NSPanel {
-            override var isVisible: Bool { true }
+    /// The window of the app over `PresenterBridge`: its stage has a field, and so has every panel.
+    @MainActor private final class Window {
+        private final class KeyWindow: NSWindow { override var isKeyWindow: Bool { true } }
+        let controller: MainWindowController
+        let field = NSTextField(string: "")
+
+        init(_ f: ShellFixture, _ shell: ShellState) {
+            let stage = Pane()
+            stage.pin(field, x: 20, y: 200)
+            controller = MainWindowController(f.model(shell), slots: ShellSlots(
+                overview: { stage }, workspace: { _ in stage }, dock: { _, _ in NSView() },
+                panel: { panel in
+                    let view = Pane(), field = NSTextField(string: "")
+                    view.pin(field, x: 20, y: 20)
+                    return OverlayPanel(view: view, focus: field, title: panel.traceName, id: panel.traceName, width: 300)
+                }, receipt: { _, _ in false }), window: KeyWindow(), autosaveName: nil)
+            window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1_260, height: 760), display: false)
+            controller.fill(window)
+            // A window that is not ordered in sends no key on. It is far from every screen: nothing shows.
+            window.animationBehavior = .none
+            window.orderFrontRegardless()
         }
 
-        _ = NSApplication.shared
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
+        var window: NSWindow { controller.window! }
+        var root: RootView { controller.root! }
 
-        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 22))
-        window.contentView?.addSubview(field)
-        let harness = Harness()
-        let store = harness.store
-        let shell = ShellState()
-        let escapeEvent = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
-            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape)))
+        func shows(_ what: String, _ done: @escaping () -> Bool) async throws {
+            try await waitUntil(what, timeout: .seconds(3)) {
+                self.window.layoutIfNeeded()
+                return done()
+            }
+        }
 
-        // Overlay open + background text field focused -> Escape closes overlay and is consumed.
-        shell.open(.jumpTo)
-        #expect(window.makeFirstResponder(field))
-        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
-        #expect(shell.overlay == .none)
+        func press(_ code: Int, _ characters: String, _ modifiers: NSEvent.ModifierFlags = []) throws {
+            window.take(try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code))))
+        }
+    }
 
-        // Dock open + text field focused -> monitor leaves Escape for the text field / SwiftUI.
+    @Test func escapeClosesTheOverlayFromItsFieldThenTheDockUnderIt() async throws {
+        let f = try ShellFixture(), shell = ShellState()
+        let w = Window(f, shell), root = w.root
+        defer { w.window.close() }
         shell.openDock(.secrets(returnToBoundary: false), for: .overview)
-        #expect(window.makeFirstResponder(field))
-        #expect(!ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
-        #expect(shell.dock(for: .overview)?.isSecrets == true)
-
-        // Dock open + window/contentView holds focus -> monitor unwinds dock and consumes Escape.
-        #expect(window.makeFirstResponder(window.contentView))
-        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
-        #expect(shell.dock(for: .overview) == nil)
-
-        // Visible child popover -> monitor does not swallow Escape.
-        let popover = VisiblePopoverPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
-            styleMask: [.borderless], backing: .buffered, defer: false)
-        popover.isReleasedWhenClosed = false
-        window.addChildWindow(popover, ordered: .above)
-        defer {
-            window.removeChildWindow(popover)
-            popover.close()
-        }
+        #expect(w.window.makeFirstResponder(w.field))
         shell.open(.jumpTo)
-        #expect(!ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
-        #expect(shell.panel == .jumpTo)
+        try await w.shows("the panel") { root.overlay.shown == .panel(.jumpTo) }
+        #expect((w.window.firstResponder as? NSView)?.isDescendant(of: root.overlay) == true, "the panel took the keyboard")
+
+        try w.press(kVK_Escape, "\u{1b}")
+        #expect(shell.overlay == .none && shell.dock(for: .overview)?.isSecrets == true, "one thing at a time")
+        try await w.shows("no panel") { root.overlay.plate == nil }
+        try w.press(kVK_Escape, "\u{1b}")
+        #expect(shell.dock(for: .overview) == nil)
+        // With nothing left to close the key goes on.
+        #expect(!root.takeEscape())
+        await f.close()
     }
 
     @Test func switcherOrdersFlaggedComputersFirstPreservingRelativeOrder() {
@@ -366,7 +395,7 @@ import Testing
             peer(4, "link-box", links: 1),
             peer(5, "verify-box", verify: true),
         ]
-        let ordered = PeerSwitcherLayer.orderedPeers(input)
+        let ordered = Switcher.orderedPeers(input)
         #expect(ordered.map(\.name) == ["gap-box", "link-box", "verify-box", "quiet-a", "quiet-b"])
     }
 
@@ -381,47 +410,33 @@ import Testing
         #expect(snapped == 314)
     }
 
-    @Test func shellEscapeMonitorCancelsAndConfirmsPendingConfirmationStrip() async throws {
-        _ = NSApplication.shared
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
-
-        let harness = Harness()
-        try await harness.start()
-        let id = try await harness.setUpComputer("worker")
-        harness.engine.autoFinish = true
-        await harness.store.submitAnswered(.start(computer: id))
-        try await harness.eventually("running") {
-            harness.store.projection?.computer(id)?.state == .running && harness.store.actions.isEmpty
-        }
-        harness.engine.autoFinish = false
-
-        let store = harness.store
-        let shell = ShellState()
-        let pinnedHistory = store.projection?.history
-        let escapeEvent = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
-            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape)))
-        let cmdReturnEvent = try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
-            windowNumber: window.windowNumber, context: nil, characters: "\r",
-            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: UInt16(kVK_Return)))
-
-        // Escape cancels pending confirmation strip.
-        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: pinnedHistory))
+    @Test func escapeCancelsTheQuestionAndCommandReturnAnswersIt() async throws {
+        let id: UInt64 = 1
+        let f = try ShellFixture(computers: [
+            PresenterTestWire.computerRow(id: id, name: "worker", state: .running, networkMode: .limited),
+        ])
+        let shell = ShellState(), w = Window(f, shell)
+        defer { w.window.close() }
+        func ask() { shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: f.bridge.projection?.history)) }
+        ask()
         #expect(shell.pendingConfirmation != nil)
-        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
-        #expect(shell.pendingConfirmation == nil)
+        try w.press(kVK_Escape, "\u{1b}")
+        #expect(shell.pendingConfirmation == nil && f.backend.recordedActions.isEmpty)
 
-        // ⌘↩ confirms pending confirmation strip with pinned history.
-        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: pinnedHistory))
-        #expect(ShellEscapeMonitor.handle(event: cmdReturnEvent, in: window, store: store, shell: shell))
+        // Under a panel the question has no keys.
+        ask()
+        shell.open(.jumpTo)
+        try await w.shows("the panel") { w.root.overlay.plate != nil }
+        try w.press(kVK_Return, "\r", .command)
+        #expect(f.backend.recordedActions.isEmpty)
+        shell.close()
+        try await w.shows("no panel") { w.root.overlay.plate == nil }
+        ask()
+
+        try w.press(kVK_Return, "\r", .command)
         #expect(shell.pendingConfirmation == nil)
-        #expect(store.actions[.computer(id)]?.kind == .stop)
-        await harness.stop()
+        let calls = f.backend.recordedActions.filter { $0.kind == "call" }.compactMap { $0.data.flatMap(UserAction.init(engineCall:)) }
+        #expect(calls.map(\.engineCall).contains(UserAction.stop(computer: id).engineCall))
+        await f.close()
     }
 }

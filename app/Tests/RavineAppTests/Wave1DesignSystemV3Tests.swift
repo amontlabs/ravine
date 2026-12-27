@@ -1,12 +1,11 @@
 import AppKit
 import CoreGraphics
 import CoreText
-import RavineClient
-import SwiftUI
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+@testable import RavineClient
 
 // The design system of Optical Hardware v3: the bundled typefaces, the palette read from
 // `design/tokens.json`, rails that tile across 28pt rows and say a failed verification without
@@ -17,7 +16,7 @@ import Testing
 // Fonts
 // ---------------------------------------------------------------------------------------------
 
-struct RavineFontsTests {
+@MainActor struct RavineFontsTests {
     @Test func theBundledPlexFacesRegister() {
         #expect(RavineFonts.registerIfNeeded())
         #expect(RavineFonts.registerIfNeeded(), "a second call reads the same result")
@@ -27,26 +26,26 @@ struct RavineFontsTests {
     }
 
     @Test func appFontsArePlexAtTheNearestWeight() {
-        #expect(NSFont.ravine(.body).fontName == "IBMPlexSans-Regular")
-        #expect(NSFont.ravine(.body, weight: .medium).fontName == "IBMPlexSans-Medium")
-        #expect(NSFont.ravine(.body, weight: .semibold).fontName == "IBMPlexSans-SemiBold")
-        #expect(NSFont.ravineMono(.body).fontName == "IBMPlexMono-Regular")
-        #expect(NSFont.ravineMono(.body, weight: .medium).fontName == "IBMPlexMono-Medium")
+        #expect(Plex.sans().fontName == "IBMPlexSans-Regular")
+        #expect(Plex.sans(13, .medium).fontName == "IBMPlexSans-Medium")
+        #expect(Plex.sans(13, .semibold).fontName == "IBMPlexSans-SemiBold")
+        #expect(Plex.mono().fontName == "IBMPlexMono-Regular")
+        #expect(Plex.mono(12, .medium).fontName == "IBMPlexMono-Medium")
         // Plex Mono is bundled in two weights: a heavier one falls to the nearest.
-        #expect(NSFont.ravineMono(.body, weight: .bold).fontName == "IBMPlexMono-Medium")
-        #expect(NSFont.ravineMono(.body).pointSize == DesignTokens.FontSize.body - 1)
-        #expect(NSFont.ravine(.caption).pointSize == DesignTokens.FontSize.caption)
+        #expect(Plex.mono(12, .bold).fontName == "IBMPlexMono-Medium")
+        #expect(Plex.mono().pointSize == DesignTokens.FontSize.body - 1)
+        #expect(Plex.sans(Plex.Size.caption).pointSize == DesignTokens.FontSize.caption)
     }
 
     /// Plex is bundled without an italic, so a report's text leans by a shear instead: its
     /// glyphs still slant, and the upright face is left as it was.
     @Test func italicTextLeansWithoutAnItalicFace() {
-        for font in [NSFont.ravine(.body, italic: true), NSFont.ravineMono(.body, italic: true)] {
+        for font in [Plex.sans(italic: true), Plex.mono(italic: true)] {
             #expect(font.fontName.hasPrefix("IBMPlex"))
             #expect(CTFontGetMatrix(font as CTFont).c == RavineFonts.obliqueness, "\(font.fontName) leans")
-            #expect(font.pointSize == NSFont.ravine(.body).pointSize || font.pointSize == NSFont.ravineMono(.body).pointSize)
+            #expect(font.pointSize == Plex.sans().pointSize || font.pointSize == Plex.mono().pointSize)
         }
-        #expect(CTFontGetMatrix(NSFont.ravine(.body) as CTFont).c == 0)
+        #expect(CTFontGetMatrix(Plex.sans() as CTFont).c == 0)
         // The system font has an italic face, and that face is used rather than a shear.
         let system = RavineFonts.slanted(.systemFont(ofSize: 13))
         #expect(system.fontDescriptor.symbolicTraits.contains(.italic))
@@ -77,8 +76,8 @@ struct PaletteV3Tests {
     }
 
     @Test func darkAndLightComeFromTheDesignTokens() {
-        let dark = Palette(scheme: .dark)
-        let light = Palette(scheme: .light)
+        let dark = Palette(isDark: true)
+        let light = Palette(isDark: false)
         let pairs: [(Palette.Token, Swatch, Swatch)] = [
             (.e0, DesignTokens.Dark.e0, DesignTokens.Light.e0),
             (.e1, DesignTokens.Dark.e1, DesignTokens.Light.e1),
@@ -111,8 +110,8 @@ struct PaletteV3Tests {
     }
 
     @Test func theOlderSurfaceNamesAreTheirElevations() {
-        for scheme in [ColorScheme.dark, .light] {
-            let p = Palette(scheme: scheme)
+        for isDark in [true, false] {
+            let p = Palette(isDark: isDark)
             #expect(p.swatch(.canvas) == p.swatch(.e1))
             #expect(p.swatch(.plane) == p.swatch(.e0))
             #expect(p.swatch(.elevated) == p.swatch(.e2))
@@ -123,8 +122,8 @@ struct PaletteV3Tests {
     }
 
     @Test func textReachesItsContrastTargets() {
-        for scheme in [ColorScheme.dark, .light] {
-            let p = Palette(scheme: scheme)
+        for isDark in [true, false] {
+            let p = Palette(isDark: isDark), scheme = isDark ? "dark" : "light"
             for surface in [Palette.Token.e1, .e2, .e3] {
                 #expect(Self.contrast(p.swatch(.ink), p.swatch(surface)) >= 7, "\(scheme) ink on \(surface)")
                 #expect(Self.contrast(p.swatch(.ink2), p.swatch(surface)) >= 4.5, "\(scheme) ink2 on \(surface)")
@@ -141,9 +140,9 @@ struct PaletteV3Tests {
     }
 
     @Test func increaseContrastStrengthensLinesAndInk() {
-        for scheme in [ColorScheme.dark, .light] {
-            let plain = Palette(scheme: scheme)
-            let strong = Palette(scheme: scheme, highContrast: true)
+        for isDark in [true, false] {
+            let plain = Palette(isDark: isDark), scheme = isDark ? "dark" : "light"
+            let strong = Palette(isDark: isDark, highContrast: true)
             #expect(strong.swatch(.line).alpha > plain.swatch(.line).alpha)
             #expect(strong.swatch(.line2).alpha > plain.swatch(.line2).alpha)
             #expect(strong.swatch(.ink3) == plain.swatch(.ink2))
@@ -154,8 +153,8 @@ struct PaletteV3Tests {
     }
 
     @Test func machinedEdgesComeFromTheTokens() {
-        let dark = Palette(scheme: .dark)
-        let light = Palette(scheme: .light)
+        let dark = Palette(isDark: true)
+        let light = Palette(isDark: false)
         #expect(dark.shadow(.spec) == DesignTokens.DarkShadow.spec)
         #expect(light.shadow(.recess) == DesignTokens.LightShadow.recess)
         #expect(dark.shadow(.spec).allSatisfy { $0.inset && $0.y == 1 && $0.blur == 0 })
@@ -167,21 +166,21 @@ struct PaletteV3Tests {
         }
     }
 
-    @Test func layoutAndMotionComeFromTheTokens() {
-        #expect(Metrics.rowHeight == DesignTokens.Layout.rowHeight)
-        #expect(Metrics.rowHeight == 28)
-        #expect(Metrics.titlebarHeight == 40)
-        #expect(Metrics.spineHeight == 58)
-        #expect(Metrics.dockWidth == 360)
-        #expect(Metrics.inspectorWidth == 340)
+    @MainActor @Test func layoutAndMotionComeFromTheTokens() {
+        typealias Layout = DesignTokens.Layout
+        #expect(RowView.height == Layout.rowHeight && Layout.rowHeight == 28)
+        #expect(Layout.titlebarHeight == 40)
+        #expect(Layout.spineHeight == 58)
+        #expect(Layout.dockWidth == 360)
+        #expect(Inspector.width == Layout.inspectorWidth && Layout.inspectorWidth == 340)
         #expect(Metrics.narrowBreakpoint == 1120)
-        #expect(Metrics.extraNarrowBreakpoint == 1024)
-        #expect(Metrics.narrowDockBreakpoint == 1360)
+        #expect(Layout.extraNarrowBreakpoint == 1024)
+        #expect(Layout.narrowDockBreakpoint == 1360)
         #expect(Metrics.spineNowWidth == 56)
-        #expect(Metrics.overviewLaneHeight == 48)
-        #expect(Metrics.hoverDuration == 0.12 && Metrics.selectDuration == 0.18 && Metrics.dockDuration == 0.24)
-        #expect(Metrics.Radius.control == DesignTokens.Radius.control)
-        #expect(Metrics.TextSize.micro.rawValue == 10.5)
+        #expect(TimelineLayout.laneHeight == Layout.overviewLaneHeight && Layout.overviewLaneHeight == 48)
+        typealias Seconds = DesignTokens.Motion
+        #expect(Seconds.hoverSeconds == 0.12 && Seconds.selectSeconds == 0.18 && Seconds.dockSeconds == 0.24)
+        #expect(Plex.Size.micro == 10.5)
         #expect(Motion.eased(0) == 0)
         #expect(Motion.eased(1) == 1)
         // The curve starts fast: a fifth of the time covers more than half the way.
@@ -199,92 +198,78 @@ struct EpistemicRailV3Tests {
     /// The dots of a report run on across 28pt rows at one pitch, with no seam where a row
     /// ends and the next starts.
     @Test func reportDotsTileAcrossRowsWithoutASeam() {
-        let pitch = EpistemicRailGeometry.dotPitch
         var tops: [CGFloat] = []
         var covered: CGFloat = 0
         for index in 0..<7 {
             let minY = CGFloat(index) * Self.row
-            let rects = EpistemicRailGeometry.dotRects(height: Self.row, phase: minY)
-            for rect in rects {
+            for rect in Rail.bars(.dotted, height: Self.row, phase: minY) {
                 #expect(rect.minY >= 0 && rect.maxY <= Self.row)
                 covered += rect.height
                 // A dot cut by the top of the row is the end of the one the row above began.
-                if rect.minY > 0 || rect.height == EpistemicRailGeometry.dotSize { tops.append(minY + rect.minY) }
+                if rect.minY > 0 || rect.height == Rail.dotSize { tops.append(minY + rect.minY) }
             }
         }
         #expect(tops.count > 20)
         for (a, b) in zip(tops, tops.dropFirst()) {
-            #expect(abs((b - a) - pitch) < 0.001, "dots at \(a) and \(b)")
+            #expect(abs((b - a) - Rail.dotPitch) < 0.001, "dots at \(a) and \(b)")
         }
         // Seven rows hold the same ink as one tall rail of their height.
-        let tall = EpistemicRailGeometry.dotRects(height: 7 * Self.row, phase: 0).reduce(0) { $0 + $1.height }
+        let tall = Rail.bars(.dotted, height: 7 * Self.row).reduce(0) { $0 + $1.height }
         #expect(abs(covered - tall) < 0.001)
     }
 
     @Test func aDotCutByARowEdgeGoesOnInTheNextRow() throws {
-        // 28 is not a multiple of 6: the second row begins 4pt into a pitch.
-        let first = EpistemicRailGeometry.dotRects(height: Self.row, phase: 0)
-        let second = EpistemicRailGeometry.dotRects(height: Self.row, phase: Self.row)
+        // 28 is not a multiple of the pitch: the second row begins inside one.
+        let first = Rail.bars(.dotted, height: Self.row), second = Rail.bars(.dotted, height: Self.row, phase: Self.row)
         #expect(first != second)
-        let lastOfFirst = try #require(first.last)
-        let firstOfSecond = try #require(second.first)
-        let gap = (Self.row + firstOfSecond.minY) - lastOfFirst.maxY
-        #expect(gap <= EpistemicRailGeometry.dotPitch - EpistemicRailGeometry.dotSize + 0.001)
+        let gap = (Self.row + (try #require(second.first)).minY) - (try #require(first.last)).maxY
+        #expect(gap <= Rail.dotPitch - Rail.dotSize + 0.001)
     }
 
-    @Test func thePhaseOverloadKeepsEveryOtherKindAsItWas() {
-        for kind in [EpistemicKind.fact, .opinion, .gap, .unreadable] {
+    /// The whole lines of a fact and of a line that cannot be read have no pattern to go on.
+    @Test func thePhaseMovesOnlyThePatterns() {
+        for style in [Rail.Style.solid, .double] {
             for phase in [0, 4, 28, 56] as [CGFloat] {
-                #expect(
-                    EpistemicRailGeometry.shapes(kind, height: Self.row, phase: phase)
-                        == EpistemicRailGeometry.shapes(kind, height: Self.row))
+                #expect(Rail.bars(style, height: Self.row, phase: phase) == Rail.bars(style, height: Self.row))
             }
         }
+        #expect(Rail.bars(.dashed, height: Self.row, phase: 3) != Rail.bars(.dashed, height: Self.row))
     }
 
-    /// No pair of a kind and a failed verification looks like another: the kind's shape stays,
-    /// and the broken-chain mark is added on top.
+    /// No kind looks like another, and none that a check found damaged looks like one that holds.
     @Test(arguments: [12, 18, 24, 28, 48] as [CGFloat])
-    func everyKindAndTamperedPairHasItsOwnRail(height: CGFloat) {
-        var drawn: [(EpistemicKind, Bool, EpistemicRailGeometry.Shapes)] = []
-        for kind in EpistemicKind.allCases {
-            for tampered in [false, true] {
-                drawn.append((kind, tampered, EpistemicRailGeometry.shapes(kind, height: height, phase: 0, tampered: tampered)))
-            }
+    func everyKindAndDamagedPairHasItsOwnRail(height: CGFloat) {
+        struct Look: Equatable { let bars: [CGRect], paint: Paint }
+        func look(_ style: Rail.Style, damaged: Bool) -> Look {
+            Look(bars: Rail.bars(style, damaged: damaged, height: height), paint: Rail.paint(style, damaged: damaged))
         }
-        for i in drawn.indices {
-            for j in drawn.indices where i < j {
-                #expect(drawn[i].2 != drawn[j].2, "\(drawn[i].0)/\(drawn[i].1) and \(drawn[j].0)/\(drawn[j].1) at \(height)pt")
+        let styles = Rail.Style.allCases
+        for (index, style) in styles.enumerated() {
+            for other in styles[(index + 1)...] {
+                for damaged in [false, true] {
+                    #expect(look(style, damaged: damaged).bars != look(other, damaged: damaged).bars, "\(style) and \(other) at \(height)pt")
+                }
             }
-        }
-        for kind in EpistemicKind.allCases {
-            let plain = EpistemicRailGeometry.shapes(kind, height: height, phase: 0)
-            let tampered = EpistemicRailGeometry.shapes(kind, height: height, phase: 0, tampered: true)
-            #expect(tampered.fills == plain.fills && tampered.stems == plain.stems && tampered.diamond == plain.diamond)
-            #expect(tampered.brokenChain.count == 2)
-            for rect in tampered.brokenChain {
-                #expect(rect.minX >= 0 && rect.maxX <= EpistemicRailGeometry.width)
-                #expect(rect.minY >= 0 && rect.maxY <= height)
-            }
-        }
-    }
-
-    @Test func aTamperedRailIsCarmineInEveryScheme() {
-        for scheme in [ColorScheme.dark, .light] {
-            for contrast in [false, true] {
-                let p = Palette(scheme: scheme, highContrast: contrast)
-                for kind in EpistemicKind.allCases {
-                    #expect(p.railSwatch(kind, tampered: true) == p.swatch(.carmine))
-                    #expect(p.railSwatch(kind, tampered: false) == p.railSwatch(kind))
+            for other in styles { #expect(look(style, damaged: true) != look(other, damaged: false), "\(style) damaged and \(other)") }
+            if style != .solid { #expect(look(style, damaged: true).bars != Rail.bars(.solid, height: height), "only a fact is a whole line") }
+            for damaged in [false, true] {
+                for rect in Rail.bars(style, damaged: damaged, height: height) {
+                    #expect(rect.minX >= 0 && rect.maxX <= Rail.width && rect.minY >= 0 && rect.maxY <= height)
                 }
             }
         }
     }
 
+    @Test func aDamagedRailIsCarmineWhateverItsKind() {
+        for style in Rail.Style.allCases {
+            #expect(Rail.paint(style, damaged: true) == .carmine && Rail.paint(style) != .carmine)
+        }
+    }
+
     @Test func railMeasuresComeFromTheGeometry() {
-        #expect(EpistemicRailGeometry.width == DesignGeometry.EpistemicRail.columnWidth)
-        #expect(EpistemicRailGeometry.dotPitch == DesignGeometry.EpistemicRail.dotPitch)
-        #expect(EpistemicRailGeometry.gapBreak == DesignGeometry.EpistemicRail.gapBreak)
+        #expect(Rail.lineWidth == DesignGeometry.EpistemicRail.lineWidth)
+        #expect(Rail.dotSize == DesignGeometry.EpistemicRail.dotSize && Rail.dotPitch == DesignGeometry.EpistemicRail.dotPitch)
+        #expect(Rail.dotSize < Rail.dashLength, "a piece of a gap is longer than a report's dot")
     }
 }
 
@@ -340,9 +325,9 @@ struct ApertureRendererTests {
         #expect(ApertureScale(size: DesignGeometry.Aperture.largeMinPt) == .chamber)
     }
 
-    @Test(arguments: [ColorScheme.dark, .light])
-    func everyScaleDrawsIntoABitmap(scheme: ColorScheme) {
-        let palette = Palette(scheme: scheme)
+    @Test(arguments: [true, false])
+    func everyScaleDrawsIntoABitmap(isDark: Bool) {
+        let palette = Palette(isDark: isDark), scheme = isDark ? "dark" : "light"
         let sizes: [(CGFloat, Bool)] = [
             (DesignGeometry.Aperture.titlebarSize, false),
             (DesignGeometry.Aperture.overviewLaneSize, false),
@@ -369,7 +354,7 @@ struct ApertureRendererTests {
     @Test func aHitFindsTheParticleUnderThePointer() {
         let size = DesignGeometry.Aperture.popoverSize
         let hits = ApertureRenderer.draw(
-            in: Self.bitmap(size), size: size, model: Self.model(), palette: Palette(scheme: .dark), isDark: true)
+            in: Self.bitmap(size), size: size, model: Self.model(), palette: Palette(isDark: true), isDark: true)
         for hit in hits {
             let near = ApertureParticleHit.nearest(to: CGPoint(x: hit.point.x + 1, y: hit.point.y - 1), in: hits)
             #expect(near != nil)
@@ -387,13 +372,13 @@ struct ApertureRendererTests {
         model.hasRecentGap = false
         model.overflowCount = 0
         let hits = ApertureRenderer.draw(
-            in: Self.bitmap(size), size: size, model: model, palette: Palette(scheme: .dark), isDark: true)
+            in: Self.bitmap(size), size: size, model: model, palette: Palette(isDark: true), isDark: true)
         let hit = try #require(hits.first)
         #expect(hit.point.y < size / 2, "a particle at v = -0.5 is in the top half")
     }
 
     @Test func stoppedPausedAndTransitionalAreDrawnAtEveryScale() {
-        let palette = Palette(scheme: .light)
+        let palette = Palette(isDark: false)
         for lifecycle in [ApertureLifecycle.paused, .stopped, .transitional, .notObserved] {
             for size in [DesignGeometry.Aperture.titlebarSize, DesignGeometry.Aperture.overviewLaneSize, DesignGeometry.Aperture.popoverSize] {
                 let ctx = Self.bitmap(size)
@@ -407,7 +392,7 @@ struct ApertureRendererTests {
 
     @Test func pulseAndFlashChangeTheFrameAndEndWithoutTrace() {
         let size = DesignGeometry.Aperture.popoverSize
-        let palette = Palette(scheme: .dark)
+        let palette = Palette(isDark: true)
         func image(pulse: Double, flash: Double, at size: CGFloat) -> Data {
             let ctx = Self.bitmap(size)
             ApertureRenderer.draw(
@@ -440,28 +425,26 @@ struct ApertureRendererTests {
 
     @Test func anIdleViewRunsNoDisplayLink() async {
         await MainActor.run {
-            let view = ApertureNSView(size: DesignGeometry.Aperture.overviewLaneSize)
-            view.apply(model: Self.model(), pulseToken: 0, pulseStratum: nil, denialToken: 0, isNew: true)
+            let view = ApertureView(side: DesignGeometry.Aperture.overviewLaneSize)
+            view.apply(Self.model(), pulseToken: 0, denialToken: 0)
             #expect(!view.isAnimating)
             // A new token off screen starts nothing: no window, no frames.
-            view.apply(model: Self.model(), pulseToken: 1, pulseStratum: 0, denialToken: 1, isNew: false)
+            view.apply(Self.model(), pulseToken: 1, pulseStratum: 0, denialToken: 1)
             #expect(!view.isAnimating)
-            view.apply(model: Self.model(.transitional), pulseToken: 1, pulseStratum: 0, denialToken: 1, isNew: false)
+            view.apply(Self.model(.transitional), pulseToken: 1, pulseStratum: 0, denialToken: 1)
             #expect(!view.isAnimating)
-            #expect(view.animatedFrameCount == 0)
-            view.tearDown()
         }
     }
 
     @Test func theSpokenTextSaysStateRefusalsAndGaps() {
-        let text = ApertureNSView.spokenText(Self.model())
+        let text = Self.model().spoken
         #expect(text.hasPrefix("agent-1, \(DesignCopy.StateWord.running)"))
         #expect(text.contains("1 refused"))
         // A small mark shows nothing of what waits: VoiceOver says it.
         #expect(text.contains("waiting for you"))
         var quiet = Self.model()
         quiet.isWaiting = false
-        #expect(!ApertureNSView.spokenText(quiet).contains("waiting"))
+        #expect(!quiet.spoken.contains("waiting"))
     }
 }
 
@@ -510,7 +493,7 @@ struct BrandMarkV3Tests {
         #expect(RavineIconRenderer.menuBarTemplateImage().isTemplate)
         let ctx = ApertureRendererTests.bitmap(32)
         ctx.addPath(RavineLogoGeometry.outerPath(in: CGRect(x: 0, y: 0, width: 32, height: 32)))
-        ctx.setFillColor(Palette(scheme: .dark).cgColor(.ink))
+        ctx.setFillColor(Palette(isDark: true).cgColor(.ink))
         ctx.fillPath()
         #expect(ApertureRendererTests.inkedPixels(ctx) > 200)
     }
@@ -522,31 +505,28 @@ struct BrandMarkV3Tests {
 
 struct Wave1IntegrationTests {
     @Test func lightInk3HoldsContrastOnE0Plane() {
-        let light = Palette(scheme: .light)
+        let light = Palette(isDark: false)
         let ratio = PaletteV3Tests.contrast(light.swatch(.ink3), light.swatch(.e0))
         #expect(ratio >= 4.5, "light ink3 on e0 was \(ratio)")
     }
 
-    @Test func apertureBridgeOrdersParticlesOldestFirstAndCountsRefusedHosts() {
+    @MainActor
+    @Test func apertureBridgeOrdersParticlesOldestFirstAndCountsRefusedHosts() async throws {
         let nowNs: Int64 = 600_000_000_000
-        let history = Wire.historyHex(1)
-        let lines: [RecordLine] = [
-            Wire.recordLine(
-                seq: 10, history: history, eventSeq: 10, computer: 1,
-                timeNs: nowNs - 30_000_000_000, kind: "model_call", fields: ["model": "claude-sonnet"], outside: "test"),
-            Wire.recordLine(
-                seq: 11, history: history, eventSeq: 11, computer: 1,
-                timeNs: nowNs - 20_000_000_000, kind: "host_reached", fields: ["host": "api.anthropic.com"], outside: "test"),
-            Wire.recordLine(
-                seq: 12, history: history, eventSeq: 12, computer: 1,
-                timeNs: nowNs - 10_000_000_000, kind: "host_reached",
-                fields: ["host": "registry.npmjs.org", "denied": true], outside: "test"),
-            Wire.recordLine(
-                seq: 13, history: history, eventSeq: 13, computer: 1,
-                timeNs: nowNs - 5_000_000_000, kind: "tool_call", fields: ["tool": "cargo test"], outside: "test"),
-        ]
-        let log = RecordLog(lines: lines)
-        let profile = StratumProfile(log: log, nowNs: nowNs)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.backend.modifyRecord(computer: 1) { record in
+            record.stratum = (
+                PresenterStratumCounts(ofKind: [1, 1, 0, 1, 1, 0, 0, 0], total: 4, overflow: 0, nextChangeNs: nil, isIdle: false, hasGap: false),
+                [
+                    PresenterParticle(seq: 13, computer: 1, u: 0.1, v: 0.02, kind: UInt32(ApertureKind.tool.rawValue), summary: "cargo test"),
+                    PresenterParticle(seq: 12, computer: 1, u: 0.34, v: 0.1, kind: UInt32(ApertureKind.denied.rawValue), summary: "registry.npmjs.org"),
+                    PresenterParticle(seq: 11, computer: 1, u: 0.62, v: -0.1, kind: UInt32(ApertureKind.host.rawValue), summary: "api.anthropic.com"),
+                    PresenterParticle(seq: 10, computer: 1, u: -0.2, v: -0.5, kind: UInt32(ApertureKind.model.rawValue), summary: "claude-sonnet"),
+                ]
+            )
+        }
+        let profile = try h.bridge.stratumCounts(computer: 1, nowNs: nowNs)
         let summary = FleetComputerSummary(
             id: 1, name: "fix-auth", state: .running, networkMode: .limited,
             sshAlias: "ravine-fix-auth", waitingLinkCount: 1,
@@ -558,20 +538,26 @@ struct Wave1IntegrationTests {
         #expect(model.isWaiting)
         // Oldest first so ApertureRenderer fades older particles and keeps newest at full ink.
         #expect(model.particles.map(\.seq) == [10, 11, 12, 13])
+        await h.close()
     }
 
-    @Test func receiptApertureSlotsHaveNilSeqAndSpokenTextIncludesBoundaryMode() throws {
-        let history = Wire.historyHex(1)
-        let log = RecordLog(lines: [
-            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 1_000_000_000, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 2_000_000_000, kind: "tool_call", fields: [:], outside: "test"),
-        ])
-        let segments = [ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: 11)]
-        let slots = ReceiptApertureSlots.compute(segments: segments, computerId: 1, toCheckpoint: 2) { $0 == 1 ? log : nil }
-        let computer = Wire.decode(ComputerRow.self, [
-            "id": 1, "name": "worker", "state": "running", "network_mode": "limited",
-            "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0, "services": [Any](), "last_checkpoint": 2, "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
-        ] as [String: Any])
+    @MainActor
+    @Test func receiptApertureSlotsHaveNilSeqAndSpokenTextIncludesBoundaryMode() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.backend.modifyRecord(computer: 1) { record in
+            record.receiptApertures[TestPresenterBackend.ReceiptScopeKey(from: 0, to: 2)] = (
+                PresenterStratumCounts(ofKind: [1, 1, 0, 0, 0, 0, 0, 0], total: 2, overflow: 0, nextChangeNs: nil, isIdle: false, hasGap: false),
+                [
+                    PresenterReceiptSlot(u: -0.2, v: -0.5, kind: UInt32(ApertureKind.model.rawValue)),
+                    PresenterReceiptSlot(u: 0.1, v: 0.02, kind: UInt32(ApertureKind.tool.rawValue)),
+                ]
+            )
+        }
+        let slots = try h.bridge.receiptAperture(computer: 1, scope: PresenterView.Scope(from: nil, to: 2))
+        let computer = try RavineJSON.decoder().decode(
+            ComputerRow.self,
+            from: PresenterTestWire.computerRow(id: 1, name: "worker", state: .running, networkMode: .limited, lastCheckpoint: 2).json())
         let model = ApertureModel(computer: computer, receipt: slots, spanText: "#2")
 
         #expect(model.isReceipt)
@@ -582,16 +568,17 @@ struct Wave1IntegrationTests {
         let hits = ApertureRenderer.draw(
             in: ApertureRendererTests.bitmap(DesignGeometry.Aperture.popoverSize),
             size: DesignGeometry.Aperture.popoverSize,
-            model: model, palette: Palette(scheme: .dark), isDark: true)
+            model: model, palette: Palette(isDark: true), isDark: true)
         #expect(hits.count == model.particles.count)
         #expect(hits.allSatisfy { $0.seq == nil && !$0.text.contains(" · ") })
 
         for (mode, expected) in [(ApertureBoundaryMode.closed, "closed"), (.limited, "limited"), (.open, "open")] {
             var m = ApertureRendererTests.model()
             m.boundaryMode = mode
-            let spoken = ApertureNSView.spokenText(m)
+            let spoken = m.spoken
             #expect(spoken.hasPrefix("agent-1, \(DesignCopy.StateWord.running), \(expected)"))
         }
+        await h.close()
     }
 
     @MainActor
@@ -600,10 +587,7 @@ struct Wave1IntegrationTests {
             GrainKnot(timeNs: Int64.min, x: 0),
             GrainKnot(timeNs: Int64.max, x: 1000),
         ])
-        #expect(extreme.time(at: 0) == Int64.min)
-        #expect(extreme.time(at: 1000) == Int64.max)
-        #expect(extreme.time(at: 500) != nil)
-        #expect(extreme.time(at: 999.9999999999999) != nil)
+        #expect(GrainBenchColumns.project(sources: [.empty()], axis: extreme, columnPitch: 2).xs.count == 500)
 
         // Duplicate Int64.max knot does not overflow in GrainBenchColumns.project.
         let maxKnots = GrainAxis(knots: [
@@ -611,8 +595,8 @@ struct Wave1IntegrationTests {
             GrainKnot(timeNs: Int64.max, x: 100),
             GrainKnot(timeNs: Int64.max, x: 200),
         ])
-        let projected = GrainBenchColumns.project(sources: [GrainBenchSource(series: GrainSeries())], axis: maxKnots, columnPitch: 2)
-        #expect(projected.count > 0)
+        let projected = GrainBenchColumns.project(sources: [.empty()], axis: maxKnots, columnPitch: 2)
+        #expect(!projected.xs.isEmpty)
 
         #expect(GrainBenchStyle.emphasizedStrata(for: .record) == nil)
         #expect(GrainBenchStyle.emphasizedStrata(for: .diff) == IndexSet(integer: 2))
@@ -621,29 +605,49 @@ struct Wave1IntegrationTests {
         #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
     }
 
-    @Test func theGrainsLinesPastTheAxisCountInItsLastColumn() {
+    @MainActor
+    @Test func theGrainsLinesPastTheAxisCountInItsLastColumn() async throws {
         let second: Int64 = 1_000_000_000
-        let history = Wire.historyHex(1)
-        // Lines past the last knot land in the last column only when throughNs == nil.
-        var overviewSeries = GrainSeries()
-        overviewSeries.append(lines: [
-            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 2 * second, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 15 * second, kind: "model_call", fields: [:], outside: "test"),
-            Wire.recordLine(seq: 12, history: history, eventSeq: 12, computer: 1, timeNs: 16 * second, kind: "host_reached", fields: ["host": "bad.example", "denied": true], outside: "test"),
-        ][...], unreadableTimes: [])
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let samples: [(timeNs: Int64, stratum: Int?, denied: Bool)] = [
+            (2 * second, 0, false),
+            (15 * second, 0, false),
+            (16 * second, nil, true),
+        ]
+        h.backend.setGrainProjectHandler { request, capacity in
+            guard capacity > 0, request.toNs >= request.fromNs else { return [] }
+            let span = UInt64(bitPattern: request.toNs &- request.fromNs)
+            var counts = Array(repeating: (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0)), count: capacity)
+            var denied = Array(repeating: false, count: capacity)
+            for sample in samples where sample.timeNs >= request.fromNs && (request.keepsLater || sample.timeNs <= request.toNs) {
+                let offset = UInt64(bitPattern: sample.timeNs &- request.fromNs)
+                let col: Int
+                if offset >= span || span == 0 {
+                    col = capacity - 1
+                } else {
+                    let product = offset.multipliedFullWidth(by: UInt64(capacity))
+                    col = Int(span.dividingFullWidth(product).quotient)
+                }
+                if sample.stratum == 0 { counts[col].0 += 1 }
+                if sample.denied { denied[col] = true }
+            }
+            return (0..<capacity).map { PresenterGrainColumn(counts: counts[$0], isDenied: denied[$0]) }
+        }
         let overviewAxis = GrainAxis(knots: [
             GrainKnot(timeNs: 0, x: 0),
             GrainKnot(timeNs: 10 * second, x: 100),
         ])
         let openTail = GrainBenchColumns.project(
-            sources: [GrainBenchSource(series: overviewSeries, throughNs: nil)], axis: overviewAxis, columnPitch: 2)
+            sources: [.presenter(h.bridge, computer: 1, throughNs: nil)], axis: overviewAxis, columnPitch: 2)
         #expect(openTail.own[0].reduce(0, +) == 2)
         #expect(openTail.own[0].last == 1)
         #expect(openTail.denied.last == true)
 
         let boundedTail = GrainBenchColumns.project(
-            sources: [GrainBenchSource(series: overviewSeries, throughNs: 10 * second)], axis: overviewAxis, columnPitch: 2)
+            sources: [.presenter(h.bridge, computer: 1, throughNs: 10 * second)], axis: overviewAxis, columnPitch: 2)
         #expect(boundedTail.own[0].reduce(0, +) == 1)
         #expect(!boundedTail.denied.contains(true))
+        await h.close()
     }
 }

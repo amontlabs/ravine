@@ -205,6 +205,7 @@ import Testing
             let queries: [(PresenterQuery, RavineErrorCode?)] = [
                 (.fleet, nil), (.projection(host: 0), .engineUnreachable), (.actions(host: 0), nil),
                 (.recordRows(host: 0, window), .unknownComputer), (.recordInspector(host: 0, computer: 1, seq: 2, sub: 0), .unknownComputer),
+                (.sinceCheckpoint(host: 0, computer: 1), .unknownComputer), (.grainGaps(host: 0, computer: 1), .unknownComputer),
                 (.historyRows(host: 0, first: 0, count: 5, computers: [1, 2], categories: ["fork"], search: "x"), nil),
                 (.diff(host: 0, computer: 1, from: 2, to: 3), nil), (.network(host: 0, computer: 1), nil), (.traffic(host: 0), nil),
                 (.aux(host: 0, .receipts(computer: 1)), nil), (.jobResult(id: 7), .invalidArgument),
@@ -692,6 +693,179 @@ import Testing
                     #expect(try after.projection(host: 0)?.computers.map(\.state) == [state], "\(mode)")
                     try await after.close()
                 }
+            }
+        }
+
+        /// Decodes all Wave 0A + JudgeFixes wire additions directly from JSON payloads (including defaults when absent).
+        @Test func wave0AWireAdditionsDecodeAccurately() throws {
+            // 1. PresenterHost.heldAsks & PresenterComputer.waitingAsks / askRevision (present vs absent defaults).
+            let withAsksJSON = Data(#"""
+                {"v":10,"hosts":[{
+                    "index":0,"is_followed":true,"phase":"live","reason":"none","code":0,"history":"00000000000000000000000000000001",
+                    "secrets":1,
+                    "computers":[
+                        {"id":1,"name":"dev","state":"running","network_mode":"limited","waiting_links":1,"waiting_asks":2,"ask_revision":9},
+                        {"id":2,"name":"old","state":"stopped","network_mode":"closed","waiting_links":0}
+                    ],
+                    "held_asks":[{
+                        "computer":1,"fingerprint":"\#(String(repeating: "a", count: 64))","line":7,"host":"api.example.com","port":443,
+                        "method":"POST","path":"/v1/chat","rule_version":3,"status":"held","copies":2,"revision":9,
+                        "rule":"hold-api","tool":"","service":0
+                    }]
+                }]}
+                """#.utf8)
+            let fleet = try RavineJSON.decode(PresenterFleet.self, from: withAsksJSON)
+            let host = try #require(fleet.hosts.first)
+            #expect(host.computers?.count == 2)
+            #expect(host.computers?[0].waitingAsks == 2 && host.computers?[0].askRevision == 9)
+            #expect(host.computers?[1].waitingAsks == 0 && host.computers?[1].askRevision == 0)
+            #expect(host.heldAsks.count == 1 && host.heldAsks[0].computer == 1 && host.heldAsks[0].line == 7 && host.heldAsks[0].revision == 9)
+
+            let withoutAsksJSON = Data(#"""
+                {"v":10,"hosts":[{"index":0,"is_followed":true,"phase":"connecting","reason":"none","code":0}]}
+                """#.utf8)
+            let connecting = try RavineJSON.decode(PresenterFleet.self, from: withoutAsksJSON)
+            #expect(connecting.hosts.first?.heldAsks.isEmpty == true)
+
+            // 2. PresenterHistoryRow.lineSeq / recordOf & PresenterHistoryPage.computerNames.
+            let historyJSON = Data(#"""
+                {"v":10,"rows":[
+                    {"seq":10,"history":"h1","time_ns":1000,"line_seq":42,"record_of":1,"computer":1,"category":"checkpoint","title":"Checkpoint #1"},
+                    {"seq":11,"history":"h1","time_ns":2000,"line_seq":5,"record_of":null,"computer":2,"category":"lifecycle","title":"Dropped old"},
+                    {"seq":12,"history":"h1","computer":1,"category":"boundary","title":"Live event"}
+                ],"has_more":false,"is_partial":false,"computer_names":{"1":"dev","2":"old"}}
+                """#.utf8)
+            let historyPage = PresenterHistoryPage(.object(try historyJSON.withUnsafeBytes { try RavineJSON.object($0) }))
+            #expect(historyPage.computerNames == [1: "dev", 2: "old"])
+            #expect(historyPage.rows.count == 3)
+            #expect(historyPage.rows[0].lineSeq == 42 && historyPage.rows[0].recordOf == 1)
+            #expect(historyPage.rows[1].lineSeq == 5 && historyPage.rows[1].recordOf == nil)
+            #expect(historyPage.rows[2].lineSeq == nil && historyPage.rows[2].recordOf == nil)
+
+            // 3. PresenterSinceCheckpoint (including other_counts).
+            let rawFile = #"{"v":1,"seq":8,"prev":"\#(String(repeating: "0", count: 64))","time":"2025-12-01T00:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","path":"/src/a.swift","op":"write"}"#
+            let rawGap = #"{"v":1,"seq":9,"prev":"\#(String(repeating: "0", count: 64))","time":"2025-12-01T00:00:01.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"disk_gap","reason":"overflow"}"#
+            let sinceObj = JSONValue.members([
+                "v": .int(10),
+                "checkpoint": .uint(4),
+                "file_changes": .array([
+                    .members(["seq": .uint(8), "sub": .uint(0), "row": .members(["seq": .uint(8), "time_ns": .int(100), "shown": .string("fact"), "query": .string("file_change")]), "raw": .string(rawFile)]),
+                ]),
+                "file_gaps": .array([
+                    .members(["seq": .uint(9), "sub": .uint(0), "row": .members(["seq": .uint(9), "time_ns": .int(200), "shown": .string("gap"), "query": .string("gap")]), "raw": .string(rawGap)]),
+                ]),
+                "file_gap_count": .uint(1),
+                "unreadable_count": .uint(2),
+                "is_cut": .bool(true),
+                "other_counts": .array([.uint(7), .uint(11)]),
+            ])
+            let since = PresenterSinceCheckpoint(sinceObj)
+            #expect(since.checkpoint == 4 && since.fileChanges.count == 1 && since.fileGaps.count == 1)
+            #expect(since.fileGapCount == 1 && since.unreadableCount == 2 && since.isCut && since.otherCounts == [7, 11])
+
+            // 4. PresenterGrainGaps.
+            let gaps = try RavineJSON.decode(PresenterGrainGaps.self, from: Data(#"{"v":10,"gap_times":[1000,2500,9000]}"#.utf8))
+            #expect(gaps.gapTimes == [1000, 2500, 9000])
+
+            // 5. PresenterRecordPage receipt_status, needs_computer & segments.
+            let cutPageObj = JSONValue.members([
+                "v": .int(10), "rows": .array([]), "has_more": .bool(false), "is_read": .bool(true), "held": .uint(0),
+                "may_lack_lines": .bool(false), "total_lines": .uint(0), "total_reports": .uint(0),
+                "receipt_status": .string("cut"),
+                "segments": .array([
+                    .members(["computer": .uint(1), "name": .string("base"), "after": .uint(0), "through": .uint(10), "is_cut": .bool(false), "forked_at": .null]),
+                    .members(["computer": .uint(2), "name": .string("fork"), "after": .uint(1), "through": .uint(25), "is_cut": .bool(true), "forked_at": .uint(3)]),
+                ]),
+            ])
+            let cutPage = PresenterRecordPage(cutPageObj)
+            #expect(cutPage.receiptStatus == .cut && cutPage.needsComputer == nil)
+            #expect(cutPage.segments == [
+                PresenterReceiptSegment(computer: 1, name: "base", after: 0, through: 10, isCut: false, forkedAt: nil),
+                PresenterReceiptSegment(computer: 2, name: "fork", after: 1, through: 25, isCut: true, forkedAt: 3),
+            ])
+            #expect(cutPage.segments[0].afterSeq == nil && cutPage.segments[1].afterSeq == 1)
+
+            let needsPage = PresenterRecordPage(.members([
+                "v": .int(10), "rows": .array([]), "receipt_status": .string("needs_record"), "needs_computer": .uint(1), "segments": .array([]),
+            ]))
+            #expect(needsPage.receiptStatus == .needsRecord && needsPage.needsComputer == 1 && needsPage.segments.isEmpty)
+            #expect(PresenterRecordPage(.members(["receipt_status": .string("not_on_the_way")])).receiptStatus == .notOnTheWay)
+            #expect(PresenterRecordPage(.members(["receipt_status": .string("unknown")])).receiptStatus == .unknown)
+        }
+
+        /// Verifies all Wave 0A + JudgeFixes additions against the live C-ABI `libravine_client` and mock engine.
+        @Test func wave0AQueriesAndVerifyRecordWorkAgainstAnEngine() async throws {
+            try await OnEngine.run { on in
+                let p = on.handle
+                let base = try await on.running("base")
+                let cp1 = try await on.checkpoint(base)
+                #expect(try on.engine.command(#"record \#(base) fact file_change {"path":"/app/main.swift","op":"write"}"#) == "ok")
+                #expect(try on.engine.command(#"record \#(base) fact gap {"reason":"buffer_overflow"}"#) == "ok")
+                let cp2 = try await on.checkpoint(base)
+                #expect(try on.engine.command(#"record \#(base) fact file_change {"path":"/app/after.swift","op":"write"}"#) == "ok")
+
+                let forkAct = try await on.done(try p.act("call", .of("checkpoints", .of("fork", .members([
+                    "computer": .uint(base), "checkpoint": .uint(cp1), "name": .string("child"),
+                ])))))
+                let child = try #require(forkAct.accepted.computer)
+                _ = try await on.done(try p.act("call", .of("computers", .of("start", .members(["computer": .uint(child)])))))
+                #expect(try on.engine.command(#"record \#(child) fact file_change {"path":"/app/child.swift","op":"write"}"#) == "ok")
+                let childCp = try await on.checkpoint(child)
+
+                try p.show(PresenterView(computer: base, scope: .init(from: cp1, to: cp2), pollsFleet: true))
+                try await on.until("base record read through after.swift") {
+                    (try? p.sinceCheckpoint(host: 0, computer: base).fileChanges.count) ?? 0 >= 1
+                }
+
+                // 1. since_checkpoint (computer 0 rejected as unknown_computer per JudgeFix).
+                let since = try p.sinceCheckpoint(host: 0, computer: base)
+                #expect(since.checkpoint == cp2)
+                #expect(since.fileChanges.count == 1)
+                #expect(since.fileChanges[0].line?.fields["path"]?.stringValue == "/app/after.swift")
+                #expect(!since.isCut)
+                #expect(PresenterHandleTests.code { _ = try p.sinceCheckpoint(host: 0, computer: 0) } == .unknownComputer)
+
+                // 2. grain_gaps.
+                let gaps = try p.grainGaps(host: 0, computer: base)
+                #expect(gaps.gapTimes.count == 1)
+
+                // 3. record_rows receipt_status + segments (single-computer and cross-fork, plus not_on_the_way).
+                let receiptPage = try p.recordRows(host: 0, PresenterRecordWindow(computer: base, scope: .init(from: cp1, to: cp2), count: 50))
+                #expect(receiptPage.receiptStatus == .cut)
+                #expect(receiptPage.needsComputer == nil)
+                #expect(receiptPage.segments.count == 1)
+                #expect(receiptPage.segments[0].computer == base && receiptPage.segments[0].name == "base" && receiptPage.segments[0].forkedAt == nil)
+                // cp2 was taken on base after child was forked at cp1 -> not_on_the_way for child.
+                try p.show(PresenterView(computer: child, scope: .init(from: cp1, to: childCp), pollsFleet: true))
+                try await on.until("child receipt is cut") {
+                    (try? p.recordRows(host: 0, PresenterRecordWindow(computer: child, scope: .init(from: cp1, to: childCp), count: 50)).receiptStatus) == .cut
+                }
+                let notOnWay = try p.recordRows(host: 0, PresenterRecordWindow(computer: child, scope: .init(from: cp2, to: childCp), count: 50))
+                #expect(notOnWay.receiptStatus == .notOnTheWay && notOnWay.segments.isEmpty)
+
+                // 4. history_rows: line_seq, record_of (computer id preserved per JudgeFix), computer_names.
+                try await on.until("history has checkpoints and names") {
+                    let h = try p.historyRows(host: 0, count: 50)
+                    return h.computerNames[base] == "base" && h.computerNames[child] == "child"
+                        && h.rows.contains { $0.category == "checkpoint" && $0.computer == base && $0.lineSeq != nil }
+                }
+                let hist = try p.historyRows(host: 0, count: 50)
+                #expect(hist.computerNames[base] == "base" && hist.computerNames[child] == "child")
+                let cpRow = try #require(hist.rows.first { $0.category == "checkpoint" && $0.computer == base && $0.lineSeq != nil })
+                #expect(cpRow.recordOf == base)
+
+                // 5. fleet waiting_asks, ask_revision, held_asks.
+                let fleetHost = try #require(try p.fleet().hosts.first)
+                #expect(fleetHost.heldAsks.isEmpty)
+                let baseSummary = try #require(fleetHost.computers?.first { $0.id == base })
+                #expect(baseSummary.waitingAsks == 0 && baseSummary.askRevision == 0)
+
+                // 6. verify_record action (computer + engine record 0 + history mismatch + unknown computer).
+                let history = try #require(fleetHost.history)
+                try p.verifyRecord(host: 0, history: history, computer: base)
+                try p.verifyRecord(host: 0, history: history, computer: 0)
+                #expect(PresenterHandleTests.code { try p.verifyRecord(host: 0, history: String(repeating: "f", count: 32), computer: base) } == .historyChanged)
+                #expect(PresenterHandleTests.code { try p.verifyRecord(host: 0, history: history, computer: 999) } == .unknownComputer)
             }
         }
     }

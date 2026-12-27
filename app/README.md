@@ -8,18 +8,19 @@ and let an agent drive it.
 | Where | Holds |
 |---|---|
 | `Sources/CRavineClient` | The C interface to the engine's client library, `libravine_client.a` |
-| `Sources/RavineClient` | The Swift client that talks to the engine through that library |
-| `Sources/RavineAppCore` | The store, the view models, `PresenterBridge` over the library's presenter, and `AppTracer` |
-| `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
+| `Sources/RavineClient` | `PresenterHandle`, server setup, CLI linking and the Swift wire models over `libravine_client.a` |
+| `Sources/RavineAppCore` | `PresenterBridge`, `FleetStore`, `WindowState`, the view models and `AppTracer` |
+| `Sources/RavineAppUI` | Pure AppKit views (no SwiftUI), `AppKitTracer` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
 | `Scripts/stage-linux-server.sh` | Cross-compiles the Linux x86_64 server binaries and stages the 6-file Linux payload into `app/.linux-x86_64-out` |
 | `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` (ad hoc by default, or Developer ID signed) |
 | `Scripts/release-dmg.sh` | Builds a Developer ID signed, notarized and stapled release DMG |
 | `Scripts/launch-traced.sh` | Starts `Ravine.app` with tracing on and data of its own |
-| `Tests/RavineClientTests` | Tests of the Swift client |
-| `Tests/RavineAppTests` | Tests of the store and the view models |
-| `Tests/RavineE2ETests` | Tests that run the app's client against a real engine program |
+| `Tests/RavineLegacyFFI` | Test-only handle client (`LiveRavineClient`, `RavineClientHandle`, `RavineLibrary`) kept out of `Ravine.app` |
+| `Tests/RavineClientTests` | Tests of `RavineClient` and the C library |
+| `Tests/RavineAppTests` | Tests of `PresenterBridge`, `FleetStore`, `WindowState`, the view models and the AppKit views |
+| `Tests/RavineE2ETests` | Tests that run `PresenterBridge` and `WindowState` against a real engine program |
 | `Tests/RavineTestSupport` | Helpers the test targets share |
 
 ## Build and test
@@ -157,8 +158,8 @@ while `RAVINE_TRACE` turns tracing on. With tracing off, the app does not handle
 signal ends the app as it does any macOS program. The state goes to `RAVINE_TRACE_FILE`, or to
 standard error when `RAVINE_TRACE_FILE` is not set, as with `RAVINE_TRACE=debug`. The app writes at
 most one dump a second: a signal that comes sooner is dropped. The dump holds the main window and
-its first responder, a summary of its view tree, the shell's panels and the frames of the top
-bar's controls, the store, and the ring buffer.
+its first responder, a summary of its view tree, the shell's panels, docks and the frames of the top
+bar's controls, and the ring buffer.
 
 An invariant check that fails does not stop the app. It writes the failure to the trace, adds one
 to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds:
@@ -168,12 +169,12 @@ to `failedChecks` and dumps the ring buffer. Each failure has one of these kinds
 | `assertion` | A condition the code states did not hold |
 | `staleOverlayHit` | A panel's backdrop is still in the window once the panel has closed and settled, or a click landed on one after it settled while no panel is open |
 | `orphanedFirstResponder` | Keyboard focus is on a view that is hidden (itself or by a view it is part of), detached from the window, in an unrelated window, or in a child window that is hidden or no longer attached |
-| `topBarClickIntercepted` | A click inside one of the five top bar controls (Overview, New computer, Secrets, Jump to, Connection) went to the window's drag area, to the title bar outside the content, or to a backdrop that has settled |
+| `topBarClickIntercepted` | A click inside one of the seven top bar controls (Overview, Switcher, Waiting, SSH, New computer, Jump to, Secrets) went to the window's drag area, to the title bar outside the content, or to a backdrop that has settled |
 | `panelLifecycleMismatch` | A short time after a change, the panels or the computer switcher on screen differ from the ones `ShellState` shows |
 | `keyWindowLost` | Right after Escape closed a panel, the visible window is no longer the key window while the app is active |
 | `secretRedactionViolation` | A secret's value was about to reach the trace |
 
-The trace never holds a secret. While a `SecureSecretField` or an `NSSecureTextField` has the
+The trace never holds a secret. While a `SecretField` or an `NSSecureTextField` has the
 keyboard focus, `AppTracer` knows it through `setSecretFieldActive`. What is typed then is written
 as `<redacted>` in events, in failures and in state dumps. A value under a key that names a
 secret, such as `password` or `Secret-Value`, is always written as `<redacted>`, whatever its case
@@ -280,11 +281,17 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.topBar.newComputer` | The top bar's new computer button |
 | `ravine.topBar.secrets` | The top bar's secrets button |
 | `ravine.topBar.jumpTo` | The top bar's jump to button |
-| `ravine.topBar.connection` | The top bar's connection status |
 | `ravine.topBar.switcher` | The top bar's computer switcher button |
 | `ravine.topBar.waiting` | The top bar's waiting button for other computers |
 | `ravine.topBar.sshCopy` | The top bar's SSH copy or SSH setup button |
 | `ravine.topBar.sshPopover` | The top bar's SSH setup popover when SSH is not yet enabled |
+| `ravine.overview.mode` | The choice of what the overview shows |
+| `ravine.overview.newComputer` | The overview's new computer button |
+| `ravine.overview.fork.name` | The name field of a new fork |
+| `ravine.overview.history` | The list of the History pane |
+| `ravine.overview.history.fold` | The button that folds or opens the History pane |
+| `ravine.overview.history.filter` | The History pane's filter button |
+| `ravine.overview.history.search` | The History pane's search field |
 | `ravine.dock.secrets` | The secrets dock |
 | `ravine.dock.boundary` | The boundary dock |
 | `ravine.panel.secrets.add` | The secrets dock's add button |

@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 @testable import RavineClient
+@testable import RavineLegacyFFI
 
 /// The engine program `Scripts/build-engine-lib.sh` builds, found from this file's place: the
 /// one built beside the app's library, else the one of the engine's own build.

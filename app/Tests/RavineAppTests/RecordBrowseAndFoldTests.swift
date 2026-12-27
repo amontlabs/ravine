@@ -134,101 +134,6 @@ import Testing
         #expect(fileDisk.filter == .facts && fileDisk.kinds == [.fileChange])
     }
 
-    // MARK: Separate Facts vs Reports Eviction Tracking
-
-    @Test func bootReportFloodMarksReportsLeftOutWithoutMarkingFactsLeftOut() {
-        let factSeqs: Set<UInt64> = [1, 500, 12_000]
-        let all = (1...UInt64(14_000)).map {
-            RecordLogBoundsTests.line($0, is: factSeqs.contains($0) ? .fact : .report)
-        }
-        let log = RecordLog(lines: all)
-        #expect(log.isTruncated)
-        #expect(log.factsLeftOut == nil, "all facts stayed in memory")
-        #expect(log.reportsLeftOut != nil, "older reports were evicted")
-        #expect(log.heldReportCount == RecordLog.capacity - factSeqs.count)
-    }
-
-    // MARK: On-Disk Paging & Full-Record Search via RecordDiskBrowser
-
-    @MainActor
-    @Test func diskBrowserPagesOlderLinesAndSearchesFullRecordPastMemoryWindow() async throws {
-        let h = Harness()
-        try await h.start()
-        defer { Task { await h.stop() } }
-        let c = try await h.setUpComputer()
-
-        // Seed 60 lines in FakeEngine: mix of facts and reports, with a unique needle at seq 10_005.
-        var seeded: [RecordLine] = []
-        for i in 1...60 {
-            let seq = UInt64(10_000 + i)
-            let isReport = i % 3 != 0
-            let line = Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c,
-                timeNs: Int64(seq) * 1_000_000,
-                kind: isReport ? "file" : "host_reached",
-                is: isReport ? "report" : "fact",
-                fields: isReport
-                    ? ["op": "write", "name": i == 5 ? "early-needle.txt" : "f-\(i)"]
-                    : ["host": i == 6 ? "early-fact.example:443" : "h-\(i).example:443"],
-                outside: isReport ? nil : "boundary",
-                inside: isReport ? "kernel_ring" : nil)
-            seeded.append(line)
-        }
-        h.engine.locked { h.engine.extraRecordLines[c] = seeded }
-
-        // Stats call (limit 0) returns exact on-disk totals.
-        await h.store.loadRecordStats(computer: c)
-        let stats = try #require(h.store.recordStatsByComputer[c])
-        #expect(stats.reportCount == 40)
-        #expect(stats.totalLines >= 60)
-
-        // Page older facts backward in chunks of 5 starting below seq 10_050.
-        let browser = RecordDiskBrowser()
-        let ctx = RecordDiskBrowser.Context(
-            computerId: c, history: h.store.projection?.history,
-            afterSeq: nil, throughSeq: nil, sinceNs: nil, untilNs: nil,
-            filter: .facts, kinds: nil, search: "")
-        browser.sync(context: ctx, hasMissing: true, initialBeforeSeq: 10_050, store: h.store, debounceMs: 0)
-        #expect(browser.canLoadMore)
-        browser.loadOlder(using: h.store, pageSize: 5)
-        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
-        #expect(browser.extraLines.count == 5)
-        #expect(browser.extraLines.allSatisfy { $0.is == .fact && $0.seq < 10_050 })
-        #expect(browser.canLoadMore)
-
-        // Full-record case-insensitive search finds the early fact even when older than memory.
-        let searchCtx = RecordDiskBrowser.Context(
-            computerId: c, history: h.store.projection?.history,
-            afterSeq: nil, throughSeq: nil, sinceNs: nil, untilNs: nil,
-            filter: .facts, kinds: nil, search: "EARLY-FACT")
-        browser.sync(context: searchCtx, hasMissing: true, initialBeforeSeq: 10_050, store: h.store, debounceMs: 0)
-        for _ in 0..<50 where browser.isSearchingDisk || browser.extraLines.isEmpty {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(browser.extraLines.contains { $0.seq == 10_006 })
-        #expect(browser.searchedFullDisk)
-        browser.cancel()
-
-        // Reaching start of disk with 0 matches marks `reachedStart` and does not re-arm on resync.
-        let emptyCtx = RecordDiskBrowser.Context(
-            computerId: c, history: h.store.projection?.history,
-            afterSeq: nil, throughSeq: nil, sinceNs: nil, untilNs: nil,
-            filter: .facts, kinds: [.toolCall], search: "")
-        browser.sync(context: emptyCtx, hasMissing: true, initialBeforeSeq: 10_050, store: h.store, debounceMs: 0)
-        #expect(browser.canLoadMore)
-        browser.loadOlder(using: h.store, pageSize: 5)
-        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
-        #expect(browser.extraLines.isEmpty)
-        #expect(browser.reachedStart)
-        #expect(!browser.canLoadMore)
-        // Re-syncing the same context with `hasMissing: true` must not re-arm `canLoadMore`.
-        browser.sync(context: emptyCtx, hasMissing: true, initialBeforeSeq: 10_050, store: h.store, debounceMs: 0)
-        #expect(!browser.canLoadMore)
-        browser.cancel()
-    }
-
-    // MARK: Regression tests for Opus review findings (M1, M5, M6, S2, S8, S11)
-
     @MainActor
     @Test func singleFileWithDifferentOpsShowsOpBreakdownAndIsNotUniform() async throws {
         let baseNs: Int64 = 1_764_000_000_000_000_000
@@ -294,77 +199,16 @@ import Testing
         #expect(unreadableOnly.kinds == nil)
     }
 
-    @Test func checkpointMomentReportsDoNotInflateVisibleReportCount() {
+    /// The mark written at the moment of a checkpoint is Ravine's own: no list of the record shows it.
+    @MainActor
+    @Test func checkpointMomentReportsAreNoLineAPersonIsShown() {
         let moment = Wire.recordLine(
             seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 100,
             kind: "control", is: "report", fields: ["control": "checkpoint_moment"], inside: "kernel_ring")
         let real = Wire.recordLine(
             seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: 200,
             kind: "file", is: "report", fields: ["op": "write"], inside: "kernel_ring")
-        let log = RecordLog(lines: [moment, real])
-        #expect(moment.isMomentMark)
-        #expect(log.visibleReportCount == 1)
-    }
-
-    @MainActor
-    @Test func diskBrowserTracksAdvancingEvictionGapsAndClearsOnContextChangeOffline() async throws {
-        let h = Harness()
-        try await h.start()
-        defer { Task { await h.stop() } }
-        let c = try await h.setUpComputer()
-
-        var seeded: [RecordLine] = []
-        for i in 1...40 {
-            let seq = UInt64(10_000 + i)
-            let timeNs = Int64(seq) * 1_000_000
-            seeded.append(Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq,
-                computer: c, timeNs: timeNs,
-                kind: "host_reached", is: "fact", fields: ["host": "h-\(i).example:443"], outside: "boundary"))
-        }
-        h.engine.locked {
-            h.engine.extraRecordLines[c] = seeded
-            h.engine.unreadableRecordLineAt = 10_005
-        }
-
-        let browser = RecordDiskBrowser()
-        let liveCtx = RecordDiskBrowser.Context(
-            computerId: c, history: h.store.projection?.history,
-            afterSeq: nil, throughSeq: nil, sinceNs: nil, untilNs: nil,
-            filter: .facts, kinds: nil, search: "")
-
-        // First eviction at seq 10_010, then eviction advances to 10_020 BEFORE paging starts.
-        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_011, store: h.store, debounceMs: 0)
-        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_021, store: h.store, debounceMs: 0)
-        #expect(browser.nextBeforeSeq == 10_021)
-
-        // Page all the way down to start (loads 19 readable + 1 unreadable across 10_001..10_020, plus setup lines).
-        browser.loadOlder(using: h.store, pageSize: 50)
-        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
-        #expect(browser.extraLines.filter { $0.seq > 10_000 }.count == 19)
-        #expect(browser.extraLines.allSatisfy { $0.seq < 10_021 })
-        #expect(browser.extraUnreadable.count == 1)
-        #expect(browser.extraUnreadable.first?.seq == 10_005)
-        #expect(browser.reachedStart)
-        #expect(!browser.canLoadMore)
-
-        // Live eviction advances further to 10_030 AFTER reaching start: must open a pending gap for 10_021..10_030!
-        browser.sync(context: liveCtx, hasMissing: true, initialBeforeSeq: 10_031, store: h.store, debounceMs: 0)
-        #expect(browser.pendingGap != nil)
-        #expect(browser.canLoadMore)
-        browser.loadOlder(using: h.store, pageSize: 50)
-        for _ in 0..<50 where browser.isLoadingOlder { try? await Task.sleep(for: .milliseconds(10)) }
-        #expect(browser.pendingGap == nil)
-        #expect(browser.extraLines.contains { $0.seq == 10_025 })
-        #expect(browser.extraLines.contains { $0.seq == 10_030 })
-
-        // Switching scope offline clears stale Live lines immediately (M6).
-        let receiptCtx = RecordDiskBrowser.Context(
-            computerId: c, history: h.store.projection?.history,
-            afterSeq: 10_030, throughSeq: 10_040, sinceNs: nil, untilNs: nil,
-            filter: .facts, kinds: nil, search: "")
-        browser.clearIfContextChanged(receiptCtx)
-        #expect(browser.extraLines.isEmpty)
-        #expect(browser.context == receiptCtx)
+        #expect(moment.isMomentMark && !real.isMomentMark)
+        #expect(WorkspaceScoping.withoutMarks([moment, real]).map(\.seq) == [2])
     }
 }

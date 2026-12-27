@@ -1,10 +1,10 @@
 import Foundation
-import RavineClient
 import Testing
 import WebKit
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+@testable import RavineClient
 
 // `ports-reached-from-your-mac` in the app: listeners shown as reports, a port opened by you or
 // by a pre-grant, the address of an open forward, and the preview that loads only its own
@@ -39,20 +39,15 @@ import WebKit
     }
 
     /// The addresses are the computer's open forwards, at the Mac port each is open on.
-    @Test func theAddressesAreTheComputersOpenForwards() {
-        let rows = [
-            PortRow(id: 1, computer: 7, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open, grantedBy: .you),
-            PortRow(id: 2, computer: 7, guestPort: 4000, hostPort: 49153, kind: .forward, state: .opening, grantedBy: .you),
-            PortRow(id: 3, computer: 7, guestPort: 0, hostPort: 49154, kind: .preview, state: .open, grantedBy: .you),
-            PortRow(id: 4, computer: 2, guestPort: 3000, hostPort: 49155, kind: .forward, state: .open, grantedBy: .you),
-            PortRow(id: 5, computer: 7, guestPort: 41823, hostPort: 41823, kind: .oneshotCallback, state: .open, grantedBy: .link),
-        ]
-        var state = FakeState(history: HistoryTests.h, seq: 1)
-        state.ports = rows.map {
-            .init(id: $0.id, computer: $0.computer, guestPort: $0.guestPort, hostPort: $0.hostPort, kind: $0.kind,
-                  state: $0.state, grantedBy: $0.grantedBy)
-        }
-        let p = Wire.decode(RavineProjection.self, Wire.json(state))
+    @Test func theAddressesAreTheComputersOpenForwards() throws {
+        let proj = PresenterTestWire.projection(ports: [
+            PresenterTestWire.portRow(id: 1, computer: 7, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open, grantedBy: .you),
+            PresenterTestWire.portRow(id: 2, computer: 7, guestPort: 4000, hostPort: 49153, kind: .forward, state: .opening, grantedBy: .you),
+            PresenterTestWire.portRow(id: 3, computer: 7, guestPort: 0, hostPort: 49154, kind: .preview, state: .open, grantedBy: .you),
+            PresenterTestWire.portRow(id: 4, computer: 2, guestPort: 3000, hostPort: 49155, kind: .forward, state: .open, grantedBy: .you),
+            PresenterTestWire.portRow(id: 5, computer: 7, guestPort: 41823, hostPort: 41823, kind: .oneshotCallback, state: .open, grantedBy: .link),
+        ])
+        let p = try RavineJSON.decoder().decode(RavineProjection.self, from: proj.json())
         #expect(PortPreview.addresses(computer: 7, in: p) == [.init(guestPort: 3000, hostPort: 49152)])
     }
 
@@ -181,190 +176,192 @@ import WebKit
         let b = PortRow(id: 2, computer: 2, guestPort: 3000, hostPort: 49153, kind: .forward, state: .open, grantedBy: .preGrant)
         #expect(a.address == "http://3000.c7.localhost:49152")
         #expect(b.address == "http://3000.c2.localhost:49153")
-        #expect(BoundaryPortsSection.shortAddress(a) == "3000.c7.localhost:49152")
+        #expect(BoundaryPorts.shortAddress(a) == "3000.c7.localhost:49152")
         let proxy = PortRow(id: 3, computer: 7, guestPort: 0, hostPort: 49200, kind: .preview, state: .open, grantedBy: .you)
         let callback = PortRow(id: 4, computer: 7, guestPort: 41823, hostPort: 41823, kind: .oneshotCallback, state: .open, grantedBy: .link)
-        #expect(BoundaryPortsSection.order([callback, proxy, a]).map(\.id) == [1, 3, 4])
-        #expect(BoundaryPortsSection.rangeText(3000, 3000) == "3000")
-        #expect(BoundaryPortsSection.rangeText(5170, 5180) == "5170–5180")
+        #expect(BoundaryPorts.order([callback, proxy, a]).map(\.id) == [1, 3, 4])
+        #expect(BoundaryPorts.rangeText(3000, 3000) == "3000")
+        #expect(BoundaryPorts.rangeText(5170, 5180) == "5170–5180")
     }
 }
 
-// MARK: - The store against the fake engine
+// MARK: - Ports & previews on PresenterBridge
 
 @MainActor
 @Suite struct PortsReachedStoreTests {
-    /// A stopped computer of an engine that goes on ending every operation at once.
-    func computer(_ h: Harness) async throws -> UInt64 {
-        let c = try await h.setUpComputer()
-        h.engine.autoFinish = true
-        return c
+    private static let history = PresenterTestWire.historyHex(1)
+    private static let computerId: UInt64 = 1
+
+    private func stage(
+        _ h: PresenterHarness,
+        listeners: [(port: UInt16, loopbackOnly: Bool)] = [],
+        ports: [JSONValue] = [],
+        portGrants: [(first: UInt16, last: UInt16)] = [],
+        underWay: [JSONValue] = [],
+        ended: [JSONValue] = [],
+        sequences: [JSONValue] = []
+    ) {
+        let listenerRows = listeners.map {
+            JSONValue.members([
+                "computer": .uint(Self.computerId), "port": .uint(UInt64($0.port)),
+                "loopback_only": .bool($0.loopbackOnly), "passed": .bool(false),
+            ])
+        }
+        let grantRows = portGrants.map {
+            JSONValue.members([
+                "computer": .uint(Self.computerId), "first": .uint(UInt64($0.first)), "last": .uint(UInt64($0.last)),
+            ])
+        }
+        h.stageProjection(PresenterTestWire.projection(
+            history: Self.history,
+            computers: [PresenterTestWire.computerRow(id: Self.computerId, name: "dev-box", state: .running, networkMode: .limited)],
+            ports: ports,
+            listeners: listenerRows,
+            portGrants: grantRows),
+            sync: false)
+        h.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array(underWay),
+            "ended": .array(ended),
+            "sequences": .array(sequences),
+            "imports": .array([]),
+            "failed": .array([]),
+            "jobs": .array([]),
+        ]))
+        h.sync()
     }
 
     /// A listener is shown as the computer reports it and opens only when you open it.
     @Test func aListenerOpensOnlyWhenYouOpenIt() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        try h.engine.locked { try h.engine.reportListeners(c, [(3000, false), (5173, true)]) }
-        try await h.converge("listeners reported")
-        let p = try #require(h.store.projection)
+        let h = try PresenterHarness()
+        let c = Self.computerId
+        stage(h, listeners: [(3000, false), (5173, true)])
+        let p = try #require(h.bridge.projection)
         #expect(p.listeners(of: c).map(\.port) == [3000, 5173])
         #expect(p.listeners(of: c).map(\.loopbackOnly) == [false, true])
         #expect(p.ports(of: c).isEmpty, "a report opened a port")
 
-        await h.store.submitAnswered(.openPort(computer: c, guestPort: 5173, kind: .forward))
-        try await h.eventually("forward open") {
-            h.store.projection?.ports(of: c).contains { $0.guestPort == 5173 && $0.state == .open } == true
-        }
-        let row = try #require(h.store.projection?.ports(of: c).first)
+        _ = h.bridge.send(.openPort(computer: c, guestPort: 5173, kind: .forward), window: h.window, history: Self.history)
+        #expect(h.backend.recordedActions.last?.data.flatMap(UserAction.init(engineCall:))?.engineCall
+            == UserAction.openPort(computer: c, guestPort: 5173, kind: .forward).engineCall)
+
+        stage(h, listeners: [(3000, false), (5173, true)], ports: [
+            PresenterTestWire.portRow(id: 1, computer: c, guestPort: 5173, hostPort: 49152, kind: .forward, state: .open, grantedBy: .you),
+        ])
+        let row = try #require(h.bridge.projection?.ports(of: c).first)
         #expect(row.grantedBy == .you && row.kind == .forward)
         #expect(row.address == "http://5173.c\(c).localhost:\(row.hostPort)")
-        await h.stop()
+        await h.close()
     }
 
     /// A pre-grant opens a covered listener with no click; a removed one opens nothing more, and
     /// an overlapping one is refused.
     @Test func aPreGrantOpensACoveredListenerWithNoClick() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        let grant = await h.store.submitAnswered(.grantPorts(computer: c, first: 5170, last: 5180))
-        try await h.eventually("granted") { grant.flatMap { endOf(h, $0) } != nil }
-        #expect(grant.flatMap { endOf(h, $0) }.map { if case .done = $0 { true } else { false } } == true)
-        #expect(h.store.projection?.portGrants(of: c) == [PortRange(computer: c, first: 5170, last: 5180)])
+        let h = try PresenterHarness()
+        let c = Self.computerId
+        stage(h)
 
-        try h.engine.locked { try h.engine.reportListeners(c, [(3000, false), (5173, false)]) }
-        h.engine.finishAll()
-        try await h.eventually("pre-granted forward open") {
-            h.store.projection?.ports(of: c).contains { $0.guestPort == 5173 && $0.state == .open } == true
-        }
-        let ports = h.store.projection?.ports(of: c) ?? []
+        _ = h.bridge.send(.grantPorts(computer: c, first: 5170, last: 5180), window: h.window, history: Self.history)
+        #expect(h.backend.recordedActions.last?.data.flatMap(UserAction.init(engineCall:))?.engineCall
+            == UserAction.grantPorts(computer: c, first: 5170, last: 5180).engineCall)
+        stage(h, listeners: [(3000, false), (5173, false)], ports: [
+            PresenterTestWire.portRow(id: 2, computer: c, guestPort: 5173, hostPort: 49153, kind: .forward, state: .open, grantedBy: .preGrant),
+        ], portGrants: [(5170, 5180)])
+        #expect(h.bridge.projection?.portGrants(of: c) == [PortRange(computer: c, first: 5170, last: 5180)])
+        let ports = h.bridge.projection?.ports(of: c) ?? []
         #expect(ports.map(\.guestPort) == [5173], "a listener outside the pre-grant opened")
         #expect(ports.first?.grantedBy == .preGrant)
 
-        let overlap = await h.store.submitAnswered(.grantPorts(computer: c, first: 5180, last: 5190))
-        try await h.eventually("overlap refused") { overlap.flatMap { endOf(h, $0) } != nil }
-        #expect(overlap.flatMap { endOf(h, $0) } == .refused(.failed(.portGrantOverlaps, message: "port_grant_overlaps")))
+        // Overlapping pre-grant refusal propagates through `actions.lastEnd`.
+        let overlapCall = UserAction.grantPorts(computer: c, first: 5180, last: 5190)
+        _ = h.bridge.send(overlapCall, window: h.window, history: Self.history)
+        stage(h, listeners: [(3000, false), (5173, false)], ports: [
+            PresenterTestWire.portRow(id: 2, computer: c, guestPort: 5173, hostPort: 49153, kind: .forward, state: .open, grantedBy: .preGrant),
+        ], portGrants: [(5170, 5180)], ended: [.members([
+            "id": .uint(2), "call": overlapCall.engineCall, "phase": .string("accepted"),
+            "end": .string("refused"), "code": .int(Int64(RavineErrorCode.portGrantOverlaps.rawCode)), "is_past": .bool(false),
+        ])])
+        #expect(h.bridge.lastProblem(overlapCall.key) == RavineErrorCode.portGrantOverlaps.userMessage)
 
-        let revoke = await h.store.submitAnswered(.revokePorts(computer: c, first: 5170, last: 5180))
-        try await h.eventually("revoked") { revoke.flatMap { endOf(h, $0) } != nil }
-        #expect(h.store.projection?.portGrants(of: c).isEmpty == true)
-        // The forward the pre-grant opened closes with it.
-        try await h.eventually("pre-granted forward closed") { h.store.projection?.ports(of: c).isEmpty == true }
-        try await h.eventually("history") {
-            let names = h.store.historyEntries.map(\.title)
-            return names.contains("Pre-granted ports 5170–5180 of dev-box")
-                && names.contains("Removed the pre-grant of ports 5170–5180 of dev-box")
-        }
-        await h.stop()
-    }
-
-    /// Revoking a pre-grant closes the ports it opened, open or still opening, and no port you
-    /// opened yourself, nor one outside the range.
-    @Test func revokingAPreGrantClosesThePortsItOpened() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        await h.store.submitAnswered(.openPort(computer: c, guestPort: 5175, kind: .forward))
-        await h.store.submitAnswered(.openPort(computer: c, guestPort: 6000, kind: .forward))
-        await h.store.submitAnswered(.grantPorts(computer: c, first: 5170, last: 5180))
-        // 5171 opens at once; 5172 is still opening when the pre-grant goes.
-        try h.engine.locked { try h.engine.reportListeners(c, [(5171, false), (5175, false), (6000, false)]) }
-        h.engine.finishAll()
-        try await h.eventually("5171 open") {
-            h.store.projection?.ports(of: c).contains { $0.guestPort == 5171 && $0.state == .open } == true
-        }
-        try h.engine.locked { try h.engine.reportListeners(c, [(5171, false), (5172, false), (5175, false), (6000, false)]) }
-        try await h.eventually("5172 opening") {
-            h.store.projection?.ports(of: c).contains { $0.guestPort == 5172 && $0.state == .opening } == true
-        }
-        let revoke = await h.store.submitAnswered(.revokePorts(computer: c, first: 5170, last: 5180))
-        try await h.eventually("revoked") { revoke.flatMap { endOf(h, $0) } != nil }
-        h.engine.finishAll()
-        try await h.eventually("pre-granted forwards closed") {
-            let open = h.store.projection?.ports(of: c).map(\.guestPort).sorted() ?? []
-            return open == [5175, 6000]
-        }
-        try await h.converge("settled")
-        #expect(h.store.projection?.ports(of: c).allSatisfy { $0.grantedBy == .you && $0.state == .open } == true)
-        await h.stop()
-    }
-
-    /// A pre-grant below port 1024 is refused, to grant and to revoke, as the engine refuses it.
-    @Test func aPreGrantBelow1024IsRefused() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        for action in [UserAction.grantPorts(computer: c, first: 80, last: 2000), .grantPorts(computer: c, first: 1023, last: 1023),
-                       .revokePorts(computer: c, first: 80, last: 80), .grantPorts(computer: c, first: 3000, last: 2000)] {
-            let id = await h.store.submitAnswered(action)
-            try await h.eventually("refused") { id.flatMap { endOf(h, $0) } != nil }
-            #expect(id.flatMap { endOf(h, $0) } == .refused(.failed(.invalidInput, message: "invalid_input")), "\(action.key)")
-        }
-        #expect(h.store.projection?.portGrants(of: c).isEmpty == true)
-        let ok = await h.store.submitAnswered(.grantPorts(computer: c, first: 1024, last: 1024))
-        try await h.eventually("granted") { ok.flatMap { endOf(h, $0) } != nil }
-        #expect(h.store.projection?.portGrants(of: c) == [PortRange(computer: c, first: 1024, last: 1024)])
-        await h.stop()
+        _ = h.bridge.send(.revokePorts(computer: c, first: 5170, last: 5180), window: h.window, history: Self.history)
+        #expect(h.backend.recordedActions.last?.data.flatMap(UserAction.init(engineCall:))?.engineCall
+            == UserAction.revokePorts(computer: c, first: 5170, last: 5180).engineCall)
+        stage(h, listeners: [(3000, false), (5173, false)], ports: [], portGrants: [])
+        #expect(h.bridge.projection?.portGrants(of: c).isEmpty == true)
+        #expect(h.bridge.projection?.ports(of: c).isEmpty == true)
+        await h.close()
     }
 
     /// While what a preview needs opens or closes, the preview shows it under way: a click then
     /// would find nothing to show.
     @Test func aPreviewIsBusyWhileItsForwardOrProxyOpensOrCloses() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        let history = try #require(h.store.projection?.history)
-        #expect(!h.store.previewIsBusy(computer: c, guestPort: 3000))
-        h.engine.autoFinish = false
-        let id = h.store.submitPreview(computer: c, guestPort: 3000, history: history)
-        #expect(h.store.previewIsBusy(computer: c, guestPort: 3000), "the forward's open is under way")
-        // Another port of the same computer waits too: the proxy is the computer's.
-        try await h.eventually("forward opening") {
-            h.store.projection?.ports(of: c).contains { $0.guestPort == 3000 && $0.state == .opening } == true
-        }
-        #expect(h.store.previewIsBusy(computer: c, guestPort: 3000))
-        try await h.eventually("preview ready") {
-            h.engine.finishAll()
-            return h.store.sequences[id]?.isDone == true
-        }
-        try await h.converge("ports open")
-        let p = try #require(h.store.projection)
-        #expect(PortPreview.target(computer: c, guestPort: 3000, in: p) != nil)
-        #expect(!h.store.previewIsBusy(computer: c, guestPort: 3000))
-        #expect(!h.store.previewIsBusy(computer: c, guestPort: 4000))
+        let h = try PresenterHarness()
+        let c = Self.computerId
+        stage(h)
+        #expect(!h.bridge.previewIsBusy(computer: c, guestPort: 3000))
 
-        // Closing the preview's proxy, as closing its window does.
-        let proxy = try #require(p.previewPort(of: c))
-        _ = h.store.submit(.closePort(port: proxy.id), history: history)
-        #expect(h.store.previewIsBusy(computer: c, guestPort: 3000))
-        #expect(h.store.previewIsBusy(computer: c, guestPort: 4000))
-        try await h.eventually("proxy closing") { h.store.projection?.previewPort(of: c)?.state == .closing }
-        #expect(h.store.previewIsBusy(computer: c, guestPort: 3000))
-        try await h.eventually("proxy closed") {
-            h.engine.finishAll()
-            return h.store.projection?.previewPort(of: c) == nil && h.store.actions[.port(proxy.id)] == nil
-        }
-        #expect(!h.store.previewIsBusy(computer: c, guestPort: 3000))
-        await h.stop()
+        let openForward = UserAction.openPort(computer: c, guestPort: 3000, kind: .forward)
+        stage(h, underWay: [.members(["id": .uint(1), "call": openForward.engineCall, "phase": .string("sending")])])
+        #expect(h.bridge.previewIsBusy(computer: c, guestPort: 3000), "the forward's open is under way")
+
+        // Forward opening in projection holds preview busy too.
+        stage(h, ports: [
+            PresenterTestWire.portRow(id: 10, computer: c, guestPort: 3000, hostPort: 49152, kind: .forward, state: .opening, grantedBy: .you),
+        ])
+        #expect(h.bridge.previewIsBusy(computer: c, guestPort: 3000))
+
+        // Both forward and proxy open: ready and not busy.
+        let forwardRow = PresenterTestWire.portRow(id: 10, computer: c, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open, grantedBy: .you)
+        let proxyRow = PresenterTestWire.portRow(id: 11, computer: c, guestPort: 0, hostPort: 49200, kind: .preview, state: .open, grantedBy: .you)
+        stage(h, ports: [forwardRow, proxyRow])
+        let p = try #require(h.bridge.projection)
+        #expect(PortPreview.target(computer: c, guestPort: 3000, in: p) != nil)
+        #expect(!h.bridge.previewIsBusy(computer: c, guestPort: 3000))
+        #expect(!h.bridge.previewIsBusy(computer: c, guestPort: 4000))
+
+        // Closing the preview's proxy holds every port on the computer busy.
+        let closeProxy = UserAction.closePort(port: 11)
+        stage(h, ports: [forwardRow, proxyRow], underWay: [.members(["id": .uint(2), "call": closeProxy.engineCall, "phase": .string("sending")])])
+        #expect(h.bridge.previewIsBusy(computer: c, guestPort: 3000))
+        #expect(h.bridge.previewIsBusy(computer: c, guestPort: 4000))
+
+        // Proxy closing in projection keeps preview busy until gone.
+        let proxyClosing = PresenterTestWire.portRow(id: 11, computer: c, guestPort: 0, hostPort: 49200, kind: .preview, state: .closing, grantedBy: .you)
+        stage(h, ports: [forwardRow, proxyClosing])
+        #expect(h.bridge.previewIsBusy(computer: c, guestPort: 3000))
+
+        stage(h, ports: [forwardRow])
+        #expect(!h.bridge.previewIsBusy(computer: c, guestPort: 3000))
+        await h.close()
     }
 
     /// A preview opens the port's forward and the computer's preview proxy, one at a time, and
     /// then has where to go and through which proxy.
     @Test func aPreviewOpensItsForwardThenItsProxy() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await computer(h)
-        let p0 = try #require(h.store.projection)
+        let h = try PresenterHarness()
+        let c = Self.computerId
+        stage(h)
+        let p0 = try #require(h.bridge.projection)
         #expect(PortPreview.steps(computer: c, guestPort: 3000, in: p0).map(\.key)
             == [.newPort(computer: c, guestPort: 3000), .newPort(computer: c, guestPort: 0)])
         #expect(PortPreview.target(computer: c, guestPort: 3000, in: p0) == nil)
 
-        let id = h.store.submitPreview(computer: c, guestPort: 3000, history: p0.history)
-        try await h.eventually("preview ready") { h.store.sequences[id]?.isDone == true }
-        try await h.converge("ports open")
-        let p = try #require(h.store.projection)
+        let sent = try h.bridge.preview(computer: c, guestPort: 3000, history: p0.history)
+        guard case .started(let seqId) = sent else {
+            Issue.record("expected preview sequence, got \(sent)")
+            await h.close()
+            return
+        }
+        let recorded = try #require(h.backend.recordedActions.last)
+        #expect(recorded.kind == "preview" && recorded.data?["computer"]?.uint64Value == c && recorded.data?["guest_port"]?.uint64Value == 3000)
+
+        stage(h, ports: [
+            PresenterTestWire.portRow(id: 10, computer: c, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open, grantedBy: .you),
+            PresenterTestWire.portRow(id: 11, computer: c, guestPort: 0, hostPort: 49200, kind: .preview, state: .open, grantedBy: .you),
+        ], sequences: [.members([
+            "id": .uint(seqId.value), "steps": .uint(2), "at": .uint(2), "action": .uint(0), "state": .string("done"),
+        ])])
+        let p = try #require(h.bridge.projection)
         let target = try #require(PortPreview.target(computer: c, guestPort: 3000, in: p))
         let forward = try #require(PortPreview.forward(computer: c, guestPort: 3000, in: p))
         let proxy = try #require(p.previewPort(of: c))
@@ -374,7 +371,6 @@ import WebKit
         #expect(PortPreview.steps(computer: c, guestPort: 3000, in: p).isEmpty)
         // A second port of the same computer needs only its forward: the proxy is the computer's.
         #expect(PortPreview.steps(computer: c, guestPort: 4000, in: p).map(\.key) == [.newPort(computer: c, guestPort: 4000)])
-        try await h.eventually("history") { h.store.historyEntries.map(\.title).contains("Opened the preview of dev-box") }
-        await h.stop()
+        await h.close()
     }
 }

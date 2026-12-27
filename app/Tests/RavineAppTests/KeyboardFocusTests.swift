@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 
+@testable import RavineAppCore
 @testable import RavineAppUI
 
 /// Where keyboard focus is shown: only while the person moves with the keyboard, and a mouse
@@ -96,19 +97,18 @@ import Testing
         #expect(dropped(45, "n", [.command, .capsLock]))
     }
 
-    /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.
+    /// A held key that acts is dropped before a button, a field or a menu of the window sees it.
     @Test func aHeldCommandReturnReachesNoShortcut() {
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
-        var handled = 0
-        func take(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> NSEvent? {
-            let event = NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
-                characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: code)!
-            return WindowKeyEventMonitor.take(event, in: window) { _, _ in handled += 1; return true }
+        window.isReleasedWhenClosed = false
+        let tracker = KeyboardFocusTracker()
+        func goesOn(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+            tracker.passes(Self.press(code, "", modifiers, held: held), in: window)
         }
-        #expect(take(held: false) == nil && handled == 1)
-        #expect(take(held: true) == nil && handled == 1)
-        #expect(take(held: true, 125, []) == nil && handled == 2, "an arrow goes on moving")
+        #expect(goesOn(held: false))
+        #expect(!goesOn(held: true))
+        #expect(goesOn(held: true, 125, []), "an arrow goes on moving")
+        #expect(tracker.passes(nil, in: window), "a press of the mouse")
     }
 
     static func key(_ code: UInt16, _ text: String) -> NSEvent {
@@ -120,17 +120,13 @@ import Testing
     /// `keyCode` raises an exception on a mouse event, which would end the app on a click.
     @Test func aMousePressIsReadWithoutItsKey() {
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
-            let (read, code) = KeyboardFocusTracker.values(of: Self.mouse(type))
-            #expect(read == type)
-            #expect(code == nil)
+            #expect(KeyboardFocusTracker.press(of: Self.mouse(type)) == nil)
         }
-        let (read, code) = KeyboardFocusTracker.values(of: Self.key(48, "\t"))
-        #expect(read == .keyDown)
-        #expect(code == 48)
+        #expect(KeyboardFocusTracker.press(of: Self.key(48, "\t"))?.keyCode == 48)
     }
 
     @Test func tabAndArrowsTurnTheRingsOnAndAPressTurnsThemOff() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         tracker.note(type: .leftMouseDown, keyCode: nil)
         #expect(!tracker.isKeyboardNavigating)
         tracker.note(type: .keyDown, keyCode: 0)
@@ -151,12 +147,11 @@ import Testing
     }
 
     @Test func escapeFromAnOverlayKeepsKeyboardNavigationForTheDock() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         let shell = ShellState()
         shell.toggleSecrets(for: .overview)
         shell.open(.jumpTo)
         tracker.note(type: .keyDown, keyCode: 48)
-        defer { tracker.note(type: .leftMouseDown, keyCode: nil) }
 
         tracker.note(type: .keyDown, keyCode: 53)
         shell.close(.jumpTo)
@@ -167,7 +162,7 @@ import Testing
     }
 
     @Test func installingTwiceKeepsOneMonitor() throws {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         // The tracker shows no one its monitor: it is read by its name.
         func monitor() throws -> AnyObject {
             try #require(Mirror(reflecting: tracker).descendant("monitor", "some")) as AnyObject
@@ -180,13 +175,13 @@ import Testing
 
     /// A change is posted for the AppKit views that draw their own ring.
     @Test func aChangeIsPosted() {
-        let tracker = KeyboardFocusTracker.shared
+        let tracker = KeyboardFocusTracker()
         tracker.note(type: .leftMouseDown, keyCode: nil)
         // Posted on this thread, so the observer runs before `note` returns.
         final class Count: @unchecked Sendable { var value = 0 }
         let posted = Count()
         let token = NotificationCenter.default.addObserver(
-            forName: KeyboardFocusTracker.didChangeNotification, object: nil, queue: nil) { _ in posted.value += 1 }
+            forName: KeyboardFocusTracker.didChangeNotification, object: tracker, queue: nil) { _ in posted.value += 1 }
         defer { NotificationCenter.default.removeObserver(token) }
         tracker.note(type: .keyDown, keyCode: 48)
         tracker.note(type: .keyDown, keyCode: 48)
@@ -194,11 +189,285 @@ import Testing
         #expect(posted.value == 2)
     }
 
-    /// The record's table rings only with the focus, no line selected, and the keyboard moving.
-    @Test func theRecordTableRingsOnlyForTheKeyboardWithNothingSelected() {
-        #expect(RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: true))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: true, isKeyboardNavigating: true))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: false))
-        #expect(!RecorderTableView.showsFocusRing(isFocused: false, hasSelection: false, isKeyboardNavigating: true))
+    /// The rows of a lens ring only with the focus, no line selected, and the keyboard moving.
+    @Test func theRowsRingOnlyForTheKeyboardWithNothingSelected() throws {
+        let tracker = KeyboardFocusTracker()
+        tracker.note(type: .leftMouseDown, keyCode: nil)
+        let table = RowTable(label: "Record", focusTracker: tracker), hosted = HostedView(table, width: 400, height: 200)
+        defer { hosted.close() }
+        table.show(LatestFirstPage(oldestFirst: (1...3).map { (id: RowID($0), row: RowContent(kind: .fact, spoken: "\($0)")) }))
+        func ringed() -> Bool {
+            #expect((table.layer?.borderWidth ?? 0 > 0) == table.isRinged)
+            return table.isRinged
+        }
+        #expect(hosted.window.makeFirstResponder(table.table))
+        #expect(!ringed(), "a click gave it the keyboard")
+        tracker.note(type: .keyDown, keyCode: 48)
+        #expect(ringed())
+        table.select(RowID(2))
+        #expect(!ringed(), "the row says it")
+        table.select(nil)
+        #expect(ringed())
+        #expect(hosted.window.makeFirstResponder(nil))
+        #expect(!ringed())
+        #expect(hosted.window.makeFirstResponder(table.table))
+        #expect(ringed())
+        tracker.note(type: .leftMouseDown, keyCode: nil)
+        #expect(!ringed())
+    }
+
+    // MARK: - KeyViewLoop (Polish #8)
+
+    private func makeTestWindow(_ content: NSView) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 960, height: 640),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        content.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+        window.contentView = content
+        window.layoutIfNeeded()
+        return window
+    }
+
+    @Test func keyViewLoopWiresVisibleEnabledControlsInClosedOrderAndSkipsHiddenOrDisabled() throws {
+        let root = Pane()
+        let b1 = OpticalButton("First")
+        let disabledButton = OpticalButton("Disabled")
+        disabledButton.isEnabled = false
+        let hiddenButton = OpticalButton("Hidden")
+        hiddenButton.isHidden = true
+        let f1 = OpticalField("Name")
+        let disabledField = OpticalField("Locked")
+        disabledField.isEnabled = false
+        let label = OpticalLabel("Read only").selectable()
+        let b2 = OpticalButton("Last")
+        root.pin(Stack.column([b1, disabledButton, hiddenButton, f1, disabledField, label, b2]))
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(!window.autorecalculatesKeyViewLoop)
+        #expect(window.initialFirstResponder === b1)
+        #expect(b1.nextKeyView === f1.input)
+        #expect(f1.input.nextKeyView === b2)
+        #expect(b2.nextKeyView === b1)
+        #expect(b1.previousKeyView === b2)
+        #expect(disabledButton.nextKeyView == nil)
+        #expect(hiddenButton.nextKeyView == nil)
+        #expect(disabledField.input.nextKeyView == nil)
+        #expect(label.nextKeyView == nil)
+    }
+
+    @Test func keyViewLoopTrapsTabInsideActiveOverlayAndRestoresWindowLoopOnHide() {
+        let root = Pane()
+        let bg1 = OpticalField("Background 1")
+        let bg2 = OpticalField("Background 2")
+        let overlay = OverlayHost()
+        root.pin(Stack.column([bg1, bg2]))
+        root.pin(overlay)
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(bg1.input.nextKeyView === bg2.input)
+        #expect(bg2.input.nextKeyView === bg1.input)
+
+        let modal1 = OpticalField("Modal 1")
+        let modal2 = OpticalButton("Confirm")
+        let modalContent = Pane()
+        modalContent.pin(Stack.column([modal1, modal2]))
+        overlay.show(.panel(.newComputer), OverlayPanel(view: modalContent, focus: modal1.input, title: "Modal", id: "modal", width: 320))
+        window.layoutIfNeeded()
+
+        #expect(window.initialFirstResponder === modal1.input)
+        #expect(modal1.input.nextKeyView === modal2)
+        #expect(modal2.nextKeyView === modal1.input)
+        #expect(modal1.input.previousKeyView === modal2)
+        #expect(bg1.input.nextKeyView == nil && bg2.input.nextKeyView == nil)
+
+        overlay.hide(animated: false)
+        #expect(window.initialFirstResponder === bg1.input)
+        #expect(bg1.input.nextKeyView === bg2.input)
+        #expect(bg2.input.nextKeyView === bg1.input)
+    }
+
+    @Test func keyViewLoopTrapsTabInsideTopmostAnchoredSurfaceOverOverlay() throws {
+        let root = Pane()
+        let anchor = OpticalButton("Anchor")
+        let bgField = OpticalField("Background")
+        let overlay = OverlayHost()
+        root.pin(Stack.column([anchor, bgField]))
+        root.pin(overlay)
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        let modal1 = OpticalField("Modal 1")
+        let modal2 = OpticalButton("Modal Action")
+        let modalContent = Pane()
+        modalContent.pin(Stack.column([modal1, modal2]))
+        overlay.show(.panel(.jumpTo), OverlayPanel(view: modalContent, focus: modal1.input, title: "Modal", id: "modal", width: 320))
+        window.layoutIfNeeded()
+
+        let card1 = OpticalField("Popover Field")
+        let card2 = OpticalButton("Popover Save")
+        let cardContent = Pane()
+        cardContent.pin(Stack.column([card1, card2]))
+        let card = try #require(AnchoredCard.open(cardContent, from: modal2, id: "test.card", label: "Popover", focus: card1))
+
+        #expect(window.initialFirstResponder === card1.input)
+        #expect(card1.input.nextKeyView === card2)
+        #expect(card2.nextKeyView === card1.input)
+        #expect(modal1.input.nextKeyView == nil && bgField.input.nextKeyView == nil)
+
+        card.close()
+        #expect(window.initialFirstResponder === modal1.input)
+        #expect(modal1.input.nextKeyView === modal2)
+        #expect(modal2.nextKeyView === modal1.input)
+    }
+
+    @Test func keyViewLoopOrdersMainWindowRegionsTopBarStripsSidebarStageDock() async throws {
+        let harness = try FleetHarness(remotes: ["devbox": .linux])
+        var windowToClose: NSWindow?
+        do {
+            harness.fleet.start()
+            try await harness.run(.setUpComputer(name: "api", networkMode: .limited), on: .local)
+            let compId = try #require(harness.sim.computers(on: .local).first?.id)
+            try await harness.run(.start(computer: compId), on: .local)
+
+            let shell = ShellState()
+            let model = ShellModel(fleet: harness.fleet, shell: shell)
+            let stageField = OpticalField("Stage input")
+            let dockField = OpticalField("Dock input")
+            let stageView = Pane()
+            stageView.pin(stageField, x: 12, y: 12)
+            let dockView = Pane()
+            dockView.pin(dockField, x: 12, y: 12)
+
+            let controller = MainWindowController(model, slots: ShellSlots(
+                overview: { stageView },
+                workspace: { _ in stageView },
+                dock: { _, _ in dockView },
+                panel: { _ in nil },
+                receipt: { _, _ in false }
+            ), window: NSWindow(), autosaveName: nil)
+            let window = try #require(controller.window)
+            windowToClose = window
+            window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1260, height: 760), display: false)
+            controller.fill(window)
+
+            shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: compId, history: harness.bridge.projection?.history))
+            shell.openDock(.secrets(returnToBoundary: false), for: .overview)
+            try await waitUntil("dock, confirm strip, and sidebar mounted") {
+                window.layoutIfNeeded()
+                let views = KeyViewLoop.keyViews(in: window)
+                return controller.root?.dock != nil
+                    && views.contains { ($0 as? Pressable)?.accessibilityLabel() == "Cancel" }
+                    && views.contains { $0.accessibilityIdentifier() == RavineAccessibilityID.hostSidebarManage }
+            }
+            var loop: [NSView] = []
+            try await waitUntil("Tab goes through what is there", timeout: .seconds(3)) {
+                window.layoutIfNeeded()
+                loop = Self.loop(of: window)
+                return loop.count == KeyViewLoop.keyViews(in: window).count
+            }
+
+            let root = try #require(controller.root)
+            let topBarIndex = try #require(loop.firstIndex { $0 === root.topBar.overview })
+            let confirmCancelIndex = try #require(loop.firstIndex { ($0 as? Pressable)?.accessibilityLabel() == "Cancel" })
+            let sidebarIndex = try #require(loop.firstIndex { $0.accessibilityIdentifier() == RavineAccessibilityID.hostSidebarManage })
+            let stageIndex = try #require(loop.firstIndex { $0 === stageField.input })
+            let dockIndex = try #require(loop.firstIndex { $0 === dockField.input })
+
+            #expect(topBarIndex < confirmCancelIndex)
+            #expect(confirmCancelIndex < sidebarIndex)
+            #expect(sidebarIndex < stageIndex)
+            #expect(stageIndex < dockIndex)
+        } catch {
+            windowToClose?.close()
+            await harness.cleanUp()
+            throw error
+        }
+        windowToClose?.close()
+        await harness.cleanUp()
+    }
+
+    /// What Tab goes through in `window`, from the first; nothing where the way does not come back to it.
+    private static func loop(of window: NSWindow) -> [NSView] {
+        guard let start = window.initialFirstResponder else { return [] }
+        var loop = [start], cursor = start.nextKeyView
+        while let view = cursor, view !== start, loop.count < 500 {
+            loop.append(view)
+            cursor = view.nextKeyView
+        }
+        return cursor === start ? loop : []
+    }
+
+    /// A card the spine opens, and a question that comes and goes over the stage, are in the way of Tab as they
+    /// come, and out of it as they go.
+    @Test func aCardOfTheSpineAndAQuestionAreReachedByTabAsTheyCome() async throws {
+        let h = try PresenterHarness()
+        let fleet = FleetStore(bridge: h.bridge, registry: nil, defaults: nil, cliLinkReader: FleetHarness.noCliLink)
+        let shell = ShellState(), model = ShellModel(fleet: fleet, shell: shell)
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "web", lastCheckpoint: 2),
+        ]))
+        h.backend.modifyRecord(computer: 1) { _ in }
+        h.backend.stageCheckpoints([PresenterTestWire.checkpointRow(id: 2)], computer: 1)
+        fleet.sync()
+        model.window.openComputer(1, in: h.bridge.projection)
+        try model.window.syncView(to: h.bridge, host: .local)
+        let controller = MainWindowController(model, slots: .app(model) { nil }, window: NSWindow(), autosaveName: nil)
+        let window = try #require(controller.window)
+        window.setFrame(NSRect(x: -20_000, y: -20_000, width: 1400, height: 800), display: false)
+        controller.fill(window)
+        func isReached(_ what: String, _ condition: ([NSView]) -> Bool) async throws {
+            try await waitUntil(what, timeout: .seconds(3)) {
+                window.layoutIfNeeded()
+                return condition(Self.loop(of: window))
+            }
+        }
+        func answers(_ loop: [NSView]) -> [String] { loop.compactMap { ($0 as? Pressable)?.accessibilityLabel() } }
+        try await isReached("the spine") { loop in
+            (controller.root?.stage as? WorkspaceView).map { spine in loop.contains { $0 === spine.spine.more } } == true
+        }
+        // What the window does as it opens is behind it: nothing but the change itself has the way found again.
+        for _ in 0..<10 { try await Task.sleep(for: .milliseconds(5)) }
+        let spine = try #require(controller.root?.stage as? WorkspaceView).spine
+        let row = try #require(h.bridge.projection?.computer(1))
+
+        spine.openFork(row, at: 2, h.bridge.projection?.history, under: spine.more)
+        let card = try #require(window.contentView?.subviews.compactMap { $0 as? AnchoredCard }.last)
+        let inside = Self.loop(of: window)
+        #expect(inside.count > 1 && inside.allSatisfy { $0.isDescendant(of: card) }, "Tab stays in the card at once")
+        #expect(inside.contains { $0 === window.firstResponder || ($0 as? NSTextField)?.currentEditor() != nil })
+        card.close()
+        #expect(Self.loop(of: window).contains { $0 === spine.more }, "and goes through the window again once it closed")
+
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: 1, history: h.bridge.projection?.history))
+        try await isReached("the question") { answers($0).contains("Cancel") && answers($0).contains("Stop") }
+        let cancel = try #require(Self.loop(of: window).compactMap { $0 as? Pressable }.first { $0.accessibilityLabel() == "Cancel" })
+        cancel.onPress?()
+        try await isReached("the question is gone") { !$0.isEmpty && !answers($0).contains("Cancel") }
+        #expect(shell.pendingConfirmation == nil && Self.loop(of: window).allSatisfy { !$0.isHiddenOrHasHiddenAncestor })
+        window.close()
+        await h.close()
+    }
+
+    @Test func keyViewLoopWiresButtonsEvenDuringLeftMouseDown() {
+        let root = Pane()
+        let first = OpticalButton("One")
+        let second = OpticalButton("Two")
+        root.pin(Stack.row([first, second]))
+        let window = makeTestWindow(root)
+        defer { window.close() }
+
+        let previous = CurrentEvent.read
+        CurrentEvent.read = { Self.mouse(.leftMouseDown) }
+        defer { CurrentEvent.read = previous }
+
+        KeyViewLoop.refresh(in: window)
+        #expect(first.nextKeyView === second)
+        #expect(second.nextKeyView === first)
     }
 }

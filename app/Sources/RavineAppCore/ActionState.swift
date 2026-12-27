@@ -191,6 +191,22 @@ extension UserAction.Kind {
         default: nil
         }
     }
+
+    /// What `code` means where this action's operation failed with it, and the code's own words are not
+    /// true of it. A call refused with the same code has other words (`words(for:)`): there `tableFull`
+    /// says that too many actions are under way.
+    public func words(ofFailure code: RavineErrorCode) -> String? {
+        // The most of each is `deltas_max` and `bases_max` in `engine/src/helper/storage/chain.zig`. No
+        // action removes a checkpoint. A restore takes one first, so it may be at either limit.
+        switch (self, code) {
+        case (.createCheckpoint, .tableFull):
+            "This computer holds 256 checkpoints, the most Ravine keeps of one. Fork a checkpoint to go on in a new computer."
+        case (.restoreCheckpoint, .tableFull):
+            "Ravine keeps at most 256 checkpoints and 128 restores of a computer, and this one is at that limit. Fork the checkpoint to go back to it in a new computer."
+        case (.approveLink, .portBusy): UserText.signInPortBusy(nil)
+        default: nil
+        }
+    }
 }
 
 public enum ActionState: Equatable, Sendable {
@@ -211,6 +227,8 @@ public enum NotStarted: Equatable, Sendable {
     case secretValueInUse(ActionID)
     /// The engine would refuse the attach in the state shown: nothing of it was sent.
     case attachRefused(AttachRefusal)
+    /// The app could not hand it over, for this reason.
+    case refused(RavineError)
 }
 
 /// What `submit` did.

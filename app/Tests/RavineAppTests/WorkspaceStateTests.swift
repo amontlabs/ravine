@@ -1,5 +1,5 @@
-import Foundation
-import RavineClient
+import AppKit
+@testable import RavineClient
 import Testing
 
 @testable import RavineAppCore
@@ -12,25 +12,51 @@ import Testing
 
     /// The engine of a server would read a path of this Mac on its own disk.
     @Test func filesOfThisMacAreImportedOnlyWhereTheyCanBe() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        func open() throws -> Bool { SpineImportOffer.isOpen(for: try #require(h.store.projection?.computer(c)), in: h.store) }
+        let h = try PresenterHarness(hosts: [.local, .remote("devbox")])
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .stopped)]))
+        func open(on host: HostID = .local) throws -> Bool {
+            SpineImportOffer.isOpen(for: try #require(h.bridge.projection?.computer(c)), in: h.bridge, on: host)
+        }
         #expect(try !open(), "stopped")
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.start(computer: c))
-        try await h.converge("running")
+
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]))
         #expect(try open())
-        h.store.host = .remote("devbox")
-        #expect(try !open(), "a server's")
-        h.store.host = .local
+        h.stageProjection(
+            PresenterTestWire.projection(computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]),
+            on: .remote("devbox"))
+        #expect(try !open(on: .remote("devbox")), "a server's")
+
         // A stop on its way holds the computer before the engine says so.
-        h.engine.holdActions = true
-        h.store.submit(.stop(computer: c))
-        #expect(try #require(h.store.projection?.computer(c)).op == nil && !open(), "a stop was sent")
-        h.engine.releaseActions()
-        try await h.eventually("stopped") { h.store.projection?.computer(c)?.state == .stopped }
-        await h.stop()
+        h.backend.stageActions(.members([
+            "v": .int(10),
+            "under_way": .array([
+                .members([
+                    "id": .uint(1),
+                    "call": UserAction.stop(computer: c).engineCall,
+                    "phase": .string("sending"),
+                ]),
+            ]),
+            "ended": .array([]),
+            "sequences": .array([]),
+            "imports": .array([]),
+            "failed": .array([]),
+            "jobs": .array([]),
+        ]))
+        h.sync()
+        #expect(try #require(h.bridge.projection?.computer(c)).op == nil && !open(), "a stop was sent")
+
+        // Disconnected engine cannot import.
+        h.backend.stageActions(.members([
+            "v": .int(10), "under_way": .array([]), "ended": .array([]), "sequences": .array([]),
+            "imports": .array([]), "failed": .array([]), "jobs": .array([]),
+        ]))
+        h.stageProjection(
+            PresenterTestWire.projection(computers: [PresenterTestWire.computerRow(id: c, name: "web", state: .running)]),
+            phase: .disconnected)
         #expect(try !open(), "no engine")
     }
 
@@ -43,65 +69,70 @@ import Testing
         #expect(changed.contains("~/{source}"))
     }
 
-    /// Each computer numbers its lines from one: in a receipt across a fork, an opinion on line 12 of
-    /// this computer says nothing of line 12 of the one it was forked from.
-    @Test func anOpinionIsShownOnTheLinesOfItsComputerAlone() {
+    /// Each computer numbers its lines from one: in a receipt across a fork, an opinion on line 21 of
+    /// computer 2 says nothing of line 21 of computer 1.
+    @Test func anOpinionIsShownOnTheLinesOfItsComputerAlone() async throws {
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        h.stageProjection(PresenterTestWire.projection(computers: [
+            PresenterTestWire.computerRow(id: 1, name: "parent"),
+            PresenterTestWire.computerRow(id: 2, name: "fork", parentComputer: 1),
+        ]))
         func report(_ computer: UInt64) -> PresentedRecordLine {
-            PresentedRecordLine(Wire.recordLine(
-                seq: 21, history: Wire.historyHex(1), eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: "report",
-                fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"))
+            PresentedRecordLine(WorkspaceTestWire.recordLine(
+                seq: 21, eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: .report,
+                fields: ["op": .string("create"), "count": .object(["id": .int(1), "n": .int(12)])], outside: "kernel_ring"))
         }
-        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#
-        let held = [UInt64(2): LoadState(value: OpinionLog(of: line))]
+        WorkspaceTestWire.stageLines([report(1).line], computer: 1, in: h.backend)
+        WorkspaceTestWire.stageLines([report(2).line], computer: 2, in: h.backend)
+        h.backend.modifyRecord(computer: 2) { r in
+            r.opinions[21] = .object(["report_mismatch": .null])
+        }
+        h.backend.bump(.record, notify: false)
+        h.sync()
+
         func shown(_ computer: UInt64) -> [String] {
-            WorkbenchRecordFormatter.opinionFields(for: report(computer), held: held).map(\.value)
+            let inspected = try? h.bridge.recordLine(computer: computer, seq: 21)
+            return WorkbenchRecordFormatter.opinionFields(for: report(computer), inspected: inspected).map(\.value)
         }
         #expect(shown(2) == ["MISMATCH · disagrees with facts"])
         #expect(shown(1).isEmpty)
     }
 
-    /// Each source numbers its lines from one, and again in each of its counts: a verdict is shown on
-    /// the one line whose source, count and number it gives, and one that gives less on none.
+    /// Each matcher verdict decodes and renders only for its matching epistemic kind (fact vs report).
     @Test func anOpinionIsShownOnTheLineItNames() {
-        func row(_ seq: UInt64, _ source: String, count: Int, n: Int) -> PresentedRecordLine {
-            PresentedRecordLine(Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq),
-                kind: source == "disk_tap" ? "file_change" : "request", is: source == "kernel_ring" ? "report" : "fact",
-                fields: ["op": "create", "count": ["id": count, "n": n]], outside: source))
+        func row(_ seq: UInt64, _ source: String, isReport: Bool) -> PresentedRecordLine {
+            PresentedRecordLine(WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq),
+                kind: source == "disk_tap" ? "file_change" : "request", is: isReport ? .report : .fact,
+                fields: ["op": .string("create"), "count": .object(["id": .int(3), "n": .int(12)])], outside: source))
         }
-        let rows = ["disk_tap", "boundary", "kernel_ring"].enumerated().flatMap { at, source in
-            [row(UInt64(2 * at + 1), source, count: 3, n: 12), row(UInt64(2 * at + 2), source, count: 4, n: 12)]
-        }
-        let head = #"{"classifier":"matcher","version":1,"process":7,"#
-        func shownOn(_ line: String) -> [UInt64] {
-            rows.filter { !shown(head + line, on: $0).isEmpty }.map(\.line.seq)
-        }
-        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#) == [1])
-        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":4,"fact_source":"boundary","opinion":{"unattributed":"no_key"}}"#) == [4])
-        #expect(shownOn(#""target":"report","report_index":1,"report_count":4,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#) == [6])
-        // Lines of an older helper, and lines the record gave no number.
-        #expect(shownOn(#""fact_index":0,"fact_line":12,"opinion":{"matched":2}}"#).isEmpty)
-        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
-        #expect(shownOn(#""fact_index":0,"fact_line":0,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
-        #expect(shownOn(#""target":"report","report_index":1,"report_count":3,"report_n":12,"opinion":"mismatch"}"#).isEmpty)
-        #expect(shownOn(#""target":"report","report_index":1,"report_count":0,"report_n":0,"opinion":"mismatch"}"#).isEmpty)
-    }
+        let factRow = row(1, "disk_tap", isReport: false)
+        let reportRow = row(6, "kernel_ring", isReport: true)
 
-    /// What the inspector shows of the opinions of `text`, which are computer 1's, beside `row`.
-    private func shown(_ text: String, on row: PresentedRecordLine) -> [String] {
-        WorkbenchRecordFormatter.opinionFields(for: row, held: [1: LoadState(value: OpinionLog(of: text))]).map(\.value)
+        #expect(WorkbenchRecordFormatter.opinionFields(for: factRow, verdict: .factMatched(run: 2)).map(\.value)
+            == ["attributed to run 2 · opinion, not fact"])
+        #expect(WorkbenchRecordFormatter.opinionFields(for: factRow, verdict: .factUnattributed(reason: "no_key")).map(\.value)
+            == ["unattributed · no_key"])
+        #expect(WorkbenchRecordFormatter.opinionFields(for: reportRow, verdict: .reportMismatch).map(\.value)
+            == ["MISMATCH · disagrees with facts"])
+        // A fact verdict never renders on a report row, and a report verdict never renders on a fact row.
+        #expect(WorkbenchRecordFormatter.opinionFields(for: reportRow, verdict: .factMatched(run: 2)).isEmpty)
+        #expect(WorkbenchRecordFormatter.opinionFields(for: factRow, verdict: .reportMismatch).isEmpty)
+        #expect(WorkbenchRecordFormatter.opinionFields(for: factRow, verdict: nil).isEmpty)
     }
 
     // MARK: Files
 
     /// A program inside can report a change of any file: the Diff lens lists only those Ravine saw.
     @Test func aReportedChangeIsNotListedAsSeen() {
-        func change(_ seq: UInt64, is epistemic: String) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
-                is: epistemic, fields: ["op": "write", "path": "/work/a"], outside: epistemic == "fact" ? "disk_tap" : "agent")
+        func change(_ seq: UInt64, is epistemic: RecordLineIs) -> RecordLine {
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+                is: epistemic, fields: ["op": .string("write"), "path": .string("/work/a")],
+                outside: epistemic == .fact ? "disk_tap" : "agent")
         }
-        #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
+        #expect(DiffLens.changesSeen(in: [change(1, is: .fact), change(2, is: .report)]).map(\.line.seq) == [1])
     }
 
     /// Two files of a disk can have names that differ only in how an accent is written: each has its own
@@ -111,21 +142,21 @@ import Testing
         #expect(composed == decomposed, "Swift's text calls them equal")
         let rows = [Self.row(composed), Self.row(decomposed)]
         #expect(Set(rows.map(\.file)).count == 2)
-        #expect(DiffPaneView.Selection.path(rows[0].file) != .path(rows[1].file))
+        #expect(RowID(rows[0].file) != RowID(rows[1].file))
         func change(_ seq: UInt64, _ path: String, from old: String? = nil) -> PresentedRecordLine {
-            var fields: [String: Any] = ["op": old == nil ? "write" : "rename", "path": path]
-            fields["old_path"] = old
-            return PresentedRecordLine(Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+            var fields: [String: JSONValue] = ["op": .string(old == nil ? "write" : "rename"), "path": .string(path)]
+            if let old { fields["old_path"] = .string(old) }
+            return PresentedRecordLine(WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
                 fields: fields, outside: "disk_tap"))
         }
-        let byPath = DiffPaneView.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
+        let byPath = DiffLens.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
         #expect(byPath[FilePath(composed)]?.map(\.line.seq) == [3, 1])
         #expect(byPath[FilePath(decomposed)]?.map(\.line.seq) == [3, 2])
     }
 
     private static func row(_ path: String) -> DiffRow {
-        Wire.decode(DiffRow.self, ["path": path, "kind": "added", "size_after": 1])
+        WorkspaceTestWire.decode(DiffRow.self, PresenterTestWire.diffRow(path: path, kind: .added, sizeAfter: 1))
     }
 
     /// A filter that hides every row does not make the lens say that there is nothing.
@@ -136,48 +167,193 @@ import Testing
     }
 
     /// Show in Diff of a file that is not in the diff shows no other in its place.
-    @Test func aFileThatIsNotInTheDiffSelectsNothing() {
-        let rows = [Self.row("/a"), Self.row("/b")]
-        let gap = DiffGapItem(id: "g", text: "1 line missing from the record", time: nil, line: nil)
-        func resolved(_ asked: String, shown: [DiffRow]? = nil, gaps: [DiffGapItem] = []) -> DiffPaneView.Selection? {
-            DiffPaneView.resolve(.path(FilePath(asked)), shown: shown ?? rows, all: rows, gaps: gaps)
+    @Test func aFileThatIsNotInTheDiffSelectsNothing() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        let alike = ["/caf\u{E9}", "/cafe\u{301}"]
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", lastCheckpoint: 2)]))
+        WorkspaceTestWire.stageLines([], computer: c, in: h.backend)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: WorkspaceTestWire.baseNs + 1, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: WorkspaceTestWire.baseNs + 2, parent: 1),
+        ], computer: c)
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: (["/a", "/b"] + alike).map { PresenterTestWire.diffRow(path: $0, kind: .added, sizeAfter: 1) }, gaps: []),
+            computer: c, from: 1, to: 2)
+        h.sync()
+
+        let shown = PresenterHostedWorkspace(.diff, h, c), lens = shown.view.diff
+        #expect(await shown.hosted.settle { lens.rows.count == 4 })
+        func selected(_ asked: RowID?, search: String = "") async -> RowID? {
+            shown.view.filter.text = search
+            lens.picked = asked
+            await shown.hosted.settle(for: 4)
+            #expect(shown.table.selection == lens.selected)
+            return lens.selected
         }
-        #expect(resolved("/new") == nil && resolved("/new", gaps: [gap]) == nil)
-        #expect(resolved("/b", gaps: [gap]) == .path(FilePath("/b")))
-        // One the filter hides is in the diff: the first row shown is selected, as before.
-        #expect(resolved("/b", shown: [rows[0]]) == .path(FilePath("/a")))
-        #expect(DiffPaneView.resolve(nil, shown: rows, all: rows, gaps: [gap]) == .gap("g"))
-        #expect(DiffPaneView.resolve(.gap("gone"), shown: rows, all: rows, gaps: []) == .path(FilePath("/a")))
-        let alike = [Self.row("/caf\u{E9}"), Self.row("/cafe\u{301}")]
-        #expect(DiffPaneView.resolve(.path(alike[1].file), shown: alike, all: alike, gaps: []) == .path(alike[1].file))
+        func file(_ path: String) -> RowID { RowID(FilePath(path)) }
+        #expect(await selected(nil) == file("/a"), "with none chosen the first row")
+        #expect(await selected(file("/new")) == nil)
+        #expect(await selected(file("/b")) == file("/b"))
+        // One the filter hides is in the diff: the first row shown is selected.
+        #expect(await selected(file("/b"), search: "a") == file("/a"))
+        for path in alike { #expect(await selected(file(path)) == file(path)) }
         #expect(DiffRowText.notListed(from: 3, to: 4) == "Not among the changes from #3 to #4.")
+        await shown.close()
+    }
+
+    /// Polish #5: Transitioning `pair` across `nil` (`(1,2) -> nil -> (2,3)`) must clear a stale `FilePath`
+    /// picked on `(1,2)` so it never survives onto `(2,3)`.
+    @Test func diffLensClearsStalePickAcrossNilPairTransition() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", lastCheckpoint: 3)]))
+        WorkspaceTestWire.stageLines([], computer: c, in: h.backend)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: WorkspaceTestWire.baseNs + 1, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: WorkspaceTestWire.baseNs + 2, parent: 1),
+            PresenterTestWire.checkpointRow(id: 3, createdAtNs: WorkspaceTestWire.baseNs + 3, parent: 2),
+        ], computer: c)
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [PresenterTestWire.diffRow(path: "/from-one-two", kind: .added, sizeAfter: 10)], gaps: []),
+            computer: c, from: 1, to: 2)
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [PresenterTestWire.diffRow(path: "/from-two-three", kind: .added, sizeAfter: 20)], gaps: []),
+            computer: c, from: 2, to: 3)
+        h.sync()
+
+        let shown = PresenterHostedWorkspace(.diff, h, c, scope: .receipt(ReceiptSpan(from: 1, to: 2)))
+        let lens = shown.view.diff
+        #expect(await shown.hosted.settle { lens.hasDiff && lens.pair == .init(from: 1, to: 2) })
+        lens.picked = RowID(FilePath("/from-one-two"))
+        await shown.hosted.settle(for: 4)
+        #expect(lens.picked == RowID(FilePath("/from-one-two")))
+
+        // Transition `(1,2) -> nil` by viewing checkpoint #1 (no parent checkpoint -> no diff pair).
+        h.window.openReceipt(computer: c, span: ReceiptSpan(endingAt: 1))
+        #expect(await shown.hosted.settle { lens.pair == nil })
+        #expect(lens.picked == nil, "leaving (1,2) through nil must clear picked")
+        #expect(!lens.hasDiff)
+
+        // Transition `nil -> (2,3)`: stale `/from-one-two` must NEVER survive onto `(2,3)`.
+        h.window.openReceipt(computer: c, span: ReceiptSpan(from: 2, to: 3))
+        #expect(await shown.hosted.settle { lens.hasDiff && lens.pair == .init(from: 2, to: 3) })
+        #expect(lens.picked == nil)
+        #expect(lens.notListed == nil)
+        #expect(lens.selected == RowID(FilePath("/from-two-three")))
+        await shown.close()
+    }
+
+    /// Polish #5: While a diff is still loading (`hasDiff == false`), `notListed` must stay `nil` and
+    /// `"Not among the changes from #from to #to."` must never flash in the inspector.
+    @Test func diffLensNeverFlashesNotListedWhileDiffIsLoading() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", lastCheckpoint: 2)]))
+        WorkspaceTestWire.stageLines([], computer: c, in: h.backend)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: WorkspaceTestWire.baseNs + 1, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: WorkspaceTestWire.baseNs + 2, parent: 1),
+        ], computer: c)
+        // Diff (1,2) is still loading: `isShown: true`, `value: nil`.
+        h.backend.stageDiff(nil, computer: c, from: 1, to: 2, isShown: true)
+        h.sync()
+
+        let shown = PresenterHostedWorkspace(.diff, h, c)
+        let lens = shown.view.diff
+        lens.picked = RowID(FilePath("/target.txt"))
+        await shown.hosted.settle { lens.pair == .init(from: 1, to: 2) }
+
+        #expect(!lens.hasDiff)
+        #expect(lens.notListed == nil, "notListed must be gated on hasDiff while loading")
+        let loadingBlocks = lens.inspect(RowID(FilePath("/target.txt")))
+        let loadingSaysNotListed = loadingBlocks.contains { block in
+            if case .fields(let fields) = block {
+                return fields.contains { $0.value == DiffRowText.notListed(from: 1, to: 2) }
+            }
+            return false
+        }
+        #expect(!loadingSaysNotListed, "Not-among-changes text must never flash while loading")
+
+        // Diff (1,2) arrives without `/target.txt` -> now `hasDiff == true` and `notListed` triggers cleanly.
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(rows: [PresenterTestWire.diffRow(path: "/other.txt", kind: .added, sizeAfter: 1)], gaps: []),
+            computer: c, from: 1, to: 2)
+        h.sync()
+        #expect(await shown.hosted.settle { lens.hasDiff })
+        #expect(lens.notListed == FilePath("/target.txt"))
+        #expect(lens.selected == nil)
+        #expect(lens.subject == RowID(FilePath("/target.txt")))
+        let loadedBlocks = lens.inspect(RowID(FilePath("/target.txt")))
+        let loadedSaysNotListed = loadedBlocks.contains { block in
+            if case .fields(let fields) = block {
+                return fields.contains { $0.value == DiffRowText.notListed(from: 1, to: 2) }
+            }
+            return false
+        }
+        #expect(loadedSaysNotListed)
+        await shown.close()
+    }
+
+    /// A gap of the diff stands over its files and is the row selected with none chosen, but never in the
+    /// place of a file asked for.
+    @Test func aGapIsSelectedOnlyWhenNothingElseWasAskedFor() async throws {
+        let h = try PresenterHarness()
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", lastCheckpoint: 2)]))
+        WorkspaceTestWire.stageLines([], computer: c, in: h.backend)
+        h.backend.stageCheckpoints([
+            PresenterTestWire.checkpointRow(id: 1, createdAtNs: WorkspaceTestWire.baseNs + 1, parent: nil),
+            PresenterTestWire.checkpointRow(id: 2, createdAtNs: WorkspaceTestWire.baseNs + 2, parent: 1),
+        ], computer: c)
+        h.backend.stageDiff(
+            PresenterTestWire.checkpointDiff(
+                rows: ["/a", "/b"].map { PresenterTestWire.diffRow(path: $0, kind: .added, sizeAfter: 1) },
+                gaps: [.object(["kind": .string("gap"), "text": .string(#"{"missing":4,"cause":"disk_tap_behind"}"#)])]),
+            computer: c, from: 1, to: 2)
+        h.sync()
+
+        let shown = PresenterHostedWorkspace(.diff, h, c), lens = shown.view.diff
+        #expect(await shown.hosted.settle { lens.rows.count == 3 })
+        #expect(shown.rows.map(\.kind) == [.gap, nil, nil])
+        #expect(lens.selected == lens.rows.id(at: 0))
+        lens.picked = RowID(FilePath("/new"))
+        await shown.hosted.settle(for: 4)
+        #expect(lens.selected == nil && shown.table.selection == nil)
+        lens.picked = RowID(FilePath("/b"))
+        await shown.hosted.settle(for: 4)
+        #expect(lens.selected == RowID(FilePath("/b")))
+        await shown.close()
     }
 
     // MARK: Lines on their way
 
-    /// Lines can come to the record between its read and the receipt's: the receipt then waits for
-    /// nothing, and the record held lacks them. It is read on after each answer of the receipt.
+    /// Opening a receipt syncs its scope into the presenter view so Zig reads both the receipt and its records.
     @Test func theRecordIsReadOnAfterTheReceiptIsWhole() async throws {
-        let h = Harness()
-        try await h.start()
-        let c = try await h.setUpComputer()
-        #expect(await h.store.loadRecords(computer: c))
-        let before = h.engine.locked { h.engine.readLog.count }
-        await WorkspaceScoping.readReceipt(.receipt(1), store: h.store, computer: c, span: ReceiptSpan(endingAt: 1))
-        let keys = h.engine.locked { h.engine.readLog.dropFirst(before).map(\.key) }
-        let receipt = try #require(keys.lastIndex { $0.hasPrefix("receipt") }), record = keys.lastIndex { $0.hasPrefix("record") }
-        #expect(record.map { $0 > receipt } == true, "\(keys)")
-        await h.stop()
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let c: UInt64 = 1
+        h.stageProjection(PresenterTestWire.projection(
+            computers: [PresenterTestWire.computerRow(id: c, name: "web", lastCheckpoint: 1)]))
+        #expect(h.window.openReceipt(computer: c, span: ReceiptSpan(endingAt: 1)))
+        try h.window.syncView(to: h.bridge)
+        let shown = try #require(h.backend.lastShownView)
+        #expect(shown["computer"]?.uint64Value == c)
+        #expect(shown["scope"]?["to"]?.uint64Value == 1)
     }
 
-    /// Trying again starts the reading that failed as it was started at first: one that then waits for
-    /// lines goes on until it is whole.
+    /// Trying again bumps `WindowState.triesAgain` so every reload key notices and re-reads.
     @Test func tryingAgainStartsTheReadingAgain() async throws {
-        let h = Harness()
-        let before = WorkspaceReload(id: 1, store: h.store)
-        #expect(WorkspaceReload(id: 1, store: h.store) == before)
-        h.store.tryAgain()
-        #expect(WorkspaceReload(id: 1, store: h.store) != before)
+        let h = try PresenterHarness()
+        defer { Task { await h.close() } }
+        let before = WorkspaceReload(id: 1, bridge: h.bridge, window: h.window)
+        #expect(WorkspaceReload(id: 1, bridge: h.bridge, window: h.window) == before)
+        h.window.tryAgain()
+        #expect(WorkspaceReload(id: 1, bridge: h.bridge, window: h.window) != before)
     }
 
     // MARK: Reads refused
@@ -198,10 +374,12 @@ import Testing
     /// What a diff is missing is the engine's to say: gaps no line of the record tells, and those whose
     /// lines the app does not hold.
     @Test func aGapTheEngineSaysOfADiffIsListed() {
-        func fact(_ text: String) -> ReceiptFact { Wire.decode(ReceiptFact.self, ["kind": "gap", "text": text]) }
-        let line = Wire.recordLine(
-            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "gap",
-            fields: ["count": ["id": 5], "first": 4, "missing": 2], outside: "recorder")
+        func fact(_ text: String) -> ReceiptFact {
+            WorkspaceTestWire.decode(ReceiptFact.self, .object(["kind": .string("gap"), "text": .string(text)]))
+        }
+        let line = WorkspaceTestWire.recordLine(
+            seq: 4, eventSeq: 4, computer: 1, timeNs: 4, kind: "gap",
+            fields: ["count": .object(["id": .int(5)]), "first": .int(4), "missing": .int(2)], outside: "recorder")
         let recorded = #"{"count":{"id":5},"first":4,"missing":2}"#, other = #"{"count":{"id":5},"first":9,"missing":1}"#
         let diff = CheckpointDiff(rows: [], gaps: [
             fact(#"{"missing":null,"cause":"not_yet_recorded"}"#), fact(#"{"missing":null,"cause":"source_died"}"#), fact(recorded), fact(other),
@@ -227,12 +405,14 @@ import Testing
     /// next checkpoint's span: the gap is listed where the engine says it, with that line's time.
     @Test func aGapOfFilesIsListedInTheDiffTheEngineSaysItOf() {
         func gap(_ seq: UInt64, count: Int, first: Int) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "gap",
-                fields: ["count": ["id": count], "first": first, "missing": 2], outside: "recorder")
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "gap",
+                fields: ["count": .object(["id": .int(Int64(count))]), "first": .int(Int64(first)), "missing": .int(2)], outside: "recorder")
         }
         func said(_ count: Int, _ first: Int) -> ReceiptFact {
-            Wire.decode(ReceiptFact.self, ["kind": "gap", "text": "{\"count\":{\"id\":\(count)},\"first\":\(first),\"missing\":2}"])
+            WorkspaceTestWire.decode(
+                ReceiptFact.self,
+                .object(["kind": .string("gap"), "text": .string("{\"count\":{\"id\":\(count)},\"first\":\(first),\"missing\":2}")]))
         }
         // Count 5 is the disk's, count 6 the network's. Lines 4 and 9 are the disk's; the span holds 7 to 9.
         let disk = [gap(4, count: 5, first: 1), gap(9, count: 5, first: 8)], network = gap(8, count: 6, first: 3)
@@ -258,18 +438,16 @@ import Testing
     /// Files lists the gaps that may hide a change of a file: those of the disk's source, and any whose
     /// source is not known. Lines the network's source lost hide none.
     @Test func filesListsOnlyTheGapsThatMayHideAFile() {
-        func opened(_ seq: UInt64, count: Int, _ source: [String: Any]) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "mark",
-                fields: ["mark": "count_open", "count": ["id": count, "source": source], "process": 1, "source_version": 2], outside: "recorder")
+        func gap(_ seq: UInt64, _ fields: [String: JSONValue]) -> RecordLine {
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "gap", fields: fields, outside: "recorder")
         }
-        func gap(_ seq: UInt64, _ fields: [String: Any]) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "gap", fields: fields, outside: "recorder")
+        func missing(_ count: Int) -> [String: JSONValue] {
+            ["count": .object(["id": .int(Int64(count))]), "first": .int(1), "missing": .int(3)]
         }
-        func missing(_ count: Int) -> [String: Any] { ["count": ["id": count], "first": 1, "missing": 3] }
-        let gaps = [gap(3, missing(5)), gap(4, missing(6)), gap(5, missing(9)), gap(6, ["missing": NSNull(), "cause": "recorder_stopped"])]
-        let log = RecordLog(lines: [opened(1, count: 5, ["outside": "disk_tap"]), opened(2, count: 6, ["outside": "boundary"])] + gaps)
+        let gaps = [gap(3, missing(5)), gap(4, missing(6)), gap(5, missing(9)), gap(6, ["missing": .null, "cause": .string("recorder_stopped")])]
+        // Count 6 is `boundary` (reported in `otherCounts`), count 5 is `disk_tap`, count 9 is unknown.
+        let since = PresenterSinceCheckpoint(checkpoint: 1, fileChanges: [], fileGaps: [], otherCounts: [6])
         func fact(_ text: String) -> PresentedFact { PresentedFact(kind: .gap, factKind: .gap, text: text) }
         let items = DiffGapItem.of(
             lines: gaps,
@@ -278,7 +456,7 @@ import Testing
                 fact(#"{"missing":null,"cause":"not_yet_recorded","source":{"outside":"boundary"}}"#),
                 fact(#"{"missing":null,"cause":"not_yet_recorded","source":{"outside":"disk_tap"}}"#), fact("cut to f"),
             ],
-            computer: 1, pin: nil, mayHideFiles: { fields, _ in log.mayHideFiles(fields) })
+            computer: 1, pin: nil, mayHideFiles: { fields, _ in since.mayHideFiles(fields) })
         #expect(items.compactMap(\.seq) == [6, 5, 3])
         #expect(items.filter { $0.line == nil }.map(\.id) == ["receipt:1", "receipt:3", "receipt:4"])
     }
@@ -287,9 +465,9 @@ import Testing
     /// only where the Record then shows it.
     @Test func aGapLeadsToItsLineOnlyWhereTheRecordShowsIt() {
         func line(_ seq: UInt64, _ computer: UInt64 = 1) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq), kind: "gap",
-                fields: ["count": ["id": 5], "first": 1, "missing": 2], outside: "recorder")
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: computer, timeNs: Int64(seq), kind: "gap",
+                fields: ["count": .object(["id": .int(5)]), "first": .int(1), "missing": .int(2)], outside: "recorder")
         }
         let shown = [line(7), line(3, 2)]
         func leads(_ to: RecordLine, live: Bool) -> Bool {
@@ -303,10 +481,12 @@ import Testing
     /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
     /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
     @Test func aGapOfAReceiptIsListedOnceAndNeverLost() {
-        func gap(_ seq: UInt64, _ kind: String = "gap", _ fields: [String: Any]? = nil) -> RecordLine {
-            Wire.recordLine(
-                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000,
-                kind: kind, fields: fields ?? ["count": ["id": 5], "first": Int(seq), "missing": 2], outside: "recorder")
+        func gap(_ seq: UInt64, _ kind: String = "gap", _ fields: [String: JSONValue]? = nil) -> RecordLine {
+            WorkspaceTestWire.recordLine(
+                seq: seq, eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind,
+                fields: fields ?? ["count": .object(["id": .int(5)]), "first": .uint(seq), "missing": .int(2)],
+                outside: "recorder")
         }
         /// The fact as the engine writes it: the line's own fields, as JSON.
         func fact(_ first: Int) -> PresentedFact {
@@ -320,20 +500,20 @@ import Testing
         #expect(listed([gap(15_000)], [fact(10)]) == [15_000, nil], "another gap, whose line is not held")
         #expect(listed([gap(20), gap(21), gap(22)], [fact(1), fact(2), fact(3)]).count == 6)
         #expect(listed([gap(4), gap(9)], [fact(1), fact(4)]) == [9, 4, nil])
-        let disk: [String: Any] = ["count": ["id": 6, "n": 40], "reason": "paused_by_fault", "block": 0]
+        let disk: [String: JSONValue] = ["count": .object(["id": .int(6), "n": .int(40)]), "reason": .string("paused_by_fault"), "block": .int(0)]
         #expect(listed([gap(4, "disk_gap", disk)], [fact("{\"count\":{\"id\":6,\"n\":40},\"reason\":\"paused_by_fault\",\"block\":0}")]) == [4])
         // What cannot be told apart is listed twice: a silence, which can come twice at one place, a
         // fact cut to fit, and one that names no count.
-        #expect(listed([gap(4, "silence", ["count": ["id": 5], "after": 3])], [fact("{\"count\":{\"id\":5},\"after\":3}")]) == [4, nil])
+        #expect(listed([gap(4, "silence", ["count": .object(["id": .int(5)]), "after": .int(3)])], [fact("{\"count\":{\"id\":5},\"after\":3}")]) == [4, nil])
         #expect(listed([gap(4)], [fact("{\"count\":{\"id\":5},\"first\":4,\"miss")]) == [4, nil])
-        #expect(listed([gap(4, "disk_gap", ["reason": "overflow"])], [fact("{\"reason\":\"overflow\"}")]) == [4, nil])
+        #expect(listed([gap(4, "disk_gap", ["reason": .string("overflow")])], [fact("{\"reason\":\"overflow\"}")]) == [4, nil])
         // One held line accounts for one gap, the last that matches: facts come oldest first.
         let twice = DiffGapItem.of(lines: [gap(4)], receiptGaps: [fact(4), fact(9), fact(4)], computer: 1, pin: nil)
         #expect(twice.map(\.id) == ["line:computer(1):4", "receipt:0", "receipt:1"])
         // A gap a program inside reports is not one Ravine found.
-        let said = Wire.recordLine(
-            seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: "report",
-            fields: ["missing": 3], outside: "agent")
+        let said = WorkspaceTestWire.recordLine(
+            seq: 5, eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: .report,
+            fields: ["missing": .int(3)], outside: "agent")
         #expect(DiffGapItem.of(lines: [said], receiptGaps: [], computer: 1, pin: nil).isEmpty)
         #expect(DiffGapItem.of(lines: [], receiptGaps: [fact("a")], computer: 1, pin: nil).map(\.text) == ["a"])
     }
@@ -341,9 +521,9 @@ import Testing
     /// Each computer numbers its counts from one, and a fact does not say whose it is: across a fork a
     /// line of the fork can have the very fields of a gap of the computer it was forked from.
     @Test func aGapOfTheComputerForkedFromIsNotTakenForTheForks() {
-        let line = Wire.recordLine(
-            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 2, timeNs: 3_000_000_000, kind: "gap",
-            fields: ["count": ["id": 3], "after": 0, "missing": NSNull(), "cause": "source_died"], outside: "recorder")
+        let line = WorkspaceTestWire.recordLine(
+            seq: 3, eventSeq: 3, computer: 2, timeNs: 3_000_000_000, kind: "gap",
+            fields: ["count": .object(["id": .int(3)]), "after": .int(0), "missing": .null, "cause": .string("source_died")], outside: "recorder")
         let fact = PresentedFact(
             kind: .gap, factKind: .gap, text: #"{"count":{"id":3},"after":0,"missing":null,"cause":"source_died"}"#)
         func count(_ facts: Int, acrossAFork: Bool, whole: Bool) -> Int {
@@ -361,8 +541,11 @@ import Testing
     /// checkpoint of another computer though every line is the fork's: each is of one record.
     @Test func onlyAPieceOfAnotherComputerCrossesAFork() {
         func window(_ computers: [UInt64]) -> WorkspaceWindow {
-            let segments = computers.enumerated().map { ReceiptCut.Segment(computer: $1, afterSeq: UInt64($0 * 10 + 1), throughSeq: UInt64($0 * 10 + 5)) }
-            return WorkspaceWindow.cut(ReceiptCut(segments: segments))!
+            let segments = computers.enumerated().map {
+                PresenterReceiptSegment(
+                    computer: $1, name: "c\($1)", after: UInt64($0 * 10 + 1), through: UInt64($0 * 10 + 5), isCut: false)
+            }
+            return WorkspaceWindow.cut(segments)!
         }
         func crosses(_ window: WorkspaceWindow, from: UInt64?, forkedAt: UInt64? = nil) -> Bool {
             DiffGapItem.crossesAFork(window: window, from: from, computer: 2, own: [4, 5, 6], forkedAt: forkedAt)
@@ -383,13 +566,5 @@ import Testing
     @Test func aFilesNameShowsWhatCannotBeSeen() {
         #expect(DiffRowText.path("a\u{202E}gpj.exe") == #"a\u{202e}gpj.exe"#)
         #expect(DiffRowText.path("/work/a b") == "/work/a b")
-    }
-}
-
-extension OpinionLog {
-    /// The opinions of `text`, the whole of their file.
-    init(of text: String) {
-        self.init()
-        append(OpinionPage(Data(text.utf8)).lines[...])
     }
 }
