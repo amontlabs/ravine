@@ -66,7 +66,9 @@ const modules = [_]Mod{
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tested = false, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "extensions", "panels" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" }, .tested = false, .step = "test-client", .about = "The client: sessions, reads and followers pinned to a history, on the engine's socket or through an ssh relay" },
-    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh" }, .tested = false, .step = "test-ravine-client", .about = "The C client wrapper's unit tests" },
+    // What the hosts of a window share beside the client: how they read, hold and draw a record, what they offer, and the checks they make.
+    .{ .name = "appcore", .root = "src/appcore/appcore.zig", .imports = &.{ "engine", "io", "ssh", "recipes", "receipts" }, .tested = false, .step = "test-appcore", .about = "What the hosts of a window share: how they read, hold and draw a record and cut its receipts, History, the recipes and the names they offer, and the checks they make before they send or open anything" },
+    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "appcore" }, .tested = false, .step = "test-ravine-client", .about = "The C client wrapper's unit tests" },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" }, .tested = false, .step = "test-main-engine", .about = "ravine-engine's command line and failure names" },
     // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh", "recipes", "extensions" }, .tested = false, .step = "test-command-unit", .about = "The ravine command's unit tests: parsing, formatting, manifest and help" },
@@ -115,8 +117,8 @@ const modules = [_]Mod{
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &(suite_imports ++ [_][]const u8{"storage"}), .tested = false },
     // Grouped fast test roots for `zig build test` (preserving every standalone `test-*` step above).
-    .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers" } },
-    .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes" } },
+    .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers", "ssh", "recipes", "receipts" } },
+    .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes", "appcore" } },
     .{ .name = "fast_unit_base_tests", .root = "src/fast_unit_base_test.zig", .imports = &.{}, .libc = false, .tiny = false, .test_safe = true },
     .{ .name = "fast_unit_records_tests", .root = "src/fast_unit_records_test.zig", .imports = &.{ "engine", "io", "decoders", "panels" }, .tiny = false, .test_safe = true },
     .{ .name = "fast_unit_adapters_tests", .root = "src/fast_unit_adapters_test.zig", .imports = &.{ "decoders", "extensions", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false },

@@ -256,6 +256,13 @@ test "the canonical form is fixed, and read back it is the same recipe" {
         \\
     , a);
 
+    // The line ends of another system change nothing.
+    const crlf = try std.mem.replaceOwned(u8, gpa, fixtures.full, "\n", "\r\n");
+    defer gpa.free(crlf);
+    const same = try canonical(crlf);
+    defer gpa.free(same);
+    try testing.expectEqualStrings(a, same);
+
     // Inline tables, `*` and reordered keys produce the exact same canonical text on round-trip.
     const fancy = sys_line ++
         "[packages]\n" ++

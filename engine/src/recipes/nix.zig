@@ -966,17 +966,45 @@ pub const Verified = struct {
     }
 };
 
+/// A string of a lock. `std.json` would read a `[]const u8` from a list of numbers too, and a number
+/// into an integer's type through `f128`'s helpers, which `libravine_client.a` has none of.
+const Text = struct {
+    bytes: []const u8,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Text {
+        return switch (try std.json.innerParse(std.json.Value, a, source, options)) {
+            .string => |bytes| .{ .bytes = bytes },
+            .null, .bool, .integer, .float, .number_string, .array, .object => error.UnexpectedToken,
+        };
+    }
+
+    fn dupeAll(a: std.mem.Allocator, texts: []const Text) error{OutOfMemory}![]const []const u8 {
+        const out = try a.alloc([]const u8, texts.len);
+        for (texts, out) |text, *dst| dst.* = try a.dupe(u8, text.bytes);
+        return out;
+    }
+};
+
+/// The number a `lock_version` is, if it is one.
+fn formOf(version: std.json.Value) ?i64 {
+    return switch (version) {
+        .integer => |form| form,
+        .null, .bool, .float, .number_string, .string, .array, .object => null,
+    };
+}
+
 /// Whether `lock_text` says that it is a lock of an earlier form than `lock_version`: whole, as far
 /// as it says, and not read here. Its recipe may be one this Ravine does not read either.
 pub fn olderForm(gpa: std.mem.Allocator, lock_text: []const u8) error{OutOfMemory}!bool {
-    const Form = struct { lock_version: u32 };
+    const Form = struct { lock_version: std.json.Value };
     const parsed = std.json.parseFromSlice(Form, gpa, lock_text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // It says no form: `verifyLock` says what is wrong with it.
         else => return false,
     };
     defer parsed.deinit();
-    return parsed.value.lock_version >= 1 and parsed.value.lock_version < lock_version;
+    const form = formOf(parsed.value.lock_version) orelse return false;
+    return form >= 1 and form < lock_version;
 }
 
 /// Holds `lock_text` to `recipe`: parses only the resolved facts, checks every form, pin,
@@ -987,39 +1015,39 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
     if (try olderForm(gpa, lock_text)) return error.Older;
 
     const CommitJson = struct {
-        id: []const u8,
-        branch: []const u8,
-        rev: []const u8,
-        nar_hash: []const u8,
+        id: Text,
+        branch: Text,
+        rev: Text,
+        nar_hash: Text,
     };
     const ArchJson = struct {
         prebuilt: ?bool = null,
-        downloads: ?[]const []const u8 = null,
-        url: ?[]const u8 = null,
-        sha256: ?[]const u8 = null,
-        hosts: ?[]const []const u8 = null,
+        downloads: ?[]const Text = null,
+        url: ?Text = null,
+        sha256: ?Text = null,
+        hosts: ?[]const Text = null,
     };
     const PkgJson = struct {
-        name: []const u8,
-        origin: []const u8,
-        repo: ?[]const u8 = null,
-        asks: []const u8,
-        version: []const u8,
-        nixpkgs: ?[]const u8 = null,
-        licence: ?[]const u8 = null,
-        unfree_names: ?[]const []const u8 = null,
-        bin: ?[]const u8 = null,
+        name: Text,
+        origin: Text,
+        repo: ?Text = null,
+        asks: Text,
+        version: Text,
+        nixpkgs: ?Text = null,
+        licence: ?Text = null,
+        unfree_names: ?[]const Text = null,
+        bin: ?Text = null,
         arm64: ?ArchJson = null,
         x86_64: ?ArchJson = null,
     };
     const LockJson = struct {
-        lock_version: u32,
-        system: []const u8,
-        nix_version: []const u8,
+        lock_version: std.json.Value,
+        system: Text,
+        nix_version: Text,
         nixpkgs: []const CommitJson,
         packages: []const PkgJson,
-        recipe_sha256: []const u8,
-        content_hash: []const u8,
+        recipe_sha256: Text,
+        content_hash: Text,
     };
 
     const parsed = std.json.parseFromSlice(LockJson, gpa, lock_text, .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
@@ -1028,9 +1056,9 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
     };
     defer parsed.deinit();
     const doc = parsed.value;
-    if (doc.lock_version != lock_version) return error.BadLock;
-    if (!std.mem.eql(u8, doc.system, recipe.system.name())) return error.LockMismatch;
-    if (!validNixVersion(doc.nix_version)) return error.BadLock;
+    if (formOf(doc.lock_version) != lock_version) return error.BadLock;
+    if (!std.mem.eql(u8, doc.system.bytes, recipe.system.name())) return error.LockMismatch;
+    if (!validNixVersion(doc.nix_version.bytes)) return error.BadLock;
     if (doc.nixpkgs.len == 0 or doc.nixpkgs.len > nixpkgs_max) return error.BadLock;
     if (doc.packages.len != recipe.packages().len) return error.LockMismatch;
 
@@ -1041,17 +1069,17 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
     const commits = try a.alloc(NixpkgsCommit, doc.nixpkgs.len);
     for (doc.nixpkgs, commits, 0..) |cj, *dst, idx| {
         const want_id = [1]u8{NixpkgsCommit.idByte(idx)};
-        if (!std.mem.eql(u8, cj.id, &want_id)) return error.BadLock;
-        if (!std.mem.eql(u8, cj.branch, nixpkgs_branch)) return error.BadLock;
-        dst.* = NixpkgsCommit.init(cj.rev, cj.nar_hash) orelse return error.BadLock;
+        if (!std.mem.eql(u8, cj.id.bytes, &want_id)) return error.BadLock;
+        if (!std.mem.eql(u8, cj.branch.bytes, nixpkgs_branch)) return error.BadLock;
+        dst.* = NixpkgsCommit.init(cj.rev.bytes, cj.nar_hash.bytes) orelse return error.BadLock;
     }
 
     const pkgs = try a.alloc(ResolvedPackage, doc.packages.len);
     for (recipe.packages(), doc.packages, pkgs) |*rp, pj, *dst| {
-        if (!std.mem.eql(u8, pj.name, rp.name)) return error.LockMismatch;
-        if (!std.mem.eql(u8, pj.asks, rp.asks)) return error.LockMismatch;
-        dst.name = try a.dupe(u8, pj.name);
-        dst.version = try a.dupe(u8, pj.version);
+        if (!std.mem.eql(u8, pj.name.bytes, rp.name)) return error.LockMismatch;
+        if (!std.mem.eql(u8, pj.asks.bytes, rp.asks)) return error.LockMismatch;
+        dst.name = try a.dupe(u8, pj.name.bytes);
+        dst.version = try a.dupe(u8, pj.version.bytes);
         dst.asked = .{
             .exact = rp.asks.len != 0 and !rp.isLatest(),
             .rev = switch (rp.origin) {
@@ -1066,20 +1094,20 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
 
         switch (rp.origin) {
             .nixpkgs => {
-                if (!std.mem.eql(u8, pj.origin, "nixpkgs")) return error.LockMismatch;
+                if (!std.mem.eql(u8, pj.origin.bytes, "nixpkgs")) return error.LockMismatch;
                 if (pj.repo != null or pj.bin != null) return error.BadLock;
-                const id_text = pj.nixpkgs orelse return error.BadLock;
+                const id_text = (pj.nixpkgs orelse return error.BadLock).bytes;
                 if (id_text.len != 1 or id_text[0] < 'a') return error.BadLock;
                 const idx = id_text[0] - 'a';
                 if (idx >= commits.len) return error.BadLock;
-                const lic = pj.licence orelse return error.BadLock;
+                const lic = (pj.licence orelse return error.BadLock).bytes;
                 const unfree = if (std.mem.eql(u8, lic, "unfree")) true else if (std.mem.eql(u8, lic, "free")) false else return error.BadLock;
-                const raw_un = pj.unfree_names orelse &[_][]const u8{};
+                const raw_un = pj.unfree_names orelse &.{};
                 if (raw_un.len > pkg_unfree_names_max) return error.BadLock;
                 dst.kind = .{ .nixpkgs = .{
                     .nixpkgs_index = idx,
                     .unfree = unfree,
-                    .unfree_names = try OwnedResolved.cloneStringSlice(a, raw_un),
+                    .unfree_names = try Text.dupeAll(a, raw_un),
                     .arm64 = if (pj.arm64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
                     .x86_64 = if (pj.x86_64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
                 } };
@@ -1089,13 +1117,13 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
                     .github => |g| g.repo,
                     .nixpkgs, .url => null,
                 };
-                if (!std.mem.eql(u8, pj.origin, if (repo == null) "url" else "github")) return error.LockMismatch;
+                if (!std.mem.eql(u8, pj.origin.bytes, if (repo == null) "url" else "github")) return error.LockMismatch;
                 if (pj.nixpkgs != null or pj.licence != null or pj.unfree_names != null) return error.BadLock;
                 if (repo) |want| {
-                    const got = pj.repo orelse return error.BadLock;
+                    const got = (pj.repo orelse return error.BadLock).bytes;
                     if (!std.mem.eql(u8, got, want)) return error.LockMismatch;
                 } else if (pj.repo != null) return error.BadLock;
-                const bin = pj.bin orelse return error.BadLock;
+                const bin = (pj.bin orelse return error.BadLock).bytes;
                 if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
                 dst.kind = .{ .direct = .{
                     .arm64 = if (pj.arm64) |aj| (try parseDirectArchJson(a, aj)) else null,
@@ -1105,7 +1133,7 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
         }
     }
 
-    const nix_ver = try a.dupe(u8, doc.nix_version);
+    const nix_ver = try a.dupe(u8, doc.nix_version.bytes);
     const resolved: Resolved = .{ .nix_version = nix_ver, .nixpkgs = commits, .packages = pkgs };
     if (!validateResolved(recipe, &resolved)) return error.LockMismatch;
 
@@ -1124,19 +1152,19 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
 fn parseNixpkgsArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!NixpkgsArch {
     if (aj.url != null or aj.sha256 != null or aj.hosts != null) return error.BadLock;
     const prebuilt = aj.prebuilt orelse return error.BadLock;
-    const raw_dls = aj.downloads orelse &[_][]const u8{};
+    const raw_dls = aj.downloads orelse &.{};
     if (raw_dls.len > pkg_downloads_max) return error.BadLock;
-    return .{ .prebuilt = prebuilt, .downloads = try OwnedResolved.cloneStringSlice(a, raw_dls) };
+    return .{ .prebuilt = prebuilt, .downloads = try Text.dupeAll(a, raw_dls) };
 }
 
 fn parseDirectArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!DirectArch {
     if (aj.prebuilt != null or aj.downloads != null) return error.BadLock;
-    const url = aj.url orelse return error.BadLock;
-    const sha = aj.sha256 orelse return error.BadLock;
+    const url = (aj.url orelse return error.BadLock).bytes;
+    const sha = (aj.sha256 orelse return error.BadLock).bytes;
     if (!catalog.validSha256(sha)) return error.BadLock;
     const raw_hosts = aj.hosts orelse return error.BadLock;
     if (raw_hosts.len == 0 or raw_hosts.len > pkg_hosts_max) return error.BadLock;
-    return .{ .url = try a.dupe(u8, url), .sha256 = sha[0..hash_hex_len].*, .hosts = try OwnedResolved.cloneStringSlice(a, raw_hosts) };
+    return .{ .url = try a.dupe(u8, url), .sha256 = sha[0..hash_hex_len].*, .hosts = try Text.dupeAll(a, raw_hosts) };
 }
 
 // ---------------------------------------------------------------------------------------------

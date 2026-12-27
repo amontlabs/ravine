@@ -142,7 +142,9 @@ typedef enum RavineErrorCode {
     RAVINE_SOCKET_PATH_TOO_LONG = 1010,
     /* The engine was rebuilt with another history than the one the handle opened on: the
        caller closes the handle and opens a new one. */
-    RAVINE_HISTORY_CHANGED = 1011
+    RAVINE_HISTORY_CHANGED = 1011,
+    /* The answer is longer than the buffer it was to be written in. */
+    RAVINE_BUFFER_TOO_SMALL = 1012
 } RavineErrorCode;
 
 /* Borrowed text: read during the call only. */
@@ -219,6 +221,27 @@ typedef enum RavinePanelWhere {
     RAVINE_PANEL_COMPUTER = 2,
     RAVINE_PANEL_OVERVIEW = 3
 } RavinePanelWhere;
+
+/* What ravine_text_check checks a text as. */
+typedef enum RavineTextKind {
+    RAVINE_TEXT_ENV_VAR = 1,
+    /* The port of your Mac a service is granted on, and a service's name. */
+    RAVINE_TEXT_SERVICE_PORT = 2,
+    RAVINE_TEXT_SERVICE_NAME = 3,
+    /* The method, the path (empty for none) and a field's key or value of a rule. */
+    RAVINE_TEXT_RULE_METHOD = 4,
+    RAVINE_TEXT_RULE_PATH = 5,
+    RAVINE_TEXT_RULE_FIELD = 6,
+    /* The tool of a held line, when RAVINE_ASK_ALWAYS_DENY denies that tool alone: refused, it denies
+     * every tool of the host. */
+    RAVINE_TEXT_NAMED_TOOL = 7,
+    /* RavineImportSpec's dest. */
+    RAVINE_TEXT_GUEST_PATH = 8,
+    /* The ports of a pre-grant: "3000", or "5170-5180", or with an en dash. */
+    RAVINE_TEXT_PORT_RANGE = 9,
+    /* A link whose host, as it reads, is the one a browser opens. Of any other, show only the link. */
+    RAVINE_TEXT_LINK = 10
+} RavineTextKind;
 
 /* What to copy from your Mac into a computer, once: source is an absolute path on your Mac, dest
  * a path relative to the computer user's home (names separated by '/', none empty, "." or "..",
@@ -514,6 +537,59 @@ RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBu
  * kernel found at its start and wrote in place, and true for a reason this build does not know. It
  * asks no engine. */
 RavineStatus ravine_record_disk_gap_is_loss(RavineStr reason, bool *out_loss);
+/* What the stored lines of a record are, and which of those a host holds a receipt has, by the rules the
+ * engine makes its receipts with. They ask no engine, and need no handle and no ravine_client_init.
+ *
+ * ravine_record_read: lines is stored lines, one per line, as ravine_record_query gives them; after_seq the
+ * number the read of them went on after. On RAVINE_OK, out_jsonl holds one JSON object per line that is not
+ * empty, in order. Of a line read: {"seq":N,"time_ns":N,"shown":"fact"|"report"|"gap","query":"<kind>"},
+ * what it is shown as and the kind a query asks for it by, and, each only when it holds:
+ *   "written_back":true  a disk_gap line that says nothing is missing;
+ *   "outcome":"refused"|"failed"  of host_reached: Ravine kept the computer from the host, or the host was
+ *     not reached and nobody refused it;
+ *   "moment":true  the mark of a checkpoint's moment, a word of Ravine's to itself, never shown;
+ *   "tells":true  the line says where others belong: a host keeps it, as long as it holds any line of the
+ *     record, to give it to the two calls below;
+ *   "place":{"source":"boundary"|"disk_tap"|"kernel_ring"|"program_account","count":N,"since":N}  the
+ *     checkpoint a line of a helper's source came after, and its count, left out when it names none;
+ *   "origin":{"set_up":{}}|{"fork":{"computer":N,"checkpoint":N}}  of computer_added: where the computer
+ *     came from.
+ * Of one that is no line of a version this library reads: {"unreadable":"<why>","v":N,"seq":N,"after":N,
+ * "ordinal":N,"text":"...","text_more":N,"spoken":"...","spoken_more":N}. "v" is there when it is of another
+ * version, "seq" when it still names its number, "after" when a line came before it; "ordinal" counts
+ * those with no number after that line. "text" and "spoken" are its start, long and short, with nothing in
+ * it that a screen obeys or does not show, and the bytes left out of each.
+ *
+ * Both calls below read what a host holds of a computer's record: "lines", every line read that "tells", as
+ * stored and oldest first, those let go of since among them, and "places", each "place" its lines name, once.
+ * They answer which lines are of a stretch with <kept>, null when each line is where it stands, or
+ * {"places":[[I,S],...],"with":[N,...],"without":[N,...]}: a line that names a place is of the stretch only
+ * when that place, the I-th given, is listed, and from line S on; a "moment" never is; and any other is
+ * when it stands in the stretch, but for "with", which stand elsewhere, and "without", which are of others.
+ *
+ * ravine_line_places: what the lines held say of the computer's files. req_json is {"lines":[...],
+ * "places":[...]}. On RAVINE_OK, out_json holds {"v":10,"at":null|{"checkpoint":N,"seq":N},"since":<kept>,
+ * "gaps":[N,...],"other_counts":[N,...]}: the checkpoint the disk was last at, taken or gone back to, and
+ * the line that says so; the lines since the last one taken, among those after that line; the lines that
+ * say changes of files are missing; and the counts whose lines, when missing, hide no file.
+ *
+ * ravine_receipt_cut: where the lines of a receipt lie. req_json is {"computer":N,"from":null|N,"to":N,
+ * "records":[<record>,...]}: the receipt of the computer up to its checkpoint "to", from the checkpoint
+ * "from", or from the one before when it is null. A <record> is {"computer":N,"origin":null|<origin>,
+ * "lines":[...],"places":[...],"held_from":N,"first":null|N,"let_go":null|N,"unreadable":[{"seq":null|N,
+ * "after":null|N},...]}: where the computer came from, null when nothing says; the line from which every
+ * line that "tells" is held; the first line held; the first let go to make room; and the lines held that
+ * ravine_record_read could not read. On RAVINE_OK, out_json holds {"v":10,"outcome":"cut"|"needs_record"|
+ * "unknown"|"not_on_the_way","computer":null|N,"segments":[{"computer":N,"after":N,"through":N,
+ * "kept":<kept>},...]}. "segments" are the stretches, oldest first: the lines of a computer after "after",
+ * up to "through". One whose lines were all let go says that lines are missing there. "needs_record" asks
+ * for the record of "computer", to be given with the others; "unknown" is that those given do not say; and
+ * "not_on_the_way" that the engine makes no such receipt.
+ *
+ * A req_json that is none is RAVINE_INVALID_ARGUMENT. */
+RavineStatus ravine_record_read(RavineStr lines, RavineOptU64 after_seq, RavineBuf *out_jsonl);
+RavineStatus ravine_line_places(RavineStr req_json, RavineBuf *out_json);
+RavineStatus ravine_receipt_cut(RavineStr req_json, RavineBuf *out_json);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
  * object per line. An opinion is never a fact. after_line is 1-based. The end of the file can be taken
@@ -651,6 +727,102 @@ RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, Ravin
  * to the end. On RAVINE_OK, out_json holds {"v":10,"ok":bool,"entries":N,"error":null|"<tag>",
  * "message":null|"..."}; "error" is "write_failed" also when that lock could not be taken. */
 RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
+/* the list of servers, {data_dir}/hosts.json, which `ravine` keeps too. Needs no engine, no handle and
+ * no ravine_client_init. An entry is {"name":"...","ssh_target":"...","remote_data_dir":null|"...",
+ * "remote_ravine_path":null|"...","added_at_ns":N,"last_seen_ns":null|N,"arch":null|"...","os":null|"..."}.
+ *
+ * ravine_hosts_read: on RAVINE_OK, out_json holds {"v":10,"whole":bool,"hosts":[<entry>,...],
+ * "error":null|"damaged"|"read_failed"}. No file is no host. "whole" is false when the file also names
+ * hosts that no list takes, which "hosts" leaves out.
+ *
+ * ravine_hosts_change: change_json is {"change":"<what>","host":<entry>}, where an entry may leave out
+ * all but "name" and "ssh_target", and an "arch" or "os" that is no plain word is not kept. "add"
+ * registers the entry; "check" answers what "add" would, and writes nothing; "remove" reads the name
+ * alone; "seen" keeps "last_seen_ns", which it needs, and the "os" and "arch" given; "update_path" keeps
+ * the "remote_ravine_path" and "remote_data_dir" given, "" being the default data directory. The last two
+ * change only a host of that name and that ssh_target. Every one but "check" waits for the lock of
+ * hosts.json. On RAVINE_OK, out_json holds {"v":10,"error":null|"<tag>"}, and the file is as it was unless
+ * "error" is null. The tag is "reserved_name", "invalid_name", "invalid_ssh_target",
+ * "invalid_remote_data_dir", "invalid_remote_ravine_path", "duplicate", "full", "domain_ending" (domains
+ * end in that name, and its computers would hide them from ssh), "computer_here" (the address is the name
+ * of a computer of this machine, which ssh would reach instead), "computer_remote" (the address is the name
+ * of a computer of a registered server, which ssh would reach instead), "unknown", "damaged", "read_failed",
+ * "not_whole" (the file is written only when all it names is read) or "write_failed". A change_json that
+ * is no change is RAVINE_INVALID_ARGUMENT, and nothing is touched.
+ *
+ * ravine_hosts_infer_name: puts in out_name the name to offer for the server at ssh_target, one that "add"
+ * takes: the first label of its address, with -box after one that names this machine or that domains end
+ * in. Empty when nothing in the address makes a name. */
+RavineStatus ravine_hosts_read(RavineStr data_dir, RavineBuf *out_json);
+RavineStatus ravine_hosts_change(RavineStr data_dir, RavineStr change_json, RavineBuf *out_json);
+RavineStatus ravine_hosts_infer_name(RavineStr ssh_target, RavineBuf *out_name);
+/* the recipes registered in data_dir, as `ravine recipe list` reads them. Needs no engine, no handle and
+ * no ravine_client_init. On RAVINE_OK, out_json holds {"v":10,"recipes":[{"name":"...","system":"...",
+ * "packages":[{"name":"...","version":"..."},...],"allowed_hosts":["...",...],"required_secrets":["...",
+ * ...]},...],"earlier_ravine":["<name>",...],"error":null|"read_failed"}, both lists by name.
+ * "earlier_ravine" names those registered by a Ravine whose lock this one does not read: no computer is
+ * made from one until it is registered again. One that does not read is in neither: `ravine recipe list`
+ * says what is wrong with it. */
+RavineStatus ravine_recipes_list(RavineStr data_dir, RavineBuf *out_json);
+/* The checks a window makes before it sends or opens anything. They need no engine, no handle and no
+ * ravine_client_init. What is refused is RAVINE_INVALID_INPUT, with why as its message, one word.
+ *
+ * ravine_text_check: whether text is a RavineTextKind, as the engine takes it. A guest path is refused as
+ * "empty", "too_long", "absolute", "reserved" (in .ravine) or "bad_name"; a rule's path as "too_long",
+ * "not_absolute", "unseen" (a space, or a character that is not visible ASCII) or "ambiguous" (a host may
+ * read it as another path, or no request holds it); every other text as "invalid".
+ *
+ * ravine_attach_check: whether there is room to attach one more secret to a computer that holds held, when
+ * the engine holds attachments in all, attaches under way counted, and has operations under way. Refused
+ * as "computer_full", "attachments_full" or "operations_full".
+ *
+ * ravine_export_path: puts in out_path the path to give ravine_receipts_export for a file at path: its
+ * folder with every link resolved, and its name as given. Reads the disk. Refused as "not_absolute" (or it
+ * holds a 0 byte), "goes_up" (it has a . or a ..), "no_folder" or "is_link" (the file is one).
+ *
+ * ravine_preview_check: what the web preview of a computer's ports is held to. req_json is
+ * {"history":"...","computer":N,"url":"...","addresses":[{"guest_port":N,"host_port":N},...]}: the computer
+ * in its history, an address to load, and the computer's open forwards. On RAVINE_OK, out_json holds
+ * {"v":10,"data_store_id":"<UUID>","main_frame":bool,"subframe":bool}: the identifier of the computer's own
+ * web data; whether the address loads in the main frame, as an open forward of the computer alone does, at
+ * its own port and with no user name or password; and whether it loads in a frame inside the page, as
+ * http, https, about, data and blob do. A req_json that is none is RAVINE_INVALID_ARGUMENT. */
+RavineStatus ravine_text_check(int32_t kind, RavineStr text);
+RavineStatus ravine_attach_check(uint32_t held, uint32_t attachments, uint32_t operations);
+RavineStatus ravine_export_path(RavineStr path, RavineBuf *out_path);
+RavineStatus ravine_preview_check(RavineStr req_json, RavineBuf *out_json);
+/* How a window finds the engine it starts beside itself, and starts it. They need no handle and no
+ * ravine_client_init.
+ *
+ * ravine_launcher_resolve: config_json is {"data_dir":"...","executable_dir":null|"...","environment":
+ * {"<name>":"<value>",...},"keychain_in_memory":bool,"log_path":null|"..."}: the engine's data directory,
+ * the folder of the window's own program, its environment, true only in a test, and where the engine's
+ * errors are wanted. On RAVINE_OK, out_plan_json holds {"v":10,"plan":null|{"executable":"...",
+ * "arguments":["...",...],"uses_helper":bool,"log_path":null|"..."}}. The engine is looked for at
+ * RAVINE_ENGINE_BIN, then in the app's bundle; its helper and what a computer boots from at
+ * RAVINE_HELPER_BIN, RAVINE_KERNEL, RAVINE_LIBKRUN, RAVINE_GVPROXY and RAVINE_BASE_DISK, then in the
+ * bundle, then in the data directory. "uses_helper" is false for an engine that can run no computer.
+ * "log_path" is null for one in the data directory. No "plan" is that none is there, or that
+ * RAVINE_NO_AUTOSTART_ENGINE is 1, true, yes or on.
+ *
+ * ravine_launcher_spawn: starts "executable" with "arguments", of a plan, in a session of its own, with no
+ * descriptor but its three: it goes on after the caller, which is its parent and is to wait for its end.
+ * Of env_json, the window's environment, it is given what is the person's own and what names its files.
+ * Its errors are added to log_path, a file private to the person, made with its folder and never reached
+ * through a link; they go nowhere when it is empty or cannot be had. A program that does not start is
+ * RAVINE_ENGINE_UNREACHABLE.
+ *
+ * ravine_launcher_lock_free: whether no engine runs on data_dir: none holds its lock, or it is not there.
+ *
+ * ravine_base_image_status: what the engine says in data_dir of the Linux image it gets ready for the first
+ * computer. On RAVINE_OK, out_json holds {"v":10,"status":null|{"state":"downloading"|"converting"|
+ * "preparing"|"ready"|"offline"|"failed","downloaded_bytes":N,"total_bytes":N,"image":"...",
+ * "message":"..."}}; of "preparing" the two numbers are steps. No "status" is that nothing is said, or not
+ * since since_ns, in nanoseconds since 1970: what an earlier setup said stays. */
+RavineStatus ravine_launcher_resolve(RavineStr config_json, RavineBuf *out_plan_json);
+RavineStatus ravine_launcher_spawn(RavineStr plan_json, RavineStr log_path, RavineStr env_json, int32_t *out_pid);
+RavineStatus ravine_launcher_lock_free(RavineStr data_dir, bool *out_free);
+RavineStatus ravine_base_image_status(RavineStr data_dir, RavineOptI64 since_ns, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);
@@ -701,6 +873,248 @@ RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir
 RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr version, RavineStr bundle_dir,
                                    RavineStr ssh_path, RavineProgressCb progress_cb, void *progress_ctx, RavineBuf *out_json);
 RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr ssh_path, RavineBuf *out_json);
+
+/* What a window shows of the engines it follows, and all it asks of them. It needs no ravine_client_init. A
+ * RavinePresenter is a handle, never issued twice, and may be used from any thread; each function returns 0
+ * or a RavineErrorCode, and none waits but a close. Workers of the presenter's own wait on the engines, and
+ * the window on one descriptor:
+ *
+ * ravine_presenter_wake_fd: readable once what may be shown is another, until ravine_presenter_poll_versions
+ * is called; -1 for no presenter. A window waits on it in its own loop, never reads it nor closes it, and
+ * waits on it no more before it closes the presenter. ravine_presenter_poll_versions says how many times each
+ * thing moved on, and in dirty_mask which did since it was last asked, a RavineTopic each.
+ *
+ * ravine_presenter_open: cfg is {"hosts":[HOST,...]}, numbered from 0. HOST is {"data_dir":"..."}, the engine
+ * of this Mac, or {"name":"...","ssh":{"target":"...","remote_data":null|"...","remote_ravine":null|"..."}}.
+ *
+ * ravine_presenter_close frees all it holds once every call asked for was answered, or timeout_ms passed, and
+ * with RAVINE_QUIT_STOP_IDLE and RAVINE_QUIT_STOP_ALL stops the engine of this Mac first, as
+ * ravine_engine_stop does: when no computer runs, or once it stopped them all. It returns why one did not
+ * stop, and the presenter is closed all the same. An engine that is not there needs no stopping for
+ * RAVINE_QUIT_STOP_IDLE. RAVINE_QUIT_STOP_ALL reaches for it at once, and waits no longer once it cannot end:
+ * RAVINE_OPERATION_UNDER_WAY with a computer that is being set up, RAVINE_HISTORY_CHANGED with an engine that
+ * was rebuilt, whose computers are left alone, RAVINE_OUTCOME_UNKNOWN with a stop nobody knows the end of, or
+ * why a stop failed. It waits for an operation of a server under way, and begins no other "local" job.
+ *
+ * ravine_presenter_show: view is what the window shows, all of it optional: {"host":N,"computer":ID,
+ * "lens":"record"|"diff"|"network"|"traffic","scope":{"from":CP,"to":CP},"record":FILTER,"selected":SEQ,
+ * "docks":[ASK,...],"visible_panels":[{"extension":"...","panel":"..."},...],"poll_fleet":bool}. All it takes
+ * is read, and kept up to date while it is shown. Computer 0 is the engine's own record. A scope "from" 0 is
+ * from the checkpoint before, and names no diff to read; its receipt is the ASK "receipt" with no "from". The
+ * records of computers that are gone are read too when the scope crosses them. "poll_fleet" has the records of
+ * the computers that run read on, and the ASK "checkpoints" of every computer kept, on every host. FILTER is
+ * {"kinds":BITS,"is":"all"|"fact"|"report","search":"...","since_ns":N,"until_ns":N}. ASK is {"kind":K} for K "secrets", "extensions" or "panels", and
+ * {"kind":K,"data":{"computer":ID}} for "checkpoints", "hosts", "ssh_info" and "record_head", with "from" and
+ * "to" for "diff" and "receipt", which has no "from", or null, for the checkpoint before, "since_ns" and
+ * "until_ns" for "receipts", "id" for "extension", and "extension" and "panel" for "panel".
+ *
+ * ravine_presenter_act: action is {"host":N,"history":"...","do":{"kind":K,"data":D}}, where "history" is that
+ * of the state the person saw, 32 lowercase hex digits as they are read: in another, a job, an attach and a
+ * preview are refused, and so is a call, or a step of a sequence, that names a thing by its number. Like all
+ * a presenter is given, it nests 64 deep at most. The secret_len bytes at secret, the value of a secret the action adds and
+ * nothing else, are wiped before it returns, whatever it returns. It returns 0 once the action is queued,
+ * with its number in out_id, or why nothing of it was sent: RAVINE_ENGINE_UNREACHABLE,
+ * RAVINE_HISTORY_CHANGED, or RAVINE_OPERATION_UNDER_WAY, with the number of the one under way on the same
+ * thing. K and D are
+ *   "call" and CALL: a call of the engine, written {"kind":"computers"|...,"data":{"kind":"start"|...,
+ *     "data":{...}}} with the names of the functions above, and shown so in what is read of it;
+ *   "sequence" and [CALL,...], 32 at most: each once the one before it ended done;
+ *   "attach" and {"secret":ID,"computer":ID,"env_var":"...","allows_hosts":bool,"reads_hosts":bool}, and
+ *   "preview" and {"computer":ID,"guest_port":N}: the calls that takes, as a sequence;
+ *   "preview_key", {"port":ID}; "export_receipt", {"target":{"kind":"by_id"|"between","data":...},"format":
+ *     "markdown"|"jsonl"|"bundle","include_record":bool,"include_diffs":bool,"dest_path":null|"..."};
+ *     "import_extension", {"manifest":"..."}; "stop_engine", {"force":bool,"app_managed_only":bool}; and
+ *     "local", {"op":"...","args":{...}}: jobs, whose result is read once. One not begun when the connection
+ *     to its engine goes ends RAVINE_HANDLE_CLOSED, and of those that ended the last 64 are kept unread. An op
+ *     is the name of a function above without its prefix, and its arguments have their names there, with no
+ *     other beside them: hosts_read, hosts_change (whose "change" is the object), host_platform,
+ *     host_sync_ssh, host_drop_ssh, ssh_include_state, _install and _uninstall, cli_link_state, _install and
+ *     _remove, server_check, _install, _update and _uninstall, recipes_list and base_image_status;
+ *   "follow_host" and HOST, whose number is in out_id; "unfollow_host", which lets go of all that was read of
+ *     it; "read_older" and {"lines":N}, so many more of the record shown; "read_again"; "reconnect";
+ *     "dismiss_import" and {"computer":ID};
+ *   "verify_record" and {"computer":ID}, 0 for the engine's own: has the whole record of a computer followed
+ *     checked on the engine's disk, one gone too. It has no number: out_id is 0. Asked twice before it began, it
+ *     is made once, and one that the connection cut is made on the next. The "check" of the computer in "fleet",
+ *     and ravine_presenter_feed_meta, say what it found wrong or that it could not run, and lose what they said
+ *     once a check finds the record whole. A "history" that is no more is RAVINE_HISTORY_CHANGED, and a computer
+ *     that is none of this engine's RAVINE_UNKNOWN_COMPUTER.
+ *
+ * ravine_presenter_read: writes the answer to query, JSON, into the out_cap bytes at out, and its length in
+ * out_len. RAVINE_BUFFER_TOO_SMALL says that it is longer, and out_len how long: nothing is taken of a job.
+ * query is {"kind":K,"data":{"host":N,...}}, where K is
+ *   "fleet": each host, its connection, its computers and what is wrong with their records. A computer has
+ *     "waiting_asks":N, its requests that wait for an answer, and "ask_revision":N, its current ask revision
+ *     for answering one; a host whose state was read has "held_asks", those of all its computers, as
+ *     "ask_lines" of the state writes each;
+ *   "projection": the state, as ravine_engine_snapshot gives it;
+ *   "actions": what is under way and how the last ones ended, with sequences, imports and jobs;
+ *   "record_rows", {"computer":ID,"from":CP,"to":CP,"first":N,"count":N,"filter":FILTER}: lines, newest first.
+ *     Each has "seq", "sub" and "raw", with "row", or, when it cannot be read, "unreadable", why, "v" when it is
+ *     of a version not read, "text" and "text_more", its start as it can be shown and the bytes after it, and
+ *     "spoken" and "spoken_more", the same read aloud. One with no number has the "seq" of the line before it
+ *     and "sub" from 1. The lines and what "disk" says are of the disk only where the window shows this record
+ *     or receipt with this FILTER; for another, "disk" says that nothing was read.
+ *     With a "to", it is the receipt to that checkpoint, and has "receipt_status": "cut"; "needs_record", when
+ *     the record of "needs_computer" is to be read first, as it is once the window shows the receipt; "unknown",
+ *     when the lines held do not say where to cut; or "not_on_the_way", when the computer never was at "from" on
+ *     its way to "to". Only one that is "cut" has lines and "segments", oldest first: {"computer":ID,"name":"...",
+ *     "after":SEQ,"through":SEQ,"is_cut":bool,"forked_at":CP|null}, the lines of a computer's record after one
+ *     and up to another, whether lines let go of may be among them, and the checkpoint it was forked at. A
+ *     "from" with no "to" is RAVINE_UNKNOWN_RECEIPT;
+ *   "since_checkpoint", {"computer":ID}: what the lines held say of the computer's files since the checkpoint its
+ *     disk was last at, taken or gone back to, or the one it was forked at: {"v":10,"checkpoint":CP|null,
+ *     "file_changes":[ROW,...],"file_gaps":[ROW,...],"file_gap_count":N,"unreadable_count":N,"is_cut":bool,
+ *     "other_counts":[ID,...]}. ROW is as "record_rows" writes a line, and both lists are oldest first.
+ *     "file_gaps" are all the lines that say changes of files are missing, whenever, and "other_counts" are the
+ *     counts whose lines, when missing, hide no file (those of lines let go of among them); the rest is since
+ *     the checkpoint: the gaps that may hide a change, the lines that cannot be read, and whether lines let go
+ *     of may be of it. With no "checkpoint", nothing is said but "file_gaps" and "other_counts". Computer 0 is
+ *     RAVINE_UNKNOWN_COMPUTER, and lines that do not read as they must are RAVINE_UNKNOWN_RECEIPT;
+ *   "grain_gaps", {"computer":ID}: {"v":10,"gap_times":[NS,...]}, when the gaps of the record were, the last 4096
+ *     read at most, in nanoseconds since 1970 and in the order read, those of lines let go of among them;
+ *   "record_inspector", {"computer":ID,"seq":N,"sub":N}: one line, written so, and the matcher's opinion of it;
+ *   "history_rows", {"first":N,"count":N,"computers":[ID,...],"categories":["checkpoint"|"fork"|"restore"|
+ *     "boundary"|"lifecycle",...],"search":"..."}: each with the CALL that takes it back, if one does. One whose
+ *     line was read has "time_ns", "line_seq", the line's number, and "record_of", the computer whose record it is
+ *     of, null for the engine's own. "computer_names" is {"<ID>":"<name>",...}, the name of every computer of the
+ *     history shown that the state or a line read names, whatever is listed: the numbers of an earlier history
+ *     are other computers', which its entries name themselves;
+ *   "diff", {"computer":ID,"from":CP,"to":CP}; "network", {"computer":ID}; "traffic"; and "aux", {"ask":ASK}:
+ *     what the engine answered last to what the window shows;
+ *   "job_result", {"id":N}: a job, which is forgotten once it ended and was read.
+ *
+ * The four below are asked at the pace the window draws, and allocate nothing but for a receipt. A computer of
+ * which no record was read is RAVINE_UNKNOWN_COMPUTER, and a receipt that the lines held do not say where to
+ * cut, one to checkpoint 0 among them, is RAVINE_UNKNOWN_RECEIPT. NULL with a cap over 0 is
+ * RAVINE_INVALID_ARGUMENT.
+ *
+ * ravine_presenter_grain_project: fills the cap columns at cols with the bench asked for, cap in out_len.
+ *
+ * ravine_presenter_stratum_counts: what the aperture shows of a computer at now_ns: the lines of the last
+ * five minutes by kind, and a particle for each of the last of them, those that must be seen first.
+ * ravine_presenter_receipt_aperture: the same of a receipt, from a checkpoint, 0 for the one before, to
+ * another, whose particles share out by its lines and are the same each time. Both write the first cap
+ * particles, of RAVINE_APERTURE_SLOTS at most, and how many there are in out_len.
+ *
+ * ravine_presenter_feed_meta: what is held of a computer's record, by numbers that move on as it does. */
+typedef uint64_t RavinePresenter;
+/* What becomes of the engine of this Mac when the presenter closes. */
+typedef enum RavineQuitMode {
+    RAVINE_QUIT_DETACH = 0,
+    RAVINE_QUIT_STOP_IDLE = 1,
+    RAVINE_QUIT_STOP_ALL = 2
+} RavineQuitMode;
+/* The bits of dirty_mask. */
+typedef enum RavineTopic {
+    RAVINE_TOPIC_FLEET = 1,
+    RAVINE_TOPIC_PROJECTION = 2,
+    RAVINE_TOPIC_ACTIONS = 4,
+    RAVINE_TOPIC_RECORD = 8,
+    RAVINE_TOPIC_HISTORY = 16,
+    RAVINE_TOPIC_AUX = 32,
+    RAVINE_TOPIC_JOBS = 64
+} RavineTopic;
+typedef struct RavineVersions {
+    uint64_t total; /* moves on with any of those below */
+    uint64_t dirty_mask;
+    uint64_t fleet;
+    uint64_t projection;
+    uint64_t actions;
+    uint64_t record;
+    uint64_t history;
+    uint64_t aux;
+    uint64_t jobs;
+    uint64_t reserved[7];
+} RavineVersions;
+/* What a line is shown as. */
+typedef enum RavineLineKind {
+    RAVINE_LINE_MODEL = 0,
+    RAVINE_LINE_TOOL = 1,
+    RAVINE_LINE_FILE = 2,
+    RAVINE_LINE_HOST = 3,
+    RAVINE_LINE_DENIED = 4,
+    RAVINE_LINE_REPORT = 5,
+    RAVINE_LINE_GAP = 6,
+    RAVINE_LINE_UNREADABLE = 7
+} RavineLineKind;
+/* The marks of a column: a refusal, a control or an event of the engine's, a line that does not read and a
+ * gap in the record. */
+typedef enum RavineGrainFlag {
+    RAVINE_GRAIN_DENIED = 1,
+    RAVINE_GRAIN_CONTROL = 2,
+    RAVINE_GRAIN_UNREADABLE = 4,
+    RAVINE_GRAIN_GAP = 8
+} RavineGrainFlag;
+#define RAVINE_APERTURE_SLOTS 12
+typedef struct RavineGrainReq {
+    uint64_t computer;
+    int64_t t0_ns; /* the first moment drawn, and the last */
+    int64_t t1_ns;
+    uint64_t from_checkpoint; /* the receipt drawn; both 0 for the whole record */
+    uint64_t to_checkpoint;
+    uint32_t host;
+    bool keeps_later; /* the last column holds what came after t1_ns too */
+    uint8_t reserved[3];
+} RavineGrainReq;
+typedef struct RavineGrainCol {
+    uint64_t counts[5]; /* of models, tools, files, hosts and reports */
+    uint8_t flags;      /* RavineGrainFlag */
+    uint8_t reserved[7];
+} RavineGrainCol;
+typedef struct RavineStratumCounts {
+    uint32_t of_kind[8]; /* by RavineLineKind */
+    uint64_t total;
+    uint64_t overflow;      /* the lines no particle stands for */
+    int64_t next_change_ns; /* when they are others with no line come; INT64_MAX for never */
+    bool is_idle;
+    bool has_gap; /* a recent one */
+    uint8_t reserved[6];
+} RavineStratumCounts;
+typedef struct RavineApertureParticle {
+    uint64_t seq; /* its line, or the one before a line that names no number */
+    uint64_t computer;
+    double u; /* its place, from -1 to 1 */
+    double v;
+    uint32_t kind; /* RavineLineKind */
+    uint32_t summary_len;
+    uint8_t summary[184]; /* UTF-8, with nothing in it that goes unseen */
+} RavineApertureParticle;
+typedef struct RavineReceiptSlot {
+    float u;
+    float v;
+    uint32_t kind; /* RavineLineKind */
+    uint32_t reserved;
+} RavineReceiptSlot;
+typedef struct RavineFeedMeta {
+    uint64_t log_version;
+    uint64_t grain_version;
+    uint64_t last_seq; /* the highest line read; 0 for none */
+    int64_t first_ns;  /* the first moment of every line read; INT64_MIN for none */
+    uint64_t bad_seq;  /* the line the last check found wrong; 0 for none */
+    uint32_t lines;    /* held, and the reports among them */
+    uint32_t reports;
+    uint32_t pulses; /* moves on when models, tools or files came: pulse_stratum, 0, 1 or 2 */
+    uint32_t pulse_stratum;
+    uint32_t denials;  /* moves on when a refusal came */
+    bool is_bad;       /* the last check found the record wrong */
+    bool is_unchecked; /* the last check could not run */
+    bool may_lack_lines;
+    uint8_t reserved;
+} RavineFeedMeta;
+int32_t ravine_presenter_open(const uint8_t *cfg, size_t cfg_len, RavinePresenter *out);
+int32_t ravine_presenter_wake_fd(RavinePresenter p);
+int32_t ravine_presenter_close(RavinePresenter p, int32_t quit_mode, uint32_t timeout_ms);
+int32_t ravine_presenter_poll_versions(RavinePresenter p, RavineVersions *out);
+int32_t ravine_presenter_show(RavinePresenter p, const uint8_t *view, size_t view_len);
+int32_t ravine_presenter_act(RavinePresenter p, const uint8_t *action, size_t action_len, uint8_t *secret, size_t secret_len, uint64_t *out_id);
+int32_t ravine_presenter_read(RavinePresenter p, const uint8_t *query, size_t query_len, uint8_t *out, size_t out_cap, size_t *out_len);
+int32_t ravine_presenter_grain_project(RavinePresenter p, const RavineGrainReq *req, RavineGrainCol *cols, size_t cap, size_t *out_len);
+int32_t ravine_presenter_stratum_counts(RavinePresenter p, uint32_t host_idx, uint64_t computer, int64_t now_ns,
+                                        RavineStratumCounts *out, RavineApertureParticle *particles, size_t cap, size_t *out_len);
+int32_t ravine_presenter_receipt_aperture(RavinePresenter p, uint32_t host_idx, uint64_t computer, uint64_t from_checkpoint, uint64_t to_checkpoint,
+                                          RavineStratumCounts *out, RavineReceiptSlot *slots, size_t cap, size_t *out_len);
+int32_t ravine_presenter_feed_meta(RavinePresenter p, uint32_t host_idx, uint64_t computer, RavineFeedMeta *out);
 
 #ifdef __cplusplus
 }

@@ -977,8 +977,11 @@ pub const Scope = struct {
         self.head_segment = r.last_line_segment;
         self.last_engine_event = chain.last_engine_event;
         self.last_time_ns = r.last_time_ns;
-        // The head names a line the segments must hold, with the same hash.
-        const found = if (head_file) |h| (if (r.committed_hash) |ch| std.mem.eql(u8, &ch, &h.hash) else false) else true;
+        // The head names a line the segments must hold, in the same segment and with the same hash.
+        const found = if (head_file) |h|
+            (if (r.committed_hash) |ch| r.committed_segment == h.segment and std.mem.eql(u8, &ch, &h.hash) else false)
+        else
+            true;
         const mending = !found and !r.mended_head;
         if (mending) {
             // Another line stands where the head's was.
@@ -1948,7 +1951,7 @@ pub const Scope = struct {
                                 break :outer;
                             }
                         }
-                        if (!containsAsciiIgnoreCase(match_bytes, needle) and !holdsText(match_bytes, needle)) continue;
+                        if (!containsAsciiIgnoreCase(match_bytes, needle) and !json.holdsText(match_bytes, needle)) continue;
                     }
                     const full = if (q.limit) |lim| picked.items.len >= lim else false;
                     const over = if (q.byte_budget) |budget| used + line.bytes.len + 1 > budget else false;
@@ -2500,7 +2503,7 @@ pub const BrowseQuery = struct {
     /// Exclusive upper bound: only lines with `seq < before_seq` (null = from the newest line).
     before_seq: ?u64 = null,
     /// What a line has to hold, capital or small in ASCII: as the line is stored, or as a person reads its
-    /// texts (`holdsText`).
+    /// texts (`io.json.holdsText`).
     search: ?[]const u8 = null,
     /// Maximum bytes of lines (including trailing newlines) to return in one page.
     byte_budget: ?usize = null,
@@ -2529,43 +2532,6 @@ pub const BrowsePage = struct {
     leaked: bool = false,
     all_clean_json: bool = true,
 };
-
-/// Whether the texts in `line`, which is JSON, read as `typed` somewhere. A space in it is also the way from
-/// one text of a list to the next, as a command's arguments are read: `"npm","install"`. A quote and a
-/// backslash stand behind a backslash there.
-fn holdsText(line: []const u8, typed: []const u8) bool {
-    if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
-    return for (0..line.len) |from| {
-        if (typed[0] == ' ' and from >= 3 and
-            std.mem.eql(u8, line[from - 3 .. from], "\",\"") and
-            std.mem.startsWith(u8, line[from..], "\",\"")) continue;
-        var rest = line[from..];
-        for (typed, 0..) |t, i| {
-            if (t == ' ') if (nextText(rest)) |next| {
-                rest = next;
-                continue;
-            };
-            const stored = switch (t) {
-                '"' => "\\\"",
-                '\\' => "\\\\",
-                else => typed[i..][0..1],
-            };
-            if (!std.ascii.startsWithIgnoreCase(rest, stored)) break;
-            rest = rest[stored.len..];
-        } else break true;
-    } else false;
-}
-
-/// Where the next text of a list starts, when `line` starts where one ends; null when it does not, and when
-/// what comes next is the name of a field. An empty text is passed over, as where a command is shown.
-fn nextText(line: []const u8) ?[]const u8 {
-    var rest = line;
-    while (std.mem.startsWith(u8, rest, "\",\"")) rest = rest[3..];
-    if (rest.len == line.len) return null;
-    var end: usize = 0;
-    while (end < rest.len and rest[end] != '"') end += if (rest[end] == '\\') 2 else 1;
-    return if (std.mem.startsWith(u8, rest[@min(end, rest.len)..], "\":")) null else rest;
-}
 
 /// Case-insensitive ASCII substring search (non-ASCII bytes compare verbatim).
 pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -5773,6 +5739,63 @@ test "Chain.verifyLine matches Chain.line across canonical, escaped, damaged and
     }
 }
 
+test "Scope.recover rejects a head whose segment does not match where the committed line lives" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+
+    var h2_hex: [64]u8 = undefined;
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try scope.append(t0, "host_reached", .{ .outside_fact = .boundary }, Numbered{ .n = 1 });
+        try scope.append(t0 + 1, "host_reached", .{ .outside_fact = .boundary }, Numbered{ .n = 2 });
+        try scope.commit();
+        const head = scope.head().?;
+        try testing.expectEqual(@as(u64, 2), head.seq);
+        try testing.expectEqual(@as(u32, 1), head.segment);
+        h2_hex = segment.hexOf(&head.hash);
+    }
+
+    // Rewrite head with the exact seq and hash of line 2, but claiming segment 2 instead of 1.
+    var bad_head_buf: [192]u8 = undefined;
+    const bad_head = try std.fmt.bufPrint(&bad_head_buf, "{{\"v\":1,\"seq\":2,\"hash\":\"{s}\",\"segment\":2}}\n", .{&h2_hex});
+    try ops.writeFileAtomic("/rec/c1", "head", bad_head);
+    try testing.expectError(error.Damaged, Scope.openWithSys(gpa, &ops, "/rec/c1", 1));
+
+    // Contrast: restoring segment 1 recovers cleanly.
+    var ok_head_buf: [192]u8 = undefined;
+    const ok_head = try std.fmt.bufPrint(&ok_head_buf, "{{\"v\":1,\"seq\":2,\"hash\":\"{s}\",\"segment\":1}}\n", .{&h2_hex});
+    try ops.writeFileAtomic("/rec/c1", "head", ok_head);
+    var ok_scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer ok_scope.close();
+    try testing.expectEqual(@as(u64, 2), ok_scope.head().?.seq);
+}
+
+test "Chain.verifyLine rejects malformed is, source, and raw newlines matching downstream readers" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const zero_hex = segment.hexOf(&zero_hash);
+
+    const malformed = [_][]const u8{
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"bogus\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{}},\"is\":\"fact\",\"kind\":\"gap\"}}", .{zero_hex}),
+        try std.fmt.allocPrint(gpa, "{{\"v\":1,\"seq\":1,\"prev\":\"{s}\",\"time\":\"2026-12-24T12:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\n\"kind\":\"gap\"}}", .{zero_hex}),
+    };
+    defer for (malformed) |m| gpa.free(m);
+
+    for (malformed) |m| {
+        var c_verify = Chain.init(1);
+        var c_line = Chain.init(1);
+        try testing.expectError(error.Damaged, c_verify.verifyLine(arena.allocator(), m));
+        try testing.expectError(error.Damaged, c_line.line(arena.allocator(), 1, 0, m));
+    }
+}
+
 test "holdsText matches leading-space queries without scanning repeated empty items quadratically" {
     const gpa = testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
@@ -5780,7 +5803,7 @@ test "holdsText matches leading-space queries without scanning repeated empty it
     try buf.appendSlice(gpa, "{\"argv\":[\"\"");
     for (0..4000) |_| try buf.appendSlice(gpa, ",\"\"");
     try buf.appendSlice(gpa, ",\" x\",\"zq\"]}");
-    try testing.expect(holdsText(buf.items, " x"));
-    try testing.expect(holdsText(buf.items, " zq"));
-    try testing.expect(!holdsText(buf.items, " absent"));
+    try testing.expect(json.holdsText(buf.items, " x"));
+    try testing.expect(json.holdsText(buf.items, " zq"));
+    try testing.expect(!json.holdsText(buf.items, " absent"));
 }

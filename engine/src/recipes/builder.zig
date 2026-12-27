@@ -271,11 +271,13 @@ fn sweepEntry(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.Cach
 
 /// Copies the file `from` to `to`, which is not there: a copy that shares the file's blocks
 /// where the volume makes one (APFS / Linux reflink), a 1 MiB buffered copy elsewhere, flushed.
-fn copyFile(s: *const Sys, from: [:0]const u8, to: [:0]const u8) Error!void {
-    sys.cloneOrCopy(s, from, to, null) catch |err| return switch (err) {
+/// Aborts promptly and unlinks `to` when `stopping` becomes true.
+fn copyFile(s: *const Sys, from: [:0]const u8, to: [:0]const u8, stopping: ?*const std.atomic.Value(bool)) Error!void {
+    sys.cloneOrCopyCancelable(s, from, to, null, stopping) catch |err| return switch (err) {
         error.NoSpace => error.NoSpace,
         error.AlreadyExists => error.AlreadyThere,
         error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => error.Cancelled,
         error.IoFailed => error.IoFailed,
     };
 }
@@ -606,7 +608,7 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     s.writeFileAtomic(dir, store.lock_file, lock.text) catch return error.IoFailed;
     s.writeFileAtomic(dir, script_file, script) catch return error.IoFailed;
 
-    try copyFile(s, base, tmp);
+    try copyFile(s, base, tmp, cfg.stopping);
     errdefer unlinkQuiet(s, tmp);
     // The script grows the file system to the disk it finds: the build has the room the
     // recipe asks for, and so does every computer made from the disk.
@@ -752,7 +754,7 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
     var copy_buf: sys.PathBuf = undefined;
     const copy = try entryPath(&copy_buf, cfg, key, copy_name);
 
-    try copyFile(s, disk, copy);
+    try copyFile(s, disk, copy, cfg.stopping);
     errdefer unlinkQuiet(s, copy);
     const want = std.math.mul(u64, asked.disk_mib, 1024 * 1024) catch return error.IoFailed;
     try growTo(s, copy, want);

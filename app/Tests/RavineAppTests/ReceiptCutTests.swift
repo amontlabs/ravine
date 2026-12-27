@@ -5,6 +5,11 @@ import Testing
 @testable import RavineAppCore
 @testable import RavineAppUI
 
+extension ReceiptCut {
+    /// Where a computer came from, as its record alone says.
+    static func origin(record: RecordLog?, of computer: UInt64) -> Origin { record?.origin ?? .unknown }
+}
+
 /// The app cuts a receipt from the records it holds as the engine does (`receiptAcross` in
 /// `engine/src/loop/server.zig`): by the lines of the checkpoints taken at its ends, across the
 /// computers a fork descends from.
@@ -90,10 +95,27 @@ import Testing
             outside("disk_tap", "file_change", fields)
         }
 
+        /// Lines of the count `count` are missing.
+        mutating func gap(_ count: Int, first: Int, missing: Int) {
+            outside("recorder", "gap", ["count": ["id": count], "first": first, "missing": missing])
+        }
+
+        /// The record lost its lines from here to what was its end, a checkpoint's among them, whose line the
+        /// engine writes again.
+        mutating func lost(_ cp: UInt64) {
+            outside("recorder", "gap", ["named": "segment", "first_line": lines.count + 1])
+            add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(lastCheckpoint), "taken": true, "written_again": true])
+            lastCheckpoint = cp
+        }
+
         mutating func state(_ state: String) { add("computer_state", ["state": state]) }
 
         private static let zeros64 = String(repeating: "0", count: 64)
         private static let computerStateKind = RecordLineKind.event(.computerState)
+        /// What the library reads of a `computer_state` line.
+        static let state = Wire.recordLine(
+            seq: 1, history: ReceiptCutTests.h, eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_000, kind: "computer_state",
+            fields: ["computer_id": 1, "state": "running"]).reading
 
         mutating func work() {
             let seq = UInt64(lines.count + 1)
@@ -107,7 +129,7 @@ import Testing
                 computer: .computer(computer), source: .engineEvent(seq: eventSeq, history: ReceiptCutTests.h),
                 is: .fact, kind: Self.computerStateKind,
                 fields: ["computer_id": .int(Int64(computer)), "state": .string("running")],
-                raw: raw))
+                raw: raw, reading: Self.state))
         }
 
         var log: RecordLog { RecordLog(lines: lines) }
@@ -170,6 +192,57 @@ import Testing
         b.wentBack(1)
         b.file("/after", since: nil, count: 7, n: 7)
         #expect(since(b)! == (1, ["/after"]))
+    }
+
+    /// The lines that say something is missing, by number, that a receipt of one computer holds.
+    static func gaps(_ span: ReceiptSpan, _ log: RecordLog) -> [UInt64]? {
+        guard case .cut(let cut) = cut(span, of: 1, logs: [1: log], origins: [1: .setUp]) else { return nil }
+        return cut.segments.flatMap { log.lines(in: $0) }.filter { $0.kind == .gap }.map(\.seq)
+    }
+
+    /// What is missing of a source may be of each checkpoint from the last its helper marked to the next it
+    /// marks: the line that says so can come after the line of the checkpoint it is about.
+    @Test func aGapIsInTheReceiptsItReachesAndNotWhereItsLineStands() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.file("/a", since: 0, count: 7, n: 2)
+        b.taken(1)
+        b.gap(7, first: 3, missing: 2)
+        let gap = b.lastSeq
+        b.moment(1, count: 7, n: 5)
+        b.file("/b", since: 1, count: 7, n: 6)
+        #expect(b.log.sinceCheckpoint(forkedAt: nil)?.fileGapCount == 0, "what is missing is from before #1")
+        b.taken(2)
+        #expect(Self.gaps(.init(endingAt: 1), b.log) == [gap])
+        #expect(Self.gaps(.init(from: 1, to: 2), b.log) == [])
+        #expect(b.log.fileGaps.map(\.seq) == [gap])
+    }
+
+    /// Lines the record itself lost may have been of the checkpoint whose line was among them, and of the
+    /// next one, as what ran went on while the engine was gone: each says so, and one receipt of both once.
+    @Test func theLinesTheRecordLostAreMissingInEachReceiptTheyReach() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.taken(1)
+        b.lost(2)
+        let loss = b.lastSeq - 1
+        b.work()
+        #expect(b.log.sinceCheckpoint(forkedAt: nil)?.fileGapCount == 1, "a change since #2 may be among them")
+        b.taken(3)
+        b.work()
+        b.taken(4)
+        #expect(Self.gaps(.init(endingAt: 1), b.log) == [])
+        #expect(Self.gaps(.init(from: 1, to: 2), b.log) == [loss])
+        #expect(Self.gaps(.init(from: 2, to: 3), b.log) == [loss])
+        #expect(Self.gaps(.init(from: 1, to: 3), b.log) == [loss])
+        #expect(Self.gaps(.init(from: 3, to: 4), b.log) == [])
+        #expect(b.log.fileGaps.map(\.seq) == [loss])
     }
 
     /// So is a line of any source of the helper's: a host reached and a program started just before a
@@ -719,6 +792,32 @@ import Testing
         #expect(cut.segments.count == 2 && log.lines(in: older).isEmpty)
         #expect(WorkspaceScoping.isCut(own: nil, window: .seq(after: nil, through: 1), ancestors: [(older, log)]))
         #expect(log.sinceCheckpoint(forkedAt: nil)?.isCut == false, "every line since #4 is held")
+    }
+
+    /// A report let go of takes no fact held before it from those a receipt is cut from.
+    @Test func aReportLetGoOfTakesNoFactHeldBeforeItFromAReceipt() throws {
+        var a = Builder(1)
+        a.added()
+        a.taken(1)
+        a.taken(2)
+        a.outside("kernel_ring", "control", ["control": "checkpoint_moment", "since": 2])
+        let moment = a.lastSeq
+        a.lines += (moment + 1...moment + UInt64(RecordLog.capacity)).map { RecordLogBoundsTests.line($0) }
+        let log = a.log
+        #expect(log.holds(seq: 2) && !log.holds(seq: moment))
+        #expect(Self.cut(ReceiptSpan(from: 1, to: 2), of: 1, logs: [1: log], origins: [1: .setUp])
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 2, throughSeq: 3)])))
+    }
+
+    /// The first line of all may be numbered 0.
+    @Test func aStretchHoldsALineOfItsPlaceNumbered0() throws {
+        let place = LinePlace(source: "disk_tap", count: 7, since: 1)
+        var a = Builder(1)
+        a.outside("disk_tap", "file_change", ["op": "create", "path": "/a", "since": 1, "count": ["id": 7, "n": 1]])
+        let log = RecordLog(lines: [try RecordLine.decode(line: a.lines[0].raw.replacingOccurrences(of: "\"seq\":1,", with: "\"seq\":0,"))])
+        #expect(log.places.span(of: place) == 0...0)
+        let segment = ReceiptCut.Segment(computer: 1, afterSeq: 3, throughSeq: 4, kept: .init(places: [place: 0], with: [], without: []))
+        #expect(log.lines(in: segment).map(\.seq) == [0])
     }
 
     /// The same across a fork: neither the lines held of the computer above nor those that are not are

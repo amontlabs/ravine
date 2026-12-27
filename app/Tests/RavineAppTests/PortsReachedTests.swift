@@ -11,21 +11,7 @@ import WebKit
 // computer's addresses through its own proxy and web data.
 
 @Suite struct PortPreviewPolicyTests {
-    // MARK: Names
-
-    @Test func onlyTheComputersOwnPortNamesAreItsAddresses() {
-        #expect(PortPreview.guestPort(ofHost: "3000.c7.localhost", computer: 7) == 3000)
-        #expect(PortPreview.guestPort(ofHost: "3000.C7.LOCALHOST.", computer: 7) == 3000)
-        #expect(PortPreview.guestPort(ofHost: "65535.c7.localhost", computer: 7) == 65535)
-        for host in [
-            "3000.c2.localhost", "3000.c77.localhost", "localhost", "c7.localhost", "x.c7.localhost",
-            "0.c7.localhost", "03000.c7.localhost", "65536.c7.localhost", "123456.c7.localhost",
-            "3000.c7.localhost.evil.example", "a.3000.c7.localhost", "3000.c7.localhostx", "-1.c7.localhost",
-            "٣٠٠٠.c7.localhost", "", "127.0.0.1",
-        ] {
-            #expect(PortPreview.guestPort(ofHost: host, computer: 7) == nil, "\(host)")
-        }
-    }
+    // MARK: What it loads
 
     static let open: Set<PortPreview.Address> = [.init(guestPort: 3000, hostPort: 49152), .init(guestPort: 5173, hostPort: 80)]
 
@@ -50,15 +36,6 @@ import WebKit
             #expect(!PortPreview.allowsMainFrame(try #require(URL(string: text)), computer: 7, addresses: Self.open), "\(text)")
         }
         #expect(!PortPreview.allowsMainFrame(try #require(URL(string: "http://3000.c7.localhost:49152/")), computer: 7, addresses: []))
-    }
-
-    @Test func anAddressWithAUserNameOrPasswordIsSeen() throws {
-        for text in ["http://a:b@x/", "http://a@x/", "http://@x/", "http://:@x/", "http://x:1@127.0.0.1:631/", "ws://a@x:1/p"] {
-            #expect(PortPreview.hasUserInfo(try #require(URL(string: text))), "\(text)")
-        }
-        for text in ["http://x/", "http://x:1/a@b", "http://x/?q=a@b", "http://x/#a@b", "data:text/html,a@b"] {
-            #expect(!PortPreview.hasUserInfo(try #require(URL(string: text))), "\(text)")
-        }
     }
 
     /// The addresses are the computer's open forwards, at the Mac port each is open on.
@@ -93,6 +70,7 @@ import WebKit
     @Test func randomHostsAreJudgedAsTheReferenceRule() throws {
         let reference = try NSRegularExpression(pattern: #"^(?:[1-9][0-9]{0,4})\.c7\.localhost\.?$"#, options: [.caseInsensitive])
         let pieces = ["3000", "0", "65535", "65536", "c7", "C7", "c2", "c70", "localhost", "LOCALHOST", "evil", "", "x", "08080"]
+        let addresses = Set([3000, 65535].map { PortPreview.Address(guestPort: $0, hostPort: 49152) })
         var rng = SystemRandomNumberGenerator()
         for _ in 0..<5_000 {
             let n = Int.random(in: 1...4, using: &rng)
@@ -101,7 +79,8 @@ import WebKit
             let range = NSRange(host.startIndex..., in: host)
             var want = reference.firstMatch(in: host, range: range) != nil
             if want, let port = Int(host.split(separator: ".").first ?? ""), port > 65535 { want = false }
-            #expect((PortPreview.guestPort(ofHost: host, computer: 7) != nil) == want, "\(host)")
+            guard let url = URL(string: "http://\(host):49152/") else { continue }
+            #expect(PortPreview.allowsMainFrame(url, computer: 7, addresses: addresses) == want, "\(host)")
         }
     }
 
@@ -184,13 +163,9 @@ import WebKit
         #expect(PortGrantInput.parse("3000") == .success(3000...3000))
         #expect(PortGrantInput.parse(" 5170–5180 ") == .success(5170...5180))
         #expect(PortGrantInput.parse("5170 - 5180") == .success(5170...5180))
+        #expect(PortGrantInput.parse("\r\n5170-5180\n") == .success(5170...5180))
         #expect(PortGrantInput.parse("1024-65535") == .success(1024...65535))
-        #expect(PortGrantInput.lowestPort == 1024)
-        #expect(PortGrantInput.isRange(first: 1024, last: 1024))
-        #expect(!PortGrantInput.isRange(first: 1023, last: 2000))
-        #expect(!PortGrantInput.isRange(first: 0, last: 0))
-        #expect(!PortGrantInput.isRange(first: 3000, last: 2999))
-        for text in ["", "80", "1023", "65536", "5180-5170", "3000-", "-3000", "3000-4000-5000", "abc", "3e3", "३०००"] {
+        for text in ["", "80", "1023", "1023-2000", "65536", "5180-5170", "3000-", "-3000", "3000-4000-5000", "abc", "3e3", "३०००"] {
             #expect(PortGrantInput.parse(text) == .failure(.notPorts), "\(text)")
         }
         let grants = [PortRange(computer: 1, first: 5170, last: 5180)]

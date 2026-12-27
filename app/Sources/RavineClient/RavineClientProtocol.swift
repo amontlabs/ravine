@@ -211,28 +211,7 @@ extension RavineClientProtocol {
                 case .facts: if line.is == .report { continue }
                 case .reports: if line.is != .report { continue }
                 }
-                if let kinds = query.kinds {
-                    let qk: RecordQueryKind
-                    if line.is == .report {
-                        qk = .report
-                    } else {
-                        switch line.kind {
-                        case .modelCall: qk = .modelCall
-                        case .toolCall: qk = .toolCall
-                        case .fileChange: qk = .fileChange
-                        case .hostReached, .firstSeenHost, .lookup, .handshakeFailed, .requestRefused,
-                             .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-                             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten,
-                             .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected,
-                             .hostNotReached, .requestCut, .network:
-                            qk = .hostReached
-                        case .gap, .diskGap, .silence: qk = .gap
-                        case .report: qk = .report
-                        default: qk = .control
-                        }
-                    }
-                    if !kinds.contains(qk) { continue }
-                }
+                if let kinds = query.kinds, !kinds.contains(line.queryKind) { continue }
             }
             if !needle.isEmpty {
                 let raw: String = switch entry {

@@ -56,17 +56,18 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
     case computerBusy
     /// The secret is already attached to the computer.
     case alreadyAttached
-    /// The variable is not one the engine takes (`AttachNeeds.validEnvVar`).
+    /// The variable is not one the engine takes (`TextKind.envVar`).
     case invalidEnvVar
     /// Another secret is read under the same variable on the computer.
     case envVarTaken
     /// A secret is being attached to or detached from the computer, or a secret is being
     /// deleted: the change may be one of this secret or of this variable.
     case secretChangeUnderWay
-    /// The attachments and the attaches under way fill the engine's table
-    /// (`AttachNeeds.attachmentsMax`).
+    /// The computer holds as many secrets as one may.
+    case computerFull
+    /// The attachments and the attaches under way fill the engine's table.
     case attachmentsFull
-    /// The operations under way fill the engine's table (`AttachNeeds.operationsMax`).
+    /// The operations under way fill the engine's table.
     case operationsFull
 
     public var text: String {
@@ -78,6 +79,7 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
         case .invalidEnvVar: UserText.attachInvalidEnvVar
         case .envVarTaken: UserText.attachEnvVarTaken
         case .secretChangeUnderWay: UserText.attachSecretChangeUnderWay
+        case .computerFull: UserText.attachComputerFull
         case .attachmentsFull: UserText.attachAttachmentsFull
         case .operationsFull: UserText.attachOperationsFull
         }
@@ -85,27 +87,8 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
 }
 
 extension AttachNeeds {
-    /// How many attachments the engine holds, with the attaches under way counted among them:
-    /// `limits.secret_attachments` of the `prod` profile in `engine/src/core/limits.zig`.
-    public static let attachmentsMax = 256
-
-    /// How many operations the engine holds under way: `limits.operations` of the `prod` profile
-    /// in `engine/src/core/limits.zig`.
-    public static let operationsMax = 128
-
     /// The longest variable the engine takes, in bytes (`api.EnvVar`).
     public static let envVarMax = 63
-
-    /// A variable the engine takes (`validEnvVar` in `engine/src/core/input.zig`): 1 to 63
-    /// bytes, an uppercase letter or `_` first, then uppercase letters, digits and `_`.
-    public static func validEnvVar(_ name: String) -> Bool {
-        let bytes = Array(name.utf8)
-        guard let first = bytes.first, bytes.count <= envVarMax else { return false }
-        func upper(_ b: UInt8) -> Bool { b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") }
-        func digit(_ b: UInt8) -> Bool { b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") }
-        guard upper(first) || first == UInt8(ascii: "_") else { return false }
-        return bytes.allSatisfy { upper($0) || digit($0) || $0 == UInt8(ascii: "_") }
-    }
 
     /// Why the engine would refuse to attach `secret` to `computer` under `envVar` in the state
     /// `projection` shows, checked in the engine's order; nil when it would take it.
@@ -129,13 +112,19 @@ extension AttachNeeds {
         }
         let here = projection.attachments.filter { $0.computer == computer }
         if here.contains(where: { $0.secret == secret }) { return .alreadyAttached }
-        guard validEnvVar(envVar) else { return .invalidEnvVar }
+        guard TextKind.envVar.takes(envVar) else { return .invalidEnvVar }
         if here.contains(where: { $0.envVar == envVar }) { return .envVarTaken }
-        // Attaches under way, on every computer, hold their row of the table until they end.
+        // Attaches under way, on every computer, hold their row of the table until they end. None is on this
+        // one, as checked above.
         let attaching = projection.operations.filter { $0.kind == .attachSecret }.count
-        if projection.attachments.count + attaching >= attachmentsMax { return .attachmentsFull }
-        // The attach is one more operation: it needs a free row of that table too.
-        if projection.operations.count >= operationsMax { return .operationsFull }
-        return nil
+        return attachRefusal(
+            held: here.count, attachments: projection.attachments.count + attaching, operations: projection.operations.count
+        ).map { why in
+            switch why {
+            case "computer_full": .computerFull
+            case "attachments_full": .attachmentsFull
+            default: .operationsFull
+            }
+        }
     }
 }

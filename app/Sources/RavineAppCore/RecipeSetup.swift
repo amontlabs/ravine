@@ -136,7 +136,8 @@ public struct RecipeService: Sendable {
         return RecipeService(dataDirectory: RavinePaths.defaultDataDirectory(environment: environment), run: run)
     }
 
-    public var catalog: RecipeCatalog { RecipeCatalog(dataDirectory: dataDirectory) }
+    /// The recipes to offer, read from the disk.
+    public func catalog() -> RecipeCatalog { .read(dataDirectory: dataDirectory) }
 
     /// The arguments that make the computer `computer` from `recipe`, on this Mac or on a
     /// registered host: every flag first, then `--`, so that no name is read as a flag.

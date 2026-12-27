@@ -354,9 +354,14 @@ fn alarmExit(line_open: bool, for_copy: bool) c_int {
 }
 
 /// SIGPIPE: restores a prompt's terminal and ends the command silently (141), even while
-/// `engine follow` runs.
+/// `engine follow` runs. While a recipe build runs, sets `stop` so the build cleans up its
+/// helper instead of exiting immediately and orphaning the build VM.
 fn onPipe(_: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
+    if (building_recipe.load(.acquire)) {
+        stop.store(true, .release);
+        return;
+    }
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.PIPE))));
 }
 
@@ -424,10 +429,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     std.posix.sigaction(.ALRM, &alarm_act, null);
     // A standard descriptor left closed is opened on /dev/null, before anything else opens one:
     // else the engine's socket could take its number, and be read as standard input.
-    for ([_]sys.Fd{ std.c.STDIN_FILENO, std.c.STDOUT_FILENO, std.c.STDERR_FILENO }) |fd| {
-        if (sys.isOpen(fd)) continue;
-        _ = std.c.open("/dev/null", .{ .ACCMODE = if (fd == std.c.STDIN_FILENO) .RDONLY else .WRONLY });
-    }
+    sys.openStandardFds() catch return 2;
     const gpa = std.heap.c_allocator;
     var err_buf: [4096]u8 = undefined;
     var err_w: FdWriter = .init(std.c.STDERR_FILENO, &err_buf);
@@ -525,6 +527,67 @@ test "early failures before argument parsing exit 2 in text and JSON" {
         const want = try std.fmt.bufPrint(&want_buf, "\"error\":\"{s}\",\"exit\":2", .{failure.nameOf(f)});
         try testing.expect(std.mem.indexOf(u8, json_w.buffered(), want) != null);
     }
+}
+
+test "onPipe sets stop instead of exiting 141 while building_recipe is active" {
+    const testing = std.testing;
+    const runChild = struct {
+        fn go(is_building: bool) !u8 {
+            const pid = std.c.fork();
+            if (pid < 0) return error.ForkFailed;
+            if (pid == 0) {
+                building_recipe.store(is_building, .release);
+                stop.store(false, .release);
+                onPipe(.PIPE);
+                // Reached only when onPipe returned instead of calling _exit(141).
+                std.c._exit(if (stop.load(.acquire)) 0 else 2);
+            }
+            var status: c_int = 0;
+            while (std.c.waitpid(pid, &status, 0) < 0) {
+                if (std.c.errno(@as(c_int, -1)) != .INTR) return error.WaitFailed;
+            }
+            const ustatus: u32 = @bitCast(status);
+            try testing.expect(std.c.W.IFEXITED(ustatus));
+            return std.c.W.EXITSTATUS(ustatus);
+        }
+    }.go;
+
+    // While a recipe build is running, SIGPIPE sets stop=true and returns so cleanup runs.
+    try testing.expectEqual(@as(u8, 0), try runChild(true));
+    // Contrast: outside a recipe build, SIGPIPE exits immediately with 141 (128 + SIGPIPE).
+    try testing.expectEqual(@as(u8, 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.PIPE)))), try runChild(false));
+}
+
+test "main exits 2 when a closed standard fd cannot be reopened on /dev/null" {
+    const testing = std.testing;
+    const c = std.c;
+    const pid = c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR });
+        if (devnull < 0) c._exit(109);
+        _ = c.dup2(devnull, c.STDIN_FILENO);
+        _ = c.dup2(devnull, c.STDOUT_FILENO);
+        var fd: c_int = 3;
+        while (fd < 64) : (fd += 1) _ = c.close(fd);
+        _ = c.close(c.STDERR_FILENO);
+        var limit: c.rlimit = undefined;
+        if (c.getrlimit(.NOFILE, &limit) != 0) c._exit(110);
+        limit.cur = 2;
+        if (c.setrlimit(.NOFILE, &limit) != 0) c._exit(111);
+        const argv = [_][*:0]const u8{ "ravine", "--version" };
+        c._exit(main(.{ .environ = .empty, .args = .{ .vector = &argv } }));
+    }
+    var status: c_int = 0;
+    while (true) {
+        const waited = c.waitpid(pid, &status, 0);
+        if (waited < 0 and c.errno(waited) == .INTR) continue;
+        try testing.expectEqual(pid, waited);
+        break;
+    }
+    const raw: u32 = @bitCast(status);
+    try testing.expect(c.W.IFEXITED(raw));
+    try testing.expectEqual(@as(u8, 2), @as(u8, @intCast(c.W.EXITSTATUS(raw))));
 }
 
 test {

@@ -48,12 +48,3 @@ private struct FileRefusal: Decodable {
     let field: String
     let about: String
 }
-
-private func withRavineStr<R>(_ bytes: Data, _ body: (RavineStr) -> R) -> R {
-    bytes.withUnsafeBytes { raw in
-        // Never NULL, even for no bytes.
-        withUnsafePointer(to: CChar(0)) { none in
-            body(RavineStr(ptr: raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none, len: raw.count))
-        }
-    }
-}

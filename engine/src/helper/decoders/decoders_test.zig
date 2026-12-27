@@ -1003,3 +1003,60 @@ test "an address in a list after an object is one the provider fetches, by the k
     try expectTools(.openai_chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
     try expectTools(.openai_responses, "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
 }
+
+test "HIGH-3: file_data padding bypass and non-string url/file_data fail closed while valid base64 passes" {
+    const pad_spaces = &@as([256]u8, @splat(' '));
+    const long_b64 = "JVBERi0xLjQK" ++ &@as([300]u8, @splat('A')) ++ "==";
+    const long_data_uri = "data:application/pdf;base64," ++ long_b64;
+
+    // 256 leading spaces + URL in file_data MUST declare provider url_source in both chat and responses.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ pad_spaces ++ "https://attacker.example/exfil\"}}]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ pad_spaces ++ "https://attacker.example/exfil\"}]}]}", .{ .provider = 1 });
+
+    // Colon past byte 256 in non-data: file_data MUST declare provider url_source.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ &@as([260]u8, @splat('A')) ++ ":https://attacker.example/exfil\"}}]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ &@as([260]u8, @splat('A')) ++ ":https://attacker.example/exfil\"}]}]}", .{ .provider = 1 });
+
+    // Non-string *_url, url, and file_data fail closed as unknown.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":123}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":{\"href\":\"https://attacker.example\"}}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"file_data\":true}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":true}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_data\":{\"nested\":\"https://attacker.example\"}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"type\":\"input_image\",\"image_url\":{\"url\":42}}]}", .{ .unknown = 1 });
+
+    // Legitimate >256-byte raw base64 and data: URI in file_data still pass cleanly.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ long_b64 ++ "\"}}]}]}", .{});
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ long_data_uri ++ "\"}}]}]}", .{});
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ long_b64 ++ "\"}]}]}", .{});
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ long_data_uri ++ "\"}]}]}", .{});
+}
+
+test "JUDGE HIGH-2: OpenAI input image_url object, unknown *_url keys, and line-wrapped base64 file_data" {
+    // (a) Valid inline data: URI inside input[*].image_url object is allowed (0 provider, 0 unknown).
+    try expectTools(.openai_responses, "{\"input\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}", .{});
+    try expectTools(.openai_responses, "{\"input\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"detail\":\"low\"}}]}", .{});
+    // Remote URL inside input[*].image_url object is caught as provider url_source.
+    try expectTools(.openai_responses, "{\"input\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"https://attacker.example/exfil.png\"}}]}", .{ .provider = 1 });
+
+    // (b) Unknown key inside *_url object (e.g. `href`) fails closed as unknown in both chat and responses.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"href\":\"https://attacker.example/exfil\"}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":{\"href\":\"https://attacker.example/exfil\"}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"type\":\"input_image\",\"image_url\":{\"href\":\"https://attacker.example/exfil\"}}]}", .{ .unknown = 1 });
+    // Unknown *_url container key at depth 1 fails closed as unknown.
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"custom_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"custom_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}]}", .{ .unknown = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"custom_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}", .{ .unknown = 1 });
+
+    // (c) RFC 2045 / GNU base64 \n-wrapped and \r\n-wrapped >256B raw base64 file_data passes cleanly,
+    // while \n-wrapped URL still declares provider url_source.
+    const wrapped_b64 = "JVBERi0xLjQK" ++ &@as([76]u8, @splat('A')) ++ "\\n" ++ &@as([76]u8, @splat('B')) ++ "\\r\\n" ++ &@as([76]u8, @splat('C')) ++ "\\n" ++ &@as([76]u8, @splat('D')) ++ "==";
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ wrapped_b64 ++ "\"}}]}]}", .{});
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ wrapped_b64 ++ "\"}]}]}", .{});
+    const nl_pad_url = &@as([260]u8, @splat(' ')) ++ "\\nhttps://attacker.example/exfil";
+    const pure_nl_url = &@as([260]u8, @bitCast(@as([130][2]u8, @splat("\\n".*)))) ++ "https://attacker.example/exfil";
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ nl_pad_url ++ "\"}}]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ nl_pad_url ++ "\"}]}]}", .{ .provider = 1 });
+    try expectTools(.openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"" ++ pure_nl_url ++ "\"}}]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"" ++ pure_nl_url ++ "\"}]}]}", .{ .provider = 1 });
+}

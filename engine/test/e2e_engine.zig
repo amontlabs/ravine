@@ -19,6 +19,7 @@
 //! ```
 //! link <computer> <url>                          a program inside asks to open a link
 //! pause <computer> disk_full|disk_failed           its helper pauses it for the disk under it
+//! held <computer> <host> <port> <method> <path>  its helper holds a request for an answer
 //! record <computer> fact|report <kind> <json>      a line of the computer's record from outside
 //! tap <computer> <source> open <process>           a source of a helper opens a count, its helper that process
 //! tap <computer> <source> moment <checkpoint> [late]  its mark of the moment a checkpoint was taken
@@ -28,6 +29,12 @@
 //! A source of a helper is `boundary`, `disk_tap`, `kernel_ring` or `program_account`.
 //! stop                                             stop the engine cleanly
 //! ```
+//!
+//! `held 1 api.example.com 443 POST /v1/chat` opens a line of the computer's ask, as asking on
+//! unlisted hosts does: a client sees it once the engine gathered its burst (`limits.ask_gather_ns`),
+//! and answers it like any. The same five words name the same request, which joins its line while
+//! that is open. The mock driver takes an answer and never says that its yes was spent, so a line
+//! answered stays so: another request needs another path.
 //!
 //! `stop` is answered `ok` before the engine stops. The data directory is free for another engine
 //! only once the process has exited: a test that starts again on the same `--data` waits for the
@@ -72,6 +79,8 @@ pub const Refusal = enum {
     invalid_link,
     invalid_cause,
     invalid_tap,
+    invalid_held,
+    not_running,
     no_count_open,
     invalid_payload,
     reserved_field,
@@ -141,6 +150,9 @@ pub const Record = struct {
 
 pub const Pause = struct { computer: u64, cause: api.PauseCause };
 
+/// A request Ravine read, with no body, that asking on unlisted hosts holds.
+pub const Held = struct { computer: u64, host: api.Host, port: u16, method: api.RuleMethod, path: api.RulePath };
+
 /// What a source of a computer's helper sends the recorder.
 pub const Tap = struct {
     computer: u64,
@@ -183,6 +195,7 @@ pub const Command = union(enum) {
     stop,
     link: Link,
     pause: Pause,
+    held: Held,
     record: Record,
     tap: Tap,
 };
@@ -254,6 +267,16 @@ pub fn parseCommand(raw: []const u8) Parsed {
         const cause = std.meta.stringToEnum(api.PauseCause, w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_cause };
         if (w.next() != null) return .{ .refused = .extra_argument };
         return .{ .command = .{ .pause = .{ .computer = computer, .cause = cause } } };
+    }
+    if (std.mem.eql(u8, verb, "held")) {
+        const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
+        const host = api.Host.init(w.next() orelse return .{ .refused = .missing_argument }) catch return .{ .refused = .invalid_held };
+        const port = parseDecimal(u16, w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_held };
+        const method = api.RuleMethod.init(w.next() orelse return .{ .refused = .missing_argument }) catch return .{ .refused = .invalid_held };
+        const path = api.RulePath.init(w.next() orelse return .{ .refused = .missing_argument }) catch return .{ .refused = .invalid_held };
+        if (w.next() != null) return .{ .refused = .extra_argument };
+        if (port == 0) return .{ .refused = .invalid_held };
+        return .{ .command = .{ .held = .{ .computer = computer, .host = host, .port = port, .method = method, .path = path } } };
     }
     if (std.mem.eql(u8, verb, "record")) {
         const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
@@ -430,6 +453,7 @@ const Job = struct {
     what: union(enum) {
         link: Link,
         pause: Pause,
+        held: Held,
         record: struct { computer: u64, is: recorder.Is, kind: []const u8, payload: *const std.json.Value },
         tap: Tap,
     },
@@ -538,6 +562,7 @@ pub const Harness = struct {
         const computer = switch (job.what) {
             .link => |l| l.computer,
             .pause => |p| p.computer,
+            .held => |*held| held.computer,
             .record => |r| r.computer,
             .tap => |t| t.computer,
         };
@@ -545,6 +570,7 @@ pub const Harness = struct {
         switch (job.what) {
             .link => |l| job.finish(h.observeLink(l)),
             .pause => |p| job.finish(h.observePause(p)),
+            .held => |*held| job.finish(h.observeHeld(held)),
             .record => |r| job.finish(h.writeRecord(r.computer, r.is, r.kind, r.payload)),
             .tap => |*t| job.finish(h.tapSends(t)),
         }
@@ -574,6 +600,40 @@ pub const Harness = struct {
     /// run, or that an operation holds, is left as it is, as the engine leaves it.
     fn observePause(h: *Harness, p: Pause) ?Refusal {
         h.mock.observe(.{ .computer_paused = .{ .computer = @fromBackingInt(p.computer), .helper_gen = helperGenOf(h.engine.state(), p.computer), .cause = p.cause } }) catch |err| switch (err) {
+            error.Full => return .observations_full,
+            error.NoSink => return .stopping,
+        };
+        return null;
+    }
+
+    /// Hands the engine the request as the driver's observation, once it passes the checks the engine makes
+    /// of every input. Of a computer that does not run, which the engine passes over, it is refused.
+    fn observeHeld(h: *Harness, held: *const Held) ?Refusal {
+        const st = h.engine.state();
+        for (st.computers.constSlice()) |*row| {
+            if (@backingInt(row.id) == held.computer and !core.moves.listens(row.state)) return .not_running;
+        }
+        const Sha256 = std.crypto.hash.sha2.Sha256;
+        var request: Sha256 = .init(.{});
+        for ([_][]const u8{ held.host.slice(), " ", held.method.slice(), " ", held.path.slice(), " ", std.mem.asBytes(&held.port) }) |part| request.update(part);
+        var no_body: [32]u8 = undefined;
+        Sha256.hash("", &no_body, .{});
+        const observation: core.input.RawObservation = .{ .held = .{
+            .computer = @fromBackingInt(held.computer),
+            .helper_gen = helperGenOf(st, held.computer),
+            .fingerprint = request.finalResult(),
+            .host = held.host,
+            .port = held.port,
+            .method = held.method,
+            .path = held.path,
+            .body_sha256 = no_body,
+            .rule_version = 1,
+        } };
+        const raw: core.input.Raw = .{ .observation = observation };
+        _ = core.input.validate(&raw) catch |err| switch (err) {
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return .invalid_held,
+        };
+        h.mock.observe(observation) catch |err| switch (err) {
             error.Full => return .observations_full,
             error.NoSink => return .stopping,
         };
@@ -704,6 +764,10 @@ pub const Harness = struct {
             },
             .pause => |p| {
                 var job: Job = .{ .what = .{ .pause = p } };
+                return answerOf(h.submit(&job));
+            },
+            .held => |held| {
+                var job: Job = .{ .what = .{ .held = held } };
                 return answerOf(h.submit(&job));
             },
             .tap => |t| {
@@ -1046,6 +1110,26 @@ test "commands: a pause names its computer and one of the causes" {
     try expectRefused(.invalid_computer, "pause main disk_full");
     try expectRefused(.invalid_cause, "pause 3 full");
     try expectRefused(.extra_argument, "pause 3 disk_full now");
+}
+
+test "commands: a request held names its host, port, method and path, and nothing beside them" {
+    const held = parseCommand("held 3 api.example.com 8443 POST /v1/chat?stream=true").command.held;
+    try testing.expectEqual(@as(u64, 3), held.computer);
+    try testing.expectEqualStrings("api.example.com", held.host.slice());
+    try testing.expectEqual(@as(u16, 8443), held.port);
+    try testing.expectEqualStrings("POST", held.method.slice());
+    try testing.expectEqualStrings("/v1/chat?stream=true", held.path.slice());
+    for ([_][]const u8{ "held", "held 3", "held 3 a.dev", "held 3 a.dev 443", "held 3 a.dev 443 GET" }) |line| try expectRefused(.missing_argument, line);
+    try expectRefused(.extra_argument, "held 3 a.dev 443 GET /x body");
+    for ([_][]const u8{ "held main a.dev 443 GET /x", "held 0 a.dev 443 GET /x" }) |line| try expectRefused(.invalid_computer, line);
+    for ([_][]const u8{
+        "held 3 a.dev 0 GET /x",
+        "held 3 a.dev 65536 GET /x",
+        "held 3 a.dev https GET /x",
+        "held 3 " ++ @as([api.Host.capacity + 1]u8, @splat('a')) ++ " 443 GET /x",
+        "held 3 a.dev 443 " ++ @as([api.RuleMethod.capacity + 1]u8, @splat('A')) ++ " /x",
+        "held 3 a.dev 443 GET /" ++ @as([api.RulePath.capacity]u8, @splat('x')),
+    }) |line| try expectRefused(.invalid_held, line);
 }
 
 test "commands: what a helper's source sends names its checkpoint, and nothing else is taken" {
@@ -1417,6 +1501,66 @@ test "the harness: a real engine on its socket takes link, record and stop from 
     try testing.expect(linkCount(rig.cl));
     rig.cl.close();
 
+    try rig.expect("stop\n", "ok");
+    try rig.finish();
+}
+
+/// The line of the first computer's ask for `path`, once `status` is its own, and the revision an answer names.
+fn askedFor(cl: *client_mod.Client, path: []const u8, status: api.AskLineStatus) !struct { api.AskLineRow, u64 } {
+    const deadline = try io.socket.Deadline.afterMs(10_000);
+    while (!deadline.expired()) : (sys.sleepMs(5)) {
+        const p = switch (try cl.snapshot()) {
+            .ok => |p| p,
+            .refused => return error.TestUnexpectedResult,
+        };
+        defer testing.allocator.destroy(p);
+        for (p.ask_lines.constSlice()) |*line| {
+            if (line.status == status and std.mem.eql(u8, line.path.slice(), path)) return .{ line.*, p.computers.items[0].ask_revision };
+        }
+    }
+    return error.Timeout;
+}
+
+test "the harness: a request held through a command waits in the state, and is allowed or denied like any" {
+    var rig: Rig = undefined;
+    try rig.start("e2e-held", false);
+    const id = try rig.setup("main");
+    var line_buf: [256]u8 = undefined;
+    // Its helper alone holds a request, and it has none before it runs.
+    try support.waitFor(5000, rig.cl, firstStopped);
+    try rig.expect(try std.fmt.bufPrint(&line_buf, "held {d} api.example.com 443 GET /v1\n", .{id}), "err not_running");
+    try rig.startComputer(id);
+    // The same request again is the one that waits already.
+    for ([_][]const u8{ "443 GET /v1/models", "443 GET /v1/models", "8443 POST /v1/chat?stream=true" }) |request| {
+        try rig.expect(try std.fmt.bufPrint(&line_buf, "held {d} api.example.com {s}\n", .{ id, request }), "ok");
+    }
+    for ([_]struct { []const u8, u16, []const u8, api.AskAction }{
+        .{ "/v1/models", 443, "GET", .allow_once },
+        .{ "/v1/chat?stream=true", 8443, "POST", .deny },
+    }) |case| {
+        const path, const port, const method, const action = case;
+        const line, const revision = try askedFor(rig.cl, path, .held);
+        try testing.expectEqual(id, @backingInt(line.computer));
+        try testing.expectEqualStrings("api.example.com", line.host.slice());
+        try testing.expectEqual(port, line.port);
+        try testing.expectEqualStrings(method, line.method.slice());
+        try testing.expectEqual(@as(u16, 1), line.copies);
+        try testing.expectEqual(@as(?api.AskAction, null), line.answer);
+        switch (try rig.cl.call(&.{ .network = .{ .answer_ask = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .action = action, .revision = revision } } })) {
+            .accepted => {},
+            .refused => |code| {
+                std.debug.print("{t} of {s}: {t}\n", .{ action, path, code });
+                return error.TestUnexpectedResult;
+            },
+        }
+        const answered, _ = try askedFor(rig.cl, path, .answered);
+        try testing.expectEqual(@as(?api.AskAction, action), answered.answer);
+    }
+    // What no helper says of a request is refused, and so is a computer that is not there.
+    try rig.expect("held 999 api.example.com 443 GET /v1\n", "err unknown_computer");
+    try rig.expect(try std.fmt.bufPrint(&line_buf, "held {d} API.example.com 443 GET /v1\n", .{id}), "err invalid_held");
+    try rig.expect(try std.fmt.bufPrint(&line_buf, "held {d} api.example.com 443 G(T /v1\n", .{id}), "err invalid_held");
+    rig.cl.close();
     try rig.expect("stop\n", "ok");
     try rig.finish();
 }

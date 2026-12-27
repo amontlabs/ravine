@@ -604,6 +604,32 @@ struct QuitPolicyTests {
         ] as [String: Any])
     }
 
+    /// The engine's one code for a computer that is being set up and for a time that is over is told apart by whether
+    /// the time is over: what was shown before the quit may be neither.
+    @Test func aStopThatFailedSaysWhichWayItDid() {
+        let busy = RavineError.failed(.operationUnderWay, message: "operation_under_way")
+        let timedOut = "Timed out waiting for every computer to stop."
+        func why(_ error: RavineError, _ settingUp: [String], _ isTimeOver: Bool) -> String {
+            PresenterBridge.whyNotStopped(error, settingUp: settingUp, isTimeOver: isTimeOver)
+        }
+        #expect(why(busy, ["web"], false) == "web is still setting up and cannot be stopped until setup finishes.")
+        #expect(why(busy, ["web"], true) == timedOut)
+        #expect(why(busy, [], true) == timedOut)
+        // One that began since is known by no name.
+        #expect(why(busy, [], false) == busy.userMessage)
+        #expect(why(.failed(.engineUnreachable, message: ""), ["web"], true) == UserText.notConnected)
+    }
+
+    @Test func anyTimeAQuitIsGivenIsOneThePresenterTakes() {
+        for (limit, ms) in [
+            (Duration.zero, 0), (.milliseconds(1_250), 1_250), (.microseconds(1_999), 1), (.seconds(20), 20_000), (.seconds(-3), 0),
+            (.milliseconds(-1), 0), (.seconds(4_294_967), 4_294_967_000), (.seconds(4_294_968), .max), (.seconds(Int64.max), .max),
+            (.seconds(Int64.min), 0),
+        ] as [(Duration, UInt32)] {
+            #expect(PresenterBridge.milliseconds(limit) == ms, "\(limit)")
+        }
+    }
+
     @Test func disconnectedQuitsAppOnlyWithoutPrompting() {
         let p = Self.projection(computers: [(1, "main", "running")])
         #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitUnconnected)

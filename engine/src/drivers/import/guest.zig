@@ -615,7 +615,7 @@ pub const SshGuest = struct {
         for (session_options) |o| try list.appendSlice(arena, &.{ "-o", o });
         try list.appendSlice(arena, &.{ "-o", try std.fmt.allocPrint(arena, "User={s}", .{g.user}) });
         try list.appendSlice(arena, &.{ "-o", try std.fmt.allocPrint(arena, "HostKeyAlias=ravine-{d}", .{g.computer}) });
-        try list.appendSlice(arena, &.{ "-i", try std.fmt.allocPrint(arena, "{s}/ssh/id_ed25519", .{g.dir}) });
+        try list.appendSlice(arena, &.{ "-o", try std.fmt.allocPrint(arena, "IdentityFile=\"{s}/ssh/id_ed25519\"", .{g.dir}) });
         try list.appendSlice(arena, &.{ "-o", try std.fmt.allocPrint(arena, "UserKnownHostsFile=\"{s}/ssh/known_hosts\"", .{g.dir}) });
         const proxy = if (g.data_dir) |d|
             try std.fmt.allocPrint(arena, "ProxyCommand=\"{s}\" proxy {d} --data \"{s}\"", .{ g.ravine, g.computer, d })

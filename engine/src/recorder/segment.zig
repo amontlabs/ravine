@@ -433,12 +433,12 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
     } else if (consumeLiteral(line, &pos, "\"outside\":\"")) {
         const out_s = scanSimpleJsonStr(line[pos..]) orelse return null;
         pos += out_s.len + 1;
-        if (!consumeLiteral(line, &pos, "}")) return null;
+        if (out_s.len == 0 or !consumeLiteral(line, &pos, "}")) return null;
         source_val.outside = out_s;
     } else if (consumeLiteral(line, &pos, "\"inside\":\"")) {
         const in_s = scanSimpleJsonStr(line[pos..]) orelse return null;
         pos += in_s.len + 1;
-        if (!consumeLiteral(line, &pos, "}")) return null;
+        if (in_s.len == 0 or !consumeLiteral(line, &pos, "}")) return null;
         source_val.inside = in_s;
     } else {
         return null;
@@ -595,8 +595,11 @@ fn parseLineHeadFull(arena: std.mem.Allocator, line: []const u8) LineError!LineH
     const version = v.value orelse return error.Damaged;
     if (std.mem.indexOfScalar(u16, &line_versions_read, version) == null) return error.VersionUnsupported;
     if (bad) return error.Damaged;
+    if (std.mem.indexOfScalar(u8, line, '\n') != null) return error.Damaged;
 
-    const from: FullSource = source orelse .{ .source = .{}, .is_engine = false };
+    const from: FullSource = source orelse return error.Damaged;
+    const is_val = is.value orelse return error.Damaged;
+    if (!std.mem.eql(u8, is_val, "fact") and !std.mem.eql(u8, is_val, "report")) return error.Damaged;
     return .{
         .v = version,
         .seq = seq.value orelse return error.Damaged,
@@ -604,7 +607,7 @@ fn parseLineHeadFull(arena: std.mem.Allocator, line: []const u8) LineError!LineH
         .time = time.value orelse return error.Damaged,
         .computer = computer.value orelse return error.Damaged,
         .source = from.source,
-        .is = is.value orelse return error.Damaged,
+        .is = is_val,
         .kind = kind.value orelse return error.Damaged,
         .source_is_engine = from.is_engine,
     };
@@ -639,9 +642,13 @@ fn parseSourceFull(scanner: *std.json.Scanner, arena: std.mem.Allocator, bad: *b
         }
     }
     const history_ok = if (history.value) |h| isHistoryHex(h) else !history.seen;
+    const is_engine = engine_event.value != null and !outside.seen and !inside.seen and !other and history_ok;
+    const is_outside = if (outside.value) |s| s.len > 0 and !engine_event.seen and !history.seen and !inside.seen and !other else false;
+    const is_inside = if (inside.value) |s| s.len > 0 and !engine_event.seen and !history.seen and !outside.seen and !other else false;
+    if (!(is_engine or is_outside or is_inside)) bad.* = true;
     return .{
         .source = .{ .engine_event = engine_event.value, .history = history.value, .outside = outside.value, .inside = inside.value },
-        .is_engine = engine_event.value != null and !outside.seen and !inside.seen and !other and history_ok,
+        .is_engine = is_engine,
     };
 }
 
@@ -840,5 +847,45 @@ test "a segment shorter than its header is torn at its start, never read past it
     for (0..bytes.len + 1) |len| {
         var frames: Frames = .{ .bytes = bytes[0..len] };
         try std.testing.expectEqual(Frames.Next{ .torn = 0 }, frames.next());
+    }
+}
+
+test "parseLineHeadFull refuses invalid is, missing or invalid source, and raw newlines while preserving VersionUnsupported" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const damaged = [_][]const u8{
+        // Invalid "is"
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"other\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"\",\"kind\":\"gap\"}",
+        // Missing or malformed "source"
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"unknown\":\"x\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\",\"inside\":\"probe\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"inside\":\"\"},\"is\":\"report\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"engine_event\":1,\"history\":\"nothex\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"history\":\"0123456789abcdef0123456789abcdef\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        // Raw unescaped newline in JSON whitespace
+        "{\"v\":1,\n\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+    };
+    for (damaged) |line| {
+        try std.testing.expectError(error.Damaged, parseLineHead(arena.allocator(), line));
+        try std.testing.expectError(error.Damaged, parseLineHeadFull(arena.allocator(), line));
+    }
+
+    // VersionUnsupported still takes precedence over missing fields or raw newline.
+    try std.testing.expectError(error.VersionUnsupported, parseLineHead(arena.allocator(), "{\"v\":3,\n\"is\":\"bogus\"}"));
+
+    // Valid forms with leading whitespace (forcing parseLineHeadFull) succeed.
+    const valid = [_][]const u8{
+        "{ \"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{ \"v\":2,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"inside\":\"probe\"},\"is\":\"report\",\"kind\":\"gap\"}",
+        "{ \"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"engine_event\":7},\"is\":\"fact\",\"kind\":\"gap\"}",
+        "{ \"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{\"engine_event\":7,\"history\":\"0123456789abcdef0123456789abcdef\"},\"is\":\"fact\",\"kind\":\"gap\"}",
+    };
+    for (valid) |line| {
+        const h = try parseLineHead(arena.allocator(), line);
+        try std.testing.expectEqual(@as(u64, 5), h.seq);
     }
 }

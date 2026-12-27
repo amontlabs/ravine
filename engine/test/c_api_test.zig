@@ -156,6 +156,9 @@ test "W4A: every word and bit the header names has the protocol's number" {
     inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.PanelWhere, name))), @as(i64, @field(h, "RAVINE_PANEL_" ++ upper(name))));
     }
+    inline for (@typeInfo(ravine.appcore.validate.TextKind).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(ravine.appcore.validate.TextKind, name))), @as(i64, @field(h, "RAVINE_TEXT_" ++ upper(name))));
+    }
     // Every screen is not one of them.
     inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| try testing.expect(@backingInt(@field(api.PanelWhere, name)) != h.RAVINE_PANEL_ALL);
     inline for (@typeInfo(api.RecordKind).@"enum".field_names) |name| {
@@ -2537,31 +2540,42 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",                  "ravine_client_deinit",         "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",                 "ravine_engine_status",         "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",                  "ravine_computers_setup",       "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",              "ravine_computers_stop",        "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",               "ravine_computers_ssh_info",    "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host",          "ravine_network_read_host",     "ravine_network_unread_host",     "ravine_network_list_hosts",
-    "ravine_secrets_add",                  "ravine_secrets_list",          "ravine_secrets_attach",          "ravine_secrets_detach",
-    "ravine_secrets_delete",               "ravine_checkpoints_create",    "ravine_checkpoints_list",        "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",             "ravine_checkpoints_diff",      "ravine_links_list_pending",      "ravine_links_approve",
-    "ravine_links_deny",                   "ravine_ports_list",            "ravine_ports_open",              "ravine_ports_close",
-    "ravine_record_query",                 "ravine_record_query_pages",    "ravine_record_browse",           "ravine_record_head",
-    "ravine_record_verify",                "ravine_record_opinions",       "ravine_receipts_list",           "ravine_receipts_get",
-    "ravine_receipts_get_between",         "ravine_receipts_export",       "ravine_receipts_export_between", "ravine_extension_manifest_read",
-    "ravine_network_add_rule",             "ravine_extension_files_check", "ravine_extension_refusal_about", "ravine_network_remove_rule",
-    "ravine_network_ask_unlisted",         "ravine_network_list_rules",    "ravine_network_list_asks",       "ravine_network_answer_ask",
-    "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule", "ravine_extensions_list",         "ravine_extensions_inspect",
-    "ravine_extensions_import",            "ravine_extensions_install",    "ravine_extensions_enable",       "ravine_extensions_disable",
-    "ravine_extensions_remove",            "ravine_panels_list",           "ravine_panels_show",             "ravine_computers_import",
-    "ravine_computers_setup_with_copy_in", "ravine_network_grant_service", "ravine_network_revoke_service",  "ravine_network_add_service_rule",
-    "ravine_ports_grant",                  "ravine_ports_revoke",          "ravine_client_open_ssh",         "ravine_client_open_ssh_at",
-    "ravine_client_protocol_version",      "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",
-    "ravine_ssh_include_uninstall",        "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",
-    "ravine_host_sync_ssh",                "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",
-    "ravine_server_install",               "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
+    "ravine_client_init",                  "ravine_client_deinit",           "ravine_buf_free",                 "ravine_client_open",
+    "ravine_client_close",                 "ravine_engine_status",           "ravine_engine_snapshot",          "ravine_engine_follow",
+    "ravine_engine_stop",                  "ravine_computers_setup",         "ravine_computers_list",           "ravine_computers_get",
+    "ravine_computers_start",              "ravine_computers_stop",          "ravine_computers_pause",          "ravine_computers_resume",
+    "ravine_computers_drop",               "ravine_computers_ssh_info",      "ravine_network_set_mode",         "ravine_network_allow_host",
+    "ravine_network_revoke_host",          "ravine_network_read_host",       "ravine_network_unread_host",      "ravine_network_list_hosts",
+    "ravine_secrets_add",                  "ravine_secrets_list",            "ravine_secrets_attach",           "ravine_secrets_detach",
+    "ravine_secrets_delete",               "ravine_checkpoints_create",      "ravine_checkpoints_list",         "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",             "ravine_checkpoints_diff",        "ravine_links_list_pending",       "ravine_links_approve",
+    "ravine_links_deny",                   "ravine_ports_list",              "ravine_ports_open",               "ravine_ports_close",
+    "ravine_record_query",                 "ravine_record_query_pages",      "ravine_record_browse",            "ravine_record_head",
+    "ravine_record_verify",                "ravine_record_opinions",         "ravine_receipts_list",            "ravine_receipts_get",
+    "ravine_receipts_get_between",         "ravine_receipts_export",         "ravine_receipts_export_between",  "ravine_extension_manifest_read",
+    "ravine_network_add_rule",             "ravine_extension_files_check",   "ravine_extension_refusal_about",  "ravine_network_remove_rule",
+    "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",        "ravine_network_answer_ask",
+    "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",          "ravine_extensions_inspect",
+    "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",        "ravine_extensions_disable",
+    "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",              "ravine_computers_import",
+    "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",   "ravine_network_add_service_rule",
+    "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",          "ravine_client_open_ssh_at",
+    "ravine_client_protocol_version",      "ravine_version_info",            "ravine_ssh_include_state",        "ravine_ssh_include_install",
+    "ravine_ssh_include_uninstall",        "ravine_cli_link_state",          "ravine_cli_link_install",         "ravine_cli_link_remove",
+    "ravine_host_sync_ssh",                "ravine_host_drop_ssh",           "ravine_host_platform",            "ravine_server_check",
+    "ravine_server_install",               "ravine_server_uninstall",        "ravine_record_disk_gap_is_loss",  "ravine_ports_preview_key",
+    "ravine_hosts_read",                   "ravine_hosts_change",            "ravine_recipes_list",             "ravine_text_check",
+    "ravine_attach_check",                 "ravine_export_path",             "ravine_preview_check",            "ravine_hosts_infer_name",
+    "ravine_record_read",                  "ravine_line_places",             "ravine_receipt_cut",              "ravine_launcher_resolve",
+    "ravine_launcher_spawn",               "ravine_launcher_lock_free",      "ravine_base_image_status",        "ravine_presenter_open",
+    "ravine_presenter_close",              "ravine_presenter_grain_project", "ravine_presenter_stratum_counts", "ravine_presenter_receipt_aperture",
+    "ravine_presenter_feed_meta",          "ravine_presenter_wake_fd",       "ravine_presenter_poll_versions",  "ravine_presenter_show",
+    "ravine_presenter_act",                "ravine_presenter_read",
 };
+
+test {
+    _ = @import("presenter_c_test.zig");
+}
 
 fn isExported(comptime name: []const u8) bool {
     for (exported) |known| {
@@ -2585,7 +2599,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 96), exported.len);
+    try testing.expectEqual(@as(usize, 122), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2618,6 +2632,11 @@ fn sameToC(comptime Z: type, comptime C: type) bool {
                 }
                 break :blk true;
             },
+            else => false,
+        },
+        .float => Z == C,
+        .array => |za| switch (@typeInfo(C)) {
+            .array => |ca| za.len == ca.len and sameToC(za.child, ca.child),
             else => false,
         },
         // A callback the caller passes, such as `RavineRecordPageFn`.
@@ -3670,6 +3689,59 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     try expectOk(lib("ravine_host_drop_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &drop_out));
     defer _ = lib("ravine_buf_free")(&drop_out);
     try expectHolds(bufText(&drop_out), "\"ok\":true");
+    var hosts_change_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_change")(str(data), str("{\"change\":\"remove\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"\"}}"), &hosts_change_out));
+    defer _ = lib("ravine_buf_free")(&hosts_change_out);
+    try expectHolds(bufText(&hosts_change_out), "\"error\":\"unknown\"");
+    var hosts_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_read")(str(data), &hosts_out));
+    defer _ = lib("ravine_buf_free")(&hosts_out);
+    try expectHolds(bufText(&hosts_out), "\"whole\":true,\"hosts\":[]");
+    var name_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_hosts_infer_name")(str("me@dev.example.com"), &name_out));
+    defer _ = lib("ravine_buf_free")(&name_out);
+    try testing.expectEqualStrings("dev-box", bufText(&name_out));
+    var recipes_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_recipes_list")(str(data), &recipes_out));
+    defer _ = lib("ravine_buf_free")(&recipes_out);
+    try expectHolds(bufText(&recipes_out), "\"recipes\":[],\"earlier_ravine\":[]");
+    try expectOk(lib("ravine_text_check")(h.RAVINE_TEXT_ENV_VAR, str("STRIPE_KEY")));
+    try expectOk(lib("ravine_attach_check")(0, 0, 0));
+    var export_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_export_path")(str("/r.md"), &export_out));
+    defer _ = lib("ravine_buf_free")(&export_out);
+    try testing.expectEqualStrings("/r.md", bufText(&export_out));
+    var preview_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_preview_check")(str(preview_request), &preview_out));
+    defer _ = lib("ravine_buf_free")(&preview_out);
+    try expectHolds(bufText(&preview_out), "\"main_frame\":true");
+    var read_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_record_read")(str(checkpoint_line), .{ .present = false, .value = 0 }, &read_out));
+    defer _ = lib("ravine_buf_free")(&read_out);
+    try expectHolds(bufText(&read_out), "\"tells\":true");
+    var places_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_line_places")(str("{\"lines\":[" ++ checkpoint_line ++ "],\"places\":[]}"), &places_out));
+    defer _ = lib("ravine_buf_free")(&places_out);
+    try expectHolds(bufText(&places_out), "\"at\":{\"checkpoint\":3,\"seq\":5}");
+    var cut_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_receipt_cut")(str(cut_request), &cut_out));
+    defer _ = lib("ravine_buf_free")(&cut_out);
+    try expectHolds(bufText(&cut_out), "\"outcome\":\"cut\"");
+    var launch_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_launcher_resolve")(str(launch_config), &launch_out));
+    defer _ = lib("ravine_buf_free")(&launch_out);
+    try expectHolds(bufText(&launch_out), "\"executable\":\"/bin/sh\"");
+    var pid: i32 = 0;
+    try expectOk(lib("ravine_launcher_spawn")(str("{\"executable\":\"/usr/bin/true\",\"arguments\":[]}"), no_str, str("{}"), &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 0 }, io.proc.wait(pid));
+    var free = false;
+    try expectOk(lib("ravine_launcher_lock_free")(str("/nonexistent/ravine/data"), &free));
+    try testing.expect(free);
+    var image_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try presentedOver(lib);
+    try expectOk(lib("ravine_base_image_status")(str(data), .{ .present = false, .value = 0 }, &image_out));
+    defer _ = lib("ravine_buf_free")(&image_out);
+    try testing.expectEqualStrings("{\"v\":10,\"status\":null}", bufText(&image_out));
     var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
     defer _ = lib("ravine_buf_free")(&plat_out);
@@ -4483,6 +4555,519 @@ test "ravine_ssh_include_state reports local and remote include states and safet
     try expectNoLooseBuffers();
 }
 
+/// Asks for the change `what` of the host whose entry is `entry`, and fails unless the answer names `want`.
+fn expectHostsChange(data: []const u8, what: []const u8, entry: []const u8, want: ?[]const u8) !void {
+    errdefer note("{s} {s}\n", .{ what, entry });
+    var change_buf: [512]u8 = undefined;
+    const change = try std.fmt.bufPrint(&change_buf, "{{\"change\":\"{s}\",\"host\":{{{s}}}}}", .{ what, entry });
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_hosts_change(str(data), str(change), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    var want_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        if (want) |tag| try std.fmt.bufPrint(&want_buf, "{{\"v\":10,\"error\":\"{s}\"}}", .{tag}) else "{\"v\":10,\"error\":null}",
+        bufText(&out),
+    );
+}
+
+/// Fails unless the list of `data` reads as `want`, all after the answer's `"v"`.
+fn expectHosts(data: []const u8, want: []const u8) !void {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_hosts_read(str(data), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":10,"));
+    try testing.expectEqualStrings(want, bufText(&out)["{\"v\":10,".len..]);
+}
+
+test "ravine_hosts_change writes the list ravine_hosts_read gives, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts");
+    defer tmp.remove();
+    const data = tmp.path();
+    const devbox = "\"name\":\"devbox\",\"ssh_target\":\"me@devbox\"";
+    const empty = "\"whole\":true,\"hosts\":[],\"error\":null}";
+    try expectHosts(data, empty);
+
+    // A check answers as an add does and writes nothing, not even the lock's file.
+    try expectHostsChange(data, "check", devbox, null);
+    {
+        const left = try sys.listDir(gpa, data);
+        defer sys.freeNames(gpa, left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+    }
+    // A word of what the host is that does not read is not kept.
+    try expectHostsChange(data, "add", devbox ++ ",\"added_at_ns\":5,\"arch\":\"x86;64\",\"os\":\"linux\"", null);
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null,\"remote_ravine_path\":null,\"added_at_ns\":5,\"last_seen_ns\":null,\"arch\":null,\"os\":\"linux\"}],\"error\":null}");
+
+    // What an update learned: a field left out stays, and the empty data directory is the default one.
+    try expectHostsChange(data, "seen", devbox ++ ",\"last_seen_ns\":9,\"arch\":\"arm64\"", null);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"/srv/ravine\"", null);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_ravine_path\":\"/opt/ravine\"", null);
+    const seen = ",\"remote_ravine_path\":\"/opt/ravine\",\"added_at_ns\":5,\"last_seen_ns\":9,\"arch\":\"arm64\",\"os\":\"linux\"}],\"error\":null}";
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":\"/srv/ravine\"" ++ seen);
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"\"", null);
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null" ++ seen);
+
+    // Refused, and nothing is written: another host has the name, or a path is none.
+    const other = "\"name\":\"devbox\",\"ssh_target\":\"me@other\"";
+    try expectHostsChange(data, "seen", other ++ ",\"last_seen_ns\":10", "unknown");
+    try expectHostsChange(data, "update_path", other ++ ",\"remote_ravine_path\":\"/r\"", "unknown");
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_ravine_path\":\"r\"", "invalid_remote_ravine_path");
+    try expectHostsChange(data, "update_path", devbox ++ ",\"remote_data_dir\":\"/a b\"", "invalid_remote_data_dir");
+    try expectHostsChange(data, "remove", "\"name\":\"mini\",\"ssh_target\":\"\"", "unknown");
+    try expectHosts(data, "\"whole\":true,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null" ++ seen);
+
+    try expectHostsChange(data, "remove", "\"name\":\"devbox\",\"ssh_target\":\"\"", null);
+    try expectHosts(data, empty);
+}
+
+test "ravine_hosts_change refuses the servers ravine refuses, by name, on a check and on an add" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-refused");
+    defer tmp.remove();
+    const data = tmp.path();
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    try sys.mkdirPrivate(ssh_dir);
+    try sys.writeFileAtomic(ssh_dir, "config", "Host web\n");
+    try sys.writeFileAtomic(ssh_dir, "remote.conf", "Host api.devbox\n");
+    // Registered before its name was refused: it stays, and is changed as any other.
+    try sys.writeFileAtomic(data, io.hosts.file_name, "{\"v\":1,\"hosts\":[{\"name\":\"dev\",\"ssh_target\":\"h\",\"added_at_ns\":1}]}");
+    try expectHostsChange(data, "seen", "\"name\":\"dev\",\"ssh_target\":\"h\",\"last_seen_ns\":2", null);
+
+    const cases = [_][2][]const u8{
+        .{ "\"name\":\"local\",\"ssh_target\":\"h\"", "reserved_name" },
+        .{ "\"name\":\"localhost\",\"ssh_target\":\"h\"", "reserved_name" },
+        .{ "\"name\":\"Dev box\",\"ssh_target\":\"h\"", "invalid_name" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"-oProxyCommand=x\"", "invalid_ssh_target" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"h\",\"remote_data_dir\":\"\"", "invalid_remote_data_dir" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"h\",\"remote_ravine_path\":\"/a;id\"", "invalid_remote_ravine_path" },
+        .{ "\"name\":\"dev\",\"ssh_target\":\"h\"", "duplicate" },
+        .{ "\"name\":\"io\",\"ssh_target\":\"h\"", "domain_ending" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"me@WEB\"", "computer_here" },
+        .{ "\"name\":\"box\",\"ssh_target\":\"me@API.DEVBOX\"", "computer_remote" },
+    };
+    for ([_][]const u8{ "check", "add" }) |what| {
+        for (cases) |case| try expectHostsChange(data, what, case[0], case[1]);
+    }
+    var name_buf: [64]u8 = undefined;
+    for (1..io.hosts.hosts_max) |i| {
+        try expectHostsChange(data, "add", try std.fmt.bufPrint(&name_buf, "\"name\":\"h{d}\",\"ssh_target\":\"h\"", .{i}), null);
+    }
+    for ([_][]const u8{ "check", "add" }) |what| try expectHostsChange(data, what, "\"name\":\"last\",\"ssh_target\":\"h\"", "full");
+}
+
+test "a hosts.json with a server not taken is read without it and never written, and one that is no list is damaged" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-damaged");
+    defer tmp.remove();
+    const data = tmp.path();
+    const devbox = "\"name\":\"devbox\",\"ssh_target\":\"me@devbox\"";
+    const change = devbox ++ ",\"last_seen_ns\":2,\"remote_ravine_path\":\"/r\"";
+    const files = [_][3][]const u8{
+        .{
+            "{\"v\":1,\"hosts\":[{" ++ devbox ++ "},{\"name\":\"My Box\",\"ssh_target\":\"h\"}]}",
+            "\"whole\":false,\"hosts\":[{" ++ devbox ++ ",\"remote_data_dir\":null,\"remote_ravine_path\":null,\"added_at_ns\":0,\"last_seen_ns\":null,\"arch\":null,\"os\":null}],\"error\":null}",
+            "not_whole",
+        },
+        .{ "not json", "\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}", "damaged" },
+        .{ "{\"v\":2,\"hosts\":[]}", "\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}", "damaged" },
+    };
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/{s}", .{ data, io.hosts.file_name });
+    for (files) |file| {
+        try sys.writeFileAtomic(data, io.hosts.file_name, file[0]);
+        try expectHosts(data, file[1]);
+        for ([_][]const u8{ "check", "add", "remove", "seen", "update_path" }) |what| try expectHostsChange(data, what, change, file[2]);
+        const kept = try sys.readFileAlloc(gpa, path, 4096);
+        defer gpa.free(kept);
+        try testing.expectEqualStrings(file[0], kept);
+    }
+    // A directory in the file's place cannot be read, and one that is not there takes no lock.
+    try sys.unlink(path);
+    try sys.mkdirPrivate(path);
+    try expectHosts(data, "\"whole\":false,\"hosts\":[],\"error\":\"read_failed\"}");
+    try expectHostsChange("/nonexistent/ravine/data", "add", devbox, "write_failed");
+}
+
+test "ravine_hosts_read and ravine_hosts_change refuse NULL and what is no change, with a message to free" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-args");
+    defer tmp.remove();
+    const data = str(tmp.path());
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    const add = str("{\"change\":\"add\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}");
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectCode(invalid, ravine.ravine_hosts_read(data, null));
+    try expectCode(invalid, ravine.ravine_hosts_change(data, add, null));
+    for ([_]ravine.RavineStr{ nowhere, no_str }) |bad| {
+        try expectCode(invalid, ravine.ravine_hosts_read(bad, &out));
+        try expectCode(invalid, ravine.ravine_hosts_change(bad, add, &out));
+    }
+    try expectCode(invalid, ravine.ravine_hosts_change(data, nowhere, &out));
+    for ([_][]const u8{
+        "",
+        "[]",
+        "{\"change\":\"add\"}",
+        "{\"change\":\"add\",\"host\":[]}",
+        "{\"change\":\"add\",\"host\":{\"name\":\"devbox\"}}",
+        "{\"change\":\"rename\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+        "{\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+        // Seen, and not when.
+        "{\"change\":\"seen\",\"host\":{\"name\":\"devbox\",\"ssh_target\":\"h\"}}",
+    }) |bad| try expectCode(invalid, ravine.ravine_hosts_change(data, str(bad), &out));
+    // None of them touched the directory: not even the lock's file is there.
+    const left = try sys.listDir(gpa, tmp.path());
+    defer sys.freeNames(gpa, left);
+    try testing.expectEqual(@as(usize, 0), left.len);
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "ravine_hosts_infer_name offers a name ravine_hosts_change takes, or none" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-hosts-name");
+    defer tmp.remove();
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    for ([_][2][]const u8{ .{ "me@devbox.ts.net", "devbox" }, .{ "me@dev.example.com", "dev-box" }, .{ "me@10.0.0.7", "" } }) |case| {
+        try expectOk(ravine.ravine_hosts_infer_name(str(case[0]), &out));
+        try testing.expectEqualStrings(case[1], bufText(&out));
+        try expectOk(ravine.ravine_buf_free(&out));
+        if (case[1].len == 0) continue;
+        var entry_buf: [128]u8 = undefined;
+        try expectHostsChange(tmp.path(), "check", try std.fmt.bufPrint(&entry_buf, "\"name\":\"{s}\",\"ssh_target\":\"{s}\"", .{ case[1], case[0] }), null);
+    }
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    try expectCode(invalid, ravine.ravine_hosts_infer_name(str("devbox"), null));
+    try expectCode(invalid, ravine.ravine_hosts_infer_name(.{ .ptr = null, .len = 4 }, &out));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "what a host reads of a record's lines and asks of a receipt is answered without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const after: ravine.RavineOptU64 = .{ .present = true, .value = 4 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_record_read(str("\n{\n" ++ checkpoint_line ++ "\n"), after, &out));
+    try testing.expectEqualStrings(
+        \\{"unreadable":"RecordLine: invalid JSON","after":4,"ordinal":0,"text":"{","text_more":0,"spoken":"{","spoken_more":0}
+        \\{"seq":5,"time_ns":1795860000000000000,"shown":"fact","query":"control","tells":true}
+        \\
+    , bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_record_read(str(""), after, &out));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    try expectOk(ravine.ravine_line_places(str("{\"lines\":[" ++ checkpoint_line ++ "],\"places\":[]}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"at\":{\"checkpoint\":3,\"seq\":5},\"since\":null,\"gaps\":[],\"other_counts\":[]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_receipt_cut(str(cut_request), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"outcome\":\"cut\",\"computer\":null,\"segments\":[{\"computer\":1,\"after\":0,\"through\":5,\"kept\":null}]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_receipt_cut(str("{\"computer\":2,\"from\":1,\"to\":3,\"records\":[]}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"outcome\":\"needs_record\",\"computer\":2,\"segments\":[]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    try expectCode(invalid, ravine.ravine_record_read(str(""), after, null));
+    try expectCode(invalid, ravine.ravine_record_read(nowhere, after, &out));
+    for ([_]*const fn (ravine.RavineStr, ?*ravine.RavineBuf) callconv(.c) ravine.RavineStatus{ ravine.ravine_line_places, ravine.ravine_receipt_cut, ravine.ravine_preview_check }) |ask| {
+        try expectCode(invalid, ask(str("{}"), null));
+        for ([_]ravine.RavineStr{ nowhere, str(""), str("[]"), str("{\"lines\":[1],\"places\":[]}") }) |bad| try expectCode(invalid, ask(bad, &out));
+    }
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "a window finds its engine, starts it, and sees its lock and its image's status, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-launch");
+    defer tmp.remove();
+    const data = tmp.path();
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_launcher_resolve(str(launch_config), &out));
+    try testing.expectEqualStrings(
+        "{\"v\":10,\"plan\":{\"executable\":\"/bin/sh\",\"arguments\":[\"--data\",\"/d\",\"--managed-by-app\",\"--keychain-in-memory\"],\"uses_helper\":false,\"log_path\":null}}",
+        bufText(&out),
+    );
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_launcher_resolve(str("{\"data_dir\":\"/d\",\"environment\":{},\"keychain_in_memory\":false}"), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"plan\":null}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    var log_buf: sys.PathBuf = undefined;
+    const log = try sys.pathZ(&log_buf, "{s}/logs/engine.log", .{data});
+    var pid: i32 = 0;
+    try expectOk(ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[\"-c\",\"echo $HOME >&2; exit 3\"]}"), str(log), str("{\"HOME\":\"/h\"}"), &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 3 }, io.proc.wait(pid));
+    const said = try sys.readFileAlloc(gpa, log, 64);
+    defer gpa.free(said);
+    try testing.expectEqualStrings("/h\n", said);
+    try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_launcher_spawn(str("{\"executable\":\"/nonexistent/engine\",\"arguments\":[]}"), no_str, str("{}"), &pid));
+    try testing.expectEqual(0, pid);
+
+    var free = false;
+    try expectOk(ravine.ravine_launcher_lock_free(str(data), &free));
+    try testing.expect(free);
+    const held = try sys.openDir(data);
+    defer sys.close(held);
+    try sys.lockExclusive(held);
+    try expectOk(ravine.ravine_launcher_lock_free(str(data), &free));
+    try testing.expect(!free);
+
+    var base_buf: sys.PathBuf = undefined;
+    const base = try sys.pathZ(&base_buf, "{s}/base", .{data});
+    try sys.mkdirPrivate(base);
+    const status = "{\"state\":\"offline\",\"downloaded_bytes\":0,\"total_bytes\":9,\"image\":\"Ubuntu\",\"message\":\"No internet connection.\"}";
+    try sys.writeFileAtomic(base, "status.json", status);
+    try expectOk(ravine.ravine_base_image_status(str(data), .{ .present = true, .value = 1 }, &out));
+    try testing.expectEqualStrings("{\"v\":10,\"status\":" ++ status ++ "}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_base_image_status(str(data), .{ .present = true, .value = std.math.maxInt(i64) }, &out));
+    try testing.expectEqualStrings("{\"v\":10,\"status\":null}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    try expectCode(invalid, ravine.ravine_launcher_resolve(str(launch_config), null));
+    for ([_]ravine.RavineStr{ nowhere, str("{}") }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_resolve(bad, &out));
+        try expectCode(invalid, ravine.ravine_launcher_spawn(bad, no_str, str("{}"), &pid));
+    }
+    for ([_]ravine.RavineStr{ nowhere, str("/l\x00/engine.log") }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), bad, str("{}"), &pid));
+    }
+    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, nowhere, &pid));
+    try expectCode(invalid, ravine.ravine_launcher_spawn(str("{\"executable\":\"/bin/sh\",\"arguments\":[]}"), no_str, str("{}"), null));
+    try expectCode(invalid, ravine.ravine_launcher_lock_free(str(data), null));
+    try expectCode(invalid, ravine.ravine_base_image_status(str(data), .{ .present = false, .value = 0 }, null));
+    for ([_]ravine.RavineStr{ nowhere, no_str, str("/nonexistent\x00/data") }) |bad| {
+        try expectCode(invalid, ravine.ravine_launcher_lock_free(bad, &free));
+        try expectCode(invalid, ravine.ravine_base_image_status(bad, .{ .present = false, .value = 0 }, &out));
+    }
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "ravine_recipes_list gives each recipe as registered and names those of an earlier Ravine, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-recipes");
+    defer tmp.remove();
+    const data = str(tmp.path());
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try support.registerRecipe(tmp.path(), "dev", support.recipe_lock);
+    try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
+    try expectOk(ravine.ravine_recipes_list(data, &out));
+    try testing.expectEqualStrings(
+        "{\"v\":10,\"recipes\":[{\"name\":\"dev\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[\"old\"],\"error\":null}",
+        bufText(&out),
+    );
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    // A file where the recipes are to be is no folder of them.
+    var other = try support.TmpDir.make("c-recipes-unread");
+    defer other.remove();
+    try sys.writeFileAtomic(other.path(), "recipes", "");
+    try expectOk(ravine.ravine_recipes_list(str(other.path()), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"recipes\":[],\"earlier_ravine\":[],\"error\":\"read_failed\"}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    try expectCode(invalid, ravine.ravine_recipes_list(data, null));
+    for ([_]ravine.RavineStr{ .{ .ptr = null, .len = 4 }, no_str, str("/tmp\x00/recipes") }) |bad| try expectCode(invalid, ravine.ravine_recipes_list(bad, &out));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+/// A window that names its engine itself.
+const launch_config = "{\"data_dir\":\"/d\",\"executable_dir\":null,\"environment\":{\"RAVINE_ENGINE_BIN\":\"/bin/sh\"},\"keychain_in_memory\":true,\"log_path\":\"/d/engine.log\"}";
+
+/// The line of a checkpoint, as the recorder writes it, and what a host asks of a record that is it alone.
+const checkpoint_line = "{\"v\":1,\"seq\":5,\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\"," ++
+    "\"source\":{\"engine_event\":9},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":3,\"parent\":null,\"taken\":true}";
+const cut_request = "{\"computer\":1,\"from\":null,\"to\":3,\"records\":[{\"computer\":1,\"origin\":{\"set_up\":{}},\"lines\":[" ++ checkpoint_line ++
+    "],\"places\":[],\"held_from\":0,\"first\":5,\"let_go\":null,\"unreadable\":[]}]}";
+
+/// Asks for the preview of computer 7 to load its one open forward.
+const preview_request = "{\"history\":\"0000000000000000000000000000abcd\",\"computer\":7,\"url\":\"http://3000.c7.localhost:49152/\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";
+
+/// Puts a record of two lines, the last the one of checkpoint 3, in the feed of computer 1.
+fn putRecord(_: void, p: *ravine.appcore.presenter.Presenter) anyerror!void {
+    p.mu.lock();
+    defer p.mu.unlock();
+    const f = try p.feedFor(0, 1);
+    var reading: ravine.appcore.feed.Reading = .after(f, 0);
+    defer reading.deinit(p.gpa);
+    try reading.take(p.gpa, comptime tool: {
+        @setEvalBranchQuota(10_000);
+        const source = "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"tool_call\",\"tool\":\"bash\"}\n";
+        break :tool "{\"v\":1,\"seq\":4," ++ checkpoint_line[std.mem.indexOf(u8, checkpoint_line, "\"prev\"").?..std.mem.indexOf(u8, checkpoint_line, "\"source\"").?] ++ source;
+    });
+    try reading.take(p.gpa, checkpoint_line ++ "\n");
+    try f.settle(p.gpa, &reading);
+}
+
+/// Opens a presenter through the functions `lib` gives, and reads all it draws of a record.
+fn presentedOver(comptime of: anytype) !void {
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try testing.expectEqual(0, of("ravine_presenter_open")(config, config.len, &p));
+    try ravine.withPresenter(p, {}, putRecord);
+    const at = io.json.parseRfc3339("2026-11-28T10:00:00.000000000Z").?;
+
+    var meta: ravine.RavineFeedMeta = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_feed_meta")(p, 0, 1, &meta));
+    try testing.expectEqual(5, meta.last_seq);
+    try testing.expectEqual(2, meta.lines);
+    try testing.expectEqual(at, meta.first_ns);
+
+    var columns: [2]ravine.RavineGrainCol = undefined;
+    var len: usize = 0;
+    for ([_]u64{ 0, 3 }) |to| {
+        try testing.expectEqual(0, of("ravine_presenter_grain_project")(p, &.{ .computer = 1, .t0_ns = at, .t1_ns = at, .from_checkpoint = 0, .to_checkpoint = to, .host = 0, .keeps_later = false }, &columns, 2, &len));
+        try testing.expectEqual(2, len);
+        try testing.expectEqual([5]u64{ 0, 1, 0, 0, 0 }, columns[0].counts);
+        try testing.expectEqual(@as(u8, h.RAVINE_GRAIN_CONTROL), columns[0].flags);
+    }
+
+    var counts: ravine.RavineStratumCounts = undefined;
+    var particles: [h.RAVINE_APERTURE_SLOTS]ravine.RavineApertureParticle = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_stratum_counts")(p, 0, 1, at, &counts, &particles, particles.len, &len));
+    try testing.expectEqual(1, len);
+    try testing.expectEqual(1, counts.of_kind[h.RAVINE_LINE_TOOL]);
+    try testing.expectEqualStrings("Tool \u{b7} bash", particles[0].summary[0..particles[0].summary_len]);
+
+    var slots: [2]ravine.RavineReceiptSlot = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_receipt_aperture")(p, 0, 1, 0, 3, &counts, &slots, slots.len, &len));
+    // There are more than there is room for.
+    try testing.expectEqual(h.RAVINE_APERTURE_SLOTS, len);
+    try testing.expectEqual(@as(u32, h.RAVINE_LINE_TOOL), slots[1].kind);
+
+    try testing.expectEqual(0, of("ravine_presenter_show")(p, "{\"computer\":1}", 14));
+    try testing.expect(try io.socket.pollReadable(of("ravine_presenter_wake_fd")(p), 0));
+    var versions: ravine.RavineVersions = undefined;
+    try testing.expectEqual(0, of("ravine_presenter_poll_versions")(p, &versions));
+    try testing.expectEqual(1, versions.record);
+    try testing.expect(!try io.socket.pollReadable(of("ravine_presenter_wake_fd")(p), 0));
+    var id: u64 = 7;
+    const again = "{\"do\":{\"kind\":\"reconnect\"}}";
+    try testing.expectEqual(@backingInt(api.ErrorCode.engine_unreachable), of("ravine_presenter_act")(p, again, again.len, null, 0, &id));
+    try testing.expectEqual(0, id);
+    var line: [1024]u8 = undefined;
+    const inspected = "{\"kind\":\"record_inspector\",\"data\":{\"computer\":1,\"seq\":5}}";
+    try testing.expectEqual(0, of("ravine_presenter_read")(p, inspected, inspected.len, &line, line.len, &len));
+    try expectHolds(line[0..len], "computer_checkpoint");
+    try testing.expectEqual(0, of("ravine_presenter_close")(p, h.RAVINE_QUIT_DETACH, 0));
+    try testing.expectEqual(@backingInt(ravine.Code.invalid_handle), of("ravine_presenter_close")(p, h.RAVINE_QUIT_DETACH, 0));
+}
+
+/// The exported function `name`, not noted as called.
+fn calledDirectly(comptime name: []const u8) *const @TypeOf(@field(ravine, name)) {
+    return &@field(ravine, name);
+}
+
+test "a presenter draws a record into the caller's memory, without a started library, and refuses what it does not know" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try presentedOver(calledDirectly);
+
+    const kinds = [_]c_int{ h.RAVINE_LINE_MODEL, h.RAVINE_LINE_TOOL, h.RAVINE_LINE_FILE, h.RAVINE_LINE_HOST, h.RAVINE_LINE_DENIED, h.RAVINE_LINE_REPORT, h.RAVINE_LINE_GAP, h.RAVINE_LINE_UNREADABLE };
+    for (kinds, std.enums.values(ravine.appcore.grain.Kind)[0..kinds.len]) |of_header, kind| try testing.expectEqual(@as(c_int, @backingInt(kind)), of_header);
+    try testing.expectEqual(ravine.appcore.stratum.slots_max, h.RAVINE_APERTURE_SLOTS);
+    // Another language lays out the same fields with none between them (Blood's `@repr(C, nopad)`).
+    inline for (.{ .{ ravine.RavineVersions, 128 }, .{ ravine.RavineGrainReq, 48 }, .{ ravine.RavineGrainCol, 48 }, .{ ravine.RavineStratumCounts, 64 }, .{ ravine.RavineApertureParticle, 224 }, .{ ravine.RavineReceiptSlot, 16 }, .{ ravine.RavineFeedMeta, 64 } }) |size| comptime {
+        var fields: usize = 0;
+        for (@typeInfo(size[0]).@"struct".field_types) |F| fields += @sizeOf(F);
+        if (fields != @sizeOf(size[0])) @compileError(@typeName(size[0]) ++ " has bytes that are of no field");
+        if (@sizeOf(size[0]) != size[1]) @compileError(@typeName(size[0]) ++ " has another size than the header says");
+    };
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const none = @backingInt(ravine.Code.invalid_handle);
+    const unknown = @backingInt(api.ErrorCode.unknown_computer);
+    var p: ravine.RavinePresenter = 7;
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open("{}", 2, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open(null, 2, &p));
+    try testing.expectEqual(0, p);
+    try testing.expectEqual(invalid, ravine.ravine_presenter_open("{}", 2, &p));
+    const config = "{\"hosts\":[{}]}";
+    try testing.expectEqual(0, ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p, h.RAVINE_QUIT_DETACH, 0);
+    var len: usize = 9;
+    var meta: ravine.RavineFeedMeta = undefined;
+    var counts: ravine.RavineStratumCounts = undefined;
+    const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = 0, .t1_ns = 1, .from_checkpoint = 0, .to_checkpoint = 0, .host = 0, .keeps_later = false };
+    for ([_]struct { u64, i32 }{ .{ p, unknown }, .{ p + 1, none }, .{ 0, none } }) |case| {
+        try testing.expectEqual(case[1], ravine.ravine_presenter_feed_meta(case[0], 0, 1, &meta));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_stratum_counts(case[0], 0, 1, 0, &counts, null, 0, &len));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_receipt_aperture(case[0], 0, 1, 0, 1, &counts, null, 0, &len));
+        try testing.expectEqual(case[1], ravine.ravine_presenter_grain_project(case[0], &asked, null, 0, &len));
+        try testing.expectEqual(0, len);
+    }
+    try testing.expectEqual(unknown, ravine.ravine_presenter_feed_meta(p, 1, 1, &meta));
+    try ravine.withPresenter(p, {}, putRecord);
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 9, &counts, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_feed_meta(p, 0, 1, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_stratum_counts(p, 0, 1, 0, null, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 3, &counts, null, 0, null));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, null, null, 0, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_grain_project(p, &asked, null, 1, &len));
+    // Room said to be where there is none is no room of the caller's.
+    try testing.expectEqual(invalid, ravine.ravine_presenter_stratum_counts(p, 0, 1, 0, &counts, null, 1, &len));
+    try testing.expectEqual(invalid, ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 3, &counts, null, 1, &len));
+    try testing.expectEqual(0, len);
+    // A receipt from a checkpoint to none.
+    var to_none = asked;
+    to_none.from_checkpoint = 3;
+    try testing.expectEqual(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_presenter_grain_project(p, &to_none, null, 0, &len));
+    try testing.expectEqual(unknown, ravine.ravine_presenter_receipt_aperture(p, 0, 8, 3, 0, &counts, null, 0, &len));
+}
+
+/// Fails unless `status` refuses what was checked as `why`.
+fn expectRefused(why: []const u8, status: ravine.RavineStatus) !void {
+    var said = status.message;
+    defer _ = ravine.ravine_buf_free(&said);
+    try testing.expectEqual(@backingInt(api.ErrorCode.invalid_input), status.code);
+    try testing.expectEqualStrings(why, bufText(&said));
+}
+
+test "what a window checks is taken, or refused by the name of why, without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try expectOk(ravine.ravine_text_check(h.RAVINE_TEXT_RULE_PATH, no_str));
+    try expectRefused("ambiguous", ravine.ravine_text_check(h.RAVINE_TEXT_RULE_PATH, str("/a/../b")));
+    try expectRefused("empty", ravine.ravine_text_check(h.RAVINE_TEXT_GUEST_PATH, no_str));
+    try expectRefused("invalid", ravine.ravine_text_check(h.RAVINE_TEXT_LINK, str("https://good.example@evil.example/")));
+
+    const share = engine.core.limits.secrets_per_computer;
+    try expectOk(ravine.ravine_attach_check(share - 1, 0, 0));
+    try expectRefused("computer_full", ravine.ravine_attach_check(share, 0, 0));
+
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    for ([_][]const u8{ "r.md", "/r.md\x00.txt" }) |bad| try expectRefused("not_absolute", ravine.ravine_export_path(str(bad), &out));
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try expectOk(ravine.ravine_preview_check(str(preview_request), &out));
+    try testing.expectEqualStrings("{\"v\":10,\"data_store_id\":\"08566743-0445-81ef-bc95-87b75daf5680\",\"main_frame\":true,\"subframe\":true}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    const invalid = @backingInt(ravine.Code.invalid_argument);
+    const nowhere: ravine.RavineStr = .{ .ptr = null, .len = 4 };
+    for ([_]i32{ 0, -1, h.RAVINE_TEXT_LINK + 1 }) |kind| try expectCode(invalid, ravine.ravine_text_check(kind, str("a")));
+    try expectCode(invalid, ravine.ravine_text_check(h.RAVINE_TEXT_LINK, nowhere));
+    try expectCode(invalid, ravine.ravine_export_path(str("/r.md"), null));
+    try expectCode(invalid, ravine.ravine_export_path(nowhere, &out));
+    try expectCode(invalid, ravine.ravine_preview_check(str(preview_request), null));
+    for ([_]ravine.RavineStr{ nowhere, no_str, str("{}") }) |bad| try expectCode(invalid, ravine.ravine_preview_check(bad, &out));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
 test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work without a started library and surface AliasCollision" {
     ravine.useAllocator(gpa);
     defer ravine.useAllocator(null);
@@ -5255,4 +5840,231 @@ test "ravine_record_browse refuses pre-v10 negotiated engines with not_supported
             &report_count,
         ),
     );
+}
+
+/// An engine that welcomes each connection and answers its reads with `answer`, until it is stopped.
+const ReadsEngine = struct {
+    listen_fd: sys.Fd,
+    /// Writes the reply to a read.
+    answer: *const fn (asked: *const api.Read, reply: *api.ReadReply) void,
+    is_stopped: std.atomic.Value(bool) = .init(false),
+    failed: ?anyerror = null,
+    thread: std.Thread = undefined,
+
+    fn start(self: *ReadsEngine) !void {
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn stop(self: *ReadsEngine) void {
+        self.is_stopped.store(true, .release);
+        self.thread.join();
+        sys.close(self.listen_fd);
+    }
+
+    fn serve(self: *ReadsEngine) void {
+        while (!self.is_stopped.load(.acquire)) self.serveNext() catch |err| {
+            self.failed = err;
+            return;
+        };
+    }
+
+    fn serveNext(self: *ReadsEngine) !void {
+        if (!try io.socket.pollReadable(self.listen_fd, 20)) return;
+        const fd = (try io.socket.acceptNext(self.listen_fd)) orelse return;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const buf = try gpa.create(io.socket.FrameBuf);
+        defer gpa.destroy(buf);
+        const asked = try gpa.create(api.Read);
+        defer gpa.destroy(asked);
+        const reply = try gpa.create(api.ReplyBody);
+        defer gpa.destroy(reply);
+        while (true) {
+            var count: u64 = 0;
+            const msg = switch (io.socket.readFrame(fd, buf, &count)) {
+                .message => |m| m,
+                .closed, .bad, .refuse => return,
+            };
+            switch (msg.header.kind) {
+                .hello => {
+                    const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+                    try io.socket.sendMessage(fd, buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
+                },
+                .register => {
+                    const r: api.Registered = .{ .session = @fromBackingInt(1) };
+                    try io.socket.sendMessage(fd, buf, .registered, 1, 0, &io.socket.no_nonce, &r);
+                },
+                .read => {
+                    try io.socket.decodeBody(.read, &msg, asked);
+                    reply.* = .{ .read = undefined };
+                    self.answer(asked, &reply.read);
+                    // A client that takes no more of an answer closes the connection.
+                    io.socket.sendMessage(fd, buf, .reply, 0, 0, &io.socket.no_nonce, reply) catch return;
+                },
+                else => return error.UnexpectedKind,
+            }
+        }
+    }
+};
+
+/// An allocator that knows every block that is out, and what the block at `watched` held as it was freed.
+const BlocksHeld = struct {
+    mutex: sys.Mutex = .{},
+    blocks: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    watched: usize = 0,
+    freed_as: enum { not_freed, zeroes, other } = .not_freed,
+
+    fn allocator(b: *BlocksHeld) std.mem.Allocator {
+        return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(b: *BlocksHeld) void {
+        b.blocks.deinit(std.heap.smp_allocator);
+    }
+
+    fn of(ctx: *anyopaque) *BlocksHeld {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// How many of the blocks that are out hold `needle`.
+    fn holding(b: *BlocksHeld, needle: []const u8) usize {
+        b.mutex.lock();
+        defer b.mutex.unlock();
+        var n: usize = 0;
+        var it = b.blocks.iterator();
+        while (it.next()) |e| {
+            const p: [*]const u8 = @ptrFromInt(e.key_ptr.*);
+            if (std.mem.indexOf(u8, p[0..e.value_ptr.*], needle) != null) n += 1;
+        }
+        return n;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const b = of(ctx);
+        const p = gpa.rawAlloc(len, alignment, ra) orelse return null;
+        b.mutex.lock();
+        defer b.mutex.unlock();
+        b.blocks.put(std.heap.smp_allocator, @intFromPtr(p), len) catch @panic("no memory for a test's table");
+        return p;
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const b = of(ctx);
+        {
+            b.mutex.lock();
+            defer b.mutex.unlock();
+            if (@intFromPtr(memory.ptr) == b.watched) {
+                b.freed_as = if (std.mem.allEqual(u8, memory, 0)) .zeroes else .other;
+                b.watched = 0;
+            }
+            _ = b.blocks.remove(@intFromPtr(memory.ptr));
+        }
+        gpa.rawFree(memory, alignment, ra);
+    }
+};
+
+const held_key = "PREVIEW-KEY-7781";
+
+fn answerKey(_: *const api.Read, reply: *api.ReadReply) void {
+    reply.* = .{ .ports_preview_key = .{ .key = api.PreviewKeyText.init(held_key) catch unreachable } };
+}
+
+test "the key of a preview is in no memory of the library once its buffer is freed, and every buffer is freed as zeroes" {
+    var held: BlocksHeld = .{};
+    defer held.deinit();
+    var tmp = try support.TmpDir.make("c-key");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: ReadsEngine = .{ .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())), .answer = answerKey };
+    try engine_at.start();
+    defer engine_at.stop();
+    ravine.useAllocator(held.allocator());
+    defer ravine.useAllocator(null);
+    {
+        try expectOk(ravine.ravine_client_init());
+        defer _ = ravine.ravine_client_deinit();
+        var cl: ravine.RavineClient = 0;
+        try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+        defer _ = ravine.ravine_client_close(cl);
+        var out: ravine.RavineBuf = undefined;
+        try expectOk(ravine.ravine_ports_preview_key(cl, 3, &out));
+        try expectHolds(bufText(&out), "\"kind\":\"key\",\"data\":\"" ++ held_key ++ "\"");
+        // The caller's buffer alone has it: not the connection's, nor the reply it was read into.
+        try testing.expectEqual(1, held.holding(held_key));
+        held.watched = @intFromPtr(out.ptr.?);
+        try expectOk(ravine.ravine_buf_free(&out));
+        try testing.expectEqual(.zeroes, held.freed_as);
+        try testing.expectEqual(0, held.holding(held_key));
+        // An empty buffer, and one freed already, are freed as before.
+        try expectOk(ravine.ravine_buf_free(&out));
+    }
+    // A buffer of a call that needs no library started.
+    held.freed_as = .not_freed;
+    var info: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_version_info(&info));
+    held.watched = @intFromPtr(info.ptr.?);
+    try expectOk(ravine.ravine_buf_free(&info));
+    try testing.expectEqual(.zeroes, held.freed_as);
+    // A buffer the caller left to the stop of the library.
+    held.freed_as = .not_freed;
+    try expectOk(ravine.ravine_client_init());
+    var cl: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+    var left: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_ports_preview_key(cl, 3, &left));
+    held.watched = @intFromPtr(left.ptr.?);
+    try expectOk(ravine.ravine_client_close(cl));
+    try testing.expectEqual(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit().code);
+    try testing.expectEqual(.zeroes, held.freed_as);
+}
+
+/// The bytes of JSON one page of `answerDiff` comes to, at least: each byte of a path is written as six.
+const diff_page_json = 48 * api.Path.capacity * "\\u0001".len;
+const diff_pages_over = api.answer_size_max / diff_page_json + 1;
+
+/// A diff of computer 1 of one page, and of any other of more pages than an answer may hold.
+fn answerDiff(asked: *const api.Read, reply: *api.ReadReply) void {
+    const pages: usize = if (@backingInt(asked.call.checkpoints.diff.computer) == 1) 1 else diff_pages_over;
+    reply.* = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } };
+    const list = &reply.checkpoints_diff;
+    const after = asked.call.checkpoints.diff.after;
+    // An engine that cannot say what its record is missing answers with rows.
+    if (after == api.diff_gaps) return;
+    const page = after orelse 0;
+    const row: api.DiffRow = .{ .path = api.Path.init(&@as([api.Path.capacity]u8, @splat(1))) catch unreachable, .kind = .added, .size_before = null, .size_after = null };
+    for (0..48) |_| list.rows.append(row) catch unreachable;
+    if (page + 1 < pages) list.next = page + 1;
+}
+
+test "a list whose pages hold more than an answer may ends with RAVINE_PROTOCOL_VIOLATION and hands out nothing" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-pages");
+    defer tmp.remove();
+    var pbuf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&pbuf, "run"));
+    var engine_at: ReadsEngine = .{ .listen_fd = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path())), .answer = answerDiff };
+    try engine_at.start();
+    defer engine_at.stop();
+    var cl: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &cl));
+    defer _ = ravine.ravine_client_close(cl);
+    var out: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_checkpoints_diff(cl, 1, 1, 2, &out));
+    try testing.expect(out.len > diff_page_json);
+    try expectOk(ravine.ravine_buf_free(&out));
+    var st = ravine.ravine_checkpoints_diff(cl, 2, 1, 2, &out);
+    defer _ = ravine.ravine_buf_free(&st.message);
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expectEqual(@backingInt(ravine.Code.protocol_violation), st.code);
+    try testing.expectEqual(0, out.len);
 }

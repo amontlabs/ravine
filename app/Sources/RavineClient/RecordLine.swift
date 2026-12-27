@@ -24,11 +24,11 @@ public enum RecordFilter: Hashable, Sendable {
 }
 
 /// The kinds a query can ask for, one bit each in `ravine_record_query`'s `kinds`.
-public enum RecordQueryKind: Hashable, Sendable, CaseIterable {
-    case modelCall
-    case toolCall
-    case fileChange
-    case hostReached
+public enum RecordQueryKind: String, Hashable, Sendable, CaseIterable {
+    case modelCall = "model_call"
+    case toolCall = "tool_call"
+    case fileChange = "file_change"
+    case hostReached = "host_reached"
     case control
     case gap
     case report
@@ -270,13 +270,13 @@ public enum RecordScope: Hashable, Sendable {
     case engine
     case computer(UInt64)
 
+    /// `engine`, or a computer's id after a `c`.
     init?(_ text: String) {
         if text == "engine" {
             self = .engine
-            return
-        }
-        guard text.hasPrefix("c"), let id = parseDecimal(text.dropFirst()), id != 0 else { return nil }
-        self = .computer(id)
+        } else if let id = UInt64(text.dropFirst()) {
+            self = .computer(id)
+        } else { return nil }
     }
 }
 
@@ -291,26 +291,141 @@ public enum RecordSource: Hashable, Sendable {
     /// A program inside the computer, by name: a probe, the kernel ring, a report of the
     /// command. Its lines are reports, never facts, and are written in version 2 alone.
     case inside(String)
+
+    init?(_ value: JSONValue?) {
+        guard case .object(let source)? = value else { return nil }
+        if let seq = source["engine_event"]?.uint64Value {
+            self = .engineEvent(seq: seq, history: source["history"]?.stringValue)
+        } else if let who = source["outside"]?.stringValue {
+            self = .outside(who)
+        } else if let who = source["inside"]?.stringValue {
+            self = .inside(who)
+        } else { return nil }
+    }
+}
+
+/// How a connection of a computer went, as its `host_reached` line says.
+public enum HostOutcome: Equatable, Sendable {
+    case reached
+    /// Ravine kept the computer from the host.
+    case refused
+    /// Nobody refused it: the host did not answer, its name is nowhere, or the program left first. `why`
+    /// is the boundary's word for it.
+    case failed(why: String)
+}
+
+/// Where a computer came from.
+public enum ComputerOrigin: Hashable, Sendable {
+    /// Set up from nothing.
+    case setUp
+    /// Forked from `computer` at its checkpoint `checkpoint`.
+    case fork(computer: UInt64, checkpoint: UInt64)
+    /// What the app holds does not say.
+    case unknown
+}
+
+/// Where a line of a helper's source says it belongs: after the checkpoint `since`, in the count `count`.
+public struct LinePlace: Hashable, Sendable {
+    public let source: String
+    public let count: UInt64?
+    public let since: UInt64
+
+    /// As `ravine_line_places` and `ravine_receipt_cut` take it.
+    public var json: String { "{\"source\":\"\(source)\",\"count\":\(count.map(String.init) ?? "null"),\"since\":\(since)}" }
+}
+
+/// What the engine's rules say of a line, as `ravine_record_read` answers it.
+public struct RecordLineReading: Hashable, Sendable {
+    /// What a line is shown as: something Ravine saw, something a program said, or the record's own word
+    /// that something is missing (`StoredKind.shown` in `engine/src/protocol/api.zig`).
+    public enum Shown: String, Hashable, Sendable {
+        case fact, report, gap
+    }
+
+    fileprivate enum Ending: String, Hashable, Sendable {
+        case refused, failed
+    }
+
+    public let shown: Shown
+    fileprivate let query: RecordQueryKind
+    fileprivate let isWrittenBack: Bool
+    fileprivate let ending: Ending?
+    fileprivate let isMoment: Bool
+    /// The line says where others belong: it is kept to cut receipts by.
+    public let tells: Bool
+    public let place: LinePlace?
+    /// Of the line of a computer added: where it came from.
+    public let origin: ComputerOrigin?
+
+    fileprivate init?(_ row: [String: JSONValue], isAdded: Bool) {
+        guard let shown = row["shown"]?.stringValue.flatMap(Shown.init), let query = row["query"]?.stringValue.flatMap(RecordQueryKind.init)
+        else { return nil }
+        self.shown = shown
+        self.query = query
+        isWrittenBack = row["written_back"] != nil
+        ending = row["outcome"]?.stringValue.flatMap(Ending.init)
+        isMoment = row["moment"] != nil
+        tells = row["tells"] != nil
+        if case .object(let place)? = row["place"], let source = place["source"]?.stringValue, let since = place["since"]?.uint64Value {
+            self.place = LinePlace(source: source, count: place["count"]?.uint64Value, since: since)
+        } else { place = nil }
+        guard isAdded else { origin = nil; return }
+        guard case .object(let origin)? = row["origin"] else { self.origin = .unknown; return }
+        if case .object(let fork)? = origin["fork"], let computer = fork["computer"]?.uint64Value, let cp = fork["checkpoint"]?.uint64Value {
+            self.origin = .fork(computer: computer, checkpoint: cp)
+        } else { self.origin = origin["set_up"] == nil ? .unknown : .setUp }
+    }
 }
 
 /// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
 /// source is an engine event is a fact, and only such a line names an engine event's kind.
 extension RecordLine {
     /// Whether the line says that something may be missing from the record: a gap of the disk is one
-    /// only when its reason is a loss, as the engine sorts it (`ravine_record_disk_gap_is_loss`). The log
-    /// a kernel found at its start and wrote in place is none.
+    /// only when its reason is a loss. The log a kernel found at its start and wrote in place is none.
     public var isLoss: Bool {
         switch kind {
-        case .gap, .silence: return true
-        case .diskGap:
-            guard let reason = fields["reason"]?.stringValue else { return true }
-            var loss = true
-            let status = withRavineStr(reason) { ravine_record_disk_gap_is_loss($0, &loss) }
-            var message = status.message
-            _ = consumeBuffer(&message)
-            return loss
-        default: return false
+        case .gap, .silence: true
+        case .diskGap: !reading.isWrittenBack
+        default: false
         }
+    }
+
+    /// The kind a query asks for this line by, as the engine sorts it.
+    var queryKind: RecordQueryKind { reading.query }
+
+    /// How the connection of a `host_reached` line went.
+    public var hostOutcome: HostOutcome {
+        switch reading.ending {
+        case nil: .reached
+        case .refused: .refused
+        case .failed: .failed(why: fields["why"]?.stringValue ?? "")
+        }
+    }
+
+    /// Whether the line is a mark of a checkpoint's moment, which each source of a computer's helper
+    /// writes: a word of Ravine's to itself, by which it puts each line under the checkpoint it came
+    /// before. Nothing happened: only the raw log shows it.
+    public var isMomentMark: Bool { reading.isMoment }
+}
+
+extension RecordLine {
+    /// The line `raw`, which `ravine_record_read` or a presenter read as `row`; nil when `row` is of no line read.
+    init?(raw: UnsafeRawBufferPointer, row: [String: JSONValue]) {
+        guard let timeNs = row["time_ns"]?.int64Value, var members = try? RavineJSON.object(raw) else { return nil }
+        guard let v = members.removeValue(forKey: "v")?.int64Value, let seq = members.removeValue(forKey: "seq")?.uint64Value,
+              let prev = members.removeValue(forKey: "prev")?.stringValue, let time = members.removeValue(forKey: "time")?.stringValue,
+              let computer = members.removeValue(forKey: "computer")?.stringValue.flatMap(RecordScope.init),
+              let source = RecordSource(members.removeValue(forKey: "source")),
+              let isWhat = members.removeValue(forKey: "is")?.stringValue.flatMap(RecordLineIs.init),
+              let kindName = members.removeValue(forKey: "kind")?.stringValue
+        else { return nil }
+        let isEngine = if case .engineEvent = source { true } else { false }
+        let kind = RecordLineKind(rawValue: kindName, fromEngine: isEngine)
+        guard let reading = RecordLineReading(row, isAdded: kind == .event(.computerAdded)) else { return nil }
+        self.init(
+            v: Int(v), seq: seq, prev: prev, time: Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000),
+            timeString: time, timeNs: timeNs, computer: computer, source: source, is: isWhat, kind: kind, fields: members,
+            raw: String(decoding: raw, as: UTF8.self), reading: reading)
     }
 }
 
@@ -318,9 +433,6 @@ public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
     public static let formatVersion = 1
-    /// The newest version this build reads: version 2 adds sources inside the computer,
-    /// `{"inside":...}`, and only their lines are written in it.
-    public static let newestVersion = 2
 
     public let v: Int
     public let seq: UInt64
@@ -340,6 +452,7 @@ public struct RecordLine: Hashable, Sendable {
     public let fields: [String: JSONValue]
     /// The line as stored.
     public let raw: String
+    public let reading: RecordLineReading
 
     public var computerId: UInt64? { fields["computer_id"]?.uint64Value }
     public var operationKind: OperationKind? { fields["operation_kind"]?.stringValue.flatMap(OperationKind.init(rawValue:)) }
@@ -348,17 +461,6 @@ public struct RecordLine: Hashable, Sendable {
     public var taken: Bool? { fields["taken"]?.boolValue }
     /// For `computer_checkpoint`: the text the checkpoint was asked for with, if any.
     public var label: String? { fields["label"]?.stringValue }
-    /// Whether the line is a mark of a checkpoint's moment, which each source of a computer's helper
-    /// writes: a word of Ravine's to itself, by which it puts each line under the checkpoint it came
-    /// before. Nothing happened: only the raw log shows it (`engine/src/receipts/tap.zig`, `isMark`).
-    public var isMomentMark: Bool {
-        guard kind == .control, fields["control"]?.stringValue == "checkpoint_moment" else { return false }
-        return switch (source) {
-        case .outside("boundary"), .outside("disk_tap"), .inside("kernel_ring"), .inside("cli_report"): true
-        default: false
-        }
-    }
-
     /// The engine event a fact of source `engine_event` records, read back from its fields.
     /// nil for any other line. Fails for a line that does not carry every field of its event,
     /// as the lines of the first version do not, with one exception: a `computer_added` line of a
@@ -405,25 +507,22 @@ public struct RecordLine: Hashable, Sendable {
     /// Reads one line. Fails on anything that is not a whole line of version 1, or of version 2
     /// with a source inside the computer that says it is a report.
     public static func decode(line: String) throws(RavineError) -> RecordLine {
-        var copy = line
-        let result: Result<RecordLine, RavineError> = copy.withUTF8 { bytes in
-            Result { () throws(RavineError) -> RecordLine in
-                var parser = RecordJSONParser(bytes: bytes)
-                try parser.parseRecordLine()
-                return try parser.finishRecordLine(raw: line)
-            }
+        let entries = decodeEntries(Data(line.utf8))
+        guard let entry = entries.first, entries.count == 1 else { throw .decodingFailed("RecordLine: not one line") }
+        switch entry {
+        case .line(let line): return line
+        case .unreadable(let line): throw line.error
         }
-        return try result.get()
     }
 
     /// Reads the lines `ravine_record_query` hands out: one per line, empty lines skipped.
     public static func decodeLines(_ data: Data) throws(RavineError) -> [RecordLine] {
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw .decodingFailed("RecordLine: text is not UTF-8")
-        }
         var lines: [RecordLine] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            lines.append(try decode(line: String(line)))
+        for entry in decodeEntries(data) {
+            switch entry {
+            case .line(let line): lines.append(line)
+            case .unreadable(let line): throw line.error
+            }
         }
         return lines
     }
@@ -437,357 +536,6 @@ public struct RecordEventDecoder {
 
     public func decode(_ line: RecordLine) throws(RavineError) -> RavineEvent? {
         try line.engineEvent(decoder: decoder)
-    }
-}
-
-/// Single-pass strict UTF-8 JSON parser for record lines: enforces UTF-8/no-NUL, bounded depth
-/// (`<= RavineJSON.maxDepth`), canonical top-level `"source"` (no duplicates, and
-/// `engine_event` written with digits alone, since Zig's `std.json` reads `3.0` as a float),
-/// and extracts the 8 common fields directly without a throwaway dictionary.
-private struct RecordJSONParser {
-    private static let syntaxError = RavineError.decodingFailed("RecordLine: invalid JSON")
-    private static let notUTF8Error = RavineError.decodingFailed("JSON is not UTF-8")
-    private static let tooDeepError = RavineError.decodingFailed("JSON nesting too deep")
-
-    enum SourceState { case missing, notObject, invalid, valid(RecordSource) }
-    enum TopKey { case v, seq, prev, time, computer, source, `is`, kind, other(String) }
-
-    let bytes: UnsafeBufferPointer<UInt8>
-    var pos = 0
-    var v, seq, prev, time, computer, isVal, kind: JSONValue?
-    var source: SourceState = .missing
-    var sourceCount = 0
-    var fields: [String: JSONValue] = [:]
-
-    mutating func parseRecordLine(seqOnly: Bool = false) throws(RavineError) {
-        guard let first = bytes.first else { throw Self.syntaxError }
-        if first >= 0x80 || first == 0 { throw Self.notUTF8Error }
-        try skipWS()
-        try parseObjectMembers(depth: 1) { p throws(RavineError) in
-            let key = try p.parseTopKey(seqOnly: seqOnly)
-            try p.expectColon()
-            if seqOnly {
-                if case .seq = key { p.seq = try p.parseValue(depth: 1) } else { _ = try p.parseValue(depth: 1) }
-                return
-            }
-            switch key {
-            case .v: p.v = try p.parseValue(depth: 1)
-            case .seq: p.seq = try p.parseValue(depth: 1)
-            case .prev: p.prev = try p.parseValue(depth: 1)
-            case .time: p.time = try p.parseValue(depth: 1)
-            case .computer: p.computer = try p.parseValue(depth: 1)
-            case .source:
-                p.sourceCount += 1
-                try p.parseSource(depth: 1)
-            case .is: p.isVal = try p.parseValue(depth: 1)
-            case .kind: p.kind = try p.parseValue(depth: 1)
-            case .other(let name): p.fields[name] = try p.parseValue(depth: 1)
-            }
-        }
-        try skipWS()
-        guard pos == bytes.count else { throw Self.syntaxError }
-    }
-
-    func finishRecordLine(raw: String) throws(RavineError) -> RecordLine {
-        func fail(_ what: String) -> RavineError { .decodingFailed("RecordLine: \(what)") }
-        guard let vNum = v?.int64Value else { throw fail("no v") }
-        guard vNum >= Int64(RecordLine.formatVersion), vNum <= Int64(RecordLine.newestVersion) else {
-            throw .unsupportedVersion(Int(clamping: vNum))
-        }
-        guard let seqNum = seq?.uint64Value else { throw fail("no seq") }
-        guard let prevText = prev?.stringValue, isLowerHex(prevText, count: 64) else { throw fail("no prev") }
-        guard let timeStr = time?.stringValue, let timeNs = parseRFC3339(timeStr) else { throw fail("no time") }
-        guard let scopeText = computer?.stringValue, let scope = RecordScope(scopeText) else { throw fail("no computer") }
-        let parsedSource: RecordSource
-        switch source {
-        case .missing, .notObject: throw fail("no source")
-        case .invalid: throw fail("unknown source")
-        case .valid(let s): parsedSource = s
-        }
-        guard let isText = isVal?.stringValue, let isVal = RecordLineIs(rawValue: isText) else { throw fail("no is") }
-        let fromEngine = if case .engineEvent = parsedSource { true } else { false }
-        let fromInside = if case .inside = parsedSource { true } else { false }
-        // The recorder writes every engine event as a fact.
-        guard !fromEngine || isVal == .fact else { throw fail("an engine event that is a report") }
-        // A program inside the computer only ever reports: a line of it that says it is a fact
-        // is not one Ravine wrote. Its lines, and only its, are of version 2.
-        guard !fromInside || isVal == .report else { throw fail("a source inside the computer that says it is a fact") }
-        guard fromInside == (vNum == 2) else { throw fail("a source inside the computer is written in version 2 alone") }
-        guard let kindText = kind?.stringValue else { throw fail("no kind") }
-        return RecordLine(
-            v: Int(vNum), seq: seqNum, prev: prevText,
-            time: Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000),
-            timeString: timeStr, timeNs: timeNs, computer: scope, source: parsedSource, is: isVal,
-            kind: RecordLineKind(rawValue: kindText, fromEngine: fromEngine), fields: fields, raw: raw)
-    }
-
-    private mutating func parseSource(depth: Int) throws(RavineError) {
-        guard pos < bytes.count else { throw Self.syntaxError }
-        if sourceCount > 1 { _ = try parseValue(depth: depth); source = .invalid; return }
-        if bytes[pos] != 0x7B { _ = try parseValue(depth: depth); source = .notObject; return }
-        let nextDepth = depth + 1
-        var seen: UInt8 = 0 // bit0=outside, bit1=inside, bit2=engine_event, bit3=history
-        var outsideName, insideName, historyHex: String?
-        var engineSeq: UInt64?
-        var valid = true
-        try parseObjectMembers(depth: nextDepth) { p throws(RavineError) in
-            let key = try p.parseString()
-            try p.expectColon()
-            let tokStart = p.pos
-            let val = try p.parseValue(depth: nextDepth)
-            switch key {
-            case "outside":
-                if (seen & 1) != 0 { valid = false }; seen |= 1
-                if case .string(let s) = val { outsideName = s } else { valid = false }
-            case "inside":
-                if (seen & 2) != 0 { valid = false }; seen |= 2
-                if case .string(let s) = val { insideName = s } else { valid = false }
-            case "engine_event":
-                if (seen & 4) != 0 { valid = false }; seen |= 4
-                let digits = tokStart < p.pos && (tokStart..<p.pos).allSatisfy { p.bytes[$0] >= 0x30 && p.bytes[$0] <= 0x39 }
-                if digits, let u = val.uint64Value { engineSeq = u } else { valid = false }
-            case "history":
-                if (seen & 8) != 0 { valid = false }; seen |= 8
-                if case .string(let s) = val, HistoryId(hex: s) != nil { historyHex = s } else { valid = false }
-            default: valid = false
-            }
-        }
-        if !valid { source = .invalid }
-        else if seen == 1, let n = outsideName { source = .valid(.outside(n)) }
-        else if seen == 2, let n = insideName { source = .valid(.inside(n)) }
-        else if (seen == 4 || seen == 12), let s = engineSeq { source = .valid(.engineEvent(seq: s, history: historyHex)) }
-        else { source = .invalid }
-    }
-
-    private mutating func parseObjectMembers(depth: Int, _ member: (inout RecordJSONParser) throws(RavineError) -> Void) throws(RavineError) {
-        if depth > RavineJSON.maxDepth { throw Self.tooDeepError }
-        guard pos < bytes.count, bytes[pos] == 0x7B else { throw Self.syntaxError }
-        pos += 1; try skipWS()
-        if pos < bytes.count, bytes[pos] == 0x7D { pos += 1; return }
-        while true {
-            try member(&self)
-            try skipWS()
-            guard pos < bytes.count else { throw Self.syntaxError }
-            let sep = bytes[pos]; pos += 1
-            if sep == 0x2C { try skipWS(); continue }
-            if sep == 0x7D { return }
-            throw Self.syntaxError
-        }
-    }
-
-    @inline(__always)
-    private mutating func expectColon() throws(RavineError) {
-        try skipWS()
-        guard pos < bytes.count, bytes[pos] == 0x3A else { throw Self.syntaxError }
-        pos += 1; try skipWS()
-    }
-
-    @inline(__always)
-    private mutating func skipWS() throws(RavineError) {
-        while pos < bytes.count {
-            let b = bytes[pos]
-            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { pos += 1 }
-            else if b == 0 { throw Self.notUTF8Error }
-            else { return }
-        }
-    }
-
-    /// Scans a JSON string; returns raw UTF-8 byte range when unescaped, or decoded String when escaped.
-    private enum RawStr { case slice(Range<Int>), decoded(String) }
-
-    private mutating func scanString() throws(RavineError) -> RawStr {
-        guard pos < bytes.count, bytes[pos] == 0x22 else { throw Self.syntaxError }
-        pos += 1
-        let start = pos
-        while pos < bytes.count {
-            let b = bytes[pos]
-            if b == 0x22 { let end = pos; pos += 1; return .slice(start..<end) }
-            if b == 0x5C { return .decoded(try parseEscapedString(prefix: start..<pos)) }
-            if b < 0x20 { throw b == 0 ? Self.notUTF8Error : Self.syntaxError }
-            pos += 1
-        }
-        throw Self.syntaxError
-    }
-
-    private mutating func parseString() throws(RavineError) -> String {
-        switch try scanString() {
-        case .slice(let r): String(decoding: bytes[r], as: UTF8.self)
-        case .decoded(let s): s
-        }
-    }
-
-    private mutating func parseTopKey(seqOnly: Bool) throws(RavineError) -> TopKey {
-        @inline(__always) func eq(_ r: Range<Int>, _ lit: StaticString) -> Bool {
-            lit.withUTF8Buffer { b in (0..<b.count).allSatisfy { bytes[r.lowerBound + $0] == b[$0] } }
-        }
-        switch try scanString() {
-        case .slice(let r):
-            switch r.count {
-            case 1 where bytes[r.lowerBound] == UInt8(ascii: "v"): return .v
-            case 2 where eq(r, "is"): return .is
-            case 3 where eq(r, "seq"): return .seq
-            case 4:
-                if eq(r, "prev") { return .prev }
-                if eq(r, "time") { return .time }
-                if eq(r, "kind") { return .kind }
-            case 6 where eq(r, "source"): return .source
-            case 8 where eq(r, "computer"): return .computer
-            default: break
-            }
-            return seqOnly ? .other("") : .other(String(decoding: bytes[r], as: UTF8.self))
-        case .decoded(let s):
-            return switch s {
-            case "v": .v; case "seq": .seq; case "prev": .prev; case "time": .time
-            case "computer": .computer; case "source": .source; case "is": .is; case "kind": .kind
-            default: .other(s)
-            }
-        }
-    }
-
-    private mutating func parseValue(depth: Int) throws(RavineError) -> JSONValue {
-        guard pos < bytes.count else { throw Self.syntaxError }
-        switch bytes[pos] {
-        case 0: throw Self.notUTF8Error
-        case 0x22: return .string(try parseString())
-        case 0x7B:
-            var dict: [String: JSONValue] = [:]
-            try parseObjectMembers(depth: depth + 1) { p throws(RavineError) in
-                let k = try p.parseString(); try p.expectColon(); dict[k] = try p.parseValue(depth: depth + 1)
-            }
-            return .object(dict)
-        case 0x5B:
-            if depth + 1 > RavineJSON.maxDepth { throw Self.tooDeepError }
-            pos += 1; try skipWS()
-            var arr: [JSONValue] = []
-            if pos < bytes.count, bytes[pos] == 0x5D { pos += 1; return .array(arr) }
-            while true {
-                arr.append(try parseValue(depth: depth + 1)); try skipWS()
-                guard pos < bytes.count else { throw Self.syntaxError }
-                let sep = bytes[pos]; pos += 1
-                if sep == 0x2C { try skipWS(); continue }
-                if sep == 0x5D { return .array(arr) }
-                throw Self.syntaxError
-            }
-        case UInt8(ascii: "t"): try expectLiteral("true"); return .bool(true)
-        case UInt8(ascii: "f"): try expectLiteral("false"); return .bool(false)
-        case UInt8(ascii: "n"): try expectLiteral("null"); return .null
-        case UInt8(ascii: "-"), 0x30...0x39: return try parseNumber()
-        default: throw Self.syntaxError
-        }
-    }
-
-    private mutating func expectLiteral(_ lit: StaticString) throws(RavineError) {
-        let err: RavineError? = lit.withUTF8Buffer { buf in
-            for i in 0..<buf.count {
-                guard pos + i < bytes.count else { return Self.syntaxError }
-                let b = bytes[pos + i]
-                if b != buf[i] { return b == 0 ? Self.notUTF8Error : Self.syntaxError }
-            }
-            return nil
-        }
-        if let err { throw err }
-        pos += lit.utf8CodeUnitCount
-    }
-
-    private mutating func parseEscapedString(prefix: Range<Int>) throws(RavineError) -> String {
-        var out: [UInt8] = []; out.reserveCapacity(prefix.count + 16); out.append(contentsOf: bytes[prefix])
-        while pos < bytes.count {
-            let b = bytes[pos]
-            if b == 0x22 { pos += 1; return String(decoding: out, as: UTF8.self) }
-            if b == 0x5C {
-                pos += 1
-                guard pos < bytes.count else { throw Self.syntaxError }
-                let esc = bytes[pos]; pos += 1
-                switch esc {
-                case 0x22, 0x5C, 0x2F: out.append(esc)
-                case UInt8(ascii: "b"): out.append(0x08)
-                case UInt8(ascii: "f"): out.append(0x0C)
-                case UInt8(ascii: "n"): out.append(0x0A)
-                case UInt8(ascii: "r"): out.append(0x0D)
-                case UInt8(ascii: "t"): out.append(0x09)
-                case UInt8(ascii: "u"):
-                    let u1 = try readHex4()
-                    let code: UInt32
-                    if (0xD800...0xDBFF).contains(u1) {
-                        guard pos + 2 <= bytes.count, bytes[pos] == 0x5C, bytes[pos + 1] == UInt8(ascii: "u") else { throw Self.syntaxError }
-                        pos += 2
-                        let u2 = try readHex4()
-                        guard (0xDC00...0xDFFF).contains(u2) else { throw Self.syntaxError }
-                        code = 0x10000 + (UInt32(u1 - 0xD800) << 10) + UInt32(u2 - 0xDC00)
-                    } else if (0xDC00...0xDFFF).contains(u1) { throw Self.syntaxError }
-                    else { code = UInt32(u1) }
-                    guard let scalar = Unicode.Scalar(code) else { throw Self.syntaxError }
-                    out.append(contentsOf: scalar.utf8)
-                case 0: throw Self.notUTF8Error
-                default: throw Self.syntaxError
-                }
-                continue
-            }
-            if b < 0x20 { throw b == 0 ? Self.notUTF8Error : Self.syntaxError }
-            out.append(b); pos += 1
-        }
-        throw Self.syntaxError
-    }
-
-    private mutating func readHex4() throws(RavineError) -> UInt16 {
-        guard pos + 4 <= bytes.count else { throw Self.syntaxError }
-        var val: UInt16 = 0
-        for _ in 0..<4 {
-            let b = bytes[pos]; pos += 1
-            let d: UInt16
-            if b >= 0x30 && b <= 0x39 { d = UInt16(b - 0x30) }
-            else if b >= 0x61 && b <= 0x66 { d = UInt16(b - 0x57) }
-            else if b >= 0x41 && b <= 0x46 { d = UInt16(b - 0x37) }
-            else { throw b == 0 ? Self.notUTF8Error : Self.syntaxError }
-            val = (val << 4) | d
-        }
-        return val
-    }
-
-    private mutating func parseNumber() throws(RavineError) -> JSONValue {
-        let start = pos
-        let neg = bytes[pos] == UInt8(ascii: "-")
-        if neg { pos += 1 }
-        guard pos < bytes.count else { throw Self.syntaxError }
-        let intStart = pos
-        if bytes[pos] == 0x30 {
-            pos += 1
-            if pos < bytes.count, bytes[pos] >= 0x30, bytes[pos] <= 0x39 { throw Self.syntaxError }
-        } else if bytes[pos] >= 0x31, bytes[pos] <= 0x39 {
-            while pos < bytes.count, bytes[pos] >= 0x30, bytes[pos] <= 0x39 { pos += 1 }
-        } else { throw bytes[pos] == 0 ? Self.notUTF8Error : Self.syntaxError }
-        var isFloat = false
-        if pos < bytes.count, bytes[pos] == UInt8(ascii: ".") {
-            isFloat = true; pos += 1; let s = pos
-            while pos < bytes.count, bytes[pos] >= 0x30, bytes[pos] <= 0x39 { pos += 1 }
-            guard pos > s else { throw Self.syntaxError }
-        }
-        if pos < bytes.count, bytes[pos] == UInt8(ascii: "e") || bytes[pos] == UInt8(ascii: "E") {
-            isFloat = true; pos += 1
-            if pos < bytes.count, bytes[pos] == UInt8(ascii: "+") || bytes[pos] == UInt8(ascii: "-") { pos += 1 }
-            let s = pos
-            while pos < bytes.count, bytes[pos] >= 0x30, bytes[pos] <= 0x39 { pos += 1 }
-            guard pos > s else { throw Self.syntaxError }
-        }
-        if !isFloat {
-            var acc: UInt64 = 0, overflow = false
-            for i in intStart..<pos {
-                let (m, o1) = acc.multipliedReportingOverflow(by: 10)
-                let (s, o2) = m.addingReportingOverflow(UInt64(bytes[i] - 0x30))
-                if o1 || o2 { overflow = true; break }
-                acc = s
-            }
-            if !overflow {
-                if neg {
-                    if acc <= UInt64(Int64.max) { return .int(-Int64(acc)) }
-                    if acc == UInt64(Int64.max) &+ 1 { return .int(Int64.min) }
-                } else {
-                    return acc <= UInt64(Int64.max) ? .int(Int64(acc)) : .uint(acc)
-                }
-            }
-        }
-        guard let d = Double(String(decoding: bytes[start..<pos], as: UTF8.self)), d.isFinite else { throw Self.syntaxError }
-        return .double(d)
     }
 }
 
@@ -817,112 +565,40 @@ public struct UnreadableRecordLine: Hashable, Sendable {
     public let shownText: String
     /// The shorter start VoiceOver reads: at most `spokenCharacters`.
     public let spokenText: String
+    /// The version the line says it is of, when that is one this build does not read.
+    let version: Int?
 
-    /// How much of a line is shown, and read aloud.
+    /// How much of a line is shown, and read aloud (`engine/src/appcore/record_rows.zig`).
     public static let shownCharacters = 2_000
     public static let spokenCharacters = 200
 
-    /// `bytes` is the line as stored, which the previews are read from, so that a byte that is
-    /// not UTF-8 shows as itself and the bytes left out are counted as stored; without it, the
-    /// bytes of `raw`.
-    public init(
-        seq: UInt64?, after: UInt64?, ordinal: Int = 0, raw: String, byteCount: Int? = nil, reason: String,
-        bytes: Data? = nil
-    ) {
-        self.seq = seq
-        self.after = after
-        self.ordinal = seq == nil ? ordinal : 0
-        self.raw = raw
-        self.byteCount = max(byteCount ?? 0, raw.utf8.count)
-        self.reason = reason
-        if let bytes {
-            shownText = Self.preview(bytes, Self.shownCharacters)
-            spokenText = Self.preview(bytes, Self.spokenCharacters)
-        } else {
-            shownText = Self.preview(raw.utf8, Self.shownCharacters)
-            spokenText = Self.preview(raw.utf8, Self.spokenCharacters)
-        }
-    }
-
-    private static func preview(_ bytes: some Collection<UInt8>, _ max: Int) -> String {
-        let (start, more) = escapedPrefix(of: bytes, maxCharacters: max)
-        return more > 0 ? "\(start)… (\(more.formatted()) more bytes)" : start
-    }
+    var error: RavineError { version.map(RavineError.unsupportedVersion) ?? .decodingFailed(reason) }
 
     /// Where the line stands in its record: at its own number, or just after the line it follows.
     public var position: RecordPosition {
         if let seq { return RecordPosition(seq: seq, sub: 0) }
         return RecordPosition(seq: after, sub: 1 + ordinal)
     }
+}
 
-    /// The start of the line as text that shows every character, at most `maxCharacters` of
-    /// it, and how many bytes of the line come after what it shows. A control character, a
-    /// backslash, and a character that is invisible or turns text around are written as escapes,
-    /// as `engine/src/io/printable.zig` shows text, so nothing in the line can pass for
-    /// something else on screen. Only the start is read: a line of a megabyte costs what it shows.
-    public func escapedPrefix(maxCharacters: Int) -> (text: String, moreBytes: Int) {
-        Self.escapedPrefix(of: raw.utf8, maxCharacters: maxCharacters)
-    }
-
-    /// `escapedPrefix` of the bytes of a line as stored: a byte that is not UTF-8 is written
-    /// `\xNN`, as `engine/src/io/printable.zig` writes it, and the bytes left out are those of the
-    /// line as stored.
-    public static func escapedPrefix(of bytes: some Collection<UInt8>, maxCharacters: Int) -> (text: String, moreBytes: Int) {
-        var out = ""
-        var shown = 0
-        var used = 0
-        var at = bytes.startIndex
-        var parser = Unicode.UTF8.ForwardParser()
-        var input = bytes.makeIterator()
-        reading: while true {
-            let piece: String
-            let length: Int
-            switch parser.parseScalar(from: &input) {
-            case .emptyInput:
-                break reading
-            case .error(let n):
-                // One escape for each byte the parser could not read.
-                piece = bytes[at..<bytes.index(at, offsetBy: n)].map { "\\x\(String($0, radix: 16).leftPadded(to: 2))" }.joined()
-                length = n
-            case .valid(let encoded):
-                let scalar = Unicode.UTF8.decode(encoded)
-                length = encoded.count
-                switch scalar {
-                case "\\": piece = "\\\\"
-                case "\n": piece = "\\n"
-                case "\r": piece = "\\r"
-                case "\t": piece = "\\t"
-                default:
-                    piece = isShown(scalar.value) ? String(scalar) : "\\u{\(String(scalar.value, radix: 16))}"
-                }
-            }
-            if shown + piece.count > maxCharacters { break }
-            out += piece
-            shown += piece.count
-            used += length
-            at = bytes.index(at, offsetBy: length)
+extension UnreadableRecordLine {
+    /// The line `stored`, as the library's `row` says of it; `ordinal` counts from the first line with no
+    /// number after the same line.
+    init(stored: UnsafeRawBufferPointer, row: [String: JSONValue], after: UInt64?, ordinal: Int) {
+        seq = row["seq"]?.uint64Value
+        self.after = after
+        self.ordinal = seq == nil ? ordinal : 0
+        raw = String(decoding: stored, as: UTF8.self)
+        byteCount = max(stored.count, raw.utf8.count)
+        version = row["v"]?.int64Value.map(Int.init)
+        reason = version.map { "RecordLine: version \($0), which this app does not read" }
+            ?? row["unreadable"]?.stringValue ?? "the library did not read it"
+        func start(_ key: String) -> String {
+            let text = row[key]?.stringValue ?? "", more = row[key + "_more"]?.uint64Value ?? 0
+            return more > 0 ? "\(text)… (\(more.formatted()) more bytes)" : text
         }
-        return (out, bytes.count - used)
-    }
-
-    /// Whether a character is shown as itself: printable ASCII, or one past the C1 controls
-    /// that is not invisible. The same set as `isShown` in `engine/src/io/printable.zig`.
-    static func isShown(_ v: UInt32) -> Bool {
-        if v >= 0x20 && v < 0x7F { return true }
-        return v >= 0xA0 && !isInvisible(v)
-    }
-
-    /// The characters that show nothing, join or turn text around: `isInvisible` in
-    /// `engine/src/io/printable.zig`.
-    static func isInvisible(_ v: UInt32) -> Bool {
-        switch v {
-        case 0xAD, 0x34F, 0x61C, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F,
-             0x2028...0x202E, 0x2060...0x206F, 0x3164, 0xFE00...0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0...0xFFFB,
-             0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF:
-            true
-        default:
-            false
-        }
+        shownText = start("text")
+        spokenText = start("spoken")
     }
 }
 
@@ -985,25 +661,6 @@ extension RecordLine {
         var decoder = RecordEntryDecoder(after: after)
         return decoder.decode(data)
     }
-
-    /// The number a line this build cannot read still names: its top-level `seq`, when the line
-    /// is a JSON object of bounded depth.
-    static func seqOfUnreadable(_ data: Data) -> UInt64? {
-        guard var text = String(data: data, encoding: .utf8) else { return nil }
-        return text.withUTF8 { bytes in
-            var parser = RecordJSONParser(bytes: bytes)
-            guard (try? parser.parseRecordLine(seqOnly: true)) != nil else { return nil }
-            return parser.seq?.uint64Value
-        }
-    }
-
-    static func describe(_ error: RavineError) -> String {
-        switch error {
-        case .decodingFailed(let what): what
-        case .unsupportedVersion(let v): "RecordLine: version \(v), which this app does not read"
-        default: "\(error)"
-        }
-    }
 }
 
 /// Reads the lines of one record query as they come, page after page: a line with no number of
@@ -1019,96 +676,38 @@ public struct RecordEntryDecoder: Sendable {
     }
 
     /// The lines of one page, whole lines each ending in a newline; empty lines are skipped.
-    public mutating func decode(_ data: Data) -> [RecordEntry] {
-        data.withUnsafeBytes { page in
-            page.split(separator: 0x0A, omittingEmptySubsequences: true).map { read(UnsafeRawBufferPointer(rebasing: $0)) }
+    public mutating func decode(_ page: Data) -> [RecordEntry] {
+        var out = emptyBuf
+        let status = withRavineStr(page) { ravine_record_read($0, RavineOptU64(present: last != nil, value: last ?? 0), &out) }
+        var message = status.message
+        _ = consumeBuffer(&message)
+        let answer = consumeBuffer(&out)
+        return page.withUnsafeBytes { page in
+            answer.withUnsafeBytes { answer in
+                var rows = answer.split(separator: 0x0A).makeIterator()
+                return page.split(separator: 0x0A).map { line in
+                    let row = rows.next().flatMap { try? RavineJSON.object(UnsafeRawBufferPointer(rebasing: $0)) } ?? [:]
+                    return read(UnsafeRawBufferPointer(rebasing: line), row)
+                }
+            }
         }
     }
 
-    private mutating func read(_ bytes: UnsafeRawBufferPointer) -> RecordEntry {
+    private mutating func read(_ stored: UnsafeRawBufferPointer, _ row: [String: JSONValue]) -> RecordEntry {
         // A byte order mark opens a text without being part of it.
-        let marked = bytes.starts(with: [0xEF, 0xBB, 0xBF])
-        let text = UnsafeRawBufferPointer(rebasing: bytes.dropFirst(marked ? 3 : 0))
-        let reason: String
-        if let text = String(validating: text, as: UTF8.self) {
-            do {
-                let line = try RecordLine.decode(line: text)
-                last = line.seq
-                ordinal = 0
-                return .line(line)
-            } catch {
-                reason = RecordLine.describe(error)
-            }
+        let text = stored.starts(with: [0xEF, 0xBB, 0xBF]) ? UnsafeRawBufferPointer(rebasing: stored.dropFirst(3)) : stored
+        if let line = RecordLine(raw: text, row: row) {
+            last = line.seq
+            ordinal = 0
+            return .line(line)
+        }
+        let line = UnreadableRecordLine(stored: stored, row: row, after: last, ordinal: ordinal)
+        if let seq = line.seq {
+            last = seq
+            ordinal = 0
         } else {
-            reason = "the line is not UTF-8"
+            ordinal += 1
         }
-        let stored = Data(bytes)
-        let seq = RecordLine.seqOfUnreadable(stored)
-        defer {
-            if let seq {
-                last = seq
-                ordinal = 0
-            } else {
-                ordinal += 1
-            }
-        }
-        return .unreadable(UnreadableRecordLine(
-            seq: seq, after: last, ordinal: ordinal, raw: String(decoding: stored, as: UTF8.self),
-            byteCount: stored.count, reason: reason, bytes: stored))
+        return .unreadable(line)
     }
-}
-
-/// Reads a time as the engine writes it (`2026-11-28T10:01:00.000000000Z`): exactly that form, a
-/// real instant of the UTC calendar from 1970 to the last nanosecond an `Int64` holds. Anything
-/// else is nil.
-public func parseRFC3339(_ text: String) -> Int64? {
-    var copy = text
-    return copy.withUTF8 { s in
-        guard s.count == 30, s[4] == 0x2D, s[7] == 0x2D, s[10] == 0x54,
-              s[13] == 0x3A, s[16] == 0x3A, s[19] == 0x2E, s[29] == 0x5A else { return nil }
-        @inline(__always) func digits(_ lo: Int, _ hi: Int) -> UInt64? {
-            var n: UInt64 = 0
-            for i in lo..<hi {
-                let b = s[i]; guard b >= 0x30, b <= 0x39 else { return nil }
-                n = n * 10 + UInt64(b - 0x30)
-            }
-            return n
-        }
-        guard let year = digits(0, 4), let month = digits(5, 7), let day = digits(8, 10),
-              let hour = digits(11, 13), let minute = digits(14, 16), let second = digits(17, 19),
-              let frac = digits(20, 29),
-              year >= 1970, (1...12).contains(month), hour <= 23, minute <= 59, second <= 59 else { return nil }
-        let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        let maxDay: UInt64 = month == 2 ? (isLeap ? 29 : 28) : ([4, 6, 9, 11].contains(month) ? 30 : 31)
-        guard day >= 1, day <= maxDay else { return nil }
-        let y = month <= 2 ? year - 1 : year, era = y / 400, yoe = y - era * 400
-        let doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
-        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-        let secs = ((days * 24 + hour) * 60 + minute) * 60 + second
-        let (ns, o1) = secs.multipliedReportingOverflow(by: 1_000_000_000)
-        guard !o1 else { return nil }
-        let (total, o2) = ns.addingReportingOverflow(frac)
-        return (!o2 && total <= UInt64(Int64.max)) ? Int64(total) : nil
-    }
-}
-
-private func isLowerHex(_ text: String, count: Int) -> Bool {
-    text.utf8.count == count && text.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
-}
-
-private func parseDecimal(_ text: Substring) -> UInt64? {
-    var count = 0, first: UInt8 = 0, n: UInt64 = 0
-    for b in text.utf8 {
-        guard b >= 0x30, b <= 0x39 else { return nil }
-        if count == 0 { first = b }
-        let (m, o1) = n.multipliedReportingOverflow(by: 10)
-        let (s, o2) = m.addingReportingOverflow(UInt64(b - 0x30))
-        guard !o1, !o2 else { return nil }
-        n = s; count += 1
-    }
-    return (count > 0 && (count == 1 || first != 0x30)) ? n : nil
-}
-
-private extension String {
-    func leftPadded(to width: Int) -> String { count >= width ? self : String(repeating: "0", count: width - count) + self }
 }

@@ -1049,6 +1049,21 @@ public enum ExportOutput: Hashable, Sendable {
     }
 }
 
+extension ExportOutput: Decodable {
+    /// As a presenter answers: the export's own text, or where the engine wrote it.
+    public init(from decoder: any Decoder) throws {
+        if let text = try? decoder.singleValueContainer().decode(String.self) {
+            self = .inlineText(text)
+            return
+        }
+        let written = try Written(from: decoder)
+        guard written.kind == "written" else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not a written export"))
+        }
+        self = .written(path: written.data)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Accepted calls
 // ---------------------------------------------------------------------------------------------

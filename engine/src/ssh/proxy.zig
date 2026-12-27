@@ -72,6 +72,8 @@ pub const Failure = union(enum) {
     relay_failed,
     /// The parent is a jump hop (`-W`) and no ssh above it says what the outer connection forwards.
     stdio_without_outer,
+    /// An outer ssh in a jump chain specifies a relative `-F` config path, which depends on cwd.
+    relative_config,
     /// The ssh that connects is not a file of the system or the user that no one else can change.
     binary_untrusted,
     /// The ssh is a session of Ravine's own to a server, whose address is this computer's name.
@@ -125,6 +127,7 @@ pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
         .handoff_failed => try w.writeAll("the connection could not be handed to ssh."),
         .relay_failed => try w.writeAll("the connection to the computer broke."),
         .stdio_without_outer => try w.writeAll("this ssh only forwards its standard streams, as a jump does, and no ssh above it says what the outer connection forwards, so the connection is not allowed."),
+        .relative_config => try w.writeAll("the ssh that jumped through this one uses a relative -F config path, whose meaning depends on its working directory, so the connection is not allowed."),
         .binary_untrusted => try w.writeAll("the ssh that connects is not a file only the system or you can change, so its settings cannot be trusted and the connection is not allowed."),
         .server_session => try w.writeAll("this is Ravine's own connection to a server, and the server's address is the name of a computer, which ssh would go into instead. Give the server another address, such as its full name."),
         .out_of_memory => try w.writeAll("out of memory."),
@@ -210,7 +213,12 @@ pub fn check(gpa: std.mem.Allocator, parent: Parent, policy: guard.Policy) Check
     while (true) : (depth += 1) {
         if (depth >= chain_max) return .{ .failed = .stdio_without_outer };
         var level_policy = policy;
-        if (depth > 0) level_policy.computer = null;
+        if (depth > 0) {
+            if (hasRelativeConfig(level.args)) return .{ .failed = .relative_config };
+            level_policy.computer = null;
+            level_policy.host = null;
+            level_policy.data_dir = null;
+        }
         switch (checkOne(gpa, level, level_policy)) {
             .allowed => |f| if (depth == 0) {
                 facts = f;
@@ -384,6 +392,46 @@ pub fn hasStdioForward(args: []const []const u8) bool {
             if (std.mem.indexOfScalar(u8, options_with_argument, ch) == null) continue;
             if (ch == 'W') return true;
             // The rest of the word is the argument, or else the next word is.
+            if (j + 1 == a.len) i += 1;
+            break;
+        }
+    }
+    return false;
+}
+
+/// Whether `path` passed to `-F` is cwd-independent: an absolute path or OpenSSH's `none`.
+/// OpenSSH does not expand `~` in `-F`, so `~/...` is treated as relative to cwd and refused.
+fn isAbsoluteOrNoneConfig(path: []const u8) bool {
+    if (path.len > 0 and path[0] == '/') return true;
+    return std.ascii.eqlIgnoreCase(path, "none");
+}
+
+/// Whether the arguments of an ssh pass any `-F` config path that depends on the working
+/// directory (not starting with `/` and not `none`), or a bare `-F` with a missing argument.
+pub fn hasRelativeConfig(args: []const []const u8) bool {
+    var host_seen = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) return false;
+        if (a.len < 2 or a[0] != '-') {
+            if (host_seen) return false;
+            host_seen = true;
+            continue;
+        }
+        var j: usize = 1;
+        while (j < a.len) : (j += 1) {
+            const ch = a[j];
+            if (std.mem.indexOfScalar(u8, options_with_argument, ch) == null) continue;
+            if (ch == 'F') {
+                const path = if (j + 1 < a.len) a[j + 1 ..] else blk: {
+                    if (i + 1 >= args.len) return true;
+                    i += 1;
+                    break :blk args[i];
+                };
+                if (!isAbsoluteOrNoneConfig(path)) return true;
+                break;
+            }
             if (j + 1 == a.len) i += 1;
             break;
         }
@@ -743,6 +791,7 @@ test "remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that for
         .{ .args = &.{ "-o", "ControlMaster=yes", "-S", "/tmp/m" }, .reason = .control_master },
         .{ .args = &.{ "-o", "SendEnv=AWS_*" }, .reason = .send_env },
         .{ .args = &.{ "-o", "StrictHostKeyChecking=no" }, .reason = .host_key_checking },
+        .{ .args = &.{ "-o", "ProxyUseFdpass=yes" }, .reason = .proxy_fdpass },
     };
     const Ctx = struct { setup: *const RemoteSetup, cases: []const Case };
     const Runner = struct {
@@ -1208,6 +1257,7 @@ test "the arguments that ask ssh to forward its standard streams are found as ss
 const jumped_host_entry =
     \\Host localhost
     \\  StrictHostKeyChecking yes
+    \\  IdentitiesOnly yes
     \\  PasswordAuthentication no
     \\  KbdInteractiveAuthentication no
     \\  PreferredAuthentications publickey
@@ -1345,6 +1395,13 @@ const good_settings =
     \\kbdinteractiveauthentication no
     \\preferredauthentications publickey
     \\stricthostkeychecking true
+    \\nohostauthenticationforlocalhost no
+    \\permitlocalcommand no
+    \\identitiesonly yes
+    \\hostkeyalias ravine-1
+    \\identityfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/id_ed25519
+    \\userknownhostsfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/known_hosts
+    \\globalknownhostsfile /dev/null
     \\gssapidelegatecredentials no
     \\identityagent none
     \\enableescapecommandline no
@@ -1680,3 +1737,56 @@ const FakeReach = struct {
         return error.Unreachable;
     }
 };
+
+test "H2: relative -F config path in an outer jump ssh is refused" {
+    var setup: Setup = undefined;
+    try setup.make(1, jumped_host_entry);
+    defer setup.td.remove();
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    _ = c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.TestUnexpectedResult;
+    const cwd = std.mem.sliceTo(&cwd_buf, 0);
+    // Build a real relative path from `cwd` to `setup.cfg` by walking up to `/` and appending `setup.cfg`.
+    var rel_buf: [sys.path_max * 2]u8 = undefined;
+    var rw: Writer = .fixed(&rel_buf);
+    var segs = std.mem.tokenizeScalar(u8, cwd, '/');
+    while (segs.next() != null) try rw.writeAll("../");
+    try rw.writeAll(std.mem.trimStart(u8, setup.cfg, "/"));
+    const rel_cfg = rw.buffered();
+    try testing.expect(rel_cfg.len > 0 and rel_cfg[0] != '/');
+
+    var inner_storage: [32][]const u8 = undefined;
+    var inner = parentOf(setup.cfg, &.{ "-W", "localhost:22" }, &inner_storage);
+    const outer_args = [_][]const u8{ "ssh", "-F", rel_cfg, "-J", "main", "localhost" };
+    const outer: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &outer_args };
+    inner.outer = &outer;
+
+    switch (check(testing.allocator, inner, .{ .computer = 1 })) {
+        .failed => |f| try testing.expectEqual(Failure.relative_config, f),
+        .allowed => return error.TestUnexpectedResult,
+    }
+    // Every relative/joined/tilde/empty form of `-F` is detected, while absolute and `none` pass.
+    const bad = [_][]const []const u8{
+        &.{ "ssh", "-F", "./evil.conf", "localhost" },
+        &.{ "ssh", "-F./evil.conf", "localhost" },
+        &.{ "ssh", "-nNF", "evil.conf", "localhost" },
+        &.{ "ssh", "-nNFevil.conf", "localhost" },
+        &.{ "ssh", "-F", "~/.ssh/config", "localhost" },
+        &.{ "ssh", "-F", "", "localhost" },
+        &.{ "ssh", "localhost", "-F", "./evil.conf" },
+        &.{ "ssh", "-F", "/dev/null", "-F", "./evil.conf", "localhost" },
+        &.{ "ssh", "-F" },
+    };
+    for (bad) |args| try testing.expect(hasRelativeConfig(args));
+    const ok = [_][]const []const u8{
+        &.{ "ssh", "-F", "/dev/null", "localhost" },
+        &.{ "ssh", "-F/etc/ssh/ssh_config", "localhost" },
+        &.{ "ssh", "-F", "none", "localhost" },
+        &.{ "ssh", "-F", "NONE", "localhost" },
+        &.{ "ssh", "-nNF", "/dev/null", "localhost" },
+        &.{ "ssh", "localhost", "echo", "-F", "./ok" },
+        &.{ "ssh", "--", "-F", "./ok" },
+        &.{ "ssh", "-o", "User=-F", "localhost" },
+    };
+    for (ok) |args| try testing.expect(!hasRelativeConfig(args));
+}

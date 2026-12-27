@@ -1,15 +1,11 @@
 import Darwin
 import Foundation
-import Observation
 import Testing
 
-@testable import RavineAppCore
-@testable import RavineClient
-
 /// A failure of the end-to-end harness itself, with what to do about it.
-struct E2EFailure: Error, CustomStringConvertible {
-    let description: String
-    init(_ description: String) { self.description = description }
+public struct E2EFailure: Error, CustomStringConvertible {
+    public let description: String
+    public init(_ description: String) { self.description = description }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -18,13 +14,13 @@ struct E2EFailure: Error, CustomStringConvertible {
 
 /// Which engine a test runs: the real one, whose driver fails every effect on a Mac with no
 /// helper, or the test-only one, whose mock driver completes every effect.
-enum EngineKind: Sendable, CustomStringConvertible {
+public enum EngineKind: Sendable, CustomStringConvertible {
     /// `ravine-engine`, with its `LocalDriver`.
     case local
     /// `ravine-e2e-engine`, the real loop with a `MockDriver`, driven on standard input.
     case mock
 
-    var program: String {
+    public var program: String {
         switch self {
         case .local: "ravine-engine"
         case .mock: "ravine-e2e-engine"
@@ -47,12 +43,12 @@ enum EngineKind: Sendable, CustomStringConvertible {
         }
     }
 
-    var description: String { program }
+    public var description: String { program }
 
     /// The program's path: the one built beside the app's library, else the one of the engine's
     /// own build. A missing program fails the test and names the command that builds it: these
     /// tests never pass by not running.
-    func path() throws -> String {
+    public func path() throws -> String {
         let app = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // RavineE2ETests
             .deletingLastPathComponent()  // Tests
@@ -76,19 +72,19 @@ enum EngineKind: Sendable, CustomStringConvertible {
 /// socket under it stays within the 104 bytes macOS allows, and the engine is never handed a link
 /// such as `/tmp`. It holds the engine's data in `d` and the exports in `out`, apart from the
 /// data, as the engine requires.
-final class E2EFolder: Sendable {
+public final class E2EFolder: Sendable {
     /// Where the engine listens, under its data directory (`engine/src/client/client.zig`).
     static let socketName = "/run/engine.sock"
     /// The longest socket path macOS takes, without its ending zero.
     static let socketPathMax = 103
 
-    let root: String
-    let data: String
-    let exports: String
+    public let root: String
+    public let data: String
+    public let exports: String
     /// Data an engine makes apart, to take `data`'s place.
-    let staging: String
+    public let staging: String
 
-    init() throws {
+    public init() throws {
         let base = Self.base()
         var template = Array("\(base)/ravine-e2e-XXXXXX".utf8CString)
         let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress) }
@@ -130,11 +126,11 @@ final class E2EFolder: Sendable {
     }
 
     /// Removes the engine's data, for an engine that starts a new history in the same place.
-    func wipeData() throws {
+    public func wipeData() throws {
         if FileManager.default.fileExists(atPath: data) { try FileManager.default.removeItem(atPath: data) }
     }
 
-    func remove() throws {
+    public func remove() throws {
         try FileManager.default.removeItem(atPath: root)
         guard !FileManager.default.fileExists(atPath: root) else { throw E2EFailure("\(root) is still there") }
     }
@@ -145,7 +141,7 @@ final class E2EFolder: Sendable {
 
     /// The forms a value can be written in: as it is, as hex in either case, in UTF-16, and in
     /// base64 and base64url, alone or inside a longer encoded text.
-    static func encodings(of text: String) -> [(name: String, bytes: Data)] {
+    public static func encodings(of text: String) -> [(name: String, bytes: Data)] {
         let utf8 = Data(text.utf8)
         let hex = utf8.map { String(format: "%02x", $0) }.joined()
         var utf16 = Data()
@@ -168,7 +164,7 @@ final class E2EFolder: Sendable {
     /// the three places they can start in a group of three bytes, the characters of the groups
     /// that hold only bytes of `bytes`. Bytes before or after change only the groups at the ends,
     /// and so does padding.
-    static func base64Runs(of bytes: Data) -> [String] {
+    public static func base64Runs(of bytes: Data) -> [String] {
         (0..<3).map { offset in
             let encoded = (Data(repeating: 0, count: offset) + bytes).base64EncodedString()
             let firstWhole = offset == 0 ? 0 : 1
@@ -182,7 +178,7 @@ final class E2EFolder: Sendable {
     /// Where `text`, in any of its `encodings`, is in a regular file under the test's folder or
     /// in `extra`, and which files were read, with something in them. A file that cannot be read
     /// fails the scan.
-    func scan(for text: String, extra: [(name: String, bytes: Data)] = []) throws -> (found: [String], filesRead: [String]) {
+    public func scan(for text: String, extra: [(name: String, bytes: Data)] = []) throws -> (found: [String], filesRead: [String]) {
         let needles = Self.encodings(of: text)
         var found: [String] = []
         var read: [String] = []
@@ -274,16 +270,16 @@ final class LineCollector: @unchecked Sendable {
 /// One engine program run on a data directory of a test's own. It is always stopped and waited
 /// for: `terminate()` sends SIGTERM and expects a clean exit, `kill()` sends SIGKILL. The test
 /// engine also runs with `--exit-on-eof`, so it stops on its own if the test runner dies.
-final class EngineProcess: @unchecked Sendable {
-    let kind: EngineKind
-    let dataDirectory: String
+public final class EngineProcess: @unchecked Sendable {
+    public let kind: EngineKind
+    public let dataDirectory: String
     private let process = Process()
     private let input = Pipe()
     private let answers = LineCollector()
     private let errors = LineCollector()
 
     /// Starts the program and returns once its socket listens.
-    init(_ kind: EngineKind, dataDirectory: String) throws {
+    public init(_ kind: EngineKind, dataDirectory: String) throws {
         self.kind = kind
         self.dataDirectory = dataDirectory
         // A write to the standard input of an engine that has exited fails with EPIPE on this
@@ -320,13 +316,13 @@ final class EngineProcess: @unchecked Sendable {
         throw E2EFailure("\(kind) on \(dataDirectory) did not get ready within 30 s; it said: \(said)")
     }
 
-    var isRunning: Bool { process.isRunning }
+    public var isRunning: Bool { process.isRunning }
 
     /// Everything the engine wrote on its standard output and error.
-    var output: Data { answers.bytes + errors.bytes }
+    public var output: Data { answers.bytes + errors.bytes }
 
     /// Sends one command to the test engine and returns its answer, `ok` or `err <reason>`.
-    func command(_ line: String) throws -> String {
+    public func command(_ line: String) throws -> String {
         guard kind == .mock else { throw E2EFailure("only \(EngineKind.mock) takes commands") }
         try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
         guard let answer = answers.next(before: Date().addingTimeInterval(30)) else {
@@ -337,7 +333,7 @@ final class EngineProcess: @unchecked Sendable {
 
     /// Stops the engine with SIGTERM, as the app does, waits for it to exit, and expects it to
     /// exit cleanly with 0 within 30 seconds. One that does not is killed, and that fails the test.
-    func terminate(sourceLocation: SourceLocation = #_sourceLocation) {
+    public func terminate(sourceLocation: SourceLocation = #_sourceLocation) {
         guard process.isRunning else {
             reap()
             Issue.record("\(kind) had exited before it was stopped: \(exitText)", sourceLocation: sourceLocation)
@@ -354,8 +350,13 @@ final class EngineProcess: @unchecked Sendable {
             "\(kind) did not exit cleanly on SIGTERM: \(exitText)", sourceLocation: sourceLocation)
     }
 
+    /// Stops the engine where it is, its socket open and nothing answered, until `goOn`.
+    public func pause() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGSTOP) } }
+
+    public func goOn() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGCONT) } }
+
     /// Kills the engine with SIGKILL, as a crash would, and waits until it is gone.
-    func kill(sourceLocation: SourceLocation = #_sourceLocation) {
+    public func kill(sourceLocation: SourceLocation = #_sourceLocation) {
         let wasRunning = process.isRunning
         if wasRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         reap()
@@ -393,307 +394,5 @@ final class EngineProcess: @unchecked Sendable {
             Darwin.kill(process.processIdentifier, SIGKILL)
             process.waitUntilExit()
         }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// A store following a real engine
-// ---------------------------------------------------------------------------------------------
-
-/// A test's folder, engine and store. `run` sets them up and always tears them down.
-@MainActor
-final class E2EEnvironment {
-    let kind: EngineKind
-    let folder: E2EFolder
-    private(set) var engine: EngineProcess?
-    let store: RavineStore
-    /// What every engine of this test that has stopped wrote on its standard output and error.
-    private var pastOutput = Data()
-
-    private init(kind: EngineKind, folder: E2EFolder) {
-        self.kind = kind
-        self.folder = folder
-        store = Self.makeStore(data: folder.data)
-    }
-
-    private static func makeStore(data: String) -> RavineStore {
-        RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-                try LiveRavineClient.open(dataDirectory: data)
-            },
-            followTimeoutMs: 100,
-            reconnectBackoff: ReconnectPolicy(initial: .milliseconds(5), maximum: .milliseconds(25)),
-            defaults: nil)
-    }
-
-    /// Another store on the test's engine, not started, as the app has once it starts again.
-    /// The test stops it before it ends.
-    func newStore() -> RavineStore {
-        Self.makeStore(data: folder.data)
-    }
-
-    /// Runs `body` against a fresh engine of `kind` with a store following it live. Whatever
-    /// `body` does, the store is stopped, the engine stopped and waited for, the library stopped
-    /// with nothing left open and no free refused meanwhile, and the folder removed.
-    static func run(_ kind: EngineKind, _ body: (E2EEnvironment) async throws -> Void) async throws {
-        if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
-        let refusedBefore = RavineLibrary.refusedFrees.load(ordering: .relaxed)
-        let folder = try E2EFolder()
-        let env = E2EEnvironment(kind: kind, folder: folder)
-        var failure: (any Error)?
-        do {
-            try env.startEngine()
-            env.store.start()
-            try await env.waitLive()
-            try await body(env)
-        } catch {
-            failure = error
-        }
-        await env.store.stop()
-        env.engine?.terminate()
-        env.engine = nil
-        if RavineLibrary.isInitialized {
-            #expect(throws: Never.self, "the library found a handle or a buffer left open") { try RavineLibrary.shutdown() }
-        }
-        #expect(RavineLibrary.refusedFrees.load(ordering: .relaxed) == refusedBefore, "the library refused a free")
-        #expect(throws: Never.self, "the test folder was not removed") { try folder.remove() }
-        if let failure { throw failure }
-    }
-
-    var data: String { folder.data }
-
-    func startEngine() throws {
-        precondition(engine?.isRunning != true, "an engine already runs on \(folder.data)")
-        engine = try EngineProcess(kind, dataDirectory: folder.data)
-    }
-
-    /// Stops the engine cleanly and waits for it to exit.
-    func stopEngine(sourceLocation: SourceLocation = #_sourceLocation) {
-        engine?.terminate(sourceLocation: sourceLocation)
-        if let engine { pastOutput.append(engine.output) }
-        engine = nil
-    }
-
-    /// Kills the engine with SIGKILL and waits for it to exit.
-    func killEngine(sourceLocation: SourceLocation = #_sourceLocation) {
-        engine?.kill(sourceLocation: sourceLocation)
-        if let engine { pastOutput.append(engine.output) }
-        engine = nil
-    }
-
-    func command(_ line: String) throws -> String {
-        guard let engine else { throw E2EFailure("no engine runs") }
-        return try engine.command(line)
-    }
-
-    /// Everything every engine of this test wrote on its standard output and error.
-    var engineOutput: Data { pastOutput + (engine?.output ?? Data()) }
-
-    /// Checks a secret's value is nowhere: in no file of the test's folder (the engine's data and
-    /// the exports) and not in what the engines wrote, in any encoding. Its name, which the
-    /// engine keeps, must be found, so the scan is known to read the engine's files.
-    /// With `exports`, the test wrote exports, and the scan must have read them.
-    func expectSecretNowhere(
-        value: String, name: String, _ when: String, exports: Bool = false, sourceLocation: SourceLocation = #_sourceLocation
-    ) throws {
-        let output = engineOutput
-        #expect(!output.isEmpty, "\(when): nothing the engines printed was captured", sourceLocation: sourceLocation)
-        let scan = try folder.scan(for: value, extra: [("engine output", output)])
-        #expect(scan.filesRead.contains { $0.hasPrefix("d/") }, "\(when): the scan read no file of the engine", sourceLocation: sourceLocation)
-        if exports {
-            #expect(scan.filesRead.contains { $0.hasPrefix("out/") }, "\(when): the scan read no export", sourceLocation: sourceLocation)
-        }
-        #expect(scan.found.isEmpty, "\(when): the secret's value is in \(scan.found)", sourceLocation: sourceLocation)
-        let control = try folder.scan(for: name)
-        #expect(
-            control.found.contains { $0.hasPrefix("d/") }, "\(when): the scan did not find the secret's name in the engine's data",
-            sourceLocation: sourceLocation)
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Waiting on the store
-    // -----------------------------------------------------------------------------------------
-
-    /// Waits until `condition` holds of the store, checking it with adaptive backoff for at most `timeout`.
-    func waitUntil(
-        _ what: String, timeout: Duration = .seconds(30), sourceLocation: SourceLocation = #_sourceLocation,
-        _ condition: () -> Bool
-    ) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        var delayMs = 1
-        while !condition() {
-            guard clock.now < deadline else {
-                let p = store.projection
-                throw E2EFailure(
-                    "timed out after \(timeout) waiting for \(what) (\(sourceLocation.fileName):\(sourceLocation.line)); "
-                        + "connection \(store.connectionState), computers \(p?.computers.map { "\($0.name)=\($0.state.rawValue)" } ?? []), "
-                        + "pending \(store.actions.underWay.map(\.kind.rawValue)), toasts \(store.toasts.items.map(\.message))")
-            }
-            try await Task.sleep(for: .milliseconds(delayMs))
-            delayMs = min(delayMs * 2, 15)
-        }
-    }
-
-    func waitLive(sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        try await waitUntil("the store to be live", sourceLocation: sourceLocation) {
-            store.connectionState == .live && store.projection != nil
-        }
-    }
-
-    var projection: RavineProjection {
-        get throws {
-            guard let p = store.projection else { throw E2EFailure("no state is shown") }
-            return p
-        }
-    }
-
-    func computer(named name: String) -> ComputerRow? {
-        store.projection?.computers.first { $0.name == name }
-    }
-
-    func computer(_ id: UInt64) -> ComputerRow? {
-        store.projection?.computer(id)
-    }
-
-    /// A client of its own on the engine, apart from the store's, for what a test checks the
-    /// store against: on the test's data, or on `dataDirectory`. It is closed before this returns.
-    func withOwnClient<T>(dataDirectory: String? = nil, _ body: (LiveRavineClient) throws -> T) throws -> T {
-        let client = try LiveRavineClient.open(dataDirectory: dataDirectory ?? folder.data)
-        defer { client.close() }
-        return try body(client)
-    }
-
-    /// Makes a new history apart from the test's data: an engine in a folder of its own, whose
-    /// first computer, `e2e-rebuilt`, has the number of the first computer of the history before.
-    /// `also` does more on it once it is set up, and the engine is stopped again. Returns the new
-    /// history and that computer; `startStagedHistory` puts it in the old one's place.
-    func stageNewHistory(
-        _ also: (EngineProcess, LiveRavineClient, UInt64) throws -> Void = { _, _, _ in }
-    ) throws -> (history: String, computer: UInt64) {
-        let staging = try EngineProcess(.mock, dataDirectory: folder.staging)
-        let made = Result { () throws -> (history: String, computer: UInt64) in
-            try withOwnClient(dataDirectory: folder.staging) { client in
-                let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
-                let id = try #require(accepted.computer)
-                try Self.spin("e2e-rebuilt is set up") { try client.computersGet(computer: id).state == .stopped }
-                try also(staging, client, id)
-                return (try client.snapshot().history, id)
-            }
-        }
-        staging.terminate()
-        return try made.get()
-    }
-
-    /// Starts the engine again on the history `stageNewHistory` made, in place of the data it had.
-    func startStagedHistory() throws {
-        try folder.wipeData()
-        try FileManager.default.moveItem(atPath: folder.staging, toPath: folder.data)
-        try startEngine()
-    }
-
-    /// Asks `done` every 2 ms, holding the thread, for at most 10 s.
-    static func spin(_ what: String, until done: () throws -> Bool) throws {
-        let until = Date().addingTimeInterval(10)
-        while try !done() {
-            guard Date() < until else { throw E2EFailure("timed out waiting until \(what)") }
-            usleep(2_000)
-        }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Actions
-    // -----------------------------------------------------------------------------------------
-
-    /// Sends `action` and waits until it ended and `settled` holds. It must end done, and raise
-    /// no error notice.
-    func act(
-        _ action: UserAction, _ what: String, sourceLocation: SourceLocation = #_sourceLocation,
-        until settled: () -> Bool = { true }
-    ) async throws {
-        let toastIdsBefore = Set(store.toasts.items.map(\.id))
-        guard let id = await store.submitAnswered(action) else {
-            throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
-        }
-        try await waitUntil(what, sourceLocation: sourceLocation) {
-            if case .ended? = store.actions[id] { return settled() }
-            return false
-        }
-        if case .ended(let ended)? = store.actions[id], case .done = ended.end {} else {
-            Issue.record("\(what) ended \(String(describing: store.actions[id]))", sourceLocation: sourceLocation)
-        }
-        let newErrors = store.toasts.items.filter { $0.kind == .error && !toastIdsBefore.contains($0.id) }
-        #expect(newErrors.isEmpty, "\(what) raised \(newErrors.map(\.message))", sourceLocation: sourceLocation)
-    }
-
-    /// Sends `action`, which the engine must refuse or fail with `code`, and waits until it
-    /// resolved with that error's notice.
-    func actFails(
-        _ action: UserAction, with code: RavineErrorCode, _ what: String,
-        sourceLocation: SourceLocation = #_sourceLocation
-    ) async throws {
-        let before = Set(store.toasts.items.map(\.id))
-        guard let id = await store.submitAnswered(action) else {
-            throw E2EFailure("\(what) was not sent (\(sourceLocation.fileName):\(sourceLocation.line))")
-        }
-        try await waitUntil("\(what) to fail with \(code)", sourceLocation: sourceLocation) {
-            !store.actions.underWay.contains { $0.id == id }
-                && store.toasts.items.contains { $0.kind == .error && !before.contains($0.id) && $0.message == code.userMessage }
-        }
-    }
-
-    var errorToasts: [ToastItem] { store.toasts.items.filter { $0.kind == .error } }
-
-    /// Sets up a computer and waits until it is stopped.
-    func setUp(_ name: String, mode: NetworkMode = .limited) async throws -> UInt64 {
-        try await act(.setUpComputer(name: name, networkMode: mode), "set up \(name)") {
-            computer(named: name)?.state == .stopped
-        }
-        guard let id = computer(named: name)?.id else { throw E2EFailure("\(name) is not shown") }
-        return id
-    }
-
-    /// Takes a checkpoint and returns its number, read back from the engine's list.
-    func checkpoint(_ computer: UInt64, label: String) async throws -> UInt64 {
-        let before = self.computer(computer)?.lastCheckpoint
-        try await act(.createCheckpoint(computer: computer, name: label), "checkpoint \(label)") {
-            let last = self.computer(computer)?.lastCheckpoint
-            return last != nil && last != before
-        }
-        #expect(await store.loadCheckpoints(computer: computer))
-        guard let row = store.checkpointsByComputer[computer]?.value?.first(where: { $0.label == label }) else {
-            throw E2EFailure("checkpoint \(label) is not listed")
-        }
-        #expect(row.trigger == .asked)
-        #expect(self.computer(computer)?.lastCheckpoint == row.id)
-        return row.id
-    }
-}
-
-extension RavineStore {
-    /// `submit`, then waits until the engine answered the call, or the action ended without its
-    /// answer: for a test that needs the call taken before it goes on. Nil when it was not
-    /// started.
-    @discardableResult
-    func submitAnswered(_ action: UserAction, history: String? = nil) async -> ActionID? {
-        await answered(submit(action, history: history))
-    }
-
-    /// `submitRevert`, then waits as `submitAnswered` does.
-    @discardableResult
-    func submitRevertAnswered(_ revert: HistoryRevertAction) async -> ActionID? {
-        await answered(submitRevert(revert))
-    }
-
-    private func answered(_ submission: Submission) async -> ActionID? {
-        guard case .started(let id) = submission else { return nil }
-        // Woken by each change of `actions`, so the call's answer is seen in the turn after the
-        // one that took it, before the session can do anything more.
-        while case .underWay(let action)? = actions[id], action.phase == .sending {
-            await withCheckedContinuation { (woken: CheckedContinuation<Void, Never>) in
-                withObservationTracking { _ = self.actions } onChange: { woken.resume() }
-            }
-        }
-        return id
     }
 }

@@ -294,6 +294,8 @@ public final class FleetStore {
         _ remoteDataDir: String?
     ) throws(RavineError) -> ServerUninstallResult
     public typealias BundleDirectoryProvider = @Sendable () -> URL?
+    /// Makes the presenter that follows this Mac's engine and `servers`.
+    public typealias PresenterFactory = @MainActor (_ servers: [HostEntry]) throws(RavineError) -> PresenterBridge
 
     private nonisolated static let linuxPayloadFiles = [
         "ravine",
@@ -328,6 +330,8 @@ public final class FleetStore {
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
+    /// Why the presenter follows a server of the fleet no more, or not yet.
+    public private(set) var presenterErrors: [HostID: RavineError] = [:]
     /// The servers one of whose computers has the name of a host in the person's own SSH settings, as the last
     /// sync said: which one it did not.
     private var serversWithNamesTaken: Set<HostID> = []
@@ -362,6 +366,10 @@ public final class FleetStore {
     private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
+    @ObservationIgnored private let presenterFactory: PresenterFactory?
+    /// The presenter, once something asked for it, and whether the app is done with it.
+    @ObservationIgnored private var openPresenter: PresenterBridge?
+    @ObservationIgnored private var isPresenterClosed = false
     @ObservationIgnored let registry: HostRegistry?
     /// Whether the servers of `hosts.json` were read. Until they are, that they could not be stays said.
     @ObservationIgnored private var registryLoaded = false
@@ -577,6 +585,7 @@ public final class FleetStore {
         bundleDirectoryProvider: BundleDirectoryProvider? = nil,
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
+        presenterFactory: PresenterFactory? = nil,
         recheckAfter: Duration = .seconds(60),
         syncAgainAfter: [Duration] = [.seconds(5), .seconds(10), .seconds(20), .seconds(40)],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
@@ -587,6 +596,7 @@ public final class FleetStore {
         self.registry = registry
         self.transportFactory = transportFactory
         self.storeFactory = storeFactory
+        self.presenterFactory = presenterFactory
         let resolvedData = dataDirectory ?? registry?.fileURL.deletingLastPathComponent().path
         let resolvedHome = Self.resolvedHomeDirectory()
         let resolvedUserSshConfig = userSshConfig
@@ -805,7 +815,6 @@ public final class FleetStore {
     /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
     /// were stopped before it was written.
     public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
-        try HostRegistry.validate(entry)
         if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
         hostChanges.enter()
         defer { hostChanges.leave() }
@@ -819,10 +828,10 @@ public final class FleetStore {
         var stamped = entry
         if let registry {
             let now = nowNs()
-            let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
-            stamped = saved.first { $0.name == entry.name } ?? entry
-        } else if stamped.addedAtNs == nil {
-            stamped.addedAtNs = nowNs()
+            stamped = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
+        } else {
+            try Self.noServers.checkAdding(entry)
+            stamped.addedAtNs = entry.addedAtNs ?? nowNs()
         }
         noteRegistryWritten()
         registryChanges += 1
@@ -911,7 +920,7 @@ public final class FleetStore {
         defer { hostChanges.leave() }
         if let registry, isInFile {
             do throws(HostRegistryError) {
-                _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+                try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
             } catch .unknown {
                 // `ravine` took it out of the file while the app followed it.
             }
@@ -944,6 +953,12 @@ public final class FleetStore {
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
         slept[host] = nil
+        presenterErrors[host] = nil
+        if let openPresenter, !openPresenter.isClosed {
+            do throws(RavineError) { try openPresenter.unfollow(host) } catch {
+                // The fleet has no such host any more, and so nobody to say it to.
+            }
+        }
         let store = remoteStores.removeValue(forKey: name)
         store?.connectionObserver = nil
         store?.projectionObserver = nil
@@ -998,6 +1013,47 @@ public final class FleetStore {
         if let seen = entry.lastSeenNs { lastSeenNs[entry.id] = seen }
         if let cached = entry.cachedPlatform { observedPlatforms[entry.id] = cached }
         observe(store, as: entry.id)
+        followInPresenter(entry)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The presenter
+    // -----------------------------------------------------------------------------------------
+
+    /// The one presenter of every host of the fleet, made the first time it is asked for, which follows from then
+    /// on the servers the fleet does. It has a connection of its own to each engine beside that of the host's
+    /// store, so nothing makes it before a view reads from it. Nil once the fleet let go of it, and for a fleet
+    /// made with none.
+    public func presenter() throws(RavineError) -> PresenterBridge? {
+        // One a quit closed is let go of when the person stayed after all.
+        if let openPresenter, !openPresenter.isClosed { return openPresenter }
+        guard !isPresenterClosed, let presenterFactory else { return nil }
+        let made = try presenterFactory(remoteHosts)
+        openPresenter = made
+        // What was said is of the one before it.
+        if !presenterErrors.isEmpty { presenterErrors.removeAll() }
+        return made
+    }
+
+    /// Closes the presenter, if there is one, and makes no other until the fleet starts again. This Mac's engine is
+    /// left to whoever stops it.
+    public func closePresenter() async {
+        isPresenterClosed = true
+        guard let open = openPresenter else { return }
+        openPresenter = nil
+        do throws(RavineError) { try await open.close() } catch {
+            // It is closed whatever it says, and it was asked to stop no engine.
+        }
+    }
+
+    /// Has the presenter reach `entry` as it says, once there is one. Where it cannot, whoever looks for the host
+    /// there finds why. One that is closed follows nobody: the next is made with the servers there are then.
+    private func followInPresenter(_ entry: HostEntry) {
+        guard let openPresenter, !openPresenter.isClosed else { return }
+        do throws(RavineError) {
+            try openPresenter.follow(entry.id, entry.presenterConfig)
+            if presenterErrors[entry.id] != nil { presenterErrors[entry.id] = nil }
+        } catch { presenterErrors[entry.id] = error }
     }
 
     private struct ComputerSyncKey: Equatable {
@@ -1245,23 +1301,25 @@ public final class FleetStore {
         return (title, sentence(said, hostName: hostName))
     }
 
-    private func validateAddInputs(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
+    /// The server the Add server form names, with the name offered for it when none is typed.
+    private func addCandidate(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
         let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (trimmedName?.isEmpty == false ? trimmedName! : HostRegistry.inferName(from: trimmedTarget))
         let trimmedDir = remoteDataDir?.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = HostEntry(name: resolvedName, sshTarget: trimmedTarget, remoteDataDir: trimmedDir?.isEmpty == false ? trimmedDir : nil)
-        do throws(HostRegistryError) {
-            try HostRegistry.validate(candidate)
-            if remoteHosts.contains(where: { $0.name == resolvedName }) { throw .duplicate(resolvedName) }
-            return .success(candidate)
-        } catch { return .failure(error) }
+        if remoteHosts.contains(where: { $0.name == resolvedName }) { return .failure(.duplicate(resolvedName)) }
+        return .success(candidate)
     }
+
+    /// The list of a fleet that keeps none: macOS keeps this folder empty. A server is held to what every
+    /// list takes all the same.
+    private static let noServers = HostRegistry(dataDirectory: "/var/empty")
 
     /// Why `hosts.json` would not take `entry`, as it is now: `ravine` writes it too. Asked before
     /// anything is done on the server; the add itself asks again under the lock.
     private func refusal(of entry: HostEntry) async -> HostRegistryError? {
-        guard let registry else { return nil }
+        let registry = registry ?? Self.noServers
         return await Self.runBlockingIO {
             do throws(HostRegistryError) {
                 try registry.checkAdding(entry)
@@ -1307,7 +1365,7 @@ public final class FleetStore {
         addServerGeneration &+= 1
         let gen = addServerGeneration
         let candidate: HostEntry
-        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        switch addCandidate(target: target, name: name, remoteDataDir: remoteDataDir) {
         case .success(let entry): candidate = entry
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
@@ -1371,7 +1429,7 @@ public final class FleetStore {
         defer { if addServerGeneration == gen { addServerSubmitting = false } }
 
         let candidate: HostEntry
-        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        switch addCandidate(target: target, name: name, remoteDataDir: remoteDataDir) {
         case .success(let entry): candidate = entry
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
@@ -1510,7 +1568,7 @@ public final class FleetStore {
         addServerSubmitting = true
         defer { if addServerGeneration == gen { addServerSubmitting = false } }
         addServerLastCheck = check
-        let candidate = try validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir).get()
+        let candidate = try addCandidate(target: target, name: name, remoteDataDir: remoteDataDir).get()
         try await finishAddHost(
             candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
             remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
@@ -1808,21 +1866,8 @@ public final class FleetStore {
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {
-            if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
-                if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }), remoteHosts[idx].remoteRavinePath != newPath {
-                    remoteHosts[idx].remoteRavinePath = newPath
-                }
-                transports[hostName]?.updateRemoteRavinePath(newPath)
-                if let registry {
-                    do throws(HostRegistryError) {
-                        let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
-                            try registry.updateRemoteRavinePath(name: hostName, sshTarget: hostEntry.sshTarget, path: newPath)
-                        }
-                        if written { noteRegistryWritten() }
-                    } catch { registryError = error }
-                }
-                guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
-            }
+            await keepPaths(of: hostEntry, ravinePath: result?.remoteRavinePath, keptDataDir: result?.keptDataDir)
+            guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
             remoteVersions[host] = targetVersion
             failedUpdates[host] = nil
             cutUpdates.remove(host)
@@ -1838,6 +1883,30 @@ public final class FleetStore {
             failedUpdates[host] = ServerUpdateFailure(from: check.installedVersion, to: targetVersion, needs: nil, why: result)
             cutUpdates.remove(host)
         }
+    }
+
+    /// Reaches `host` from now on by what an install said of it, and writes that in `hosts.json`: where
+    /// its `ravine` is, and the data folder its service kept, "" for the default one. A path no command can
+    /// be given, which `hosts.json` refuses, is not kept: the server is reached as before.
+    private func keepPaths(of host: HostEntry, ravinePath: String?, keptDataDir: String?) async {
+        let ravinePath = ravinePath.flatMap { SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
+        let keptDataDir = keptDataDir.flatMap { $0.isEmpty || SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
+        guard ravinePath != nil || keptDataDir != nil, let index = remoteHosts.firstIndex(where: { $0.name == host.name }) else { return }
+        var kept = remoteHosts[index]
+        if let ravinePath { kept.remoteRavinePath = ravinePath }
+        if let keptDataDir { kept.remoteDataDir = keptDataDir.isEmpty ? nil : keptDataDir }
+        // A read of `hosts.json` under way has the folder from before, and would take the server for another one.
+        if kept.remoteDataDir != remoteHosts[index].remoteDataDir { registryChanges += 1 }
+        if kept != remoteHosts[index] { remoteHosts[index] = kept }
+        transports[host.name]?.updateEndpoint(kept.endpoint)
+        followInPresenter(kept)
+        guard let registry else { return }
+        do throws(HostRegistryError) {
+            let written = try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) in
+                try registry.updatePaths(name: host.name, sshTarget: host.sshTarget, ravinePath: ravinePath, keptDataDir: keptDataDir)
+            }
+            if written { noteRegistryWritten() }
+        } catch { registryError = error }
     }
 
     /// `path` was read or changed: it says how this Mac stands.
@@ -1995,6 +2064,7 @@ public final class FleetStore {
     public func start() {
         started = true
         remoteHostsStopped = false
+        isPresenterClosed = false
         local.start()
         for host in remoteHosts { remoteStores[host.name]?.start() }
     }

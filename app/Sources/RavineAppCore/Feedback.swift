@@ -118,6 +118,8 @@ public enum UserText {
     public static let attachEnvVarTaken = "Another secret on this computer uses this variable. Nothing was changed."
     public static let attachSecretChangeUnderWay =
         "A secret is still being attached, detached or deleted. Wait for it to finish, then try again. Nothing was changed."
+    public static let attachComputerFull =
+        "This computer has as many secrets as it can hold. Detach one, then try again. Nothing was changed."
     public static let attachAttachmentsFull =
         "Ravine holds as many attached secrets as it can. Detach one, then try again. Nothing was changed."
     public static let attachOperationsFull =
@@ -180,7 +182,7 @@ public enum UserText {
             secretValueInUse, secretValueLost(["github"]), secretValueLost(["github", "stripe"]),
             recipesOfEarlierRavine(["dev"]), recipesOfEarlierRavine(["dev", "api"]),
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
-            attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
+            attachEnvVarTaken, attachSecretChangeUnderWay, attachComputerFull, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied, exportNotAllowed,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink, exportOnServer,
             placeholderReady(name: "github"), placeholderReady(name: nil),

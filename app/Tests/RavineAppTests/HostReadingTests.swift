@@ -265,10 +265,10 @@ import Testing
 @Suite @MainActor struct AttachPreconditionTests {
     @Test func variablesAreCheckedAsTheEngineChecksThem() {
         for good in ["STRIPE_KEY", "_X", "A1", String(repeating: "A", count: 63)] {
-            #expect(AttachNeeds.validEnvVar(good), "\(good)")
+            #expect(TextKind.envVar.takes(good), "\(good)")
         }
         for bad in ["", "1KEY", "stripe_key", "STRIPE-KEY", "STRIPE KEY", "ÉKEY", String(repeating: "A", count: 64)] {
-            #expect(!AttachNeeds.validEnvVar(bad), "\(bad)")
+            #expect(!TextKind.envVar.takes(bad), "\(bad)")
         }
     }
 
@@ -302,7 +302,7 @@ import Testing
     /// As the core: the attachments and the attaches under way, on every computer, fill one
     /// table of `limits.secret_attachments` rows.
     @Test func attachmentsAndAttachesUnderWayFillOneTable() {
-        let max = AttachNeeds.attachmentsMax
+        let max = 256
         let cases: [(attached: Int, attaching: Int, why: AttachRefusal?)] = [
             (max - 1, 0, nil), (max, 0, .attachmentsFull), (max - 1, 1, .attachmentsFull), (0, max, .attachmentsFull),
         ]
@@ -312,10 +312,18 @@ import Testing
         }
     }
 
+    /// As the core: a computer holds 32 secrets at most, however much room the table has.
+    @Test func aComputerWith32SecretsTakesNoOther() {
+        #expect(AttachNeeds.refusal(secret: 2, computer: 3, envVar: "STRIPE_KEY", in: projection(attached: 31)) == nil)
+        #expect(AttachNeeds.refusal(secret: 2, computer: 3, envVar: "STRIPE_KEY", in: projection(attached: 32)) == .computerFull)
+        // Contrast: another computer takes it.
+        #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection(attached: 32)) == nil)
+    }
+
     /// As the core: an attach is one more operation, so a full table of them refuses it, whatever
     /// those operations are.
     @Test func aFullTableOfOperationsRefusesTheAttach() {
-        let max = AttachNeeds.operationsMax
+        let max = 128
         let busy = { (n: Int) in (0..<n).map { FakeState.Operation(id: 900 + UInt64($0), computer: 3, kind: .createCheckpoint) } }
         #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection(others: busy(max - 1))) == nil)
         #expect(

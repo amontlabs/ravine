@@ -59,6 +59,62 @@ pub const TmpDir = struct {
     }
 };
 
+/// A recipe with a package, a host and a secret, and the lock `ravine recipe add` makes of it.
+const recipe_source =
+    \\system = "ubuntu-26.04"
+    \\[packages]
+    \\git = "latest"
+    \\[rules]
+    \\allow = ["github.com"]
+    \\[secrets]
+    \\require = ["GITHUB_TOKEN"]
+    \\
+;
+pub const recipe_lock =
+    \\{
+    \\  "lock_version": 2,
+    \\  "system": "ubuntu-26.04",
+    \\  "nix_version": "2.31.3",
+    \\  "nixpkgs": [
+    \\    {
+    \\      "id": "a",
+    \\      "branch": "nixpkgs-unstable",
+    \\      "rev": "0000000000000000000000000000000000000000",
+    \\      "nar_hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    \\    }
+    \\  ],
+    \\  "packages": [
+    \\    {
+    \\      "name": "git",
+    \\      "origin": "nixpkgs",
+    \\      "asks": "latest",
+    \\      "version": "2.49.0",
+    \\      "nixpkgs": "a",
+    \\      "licence": "free",
+    \\      "arm64": {
+    \\        "prebuilt": true
+    \\      },
+    \\      "x86_64": {
+    \\        "prebuilt": true
+    \\      }
+    \\    }
+    \\  ],
+    \\  "recipe_sha256": "de3763f83aaa1f1da7b13fc8fef561a491c6248a51f63aa10344616fcae8f61c",
+    \\  "content_hash": "40bcf0808dedee3709069e8137c735afe7b99112bb05cdb0531ed47ceb9e08f2"
+    \\}
+    \\
+;
+
+/// Writes `recipe_source` as the recipe registered under `name` in `data`, with `lock` as its lock.
+pub fn registerRecipe(data: []const u8, name: []const u8, lock: []const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "", "/definitions" }) |rel| try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/recipes{s}", .{ data, rel }));
+    const dir = try sys.pathZ(&buf, "{s}/recipes/definitions/{s}", .{ data, name });
+    try sys.mkdirPrivate(dir);
+    try sys.writeFileAtomic(dir, "recipe.toml", recipe_source);
+    try sys.writeFileAtomic(dir, "lock.json", lock);
+}
+
 pub fn removeTree(gpa: std.mem.Allocator, p: [:0]const u8) void {
     const info = sys.stat(p) catch return;
     switch (info.kind) {

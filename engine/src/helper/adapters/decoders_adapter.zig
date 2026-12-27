@@ -431,7 +431,7 @@ fn ClaimSink(comptime Spec: type) type {
 
         w: Walker = undefined,
         alg: StringClaim(32) = .{},
-        claim: StringClaim(account_max) = .{},
+        claims: [Spec.paths.len]StringClaim(account_max) = @splat(.{}),
 
         pub fn value(self: *Self, w: *Walker, v: walk.Value) void {
             const p = w.path();
@@ -439,9 +439,9 @@ fn ClaimSink(comptime Spec: type) type {
                 self.alg.take(w.depth, 2, v);
                 return;
             }
-            inline for (Spec.paths) |target| {
+            inline for (Spec.paths, 0..) |target, i| {
                 if (walk.is(Key, p, target)) {
-                    self.claim.take(w.depth, target.len, v);
+                    self.claims[i].take(w.depth, target.len, v);
                     return;
                 }
             }
@@ -458,7 +458,9 @@ fn ClaimSink(comptime Spec: type) type {
                 },
                 .payload => switch (key) {
                     .unknown, .header, .payload, .alg => {},
-                    else => self.claim.refused = true,
+                    else => {
+                        inline for (Spec.paths, 0..) |_, i| self.claims[i].refused = true;
+                    },
                 },
                 else => {},
             }
@@ -490,7 +492,14 @@ fn extractJwtClaims(comptime Spec: type, credential: []const u8, out: *[account_
     if (jwt.loneHalves() > 0 or sink.w.loneHalves() > 0) return null;
     const alg = sink.alg.slice() orelse return null;
     if (std.ascii.eqlIgnoreCase(alg, "none")) return null;
-    const id = sink.claim.slice() orelse return null;
+    var chosen: ?[]const u8 = null;
+    for (&sink.claims) |*c| {
+        if (c.refused or c.found > 1 or c.taking or (c.found == 1 and c.len == 0)) return null;
+        if (chosen == null) {
+            if (c.slice()) |s| chosen = s;
+        }
+    }
+    const id = chosen orelse return null;
     @memcpy(out[0..id.len], id);
     return out[0..id.len];
 }
@@ -1143,6 +1152,30 @@ test "Anthropic and Gemini subscription JWTs extract account ids strictly on the
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", google_sub));
 }
 
+test "LOW-1: Anthropic OAuth JWT with both org_uuid and account_uuid returns org_uuid and rejects duplicates" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    var b1: [1024]u8 = undefined;
+    var b2: [1024]u8 = undefined;
+    var b3: [1024]u8 = undefined;
+    var b4: [1024]u8 = undefined;
+    var b5: [1024]u8 = undefined;
+    var b6: [1024]u8 = undefined;
+    const both_org_first = makeToken(&b1, "{\"org_uuid\":\"org-ant-42\",\"account_uuid\":\"acct-ant-7\",\"exp\":9}");
+    const both_acct_first = makeToken(&b2, "{\"account_uuid\":\"acct-ant-7\",\"org_uuid\":\"org-ant-42\",\"exp\":9}");
+    const null_org = makeToken(&b3, "{\"org_uuid\":null,\"account_uuid\":\"acct-ant-7\",\"exp\":9}");
+    const dup_org = makeToken(&b4, "{\"org_uuid\":\"org-ant-42\",\"org_uuid\":\"org-ant-99\",\"exp\":9}");
+    const dup_acct = makeToken(&b5, "{\"org_uuid\":\"org-ant-42\",\"account_uuid\":\"acct-1\",\"account_uuid\":\"acct-2\",\"exp\":9}");
+    const bad_acct = makeToken(&b6, "{\"org_uuid\":\"org-ant-42\",\"account_uuid\":7,\"exp\":9}");
+
+    try testing.expectEqualStrings("org-ant-42", d.accountOf("api.anthropic.com", both_org_first) orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("org-ant-42", d.accountOf("api.anthropic.com", both_acct_first) orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("acct-ant-7", d.accountOf("api.anthropic.com", null_org) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", dup_org));
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", dup_acct));
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", bad_acct));
+}
+
 /// A policy of `mode` that lists, reads and knows as a model host the one host `host`.
 fn modelPolicy(comptime mode: []const u8, comptime host: []const u8) []const u8 {
     return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"allow\":[\"" ++ host ++ "\"],\"read\":[\"" ++ host ++ "\"],\"model_hosts\":[\"" ++ host ++ "\"],\"roots\":\"r\",\"secrets\":[]}";
@@ -1273,6 +1306,204 @@ test "a model call is read as one however its path is written, where its host re
     }
     const google = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta//models/gemini-3-pro:generateContent/", "{\"contents\":[]}", &rb);
     try testing.expect(std.mem.find(u8, google.record, "\"model_asked\":\"gemini-3-pro\"") != null);
+}
+
+test "HIGH-1: model route path normalization across all readings and ambiguous cross-format refusal" {
+    var rb: [16384]u8 = undefined;
+    // `/v1//../messages` disagrees across `keep_empty_for_dots` readings (`/messages` unmapped vs
+    // `/v1/messages` matched) and must fail closed with 400 rather than guessing which the upstream uses.
+    inline for (.{ "open", "limited" }) |mode| {
+        const dots = try callOnce(mode, "api.anthropic.com", "/v1//../messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!dots.sent);
+        try testing.expectEqualStrings("400", &dots.status);
+        try testing.expect(std.mem.find(u8, dots.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // Percent-encoded unreserved bytes in `/models/` must normalize before extracting the model.
+    const encoded_models = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta/%6dodels/gemini-2.5-pro:generateContent", "{\"contents\":[]}", &rb);
+    try testing.expect(std.mem.find(u8, encoded_models.record, "\"model_asked\":\"gemini-2.5-pro\"") != null);
+
+    // Cross-format ambiguity across semicolon-stripping vs raw readings must fail closed with 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        const cross = try callOnce(mode, "api.anthropic.com", "/v1/messages;x:generateContent", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!cross.sent);
+        try testing.expectEqualStrings("400", &cross.status);
+        try testing.expect(std.mem.find(u8, cross.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // Two readings matching the same format with different model names must fail closed with 400.
+    const split_model = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta/models/gemini-a//../gemini-b:generateContent", "{\"contents\":[]}", &rb);
+    try testing.expect(!split_model.sent);
+    try testing.expectEqualStrings("400", &split_model.status);
+    try testing.expect(std.mem.find(u8, split_model.record, "\"why\":\"ambiguous-model-route\"") != null);
+}
+
+test "JUDGE MEDIUM: mapped-vs-unmapped model route disagreement fails closed with 400" {
+    var rb: [16384]u8 = undefined;
+    // OpenAI Batch API disguised as Responses via `%2f`: one reading is unmapped (`/v1/batches/`),
+    // another matches `openai-responses` (`/v1/batches/responses/`). Must fail closed with 400.
+    inline for (.{ "limited", "open" }) |mode| {
+        const batch = try callOnce(mode, "api.openai.com", "/v1/batches/responses%2fx/..", "{\"model\":\"gpt-5\",\"input\":\"hi\"}", &rb);
+        try testing.expect(!batch.sent);
+        try testing.expectEqualStrings("400", &batch.status);
+        try testing.expect(std.mem.find(u8, batch.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+    // OpenAI Assistants API disguised as Gemini via `;`: one reading matches `gemini`, another is
+    // unmapped (`/v1/threads/runs`). Must fail closed with 400.
+    inline for (.{ "limited", "open" }) |mode| {
+        const runs = try callOnce(mode, "api.openai.com", "/v1/threads/runs;x:generateContent", "{\"contents\":[]}", &rb);
+        try testing.expect(!runs.sent);
+        try testing.expectEqualStrings("400", &runs.status);
+        try testing.expect(std.mem.find(u8, runs.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+}
+
+test "JUDGE HIGH-1: routeOf fails closed on null readings, path-override headers, and null vs non-null model" {
+    const gpa = testing.allocator;
+    var rb: [16384]u8 = undefined;
+
+    // 1. `..` above root fails normalizePath -> must fail closed with 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        const up = try callOnce(mode, "api.anthropic.com", "/../v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!up.sent);
+        try testing.expectEqualStrings("400", &up.status);
+        try testing.expect(std.mem.find(u8, up.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 2. >4096-byte slash-padded path fails normalizePath -> must fail closed with 400.
+    {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const body = "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}";
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(gpa);
+        try req.appendSlice(gpa, "POST ");
+        try req.appendNTimes(gpa, '/', 4100);
+        try req.print(gpa, "v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        const cfg = try boundary.config.parse(gpa, modelPolicy("open", "api.anthropic.com"));
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req.items, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 3. Mixed readings where one fails normalizePath (`..` above root) and another resolves to a route -> 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        const mixed = try callOnce(mode, "api.anthropic.com", "/a%2fb/../../v1/messages;x=%2fresponses", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(!mixed.sent);
+        try testing.expectEqualStrings("400", &mixed.status);
+        try testing.expect(std.mem.find(u8, mixed.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 4. Path-override header (`X-Original-URL`) on a model host -> must fail closed with 400.
+    inline for (.{ "open", "limited" }) |mode| {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const req = "POST /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Original-URL: /v1/messages\r\nContent-Length: 2\r\n\r\n{}";
+        const cfg = try boundary.config.parse(gpa, modelPolicy(mode, "api.anthropic.com"));
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"ambiguous-model-route\"") != null);
+    }
+
+    // 5. Same format where one reading extracts null model and another extracts non-null model -> 400.
+    const semi_models = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta/models;x/gemini-2.5-pro:generateContent", "{\"contents\":[]}", &rb);
+    try testing.expect(!semi_models.sent);
+    try testing.expectEqualStrings("400", &semi_models.status);
+    try testing.expect(std.mem.find(u8, semi_models.record, "\"why\":\"ambiguous-model-route\"") != null);
+
+    // 6. Explicit policy deny rule on a model host still records its policy refusal first.
+    {
+        var adapter = Adapter.init(gpa);
+        var host_buf: [8192]u8 = undefined;
+        var prog_buf: [8192]u8 = undefined;
+        const denied_policy =
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.anthropic.com"],"read":["api.anthropic.com"],"model_hosts":["api.anthropic.com"],"roots":"r","secrets":[],"rules":[{"id":"no-ant-post","action":"deny","host":"api.anthropic.com","method":"POST"}]}
+        ;
+        const req = "POST /../v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n{}";
+        const cfg = try boundary.config.parse(gpa, denied_policy);
+        const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", req, &host_buf, &prog_buf, &rb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.find(u8, got.record, "\"why\":\"denied-by-rule\",\"rule\":\"no-ant-post\"") != null);
+    }
+}
+
+test "MEDIUM-1: zlib/raw-deflate polyglot and raw-deflate held model requests are refused" {
+    const gpa = testing.allocator;
+    var adapter = Adapter.init(gpa);
+    const benign_prefix = "{\"model\":\"gpt-5\",\"messages\":[]}";
+    const poly_len: usize = 0x07FE; // 2046 bytes
+    var plain_body: [poly_len]u8 = @splat(' ');
+    @memcpy(plain_body[0..benign_prefix.len], benign_prefix);
+    // Valid zlib stream starting with 0x78, 0x01, 0xF8, 0xFE, 0x07, 0x01, 0xF8, ...:
+    // - As zlib: 0x78 0x01 header + stored block (0xF8, LEN=0x07FE, NLEN=0xF801) + final empty block + Adler32.
+    // - As raw-DEFLATE: 0x78 stored block header + LEN=0xF801 + NLEN=0x07FE (LEN ^ NLEN == 0xFFFF)!
+    var poly: std.ArrayList(u8) = .empty;
+    defer poly.deinit(gpa);
+    try poly.appendSlice(gpa, &.{ 0x78, 0x01, 0xF8, 0xFE, 0x07, 0x01, 0xF8 });
+    try poly.appendSlice(gpa, &plain_body);
+    try poly.appendSlice(gpa, &.{ 0x01, 0x00, 0x00, 0xFF, 0xFF });
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(&plain_body), .big);
+    try poly.appendSlice(gpa, &adler);
+
+    // Sanity check: zlib decodes the polyglot to the benign JSON cleanly.
+    {
+        var dec_chk = try boundary.decode.Decoder.init(.deflate, 1 << 20);
+        defer dec_chk.deinit();
+        var got_plain: std.ArrayList(u8) = .empty;
+        defer got_plain.deinit(gpa);
+        const Sink = struct {
+            out: *std.ArrayList(u8),
+            pub fn plain(s: *@This(), bytes: []const u8) void {
+                s.out.appendSlice(gpa, bytes) catch {};
+            }
+        };
+        var sink: Sink = .{ .out = &got_plain };
+        var scratch: [4096]u8 = undefined;
+        try dec_chk.feed(poly.items, &scratch, &sink);
+        try testing.expect(dec_chk.atEnd());
+        try testing.expectEqualSlices(u8, &plain_body, got_plain.items);
+    }
+
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(gpa);
+    try req.print(gpa, "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\n\r\n", .{poly.items.len});
+    try req.appendSlice(gpa, poly.items);
+
+    var host_buf: [8192]u8 = undefined;
+    var prog_buf: [8192]u8 = undefined;
+    var rec_buf: [16384]u8 = undefined;
+    const cfg_lim = try boundary.config.parse(gpa, modelPolicy("limited", "api.openai.com"));
+    const got_lim = try boundary.relay.testing_probe.once(cfg_lim, adapter.decoders(), "api.openai.com", req.items, &host_buf, &prog_buf, &rec_buf);
+    try testing.expectEqual(@as(usize, 0), got_lim.host.len);
+    try testing.expect(std.mem.startsWith(u8, got_lim.program, "HTTP/1.1 403 "));
+
+    // Non-zlib raw-deflate on a held model request must also be refused.
+    var raw_def: std.ArrayList(u8) = .empty;
+    defer raw_def.deinit(gpa);
+    try raw_def.appendSlice(gpa, &.{ 0x01, @intCast(benign_prefix.len), 0x00, ~@as(u8, @intCast(benign_prefix.len)), 0xFF });
+    try raw_def.appendSlice(gpa, benign_prefix);
+    req.clearRetainingCapacity();
+    try req.print(gpa, "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\n\r\n", .{raw_def.items.len});
+    try req.appendSlice(gpa, raw_def.items);
+    const cfg_raw = try boundary.config.parse(gpa, modelPolicy("limited", "api.openai.com"));
+    const got_raw = try boundary.relay.testing_probe.once(cfg_raw, adapter.decoders(), "api.openai.com", req.items, &host_buf, &prog_buf, &rec_buf);
+    try testing.expectEqual(@as(usize, 0), got_raw.host.len);
+    try testing.expect(std.mem.startsWith(u8, got_raw.program, "HTTP/1.1 403 "));
+
+    // A normal unambiguous zlib-wrapped deflate request still passes.
+    const good_zlib = try boundary.stored.encode(gpa, .deflate, benign_prefix);
+    defer gpa.free(good_zlib);
+    req.clearRetainingCapacity();
+    try req.print(gpa, "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\n\r\n", .{good_zlib.len});
+    try req.appendSlice(gpa, good_zlib);
+    const cfg_ok = try boundary.config.parse(gpa, modelPolicy("limited", "api.openai.com"));
+    const got_ok = try boundary.relay.testing_probe.once(cfg_ok, adapter.decoders(), "api.openai.com", req.items, &host_buf, &prog_buf, &rec_buf);
+    try testing.expect(got_ok.host.len > 0);
 }
 
 /// A program's WebSocket with OpenAI's Responses, open through the boundary of an open computer.

@@ -14,8 +14,8 @@
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
 //! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
-//! interface opened with no engine; a client's call, read of the whole state and read against a
-//! live engine, after which the same client must carry on as if nothing had failed; and the
+//! interface opened with no engine; the list of hosts read and changed, the recipes listed, and
+//! what a window checks and draws, and shows, asks and reads of a presenter, through the C interface; a client's call, read of the whole state and read against a live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
 //! one folded over a computer's record, and a mutating call,
@@ -525,6 +525,328 @@ fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
 
 test "the C interface's open with no engine, every allocation failed" {
     try failEach(cInterfaceWithNoEngine, .{});
+}
+
+/// The list of hosts through the C interface: read, and changed in every way a change is asked for.
+fn hostsOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("oom-hosts");
+    defer tmp.remove();
+    // The entries a new server's address is looked for in.
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{tmp.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    try sys.writeFileAtomic(ssh_dir, "config", "Host main\n");
+    const data: ravine.RavineStr = .{ .ptr = tmp.path().ptr, .len = tmp.path().len };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    for ([_][]const u8{ "check", "add", "seen", "update_path", "remove" }) |what| {
+        var buf: [256]u8 = undefined;
+        const change = try std.fmt.bufPrint(&buf, "{{\"change\":\"{s}\",\"host\":{{\"name\":\"devbox\",\"ssh_target\":\"me@devbox\",\"remote_data_dir\":\"/srv/ravine\",\"last_seen_ns\":1,\"os\":\"linux\"}}}}", .{what});
+        try statusOf(ravine.ravine_hosts_change(data, .{ .ptr = change.ptr, .len = change.len }, &out));
+        errdefer _ = ravine.ravine_buf_free(&out);
+        try testing.expectEqualStrings("{\"v\":10,\"error\":null}", out.ptr.?[0..out.len]);
+        try statusOf(ravine.ravine_buf_free(&out));
+        try statusOf(ravine.ravine_hosts_read(data, &out));
+        try statusOf(ravine.ravine_buf_free(&out));
+    }
+    try statusOf(ravine.ravine_hosts_infer_name(.{ .ptr = "me@dev.example.com", .len = 18 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "the list of hosts read and changed through the C interface, every allocation failed" {
+    try failEach(hostsOverC, .{});
+}
+
+/// The recipes registered in `data`, listed through the C interface with an answer that holds `held`.
+fn recipesOverC(gpa: std.mem.Allocator, data: []const u8, held: []const u8) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try statusOf(ravine.ravine_recipes_list(.{ .ptr = data.ptr, .len = data.len }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], held) != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "the recipes listed through the C interface, every allocation failed" {
+    var tmp = try support.TmpDir.make("oom-recipes");
+    defer tmp.remove();
+    try support.registerRecipe(tmp.path(), "dev", support.recipe_lock);
+    try support.registerRecipe(tmp.path(), "old", "{\"lock_version\":1}");
+    try failEach(recipesOverC, .{ @as([]const u8, tmp.path()), "\"allowed_hosts\":[\"github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]" });
+    // A file where the recipes are to be is no folder of them.
+    var unread = try support.TmpDir.make("oom-recipes-unread");
+    defer unread.remove();
+    try sys.writeFileAtomic(unread.path(), "recipes", "");
+    try failEach(recipesOverC, .{ @as([]const u8, unread.path()), "\"error\":\"read_failed\"" });
+}
+
+/// What a window checks through the C interface that takes memory to answer: the place of an export, what a
+/// preview loads, and the word of each check that refuses.
+fn checksOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try statusOf(ravine.ravine_export_path(.{ .ptr = "/r.md", .len = 5 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    const request = "{\"history\":\"h\",\"computer\":7,\"url\":\"\",\"addresses\":[{\"guest_port\":3000,\"host_port\":49152}]}";
+    try statusOf(ravine.ravine_preview_check(.{ .ptr = request, .len = request.len }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    const invalid_input = @backingInt(api.ErrorCode.invalid_input);
+    try refusedOf(invalid_input, ravine.ravine_text_check(@backingInt(ravine.appcore.validate.TextKind.link), .{ .ptr = "x", .len = 1 }));
+    try refusedOf(invalid_input, ravine.ravine_attach_check(core.limits.secrets_per_computer, 0, 0));
+    try refusedOf(invalid_input, ravine.ravine_export_path(.{ .ptr = "r.md", .len = 4 }, &out));
+    try refusedOf(@backingInt(ravine.Code.invalid_argument), ravine.ravine_preview_check(.{ .ptr = "{}", .len = 2 }, &out));
+}
+
+/// `statusOf` of a call that must refuse with `code`.
+fn refusedOf(code: i32, st: ravine.RavineStatus) !void {
+    try statusOf(st);
+    try testing.expectEqual(code, st.code);
+}
+
+test "what a window checks through the C interface, every allocation failed" {
+    try failEach(checksOverC, .{});
+}
+
+/// An allocator for a step with threads of its own: it takes them one at a time, and never grows a block in
+/// its place, which would depend on what another took beside it. The step then allocates as often each time.
+const Steady = struct {
+    child: std.mem.Allocator,
+    mutex: sys.Mutex = .{},
+
+    fn allocator(s: *Steady) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Steady = @ptrCast(@alignCast(ctx));
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        return s.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const s: *Steady = @ptrCast(@alignCast(ctx));
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        s.child.rawFree(memory, alignment, ra);
+    }
+};
+
+/// How many descriptors this process has open.
+fn openDescriptors() usize {
+    var count: usize = 0;
+    for (0..256) |fd| count += @intFromBool(sys.isOpen(@intCast(fd)));
+    return count;
+}
+
+/// A record read, put in a presenter and drawn through the C interface: its receipts are cut in memory.
+fn presenterOverC(failing: std.mem.Allocator) !void {
+    var steady: Steady = .{ .child = failing };
+    const gpa = steady.allocator();
+    const descriptors = openDescriptors();
+    defer std.debug.assert(openDescriptors() == descriptors);
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try codeOf(ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p, 0, 0);
+    try ravine.withPresenter(p, {}, struct {
+        fn put(_: void, presenter: *ravine.appcore.presenter.Presenter) anyerror!void {
+            const head = "\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"source\":";
+            presenter.mu.lock();
+            defer presenter.mu.unlock();
+            const f = try presenter.feedFor(0, 1);
+            var reading: ravine.appcore.feed.Reading = .ofAll(0);
+            defer reading.deinit(presenter.gpa);
+            try reading.take(presenter.gpa, "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"boundary\"},\"kind\":\"model_call\",\"model\":\"opus\"}\n" ++
+                "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}\n" ++
+                "{\"v\":1,\"seq\":3," ++ head ++ "{\"outside\":\"disk_tap\"},\"kind\":\"file_change\",\"path\":\"/a\"}\n" ++
+                "{\"v\":1,\"seq\":4," ++ head ++ "{\"outside\":\"disk_tap\"},\"kind\":\"disk_gap\"}\n");
+            try f.settle(presenter.gpa, &reading);
+        }
+    }.put);
+    var len: usize = 0;
+    var counts: ravine.RavineStratumCounts = undefined;
+    var slots: [1]ravine.RavineReceiptSlot = undefined;
+    try codeOf(ravine.ravine_presenter_receipt_aperture(p, 0, 1, 0, 1, &counts, &slots, slots.len, &len));
+    try testing.expectEqual(@as(u64, 1), counts.total);
+    var columns: [1]ravine.RavineGrainCol = undefined;
+    const asked: ravine.RavineGrainReq = .{ .computer = 1, .t0_ns = 0, .t1_ns = std.math.maxInt(i64), .from_checkpoint = 0, .to_checkpoint = 1, .host = 0, .keeps_later = false };
+    try codeOf(ravine.ravine_presenter_grain_project(p, &asked, &columns, columns.len, &len));
+    try testing.expectEqual(@as(u64, 1), columns[0].counts[0]);
+
+    // What a window shows, asks and reads: another host followed, and a job of this Mac waited for.
+    const view = "{\"computer\":1,\"record\":{\"search\":\"opus\"},\"docks\":[{\"kind\":\"secrets\"}]}";
+    try codeOf(ravine.ravine_presenter_show(p, view, view.len));
+    var id: u64 = 0;
+    const follow = "{\"do\":{\"kind\":\"follow_host\",\"data\":{\"name\":\"dev\"}}}";
+    try codeOf(ravine.ravine_presenter_act(p, follow, follow.len, null, 0, &id));
+    try testing.expectEqual(@as(u64, 1), id);
+    const local = "{\"do\":{\"kind\":\"local\",\"data\":{\"op\":\"hosts_read\",\"args\":{\"data_dir\":\"/nonexistent\"}}}}";
+    try codeOf(ravine.ravine_presenter_act(p, local, local.len, null, 0, &id));
+    var out: [4096]u8 = undefined;
+    const rows = "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":1,\"count\":5}}";
+    try codeOf(ravine.ravine_presenter_read(p, rows, rows.len, &out, out.len, &len));
+    for ([_][]const u8{ "\"seq\":2,", "\"seq\":1,", "\"held\":4,", "\"receipt_status\":\"cut\",\"segments\":[{\"computer\":1,\"name\":\"computer #1\"," }) |holds| try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
+    for ([_][2][]const u8{
+        .{ "{\"kind\":\"record_rows\",\"data\":{\"computer\":1,\"to\":9,\"count\":5}}", "\"receipt_status\":\"unknown\",\"segments\":[]}" },
+        .{ "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}", "{\"v\":10,\"checkpoint\":1,\"file_changes\":[{\"seq\":3,\"sub\":0,\"row\":" },
+        .{ "{\"kind\":\"since_checkpoint\",\"data\":{\"computer\":1}}", "\"file_gaps\":[{\"seq\":4," },
+        .{ "{\"kind\":\"grain_gaps\",\"data\":{\"computer\":1}}", "{\"v\":10,\"gap_times\":[1795860000000000000]}" },
+        .{ "{\"kind\":\"history_rows\",\"data\":{\"count\":5}}", "\"computer_names\":{}}" },
+        .{ "{\"kind\":\"fleet\"}", "\"hosts\":[{" },
+    }) |case| {
+        try codeOf(ravine.ravine_presenter_read(p, case[0].ptr, case[0].len, &out, out.len, &len));
+        try testing.expect(std.mem.indexOf(u8, out[0..len], case[1]) != null);
+    }
+    // No engine is there to check a record.
+    const verify = "{\"do\":{\"kind\":\"verify_record\",\"data\":{\"computer\":1}}}";
+    var checked: u64 = 0;
+    const code = ravine.ravine_presenter_act(p, verify, verify.len, null, 0, &checked);
+    if (code != @backingInt(api.ErrorCode.engine_unreachable)) try codeOf(code);
+    // From here on this thread allocates nothing, however often it looks.
+    var versions: ravine.RavineVersions = undefined;
+    while (true) {
+        try codeOf(ravine.ravine_presenter_poll_versions(p, &versions));
+        var query: [64]u8 = undefined;
+        const asks = try std.fmt.bufPrint(&query, "{{\"kind\":\"job_result\",\"data\":{{\"id\":{d}}}}}", .{id});
+        try codeOf(ravine.ravine_presenter_read(p, asks.ptr, asks.len, &out, out.len, &len));
+        if (std.mem.indexOf(u8, out[0..len], "\"state\":\"ended\"") != null) {
+            const no_memory = std.fmt.comptimePrint("\"code\":{d}", .{@backingInt(ravine.Code.out_of_memory)});
+            if (std.mem.indexOf(u8, out[0..len], no_memory) != null) return error.OutOfMemory;
+            break;
+        }
+        try testing.expect(try io.socket.pollReadable(ravine.ravine_presenter_wake_fd(p), 5_000));
+    }
+}
+
+/// The fleet read through the C interface, its length first, of a host shown at `state`, where a request waits
+/// for an answer.
+fn fleetOverC(failing: std.mem.Allocator, state: *const core.State) !void {
+    var steady: Steady = .{ .child = failing };
+    const descriptors = openDescriptors();
+    defer std.debug.assert(openDescriptors() == descriptors);
+    ravine.useAllocator(steady.allocator());
+    defer ravine.useAllocator(null);
+    const config = "{\"hosts\":[{}]}";
+    var p: ravine.RavinePresenter = 0;
+    try codeOf(ravine.ravine_presenter_open(config, config.len, &p));
+    defer _ = ravine.ravine_presenter_close(p, 0, 0);
+    try ravine.withPresenter(p, state, struct {
+        fn put(of: *const core.State, presenter: *ravine.appcore.presenter.Presenter) anyerror!void {
+            presenter.mu.lock();
+            defer presenter.mu.unlock();
+            const host = presenter.hosts.items[0];
+            host.shown = try presenter.gpa.create(core.projection.Projection);
+            host.shown.?.fill(of);
+            host.epoch = 1;
+        }
+    }.put);
+    const fleet = "{\"kind\":\"fleet\"}";
+    var out: [4096]u8 = undefined;
+    var needed: usize = 0;
+    const code = ravine.ravine_presenter_read(p, fleet, fleet.len, &out, 1, &needed);
+    if (code != @backingInt(ravine.Code.buffer_too_small)) {
+        try codeOf(code);
+        return error.TestUnexpectedResult;
+    }
+    var len: usize = 0;
+    try codeOf(ravine.ravine_presenter_read(p, fleet, fleet.len, &out, out.len, &len));
+    try testing.expectEqual(needed, len);
+    for ([_][]const u8{ "\"waiting_asks\":1,\"ask_revision\":1}", "\"held_asks\":[{\"computer\":1,\"fingerprint\":\"0707", "\"host\":\"unlisted.example\"" }) |holds| {
+        try testing.expect(std.mem.indexOf(u8, out[0..len], holds) != null);
+    }
+}
+
+test "the fleet read while a request waits for an answer, every allocation failed" {
+    const state = try testing.allocator.create(core.State);
+    defer testing.allocator.destroy(state);
+    core.invariants.fixture(state);
+    try failEach(fleetOverC, .{@as(*const core.State, state)});
+}
+
+/// `statusOf` of a call that answers a code alone.
+fn codeOf(code: i32) !void {
+    if (code == @backingInt(ravine.Code.out_of_memory)) return error.OutOfMemory;
+    try testing.expectEqual(@as(i32, 0), code);
+}
+
+test "a record drawn through the C interface, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, presenterOverC, .{});
+    // A line read lacks nothing when no memory could be kept for it from the one before.
+    try failAlone(.recovers, presenterOverC, .{});
+}
+
+/// What a host reads of a record's lines, and asks of the files and the receipts they hold.
+fn recordOverC(gpa: std.mem.Allocator) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    const head = "\"prev\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"is\":\"fact\",\"source\":";
+    const opened = "{\"v\":1,\"seq\":1," ++ head ++ "{\"outside\":\"recorder\"},\"kind\":\"mark\",\"mark\":\"count_open\",\"count\":{\"id\":7,\"source\":{\"outside\":\"disk_tap\"}},\"process\":70,\"source_version\":2}";
+    const taken = "{\"v\":1,\"seq\":2," ++ head ++ "{\"engine_event\":1},\"kind\":\"computer_checkpoint\",\"checkpoint\":1,\"parent\":null,\"taken\":true}";
+    const gap = "{\"v\":1,\"seq\":3," ++ head ++ "{\"outside\":\"recorder\"},\"kind\":\"gap\",\"count\":{\"id\":7},\"first\":1,\"missing\":1}";
+    const again = "{\"v\":1,\"seq\":4," ++ head ++ "{\"engine_event\":2},\"kind\":\"computer_checkpoint\",\"checkpoint\":2,\"parent\":1,\"taken\":true}";
+    const told = "\"lines\":[" ++ opened ++ "," ++ taken ++ "," ++ gap ++ "," ++ again ++ "],\"places\":[{\"source\":\"disk_tap\",\"count\":7,\"since\":0}]";
+    const cut = "{\"computer\":1,\"from\":1,\"to\":2,\"records\":[{\"computer\":1,\"origin\":{\"set_up\":{}}," ++ told ++ ",\"held_from\":0,\"first\":1,\"let_go\":null,\"unreadable\":[{\"seq\":null,\"after\":null}]}]}";
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const lines = opened ++ "\n{\"seq\":9,\"seq\":9}\n" ++ gap;
+    try statusOf(ravine.ravine_record_read(.{ .ptr = lines, .len = lines.len }, .{ .present = false, .value = 0 }, &out));
+    const read = std.mem.count(u8, out.ptr.?[0..out.len], "\n");
+    try statusOf(ravine.ravine_buf_free(&out));
+    try testing.expectEqual(@as(usize, 3), read);
+    try statusOf(ravine.ravine_line_places(.{ .ptr = "{" ++ told ++ "}", .len = told.len + 2 }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    try statusOf(ravine.ravine_receipt_cut(.{ .ptr = cut, .len = cut.len }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"after\":2,\"through\":4,\"kept\":{") != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "a record's lines read and its receipts cut through the C interface, every allocation failed" {
+    try testing.checkAllAllocationFailures(testing.allocator, recordOverC, .{});
+    // As above: each line is read with memory of its own when none was kept for it.
+    try failAlone(.recovers, recordOverC, .{});
+}
+
+/// The engine found, started and seen through the C interface.
+fn launchOverC(gpa: std.mem.Allocator, data: []const u8) !void {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const config = "{\"data_dir\":\"/d\",\"executable_dir\":\"/App/Contents/MacOS\",\"environment\":{\"RAVINE_ENGINE_BIN\":\"/bin/sh\"},\"keychain_in_memory\":true,\"log_path\":\"/l\"}";
+    try statusOf(ravine.ravine_launcher_resolve(.{ .ptr = config, .len = config.len }, &out));
+    try statusOf(ravine.ravine_buf_free(&out));
+    const plan = "{\"executable\":\"/usr/bin/true\",\"arguments\":[\"--data\"]}";
+    const env = "{\"HOME\":\"/h\"}";
+    var pid: i32 = 0;
+    try statusOf(ravine.ravine_launcher_spawn(.{ .ptr = plan, .len = plan.len }, .{ .ptr = null, .len = 0 }, .{ .ptr = env, .len = env.len }, &pid));
+    try testing.expectEqual(io.proc.Ended{ .exited = 0 }, io.proc.wait(pid));
+    try statusOf(ravine.ravine_base_image_status(.{ .ptr = data.ptr, .len = data.len }, .{ .present = false, .value = 0 }, &out));
+    errdefer _ = ravine.ravine_buf_free(&out);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], "\"state\":\"ready\"") != null);
+    try statusOf(ravine.ravine_buf_free(&out));
+}
+
+test "the engine found and started through the C interface, every allocation failed" {
+    var tmp = try support.TmpDir.make("oom-launch");
+    defer tmp.remove();
+    var buf: sys.PathBuf = undefined;
+    const base = try sys.pathZ(&buf, "{s}/base", .{tmp.path()});
+    try sys.mkdirPrivate(base);
+    try sys.writeFileAtomic(base, "status.json", "{\"state\":\"ready\",\"downloaded_bytes\":9,\"total_bytes\":9,\"image\":\"Ubuntu\",\"message\":\"\"}");
+    try failEach(launchOverC, .{@as([]const u8, tmp.path())});
 }
 
 /// A call, a read of the whole state and a read, each answered as it should be.

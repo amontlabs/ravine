@@ -1,11 +1,11 @@
 //! Safe child process spawning, waiting, and bounded output collection.
 //!
 //! - On Darwin, uses `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, `SETSIGDEF`, `SETSIGMASK`
-//!   (and `SETPGROUP` when requested), avoiding `fork()` overhead and fd-close loops.
+//!   (and `SETPGROUP` or `SETSID` when requested), avoiding `fork()` overhead and fd-close loops.
 //! - On Linux, forks under `fork_lock` (preventing sibling-thread writable-fd `ETXTBSY`), safely
 //!   relocates any source fd `< 3` to `>= 3` before `dup2` onto 0/1/2, opens `/dev/null` only as
 //!   needed, closes all descriptors `>= 3` via `close_range(3, ~0, 0)` (with `NOFILE` fallback),
-//!   resets signals, optionally calls `setpgid(0, 0)`, and executes `execve`.
+//!   resets signals, optionally calls `setpgid(0, 0)` or `setsid()`, and executes `execve`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -71,6 +71,8 @@ pub const SpawnOpts = struct {
     /// Places the child in its own process group (`pgid == pid`) so `killGroup` terminates the
     /// child and any descendants it spawned.
     new_pgroup: bool = false,
+    /// Places the child in its own session: no terminal and no ending of its parent's session reaches it.
+    new_session: bool = false,
 };
 
 pub const SpawnError = error{
@@ -110,6 +112,8 @@ pub fn spawn(opts: SpawnOpts) SpawnError!Pid {
 extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, sigdefault: *const c.sigset_t) c_int;
 extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, sigmask: *const c.sigset_t) c_int;
 extern "c" fn setpgid(pid: Pid, pgid: Pid) c_int;
+extern "c" fn setsid() Pid;
+extern "c" fn getsid(pid: Pid) Pid;
 
 fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     // Relocate any caller-supplied source fd < 3 to >= 3 (CLOEXEC) so file actions executed in
@@ -162,6 +166,7 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
         .SETSIGDEF = true,
         .SETSIGMASK = true,
         .SETPGROUP = opts.new_pgroup,
+        .SETSID = opts.new_session,
     };
     if (c.posix_spawnattr_setflags(&attr, flags) != 0) return error.SpawnFailed;
     if (opts.new_pgroup) {
@@ -169,12 +174,10 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     }
     var empty_mask: c.sigset_t = 0;
     if (posix_spawnattr_setsigmask(&attr, &empty_mask) != 0) return error.SpawnFailed;
-    // Reset common signals to default (SIGPIPE, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGALRM).
-    var sigdef: c.sigset_t = 0;
-    inline for (.{ c.SIG.PIPE, c.SIG.TERM, c.SIG.INT, c.SIG.HUP, c.SIG.QUIT, c.SIG.ALRM }) |sig| {
-        sigdef |= @as(c.sigset_t, 1) << @intCast(@backingInt(sig) - 1);
-    }
-    if (posix_spawnattr_setsigdefault(&attr, &sigdef) != 0) return error.SpawnFailed;
+    // A program that ignores one leaves it so to those it starts: with SIGCHLD ignored, none could wait for
+    // its own.
+    const every_signal = ~@as(c.sigset_t, 0);
+    if (posix_spawnattr_setsigdefault(&attr, &every_signal) != 0) return error.SpawnFailed;
 
     var pid: Pid = -1;
     const envp = opts.env orelse c.environ;
@@ -220,6 +223,7 @@ fn childExec(opts: SpawnOpts, report_end: Fd) noreturn {
     if (opts.new_pgroup) {
         if (setpgid(0, 0) != 0) c._exit(126);
     }
+    if (opts.new_session and setsid() < 0) c._exit(126);
 
     // Relocate any caller-supplied fd < 3 to >= 3 so dup2 onto 0/1/2 never clobbers a source fd.
     var srcs = [3]Stdio{ opts.stdin, opts.stdout, opts.stderr };
@@ -311,9 +315,10 @@ fn resetSignalsChild() void {
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    inline for (.{ .PIPE, .TERM, .INT, .HUP, .QUIT, .ALRM }) |sig| {
-        std.posix.sigaction(sig, &dfl, null);
-    }
+    // No program changes what SIGKILL and SIGSTOP do.
+    for (1..32) |sig| if (sig != @backingInt(c.SIG.KILL) and sig != @backingInt(c.SIG.STOP)) {
+        std.posix.sigaction(@fromBackingInt(@intCast(sig)), &dfl, null);
+    };
     const empty = std.posix.sigemptyset();
     std.posix.sigprocmask(c.SIG.SETMASK, &empty, null);
 }
@@ -490,4 +495,34 @@ test "reap with kill_group terminates process group descendants on timeout" {
     var probe: [8]u8 = undefined;
     const rem = try collectFixed(pipe_fds[0], &probe, 1000);
     try testing.expectEqual(@as(usize, 0), rem.len);
+}
+
+test "a program in a session of its own leads it, and one that is not is in its parent's" {
+    for ([_]bool{ true, false }) |own| {
+        var argv: Argv(4, 64) = .{};
+        try argv.push("/bin/sleep");
+        try argv.push("30");
+        const pid = try spawn(.{ .path = "/bin/sleep", .argv = argv.ptr(), .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null, .new_session = own });
+        defer reap(pid, 0, false);
+        try testing.expectEqual(if (own) pid else getsid(0), getsid(pid));
+    }
+}
+
+test "a program started takes every signal as a new one does, whatever its parent ignores" {
+    const ignored = [_]c.SIG{ .CHLD, .USR1, .USR2, .TSTP, .TTIN, .TTOU, .WINCH };
+    var before: [ignored.len]std.posix.Sigaction = undefined;
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for (ignored, &before) |sig, *was| std.posix.sigaction(sig, &ignore, was);
+    const ends = try sys.pipe();
+    defer sys.close(ends[0]);
+    // The shell lists the signals it traps, and cannot trap one that was ignored as it started.
+    var argv: Argv(4, 256) = .{};
+    for ([_][]const u8{ "/bin/bash", "-c", "for s in CHLD USR1 USR2 TSTP TTIN TTOU WINCH; do trap : $s; done; trap" }) |word| try argv.push(word);
+    const started = spawn(.{ .path = "/bin/bash", .argv = argv.ptr(), .stdin = .dev_null, .stdout = .{ .fd = ends[1] }, .stderr = .dev_null });
+    for (ignored, &before) |sig, *was| std.posix.sigaction(sig, was, null);
+    sys.close(ends[1]);
+    const pid = try started;
+    defer _ = wait(pid);
+    var out: [256]u8 = undefined;
+    try testing.expectEqual(ignored.len, std.mem.count(u8, try collectFixed(ends[0], &out, 5000), "\n"));
 }

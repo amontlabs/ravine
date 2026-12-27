@@ -9,6 +9,10 @@ const engine = @import("engine");
 const io = @import("io");
 const ssh = @import("ssh");
 const client_mod = @import("client");
+/// What the hosts of a window share beside the client; public for the test that holds the header's
+/// numbers to its own.
+pub const appcore = @import("appcore");
+const Live = @import("live.zig").Live;
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
 pub const extensions = @import("extensions");
@@ -49,6 +53,15 @@ pub const RavineClient = u64;
 pub const RavineOptI64 = extern struct { present: bool, value: i64 };
 pub const RavineOptU32 = extern struct { present: bool, value: u32 };
 pub const RavineOptU64 = extern struct { present: bool, value: u64 };
+/// A window's presenter, a handle as `RavineClient` is, and what it writes into memory the window keeps.
+pub const RavinePresenter = u64;
+pub const RavineGrainReq = appcore.presenter.GrainRequest;
+pub const RavineGrainCol = appcore.grain.Column;
+pub const RavineStratumCounts = appcore.stratum.Counts;
+pub const RavineApertureParticle = appcore.stratum.Particle;
+pub const RavineReceiptSlot = appcore.stratum.Slot;
+pub const RavineFeedMeta = appcore.feed.Meta;
+pub const RavineVersions = appcore.presenter.Versions;
 pub const RavineFollow = extern struct {
     kind: i32,
     history_hi: u64,
@@ -59,23 +72,7 @@ pub const RavineFollow = extern struct {
 };
 
 /// The client's own failures, after the engine's (`api.ErrorCode`), which keep their numbers.
-pub const Code = enum(i32) {
-    ok = 0,
-    invalid_handle = 1001,
-    handle_closed = 1002,
-    invalid_argument = 1003,
-    out_of_memory = 1004,
-    not_initialized = 1005,
-    already_initialized = 1006,
-    left_open = 1007,
-    protocol_violation = 1008,
-    invalid_buffer = 1009,
-    socket_path_too_long = 1010,
-    /// The engine was rebuilt with another history than the one the handle opened on. The
-    /// handle stays open and fails every call but a follow or a snapshot: the caller closes it
-    /// with `ravine_client_close` and opens a new one, which works in the new history.
-    history_changed = 1011,
-};
+pub const Code = appcore.presenter_engine.Code;
 
 pub const follow_none: i32 = 0;
 pub const follow_events: i32 = 1;
@@ -262,7 +259,7 @@ fn newBufLocked(bytes: []const u8) error{OutOfMemory}!RavineBuf {
     if (!g.initialized or g.shutting_down) return error.OutOfMemory;
     // A buffer of length 0 still gets one byte, so that every buffer has its own address.
     const mem = try g.gpa.alloc(u8, @max(bytes.len, 1));
-    errdefer g.gpa.free(mem);
+    errdefer wipeAndFree(g.gpa, mem);
     @memcpy(mem[0..bytes.len], bytes);
     try g.buffers.put(g.gpa, @intFromPtr(mem.ptr), mem.len);
     return .{ .ptr = mem.ptr, .len = bytes.len };
@@ -274,16 +271,24 @@ fn adoptOwnedBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) {
-        g.gpa.free(owned);
+        wipeAndFree(g.gpa, owned);
         return error.OutOfMemory;
     }
     if (owned.len == 0) {
         g.gpa.free(owned);
         return newBufLocked("");
     }
-    errdefer g.gpa.free(owned);
+    errdefer wipeAndFree(g.gpa, owned);
     try g.buffers.put(g.gpa, @intFromPtr(owned.ptr), owned.len);
     return .{ .ptr = owned.ptr, .len = owned.len };
+}
+
+/// Frees `mem`, a buffer handed out, wiped first: it may hold the key of a preview. Not through
+/// `Allocator.free`, which fills the memory with a pattern of its own before it lets go of it.
+fn wipeAndFree(gpa: std.mem.Allocator, mem: []u8) void {
+    if (mem.len == 0) return;
+    std.crypto.secureZero(u8, mem);
+    gpa.rawFree(mem, .of(u8), @returnAddress());
 }
 
 /// The status of a failure of the library itself, with no message: for a moment when a message
@@ -318,7 +323,7 @@ fn looseAllocator() std.mem.Allocator {
 
 /// Registers an already-allocated non-empty slice `mem` (with visible length `len`) in `loose`.
 fn registerLooseBuf(gpa: std.mem.Allocator, mem: []u8, len: usize) error{OutOfMemory}!RavineBuf {
-    errdefer gpa.free(mem);
+    errdefer wipeAndFree(gpa, mem);
     g.mutex.lock();
     defer g.mutex.unlock();
     if (loose.buffers.count() == 0) loose.gpa = gpa;
@@ -570,7 +575,7 @@ pub export fn ravine_client_deinit() RavineStatus {
     var bit = g.buffers.iterator();
     while (bit.next()) |b| {
         const p: [*]u8 = @ptrFromInt(b.key_ptr.*);
-        g.gpa.free(p[0..b.value_ptr.*]);
+        wipeAndFree(g.gpa, p[0..b.value_ptr.*]);
     }
     g.buffers.deinit(g.gpa);
     g.initialized = false;
@@ -594,7 +599,7 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
             return looseFail(lb.gpa, @backingInt(Code.invalid_buffer), "invalid_buffer");
         }
         _ = loose.buffers.remove(@intFromPtr(p));
-        lb.gpa.free(p[0..lb.len]);
+        wipeAndFree(lb.gpa, p[0..lb.len]);
         dropLooseTableIfEmpty();
         g.mutex.unlock();
         b.* = empty_buf;
@@ -618,7 +623,7 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
         return failCode(.invalid_buffer, "invalid_buffer");
     }
     _ = g.buffers.remove(@intFromPtr(p));
-    g.gpa.free(p[0..len]);
+    wipeAndFree(g.gpa, p[0..len]);
     g.mutex.unlock();
     b.* = empty_buf;
     return ok();
@@ -906,6 +911,24 @@ fn handOut(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
     return ok();
 }
 
+/// Hands a small sensitive value (`api.PreviewKey`) to the caller as JSON via a fixed stack
+/// buffer wiped with `std.crypto.secureZero` before return, avoiding intermediate heap copies
+/// from `std.Io.Writer.Allocating` reallocations.
+fn handOutSensitive(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
+    // Each byte of a key is written as six at most, as `\u0000` is.
+    var stack_buf: [64 + 6 * api.PreviewKeyText.capacity]u8 = undefined;
+    defer std.crypto.secureZero(u8, &stack_buf);
+    var w: std.Io.Writer = .fixed(&stack_buf);
+    var jw: json.Stringify = .{ .writer = &w };
+    json.writeVersioned(&jw, T, v) catch |err| switch (err) {
+        error.WriteFailed => return fromError(error.ProtocolViolation),
+    };
+    o.* = newBuf(w.buffered()) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return ok();
+}
+
 /// Transfers ownership of an exact `g.gpa` slice to the caller without copying.
 fn handOutOwned(o: *RavineBuf, owned: []u8) RavineStatus {
     o.* = adoptOwnedBuf(owned) catch |err| switch (err) {
@@ -965,9 +988,12 @@ fn readActionBytes(
 }
 
 /// Writes every page of a paged read as `{"v":10,"rows":[...]}`. Returns the status to hand
-/// back when the engine or the protocol stops the read, null once every page is written.
-fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
+/// back when the engine or the protocol stops the read, null once every page is written. Pages that
+/// come to more than `api.answer_size_max` are a `protocol_violation`, whatever is still to come.
+fn writeAllRows(reads: *ReadClient, aw: *std.Io.Writer.Allocating, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
+    var stringify: json.Stringify = .{ .writer = &aw.writer };
+    const jw = &stringify;
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
@@ -988,11 +1014,15 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     var pages = P.init(reads, first);
     defer pages.deinit();
     while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
-        .ok => |page| for (page.rows.constSlice()) |*row| try json.write(jw, P.Row, row),
+        .ok => |page| {
+            for (page.rows.constSlice()) |*row| try json.write(jw, P.Row, row);
+            if (aw.written().len > api.answer_size_max) return fromError(error.ProtocolViolation);
+        },
         .refused => |code| return refused(code),
     };
     try jw.endArray();
     try jw.endObject();
+    if (aw.written().len > api.answer_size_max) return fromError(error.ProtocolViolation);
     return null;
 }
 
@@ -1005,8 +1035,7 @@ fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api
     defer call.end();
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    const stopped = writeAllRows(&call.client.reads, &jw, tag, first) catch |err| switch (err) {
+    const stopped = writeAllRows(&call.client.reads, &aw, tag, first) catch |err| switch (err) {
         error.WriteFailed => return noMemory(),
     };
     if (stopped) |status| return status;
@@ -1699,7 +1728,18 @@ pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf
 }
 
 pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*RavineBuf) RavineStatus {
-    return readActionJson(h, out, .ports, .preview_key, &.{ .port = idOf(api.PortId, port) });
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const call = Call.begin(h, &st) orelse return st;
+    defer call.end();
+    const r = call.client.readActionReplyBorrowed(.ports, .preview_key, &.{ .port = idOf(api.PortId, port) }) catch |err| return fromError(err);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(r));
+    return switch (client_mod.replyAs(.ports_preview_key, r)) {
+        .answer => |answer| handOutSensitive(o, api.PreviewKey, answer),
+        .refused => |code| refused(code),
+        .other => fromError(error.ProtocolViolation),
+    };
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
@@ -2164,6 +2204,49 @@ pub export fn ravine_record_disk_gap_is_loss(reason: RavineStr, out_loss: ?*bool
     o.* = true;
     o.* = api.StoredKind.diskGapIsLoss(strOf(reason) orelse return looseArg(gpa, "reason"));
     return ok();
+}
+
+pub export fn ravine_record_read(lines: RavineStr, after_seq: RavineOptU64, out_jsonl: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_jsonl orelse return looseArg(gpa, "out_jsonl is NULL");
+    o.* = empty_buf;
+    const text = strOf(lines) orelse return looseArg(gpa, "lines");
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    appcore.record_rows.write(gpa, &aw.writer, text, if (after_seq.present) after_seq.value else null) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.OutOfMemory, error.WriteFailed => return looseOom(gpa),
+    };
+    const owned = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, owned) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
+}
+
+/// Answers `req_json`, a request that `Answer.of` reads, with what it answers.
+fn looseAnswer(comptime Answer: type, req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const request = strOf(req_json) orelse return looseArg(gpa, "req_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const answer = Answer.of(arena.allocator(), request) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseArg(gpa, "req_json"),
+    };
+    return looseJsonOut(gpa, o, answer);
+}
+
+pub export fn ravine_line_places(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.line_places.Files, req_json, out_json);
+}
+
+pub export fn ravine_receipt_cut(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.receipt_cut.Answer, req_json, out_json);
 }
 
 pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
@@ -2644,6 +2727,548 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     return looseJsonOut(gpa, a.o, DropAnswer{ .ok = conf.err_tag == null, .entries = conf.entries, .@"error" = conf.err_tag, .message = conf.message });
 }
 
+/// The data directory `text` names; null for none. What comes after a 0 is no part of a path opened.
+fn dataDirOf(text: RavineStr) ?[]const u8 {
+    const data = strOf(text) orelse return null;
+    return if (data.len == 0 or std.mem.indexOfScalar(u8, data, 0) != null) null else data;
+}
+
+/// What `ravine_hosts_read` answers.
+const HostsAnswer = struct {
+    v: u16 = json.form_version,
+    /// Whether `hosts` are all the hosts the file names.
+    whole: bool = false,
+    hosts: []const io.hosts.Host = &.{},
+    @"error": ?[]const u8 = null,
+};
+
+/// What `ravine_hosts_change` answers.
+const HostsChangeAnswer = struct { v: u16 = json.form_version, @"error": ?[]const u8 = null };
+
+/// The answer, of type `Answer`, when the list could not be read.
+fn hostsUnread(comptime Answer: type, gpa: std.mem.Allocator, o: *RavineBuf, err: io.hosts.LoadError) RavineStatus {
+    return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseJsonOut(gpa, o, Answer{ .@"error" = "damaged" }),
+        error.ReadFailed, error.NameTooLong => looseJsonOut(gpa, o, Answer{ .@"error" = "read_failed" }),
+    };
+}
+
+pub export fn ravine_hosts_read(data_dir: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    var registry = io.hosts.Registry.read(gpa, data) catch |err| return hostsUnread(HostsAnswer, gpa, o, err);
+    defer registry.deinit();
+    return looseJsonOut(gpa, o, HostsAnswer{ .whole = registry.whole, .hosts = registry.hosts.items });
+}
+
+/// The host `asked` names, unless another one has taken its name since: what was learned of the one
+/// before is not that one's.
+fn sameHost(registry: *const io.hosts.Registry, asked: *const io.hosts.Host) ?*io.hosts.Host {
+    const held = registry.find(asked.name) orelse return null;
+    return if (std.mem.eql(u8, held.ssh_target, asked.ssh_target)) held else null;
+}
+
+/// Carries out `change` on `registry`, which borrows its texts. Null once done, else the name the
+/// answer gives what refuses it, and `registry` is then not to be saved.
+fn changeHosts(gpa: std.mem.Allocator, data: []const u8, registry: *io.hosts.Registry, change: *const io.hosts.Change) error{ Damaged, OutOfMemory }!?[]const u8 {
+    const asked = &change.host;
+    switch (change.what) {
+        .check, .add => {
+            if (asked.fault()) |fault| return @tagName(fault);
+            registry.add(asked.*) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Invalid => error.Damaged,
+                error.Duplicate => "duplicate",
+                error.Full => "full",
+            };
+            if (try ssh.shadowing.check(gpa, data, asked.name, asked.ssh_target)) |shadowing| return @tagName(shadowing);
+        },
+        .remove => if (!registry.remove(asked.name)) return "unknown",
+        .seen => {
+            if (sameHost(registry, asked) == null) return "unknown";
+            try registry.seen(asked.name, asked.last_seen_ns.?, asked.os, asked.arch);
+        },
+        .update_path => {
+            const held = sameHost(registry, asked) orelse return "unknown";
+            if (asked.remote_ravine_path) |path| held.remote_ravine_path = path;
+            if (asked.remote_data_dir) |dir| held.remote_data_dir = if (dir.len > 0) dir else null;
+            if (held.fault()) |fault| return @tagName(fault);
+        },
+    }
+    return null;
+}
+
+pub export fn ravine_hosts_change(data_dir: RavineStr, change_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    const text = strOf(change_json) orelse return looseArg(gpa, "change_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const change = io.hosts.Change.parse(arena.allocator(), text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged => return looseArg(gpa, "change_json"),
+    };
+    const writes = switch (change.what) {
+        .check => false,
+        .add, .remove, .seen, .update_path => true,
+    };
+    const lock: ?io.hosts.Lock = if (writes) io.hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
+    } else null;
+    defer if (lock) |held| held.release();
+    var registry = io.hosts.Registry.read(gpa, data) catch |err| return hostsUnread(HostsChangeAnswer, gpa, o, err);
+    defer registry.deinit();
+    if (!registry.whole) return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "not_whole" });
+
+    const refusal = changeHosts(gpa, data, &registry, &change) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged => return looseArg(gpa, "change_json"),
+    };
+    if (refusal == null and writes) registry.save(gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        // The list is the new one, and the next save flushes the directory again.
+        error.NotFlushed => {},
+        error.WriteFailed, error.NameTooLong => return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = "write_failed" }),
+    };
+    return looseJsonOut(gpa, o, HostsChangeAnswer{ .@"error" = refusal });
+}
+
+pub export fn ravine_hosts_infer_name(ssh_target: RavineStr, out_name: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_name orelse return looseArg(gpa, "out_name is NULL");
+    o.* = empty_buf;
+    var buf: [io.hosts.name_max]u8 = undefined;
+    o.* = looseBuf(gpa, appcore.hosts.inferName(&buf, strOf(ssh_target) orelse return looseArg(gpa, "ssh_target"))) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
+}
+
+/// What `ravine_recipes_list` answers.
+const RecipesAnswer = struct {
+    v: u16 = json.form_version,
+    recipes: []const appcore.recipes.Recipe = &.{},
+    earlier_ravine: []const []const u8 = &.{},
+    @"error": ?[]const u8 = null,
+};
+
+pub export fn ravine_recipes_list(data_dir: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const list = appcore.recipes.list(arena.allocator(), data) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.IoFailed => looseJsonOut(gpa, o, RecipesAnswer{ .@"error" = "read_failed" }),
+    };
+    return looseJsonOut(gpa, o, RecipesAnswer{ .recipes = list.recipes, .earlier_ravine = list.earlier_ravine });
+}
+
+/// RAVINE_OK for no `refusal`, else RAVINE_INVALID_INPUT with its name as the message.
+fn looseVerdict(gpa: std.mem.Allocator, refusal: ?appcore.validate.Refusal) RavineStatus {
+    const why = refusal orelse return ok();
+    return looseFail(gpa, @backingInt(api.ErrorCode.invalid_input), @tagName(why));
+}
+
+pub export fn ravine_text_check(kind: i32, text: RavineStr) RavineStatus {
+    const gpa = looseAllocator();
+    const as = std.enums.fromInt(appcore.validate.TextKind, kind) orelse return looseArg(gpa, "kind");
+    return looseVerdict(gpa, appcore.validate.textRefusal(as, strOf(text) orelse return looseArg(gpa, "text")));
+}
+
+pub export fn ravine_attach_check(held: u32, attachments: u32, operations: u32) RavineStatus {
+    return looseVerdict(looseAllocator(), appcore.validate.attachRefusal(held, attachments, operations));
+}
+
+pub export fn ravine_export_path(path: RavineStr, out_path: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_path orelse return looseArg(gpa, "out_path is NULL");
+    o.* = empty_buf;
+    var buf: sys.PathBuf = undefined;
+    switch (appcore.validate.exportPath(&buf, strOf(path) orelse return looseArg(gpa, "path"))) {
+        .refused => |why| return looseVerdict(gpa, why),
+        .path => |at| o.* = looseBuf(gpa, at) catch |err| switch (err) {
+            error.OutOfMemory => return looseOom(gpa),
+        },
+    }
+    return ok();
+}
+
+pub export fn ravine_preview_check(req_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.validate.Preview, req_json, out_json);
+}
+
+const Presenter = appcore.presenter.Presenter;
+
+/// The presenters open, by their handles, which are never issued twice. The lock is held for no call of one:
+/// a close waits until those under way are over.
+const Presenters = struct {
+    mutex: sys.Mutex = .{},
+    gpa: std.mem.Allocator = undefined,
+    open: std.AutoHashMapUnmanaged(u64, *Open) = .empty,
+    next: u64 = 1,
+    unused: sys.Cond = .{},
+
+    const Open = struct { p: *Presenter, uses: u32 = 0 };
+
+    /// Puts `o` in the table, in memory of `gpa` when it is the first. Its handle.
+    fn add(all: *Presenters, gpa: std.mem.Allocator, o: *Open) error{OutOfMemory}!RavinePresenter {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        if (all.open.count() == 0) all.gpa = gpa;
+        errdefer all.dropIfNone();
+        try all.open.put(all.gpa, all.next, o);
+        defer all.next += 1;
+        return all.next;
+    }
+
+    /// The presenter `h` names, which `give` gives back.
+    fn take(all: *Presenters, h: RavinePresenter) ?*Open {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        const o = all.open.get(h) orelse return null;
+        o.uses += 1;
+        return o;
+    }
+
+    fn give(all: *Presenters, o: *Open) void {
+        all.mutex.lock();
+        defer all.mutex.unlock();
+        o.uses -= 1;
+        if (o.uses == 0) all.unused.broadcast();
+    }
+
+    /// Frees the table once it holds none, with the lock held: a test that checks every byte is freed sees it.
+    fn dropIfNone(all: *Presenters) void {
+        if (all.open.count() > 0) return;
+        all.open.deinit(all.gpa);
+        all.open = .empty;
+    }
+};
+
+var presenters: Presenters = .{};
+
+/// Runs `with` on the presenter `h` names, for a test that puts a record there.
+pub fn withPresenter(h: RavinePresenter, ctx: anytype, comptime with: fn (@TypeOf(ctx), *Presenter) anyerror!void) !void {
+    const o = presenters.take(h) orelse return error.InvalidHandle;
+    defer presenters.give(o);
+    return with(ctx, o.p);
+}
+
+fn presenterCode(err: appcore.presenter.Error) i32 {
+    return switch (err) {
+        error.OutOfMemory => @backingInt(Code.out_of_memory),
+        error.UnknownComputer => @backingInt(api.ErrorCode.unknown_computer),
+        error.UnknownReceipt => @backingInt(api.ErrorCode.unknown_receipt),
+    };
+}
+
+/// Copies the first of `from` into the `cap` at `to`, and says in `len` how many there are.
+fn copyOut(comptime T: type, from: []const T, to: ?[*]T, cap: usize, len: *usize) void {
+    len.* = from.len;
+    const n = @min(from.len, cap);
+    if (to) |out| @memcpy(out[0..n], from[0..n]);
+}
+
+/// The connection to the engine `config` names, made by the worker that follows it.
+fn connectionOf(_: ?*anyopaque, gpa: std.mem.Allocator, config: *const appcore.presenter_host.Config) error{OutOfMemory}!?appcore.presenter_engine.Engine {
+    var opts = clientOptions();
+    if (config.ssh) |s| {
+        opts.reconnect_ms = remote_reconnect_ms;
+        return try Live.create(gpa, .{ .ssh = .{ .target = s.target, .remote_data = s.remote_data, .remote_ravine = s.remote_ravine } }, opts);
+    }
+    return try Live.create(gpa, .{ .local = config.data_dir orelse return null }, opts);
+}
+
+/// What a presenter does of this Mac's own files, its settings and its servers, off the window's thread:
+/// each as the function of the same name does, given its arguments by their names.
+const local_ops = .{
+    .{ "hosts_read", ravine_hosts_read, .{"data_dir"} },
+    .{ "hosts_change", ravine_hosts_change, .{ "data_dir", "change" } },
+    .{ "host_platform", ravine_host_platform, .{ "ssh_target", "ssh_path" } },
+    .{ "host_sync_ssh", ravine_host_sync_ssh, .{ "data_dir", "host_name", "ravine_path", "user_ssh_config" } },
+    .{ "host_drop_ssh", ravine_host_drop_ssh, .{ "data_dir", "host_name", "ravine_path", "user_ssh_config" } },
+    .{ "ssh_include_state", ravine_ssh_include_state, .{ "data_dir", "user_ssh_config" } },
+    .{ "ssh_include_install", ravine_ssh_include_install, .{ "data_dir", "user_ssh_config" } },
+    .{ "ssh_include_uninstall", ravine_ssh_include_uninstall, .{ "data_dir", "user_ssh_config" } },
+    .{ "cli_link_state", ravine_cli_link_state, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "cli_link_install", ravine_cli_link_install, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "cli_link_remove", ravine_cli_link_remove, .{ "app_ravine_path", "path_env", "home_dir", "include_macos_standard_dirs" } },
+    .{ "server_check", ravine_server_check, .{ "ssh_target", "remote_data_dir", "local_version", "ssh_path" } },
+    // A server is updated as it is installed: its data stays.
+    .{ "server_install", ravine_server_install, .{ "ssh_target", "remote_data_dir", "version", "bundle_dir", "ssh_path" } },
+    .{ "server_update", ravine_server_install, .{ "ssh_target", "remote_data_dir", "version", "bundle_dir", "ssh_path" } },
+    .{ "server_uninstall", ravine_server_uninstall, .{ "ssh_target", "remote_data_dir", "ssh_path" } },
+    .{ "recipes_list", ravine_recipes_list, .{"data_dir"} },
+    .{ "base_image_status", ravine_base_image_status, .{ "data_dir", "since_ns" } },
+};
+
+const LocalAnswer = appcore.presenter.Local.Answer;
+const LocalProgress = appcore.presenter.Local.Progress;
+
+fn runLocal(gpa: std.mem.Allocator, op: []const u8, args: *const std.json.ObjectMap, progress: *const LocalProgress) error{OutOfMemory}!LocalAnswer {
+    inline for (local_ops) |of| {
+        if (std.mem.eql(u8, op, of[0])) return callLocal(gpa, of[1], of[2], args, progress);
+    }
+    return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+}
+
+fn callLocal(gpa: std.mem.Allocator, comptime function: anytype, comptime names: anytype, args: *const std.json.ObjectMap, progress: *const LocalProgress) error{OutOfMemory}!LocalAnswer {
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    // One it has no argument for is not passed over.
+    var named_there: usize = 0;
+    inline for (names) |name| named_there += @intFromBool(args.contains(name));
+    if (named_there != args.count()) return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+    var out = empty_buf;
+    defer _ = ravine_buf_free(&out);
+    var given: std.meta.ArgsTuple(@TypeOf(function)) = undefined;
+    comptime var named = 0;
+    inline for (&given) |*to| {
+        const T = @TypeOf(to.*);
+        if (T == ?*RavineBuf) {
+            to.* = &out;
+        } else if (T == ?RavineProgressCb) {
+            to.* = localProgress;
+        } else if (T == ?*anyopaque) {
+            to.* = @constCast(progress);
+        } else {
+            to.* = try argOf(T, memory.allocator(), args.get(names[named])) orelse return .{ .code = @backingInt(Code.invalid_argument), .text = &.{} };
+            named += 1;
+        }
+    }
+    comptime std.debug.assert(named == names.len);
+    var status = @call(.auto, function, given);
+    defer _ = ravine_buf_free(&status.message);
+    if (status.code == 0) return .{ .code = 0, .text = try gpa.dupe(u8, if (out.ptr) |text| text[0..out.len] else "") };
+    // It may repeat what a server printed: no byte of it reaches the window as a command, or as no text.
+    var said: std.Io.Writer.Allocating = .init(gpa);
+    defer said.deinit();
+    json.writeStringLiteral(&said.writer, if (status.message.ptr) |text| text[0..status.message.len] else "") catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return .{ .code = status.code, .text = try said.toOwnedSlice() };
+}
+
+/// The argument of type `T` that `value` is, which is empty when there is none; null for one of another type.
+fn argOf(comptime T: type, arena: std.mem.Allocator, value: ?std.json.Value) error{OutOfMemory}!?T {
+    const v = value orelse std.json.Value.null;
+    if (T == RavineStr) return switch (v) {
+        .null => .{ .ptr = null, .len = 0 },
+        .string => |text| .{ .ptr = text.ptr, .len = text.len },
+        .object => object: {
+            const text = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory;
+            break :object .{ .ptr = text.ptr, .len = text.len };
+        },
+        .bool, .integer, .float, .number_string, .array => null,
+    };
+    if (T == bool) return switch (v) {
+        .null => false,
+        .bool => |b| b,
+        .integer, .float, .number_string, .string, .array, .object => null,
+    };
+    comptime std.debug.assert(T == RavineOptI64);
+    return switch (v) {
+        .null => .{ .present = false, .value = 0 },
+        .integer => |n| .{ .present = true, .value = n },
+        .bool, .float, .number_string, .string, .array, .object => null,
+    };
+}
+
+fn localProgress(ctx: ?*anyopaque, phase: [*c]const u8, sent: u64, total: u64) callconv(.c) void {
+    const progress: *const LocalProgress = @ptrCast(@alignCast(ctx.?));
+    progress.say(if (phase == null) "" else std.mem.span(phase), sent, total);
+}
+
+pub export fn ravine_presenter_open(cfg_ptr: ?[*]const u8, cfg_len: usize, out: ?*RavinePresenter) i32 {
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    to.* = 0;
+    const config = strOf(.{ .ptr = cfg_ptr, .len = cfg_len }) orelse return @backingInt(Code.invalid_argument);
+    const gpa = looseAllocator();
+    const o = gpa.create(Presenters.Open) catch return @backingInt(Code.out_of_memory);
+    const p = Presenter.open(gpa, config, .{ .connector = .{ .make = connectionOf }, .local = .{ .run = runLocal } }) catch |err| {
+        gpa.destroy(o);
+        return switch (err) {
+            error.OutOfMemory, error.OpenFailed => @backingInt(Code.out_of_memory),
+            error.Damaged => @backingInt(Code.invalid_argument),
+        };
+    };
+    o.* = .{ .p = p };
+    to.* = presenters.add(gpa, o) catch |err| switch (err) {
+        error.OutOfMemory => {
+            // Its workers end with the table free: the other presenters go on.
+            _ = p.close(.detach, 0);
+            gpa.destroy(o);
+            return @backingInt(Code.out_of_memory);
+        },
+    };
+    return 0;
+}
+
+pub export fn ravine_presenter_wake_fd(h: RavinePresenter) i32 {
+    const o = presenters.take(h) orelse return -1;
+    defer presenters.give(o);
+    return o.p.wakeFd();
+}
+
+pub export fn ravine_presenter_close(h: RavinePresenter, quit_mode: i32, timeout_ms: u32) i32 {
+    const quit = std.enums.fromInt(appcore.presenter.Quit, quit_mode) orelse return @backingInt(Code.invalid_argument);
+    presenters.mutex.lock();
+    const o = if (presenters.open.fetchRemove(h)) |of| of.value else {
+        presenters.mutex.unlock();
+        return @backingInt(Code.invalid_handle);
+    };
+    while (o.uses > 0) presenters.unused.wait(&presenters.mutex);
+    presenters.dropIfNone();
+    presenters.mutex.unlock();
+    const gpa = o.p.gpa;
+    defer gpa.destroy(o);
+    return o.p.close(quit, timeout_ms);
+}
+
+pub export fn ravine_presenter_poll_versions(h: RavinePresenter, out: ?*RavineVersions) i32 {
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    to.* = o.p.pollVersions();
+    return 0;
+}
+
+pub export fn ravine_presenter_show(h: RavinePresenter, view_ptr: ?[*]const u8, view_len: usize) i32 {
+    const view = strOf(.{ .ptr = view_ptr, .len = view_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    o.p.show(view) catch |err| return switch (err) {
+        error.Damaged => @backingInt(Code.invalid_argument),
+        error.OutOfMemory => @backingInt(Code.out_of_memory),
+    };
+    return 0;
+}
+
+pub export fn ravine_presenter_act(h: RavinePresenter, action_ptr: ?[*]const u8, action_len: usize, secret_ptr: ?[*]u8, secret_len: usize, out_id: ?*u64) i32 {
+    var none: [0]u8 = .{};
+    const secret: []u8 = if (secret_ptr) |s| s[0..secret_len] else &none;
+    // On every way out, those that never reach the presenter too.
+    defer std.crypto.secureZero(u8, secret);
+    const id = out_id orelse return @backingInt(Code.invalid_argument);
+    id.* = 0;
+    if (secret_ptr == null and secret_len != 0) return @backingInt(Code.invalid_argument);
+    const action = strOf(.{ .ptr = action_ptr, .len = action_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    return o.p.act(action, secret, id);
+}
+
+pub export fn ravine_presenter_read(h: RavinePresenter, query_ptr: ?[*]const u8, query_len: usize, out_ptr: ?[*]u8, out_cap: usize, out_len: ?*usize) i32 {
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    var none: [0]u8 = .{};
+    const out: []u8 = if (out_ptr) |to| to[0..out_cap] else if (out_cap == 0) &none else return @backingInt(Code.invalid_argument);
+    const query = strOf(.{ .ptr = query_ptr, .len = query_len }) orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    return o.p.read(query, out, len);
+}
+
+pub export fn ravine_presenter_grain_project(h: RavinePresenter, req: ?*const RavineGrainReq, cols: ?[*]RavineGrainCol, cap: usize, out_len: ?*usize) i32 {
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    const asked = req orelse return @backingInt(Code.invalid_argument);
+    const columns: []RavineGrainCol = if (cols) |c| c[0..cap] else if (cap == 0) &.{} else return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    o.p.project(asked, columns) catch |err| return presenterCode(err);
+    len.* = cap;
+    return 0;
+}
+
+pub export fn ravine_presenter_stratum_counts(h: RavinePresenter, host_idx: u32, computer: u64, now_ns: i64, out: ?*RavineStratumCounts, particles: ?[*]RavineApertureParticle, cap: usize, out_len: ?*usize) i32 {
+    const counts = out orelse return @backingInt(Code.invalid_argument);
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    if (particles == null and cap > 0) return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    var shown: [appcore.stratum.slots_max]RavineApertureParticle = undefined;
+    const n = o.p.live(host_idx, computer, now_ns, counts, &shown) catch |err| return presenterCode(err);
+    copyOut(RavineApertureParticle, shown[0..n], particles, cap, len);
+    return 0;
+}
+
+pub export fn ravine_presenter_receipt_aperture(h: RavinePresenter, host_idx: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, out: ?*RavineStratumCounts, slots: ?[*]RavineReceiptSlot, cap: usize, out_len: ?*usize) i32 {
+    const counts = out orelse return @backingInt(Code.invalid_argument);
+    const len = out_len orelse return @backingInt(Code.invalid_argument);
+    len.* = 0;
+    if (slots == null and cap > 0) return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    var shown: [appcore.stratum.slots_max]RavineReceiptSlot = undefined;
+    const n = o.p.receipt(host_idx, computer, from_checkpoint, to_checkpoint, counts, &shown) catch |err| return presenterCode(err);
+    copyOut(RavineReceiptSlot, shown[0..n], slots, cap, len);
+    return 0;
+}
+
+pub export fn ravine_presenter_feed_meta(h: RavinePresenter, host_idx: u32, computer: u64, out: ?*RavineFeedMeta) i32 {
+    const to = out orelse return @backingInt(Code.invalid_argument);
+    const o = presenters.take(h) orelse return @backingInt(Code.invalid_handle);
+    defer presenters.give(o);
+    to.* = o.p.meta(host_idx, computer) catch |err| return presenterCode(err);
+    return 0;
+}
+
+pub export fn ravine_launcher_resolve(config_json: RavineStr, out_plan_json: ?*RavineBuf) RavineStatus {
+    return looseAnswer(appcore.launch.Resolved, config_json, out_plan_json);
+}
+
+pub export fn ravine_launcher_spawn(plan_json: RavineStr, log_path: RavineStr, env_json: RavineStr, out_pid: ?*i32) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_pid orelse return looseArg(gpa, "out_pid is NULL");
+    o.* = 0;
+    const plan = strOf(plan_json) orelse return looseArg(gpa, "plan_json");
+    const log = strOf(log_path) orelse return looseArg(gpa, "log_path");
+    const env = strOf(env_json) orelse return looseArg(gpa, "env_json");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    o.* = appcore.launch.spawn(arena.allocator(), plan, if (log.len > 0) log else null, env) catch |err| return switch (err) {
+        error.OutOfMemory => looseOom(gpa),
+        error.Damaged => looseArg(gpa, "plan_json, log_path or env_json"),
+        error.ExecFailed, error.SpawnFailed => looseFail(gpa, @backingInt(api.ErrorCode.engine_unreachable), "the engine could not be started"),
+    };
+    return ok();
+}
+
+pub export fn ravine_launcher_lock_free(data_dir: RavineStr, out_free: ?*bool) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_free orelse return looseArg(gpa, "out_free is NULL");
+    o.* = false;
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    o.* = appcore.launch.isLockFree(data);
+    return ok();
+}
+
+/// What `ravine_base_image_status` answers.
+const ImageAnswer = struct { v: u16 = json.form_version, status: ?io.image_status.Status };
+
+pub export fn ravine_base_image_status(data_dir: RavineStr, since_ns: RavineOptI64, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
+    o.* = empty_buf;
+    const data = dataDirOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const status = io.image_status.Status.read(arena.allocator(), data, optI64(since_ns)) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return looseJsonOut(gpa, o, ImageAnswer{ .status = status });
+}
+
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_json orelse return looseArg(gpa, "out_json is NULL");
@@ -3108,4 +3733,104 @@ test "uninitialized read returns NOT_INITIALIZED, inspect checks out before id, 
     try testing.expectEqualStrings("/a/b", trimTrailingSlashes("/a/b///"));
     try testing.expectEqualStrings("", joinPrefix("/"));
     try testing.expectEqualStrings("/a/b", joinPrefix("/a/b"));
+}
+
+test "L1: ravine_buf_free zeroizes buffer bytes before freeing and preview key serialization makes a single allocation" {
+    const Spy = struct {
+        canary: []const u8,
+        allocs: usize = 0,
+        resizes: usize = 0,
+        remaps: usize = 0,
+        frees: usize = 0,
+        unwiped_frees: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return testing.allocator.rawResize(memory, alignment, len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remaps += 1;
+            return testing.allocator.rawRemap(memory, alignment, len, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (std.mem.indexOf(u8, memory, self.canary) != null) self.unwiped_frees += 1;
+            testing.allocator.rawFree(memory, alignment, ra);
+        }
+    };
+
+    const canary = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    var spy: Spy = .{ .canary = canary };
+    useAllocator(spy.allocator());
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
+    defer {
+        _ = ravine_client_deinit();
+        useAllocator(null);
+    }
+
+    var buf = try newBuf(canary);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+
+    var lbuf = try looseBuf(spy.allocator(), canary);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&lbuf).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+
+    // Formatting a PreviewKey via handOutSensitive uses a fixed wiped stack buffer and makes
+    // exactly one heap allocation (no Allocating reallocations/remaps).
+    const pk: api.PreviewKey = .{ .key = try api.PreviewKeyText.init(canary) };
+    // Prime g.buffers table capacity so only the output buffer itself allocates.
+    var prime = try newBuf("x");
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&prime).code);
+    spy.allocs = 0;
+    spy.resizes = 0;
+    spy.remaps = 0;
+    spy.frees = 0;
+    var out: RavineBuf = empty_buf;
+    defer if (out.ptr != null) {
+        _ = ravine_buf_free(&out);
+    };
+    try testing.expectEqual(@as(i32, 0), handOutSensitive(&out, api.PreviewKey, &pk).code);
+    try testing.expectEqual(@as(usize, 1), spy.allocs);
+    try testing.expectEqual(@as(usize, 0), spy.resizes);
+    try testing.expectEqual(@as(usize, 0), spy.remaps);
+    try testing.expectEqual(@as(usize, 0), spy.frees);
+    try testing.expect(std.mem.indexOf(u8, out.ptr.?[0..out.len], canary) != null);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&out).code);
+    try testing.expectEqual(@as(usize, 0), spy.unwiped_frees);
+}
+
+test "wipeAndFree and adoptOwnedBuf handle zero-length slices safely during shutdown" {
+    const empty = try testing.allocator.alloc(u8, 0);
+    wipeAndFree(testing.allocator, empty);
+
+    useAllocator(testing.allocator);
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
+    defer {
+        _ = ravine_client_deinit();
+        useAllocator(null);
+    }
+
+    g.mutex.lock();
+    g.shutting_down = true;
+    g.mutex.unlock();
+    defer {
+        g.mutex.lock();
+        g.shutting_down = false;
+        g.mutex.unlock();
+    }
+
+    const owned_empty = try g.gpa.alloc(u8, 0);
+    try testing.expectError(error.OutOfMemory, adoptOwnedBuf(owned_empty));
 }

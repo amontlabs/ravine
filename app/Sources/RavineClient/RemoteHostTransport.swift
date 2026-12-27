@@ -82,11 +82,12 @@ public protocol RemoteHostTransport: AnyObject, Sendable {
     var remotePlatform: RemotePlatform? { get }
     func open() throws(RavineError) -> any RavineClientProtocol
     func shutDown()
-    func updateRemoteRavinePath(_ path: String?)
+    /// Reaches the host at `endpoint` from the next `open` on.
+    func updateEndpoint(_ endpoint: SSHEndpoint)
 }
 
 public extension RemoteHostTransport {
-    func updateRemoteRavinePath(_ path: String?) {}
+    func updateEndpoint(_ endpoint: SSHEndpoint) {}
 }
 
 /// Opens a client over the native Zig SSH stdio relay (`ravine_client_open_ssh`), using no
@@ -125,13 +126,8 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         self.sshPath = sshPath
     }
 
-    public func updateRemoteRavinePath(_ path: String?) {
-        lock.withLock {
-            currentEndpoint = SSHEndpoint(
-                sshTarget: currentEndpoint.sshTarget,
-                remoteDataDir: currentEndpoint.remoteDataDir,
-                remoteRavinePath: path)
-        }
+    public func updateEndpoint(_ endpoint: SSHEndpoint) {
+        lock.withLock { currentEndpoint = endpoint }
     }
 
     public var remotePlatform: RemotePlatform? {

@@ -57,7 +57,7 @@ bundle="$app/.build/Ravine.app"
 app_exe="$bundle/Contents/MacOS/Ravine"
 bundle_id="com.amontlabs.ravine"
 # Where the engine listens under its data directory, and the longest socket path macOS takes
-# without its ending zero (as in app/Tests/RavineE2ETests/EngineProcess.swift).
+# without its ending zero (as in app/Tests/RavineTestSupport/EngineProcess.swift).
 socket_name="/run/engine.sock"
 socket_path_max=103
 # How long the engine has to say it is ready, as in EngineProcess.swift.

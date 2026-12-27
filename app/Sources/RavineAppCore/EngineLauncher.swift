@@ -5,7 +5,8 @@ import RavineClient
 import Synchronization
 
 /// Settings that control how `EngineLauncher` locates and starts `ravine-engine` alongside the
-/// Mac app (`engine-own-program`: the engine stays its own process).
+/// Mac app (`engine-own-program`: the engine stays its own process). The library finds and starts it
+/// (`engine/src/appcore/launch.zig`).
 public struct EngineLaunchConfig: Sendable, Equatable {
     public var dataDirectory: String
     /// Folder that holds the running executable (`Ravine.app/Contents/MacOS` inside a bundle).
@@ -13,7 +14,7 @@ public struct EngineLaunchConfig: Sendable, Equatable {
     public var environment: [String: String]
     /// Only for tests, which never touch this Mac's Keychain.
     public var keychainInMemory: Bool
-    /// Private file outside `dataDirectory` where the spawned engine's stderr goes, or nil for
+    /// Private file where the spawned engine's stderr goes, unless it is in `dataDirectory`; nil for
     /// `/dev/null`.
     public var logPath: String?
     public var startupTimeout: Duration
@@ -41,204 +42,28 @@ public struct EngineLaunchConfig: Sendable, Equatable {
     }
 
     /// Default configuration for the bundled Mac app, writing engine diagnostics to a private file
-    /// under `~/Library/Logs/Ravine/engine.log` (never inside `dataDirectory`).
+    /// under `~/Library/Logs/Ravine/engine.log`.
     public static func bundledApp(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         executableDirectory: String? = Bundle.main.executableURL?.deletingLastPathComponent().path
     ) -> EngineLaunchConfig {
-        let dataDir = RavinePaths.defaultDataDirectory(environment: environment)
         let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
-        let logDir = (home as NSString).appendingPathComponent("Library/Logs/Ravine")
-        let logFile = (logDir as NSString).appendingPathComponent("engine.log")
-        // Never write a log inside the engine's own data directory.
-        let safeLogPath: String? = isInside(path: logFile, directory: dataDir) ? nil : logFile
         return EngineLaunchConfig(
-            dataDirectory: dataDir,
-            executableDirectory: executableDirectory,
-            environment: environment,
-            keychainInMemory: false,
-            logPath: safeLogPath
-        )
+            dataDirectory: RavinePaths.defaultDataDirectory(environment: environment), executableDirectory: executableDirectory,
+            environment: environment, logPath: home + "/Library/Logs/Ravine/engine.log")
     }
 
-    static func isInside(path: String, directory: String) -> Bool {
-        let normPath = (path as NSString).standardizingPath
-        let normDir = (directory as NSString).standardizingPath
-        if normPath == normDir { return true }
-        let prefix = normDir.hasSuffix("/") ? normDir : normDir + "/"
-        return normPath.hasPrefix(prefix)
-    }
-}
-
-/// The exact command `EngineLauncher` would start when no engine listens on `dataDirectory`.
-public struct EngineLaunchPlan: Sendable, Equatable {
-    public let executablePath: String
-    public let arguments: [String]
-    public let usesHelperDriver: Bool
-
-    public init(executablePath: String, arguments: [String], usesHelperDriver: Bool) {
-        self.executablePath = executablePath
-        self.arguments = arguments
-        self.usesHelperDriver = usesHelperDriver
-    }
-
-    /// True when `RAVINE_NO_AUTOSTART_ENGINE` explicitly disables automatic engine launch.
-    public static func isAutoStartDisabled(environment: [String: String]) -> Bool {
-        guard let raw = environment["RAVINE_NO_AUTOSTART_ENGINE"] else { return false }
-        return isTruthy(raw)
-    }
-
-    /// Resolves the bundled (or overridden) `ravine-engine` and its arguments. Returns `nil` when
-    /// auto-start is disabled, when `dataDirectory` starts with `--`, or when no executable
-    /// `ravine-engine` exists.
-    public static func resolve(
-        config: EngineLaunchConfig,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> EngineLaunchPlan? {
-        guard !isAutoStartDisabled(environment: config.environment) else { return nil }
-        guard !config.dataDirectory.isEmpty, !config.dataDirectory.hasPrefix("--") else { return nil }
-
-        let appContentsDir = config.executableDirectory.map {
-            ($0 as NSString).deletingLastPathComponent
-        }
-        guard let enginePath = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_ENGINE_BIN"),
-                appContentsDir.map {
-                    ($0 as NSString).appendingPathComponent("Helpers/RavineEngine.app/Contents/MacOS/ravine-engine")
-                },
-                config.executableDirectory.map { ($0 as NSString).appendingPathComponent("ravine-engine") },
-            ],
-            matching: isExecutable
-        ) else {
-            return nil
-        }
-
-        var args = ["--data", config.dataDirectory, "--managed-by-app"]
-        if config.keychainInMemory {
-            args.append("--keychain-in-memory")
-        }
-
-        let engineDir = (enginePath as NSString).deletingLastPathComponent
-        let nestedEngineSuffix = "/Contents/Helpers/RavineEngine.app/Contents/MacOS"
-        let contentsDir: String
-        let macOSDir: String
-        if engineDir.hasSuffix(nestedEngineSuffix) {
-            let appRoot = String(engineDir.dropLast(nestedEngineSuffix.count))
-            contentsDir = "\(appRoot)/Contents"
-            macOSDir = "\(contentsDir)/MacOS"
-        } else {
-            contentsDir = (engineDir as NSString).deletingLastPathComponent
-            macOSDir = engineDir
-        }
-        let dataBaseDir = (config.dataDirectory as NSString).appendingPathComponent("base")
-
-        let helperPath = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_HELPER_BIN"),
-                (macOSDir as NSString).appendingPathComponent("ravine-helper"),
-            ],
-            matching: isExecutable
-        )
-        // Prefer explicit developer env overrides, then signed app-bundle assets, and fall back to
-        // `<data>/base/` only when an asset is absent from the bundle.
-        let kernel = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_KERNEL"),
-                (contentsDir as NSString).appendingPathComponent("Resources/Image"),
-                (dataBaseDir as NSString).appendingPathComponent("Image"),
-            ],
-            matching: fileExists
-        )
-        let libkrun = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_LIBKRUN"),
-                (contentsDir as NSString).appendingPathComponent("Frameworks/libkrun.dylib"),
-                (dataBaseDir as NSString).appendingPathComponent("libkrun.dylib"),
-            ],
-            matching: fileExists
-        )
-        let gvproxy = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_GVPROXY"),
-                (macOSDir as NSString).appendingPathComponent("gvproxy"),
-                (dataBaseDir as NSString).appendingPathComponent("gvproxy"),
-            ],
-            matching: isExecutable
-        )
-        let existingBaseDisk = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_BASE_DISK"),
-                (dataBaseDir as NSString).appendingPathComponent("disk.raw"),
-                (contentsDir as NSString).appendingPathComponent("Resources/disk.raw"),
-            ],
-            matching: fileExists
-        )
-
-        // Start the helper driver when `ravine-helper` is present and either a base disk already
-        // exists or all three VM runtime assets are present (in which case `ravine-engine` acquires
-        // and prepares `<data>/base/disk.raw` on first Linux computer creation).
-        let baseDiskPath: String?
-        if let existingBaseDisk {
-            baseDiskPath = existingBaseDisk
-        } else if kernel != nil, libkrun != nil, gvproxy != nil {
-            let candidate = envPath(config.environment, "RAVINE_BASE_DISK")
-                ?? (dataBaseDir as NSString).appendingPathComponent("disk.raw")
-            baseDiskPath = (!candidate.isEmpty && !candidate.hasPrefix("--")) ? candidate : nil
-        } else {
-            baseDiskPath = nil
-        }
-
-        guard let helperPath, let baseDiskPath else {
-            return EngineLaunchPlan(executablePath: enginePath, arguments: args, usesHelperDriver: false)
-        }
-
-        args += ["--driver", "helper", "--helper", helperPath, "--base-disk", baseDiskPath]
-
-        if let kernel {
-            args += ["--kernel", kernel]
-        }
-
-        if let libkrun {
-            args += ["--libkrun", libkrun]
-        }
-
-        if let gvproxy {
-            args += ["--gvproxy", gvproxy]
-        }
-
-        if let launchd = config.environment["RAVINE_ENGINE_LAUNCHD"], isTruthy(launchd) {
-            args.append("--launchd")
-        }
-
-        return EngineLaunchPlan(executablePath: enginePath, arguments: args, usesHelperDriver: true)
-    }
-
-    private static func isTruthy(_ raw: String) -> Bool {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "1", "true", "yes", "on": true
-        default: false
-        }
-    }
-
-    private static func envPath(_ environment: [String: String], _ key: String) -> String? {
-        guard let value = environment[key], !value.isEmpty else { return nil }
-        return value
-    }
-
-    private static func firstPath(candidates: [String?], matching predicate: (String) -> Bool) -> String? {
-        for candidate in candidates {
-            guard let path = candidate, !path.isEmpty, !path.hasPrefix("--"), predicate(path) else { continue }
-            return path
-        }
-        return nil
+    /// What starts the engine; nil when `RAVINE_NO_AUTOSTART_ENGINE` says not to, or none is there.
+    public func plan() -> EngineLaunchPlan? {
+        (try? planEngineLaunch(
+            dataDirectory: dataDirectory, executableDirectory: executableDirectory, environment: environment,
+            keychainInMemory: keychainInMemory, logPath: logPath)) ?? nil
     }
 }
 
 /// Handle to one spawned `ravine-engine` process, reaped in the background while the app runs.
-/// Because `ravine-engine` is spawned in its own session (`POSIX_SPAWN_SETSID`), it keeps running
-/// after the app quits (`processes`).
+/// Because `ravine-engine` is spawned in its own session, it keeps running after the app quits
+/// (`processes`).
 public final class SpawnedEngine: Sendable {
     public let pid: pid_t
 
@@ -296,9 +121,9 @@ public final class SpawnedEngine: Sendable {
 /// Connects to `ravine-engine`, starting the bundled engine alongside the app when none is
 /// listening yet.
 ///
-/// The engine remains a separate process (`engine-own-program`) detached in its own session
-/// (`POSIX_SPAWN_SETSID`), so quitting the app never tears down running computers (`processes`),
-/// and `ravine-engine`'s data-directory `flock` ensures at most one engine runs per data folder.
+/// The engine remains a separate process (`engine-own-program`) detached in its own session, so
+/// quitting the app never tears down running computers (`processes`), and `ravine-engine`'s
+/// data-directory `flock` ensures at most one engine runs per data folder.
 public final class EngineLauncher: Sendable {
     public typealias ClientOpener = @Sendable (String) throws(RavineError) -> any RavineClientProtocol
     public typealias ProcessSpawner = @Sendable (EngineLaunchPlan, EngineLaunchConfig) throws -> SpawnedEngine
@@ -306,8 +131,7 @@ public final class EngineLauncher: Sendable {
     public let config: EngineLaunchConfig
     private let openClient: ClientOpener
     private let spawnProcess: ProcessSpawner
-    private let fileExists: @Sendable (String) -> Bool
-    private let isExecutable: @Sendable (String) -> Bool
+    private let resolvePlan: @Sendable (EngineLaunchConfig) -> EngineLaunchPlan?
 
     private struct State {
         var activeChild: SpawnedEngine?
@@ -328,14 +152,12 @@ public final class EngineLauncher: Sendable {
             try LiveRavineClient.open(dataDirectory: dataDir)
         },
         spawnProcess: @escaping ProcessSpawner = EngineLauncher.spawnDetached,
-        fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
-        isExecutable: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+        resolvePlan: @escaping @Sendable (EngineLaunchConfig) -> EngineLaunchPlan? = { $0.plan() }
     ) {
         self.config = config
         self.openClient = openClient
         self.spawnProcess = spawnProcess
-        self.fileExists = fileExists
-        self.isExecutable = isExecutable
+        self.resolvePlan = resolvePlan
     }
 
     /// How many times this launcher has spawned `ravine-engine`.
@@ -416,7 +238,7 @@ public final class EngineLauncher: Sendable {
             if !childStillAlive {
                 let free = await withCheckedContinuation { continuation in
                     Self.launcherIO.async {
-                        continuation.resume(returning: Self.isDataDirectoryLockFree(dataDir))
+                        continuation.resume(returning: isEngineLockFree(dataDirectory: dataDir))
                     }
                 }
                 if free { return true }
@@ -430,19 +252,11 @@ public final class EngineLauncher: Sendable {
         }
     }
 
-    /// Returns `true` when no engine holds the exclusive `flock` on `dataDirectory` (or when
-    /// `dataDirectory` does not exist).
-    public static func isDataDirectoryLockFree(_ dataDirectory: String) -> Bool {
-        let fd = Darwin.open(dataDirectory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        if fd < 0 {
-            return errno == ENOENT
-        }
-        defer { close(fd) }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            _ = flock(fd, LOCK_UN)
-            return true
-        }
-        return false
+    /// Starts the engine of `plan`, which always knows the person's home folder.
+    public static func spawnDetached(plan: EngineLaunchPlan, config: EngineLaunchConfig) throws -> SpawnedEngine {
+        var environment = config.environment
+        if environment["HOME"]?.isEmpty != false { environment["HOME"] = NSHomeDirectory() }
+        return SpawnedEngine(pid: try spawnEngine(plan, environment: environment), reapedBySystem: true)
     }
 
     /// Opens a client to `ravine-engine`. If no engine listens yet and auto-start is enabled,
@@ -456,11 +270,7 @@ public final class EngineLauncher: Sendable {
         } catch let initialError {
             guard initialError.code == .engineUnreachable else { throw initialError }
             guard !state.withLock({ $0.autoStartSuppressed }) else { throw initialError }
-            guard let plan = EngineLaunchPlan.resolve(
-                config: config, fileExists: fileExists, isExecutable: isExecutable
-            ) else {
-                throw initialError
-            }
+            guard let plan = resolvePlan(config) else { throw initialError }
 
             let childToWaitOn = try claimOrReuseLaunch(plan: plan, fallbackError: initialError)
             return try waitForEngineReady(child: childToWaitOn, initialError: initialError)
@@ -543,117 +353,5 @@ public final class EngineLauncher: Sendable {
             }
             Thread.sleep(forTimeInterval: sleepSeconds)
         }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Detached posix_spawn
-    // -----------------------------------------------------------------------------------------
-
-    enum SpawnFailure: Error {
-        case posixError(Int32)
-    }
-
-    /// Starts `ravine-engine` in its own session (`POSIX_SPAWN_SETSID`), closing every descriptor
-    /// other than stdin/stdout/stderr (`POSIX_SPAWN_CLOEXEC_DEFAULT`) and resetting signals.
-    public static func spawnDetached(plan: EngineLaunchPlan, config: EngineLaunchConfig) throws -> SpawnedEngine {
-        var attr: posix_spawnattr_t?
-        let initAttr = posix_spawnattr_init(&attr)
-        guard initAttr == 0 else { throw SpawnFailure.posixError(initAttr) }
-        defer { posix_spawnattr_destroy(&attr) }
-
-        let flags: Int16 = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
-        let setFlags = posix_spawnattr_setflags(&attr, flags)
-        guard setFlags == 0 else { throw SpawnFailure.posixError(setFlags) }
-
-        var defaultSigs = sigset_t()
-        sigfillset(&defaultSigs)
-        let setSigDef = posix_spawnattr_setsigdefault(&attr, &defaultSigs)
-        guard setSigDef == 0 else { throw SpawnFailure.posixError(setSigDef) }
-
-        var emptyMask = sigset_t()
-        sigemptyset(&emptyMask)
-        let setSigMask = posix_spawnattr_setsigmask(&attr, &emptyMask)
-        guard setSigMask == 0 else { throw SpawnFailure.posixError(setSigMask) }
-
-        var actions: posix_spawn_file_actions_t?
-        let initActions = posix_spawn_file_actions_init(&actions)
-        guard initActions == 0 else { throw SpawnFailure.posixError(initActions) }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-
-        let openIn = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        guard openIn == 0 else { throw SpawnFailure.posixError(openIn) }
-        let openOut = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
-        guard openOut == 0 else { throw SpawnFailure.posixError(openOut) }
-
-        let stderrTarget = preparePrivateLogFile(at: config.logPath) ?? "/dev/null"
-        let openErr: Int32
-        if stderrTarget == "/dev/null" {
-            openErr = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
-        } else {
-            openErr = posix_spawn_file_actions_addopen(
-                &actions, STDERR_FILENO, stderrTarget, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600
-            )
-        }
-        guard openErr == 0 else { throw SpawnFailure.posixError(openErr) }
-
-        let argvStrings = [plan.executablePath] + plan.arguments
-        let envStrings = childEnvironment(from: config.environment)
-
-        var argvC = argvStrings.map { strdup($0) } + [nil]
-        defer { for ptr in argvC { free(ptr) } }
-        var envC = envStrings.map { strdup($0) } + [nil]
-        defer { for ptr in envC { free(ptr) } }
-
-        var pid: pid_t = 0
-        let rc = posix_spawn(&pid, plan.executablePath, &actions, &attr, &argvC, &envC)
-        guard rc == 0 else { throw SpawnFailure.posixError(rc) }
-        return SpawnedEngine(pid: pid, reapedBySystem: true)
-    }
-
-    /// Passes through standard user environment variables plus VM path overrides, stripping
-    /// `RAVINE_DATA` (always passed explicitly via `--data`) and app-only tracing variables.
-    static func childEnvironment(from parent: [String: String]) -> [String] {
-        let allowed = [
-            "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ",
-            // Where Git's own ignore file and settings are, which an import reads as Git does.
-            "XDG_CONFIG_HOME",
-            "RAVINE_LIBKRUN", "RAVINE_GVPROXY", "RAVINE_KERNEL", "RAVINE_BASE_DISK",
-            "RAVINE_HELPER_BIN", "RAVINE_ENGINE_LAUNCHD",
-            "RAVINE_BASE_IMAGE_URL", "RAVINE_BASE_IMAGE_MIRROR_URL",
-            "RAVINE_BASE_IMAGE_SHA256", "RAVINE_BASE_IMAGE_SIZE",
-        ]
-        var pairs: [String] = []
-        pairs.reserveCapacity(allowed.count)
-        for key in allowed {
-            if let value = parent[key], !value.isEmpty {
-                pairs.append("\(key)=\(value)")
-            }
-        }
-        if parent["HOME"]?.isEmpty != false {
-            pairs.append("HOME=\(NSHomeDirectory())")
-        }
-        return pairs
-    }
-
-    /// Creates the log file's parent directory with mode `0700` and checks the target is not a
-    /// symbolic link; returns `nil` on any failure so spawning falls back cleanly to `/dev/null`.
-    private static func preparePrivateLogFile(at path: String?) -> String? {
-        guard let path, !path.isEmpty else { return nil }
-        let parent = (path as NSString).deletingLastPathComponent
-        guard !parent.isEmpty else { return nil }
-        do {
-            try FileManager.default.createDirectory(
-                atPath: parent,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } catch {
-            return nil
-        }
-        var info = stat()
-        if lstat(path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid() else { return nil }
-        }
-        return path
     }
 }

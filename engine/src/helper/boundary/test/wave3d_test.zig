@@ -228,3 +228,84 @@ test "a reply with no escaped value goes through the streaming redactor unchange
     try testing.expectEqualStrings(text, out.items);
     try testing.expectEqual(@as(u64, 0), r.removals.count());
 }
+
+test "HIGH-2: escaped, hex, and UTF-16 secrets in gzip FCOMMENT and zstd skippable frames are cut" {
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .whole });
+    defer set.deinit(gpa);
+    var clean_list: std.ArrayList(u8) = .empty;
+    defer clean_list.deinit(gpa);
+    for (0..20) |_| try clean_list.appendSlice(gpa, "{\"ok\":true,\"items\":[1,2,3]}\n");
+    const clean = clean_list.items;
+    const z = try compress(4, clean);
+    defer gpa.free(z);
+    const g = try compress(1, clean);
+    defer gpa.free(g);
+
+    // Encode `value` in 5 evasive forms: hex, %XX URL-escaped, \u00XX JSON-escaped, UTF-16LE, UTF-16BE.
+    var hex_enc: std.ArrayList(u8) = .empty;
+    defer hex_enc.deinit(gpa);
+    var url_enc: std.ArrayList(u8) = .empty;
+    defer url_enc.deinit(gpa);
+    var json_enc: std.ArrayList(u8) = .empty;
+    defer json_enc.deinit(gpa);
+    var utf16le: std.ArrayList(u8) = .empty;
+    defer utf16le.deinit(gpa);
+    var utf16be: std.ArrayList(u8) = .empty;
+    defer utf16be.deinit(gpa);
+    for (value) |b| {
+        try hex_enc.print(gpa, "{x:0>2}", .{b});
+        try url_enc.print(gpa, "%{X:0>2}", .{b});
+        try json_enc.print(gpa, "\\u00{x:0>2}", .{b});
+        try utf16le.appendSlice(gpa, &.{ b, 0 });
+        try utf16be.appendSlice(gpa, &.{ 0, b });
+    }
+
+    const encodings = [_]struct { name: []const u8, payload: []const u8, allow_gzip_comment: bool }{
+        .{ .name = "hex", .payload = hex_enc.items, .allow_gzip_comment = true },
+        .{ .name = "url", .payload = url_enc.items, .allow_gzip_comment = true },
+        .{ .name = "json", .payload = json_enc.items, .allow_gzip_comment = true },
+        // UTF-16 contains NUL bytes, so in gzip it rides in FEXTRA (length-prefixed); in zstd it rides in a skippable frame.
+        .{ .name = "utf16le", .payload = utf16le.items, .allow_gzip_comment = false },
+        .{ .name = "utf16be", .payload = utf16be.items, .allow_gzip_comment = false },
+    };
+
+    for (encodings) |enc| {
+        // 1. Zstd skippable frame (RFC 8878 §3.1.2) before a clean frame.
+        var skip: std.ArrayList(u8) = .empty;
+        defer skip.deinit(gpa);
+        try skip.appendSlice(gpa, "\x50\x2a\x4d\x18");
+        var slen: [4]u8 = undefined;
+        std.mem.writeInt(u32, &slen, @intCast(enc.payload.len), .little);
+        try skip.appendSlice(gpa, &slen);
+        try skip.appendSlice(gpa, enc.payload);
+        try skip.appendSlice(gpa, z);
+
+        // 2. Gzip FCOMMENT (0x10) for non-NUL forms, or FEXTRA (0x04) for UTF-16 forms.
+        var gz_meta: std.ArrayList(u8) = .empty;
+        defer gz_meta.deinit(gpa);
+        try gz_meta.appendSlice(gpa, g[0..10]);
+        if (enc.allow_gzip_comment) {
+            gz_meta.items[3] |= 0x10; // FCOMMENT
+            try gz_meta.appendSlice(gpa, enc.payload);
+            try gz_meta.append(gpa, 0);
+        } else {
+            gz_meta.items[3] |= 0x04; // FEXTRA
+            var xlen: [2]u8 = undefined;
+            std.mem.writeInt(u16, &xlen, @intCast(enc.payload.len), .little);
+            try gz_meta.appendSlice(gpa, &xlen);
+            try gz_meta.appendSlice(gpa, enc.payload);
+        }
+        try gz_meta.appendSlice(gpa, g[10..]);
+
+        for ([_]struct { decode.Coding, []const u8 }{ .{ .zstd, skip.items }, .{ .gzip, gz_meta.items } }) |case| {
+            for ([_]usize{ 16384, 64, 1 }) |piece| {
+                errdefer std.debug.print("HIGH-2 failed: enc={s} coding={s} piece={d}\n", .{ enc.name, case[0].name(), piece });
+                var forwarded: std.ArrayList(u8) = .empty;
+                defer forwarded.deinit(gpa);
+                try testing.expectEqual(guard.Cut.value_found, try relay(&set, case[0], case[1], piece, &forwarded));
+                try testing.expectEqual(@as(?usize, null), std.mem.find(u8, forwarded.items, enc.payload));
+            }
+        }
+    }
+}

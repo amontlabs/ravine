@@ -40,16 +40,17 @@ let package = Package(
         ),
         // The program alone: its `@main` type shows the scenes of `RavineAppUI`.
         .executableTarget(name: "RavineApp", dependencies: ["RavineClient", "RavineAppCore", "RavineAppUI"]),
-        // What test targets share: the gate that runs one suite at a time on `libravine_client`.
+        // What test targets share: the gate that runs one suite at a time on `libravine_client`, and the
+        // engine programs a test runs.
         .target(name: "RavineTestSupport", path: "Tests/RavineTestSupport"),
         .testTarget(
             name: "RavineClientTests",
-            dependencies: ["RavineClient", "RavineTestSupport"],
+            dependencies: ["RavineClient", "CRavineClient", "RavineTestSupport"],
             resources: [.copy("Fixtures")]
         ),
         .testTarget(
             name: "RavineAppTests",
-            dependencies: ["RavineAppCore", "RavineClient", "RavineAppUI"],
+            dependencies: ["RavineAppCore", "RavineClient", "RavineAppUI", "RavineTestSupport"],
             resources: [.copy("Fixtures")]
         ),
         // End to end: the store, the client and the library against real engine programs, which

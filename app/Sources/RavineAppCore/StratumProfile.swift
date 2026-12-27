@@ -87,6 +87,7 @@ public struct ApertureParticle: Equatable, Sendable {
 public struct StratumProfile: Equatable, Sendable {
     public static let activityWindowNs: Int64 = 300_000_000_000
     public static let idleWindowNs: Int64 = 120_000_000_000
+    public static let changeStepNs: Int64 = 1_000_000_000
     private static let slotCount = 12
 
     public static let empty = StratumProfile(log: RecordLog(), nowNs: 0)
@@ -195,13 +196,22 @@ public struct StratumProfile: Equatable, Sendable {
         } else {
             isIdle = true
         }
-        nextChangeNs = earliestExpiry
+        nextChangeNs = earliestExpiry.flatMap(Self.coalesceChange)
     }
 
     /// A timestamp at the lower end of the rolling window still belongs to it.
     private static func expiry(of time: Int64, window: Int64) -> Int64? {
         let (expiry, overflow) = time.addingReportingOverflow(window + 1)
         return overflow ? nil : expiry
+    }
+
+    /// Quantizes scheduled aperture wakeups to `changeStepNs` boundaries so dense bursts expire
+    /// together once per second instead of firing one wakeup per line.
+    private static func coalesceChange(_ at: Int64) -> Int64? {
+        let rem = ((at % changeStepNs) + changeStepNs) % changeStepNs
+        if rem == 0 { return at }
+        let (snapped, overflow) = at.addingReportingOverflow(changeStepNs - rem)
+        return overflow ? nil : snapped
     }
 
     private static func particle(_ entry: RecordEntry, kind: ApertureKind, computerId: UInt64?) -> ApertureParticle {
@@ -227,10 +237,9 @@ public struct StratumProfile: Equatable, Sendable {
             case .unreadable: (title, field) = (PresentedUnreadableLine.title, nil)
             }
             if let value = field.flatMap({ line.fields[$0]?.stringValue }), !value.isEmpty {
-                let preview = UnreadableRecordLine.escapedPrefix(of: value.utf8, maxCharacters: 120)
-                let suffix = preview.moreBytes > 0 ? "…" : ""
+                let start = value.prefix(120)
                 return ApertureParticle(seq: line.seq, computerId: id, kind: kind,
-                                        summary: "\(title) · \(preview.text)\(suffix)")
+                                        summary: "\(title) · \(ShownText.escaped(String(start)))\(start.endIndex < value.endIndex ? "…" : "")")
             }
             return ApertureParticle(seq: line.seq, computerId: id, kind: kind, summary: "\(title) · #\(line.seq)")
         }
@@ -327,21 +336,21 @@ extension RecordLog {
             let end = lines.partitionPoint { $0.seq <= through }
             return lines[min(start, end)..<end]
         }
-        guard places.names, !segment.stretches.isEmpty else { return slice(after: segment.afterSeq, through: segment.throughSeq) }
-        var after = segment.afterSeq, through = segment.throughSeq
-        for window in segment.stretches.compactMap(places.window) {
-            if let held = after { after = min(held, max(window.lowerBound, 1) - 1) }
-            through = max(through, window.upperBound)
-        }
-        return slice(after: after, through: through).filter { line in
-            places.holds(line, amongOldestFirst: segment.stretches)
-                ?? (line.seq > segment.afterSeq ?? 0 && line.seq <= segment.throughSeq)
+        guard let kept = segment.kept else { return slice(after: segment.afterSeq, through: segment.throughSeq) }
+        let bounds = (segment.afterSeq ?? 0) + 1...max(segment.throughSeq, (segment.afterSeq ?? 0) + 1)
+        let elsewhere = kept.places.keys.compactMap(places.span) + kept.with.map { $0...$0 }
+        let read = elsewhere.reduce(bounds) { min($0.lowerBound, $1.lowerBound)...max($0.upperBound, $1.upperBound) }
+        return slice(after: read.lowerBound > 0 ? read.lowerBound - 1 : nil, through: read.upperBound).filter { line in
+            kept.holds(line, isWithin: line.seq >= bounds.lowerBound && line.seq <= segment.throughSeq)
         }[...]
     }
 
     /// The lines held that say changes of files are missing. Which checkpoints they reach is the
     /// engine's to say.
-    public var fileGaps: [RecordLine] { lines.filter(places.saysFilesMissing) }
+    public var fileGaps: [RecordLine] {
+        let gaps = places.files.gaps
+        return gaps.isEmpty ? [] : lines.filter { gaps.contains($0.seq) }
+    }
 
     /// Whether what a gap with `fields` lacks may be a change of a file: false only when the record says
     /// that it is of a source that reports none.
@@ -363,15 +372,16 @@ extension RecordLog {
     /// Nil for a computer that never was at a checkpoint. A line of the disk's source names the
     /// checkpoint its change came after, as its line can come after that of a later one.
     public func sinceCheckpoint(forkedAt: UInt64?) -> SinceCheckpoint? {
-        guard let checkpoint = places.lastPlace?.checkpoint ?? forkedAt else { return nil }
-        let from = places.lastPlace?.seq ?? 0, open = places.open
+        let files = places.files
+        guard let checkpoint = files.at?.checkpoint ?? forkedAt else { return nil }
+        let from = files.at?.seq ?? 0
         var changes: [RecordLine] = [], gaps = 0
         for line in lines {
-            if line.kind == .fileChange, line.is == .fact {
-                if places.holds(line, amongOldestFirst: [open]) ?? (line.seq > from) { changes.append(line) }
-            } else if line.seq > from, EpistemicClassifier.classify(recordLine: line) == .gap, places.mayHideFiles(line.fields) {
-                gaps += 1
-            }
+            let isFile = line.kind == .fileChange && line.is == .fact
+            guard isFile || line.reading.shown == .gap,
+                  files.since?.holds(line, isWithin: line.seq > from) ?? (line.seq > from)
+            else { continue }
+            if isFile { changes.append(line) } else if places.mayHideFiles(line.fields) { gaps += 1 }
         }
         return SinceCheckpoint(
             checkpoint: checkpoint, fileChanges: changes, fileGapCount: gaps,

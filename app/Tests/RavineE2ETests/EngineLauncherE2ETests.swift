@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import RavineClient
+import RavineTestSupport
 import Testing
 
 @testable import RavineAppCore
@@ -94,7 +95,7 @@ extension RavineE2ETests {
                 await reopened.stop()
                 let exited = await secondLauncher.waitForEngineExit(timeout: .seconds(5))
                 #expect(exited)
-                #expect(EngineLauncher.isDataDirectoryLockFree(folder.data))
+                #expect(isEngineLockFree(dataDirectory: folder.data))
                 #expect(secondLauncher.launchCount == 0)
                 spawnedPid = nil
             } catch {
@@ -142,7 +143,7 @@ extension RavineE2ETests {
             let pid = launcher.runningChildPid
             launcher.suppressAutoStart()
             await QuitWork.stopUnconnectedEngine(store: store, fleet: fleet, launcher: launcher, within: .seconds(10))
-            #expect(launcher.runningChildPid == nil && EngineLauncher.isDataDirectoryLockFree(folder.data))
+            #expect(launcher.runningChildPid == nil && isEngineLockFree(dataDirectory: folder.data))
             if let pid, launcher.runningChildPid != nil { kill(pid, SIGKILL) }
             if RavineLibrary.isInitialized { #expect(throws: Never.self) { try RavineLibrary.shutdown() } }
             #expect(throws: Never.self) { try folder.remove() }

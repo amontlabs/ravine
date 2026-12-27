@@ -35,6 +35,7 @@
 const std = @import("std");
 const io = @import("io");
 const daemon = @import("helper_daemon");
+const boundary_mod = @import("boundary");
 const http = @import("signin").listener;
 const serve = @import("serve.zig");
 
@@ -78,6 +79,13 @@ const half_open_ms = 300_000;
 /// What a preview's plain request waits for the guest's reply head: a dev server may compile
 /// first.
 const reply_head_ms = 300_000;
+/// Maximum `1xx` interim response heads accepted for a single HTTP exchange.
+const interim_heads_max: u8 = 8;
+/// How long `handshakeWebSocket` still waits for the guest's reply once the client ended its
+/// writing (which on TCP looks identical to `close()` until something is written back): short
+/// enough to reclaim a closed client's bridge promptly, long enough for a half-closed client
+/// awaiting a `200`/`502` reply.
+const ws_mac_ended_grace_ms = 250;
 const chunk = 64 * 1024;
 
 const is_darwin = sys.is_darwin;
@@ -656,6 +664,12 @@ const Forward = struct {
         pump: Fd,
         /// The request's head reached the guest, and `up` holds the first bytes of its body.
         exchange,
+        /// A validated WebSocket upgrade request reached the guest; its `101` reply must be
+        /// verified before entering `pump`, or a non-`101` reply relayed once and closed.
+        websocket: struct {
+            guest: Fd,
+            key: [24]u8,
+        },
     };
 
     /// Serves `b` as a connection to this forward, which counts from here: a client that never
@@ -663,30 +677,34 @@ const Forward = struct {
     fn serveForward(f: *Forward, b: *Bridge) void {
         const accepted = nowMs();
         const guest = f.dialFor(b, f.guest_port) orelse return;
-        f.serveGuarded(b, guest, .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port }, accepted);
+        f.serveGuarded(b, guest, .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port }, accepted, true, .{});
     }
 
     /// Serves `b`, dialled to `guest`, as a connection to the forward `guard` names: one its client
     /// made to that forward at `accepted`, or a preview's tunnel to it. The guest is dialled first,
     /// and nothing of the client's reaches the guest before its first bytes are decided
-    /// (`classify`): bytes that are not HTTP pass as they are; an HTTP head is read whole, within
-    /// `forward_head_max` and `head_timeout_ms` from `accepted`, and held to `refusal`. A head that
-    /// passes asks for a WebSocket or another upgrade, and the connection is passed as it is from
-    /// then on, or is one request: it reaches the guest saying `Connection: close`, its reply comes
-    /// back saying so too, and the connection ends, so every request a browser sends on a connection
-    /// to a forward is held to the guard. What the guest says before that is held as `Held` says.
-    fn serveGuarded(f: *Forward, b: *Bridge, guest: Fd, guard: Guard, accepted: u64) void {
+    /// (`classify`): when `allow_raw` is true (direct forwards), bytes that are not HTTP pass as
+    /// they are; when `allow_raw` is false (preview `CONNECT` tunnels), non-HTTP bytes are refused
+    /// with `400 Bad Request`. An HTTP head is read whole, within `forward_head_max` and
+    /// `head_timeout_ms` from `accepted`, and held to `refusal`. A head that passes either asks
+    /// for a WebSocket upgrade (`parseWebSocketUpgrade`), in which case the guest's `101` handshake
+    /// is verified before entering `pump`, or is one request: it reaches the guest saying
+    /// `Connection: close`, its reply is validated against `policy` and made to say
+    /// `Connection: close`, and the connection ends. What the guest says before that is held as
+    /// `Held` says.
+    fn serveGuarded(f: *Forward, b: *Bridge, guest: Fd, guard: Guard, accepted: u64, allow_raw: bool, policy: ReplyPolicy) void {
         var up: Lane = undefined;
-        switch (f.prepareForward(b, guest, guard, accepted, &up)) {
+        switch (f.prepareForward(b, guest, guard, accepted, allow_raw, &up)) {
             .done => {},
             .pump => |to| pump(b.mac, to),
-            .exchange => finishExchange(&up, f.ports.head_timeout_ms),
+            .exchange => finishExchange(&up, f.ports.head_timeout_ms, policy),
+            .websocket => |ws| finishWebSocket(b.mac, ws.guest, ws.key, &up, f.ports.head_timeout_ms, policy),
         }
     }
 
     /// The connection up to the end of its head. A function of its own, never inlined: its buffers
     /// leave the stack before the connection, which may last for days, goes on.
-    noinline fn prepareForward(f: *Forward, b: *Bridge, guest: Fd, guard: Guard, accepted: u64, up: *Lane) ForwardAction {
+    noinline fn prepareForward(f: *Forward, b: *Bridge, guest: Fd, guard: Guard, accepted: u64, allow_raw: bool, up: *Lane) ForwardAction {
         const deadline = accepted + f.ports.head_timeout_ms;
         const release_at = accepted + f.ports.greeting_grace_ms;
         var head_buf: [forward_head_max]u8 = undefined;
@@ -694,7 +712,7 @@ const Forward = struct {
         var held: Held = .{};
         while (true) {
             const now = nowMs();
-            if (now >= release_at) held.pass(b.mac) catch return .done;
+            if (allow_raw and now >= release_at) held.pass(b.mac) catch return .done;
             // A guest that ended, all it said passed on, ends the connection.
             if (held.ended and !held.reply and held.len == 0) {
                 _ = c.shutdown(b.mac, c.SHUT.WR);
@@ -705,7 +723,7 @@ const Forward = struct {
                 if (got > 0) respond(b.mac, 0, "408 Request Timeout");
                 return .done;
             }
-            const until = if (held.len > 0 and !held.reply and now < release_at) release_at else deadline;
+            const until = if (allow_raw and held.len > 0 and !held.reply and now < release_at) release_at else deadline;
             var fds = [_]io.socket.PollFd{
                 .{ .fd = b.mac, .events = io.socket.poll_in, .revents = 0 },
                 .{ .fd = if (held.reading()) guest else -1, .events = io.socket.poll_in, .revents = 0 },
@@ -720,6 +738,7 @@ const Forward = struct {
                 else => {},
             };
             if (rc <= 0) {
+                if (!allow_raw) return .done;
                 // The client ended before it said anything that decides: what it said passes,
                 // unless it was an unfinished HTTP head.
                 switch (classify(head_buf[0..got])) {
@@ -736,6 +755,10 @@ const Forward = struct {
             got += @intCast(rc);
             switch (classify(head_buf[0..got])) {
                 .raw => {
+                    if (!allow_raw) {
+                        respond(b.mac, 0, "400 Bad Request");
+                        return .done;
+                    }
                     // A client that is not HTTP gets what the guest said first, unless that
                     // could be a reply: then the guest is not what it was taken for.
                     if (held.reply) return .done;
@@ -764,21 +787,24 @@ const Forward = struct {
             respond(b.mac, 0, "400 Bad Request");
             return .done;
         }
-        // After a switch of protocols nothing on the connection is HTTP/1 any more.
-        if (asksUpgrade(head)) {
+        // A valid RFC 6455 WebSocket upgrade request: send only its head and verify the guest's
+        // 101 Switching Protocols + Sec-WebSocket-Accept before entering raw `pump`.
+        if (parseWebSocketUpgrade(head)) |ws_key| {
             sendAll(guest, head) catch return .done;
-            sendAll(guest, early) catch return .done;
-            return .{ .pump = guest };
+            up.* = .{ .from = b.mac, .to = guest };
+            up.put(early);
+            return .{ .websocket = .{ .guest = guest, .key = ws_key } };
         }
         const length = bodyLengthOrRespond(b.mac, head) orelse return .done;
         sendClosingHead(guest, head) catch return .done;
         up.setBody(b.mac, guest, early, length);
+        up.head_request = std.mem.startsWith(u8, head, "HEAD ");
         return .exchange;
     }
 
     /// Passes one plain request to guest port `port` and its one reply back. `early` holds the
     /// first bytes of its body, and maybe more, which are dropped.
-    fn oneRequest(f: *Forward, b: *Bridge, port: u16, head: []const u8, early: []const u8) void {
+    fn oneRequest(f: *Forward, b: *Bridge, port: u16, head: []const u8, early: []const u8, policy: ReplyPolicy) void {
         const length = bodyLengthOrRespond(b.mac, head) orelse return;
         const guest = f.dialFor(b, port) orelse {
             respond(b.mac, 0, "502 Bad Gateway");
@@ -787,14 +813,15 @@ const Forward = struct {
         sendAll(guest, head) catch return;
         var up: Lane = undefined;
         up.setBody(b.mac, guest, early, length);
-        finishExchange(&up, f.ports.head_timeout_ms);
+        up.head_request = std.mem.startsWith(u8, head, "HEAD ");
+        finishExchange(&up, f.ports.head_timeout_ms, policy);
     }
 
     /// Relays the body `up` carries from the client to the guest and the guest's one reply back,
-    /// both as they come: a program may answer, or refuse, before it read the whole body. The reply
-    /// is made to say `Connection: close`, and the connection ends with it: one the guest kept open
-    /// as a raw pipe would carry the browser's next request to the guest unread. An interim answer
-    /// (`100 Continue`, `103 Early Hints`) passes as it is, and the reply is the one after it.
+    /// both as they come: a program may answer, or refuse, before it read the whole body. Every
+    /// interim and final reply head is strictly validated against `policy` (`validateReplyHead`),
+    /// the final reply is made to say `Connection: close`, and the connection ends with it: one
+    /// the guest kept open as a raw pipe would carry the browser's next request to the guest unread.
     ///
     /// Who ends which way decides what becomes of the other:
     /// - the client ends in its body, or takes no more of the reply: both ends close at once, which
@@ -812,25 +839,46 @@ const Forward = struct {
     ///
     /// Node's own server, asked to close, ends its socket as soon as its handler ends the reply: a
     /// handler that does so before it read the body gets no more of it, through a forward or not.
-    fn finishExchange(up: *Lane, head_ms: u32) void {
+    fn finishExchange(up: *Lane, head_ms: u32, policy: ReplyPolicy) void {
+        var head: ReplyHead = .{ .policy = policy, .head_request = up.head_request };
+        finishExchangeWith(up, head_ms, &head);
+    }
+
+    fn finishExchangeWith(up: *Lane, head_ms: u32, head: *ReplyHead) void {
         const mac = up.from;
         const guest = up.to;
         for ([_]Fd{ mac, guest }) |fd| io.socket.setNonBlocking(fd) catch return;
-        var head: ReplyHead = .{};
-        var down: Lane = .{ .from = guest, .to = mac, .head = &head };
+        var down: Lane = .{ .from = guest, .to = mac, .head = head };
+        const head_deadline = nowMs() + up.reply_head_ms;
+        if (head.len > 0) {
+            head.consume(&down, false);
+            down.write();
+        }
         up.write();
         while (true) {
             if (down.refused() or up.fromEnded()) return;
             if (!down.live()) {
-                // The program ended before its reply's head did.
+                // The program ended before its reply's head did, or a bad reply after 1xx was cut.
                 if (down.head != null) return;
-                if (up.refused() or !up.live()) break;
+                if (down.rejected or up.refused() or !up.live()) break;
             }
+            const now = nowMs();
+            if (down.head != null and now >= head_deadline) return;
             const body_owed = up.over == null and (down.head != null or !down.live());
             // The client is owed no more time to go on with its body than it had for its head.
             // Both sides are there and the reply goes on: a stream of events may say nothing for hours.
             const both_open = down.head == null and down.over == null and !up.refused();
-            const wait: i32 = if (body_owed) @intCast(head_ms) else if (up.client_ended) @intCast(up.send_ms) else if (down.head != null) reply_head_ms else if (both_open) -1 else @intCast(up.half_open_ms);
+            const head_left: i32 = @intCast(@min(head_deadline -| now, std.math.maxInt(i32)));
+            const wait: i32 = if (body_owed)
+                @min(@as(i32, @intCast(head_ms)), if (down.head != null) head_left else std.math.maxInt(i32))
+            else if (up.client_ended)
+                @min(@as(i32, @intCast(up.send_ms)), if (down.head != null) head_left else std.math.maxInt(i32))
+            else if (down.head != null)
+                head_left
+            else if (both_open)
+                -1
+            else
+                @intCast(up.half_open_ms);
             if (turn(up, &down, wait)) continue;
             if (down.head != null) return;
             break;
@@ -840,6 +888,110 @@ const Forward = struct {
         // looks at the answer, however much that is.
         const left = up.left orelse 0;
         if (left > 0) drain(mac, .{ .bytes = left, .ms = up.send_ms, .quiet_ms = linger_quiet_ms });
+    }
+
+    /// Completes a WebSocket upgrade after its request head reached `guest`. Only enters raw
+    /// `pump(mac, guest)` once `handshakeWebSocket` verifies `101 Switching Protocols`,
+    /// `Upgrade: websocket`, `Connection: Upgrade`, matching `Sec-WebSocket-Accept`, and no
+    /// `Location`/`Refresh`/disallowed `Link`. On non-`101`, relays the one reply through
+    /// `ReplyPolicy` + `closingReply` and closes without forwarding `up`'s early bytes.
+    fn finishWebSocket(mac: Fd, guest: Fd, key: [24]u8, up: *Lane, head_ms: u32, policy: ReplyPolicy) void {
+        if (handshakeWebSocket(mac, guest, key, up.buf[up.at..up.end], head_ms, policy)) {
+            pump(mac, guest);
+        }
+    }
+
+    /// Reads and validates the guest's WebSocket upgrade response. Never inlined so its `head_max`
+    /// buffer leaves the stack before `pump` runs for the life of the socket.
+    noinline fn handshakeWebSocket(mac: Fd, guest: Fd, key: [24]u8, early: []const u8, head_ms: u32, policy: ReplyPolicy) bool {
+        var buf: [head_max]u8 = undefined;
+        var have: usize = 0;
+        var sent_interim = false;
+        var interim_count: u8 = 0;
+        var watch_mac = true;
+        var mac_ended = false;
+        var deadline = nowMs() + reply_head_ms;
+        while (true) {
+            const now = nowMs();
+            if (now >= deadline) {
+                if (!sent_interim and !mac_ended) respond(mac, 0, "502 Bad Gateway");
+                return false;
+            }
+            var fds = [_]io.socket.PollFd{
+                .{ .fd = guest, .events = io.socket.poll_in, .revents = 0 },
+                .{ .fd = if (watch_mac) mac else -1, .events = poll_ended, .revents = 0 },
+            };
+            const left = deadline - now;
+            const wait_ms: i32 = @intCast(@min(if (watch_mac) @min(left, watch_ms) else left, std.math.maxInt(i32)));
+            const ready = io.socket.pollMany(&fds, wait_ms) catch {
+                if (!sent_interim and !mac_ended) respond(mac, 0, "502 Bad Gateway");
+                return false;
+            };
+            if (fds[1].revents != 0) {
+                watch_mac = false;
+                if (io.socket.bytesWaiting(mac) == 0) {
+                    mac_ended = true;
+                    deadline = @min(deadline, nowMs() + ws_mac_ended_grace_ms);
+                }
+            }
+            if (ready == 0 or fds[0].revents == 0) continue;
+            const rc = c.recv(guest, buf[have..].ptr, buf.len - have, 0);
+            if (rc < 0) switch (c.errno(rc)) {
+                .INTR => continue,
+                else => {
+                    if (have > 0 and !sent_interim) respond(mac, 0, "502 Bad Gateway");
+                    return false;
+                },
+            };
+            if (rc == 0) {
+                if (have > 0 and !sent_interim) respond(mac, 0, "502 Bad Gateway");
+                return false;
+            }
+            have += @intCast(rc);
+            while (std.mem.indexOf(u8, buf[0..have], "\r\n\r\n")) |at| {
+                const reply_head = buf[0 .. at + 4];
+                const after = buf[at + 4 .. have];
+                if (isStatus101(reply_head)) {
+                    if (!validateWebSocketReply(reply_head, key, policy)) {
+                        if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                        return false;
+                    }
+                    sendAll(mac, reply_head) catch return false;
+                    if (after.len > 0) sendAll(mac, after) catch return false;
+                    if (early.len > 0) sendAll(guest, early) catch return false;
+                    return true;
+                }
+                const valid = validateReplyHead(reply_head, policy) orelse {
+                    if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                    return false;
+                };
+                if (valid.interim) {
+                    if (interim_count >= interim_heads_max) {
+                        if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                        return false;
+                    }
+                    interim_count += 1;
+                    sendAll(mac, reply_head) catch return false;
+                    sent_interim = true;
+                    std.mem.copyForwards(u8, buf[0..after.len], after);
+                    have = after.len;
+                    continue;
+                }
+                // Non-101 final response (e.g. 200 OK, 307, 404): relay once with Connection: close
+                // and drop any early bytes pipelined after the upgrade request.
+                var fallback_up: Lane = undefined;
+                fallback_up.setBody(mac, guest, "", 0);
+                var rh: ReplyHead = .{ .policy = policy, .sent_interim = sent_interim, .interim_count = interim_count, .len = have };
+                @memcpy(rh.buf[0..have], buf[0..have]);
+                finishExchangeWith(&fallback_up, head_ms, &rh);
+                return false;
+            } else {
+                if (hasBadHeadPrefix(buf[0..have], true) or have == buf.len) {
+                    if (!sent_interim) respond(mac, 0, "502 Bad Gateway");
+                    return false;
+                }
+            }
+        }
     }
 
     /// The first head of a preview's connection that may be served: of a keyed preview, one that
@@ -886,6 +1038,11 @@ const Forward = struct {
                 return;
             };
             const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
+            const preview_policy: ReplyPolicy = .{
+                .filter_redirects = true,
+                .computer = f.ports.computer,
+                .ports = f.ports,
+            };
             // The tunnel is the forward's own address: that guest port at another port of the Mac is
             // not it.
             if (req.connect and req.port != fwd_host_port) {
@@ -894,14 +1051,14 @@ const Forward = struct {
             }
             if (req.connect) {
                 // Dialled before the tunnel is said to be there, and what is sent inside is held to
-                // the forward's guard.
+                // the forward's guard and the preview reply policy, with raw fallback disallowed.
                 const guest = f.dialFor(b, port) orelse {
                     respond(b.mac, read.unread, "502 Bad Gateway");
                     return;
                 };
                 discard(b.mac, read.unread) catch return;
                 sendAll(b.mac, "HTTP/1.1 200 Connection established\r\n\r\n") catch return;
-                f.serveGuarded(b, guest, guard, nowMs());
+                f.serveGuarded(b, guest, guard, nowMs(), false, preview_policy);
                 return;
             }
             // A head whose first byte came alone was left on the socket: what is read next is the body's.
@@ -915,7 +1072,7 @@ const Forward = struct {
                 respond(b.mac, 0, status);
                 return;
             }
-            f.oneRequest(b, port, origin, read.early);
+            f.oneRequest(b, port, origin, read.early, preview_policy);
             return;
         }
         const boundary = f.ports.boundary orelse {
@@ -1149,24 +1306,506 @@ pub const Length = union(enum) {
     bad,
 };
 
-/// How `head` says its body ends.
+/// Policy governing HTTP responses relayed from the guest back to the Mac client.
+/// `filter_redirects` is enabled for both branches of `servePreview` (`CONNECT` tunnels and
+/// direct HTTP proxy requests) and disabled for direct `serveForward` sockets.
+pub const ReplyPolicy = struct {
+    filter_redirects: bool = false,
+    computer: u64 = 0,
+    ports: ?*Ports = null,
+};
+
+/// Result of strictly validating an HTTP response head (`1xx` interim or final).
+pub const ValidReply = struct {
+    status: u16,
+    interim: bool,
+    length: Length,
+};
+
+/// Whether `bytes` (a partial or complete HTTP head prefix before `\r\n\r\n`) already contains
+/// an illegal byte: bare `\n`, bare `\r`, NUL (`0x00`), or a CTL byte other than `\t`.
+/// When `more_may_come` is true, a trailing `\r` at the final byte is allowed because its
+/// matching `\n` may arrive in the next read.
+fn hasBadHeadPrefix(bytes: []const u8, more_may_come: bool) bool {
+    for (bytes, 0..) |ch, i| switch (ch) {
+        '\r' => {
+            if (i + 1 == bytes.len) {
+                if (!more_may_come) return true;
+            } else if (bytes[i + 1] != '\n') {
+                return true;
+            }
+        },
+        '\n' => if (i == 0 or bytes[i - 1] != '\r') return true,
+        else => if (http.isHttpControl(ch, true)) return true,
+    };
+    return false;
+}
+
+/// How `head` says its body ends. Strictly rejects `CL + TE`, non-`chunked` `Transfer-Encoding`,
+/// duplicate `Transfer-Encoding`, `HTTP/1.0` `Transfer-Encoding`, `CL`/`TE` on `1xx`/`204`,
+/// `TE` on `304`, duplicate `Content-Length`, underscore framing spellings, and malformed headers.
 pub fn lengthOf(head: []const u8) Length {
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return .bad;
     const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return .bad;
-    if (line_end >= end) return .none;
+    const head_only = head[0 .. end + 4];
+    if (hasBadHeadPrefix(head_only, false)) return .bad;
+    const line_end = std.mem.indexOf(u8, head_only, "\r\n") orelse return .bad;
+    const first_line = head_only[0..line_end];
+    var is_http10 = false;
+    var status: ?u16 = null;
+    if (std.mem.startsWith(u8, first_line, "HTTP/1.0 ") or std.mem.startsWith(u8, first_line, "HTTP/1.1 ")) {
+        is_http10 = first_line[7] == '0';
+        if (first_line.len < 12) return .bad;
+        if (first_line.len > 12 and first_line[12] != ' ') return .bad;
+        status = http.parseHttpDecimal(u16, first_line[9..12]) orelse return .bad;
+    } else if (std.mem.endsWith(u8, first_line, " HTTP/1.0")) {
+        is_http10 = true;
+    }
     var length: ?usize = null;
-    var lines = std.mem.splitSequence(u8, head[line_end + 2 .. end], "\r\n");
-    while (lines.next()) |h| {
-        const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
-        const name = std.mem.trim(u8, h[0..colon], " \t");
-        const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return .chunked;
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            if (length != null) return .bad;
-            length = http.parseHttpDecimal(usize, value) orelse return .bad;
+    var saw_te = false;
+    if (line_end < end) {
+        var lines = std.mem.splitSequence(u8, head_only[line_end + 2 .. end], "\r\n");
+        while (lines.next()) |raw| {
+            const hdr = http.parseHttpHeaderLine(raw) orelse return .bad;
+            if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding")) {
+                if (saw_te or is_http10) return .bad;
+                if (!std.ascii.eqlIgnoreCase(hdr.value, "chunked")) return .bad;
+                saw_te = true;
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
+                if (length != null) return .bad;
+                length = http.parseHttpDecimal(usize, hdr.value) orelse return .bad;
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "content_length") or std.ascii.eqlIgnoreCase(hdr.name, "transfer_encoding")) {
+                return .bad;
+            }
         }
     }
+    if (length != null and saw_te) return .bad;
+    if (status) |code| {
+        if (code < 100 or code > 599) return .bad;
+        if ((code < 200 or code == 204) and (length != null or saw_te)) return .bad;
+        if (code == 304 and saw_te) return .bad;
+    }
+    if (saw_te) return .chunked;
     return if (length) |n| .{ .bytes = n } else .none;
+}
+
+/// Strictly validates an HTTP/1.x reply head (either `1xx` interim excluding `101`, or a final
+/// `2xx`-`5xx` reply) against syntax, framing, and `policy`. Returns null on any violation.
+pub fn validateReplyHead(head: []const u8, policy: ReplyPolicy) ?ValidReply {
+    var pairs: [forwards_max]PortPair = undefined;
+    const open = if (policy.ports) |p| p.forwardPairs(&pairs) else &.{};
+    return validateReplyHeadWithOpen(head, policy.filter_redirects, policy.computer, open);
+}
+
+/// Same as `validateReplyHead`, taking the open forwards slice directly.
+pub fn validateReplyHeadWithOpen(head: []const u8, filter_redirects: bool, computer: u64, open: []const PortPair) ?ValidReply {
+    if (head.len < 16 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return null;
+    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return null;
+    if (end + 4 != head.len) return null;
+    if (hasBadHeadPrefix(head, false)) return null;
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return null;
+    const line = head[0..line_end];
+    if (line.len < 12) return null;
+    const is_http10 = std.mem.eql(u8, line[0..9], "HTTP/1.0 ");
+    if (!is_http10 and !std.mem.eql(u8, line[0..9], "HTTP/1.1 ")) return null;
+    const status = http.parseHttpDecimal(u16, line[9..12]) orelse return null;
+    if (status < 100 or status > 599 or status == 101) return null;
+    if (is_http10 and status < 200) return null;
+    if (line.len > 12 and line[12] != ' ') return null;
+    const len = lengthOf(head);
+    switch (len) {
+        .bad => return null,
+        .none, .bytes, .chunked => {},
+    }
+    var saw_location = false;
+    var saw_refresh = false;
+    if (line_end < end) {
+        var lines = std.mem.splitSequence(u8, head[line_end + 2 .. end], "\r\n");
+        while (lines.next()) |raw| {
+            const hdr = http.parseHttpHeaderLine(raw) orelse return null;
+            if (!filter_redirects) continue;
+            if (std.ascii.eqlIgnoreCase(hdr.name, "location")) {
+                if (saw_location) return null;
+                saw_location = true;
+                if (!previewTargetAllowed(hdr.value, computer, open)) return null;
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "refresh")) {
+                if (saw_refresh) return null;
+                saw_refresh = true;
+                switch (parseRefreshTarget(hdr.value)) {
+                    .reload => {},
+                    .url => |target| if (!previewTargetAllowed(target, computer, open)) return null,
+                    .bad => return null,
+                }
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "link")) {
+                if (!validateLinkHeader(hdr.value, computer, open)) return null;
+            }
+        }
+    }
+    return .{ .status = status, .interim = status < 200, .length = len };
+}
+
+const RefreshTarget = union(enum) {
+    reload,
+    url: []const u8,
+    bad,
+};
+
+/// Parses a `Refresh` header value following the WHATWG HTML shared declarative refresh steps
+/// (failing closed on malformed prefixes so browser parser quirks cannot bypass filtering).
+fn parseRefreshTarget(value: []const u8) RefreshTarget {
+    const v = std.mem.trim(u8, value, " \t");
+    if (v.len == 0) return .bad;
+    var i: usize = 0;
+    if (!std.ascii.isDigit(v[i])) return .bad;
+    while (i < v.len and std.ascii.isDigit(v[i])) i += 1;
+    if (i < v.len and v[i] == '.') {
+        i += 1;
+        while (i < v.len and std.ascii.isDigit(v[i])) i += 1;
+    }
+    const after_num = i;
+    while (i < v.len and (v[i] == ' ' or v[i] == '\t')) i += 1;
+    if (i == v.len) return .reload;
+    if (v[i] == ';' or v[i] == ',') {
+        i += 1;
+        while (i < v.len and (v[i] == ' ' or v[i] == '\t')) i += 1;
+    } else if (i == after_num) {
+        return .bad;
+    }
+    if (i == v.len) return .reload;
+    // WHATWG HTML §4.2.5.3 steps 13-18: optional U/u, then R/r, then L/l, then OWS, then `=`,
+    // then OWS. Mirroring this exact consumption catches partial prefixes like `uhttp://127.0.0.1`
+    // and bare `=http://127.0.0.1`.
+    if (i < v.len and (v[i] == 'u' or v[i] == 'U')) i += 1;
+    if (i < v.len and (v[i] == 'r' or v[i] == 'R')) i += 1;
+    if (i < v.len and (v[i] == 'l' or v[i] == 'L')) i += 1;
+    while (i < v.len and (v[i] == ' ' or v[i] == '\t')) i += 1;
+    if (i < v.len and v[i] == '=') {
+        i += 1;
+        while (i < v.len and (v[i] == ' ' or v[i] == '\t')) i += 1;
+    }
+    if (i == v.len) return .bad;
+    var rest = v[i..];
+    if (rest[0] == '\'' or rest[0] == '"') {
+        const quote = rest[0];
+        rest = rest[1..];
+        if (std.mem.indexOfScalar(u8, rest, quote)) |q_end| {
+            rest = rest[0..q_end];
+        }
+    }
+    rest = std.mem.trim(u8, rest, " \t");
+    if (rest.len == 0) return .bad;
+    return .{ .url = rest };
+}
+
+/// Validates every `<uri>` entry and RFC 8288 §3 `link-param` of a `Link` header value against
+/// `previewTargetAllowed`. Enforces strict `token [ "=" ( token / quoted-string ) ]` parameter
+/// grammar (preventing mid-token quote desync), rejects RFC 8187/2231 `imagesrcset*`/`anchor*`
+/// forms and backslash escapes inside URL-bearing parameters, validates `anchor`, and validates
+/// every candidate URL in `imagesrcset` per WHATWG HTML §4.8.4.2.1.
+fn validateLinkHeader(value: []const u8, computer: u64, open: []const PortPair) bool {
+    var i: usize = 0;
+    var count: usize = 0;
+    while (true) {
+        while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+        if (i == value.len) return count > 0;
+        if (value[i] != '<') return false;
+        const start = i + 1;
+        const gt = std.mem.indexOfScalarPos(u8, value, start, '>') orelse return false;
+        const target = value[start..gt];
+        if (std.mem.indexOfScalar(u8, target, '<') != null) return false;
+        if (!previewTargetAllowed(target, computer, open)) return false;
+        count += 1;
+        i = gt + 1;
+        while (i < value.len) {
+            while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+            if (i == value.len) return true;
+            if (value[i] == ',') {
+                i += 1;
+                break;
+            }
+            if (value[i] != ';') return false;
+            i += 1;
+            while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+            // Strict RFC 8288 §3 `link-param`: token BWS [ "=" BWS ( token / quoted-string ) ]
+            const name_start = i;
+            while (i < value.len and http.isHttpTchar(value[i])) i += 1;
+            if (i == name_start) return false;
+            const param_name = value[name_start..i];
+            while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+
+            var param_val: ?[]const u8 = null;
+            var has_backslash = false;
+            if (i < value.len and value[i] == '=') {
+                i += 1;
+                while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+                if (i == value.len) return false;
+                if (value[i] == '"') {
+                    // `quoted-string`: starts immediately at `"`, handles `\"`/`\\` escapes.
+                    i += 1;
+                    const val_start = i;
+                    while (i < value.len and value[i] != '"') {
+                        if (value[i] == '\\') {
+                            has_backslash = true;
+                            if (i + 1 >= value.len or http.isHttpControl(value[i + 1], true)) return false;
+                            i += 2;
+                            continue;
+                        }
+                        if (http.isHttpControl(value[i], true)) return false;
+                        i += 1;
+                    }
+                    if (i >= value.len or value[i] != '"') return false;
+                    param_val = value[val_start..i];
+                    i += 1;
+                } else {
+                    // `token`: 1+ tchar bytes only (excludes `"`, `,`, `;`, `<`, `>`, `\`, space).
+                    const val_start = i;
+                    while (i < value.len and http.isHttpTchar(value[i])) i += 1;
+                    if (i == val_start) return false;
+                    param_val = value[val_start..i];
+                }
+                while (i < value.len and (value[i] == ' ' or value[i] == '\t')) i += 1;
+            }
+            if (i < value.len and value[i] != ';' and value[i] != ',') return false;
+
+            // Reject RFC 8187/2231 extended forms for URL-bearing parameters.
+            if (std.ascii.startsWithIgnoreCase(param_name, "imagesrcset*") or
+                std.ascii.startsWithIgnoreCase(param_name, "anchor*"))
+            {
+                return false;
+            }
+            if (std.ascii.eqlIgnoreCase(param_name, "anchor")) {
+                const val = param_val orelse return false;
+                if (has_backslash) return false;
+                if (!previewTargetAllowed(val, computer, open)) return false;
+            } else if (std.ascii.eqlIgnoreCase(param_name, "imagesrcset")) {
+                const val = param_val orelse return false;
+                if (has_backslash) return false;
+                if (!validateImageSrcset(val, computer, open)) return false;
+            }
+        }
+    }
+}
+
+/// Validates every candidate URL in a `Link` `imagesrcset` parameter following WHATWG HTML
+/// §4.8.4.2.1 ("Parsing a srcset attribute"), failing closed on empty sets, unbalanced/nested
+/// descriptor parentheses, or any disallowed candidate URL.
+fn validateImageSrcset(srcset: []const u8, computer: u64, open: []const PortPair) bool {
+    var i: usize = 0;
+    var candidates: usize = 0;
+    while (true) {
+        while (i < srcset.len and (srcset[i] == ' ' or srcset[i] == '\t' or srcset[i] == ',')) i += 1;
+        if (i == srcset.len) return candidates > 0;
+        const url_start = i;
+        while (i < srcset.len and srcset[i] != ' ' and srcset[i] != '\t') i += 1;
+        var url = srcset[url_start..i];
+        if (url.len == 0) return false;
+        if (url[url.len - 1] == ',') {
+            // Descriptorless candidate terminated by trailing comma(s).
+            while (url.len > 0 and url[url.len - 1] == ',') url = url[0 .. url.len - 1];
+            if (url.len == 0) return false;
+            if (!previewTargetAllowed(url, computer, open)) return false;
+            candidates += 1;
+            continue;
+        }
+        if (!previewTargetAllowed(url, computer, open)) return false;
+        candidates += 1;
+        // Advance past optional descriptors until the next `,`, honoring `(...)` grouping.
+        var in_parens = false;
+        while (i < srcset.len) {
+            const ch = srcset[i];
+            if (in_parens) {
+                if (ch == ')') {
+                    in_parens = false;
+                } else if (ch == '(') {
+                    return false;
+                }
+                i += 1;
+            } else {
+                if (ch == ',') {
+                    i += 1;
+                    break;
+                } else if (ch == '(') {
+                    in_parens = true;
+                    i += 1;
+                } else if (ch == ')') {
+                    return false;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if (in_parens) return false;
+    }
+}
+
+/// Whether `raw` (from a guest's `Location`, `Refresh`, or `Link` header in preview mode) is safe
+/// for WebKit to navigate or prefetch. Allows relative paths (`/login`, `sub/page`, `?q`, `#frag`),
+/// same-computer open HTTP forwards (`http://<guest>.c<id>.localhost:<host>`), and public
+/// `http://`/`https://` domains and public IPs. Blocks loopback, private, link-local, CGNAT,
+/// non-public IPv6 (including mapped/NAT64/SIIT/ULA/link-local), `.localhost`/`.local`/`.internal`/
+/// `.arpa`/`.localdomain`, other computers, unforwarded ports, single-label hosts, shorthand/octal/
+/// hex IPv4, backslashes, `///`, missing `//`, percent-encoded hosts, userinfo `@`, and non-HTTP
+/// schemes.
+pub fn previewTargetAllowed(raw: []const u8, computer: u64, open: []const PortPair) bool {
+    if (raw.len == 0) return false;
+    if (raw[0] == ' ' or raw[raw.len - 1] == ' ') return false;
+    for (raw) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return false;
+    }
+    // In WHATWG URL parsing, `\` acts as `/` in scheme/authority/path states (never query/fragment).
+    const pre_qf = std.mem.indexOfAny(u8, raw, "?#") orelse raw.len;
+    if (std.mem.indexOfScalar(u8, raw[0..pre_qf], '\\') != null) return false;
+
+    if (raw[0] == '?' or raw[0] == '#') return true;
+    if (raw[0] == '/') {
+        if (raw.len >= 2 and raw[1] == '/') {
+            // `///` is collapsed to a host by WHATWG special-scheme parsing: always reject.
+            if (raw.len >= 3 and raw[2] == '/') return false;
+            return allowedPreviewAuthority(raw[2..], false, computer, open);
+        }
+        return true;
+    }
+
+    // Check whether a scheme (`<name>:`) precedes any `/`, `?`, `#`.
+    if (std.mem.indexOfAny(u8, raw, ":/?#")) |sep| {
+        if (raw[sep] == ':') {
+            const scheme = raw[0..sep];
+            const is_http = std.ascii.eqlIgnoreCase(scheme, "http");
+            const is_https = std.ascii.eqlIgnoreCase(scheme, "https");
+            if (!is_http and !is_https) return false;
+            const after = raw[sep + 1 ..];
+            if (after.len < 2 or after[0] != '/' or after[1] != '/') return false;
+            if (after.len >= 3 and after[2] == '/') return false;
+            return allowedPreviewAuthority(after[2..], is_https, computer, open);
+        }
+    }
+    return true;
+}
+
+fn allowedPreviewAuthority(rest: []const u8, is_https: bool, computer: u64, open: []const PortPair) bool {
+    const auth_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority = rest[0..auth_end];
+    if (authority.len == 0) return false;
+    for (authority) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f or ch == '@' or ch == '%') return false;
+    }
+    if (authority[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return false;
+        const inner = authority[1..close];
+        if (inner.len == 0) return false;
+        for (inner) |ch| if (ch == '[' or ch == ']') return false;
+        const tail = authority[close + 1 ..];
+        if (tail.len > 0) {
+            if (tail[0] != ':') return false;
+            if (parseStrictPort(tail[1..]) == null) return false;
+        }
+        const addr = std.Io.net.Ip6Address.parse(inner, 0) catch return false;
+        return isPublicPreviewIpv6(addr.bytes);
+    }
+    if (std.mem.indexOfAny(u8, authority, "[]") != null) return false;
+    var host = authority;
+    var port: ?u16 = null;
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        // A second colon means an unbracketed IPv6 literal or malformed authority.
+        if (std.mem.indexOfScalarPos(u8, authority, colon + 1, ':') != null) return false;
+        host = authority[0..colon];
+        port = parseStrictPort(authority[colon + 1 ..]) orelse return false;
+    }
+    if (host.len == 0 or host.len > 253) return false;
+    for (host) |ch| switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
+        else => return false,
+    };
+    const trailing_dot = host[host.len - 1] == '.';
+    const bare = if (trailing_dot) host[0 .. host.len - 1] else host;
+    if (bare.len == 0) return false;
+
+    // Validate DNS labels and identify the last label.
+    var label_count: usize = 0;
+    var last_label: []const u8 = "";
+    var it = std.mem.splitScalar(u8, bare, '.');
+    while (it.next()) |label| {
+        if (label.len == 0 or label.len > 63) return false;
+        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        label_count += 1;
+        last_label = label;
+    }
+
+    // `.localhost` names are allowed ONLY for same-computer open HTTP forwards with matching host port.
+    if (std.ascii.eqlIgnoreCase(bare, "localhost") or hasLabelSuffix(bare, "localhost")) {
+        if (is_https or trailing_dot) return false;
+        const named = previewAddress(bare) orelse return false;
+        if (named.computer != computer) return false;
+        const p = port orelse return false;
+        for (open) |pair| {
+            if (pair.guest_port == named.guest_port and pair.host_port == p) return true;
+        }
+        return false;
+    }
+
+    // Reserved local / internal / special-use DNS suffixes.
+    for ([_][]const u8{ "local", "internal", "arpa", "localdomain" }) |suffix| {
+        if (std.ascii.eqlIgnoreCase(bare, suffix) or hasLabelSuffix(bare, suffix)) return false;
+    }
+
+    // Reject single-label hosts (catches `2130706433`, `0x7f000001`, `017700000001`, `intranet`, etc.).
+    if (label_count < 2) return false;
+
+    // WHATWG URL §3.5 "ends in a number checker": any host whose final label is numeric or `0x...`
+    // is parsed as IPv4 by browsers. Require strict canonical dotted-quad and public IPv4 space.
+    if (endsInNumber(last_label)) {
+        const octets = parseCanonicalIpv4(bare) orelse return false;
+        return boundary_mod.net.isPublic(.{ .ip = boundary_mod.net.ipv4(octets[0], octets[1], octets[2], octets[3]), .port = 0 });
+    }
+
+    // Public domain TLD sanity check: alphabetic (>= 2 chars) or punycode (`xn--...`).
+    if (last_label.len < 2) return false;
+    if (!std.ascii.startsWithIgnoreCase(last_label, "xn--")) {
+        for (last_label) |ch| if (!std.ascii.isAlphabetic(ch)) return false;
+    }
+    return true;
+}
+
+fn parseStrictPort(text: []const u8) ?u16 {
+    if (text.len == 0 or text[0] == '0') return null;
+    const p = http.parseHttpDecimal(u16, text) orelse return null;
+    return if (p == 0) null else p;
+}
+
+fn hasLabelSuffix(host: []const u8, suffix: []const u8) bool {
+    if (host.len <= suffix.len) return false;
+    const dot_pos = host.len - suffix.len - 1;
+    return host[dot_pos] == '.' and std.ascii.eqlIgnoreCase(host[dot_pos + 1 ..], suffix);
+}
+
+fn endsInNumber(last: []const u8) bool {
+    if (last.len == 0) return false;
+    if (last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X')) {
+        for (last[2..]) |ch| if (!std.ascii.isHex(ch)) return false;
+        return true;
+    }
+    for (last) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+fn parseCanonicalIpv4(bare: []const u8) ?[4]u8 {
+    var octets: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, bare, '.');
+    var n: usize = 0;
+    while (it.next()) |part| {
+        if (n == 4 or part.len == 0 or part.len > 3) return null;
+        if (part.len > 1 and part[0] == '0') return null;
+        octets[n] = http.parseHttpDecimal(u8, part) orelse return null;
+        n += 1;
+    }
+    if (n != 4) return null;
+    return octets;
+}
+
+fn isPublicPreviewIpv6(bytes: [16]u8) bool {
+    const hi = std.mem.readInt(u128, &bytes, .big);
+    // Reject SIIT IPv4-translated prefix `::ffff:0:0:0/96` in addition to all ranges in `isPublic6`.
+    if (hi >> 32 == 0xffff_0000) return false;
+    return boundary_mod.net.isPublic6(bytes);
 }
 
 /// `head`, a reply's head, with its `Connection`, `Keep-Alive` and `Proxy-Connection` headers
@@ -1621,15 +2260,148 @@ fn sameComputerPage(origin: []const u8, g: Guard, open: []const PortPair) bool {
     return false;
 }
 
-/// Whether `head` asks to switch protocols (`Upgrade`), as a WebSocket does.
-fn asksUpgrade(head: []const u8) bool {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |h| {
-        const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
-        if (std.ascii.eqlIgnoreCase(h[0..colon], "upgrade")) return true;
+/// Whether `head` is a valid RFC 6455 WebSocket upgrade request: `GET`, `HTTP/1.1`,
+/// `Upgrade: websocket` (no other protocol), `Connection` containing `upgrade`, a single valid
+/// 24-byte standard base64 `Sec-WebSocket-Key` (16-byte nonce), optional `Sec-WebSocket-Version: 13`,
+/// and no request body (`Content-Length` / `Transfer-Encoding`). Returns the 24-byte key when valid.
+pub fn parseWebSocketUpgrade(head: []const u8) ?[24]u8 {
+    if (!std.mem.endsWith(u8, head, "\r\n\r\n")) return null;
+    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return null;
+    if (end + 4 != head.len) return null;
+    if (hasBadHeadPrefix(head, false)) return null;
+    switch (lengthOf(head)) {
+        .none => {},
+        .bytes, .chunked, .bad => return null,
     }
-    return false;
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return null;
+    const line = head[0..line_end];
+    var parts = std.mem.splitScalar(u8, line, ' ');
+    const method = parts.next() orelse return null;
+    const target = parts.next() orelse return null;
+    const version = parts.next() orelse return null;
+    if (parts.next() != null or target.len == 0) return null;
+    if (!std.mem.eql(u8, method, "GET") or !std.mem.eql(u8, version, "HTTP/1.1")) return null;
+
+    var upgrade_ws = false;
+    var upgrade_other = false;
+    var conn_upgrade = false;
+    var key: ?[24]u8 = null;
+    var saw_version = false;
+    if (line_end < end) {
+        var lines = std.mem.splitSequence(u8, head[line_end + 2 .. end], "\r\n");
+        while (lines.next()) |raw| {
+            const hdr = http.parseHttpHeaderLine(raw) orelse return null;
+            if (std.ascii.eqlIgnoreCase(hdr.name, "upgrade")) {
+                var tokens = std.mem.splitScalar(u8, hdr.value, ',');
+                while (tokens.next()) |raw_tok| {
+                    const tok = std.mem.trim(u8, raw_tok, " \t");
+                    if (tok.len == 0) continue;
+                    if (std.ascii.eqlIgnoreCase(tok, "websocket")) {
+                        upgrade_ws = true;
+                    } else {
+                        upgrade_other = true;
+                    }
+                }
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "connection")) {
+                var tokens = std.mem.splitScalar(u8, hdr.value, ',');
+                while (tokens.next()) |raw_tok| {
+                    const tok = std.mem.trim(u8, raw_tok, " \t");
+                    if (std.ascii.eqlIgnoreCase(tok, "upgrade")) conn_upgrade = true;
+                }
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-key")) {
+                if (key != null or !isValidWebSocketKey(hdr.value)) return null;
+                key = hdr.value[0..24].*;
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-version")) {
+                if (saw_version or !std.mem.eql(u8, hdr.value, "13")) return null;
+                saw_version = true;
+            }
+        }
+    }
+    if (!upgrade_ws or upgrade_other or !conn_upgrade) return null;
+    return key;
+}
+
+fn isValidWebSocketKey(v: []const u8) bool {
+    if (v.len != 24) return false;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(v) catch return false;
+    if (n != 16) return false;
+    var decoded: [16]u8 = undefined;
+    std.base64.standard.Decoder.decode(&decoded, v) catch return false;
+    var reencoded: [24]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&reencoded, &decoded);
+    return std.mem.eql(u8, &reencoded, v);
+}
+
+fn isStatus101(head: []const u8) bool {
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return false;
+    const line = head[0..line_end];
+    if (line.len < 12) return false;
+    if (!std.mem.startsWith(u8, line, "HTTP/1.1 ") and !std.mem.startsWith(u8, line, "HTTP/1.0 ")) return false;
+    return std.mem.eql(u8, line[9..12], "101") and (line.len == 12 or line[12] == ' ');
+}
+
+/// Validates a guest's `101 Switching Protocols` response against RFC 6455 and `policy`:
+/// strict HTTP/1.1 syntax, `Upgrade: websocket` (no other protocol), `Connection: Upgrade`,
+/// matching `Sec-WebSocket-Accept` (`base64(SHA-1(key ++ GUID))`), no `Content-Length` /
+/// `Transfer-Encoding`, zero `Location` / `Refresh`, and (when `policy.filter_redirects`)
+/// zero disallowed `Link` targets.
+pub fn validateWebSocketReply(head: []const u8, key: [24]u8, policy: ReplyPolicy) bool {
+    var pairs: [forwards_max]PortPair = undefined;
+    const open = if (policy.ports) |p| p.forwardPairs(&pairs) else &.{};
+    return validateWebSocketReplyWithOpen(head, key, policy.filter_redirects, policy.computer, open);
+}
+
+pub fn validateWebSocketReplyWithOpen(head: []const u8, key: [24]u8, filter_redirects: bool, computer: u64, open: []const PortPair) bool {
+    if (head.len < 16 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return false;
+    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return false;
+    if (end + 4 != head.len) return false;
+    if (hasBadHeadPrefix(head, false)) return false;
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return false;
+    const line = head[0..line_end];
+    if (line.len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.1 101")) return false;
+    if (line.len > 12 and line[12] != ' ') return false;
+    switch (lengthOf(head)) {
+        .none => {},
+        .bytes, .chunked, .bad => return false,
+    }
+    var want_buf: [28]u8 = undefined;
+    const want_accept = boundary_mod.http1.webSocketAccept(&key, &want_buf);
+    var upgrade_ws = false;
+    var upgrade_other = false;
+    var conn_upgrade = false;
+    var saw_accept = false;
+    if (line_end < end) {
+        var lines = std.mem.splitSequence(u8, head[line_end + 2 .. end], "\r\n");
+        while (lines.next()) |raw| {
+            const hdr = http.parseHttpHeaderLine(raw) orelse return false;
+            if (std.ascii.eqlIgnoreCase(hdr.name, "upgrade")) {
+                var tokens = std.mem.splitScalar(u8, hdr.value, ',');
+                while (tokens.next()) |raw_tok| {
+                    const tok = std.mem.trim(u8, raw_tok, " \t");
+                    if (tok.len == 0) continue;
+                    if (std.ascii.eqlIgnoreCase(tok, "websocket")) {
+                        upgrade_ws = true;
+                    } else {
+                        upgrade_other = true;
+                    }
+                }
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "connection")) {
+                var tokens = std.mem.splitScalar(u8, hdr.value, ',');
+                while (tokens.next()) |raw_tok| {
+                    const tok = std.mem.trim(u8, raw_tok, " \t");
+                    if (std.ascii.eqlIgnoreCase(tok, "upgrade")) conn_upgrade = true;
+                }
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-accept")) {
+                if (saw_accept or !std.mem.eql(u8, hdr.value, want_accept)) return false;
+                saw_accept = true;
+            } else if (std.ascii.eqlIgnoreCase(hdr.name, "location") or std.ascii.eqlIgnoreCase(hdr.name, "refresh")) {
+                return false;
+            } else if (filter_redirects and std.ascii.eqlIgnoreCase(hdr.name, "link")) {
+                if (!validateLinkHeader(hdr.value, computer, open)) return false;
+            }
+        }
+    }
+    return upgrade_ws and !upgrade_other and conn_upgrade and saw_accept;
 }
 
 const Authority = struct { host: []const u8, port: ?u16, authority: []const u8 };
@@ -1705,13 +2477,22 @@ const Lane = struct {
     /// Where the guest's reply is read until its head is whole; null once it is, or for bytes that
     /// are no reply.
     head: ?*ReplyHead = null,
+    /// Set when the reply head was rejected by `validateReplyHead`: once the 502 (or cut) is
+    /// written, the exchange ends without forwarding more of the request body to the guest.
+    rejected: bool = false,
     /// When the bytes that wait came, or `to` last took some: a write has its whole time from there.
     since: u64 = 0,
+    /// Set when the request method is `HEAD`, whose response never carries a wire body
+    /// (RFC 9112 §6.3 Rule 1) even when `Content-Length > 0`.
+    head_request: bool = false,
     /// How long `to` may take nothing of what waits, and how long a program may say nothing once its
     /// client ended. Tests only: other than `send_timeout_ms`.
     send_ms: u32 = send_timeout_ms,
     /// How long nothing may come once a side ended. Tests only: other than `half_open_ms`.
     half_open_ms: u32 = half_open_ms,
+    /// Total time allowed for the guest's reply head (across all `1xx` heads and partial reads).
+    /// Tests only: other than `reply_head_ms`.
+    reply_head_ms: u32 = reply_head_ms,
 
     const Over = enum {
         /// The `left` bytes all came.
@@ -1847,6 +2628,7 @@ const Lane = struct {
                 if (nowMs() -| l.since >= l.send_ms) l.refuse();
                 return;
             }
+            if (l.head) |h| h.sent_interim = true;
             l.at += n;
             l.since = nowMs();
         }
@@ -1862,45 +2644,90 @@ const Lane = struct {
     }
 };
 
+const bad_gateway_reply = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// The head of a program's one reply, read whole before any of it goes on.
 const ReplyHead = struct {
     buf: [head_max]u8 = undefined,
     len: usize = 0,
+    policy: ReplyPolicy = .{},
+    /// True when answering a `HEAD` request (response has no wire body per RFC 9112 §6.3).
+    head_request: bool = false,
+    /// True once at least one byte of a validated `1xx` interim reply has been written to `mac`.
+    sent_interim: bool = false,
+    /// Count of `1xx` interim heads accepted so far on this exchange.
+    interim_count: u8 = 0,
 
-    /// Reads more of the head from `l`'s guest. Every whole interim answer is put on `l`, and so is
-    /// the reply's head once it is whole, made to say `Connection: close`, with what of its body came
-    /// with it: `l` reads the rest by itself from then on. A reply whose head never ends, is longer
-    /// than `head_max` or is no HTTP ends `l`.
+    /// Reads more of the head from `l`'s guest and consumes any complete heads.
     fn read(h: *ReplyHead, l: *Lane) void {
         const got = io.socket.recvSome(l.from, h.buf[h.len..]) catch 0;
         const n = got orelse return;
         h.len += n;
+        h.consume(l, n == 0);
+    }
+
+    /// Validates every complete interim and final head in `h.buf[0..h.len]`. Every `1xx` interim
+    /// answer is validated against `h.policy` before being queued on `l`; the final reply head is
+    /// validated and rewritten to `Connection: close`, with any trailing body bytes passed to `l`.
+    /// Any framing, syntax, or policy violation emits `502 Bad Gateway` if no `1xx` bytes were
+    /// flushed to `mac` yet, or cuts the connection cleanly if a `1xx` was already sent.
+    fn consume(h: *ReplyHead, l: *Lane, got_eof: bool) void {
         while (std.mem.indexOf(u8, h.buf[0..h.len], "\r\n\r\n")) |at| {
             const head = h.buf[0 .. at + 4];
-            if (isInterim(head)) {
+            const valid = validateReplyHead(head, h.policy) orelse return h.reject(l);
+            if (valid.interim) {
+                if (h.interim_count >= interim_heads_max) return h.reject(l);
+                if (l.end + head.len > l.buf.len) return h.reject(l);
+                h.interim_count += 1;
                 l.put(head);
                 std.mem.copyForwards(u8, h.buf[0 .. h.len - head.len], h.buf[head.len..h.len]);
                 h.len -= head.len;
                 continue;
             }
-            const made = closingReply(l.buf[l.end..], head) orelse break;
+            const made = closingReply(l.buf[l.end..], head) orelse return h.reject(l);
             l.end += made.len;
             var rest = h.buf[head.len..h.len];
-            // A reply that says its length ends there, whatever the guest sends after; one that does
-            // not ends when the guest ends it, or after `half_open_ms` with nothing from it.
-            switch (lengthOf(head)) {
+            // Responses to HEAD and 204/304 responses carry no message body on the wire (RFC 9112 §6.3).
+            if (h.head_request or valid.status == 204 or valid.status == 304) {
+                rest = "";
+                l.left = 0;
+                l.over = .whole;
+            } else switch (valid.length) {
                 .bytes => |length| {
                     rest = rest[0..@min(length, rest.len)];
                     l.left = length - rest.len;
                     if (l.left == 0) l.over = .whole;
                 },
-                .none, .chunked, .bad => {},
+                .none, .chunked => {},
+                .bad => return h.reject(l),
             }
+            if (l.end + rest.len > l.buf.len) return h.reject(l);
             l.put(rest);
             l.head = null;
             return;
-        } else if (n > 0 and h.len < h.buf.len) return;
-        l.over = .from_ended;
+        }
+        if (h.len > 0 and hasBadHeadPrefix(h.buf[0..h.len], !got_eof)) return h.reject(l);
+        if (!got_eof and h.len < h.buf.len) return;
+        if (h.len == 0) {
+            l.over = .from_ended;
+            return;
+        }
+        h.reject(l);
+    }
+
+    fn reject(h: *ReplyHead, l: *Lane) void {
+        _ = c.shutdown(l.from, c.SHUT.RDWR);
+        l.at = 0;
+        l.end = 0;
+        l.rejected = true;
+        if (!h.sent_interim) {
+            l.put(bad_gateway_reply);
+            l.left = 0;
+            l.over = .whole;
+            l.head = null;
+        } else {
+            l.over = .from_ended;
+        }
     }
 };
 
@@ -1928,14 +2755,6 @@ fn turn(x: *Lane, y: *Lane, wait_ms: i32) bool {
     x.write();
     y.write();
     return true;
-}
-
-/// Whether `head` is an interim reply, which another follows. A switch of protocols is none, and
-/// nobody asked for one here.
-fn isInterim(head: []const u8) bool {
-    const space = std.mem.indexOfScalar(u8, head, ' ') orelse return false;
-    const code = head[space + 1 ..];
-    return code.len >= 3 and code[0] == '1' and !std.mem.eql(u8, code[0..3], "101");
 }
 
 fn sendAll(fd: Fd, bytes: []const u8) error{SendFailed}!void {
@@ -2851,16 +3670,21 @@ const Recorder = struct {
             got += @intCast(n);
             if (!answered and std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") != null) {
                 answered = true;
-                if (asksUpgrade(buf[0..got])) return echoSocket(conn);
+                if (parseWebSocketUpgrade(buf[0..got])) |ws_key| return echoSocket(conn, ws_key);
                 sendAll(conn, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok") catch return;
             }
         }
     }
 };
 
-/// Switches protocols on `conn`, then says back all it hears until the other side ends.
-fn echoSocket(conn: Fd) void {
-    sendAll(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") catch return;
+/// Switches protocols on `conn` with a valid RFC 6455 `Sec-WebSocket-Accept`, then says back all
+/// it hears until the other side ends.
+fn echoSocket(conn: Fd, key: [24]u8) void {
+    var accept_buf: [28]u8 = undefined;
+    const accept = boundary_mod.http1.webSocketAccept(&key, &accept_buf);
+    var head_buf: [160]u8 = undefined;
+    const head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{accept}) catch return;
+    sendAll(conn, head) catch return;
     var buf: [256]u8 = undefined;
     while (true) {
         const n = c.recv(conn, &buf, buf.len, 0);
@@ -3124,7 +3948,7 @@ test "a preview's tunnel to its computer's open port meets the forward's guard" 
     const connect = try filled(a, "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n", &rig);
     try sendAll(socket, connect);
     try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(socket, &buf)));
-    try sendAll(socket, try filled(a, "GET /socket HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: http://{guest}.c7.localhost:{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &rig));
+    try sendAll(socket, try filled(a, "GET /socket HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: http://{guest}.c7.localhost:{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", &rig));
     try testing.expectEqual(@as(u16, 101), try statusOf(try replyHead(socket, &buf)));
     for ([_][]const u8{ "ping", "again" }) |text| {
         try sendAll(socket, text);
@@ -3562,6 +4386,8 @@ const Ends = struct {
     send_ms: u32 = send_timeout_ms,
     /// How long an exchange one side of which ended may stay quiet.
     half_open_ms: u32 = half_open_ms,
+    /// Total time allowed for the guest's reply head.
+    reply_head_ms: u32 = reply_head_ms,
 
     /// As `make`, the client on TCP as a real one is: what its own side holds comes before its end.
     fn makeTcp() anyerror!Ends {
@@ -3591,7 +4417,8 @@ const Ends = struct {
         up.setBody(e.mac, e.guest, early, body_len);
         up.send_ms = e.send_ms;
         up.half_open_ms = e.half_open_ms;
-        Forward.finishExchange(&up, head_ms);
+        up.reply_head_ms = e.reply_head_ms;
+        Forward.finishExchange(&up, head_ms, .{});
         sys.close(e.mac);
         sys.close(e.guest);
     }
@@ -4243,11 +5070,11 @@ test "a signal that interrupts the relay's wait ends neither a request nor a raw
             _ = c.pthread_kill(relay.getHandle(), .USR2);
         }
         sys.sleepMs(5);
-        Ends.write(e.server, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        Ends.write(e.server, "HTTP/1.1 204 No Content\r\n\r\n");
         const want = if (http_request)
-            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
         else
-            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+            "HTTP/1.1 204 No Content\r\n\r\n";
         io.socket.setTimeouts(e.client, 5000);
         var got: [128]u8 = undefined;
         try testing.expectEqual(want.len, try recvToEnd(e.client, got[0..want.len]));
@@ -4275,4 +5102,967 @@ test "a connection that is not HTTP carries much both ways at once" {
     const n = try recvToEnd(e.client, got);
     try testing.expectEqual(@as(usize, len), n);
     try testing.expect(std.mem.eql(u8, sent, got[0..n]));
+}
+
+/// One-shot scripted guest server for preview proxy security wall tests.
+const ScriptedGuest = struct {
+    listener: Fd,
+    reply: []const u8,
+    second_reply: []const u8 = "",
+    second_delay_ms: u32 = 0,
+    keep_open_ms: u32 = 0,
+    echo_after: bool = false,
+    read_raw: bool = false,
+    mutex: sys.Mutex = .{},
+    seen: [4096]u8 = undefined,
+    seen_len: usize = 0,
+
+    fn serveOnce(g: *ScriptedGuest) void {
+        if (!(io.socket.pollReadable(g.listener, 5000) catch false)) return;
+        const conn = (io.socket.acceptNext(g.listener) catch return) orelse return;
+        defer sys.close(conn);
+        setBlocking(conn);
+        io.socket.setTimeouts(conn, 5000);
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        if (g.read_raw) {
+            if (io.socket.pollReadable(conn, 100) catch false) {
+                const n = io.socket.recvSome(conn, &buf) catch 0;
+                if (n) |read| if (read > 0) {
+                    g.record(buf[0..read]);
+                    if (g.echo_after) sendAll(conn, buf[0..read]) catch return;
+                };
+            }
+            return;
+        }
+        while (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null and got < buf.len) {
+            if (!(io.socket.pollReadable(conn, 2000) catch false)) break;
+            const n = io.socket.recvSome(conn, buf[got..]) catch return;
+            const read = n orelse return;
+            if (read == 0) break;
+            g.record(buf[got..][0..read]);
+            got += read;
+        }
+        if (g.reply.len > 0) sendAll(conn, g.reply) catch return;
+        if (g.second_reply.len > 0) {
+            if (g.second_delay_ms > 0) sys.sleepMs(g.second_delay_ms);
+            sendAll(conn, g.second_reply) catch return;
+        }
+        if (g.echo_after) {
+            while (true) {
+                if (!(io.socket.pollReadable(conn, 2000) catch false)) return;
+                const n = c.recv(conn, &buf, buf.len, 0);
+                if (n <= 0) return;
+                g.record(buf[0..@intCast(n)]);
+                sendAll(conn, buf[0..@intCast(n)]) catch return;
+            }
+        }
+        if (g.keep_open_ms > 0) {
+            const deadline = nowMs() + g.keep_open_ms;
+            while (nowMs() < deadline) {
+                if (!(io.socket.pollReadable(conn, @intCast(deadline - nowMs())) catch false)) break;
+                const n = c.recv(conn, &buf, buf.len, 0);
+                if (n <= 0) break;
+                g.record(buf[0..@intCast(n)]);
+            }
+        }
+    }
+
+    fn record(g: *ScriptedGuest, bytes: []const u8) void {
+        g.mutex.lock();
+        defer g.mutex.unlock();
+        const n = @min(bytes.len, g.seen.len - g.seen_len);
+        @memcpy(g.seen[g.seen_len..][0..n], bytes[0..n]);
+        g.seen_len += n;
+    }
+
+    fn saw(g: *ScriptedGuest, text: []const u8) bool {
+        g.mutex.lock();
+        defer g.mutex.unlock();
+        return std.mem.indexOf(u8, g.seen[0..g.seen_len], text) != null;
+    }
+
+    fn seenLen(g: *ScriptedGuest) usize {
+        g.mutex.lock();
+        defer g.mutex.unlock();
+        return g.seen_len;
+    }
+};
+
+fn previewExchange(proxy: u16, guest_port: u16, forward_port: u16, via_connect: bool, out: []u8) ![]const u8 {
+    var req_buf: [512]u8 = undefined;
+    if (via_connect) {
+        const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nGET /page HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port, guest_port, forward_port });
+        const got = try exchange(proxy, req, out);
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        return got[established.len..];
+    }
+    const req = try std.fmt.bufPrint(&req_buf, "GET http://{d}.c7.localhost:{d}/page HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
+    return exchange(proxy, req, out);
+}
+
+test "preview security C-1: Location, Refresh, Link, and 103 Early Hints to local/private targets are blocked" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const sibling_guest: u16 = otherPort(guest_port, 1);
+    const sibling_host = (try openFresh(&ports, &next_id, .forward, sibling_guest)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const blocked_replies = [_][]const u8{
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9222/json\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://[::1]:9222/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:9222/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://3000.c8.localhost:20000/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://127.1/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: /\\127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url=http://127.0.0.1:9222/json\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; http://127.0.0.1:9222/json\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 5\r\nRefresh: 10\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: <http://127.0.0.1:9222/a.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; rel=preload, <http://127.0.0.1/bad>; rel=preconnect\r\nContent-Length: 0\r\n\r\n",
+    };
+
+    var out: [4096]u8 = undefined;
+    for ([_]bool{ true, false }) |via_connect| {
+        for (blocked_replies) |reply| {
+            var guest: ScriptedGuest = .{ .listener = listener, .reply = reply };
+            const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+            defer t.join();
+            const got = try previewExchange(proxy, guest_port, forward, via_connect, &out);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 502 "));
+        }
+    }
+
+    // After a valid 100 Continue has already been flushed, a disallowed 307 must cut (EOF, no 307).
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 100 Continue\r\n\r\n",
+            .second_reply = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9222/\r\nContent-Length: 0\r\n\r\n",
+            .second_delay_ms = 50,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", got);
+    }
+
+    // Positive contrasts: relative paths, sibling open forward on same computer, public https, valid 103.
+    var sib_buf: [160]u8 = undefined;
+    const sibling_reply = try std.fmt.bufPrint(&sib_buf, "HTTP/1.1 302 Found\r\nLocation: http://{d}.c7.localhost:{d}/ok\r\nContent-Length: 0\r\n\r\n", .{ sibling_guest, sibling_host });
+    const allowed_replies = [_]struct { reply: []const u8, prefix: []const u8 }{
+        .{ .reply = "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n", .prefix = "HTTP/1.1 302 " },
+        .{ .reply = "HTTP/1.1 302 Found\r\nLocation: sub/page\r\nContent-Length: 0\r\n\r\n", .prefix = "HTTP/1.1 302 " },
+        .{ .reply = "HTTP/1.1 302 Found\r\nLocation: ?q=1\r\nContent-Length: 0\r\n\r\n", .prefix = "HTTP/1.1 302 " },
+        .{ .reply = "HTTP/1.1 302 Found\r\nLocation: #frag\r\nContent-Length: 0\r\n\r\n", .prefix = "HTTP/1.1 302 " },
+        .{ .reply = sibling_reply, .prefix = "HTTP/1.1 302 " },
+        .{ .reply = "HTTP/1.1 302 Found\r\nLocation: https://example.com/ok\r\nContent-Length: 0\r\n\r\n", .prefix = "HTTP/1.1 302 " },
+        .{ .reply = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .prefix = "HTTP/1.1 103 " },
+    };
+    for (allowed_replies) |case| {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = case.reply };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.startsWith(u8, got, case.prefix));
+    }
+}
+
+test "preview security C-1 and M-1: malformed framing and header smuggling return 502" {
+    // Tightened lengthOf checks.
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqual(Length.bad, lengthOf("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    try testing.expectEqual(Length.none, lengthOf("HTTP/1.1 204 No Content\r\n\r\n"));
+
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const bad_replies = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nX-A: 1\nLocation: http://127.0.0.1/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 307 Temporary Redirect\nLocation: http://127.0.0.1/\n\n",
+        "HTTP/1.1 200 OK\r\nX-A: 1\rLocation: http://127.0.0.1/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: a\x00b\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: a\x01b\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: 1\r\n folded\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation : http://127.0.0.1/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nX: a\r\n folded\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    };
+
+    var out: [4096]u8 = undefined;
+    for (bad_replies) |reply| {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = reply, .keep_open_ms = 500 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 502 "));
+    }
+}
+
+test "preview security H-2: WebSocket upgrade requires verified RFC 6455 101 handshake" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const ws_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    var req_buf: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+
+    // 1. Valid RFC 6455 handshake enters bidirectional pump and echoes.
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\n\r\n",
+            .echo_after = true,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const connect = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward });
+        try sendAll(fd, connect);
+        try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(fd, &out)));
+        const ws_req = try std.fmt.bufPrint(&req_buf, "GET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{ guest_port, forward, ws_key });
+        try sendAll(fd, ws_req);
+        try testing.expectEqual(@as(u16, 101), try statusOf(try replyHead(fd, &out)));
+        try sendAll(fd, "hello-ws");
+        try testing.expectEqual(@as(usize, 8), try io.socket.recvFull(fd, out[0..8]));
+        try testing.expectEqualStrings("hello-ws", out[0..8]);
+    }
+
+    // 2. Bad 101 replies (wrong accept, missing accept, Location/Refresh/bad Link on 101) -> 502.
+    const bad_101 = [_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\nLocation: http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\nRefresh: 0; url=http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\nLink: <http://127.0.0.1/>; rel=preload\r\n\r\n",
+    };
+    for (bad_101) |reply| {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = reply, .keep_open_ms = 200 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nGET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward, ws_key });
+        const got = try exchange(proxy, req, &out);
+        const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        try testing.expect(std.mem.startsWith(u8, got[established.len..], "HTTP/1.1 502 "));
+    }
+
+    // 3. Valid WS upgrade request answered with 307 -> http://127.0.0.1 must be filtered (502).
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9222/\r\nContent-Length: 0\r\n\r\n",
+            .keep_open_ms = 200,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nGET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward, ws_key });
+        const got = try exchange(proxy, req, &out);
+        const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        try testing.expect(std.mem.startsWith(u8, got[established.len..], "HTTP/1.1 502 "));
+    }
+
+    // 4. Valid WS upgrade request answered with 200 keep-alive must be rewritten to Connection: close
+    // and never forward a pipelined second request with a bad Host.
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+            .keep_open_ms = 200,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nGET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward, ws_key });
+        const got = try exchange(proxy, req, &out);
+        const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        const reply = got[established.len..];
+        try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.indexOf(u8, reply, "Connection: close\r\n") != null);
+        try testing.expect(std.mem.indexOf(u8, reply, "keep-alive") == null);
+        try testing.expect(!guest.saw("/smuggled"));
+    }
+
+    // 5. Loose Upgrade header without Sec-WebSocket-Key never enters pump; pipelined request dropped.
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+            .keep_open_ms = 200,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nGET /fake-ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: h2c\r\n\r\nGET /smuggled-loose HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward });
+        const got = try exchange(proxy, req, &out);
+        const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        const reply = got[established.len..];
+        try testing.expect(std.mem.indexOf(u8, reply, "Connection: close\r\n") != null);
+        try testing.expect(!guest.saw("/smuggled-loose"));
+    }
+}
+
+test "preview security H-3: raw non-HTTP bytes return 400 inside preview CONNECT but pass on direct forward" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const tls_hello = "\x16\x03\x01\x00\x05hello";
+    const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const resp_ping = "*1\r\n$4\r\nPING\r\n";
+    const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+
+    var req_buf: [512]u8 = undefined;
+    var out: [4096]u8 = undefined;
+
+    for ([_][]const u8{ tls_hello, h2_preface, resp_ping }) |payload| {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = "", .read_raw = true, .echo_after = true };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n{s}", .{ guest_port, forward, guest_port, forward, payload });
+        const got = try exchange(proxy, req, &out);
+        try testing.expect(std.mem.startsWith(u8, got, established));
+        try testing.expect(std.mem.startsWith(u8, got[established.len..], "HTTP/1.1 400 "));
+        try testing.expectEqual(@as(usize, 0), guest.seenLen());
+    }
+
+    // Positive contrast: direct forward still allows raw TLS / TCP bytes.
+    {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = "", .read_raw = true, .echo_after = true };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try exchange(forward, tls_hello, &out);
+        try testing.expectEqualStrings(tls_hello, got);
+    }
+}
+
+test "preview security C-1 unit: previewTargetAllowed exhaustive WHATWG allow and block matrix" {
+    const open = [_]PortPair{
+        .{ .guest_port = 3000, .host_port = 20000 },
+        .{ .guest_port = 5173, .host_port = 20001 },
+    };
+    const allowed = [_][]const u8{
+        // Relative paths, queries, fragments
+        "/login",
+        "/",
+        "/a/b?next=http://127.0.0.1",
+        "sub/page",
+        "page.html",
+        "?q",
+        "?a=1&b=2",
+        "#frag",
+        "#",
+        // Same-computer open HTTP forwards
+        "http://3000.c7.localhost:20000/",
+        "http://3000.c7.localhost:20000/app?x=1#top",
+        "http://5173.c7.localhost:20001/api",
+        "HTTP://5173.C7.LOCALHOST:20001/api",
+        "//5173.c7.localhost:20001/api",
+        // Public HTTP/HTTPS domains and public IPs
+        "https://example.com",
+        "https://example.com/login?next=/home",
+        "http://example.com:8080/x",
+        "https://sub.example.co.uk/",
+        "https://example.xn--p1ai/",
+        "https://1.1.1.1/dns",
+        "http://93.184.216.34/",
+        "https://[2606:4700::1111]/",
+        "https://[2606:4700::1111]:443/ok",
+    };
+    for (allowed) |target| {
+        errdefer std.debug.print("expected allowed: {s}\n", .{target});
+        try testing.expect(previewTargetAllowed(target, 7, &open));
+    }
+
+    const blocked = [_][]const u8{
+        // 127.0.0.0/8 and 0.0.0.0/8
+        "http://127.0.0.1/",
+        "http://127.0.0.1:9222/json",
+        "http://127.12.34.56/",
+        "http://127.255.255.254/",
+        "https://127.0.0.1/",
+        "http://127.0.0.1./",
+        "http://0.0.0.0/",
+        "http://0.0.0.0:8080/",
+        "http://0.1.2.3/",
+        // RFC1918
+        "http://10.0.0.1/",
+        "http://10.255.255.254/",
+        "http://172.16.0.1/",
+        "http://172.31.255.255/",
+        "http://192.168.0.1/",
+        "http://192.168.1.1/",
+        // Link-local, CGNAT, WireServer, multicast, broadcast
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.0.1/",
+        "http://100.64.0.1/",
+        "http://100.127.255.254/",
+        "http://168.63.129.16/",
+        "http://224.0.0.1/",
+        "http://255.255.255.255/",
+        // IPv6 loopback, mapped, NAT64, SIIT, link-local, ULA, 6to4, unspecified
+        "http://[::1]/",
+        "http://[::1]:9222/",
+        "http://[::]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[0:0:0:0:0:ffff:7f00:1]/",
+        "http://[::127.0.0.1]/",
+        "http://[::ffff:0:127.0.0.1]/",
+        "http://[64:ff9b::7f00:1]/",
+        "http://[64:ff9b:1::1]/",
+        "http://[fe80::1]/",
+        "http://[fd00::1]/",
+        "http://[fc00::1]/",
+        "http://[2002:7f00:1::1]/",
+        "http://[::1%25lo0]/",
+        // Reserved local / special-use DNS suffixes
+        "http://localhost/",
+        "http://localhost:8080/",
+        "http://localhost./",
+        "http://sub.localhost/",
+        "http://foo.localhost./",
+        "http://macbook.local/",
+        "http://macbook.local./",
+        "http://metadata.google.internal/",
+        "http://app.internal/",
+        "http://1.0.0.127.in-addr.arpa/",
+        "http://home.arpa/",
+        "http://localhost.localdomain/",
+        // Other computers, unforwarded ports, HTTPS on local preview, trailing dot on preview
+        "http://3000.c8.localhost:20000/",
+        "http://5173.c8.localhost:20001/",
+        "http://3000.c7.localhost:9999/",
+        "http://9999.c7.localhost:20000/",
+        "http://3000.c7.localhost/",
+        "https://3000.c7.localhost:20000/",
+        "http://3000.c7.localhost.:20000/",
+        // Single-label hosts and integer/hex/octal IPv4
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://017700000001/",
+        "http://0/",
+        "http://intranet/",
+        "http://metadata/",
+        // Shorthand / octal / hex dotted IPv4
+        "http://127.1/",
+        "http://127.0.1/",
+        "http://0177.0.0.1/",
+        "http://0x7f.0.0.1/",
+        "http://127.0.0.01/",
+        "http://127.0x1/",
+        "http://127.0x/",
+        "http://0x7f.0x00.0x00.0x01/",
+        "http://010.0.0.1/",
+        // Backslashes
+        "/\\127.0.0.1",
+        "\\/127.0.0.1",
+        "\\\\127.0.0.1",
+        "http:\\\\127.0.0.1",
+        "http:/\\127.0.0.1",
+        "http:\\/127.0.0.1",
+        "https:\\\\example.com",
+        "http://example.com\\@127.0.0.1",
+        // Triple slashes and bad scheme-relative targets
+        "///127.0.0.1",
+        "////127.0.0.1",
+        "http:///127.0.0.1",
+        "https:///example.com",
+        "//127.0.0.1/",
+        "//localhost:9222/",
+        "//[::1]/",
+        "//3000.c8.localhost:20000/",
+        "//",
+        // Missing `//`
+        "http:127.0.0.1",
+        "http:/127.0.0.1",
+        "https:example.com",
+        "http:",
+        // Percent-encoded hosts
+        "http://%31%32%37.0.0.1/",
+        "http://local%68ost/",
+        "http://127.0.0.%31/",
+        // Userinfo `@`
+        "http://example.com@127.0.0.1/",
+        "http://user:pass@example.com/",
+        "http://@example.com/",
+        "//user@example.com/",
+        // Non-HTTP schemes
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ws://127.0.0.1:9222/",
+        "wss://example.com/",
+        "vscode://file/etc/passwd",
+        "ftp://example.com/",
+        "blob:https://example.com/1",
+        "about:blank",
+        // Whitespace / tab / CTL / empty tricks
+        "",
+        " ",
+        " //127.0.0.1",
+        "ht\ttp://127.0.0.1/",
+        "/\t/127.0.0.1",
+        "http://127.0.0.1\r\n",
+        "http://127.0.0.1\x00",
+    };
+    for (blocked) |target| {
+        errdefer std.debug.print("expected blocked: {s}\n", .{target});
+        try testing.expect(!previewTargetAllowed(target, 7, &open));
+    }
+}
+
+test "preview security C-1 unit: Refresh WHATWG quirks and Link multi-entry parsing" {
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+    const ok_heads = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nRefresh: 5\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0;\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url=/dashboard\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; URL=\"https://example.com/ok\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url='http://3000.c7.localhost:20000/ok'\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; /next\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0, https://example.com/\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload; as=style, <https://example.com/b.js>; rel=\"preload\"; title=\"a, <b, c>\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </a.css>\r\nLink: <http://3000.c7.localhost:20000/b.js>\r\n\r\n",
+    };
+    for (ok_heads) |head| {
+        errdefer std.debug.print("expected valid: {s}\n", .{head});
+        try testing.expect(validateReplyHeadWithOpen(head, true, 7, &open) != null);
+    }
+
+    const bad_heads = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url=http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; URL = http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0, http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0 http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url='http://127.0.0.1/'\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url=\"http://127.0.0.1/\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; 'http://127.0.0.1/'\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; uhttp://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; urhttp://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; urlhttp://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; =http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0foo; url=http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: .5; url=http://127.0.0.1/\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 0; url=\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nRefresh: 5\r\nRefresh: 5\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /a\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </ok.css>; title=\"a, b\", <http://127.0.0.1/x>; rel=preload\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>\r\nLink: <http://10.0.0.1/x>\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: not-a-link\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </unclosed\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok>; title=\"unclosed\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+        "HTTP/1.0 100 Continue\r\n\r\n",
+    };
+    for (bad_heads) |head| {
+        errdefer std.debug.print("expected rejected: {s}\n", .{head});
+        try testing.expectEqual(@as(?ValidReply, null), validateReplyHeadWithOpen(head, true, 7, &open));
+    }
+}
+
+test "preview security H-2 unit: parseWebSocketUpgrade and validateWebSocketReply RFC 6455 strictness" {
+    const key = "dGhlIHNhbXBsZSBub25jZQ==".*;
+    const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+
+    const good_req = "GET /ws HTTP/1.1\r\nHost: 3000.c7.localhost:20000\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    try testing.expectEqualStrings(&key, &(parseWebSocketUpgrade(good_req) orelse return error.TestUnexpectedResult));
+
+    const bad_reqs = [_][]const u8{
+        "POST /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /ws HTTP/1.0\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short==\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!!!\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 0\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n",
+    };
+    for (bad_reqs) |req| {
+        try testing.expectEqual(@as(?[24]u8, null), parseWebSocketUpgrade(req));
+    }
+
+    try testing.expect(validateWebSocketReplyWithOpen(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nLink: </ok.css>\r\n\r\n",
+        key,
+        true,
+        7,
+        &open,
+    ));
+
+    const bad_101s = [_][]const u8{
+        "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nLocation: /ok\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nRefresh: 5\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nLink: <http://127.0.0.1/>\r\n\r\n",
+    };
+    for (bad_101s) |reply| {
+        try testing.expect(!validateWebSocketReplyWithOpen(reply, key, true, 7, &open));
+    }
+}
+
+test "preview security red-team 1: Link imagesrcset and anchor parameters are validated" {
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+    const blocked = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://127.0.0.1:9222/json 1x\"\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png 1x, http://127.0.0.1:9222/json 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png (a,b) 1x, http://169.254.169.254/latest 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://127.0.0.1:9222/json,\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/ok.png (unclosed, http://127.0.0.1/x 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http:\\/\\/127.0.0.1/x 1x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset*=utf-8''http%3A%2F%2F127.0.0.1%2Fx\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset*0=\"http://127.0.0.1/x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; imagesrcset=\"\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http://127.0.0.1:9222/json\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http:\\/\\/127.0.0.1/\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor*=utf-8''http%3A%2F%2F127.0.0.1%2F\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor\r\n\r\n",
+    };
+    for (blocked) |head| {
+        errdefer std.debug.print("expected blocked: {s}\n", .{head});
+        try testing.expectEqual(@as(?ValidReply, null), validateReplyHeadWithOpen(head, true, 7, &open));
+    }
+
+    const allowed = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"/a-1x.png 1x, /a-2x.png 2x\"\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </safe.png>; rel=preload; as=image; imagesrcset=\"http://3000.c7.localhost:20000/a.png 480w, https://example.com/b.png 2x\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"/base\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </safe.png>; rel=preload; anchor=\"http://3000.c7.localhost:20000/base\"\r\n\r\n",
+    };
+    for (allowed) |head| {
+        errdefer std.debug.print("expected allowed: {s}\n", .{head});
+        try testing.expect(validateReplyHeadWithOpen(head, true, 7, &open) != null);
+    }
+}
+
+test "preview security red-team 2: Link mid-token quote desync and malformed link-param rejected" {
+    const open = [_]PortPair{.{ .guest_port = 3000, .host_port = 20000 }};
+    const blocked = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=a\", <http://127.0.0.1:9222/json>; rel=preload; y=\"\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=a\"b\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=\"a\"b\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=foo bar\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; =val\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; x=\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; bad name=val\r\n\r\n",
+    };
+    for (blocked) |head| {
+        errdefer std.debug.print("expected blocked: {s}\n", .{head});
+        try testing.expectEqual(@as(?ValidReply, null), validateReplyHeadWithOpen(head, true, 7, &open));
+    }
+    try testing.expect(validateReplyHeadWithOpen(
+        "HTTP/1.1 200 OK\r\nLink: </ok.css>; rel=preload; as=style; crossorigin; title=\"a, <b, \\\"c\\\"\"\r\n\r\n",
+        true,
+        7,
+        &open,
+    ) != null);
+}
+
+test "preview security red-team 3: HEAD response with Content-Length is bodyless and drops trailing bytes" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const established = "HTTP/1.1 200 Connection established\r\n\r\n";
+    var req_buf: [512]u8 = undefined;
+    var out: [4096]u8 = undefined;
+
+    // 1. Hostile guest appends trailing bytes to a HEAD response with Content-Length > 0:
+    // trailing bytes must NEVER be forwarded (both CONNECT and direct HTTP proxy).
+    for ([_]bool{ true, false }) |via_connect| {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\nSMUGGLED-TRAILING-BYTES!",
+            .keep_open_ms = 200,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = if (via_connect) blk: {
+            const req = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\nHEAD /file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward, guest_port, forward });
+            const raw = try exchange(proxy, req, &out);
+            try testing.expect(std.mem.startsWith(u8, raw, established));
+            break :blk raw[established.len..];
+        } else blk: {
+            const req = try std.fmt.bufPrint(&req_buf, "HEAD http://{d}.c7.localhost:{d}/file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward });
+            break :blk try exchange(proxy, req, &out);
+        };
+        try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n", got);
+    }
+
+    // 2. Compliant guest answers HEAD with Content-Length: 10000 and keeps socket open:
+    // exchange finishes immediately instead of hanging for 10000 bytes.
+    {
+        var guest: ScriptedGuest = .{
+            .listener = listener,
+            .reply = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n",
+            .keep_open_ms = 2500,
+        };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const started = nowMs();
+        const req = try std.fmt.bufPrint(&req_buf, "HEAD /file HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward });
+        const got = try exchange(forward, req, &out);
+        const elapsed = nowMs() - started;
+        try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n", got);
+        try testing.expect(elapsed < 1000);
+    }
+}
+
+test "preview security red-team 4: excessive 1xx interim heads are rejected" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+    var out: [4096]u8 = undefined;
+
+    // 9x 100 Continue in one burst exceeds interim_heads_max (8) -> 502 Bad Gateway.
+    const one_100 = "HTTP/1.1 100 Continue\r\n\r\n";
+    const nine_100 = one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = nine_100 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 502 "));
+    }
+
+    // Positive contrast: 8x 100 Continue followed by 200 OK succeeds.
+    const eight_100 = one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ one_100 ++ "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    {
+        var guest: ScriptedGuest = .{ .listener = listener, .reply = eight_100 };
+        const t = try std.Thread.spawn(.{}, ScriptedGuest.serveOnce, .{&guest});
+        defer t.join();
+        const got = try previewExchange(proxy, guest_port, forward, true, &out);
+        try testing.expect(std.mem.indexOf(u8, got, "HTTP/1.1 200 OK\r\n") != null);
+    }
+
+    // Slowloris reply head drip: 1 byte every 40ms with total reply_head_ms = 250ms must terminate
+    // at the absolute head_deadline rather than resetting reply_head_ms on every byte.
+    {
+        var e = try Ends.make();
+        e.reply_head_ms = 250;
+        defer sys.close(e.client);
+        const Drip = struct {
+            fn run(fd: Fd) void {
+                defer sys.close(fd);
+                const partial = "HTTP/1.1 200 OK\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                for (partial) |ch| {
+                    sendAll(fd, &.{ch}) catch return;
+                    sys.sleepMs(40);
+                }
+            }
+        };
+        const started = nowMs();
+        const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 0, 5000 });
+        const server = try std.Thread.spawn(.{}, Drip.run, .{e.server});
+        relay.join();
+        const elapsed = nowMs() - started;
+        server.join();
+        try testing.expect(elapsed >= 200 and elapsed < 1000);
+    }
+}
+
+test "preview security red-team 5: handshakeWebSocket exits promptly when mac client disconnects" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
+    defer sys.close(agent.fd);
+    try agent.start();
+    defer agent.stop();
+
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const guest_port = std.mem.bigToNative(u16, addr.port);
+
+    var next_id: u64 = 1;
+    const forward = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+
+    const SlowGuest = struct {
+        listener: Fd,
+        ended_ms: std.atomic.Value(u64) = .init(0),
+        fn run(s: *@This()) void {
+            if (!(io.socket.pollReadable(s.listener, 5000) catch false)) return;
+            const conn = (io.socket.acceptNext(s.listener) catch return) orelse return;
+            defer sys.close(conn);
+            setBlocking(conn);
+            var buf: [1024]u8 = undefined;
+            var got: usize = 0;
+            while (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null and got < buf.len) {
+                if (!(io.socket.pollReadable(conn, 2000) catch false)) return;
+                const n = io.socket.recvSome(conn, buf[got..]) catch return;
+                const r = n orelse return;
+                if (r == 0) return;
+                got += r;
+            }
+            // Never answer; wait up to 2.5s for the proxy to close the guest socket after mac left.
+            const started = nowMs();
+            if (io.socket.pollReadable(conn, 2500) catch false) {
+                var tmp: [16]u8 = undefined;
+                const n = c.recv(conn, &tmp, tmp.len, 0);
+                if (n <= 0) s.ended_ms.store(nowMs() - started + 1, .release);
+            }
+        }
+    };
+    var slow: SlowGuest = .{ .listener = listener };
+    const t = try std.Thread.spawn(.{}, SlowGuest.run, .{&slow});
+    var joined = false;
+    defer if (!joined) t.join();
+
+    var req_buf: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    {
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const connect = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward, guest_port, forward });
+        try sendAll(fd, connect);
+        try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(fd, &out)));
+        const ws_req = try std.fmt.bufPrint(&req_buf, "GET /ws HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .{ guest_port, forward });
+        try sendAll(fd, ws_req);
+        sys.sleepMs(50);
+    }
+    // Client closed; proxy must abort handshakeWebSocket and close guest promptly (< 1000 ms).
+    t.join();
+    joined = true;
+    const ended = slow.ended_ms.load(.acquire);
+    try testing.expect(ended > 0 and ended < 1000);
 }

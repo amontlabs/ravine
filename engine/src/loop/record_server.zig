@@ -67,6 +67,9 @@ const bytes_per_turn = 256 << 10;
 const read_ns_per_turn = 15 * std.time.ns_per_ms;
 /// How many frames are read between two looks at the clock.
 const frames_per_look = 16;
+/// How long taking connections pauses after `accept` fails (`EMFILE`/`ENFILE`), matching `server.zig`.
+const accept_pause_ms: u64 = 100;
+const accept_pause_ns: u64 = accept_pause_ms * std.time.ns_per_ms;
 
 /// What the server is given of the engine.
 pub const Target = struct {
@@ -189,6 +192,9 @@ pub const Server = struct {
     io_timeout_ns: u64,
     /// How long a peer that sends nothing is kept: a live source says its last number long before.
     idle_timeout_ns: u64,
+    /// While set, the listening socket is not polled for `poll_in` until this awake time, so
+    /// `EMFILE`/`ENFILE` does not spin the event loop. Cleared when a peer closes or the deadline passes.
+    accept_paused_until: ?u64 = null,
     stats: Stats = .{},
 
     pub const OpenError = error{ ListenFailed, SocketPathTooLong, OutOfMemory };
@@ -217,6 +223,7 @@ pub const Server = struct {
         self.bytes_max = bytes_per_turn;
         self.io_timeout_ns = @as(u64, io_timeout_ms) * std.time.ns_per_ms;
         self.idle_timeout_ns = @as(u64, idle_timeout_ms) * std.time.ns_per_ms;
+        self.accept_paused_until = null;
         self.stats = .{};
         return self;
     }
@@ -232,7 +239,7 @@ pub const Server = struct {
 
     /// Puts the listening socket and every peer into `fds`; returns how many.
     pub fn fillPoll(self: *Server, fds: []socket.PollFd) usize {
-        fds[0] = .{ .fd = self.listen_fd, .events = socket.poll_in, .revents = 0 };
+        fds[0] = .{ .fd = self.listen_fd, .events = if (self.accept_paused_until == null) socket.poll_in else 0, .revents = 0 };
         self.polled[0] = null;
         var n: usize = 1;
         for (&self.conns, 0..) |*c, i| {
@@ -252,9 +259,9 @@ pub const Server = struct {
         return c.last_active_ns + self.idle_timeout_ns;
     }
 
-    /// When the next peer is due to be closed, or null when none is connected.
+    /// When the next peer is due to be closed or taking connections resumes, or null when none.
     pub fn deadline(self: *const Server) ?u64 {
-        var d: ?u64 = null;
+        var d: ?u64 = self.accept_paused_until;
         for (&self.conns) |*c| {
             if (!c.live()) continue;
             const due = self.deadlineOf(c);
@@ -295,8 +302,11 @@ pub const Server = struct {
 
     /// Closes every peer whose frame took too long, as a source that broke the protocol, and
     /// every peer idle too long. An idle peer's counts stay open: their silences are written, and
-    /// a source still alive takes them up again.
+    /// a source still alive takes them up again. Also resumes accepting once any pause has passed.
     pub fn expire(self: *Server, now_ns: u64) void {
+        if (self.accept_paused_until) |until| {
+            if (now_ns >= until) self.accept_paused_until = null;
+        }
         for (&self.conns) |*c| {
             if (!c.live() or now_ns < self.deadlineOf(c)) continue;
             if (c.frame_started_ns != null) {
@@ -327,8 +337,12 @@ pub const Server = struct {
         var n: usize = 0;
         while (n < conns_max) : (n += 1) {
             const taken = socket.acceptNext(self.listen_fd) catch |err| switch (err) {
-                // Tried again at the next turn: the socket stays readable.
-                error.TooManyOpen, error.AcceptFailed => return,
+                // Pause accepting so `EMFILE`/`ENFILE` does not spin the event loop; cleared when
+                // a peer closes or `accept_pause_ns` passes.
+                error.TooManyOpen, error.AcceptFailed => {
+                    self.accept_paused_until = now_ns +| accept_pause_ns;
+                    return;
+                },
             };
             const fd = taken orelse return;
             self.acceptOne(fd, now_ns);
@@ -372,6 +386,8 @@ pub const Server = struct {
         if (!c.live()) return;
         socket.close(c.fd);
         c.fd = -1;
+        // A descriptor is free again: a helper waiting to be taken may be.
+        self.accept_paused_until = null;
         switch (how) {
             .died => {
                 var replies_buf: [counts.replies_max]counts.Reply = undefined;
@@ -775,4 +791,49 @@ test "a flush that fails after hundreds of lines takes them all back, and each i
     _ = try t.scope.query(testing.allocator, .{}, &out);
     try testing.expectEqual(@as(usize, 800), std.mem.count(u8, out.items, "\"kind\":\"k\""));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "\"kind\":\"gap\""));
+}
+
+test "record.sock pauses accept on accept failure and resumes after deadline or peer close" {
+    var t: TestRecord = undefined;
+    try t.init();
+    defer t.deinit();
+    var fds: [conns_max + 1]socket.PollFd = undefined;
+    const pause_ns: u64 = 100 * std.time.ns_per_ms;
+
+    // Trigger accept failure (EBADF -> error.AcceptFailed) via invalid listen_fd.
+    const real_listen = t.server.listen_fd;
+    t.server.listen_fd = -1;
+    t.server.acceptAll(1_000);
+    t.server.listen_fd = real_listen;
+
+    try testing.expectEqual(@as(?u64, 1_000 + pause_ns), t.server.deadline());
+    _ = t.server.fillPoll(&fds);
+    try testing.expectEqual(@as(i16, 0), fds[0].events);
+
+    // Before the pause deadline, listening stays masked.
+    t.server.expire(1_000 + pause_ns - 1);
+    _ = t.server.fillPoll(&fds);
+    try testing.expectEqual(@as(i16, 0), fds[0].events);
+
+    // At the pause deadline, listening resumes.
+    t.server.expire(1_000 + pause_ns);
+    try testing.expectEqual(@as(?u64, null), t.server.deadline());
+    _ = t.server.fillPoll(&fds);
+    try testing.expectEqual(socket.poll_in, fds[0].events);
+
+    // Closing a live connection clears the accept pause immediately.
+    const p = try t.peer(.disk_tap, null);
+    _ = try p.answer();
+    t.server.listen_fd = -1;
+    t.server.acceptAll(2_000);
+    t.server.listen_fd = real_listen;
+    _ = t.server.fillPoll(&fds);
+    try testing.expectEqual(@as(i16, 0), fds[0].events);
+    try testing.expectEqual(@as(?u64, 2_000 + pause_ns), t.server.deadline());
+
+    socket.close(p.fd);
+    try t.turn();
+    _ = t.server.fillPoll(&fds);
+    try testing.expectEqual(socket.poll_in, fds[0].events);
+    try testing.expectEqual(@as(?u64, null), t.server.deadline());
 }

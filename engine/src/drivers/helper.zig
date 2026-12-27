@@ -2720,10 +2720,11 @@ pub const HelperDriver = struct {
     /// shut down; kills it once that time passed, which cuts the computer's power, and says so. A
     /// helper that holds its lock after that is watched again.
     fn stopHelper(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Stop {
-        const w = self.unwatch(id);
+        var w = self.unwatch(id);
+        defer if (w) |*old| wipePreview(old);
         switch (self.life(id)) {
             .gone => {
-                if (w) |old| self.forget(old);
+                if (w) |*old| self.forget(old);
                 // A helper that ended by itself may have left its job loaded, or something
                 // running in its scope.
                 self.bootout(id);
@@ -2735,18 +2736,18 @@ pub const HelperDriver = struct {
             .ok, .err, .status, .keyed, .absent, .lost => {},
         }
         if (try self.waitGone(id, self.config.stop_timeout_ms)) {
-            if (w) |old| self.forget(old);
+            if (w) |*old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
         if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             self.tellPowerCut(id);
-            if (w) |old| self.forget(old);
+            if (w) |*old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
-        if (w) |old| self.watchAgain(&old);
+        if (w) |*old| self.watchAgain(old);
         return .still_running;
     }
 
@@ -2775,12 +2776,10 @@ pub const HelperDriver = struct {
 
     /// Lets go of what a helper that is gone left: its lifeline, and its process, collected once it
     /// ended.
-    fn forget(self: *HelperDriver, w: Watched) void {
+    fn forget(self: *HelperDriver, w: *Watched) void {
+        wipePreview(w);
         if (w.lifeline) |fd| sys.close(fd);
-        if (w.process) |held| {
-            var process = held;
-            process.close();
-        }
+        if (w.process) |*held| held.close();
         if (w.pid) |p| self.collectLater(p);
     }
 
@@ -3556,6 +3555,8 @@ pub const HelperDriver = struct {
         if (!known) return .{ .failed = .unknown_checkpoint };
         var name_buf: [storage.io.name_max]u8 = undefined;
         const made_name = storage.chain.fork_raw(&name_buf, fork);
+        var from_buf: sys.PathBuf = undefined;
+        const from = sys.pathZ(&from_buf, "{s}/{s}", .{ src, made_name }) catch return failed;
         const made = s.exists(made_name) catch |err| return storageFailure(err);
         if (!made) {
             var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
@@ -3567,14 +3568,17 @@ pub const HelperDriver = struct {
             helper_daemon.logLine(src, why.buffered());
             result catch |err| return storageFailure(err);
         }
+        var moved = false;
+        defer if (!moved) sys.unlink(from) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
         writeToken(dst) catch return failed;
         if (storage.journal_place.doubted(s, checkpoint_id))
             sys.writeFileAtomic(dst, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return failed;
-        var from_buf: sys.PathBuf = undefined;
-        const from = sys.pathZ(&from_buf, "{s}/{s}", .{ src, made_name }) catch return failed;
         var to_buf: sys.PathBuf = undefined;
         const to = sys.pathZ(&to_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         sys.rename(from, to) catch return failed;
+        moved = true;
         sys.flushDir(dst) catch return failed;
         sys.flushDir(src) catch return failed;
         return .ok;
@@ -3632,9 +3636,13 @@ pub const HelperDriver = struct {
     fn askPreview(self: *HelperDriver, client: *control.Client, e: *const core.effects.OpenPort) Stopping!Asked {
         const id = @backingInt(e.computer);
         const port_id = @backingInt(e.port);
-        const keyed = try self.ask(client, id, .{ .open_keyed_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        var keyed = try self.ask(client, id, .{ .open_keyed_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        defer switch (keyed) {
+            .keyed => |*key| std.crypto.secureZero(u8, key),
+            .ok, .err, .status, .absent, .lost => {},
+        };
         switch (keyed) {
-            .keyed => |key| return if (self.keepPreview(e, key)) .ok else .lost,
+            .keyed => |*key| return if (self.keepPreview(e, key)) .ok else .lost,
             .err => |code| switch (code) {
                 .bad_command => {},
                 .refused, .frame_too_long, .failed => return keyed,
@@ -3650,14 +3658,22 @@ pub const HelperDriver = struct {
         };
     }
 
+    fn wipePreview(w: *Watched) void {
+        if (w.preview) |*p| {
+            if (p.key) |*k| std.crypto.secureZero(u8, k);
+            w.preview = null;
+        }
+    }
+
     /// Notes the preview `e` opened and its key, null for one without. False when the helper that
     /// opened it is no longer the one watched.
-    fn keepPreview(self: *HelperDriver, e: *const core.effects.OpenPort, key: ?PreviewKeyText) bool {
+    fn keepPreview(self: *HelperDriver, e: *const core.effects.OpenPort, key: ?*const PreviewKeyText) bool {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(@backingInt(e.computer)) orelse return false;
         if (w.generation != e.helper_gen) return false;
-        w.preview = .{ .port = @backingInt(e.port), .key = key };
+        wipePreview(w);
+        w.preview = .{ .port = @backingInt(e.port), .key = if (key) |k| k.* else null };
         return true;
     }
 
@@ -3684,8 +3700,8 @@ pub const HelperDriver = struct {
                 self.watch_mutex.lock();
                 defer self.watch_mutex.unlock();
                 const w = self.watchedOf(id) orelse return outcome;
-                if (w.preview) |p| if (p.port == port) {
-                    w.preview = null;
+                if (w.preview) |*p| if (p.port == port) {
+                    wipePreview(w);
                 };
             },
             .failed, .gave_up => {},
@@ -4553,6 +4569,7 @@ pub const HelperDriver = struct {
             w.silent_from_ns = old.silent_from_ns;
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
+            wipePreview(w);
             w.preview = old.preview;
             for (&w.finished, &old.finished) |*now, *was| now.port = was.port;
             if (w.process == null) {
@@ -4583,6 +4600,7 @@ pub const HelperDriver = struct {
         dropClaim(w);
         self.dropAdopted(w);
         const held = w.*;
+        wipePreview(w);
         w.* = .{};
         return held;
     }
@@ -5078,6 +5096,7 @@ pub const HelperDriver = struct {
         if (w.lifeline) |fd| sys.close(fd);
         if (w.process) |*held| held.close();
         if (w.pid) |p| self.collectLater(p);
+        wipePreview(w);
         w.* = .{};
     }
 };
@@ -5659,4 +5678,52 @@ test "a held request reaches the engine with the rule that holds it and the tool
     try std.testing.expectEqualStrings("web_fetch_?x?", o.held.tool.slice());
     // A rule id an engine never gives is no held request.
     try std.testing.expect(holdObservation(1, 2, .{ .held = .{ .fingerprint = fp, .host = "a.example", .rule_version = 4, .rule = &(@as([api.RuleId.capacity + 1]u8, @splat(0x72))) } }) == null);
+}
+
+test "forkStopped unlinks fork-<id>.raw when writing the destination fails and succeeds when destination exists" {
+    const gpa = std.testing.allocator;
+    var td = try io.testdir.make();
+    defer td.remove();
+
+    var src_buf: sys.PathBuf = undefined;
+    const src = try sys.pathZ(&src_buf, "{s}/src", .{td.path()});
+    try sys.mkdirPrivate(src);
+
+    // Minimal valid ext4 stopped source folder with one committed checkpoint (id 1).
+    const disk = try gpa.alloc(u8, 40 * storage.image.block_size);
+    defer gpa.free(disk);
+    try storage.image.format(disk, true);
+    try sys.writeFileAtomic(src, storage.chain.disk_name, disk);
+    {
+        var posix = try storage.io.PosixStorageIo.init(src);
+        defer posix.deinit();
+        var store = try storage.Store.init(gpa, posix.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+    }
+
+    const self = try HelperDriver.init(gpa, .{ .data_dir = td.path(), .helper_bin = "/nonexistent", .base_disk_path = "/nonexistent" });
+    defer gpa.destroy(self);
+
+    // 1. Missing destination directory causes writeToken(dst) to fail after storage.fork.make:
+    //    fork-42.raw must be unlinked rather than leaked in src.
+    var missing_dst_buf: sys.PathBuf = undefined;
+    const missing_dst = try sys.pathZ(&missing_dst_buf, "{s}/no-such-dst", .{td.path()});
+    try std.testing.expectEqual(failed, self.forkStopped(src, missing_dst, 1, 42));
+    var leaked_buf: sys.PathBuf = undefined;
+    var name_buf: [storage.io.name_max]u8 = undefined;
+    const leaked = try sys.pathZ(&leaked_buf, "{s}/{s}", .{ src, storage.chain.fork_raw(&name_buf, 42) });
+    try std.testing.expectError(error.NotFound, sys.stat(leaked));
+
+    // 2. Contrast: valid destination directory succeeds, moves disk.raw into dst, and leaves no fork-43.raw in src.
+    var ok_dst_buf: sys.PathBuf = undefined;
+    const ok_dst = try sys.pathZ(&ok_dst_buf, "{s}/dst", .{td.path()});
+    try sys.mkdirPrivate(ok_dst);
+    try std.testing.expectEqual(Outcome.ok, self.forkStopped(src, ok_dst, 1, 43));
+    var moved_buf: sys.PathBuf = undefined;
+    const moved = try sys.pathZ(&moved_buf, "{s}/{s}", .{ ok_dst, storage.chain.disk_name });
+    _ = try sys.stat(moved);
+    const leftover = try sys.pathZ(&leaked_buf, "{s}/{s}", .{ src, storage.chain.fork_raw(&name_buf, 43) });
+    try std.testing.expectError(error.NotFound, sys.stat(leftover));
 }

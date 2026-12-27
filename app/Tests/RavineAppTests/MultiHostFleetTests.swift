@@ -34,22 +34,25 @@ private func withFleet(
 
 /// A remote host's transport: connects to a fake engine and counts its shutdowns.
 final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
-    let endpoint: SSHEndpoint
     let engine: FakeEngine
     let remotePlatform: RemotePlatform?
     /// Holds each connect until it is signalled, as a server that does not answer does.
     private let holding: DispatchSemaphore?
     private let lock = NSLock()
+    private var currentEndpoint: SSHEndpoint
     private var shutDowns = 0
 
     init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?, holding: DispatchSemaphore? = nil) {
-        self.endpoint = endpoint
+        currentEndpoint = endpoint
         self.engine = engine
         remotePlatform = platform
         self.holding = holding
     }
 
+    var endpoint: SSHEndpoint { lock.withLock { currentEndpoint } }
     var shutDownCount: Int { lock.withLock { shutDowns } }
+
+    func updateEndpoint(_ endpoint: SSHEndpoint) { lock.withLock { currentEndpoint = endpoint } }
 
     func open() throws(RavineError) -> any RavineClientProtocol {
         holding?.wait()
@@ -237,60 +240,6 @@ final class FleetHarness {
         #expect(throws: HostRegistryError.self) { try registry.load() }
     }
 
-    /// What each flush was of, and which of them fails.
-    private final class Flushes: @unchecked Sendable {
-        private let lock = NSLock()
-        private var paths: [String] = []
-        private let failing: Int?
-
-        init(failing: Int?) { self.failing = failing }
-
-        var seen: [String] { lock.withLock { paths } }
-
-        func flush(_ fd: Int32) -> Bool {
-            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return false }
-            return lock.withLock {
-                let end = buffer.firstIndex(of: 0) ?? buffer.count
-                let path = String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                paths.append(URL(fileURLWithPath: path).lastPathComponent)
-                return paths.count != failing
-            }
-        }
-    }
-
-    /// The new list's bytes are on the disk before it takes the old one's place, and its name after:
-    /// a power cut leaves one of the two, never an empty file.
-    @Test func aSavedListOfServersIsOnTheDisk() throws {
-        try withRegistry { registry in
-            var registry = registry
-            try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 10)
-            let old = try Data(contentsOf: registry.fileURL)
-            let folder = registry.fileURL.deletingLastPathComponent()
-            let mini = HostEntry(name: "mini", sshTarget: "mini.tail")
-
-            let bytes = Flushes(failing: 1)
-            registry.flush = bytes.flush
-            #expect(throws: HostRegistryError.self) { try registry.add(mini, nowNs: 20) }
-            #expect(bytes.seen.count == 1 && bytes.seen[0].hasPrefix(".hosts.json."), "the new file, before it is renamed")
-            #expect(try Data(contentsOf: registry.fileURL) == old)
-            #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
-
-            // The name could not be flushed: the server is in the list, and the next save flushes it again.
-            let name = Flushes(failing: 2)
-            registry.flush = name.flush
-            #expect(try registry.add(mini, nowNs: 20).map(\.name) == ["devbox", "mini"])
-            #expect(name.seen.count == 2 && name.seen.last == folder.lastPathComponent)
-            #expect(try registry.load().map(\.name) == ["devbox", "mini"])
-            let again = Flushes(failing: nil)
-            registry.flush = again.flush
-            try registry.noteSeen(name: "devbox", sshTarget: "me@devbox", nowNs: 30)
-            #expect(again.seen.count == 2)
-            #expect(try registry.load().map(\.name) == ["devbox", "mini"])
-            #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
-        }
-    }
-
     private func withRegistry(_ body: (HostRegistry) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -313,7 +262,7 @@ final class FleetHarness {
                 try text.write(to: registry.fileURL)
                 #expect(try registry.load().map(\.sshTarget) == ["me@devbox"])
                 #expect(throws: HostRegistryError.self) { try registry.noteSeen(name: "devbox", sshTarget: "me@devbox", nowNs: 9) }
-                #expect(throws: HostRegistryError.self) { try registry.updateRemoteRavinePath(name: "devbox", sshTarget: "me@devbox", path: "/r") }
+                #expect(throws: HostRegistryError.self) { try registry.updatePaths(name: "devbox", sshTarget: "me@devbox", ravinePath: "/r", keptDataDir: nil) }
                 #expect(throws: HostRegistryError.self) { try registry.remove(name: "devbox") }
                 #expect(throws: HostRegistryError.self) { try registry.add(HostEntry(name: "new", sshTarget: "h"), nowNs: 9) }
                 #expect(try Data(contentsOf: registry.fileURL) == text, "\(entry)")
@@ -346,44 +295,40 @@ final class FleetHarness {
         }
     }
 
-    @Test func aHostNameIsAnAliasThatNeverNamesThisMac() {
-        for ok in ["devbox", "a", "box-2", "x-", String(repeating: "a", count: 32)] {
-            #expect(HostRegistry.validName(ok), "\(ok)")
-            #expect((try? HostRegistry.validate(HostEntry(name: ok, sshTarget: "devbox"))) != nil, "\(ok)")
-        }
-        for bad in ["", "dev.box", "dev box", "*", "dev*", "a?", "!a", "-x", "1box", "Devbox", "dévbox", "a/b", "a:b",
-                    String(repeating: "a", count: 33)] {
-            #expect(!HostRegistry.validName(bad), "\(bad)")
-            #expect(throws: HostRegistryError.invalidName(bad)) {
-                try HostRegistry.validate(HostEntry(name: bad, sshTarget: "devbox"))
+    @Test func aServerIsRefusedForWhatOfItRavineDoesNotTake() throws {
+        try withRegistry { registry in
+            func refusal(_ entry: HostEntry) -> HostRegistryError? {
+                do throws(HostRegistryError) { try registry.checkAdding(entry); return nil } catch { return error }
             }
-        }
-        for reserved in ["local", "localhost"] {
-            #expect(throws: HostRegistryError.reservedName(reserved)) {
-                try HostRegistry.validate(HostEntry(name: reserved, sshTarget: "devbox"))
+            for ok in ["devbox", "a", "box-2", "x-", "apps", String(repeating: "a", count: 32)] {
+                #expect(refusal(HostEntry(name: ok, sshTarget: "devbox")) == nil, "\(ok)")
             }
+            for bad in ["", "dev.box", "dev box", "*", "dev*", "a?", "!a", "-x", "1box", "Devbox", "dévbox", "a/b", "a:b",
+                        String(repeating: "a", count: 33)] {
+                #expect(refusal(HostEntry(name: bad, sshTarget: "devbox")) == .invalidName(bad), "\(bad)")
+            }
+            for reserved in ["local", "localhost"] {
+                #expect(refusal(HostEntry(name: reserved, sshTarget: "devbox")) == .reservedName(reserved))
+            }
+            for target in ["-oProxyCommand=x", "me@dev box"] {
+                #expect(refusal(HostEntry(name: "devbox", sshTarget: target)) == .invalidSSHTarget(target))
+            }
+            for path in ["srv/ravine", "/srv/a:b", "/srv/my data", "/srv/-flag", "/-leading"] {
+                #expect(refusal(HostEntry(name: "devbox", sshTarget: "h", remoteDataDir: path)) == .invalidRemoteDataDir(path))
+                #expect(refusal(HostEntry(name: "devbox", sshTarget: "h", remoteRavinePath: path)) == .invalidRemoteDataDir(path))
+            }
+
+            // What `ssh` would reach in place of another host.
+            let ssh = registry.fileURL.deletingLastPathComponent().appendingPathComponent("ssh")
+            try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+            try Data("Host web\n".utf8).write(to: ssh.appendingPathComponent("config"))
+            #expect(refusal(HostEntry(name: "dev", sshTarget: "h")) == .domainEnding("dev"))
+            #expect(refusal(HostEntry(name: "box", sshTarget: "me@web")) == .computerHere("web"))
+            #expect(try registry.load().isEmpty)
         }
-        #expect(throws: HostRegistryError.invalidSSHTarget("-oProxyCommand=x")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "-oProxyCommand=x"))
-        }
-        #expect(throws: HostRegistryError.invalidSSHTarget("me@dev box")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "me@dev box"))
-        }
-        #expect(throws: HostRegistryError.invalidRemoteDataDir("srv/ravine")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "srv/ravine"))
-        }
-        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/a:b")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/a:b"))
-        }
-        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/my data")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/my data"))
-        }
-        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/-flag")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/-flag"))
-        }
-        #expect(throws: HostRegistryError.invalidRemoteDataDir("/-leading")) {
-            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/-leading"))
-        }
+    }
+
+    @Test func aRemotePathIsHeldToWhatRavineTakes() {
         // Matches engine/src/io/hosts.zig:validRemoteData character-for-character.
         #expect(SSHEndpoint.validRemoteDataDir("/home/me/.local/share/ravine"))
         #expect(SSHEndpoint.validRemoteDataDir("/srv/a_b-1.2"))
@@ -1577,9 +1522,8 @@ final class FleetHarness {
         defer { try? FileManager.default.removeItem(at: folder) }
         let registry = HostRegistry(dataDirectory: folder.path)
         let kept = ["kept-a", "kept-b"], rounds = 6
-        try registry.save(
-            kept.map { HostEntry(name: $0, sshTarget: "me@\($0)") }
-                + (0..<rounds).map { HostEntry(name: "old-\($0)", sshTarget: "me@old") })
+        for name in kept { try registry.add(HostEntry(name: name, sshTarget: "me@\(name)"), nowNs: 1) }
+        for i in 0..<rounds { try registry.add(HostEntry(name: "old-\(i)", sshTarget: "me@old"), nowNs: 1) }
 
         let failures = Mutex<[String]>([])
         DispatchQueue.concurrentPerform(iterations: 5) { worker in
@@ -1617,7 +1561,7 @@ final class FleetHarness {
         try registry.add(HostEntry(name: "devbox", sshTarget: "me@new"), nowNs: 20)
 
         try registry.noteSeen(name: "devbox", sshTarget: "me@old", nowNs: 15, os: "linux", arch: "x86_64")
-        try registry.updateRemoteRavinePath(name: "devbox", sshTarget: "me@old", path: "/home/old/ravine")
+        try registry.updatePaths(name: "devbox", sshTarget: "me@old", ravinePath: "/home/old/ravine", keptDataDir: "/srv/old")
         #expect(try registry.load() == [HostEntry(name: "devbox", sshTarget: "me@new", addedAtNs: 20)])
     }
 
@@ -1672,6 +1616,8 @@ final class FleetHarness {
         #expect(HostRegistry.inferName(from: "devbox") == "devbox")
         #expect(HostRegistry.inferName(from: "123box.local") == "box")
         #expect(HostRegistry.inferName(from: "--My_Host.example") == "my-host")
+        #expect(HostRegistry.inferName(from: "me@dev.example.com") == "dev-box")
+        #expect(HostRegistry.inferName(from: "me@localhost") == "localhost-box")
         #expect(HostRegistry.inferName(from: "999") == "")
         #expect(HostRegistry.inferName(from: "me@") == "")
         #expect(HostRegistry.inferName(from: "") == "")
@@ -2353,6 +2299,66 @@ final class FleetHarness {
         }
     }
 
+    /// An update leaves the service the data folder it has: the server is registered and reached with
+    /// that one from then on, also after the app opens again.
+    @Test func anUpdateRegistersTheDataFolderTheServiceKept() async throws {
+        let ravinePath = "/home/me/.local/bin/ravine"
+        let said = Mutex(ravinePath), kept = Mutex("/srv/ravine")
+        let h = try FleetHarness(
+            serverChecker: { _, _, _ throws(RavineError) in
+                ServerCheckResult(outcome: .olderInstalled, platform: .linux, installedVersion: "0.1.4", servesDataDir: false, relation: .older)
+            },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in
+                ServerInstallResult(outcome: .ok, remoteRavinePath: said.withLock { $0 }, keptDataDir: kept.withLock { $0 })
+            })
+        for (path, folder, registered) in [
+            (ravinePath, "/srv/ravine", "/srv/ravine"),
+            // No command can be given these: the server is still reached by what is known of it.
+            ("/home/my user/ravine", "/srv/my data", "/srv/ravine"), ("ravine", "relative", "/srv/ravine"), ("", "/-flag", "/srv/ravine"),
+            (ravinePath, "", nil),
+        ] as [(String, String, String?)] {
+            said.withLock { $0 = path }
+            kept.withLock { $0 = folder }
+            await h.fleet.updateServer("devbox")
+            let reached = SSHEndpoint(sshTarget: "me@devbox", remoteDataDir: registered, remoteRavinePath: ravinePath)
+            #expect(try h.registry.load().first?.endpoint == reached)
+            #expect(h.fleet.entry(for: devbox)?.endpoint == reached)
+            #expect(h.transport("devbox")?.endpoint == reached)
+            #expect(h.fleet.registryError == nil)
+        }
+        await h.cleanUp()
+    }
+
+    /// A fleet that keeps no list holds a server to what every list takes, before anything is asked of it.
+    @Test func aServerIsHeldToWhatEveryListTakesWithNoList() async throws {
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux)
+        let checks = Mutex(0)
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: FakeEngine()), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: FleetHarness.noCliLink,
+            serverChecker: { _, _, _ throws(RavineError) in
+                checks.withLock { $0 += 1 }
+                return ready
+            },
+            localVersion: "0.2.0")
+        for (target, name, folder, why) in [
+            ("me@gpu box", nil, nil, .invalidSSHTarget("me@gpu box")), ("me@gpu", "dev", nil, .domainEnding("dev")),
+            ("me@gpu", "My Box", nil, .invalidName("My Box")), ("me@gpu", nil, "srv/ravine", .invalidRemoteDataDir("srv/ravine")),
+        ] as [(String, String?, String?, HostRegistryError)] {
+            #expect(await fleet.checkServerForAdd(target: target, name: name, remoteDataDir: folder) == .target)
+            #expect(fleet.addServerError == why.errorDescription)
+            #expect(await fleet.installAndAddServer(name: name ?? "gpu", target: target, remoteDataDir: folder, check: ready) == .target)
+            await #expect(throws: why) {
+                try await fleet.addAlreadyInstalledServer(name: name ?? "gpu", target: target, remoteDataDir: folder, check: ready)
+            }
+        }
+        #expect(fleet.remoteHosts.isEmpty && checks.withLock { $0 } == 0)
+        // The name offered for an address is one it is taken under.
+        #expect(await fleet.checkServerForAdd(target: "me@dev.example.com", name: nil, remoteDataDir: nil) == .planReady(ready))
+        await fleet.stopRemoteHosts()
+    }
+
     /// An older server that speaks no version of the protocol this Mac does is updated in place, as
     /// any older one: it is never taken for a newer one that asks for this Mac's app to be updated.
     @Test func anOlderServerPastABreakingVersionIsUpdatedInPlace() async throws {
@@ -2857,8 +2863,8 @@ final class FleetHarness {
         #expect(h.fleet.store(for: devbox) === kept, "one that did not change keeps its connection")
         try await h.eventually("gpu live") { h.fleet.reachability(of: .remote("gpu")).isLive }
 
-        _ = try h.registry.remove(name: "gpu")
-        _ = try h.registry.remove(name: "devbox")
+        try h.registry.remove(name: "gpu")
+        try h.registry.remove(name: "devbox")
         try h.registry.add(HostEntry(name: "devbox", sshTarget: "me@elsewhere"), nowNs: 3)
         await h.fleet.rereadRegistry().value
         #expect(h.fleet.remoteHosts.map(\.sshTarget) == ["me@elsewhere"])
@@ -3077,7 +3083,7 @@ final class FleetHarness {
         fleet.resetAddServer()
         await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil)
         // The first add fails: its server was registered by the process that held the lock.
-        try registry.save([HostEntry(name: "gpu-box", sshTarget: "me@gpu-box")])
+        try Data(#"{"v":1,"hosts":[{"name":"gpu-box","ssh_target":"me@gpu-box"}]}"#.utf8).write(to: registry.fileURL)
         lock.release()
         _ = await adding.value
         #expect(fleet.addServerError == nil)

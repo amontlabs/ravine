@@ -1,0 +1,534 @@
+import Dispatch
+import Foundation
+import Observation
+import RavineClient
+
+/// What asking for several actions in order did.
+public enum SequenceSubmission: Equatable, Sendable {
+    case started(SequenceID)
+    case notStarted(NotStarted)
+}
+
+/// Every engine the app follows, through the one presenter of `libravine_client` that follows them all
+/// (`RavinePresenter` in `ravine_client.h`). It holds no logic of its own: the presenter connects, reads,
+/// orders the calls and says how each ended, and this says so to the views, in the types they draw.
+///
+/// Nothing is asked on a timer. The presenter's descriptor wakes the main queue when something moved on, and
+/// only what did is read again: the fleet, the state and the actions into the properties below, and for the
+/// rest a number, which every read of it touches. A view that reads through this is therefore drawn again when
+/// what it read is another, and never otherwise.
+///
+/// Every action is held to the history of the state shown as it is asked (`NoCrossHistoryMutation`), whoever
+/// asks for it: numbers name other things once an engine was rebuilt.
+@MainActor
+@Observable
+public final class PresenterBridge {
+    /// Every host followed, or that was.
+    public private(set) var fleet = PresenterFleet.empty
+    /// The state of the host shown; nil before the first.
+    public private(set) var projection: RavineProjection?
+    /// The actions of the host shown.
+    public private(set) var actions = ActionStates()
+    /// The sequences, the copies, the operations that failed and the jobs of the host shown.
+    public private(set) var activity = PresenterActions.none
+    /// What `show` said last.
+    public private(set) var view = PresenterView()
+    /// The number of the host it shows. Every read of that host touches this and not `view`, which is another with
+    /// each line looked at: no view is drawn again for that alone.
+    private var shown: UInt32 = 0
+    /// Why the last read of one of the four above failed: what that one holds is what was read before. It stands until
+    /// that one is read again.
+    public private(set) var readError: RavineError?
+    public private(set) var isClosed = false
+
+    /// How many times each of these moved on: what is read of them on demand is another since.
+    public private(set) var recordVersion: UInt64 = 0
+    public private(set) var historyVersion: UInt64 = 0
+    public private(set) var auxVersion: UInt64 = 0
+
+    @ObservationIgnored let handle: PresenterHandle
+    /// The number the presenter gave each host followed, and how it is reached. One followed again has another.
+    private var followed: [HostID: (number: UInt32, config: PresenterHostConfig)]
+    /// What `readError` is of: each topic whose last read failed.
+    @ObservationIgnored private var readErrors: [PresenterTopics: RavineError] = [:]
+    /// Who waits for a job, by its number: each looks whether it is over, and is let go of once it is.
+    @ObservationIgnored private var waiting: [UInt64: (_ closed: Bool) -> Bool] = [:]
+    /// Told of each topic as it is read again, for the tests of what is read.
+    @ObservationIgnored var readObserver: ((PresenterTopics) -> Void)?
+    /// Called as another view is about to be shown, for the tests of one that cannot be.
+    @ObservationIgnored var beforeShow: (() throws(RavineError) -> Void)?
+
+    // -----------------------------------------------------------------------------------------
+    // The hosts
+    // -----------------------------------------------------------------------------------------
+
+    /// Follows `hosts` from now on, each by its own connection: one listed twice by one, as it is listed first.
+    public init(hosts: [(id: HostID, config: PresenterHostConfig)]) throws(RavineError) {
+        var followed: [HostID: (number: UInt32, config: PresenterHostConfig)] = [:]
+        var configs: [PresenterHostConfig] = []
+        for host in hosts where followed[host.id] == nil {
+            followed[host.id] = (UInt32(configs.count), host.config)
+            configs.append(host.config)
+        }
+        handle = try PresenterHandle.open(hosts: configs)
+        self.followed = followed
+        try handle.watch(on: .main) { [weak self] versions in
+            MainActor.assumeIsolated { self?.refresh(versions) }
+        }
+    }
+
+    /// Follows the engine of this Mac at `dataDirectory`, and each of `servers`.
+    public convenience init(dataDirectory: String, servers: [HostEntry]) throws(RavineError) {
+        try self.init(hosts: [(.local, .local(dataDirectory: dataDirectory))] + servers.map { ($0.id, $0.presenterConfig) })
+    }
+
+    /// Follows one more, or reaches one followed by `config` from now on, on a new connection. Nothing is done for
+    /// one reached so already. One that is shown and cannot be shown on the new connection is followed as before.
+    public func follow(_ id: HostID, _ config: PresenterHostConfig) throws(RavineError) {
+        try checkOpen()
+        let before = followed[id]
+        guard before?.config != config else { return }
+        guard case .queued(let number) = try handle.act("follow_host", config.json) else { return }
+        followed[id] = (UInt32(number), config)
+        guard let before else { return }
+        // What is shown of it is shown on.
+        if before.number == shown {
+            do throws(RavineError) { try show(view, on: id) } catch {
+                followed[id] = before
+                _ = try? handle.act(host: UInt32(number), "unfollow_host")
+                throw error
+            }
+        }
+        _ = try handle.act(host: before.number, "unfollow_host")
+    }
+
+    /// Lets go of a host, and of all that was read of it. A window that showed it shows the first of the
+    /// others, with no computer looked at, or nothing with none left. One that could not be let go of is followed still.
+    public func unfollow(_ id: HostID) throws(RavineError) {
+        try checkOpen()
+        guard let before = followed[id] else { return }
+        _ = try handle.act(host: before.number, "unfollow_host")
+        followed[id] = nil
+        guard before.number == shown else { return }
+        // The presenter keeps what it last read of a host it let go of.
+        clearShown()
+        try apply(PresenterView(host: followed.values.map(\.number).min() ?? 0, pollsFleet: view.pollsFleet))
+    }
+
+    private func checkOpen() throws(RavineError) {
+        guard !isClosed else { throw .failed(.handleClosed, message: "the presenter is closed") }
+    }
+
+    public var hosts: [HostID] { followed.keys.sorted() }
+
+    /// The host the window shows; nil when none is followed.
+    public var shownHost: HostID? { followed.first { $0.value.number == shown }?.key }
+
+    /// What the presenter says of `id`; nil for one it does not follow.
+    public func host(_ id: HostID) -> PresenterHost? { followed[id].flatMap { said(of: $0.number) } }
+
+    private func said(of number: UInt32) -> PresenterHost? { fleet.hosts.first { $0.index == number } }
+
+    /// The computers of `id` as the presenter has them now, which may be shown only later.
+    func computersNow(of id: HostID) -> [PresenterComputer] {
+        guard let number = followed[id]?.number else { return [] }
+        let now = (try? handle.fleet()) ?? fleet
+        return now.hosts.first { $0.index == number }?.computers ?? []
+    }
+
+    /// The number of `id`, or of the host shown.
+    private func number(_ id: HostID?) throws(RavineError) -> UInt32 {
+        guard let id else { return shown }
+        guard let number = followed[id]?.number else { throw .failed(.invalidArgument, message: "\(id.displayName) is not followed") }
+        return number
+    }
+
+    /// The history of the state shown of a host: what an action asked for now was seen in.
+    private func history(_ number: UInt32) -> String? {
+        (number == shown ? projection?.history : nil) ?? said(of: number)?.history
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // What moved on
+    // -----------------------------------------------------------------------------------------
+
+    private func refresh(_ versions: PresenterVersions) {
+        guard !isClosed else { return }
+        let dirty = versions.dirty
+        if dirty.contains(.fleet) { take(.fleet, \.fleet) { (h) throws(RavineError) in try h.fleet() } }
+        if dirty.contains(.projection) { readState() }
+        // The answer to one holds the other.
+        if !dirty.isDisjoint(with: [.actions, .jobs]) { readActions() }
+        if dirty.contains(.record) { moveOn(.record, \.recordVersion, versions.record) }
+        if dirty.contains(.history) { moveOn(.history, \.historyVersion, versions.history) }
+        if dirty.contains(.aux) { moveOn(.aux, \.auxVersion, versions.aux) }
+        if dirty.contains(.jobs) { settleJobs(closed: false) }
+    }
+
+    /// Whoever read what `topic` is of reads it again.
+    private func moveOn(_ topic: PresenterTopics, _ path: ReferenceWritableKeyPath<PresenterBridge, UInt64>, _ version: UInt64) {
+        self[keyPath: path] = version
+        readObserver?(topic)
+    }
+
+    private func readState() {
+        guard shownHost != nil else { return }
+        let host = shown
+        take(.projection, \.projection) { (h) throws(RavineError) in try h.projection(host: host) }
+    }
+
+    private func readActions() {
+        guard shownHost != nil else { return }
+        let host = shown
+        let before = activity
+        take(.actions, \.activity) { (h) throws(RavineError) in try h.actions(host: host) }
+        guard activity.underWay != before.underWay || activity.ended != before.ended else { return }
+        actions = ActionStates(activity)
+    }
+
+    /// Shows what `read` gives, when it is another: a view is drawn again for no less.
+    private func take<Value: Equatable>(
+        _ topic: PresenterTopics, _ path: ReferenceWritableKeyPath<PresenterBridge, Value>, _ read: (PresenterHandle) throws(RavineError) -> Value
+    ) {
+        do throws(RavineError) {
+            let next = try read(handle)
+            if self[keyPath: path] != next { self[keyPath: path] = next }
+            readErrors[topic] = nil
+        } catch {
+            readErrors[topic] = error
+        }
+        sayReadError()
+        readObserver?(topic)
+    }
+
+    private func sayReadError() {
+        let first = readErrors[.fleet] ?? readErrors[.projection] ?? readErrors[.actions]
+        if readError != first { readError = first }
+    }
+
+    /// Nothing is shown of any host.
+    private func clearShown() {
+        projection = nil
+        actions = ActionStates()
+        activity = .none
+        readErrors[.projection] = nil
+        readErrors[.actions] = nil
+        sayReadError()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Showing
+    // -----------------------------------------------------------------------------------------
+
+    /// Says what the window shows from now on, of `host`, or of the one shown: all of it is read, and kept up to
+    /// date while it is shown. Said again, the same is nothing new.
+    public func show(_ next: PresenterView, on host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        var next = next
+        next.host = try number(host)
+        if next != view { try apply(next) }
+    }
+
+    private func apply(_ next: PresenterView) throws(RavineError) {
+        try beforeShow?()
+        try handle.show(next)
+        view = next
+        guard next.host != shown else { return }
+        shown = next.host
+        // Nothing of the host shown before is shown for this one, whose own may not have moved on.
+        clearShown()
+        readState()
+        readActions()
+    }
+
+    /// Has so many more of the older lines of the record shown read.
+    public func readOlder(lines: UInt32) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: shown, "read_older", .members(["lines": .uint(UInt64(lines))]))
+    }
+
+    /// Has what is shown of `host` read again.
+    public func readAgain(_ host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: number(host), "read_again")
+    }
+
+    /// Connects to `host` again now, without waiting for the next try.
+    public func reconnect(_ host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: number(host), "reconnect")
+    }
+
+    /// Puts away a copy that ended.
+    public func dismissImport(computer: UInt64, on host: HostID? = nil) throws(RavineError) {
+        try checkOpen()
+        _ = try handle.act(host: number(host), "dismiss_import", .members(["computer": .uint(computer)]))
+    }
+
+    /// The copies of the host shown, by computer.
+    public var importsByComputer: [UInt64: ImportStatus] {
+        Dictionary(activity.imports.compactMap { of in ImportStatus(of).map { (of.computer, $0) } }, uniquingKeysWith: { $1 })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Actions
+    // -----------------------------------------------------------------------------------------
+
+    /// Asks for `action`, in the history of the state shown, or in `history`. The value of a secret it holds is
+    /// zeros once this returns or throws, whatever came of it.
+    public func act(_ action: UserAction, on host: HostID? = nil, history: String? = nil) throws(RavineError) -> Submission {
+        defer { action.discard() }
+        switch try ask("call", action.engineCall, host, history, secret: action.secretValue) {
+        case .success(let id): return .started(ActionID(value: id))
+        case .failure(let why): return .notStarted(why.why)
+        }
+    }
+
+    /// Asks for `steps`, each once the one before it is done. None adds a secret, whose value only an action
+    /// alone hands over.
+    public func act(inOrder steps: [UserAction], on host: HostID? = nil, history: String? = nil) throws(RavineError) -> SequenceSubmission {
+        defer { for step in steps { step.discard() } }
+        guard steps.allSatisfy({ $0.secretValue == nil }) else {
+            throw .failed(.invalidArgument, message: "a step of a sequence adds no secret")
+        }
+        return try asked("sequence", .array(steps.map(\.engineCall)), host, history)
+    }
+
+    /// Attaches a secret: its hosts the computer may not reach are allowed first with `allow`, and read with
+    /// `read`.
+    public func attach(
+        secret: UInt64, computer: UInt64, envVar: String, allow: Bool, read: Bool, on host: HostID? = nil, history: String? = nil
+    ) throws(RavineError) -> SequenceSubmission {
+        try asked("attach", .members([
+            "secret": .uint(secret), "computer": .uint(computer), "env_var": .string(envVar), "allows_hosts": .bool(allow), "reads_hosts": .bool(read),
+        ]), host, history)
+    }
+
+    /// Opens what previewing `guestPort` of `computer` takes.
+    public func preview(computer: UInt64, guestPort: UInt16, on host: HostID? = nil, history: String? = nil) throws(RavineError) -> SequenceSubmission {
+        try asked("preview", .members(["computer": .uint(computer), "guest_port": .uint(UInt64(guestPort))]), host, history)
+    }
+
+    private func asked(_ kind: String, _ data: JSONValue, _ host: HostID?, _ history: String?) throws(RavineError) -> SequenceSubmission {
+        switch try ask(kind, data, host, history) {
+        case .success(let id): .started(SequenceID(value: id))
+        case .failure(let why): .notStarted(why.why)
+        }
+    }
+
+    private struct Refused: Error { let why: NotStarted }
+
+    /// Asks for `kind`, held to `history`, or to that of the state shown: the number it was given, or why nothing
+    /// was sent. What the app has no word for is thrown.
+    private func ask(
+        _ kind: String, _ data: JSONValue, _ host: HostID?, _ history: String?, secret: SecretBytes? = nil
+    ) throws(RavineError) -> Result<UInt64, Refused> {
+        do throws(RavineError) {
+            let number = try number(host)
+            // With no state shown there is nothing the person can have seen, and nothing to hold the action to.
+            guard let seen = history ?? self.history(number) else { return .failure(Refused(why: .notConnected)) }
+            switch try handle.act(host: number, history: seen, kind, data, secret: secret) {
+            case .queued(let number): return .success(number)
+            case .underWay(let number): return .failure(Refused(why: .alreadyUnderWay(ActionID(value: number))))
+            }
+        } catch {
+            switch error.code {
+            case .engineUnreachable, .handleClosed: return .failure(Refused(why: .notConnected))
+            case .historyChanged: return .failure(Refused(why: .otherHistory))
+            default: throw error
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Jobs
+    // -----------------------------------------------------------------------------------------
+
+    /// What the open preview `port` asks for before it serves anyone. It goes to the caller alone: the memory it
+    /// was read in is wiped, and nothing here keeps it.
+    public func previewKey(port: UInt64, on host: HostID? = nil) async throws(RavineError) -> PreviewKey {
+        try await job("preview_key", .members(["port": .uint(port)]), host, as: PreviewKey.self)
+    }
+
+    /// Exports a receipt as text, or to `destPath`.
+    public func exportReceipt(
+        _ receipt: ReceiptKey, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String? = nil, on host: HostID? = nil
+    ) async throws(RavineError) -> ExportOutput {
+        let target: JSONValue = switch receipt {
+        case .receipt(let id): .of("by_id", .uint(id))
+        case .between(let c, let from, let to): .of("between", .members(["computer": .uint(c), "from": .uint(from), "to": .uint(to)]))
+        }
+        return try await job("export_receipt", .members([
+            "target": target, "format": .string(format.rawValue), "include_record": .bool(includeRecord), "include_diffs": .bool(includeDiffs),
+            "dest_path": destPath.map(JSONValue.string),
+        ]), host, as: ExportOutput.self)
+    }
+
+    /// Imports an extension: a manifest refused is an answer.
+    public func importExtension(manifest: Data, on host: HostID? = nil) async throws(RavineError) -> ExtensionImportResult {
+        guard let text = String(data: manifest, encoding: .utf8) else { throw .failed(.invalidInput, message: "the manifest is not UTF-8") }
+        return try await job("import_extension", .members(["manifest": .string(text)]), host, as: ExtensionImportResult.self)
+    }
+
+    /// Asks an engine to stop, as `RavineClientProtocol.engineStop` does.
+    public func stopEngine(force: Bool, appManagedOnly: Bool, on host: HostID? = nil) async throws(RavineError) {
+        let answer = try await answer(
+            "stop_engine", .members(["force": .bool(force), "app_managed_only": .bool(appManagedOnly)]), host, as: PresenterNoAnswer.self)
+        if let error = answer.error { throw error }
+    }
+
+    /// Has the function `op` of `ravine_client.h` done off the main actor, with its arguments by their names there:
+    /// this Mac's own files, its settings and its servers. `activity.jobs` says how far one is.
+    public func local<Answer: Decodable & Sendable>(
+        _ op: String, _ args: [String: JSONValue], as type: Answer.Type
+    ) async throws(RavineError) -> Answer {
+        try await job("local", .members(["op": .string(op), "args": .object(args)]), nil, as: type)
+    }
+
+    private func job<Answer: Decodable & Sendable>(
+        _ kind: String, _ data: JSONValue, _ host: HostID?, as type: Answer.Type
+    ) async throws(RavineError) -> Answer {
+        let answer = try await answer(kind, data, host, as: type)
+        // One that failed may have answered all the same, as an import refused does.
+        if let result = answer.result { return result }
+        throw answer.error ?? .decodingFailed("\(kind) answered nothing")
+    }
+
+    private func answer<Answer: Decodable & Sendable>(
+        _ kind: String, _ data: JSONValue, _ host: HostID?, as type: Answer.Type
+    ) async throws(RavineError) -> PresenterJobAnswer<Answer> {
+        // Nobody is told of a job once `close` told whoever waited.
+        try checkOpen()
+        let of = try number(host)
+        let seen = history(of)
+        // Only a job of this Mac is of no engine, and so of no history.
+        guard kind == "local" || seen != nil else { throw .failed(.engineUnreachable, message: kind) }
+        guard case .queued(let number) = try handle.act(host: of, history: seen, kind, data) else {
+            throw .failed(.operationUnderWay, message: kind)
+        }
+        let settled: Result<PresenterJobAnswer<Answer>, RavineError> = await withCheckedContinuation { continuation in
+            // It ends after this turn at the soonest for whoever listens: the wake that says so is not handled before.
+            waiting[number] = { [handle] closed in
+                if closed {
+                    continuation.resume(returning: .failure(.failed(.handleClosed, message: "the presenter is closed")))
+                    return true
+                }
+                let read = Result { () throws(RavineError) in try handle.jobResult(number, as: type) }
+                if case .success(let answer) = read, answer.job.state != .ended { return false }
+                continuation.resume(returning: read)
+                return true
+            }
+        }
+        return try settled.get()
+    }
+
+    private func settleJobs(closed: Bool) {
+        for (id, isOver) in waiting where isOver(closed) { waiting[id] = nil }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Reading what is listed
+    // -----------------------------------------------------------------------------------------
+
+    public func recordRows(_ window: PresenterRecordWindow, on host: HostID? = nil) throws(RavineError) -> PresenterRecordPage {
+        _ = recordVersion
+        return try handle.recordRows(host: number(host), window)
+    }
+
+    /// One line, and what the matcher says of it.
+    public func recordLine(computer: UInt64, seq: UInt64, sub: UInt64 = 0, on host: HostID? = nil) throws(RavineError) -> PresenterInspectedLine {
+        _ = recordVersion
+        return try handle.recordLine(host: number(host), computer: computer, seq: seq, sub: sub)
+    }
+
+    public func historyRows(
+        first: UInt32 = 0, count: UInt32, computers: Set<UInt64> = [], categories: Set<HistoryCategory> = [], search: String = "",
+        on host: HostID? = nil
+    ) throws(RavineError) -> PresenterHistoryPage {
+        _ = historyVersion
+        return try handle.historyRows(
+            host: number(host), first: first, count: count, computers: computers.sorted(), categories: categories.map(\.rawValue).sorted(),
+            search: search)
+    }
+
+    /// What the engine answered last to `of`, which is read while the window shows it.
+    public func kept<Value: Equatable>(_ of: PresenterKeptAsk<Value>, on host: HostID? = nil) throws(RavineError) -> LoadState<Value> {
+        _ = auxVersion
+        return LoadState(try handle.kept(host: number(host), of))
+    }
+
+    public func diff(_ key: DiffKey, on host: HostID? = nil) throws(RavineError) -> LoadState<CheckpointDiff> {
+        _ = auxVersion
+        return LoadState(try handle.diff(host: number(host), computer: key.computer, from: key.from, to: key.to))
+    }
+
+    public func network(computer: UInt64, on host: HostID? = nil) throws(RavineError) -> LoadState<HostLists> {
+        _ = auxVersion
+        return LoadState(try handle.network(host: number(host), computer: computer))
+    }
+
+    public func traffic(on host: HostID? = nil) throws(RavineError) -> LoadState<PanelList> {
+        _ = auxVersion
+        return LoadState(try handle.traffic(host: number(host)))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Drawing
+    // -----------------------------------------------------------------------------------------
+
+    /// A bench of `columnCount` columns from `t0` to `t1`: of the whole record, or of the receipt `scope`.
+    public func grainProject(
+        computer: UInt64, scope: PresenterView.Scope? = nil, columnCount: Int, t0: Int64, t1: Int64, keepsLater: Bool = false,
+        on host: HostID? = nil
+    ) throws(RavineError) -> GrainProjection {
+        _ = recordVersion
+        return GrainProjection(try handle.grainProject(
+            request: PresenterGrainRequest(
+                host: number(host), computer: computer, fromNs: t0, toNs: t1, fromCheckpoint: scope?.from ?? 0, toCheckpoint: scope?.to ?? 0,
+                keepsLater: keepsLater),
+            capacity: columnCount))
+    }
+
+    /// What the aperture of a computer shows at `nowNs`.
+    public func stratumCounts(computer: UInt64, nowNs: Int64, on host: HostID? = nil) throws(RavineError) -> StratumProfile {
+        _ = recordVersion
+        let (counts, particles) = try handle.stratumCounts(host: number(host), computer: computer, nowNs: nowNs)
+        return StratumProfile(counts, particles)
+    }
+
+    /// What the aperture shows of a receipt.
+    public func receiptAperture(computer: UInt64, scope: PresenterView.Scope, on host: HostID? = nil) throws(RavineError) -> ReceiptApertureSlots {
+        _ = recordVersion
+        let (counts, slots) = try handle.receiptAperture(host: number(host), computer: computer, from: scope.from ?? 0, to: scope.to)
+        return ReceiptApertureSlots(counts, slots)
+    }
+
+    /// What is held of a computer's record.
+    public func feedMeta(computer: UInt64, on host: HostID? = nil) throws(RavineError) -> PresenterFeedMeta {
+        _ = recordVersion
+        return try handle.feedMeta(host: number(host), computer: computer)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Closing
+    // -----------------------------------------------------------------------------------------
+
+    /// Follows nothing any more. Every call asked for is answered first, for at most `timeoutMs`, and with another
+    /// mode than `detach` the engine of this Mac is stopped within it too: a failure says why it was not. The
+    /// presenter is closed whatever it says, and a second close waits for the first and ends as it did.
+    public func close(quitMode: PresenterQuitMode = .detach, timeoutMs: UInt32 = 1_000) async throws(RavineError) {
+        isClosed = true
+        // The presenter takes nothing more before this first waits: a job queued after `settleJobs` would be waited for
+        // for ever.
+        handle.beginClose(quitMode: quitMode, timeoutMs: timeoutMs)
+        settleJobs(closed: true)
+        try await handle.close()
+    }
+
+    /// The failure `code` names; nil for none.
+    nonisolated static func failure(_ code: Int32) -> RavineError? {
+        guard code != 0 else { return nil }
+        let of = RavineErrorCode(rawCode: code)
+        return .failed(of, message: of.engineName ?? "code \(code)")
+    }
+}

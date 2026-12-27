@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const json = @import("json.zig");
 
 /// The file of the list, in the data directory.
 pub const file_name = "hosts.json";
@@ -43,7 +44,11 @@ pub fn validName(s: []const u8) bool {
     for (s) |ch| {
         if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     }
-    return !std.mem.eql(u8, s, local_name) and !std.mem.eql(u8, s, "localhost");
+    return !isThisMachine(s);
+}
+
+fn isThisMachine(name: []const u8) bool {
+    return std.mem.eql(u8, name, local_name) or std.mem.eql(u8, name, "localhost");
 }
 
 fn targetChar(ch: u8) bool {
@@ -67,6 +72,11 @@ pub fn validSshTarget(s: []const u8) bool {
         }
     }
     return true;
+}
+
+/// The host part of an `ssh_target` (`host` for `user@host`, or `ssh_target` itself).
+pub fn addressOf(ssh_target: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, ssh_target, '@')) |at| ssh_target[at + 1 ..] else ssh_target;
 }
 
 /// The data directory of the engine on a host: an absolute path of letters, digits, `.`, `_`,
@@ -110,14 +120,24 @@ pub const Host = struct {
     os: ?[]const u8 = null,
 
     pub fn valid(h: *const Host) bool {
-        if (!validName(h.name) or !validSshTarget(h.ssh_target)) return false;
-        if (h.remote_data_dir) |d| if (!validRemoteData(d)) return false;
-        if (h.remote_ravine_path) |p| if (!validRemoteData(p)) return false;
+        if (h.fault() != null) return false;
         if (h.arch) |a| if (!validMeta(a)) return false;
         if (h.os) |o| if (!validMeta(o)) return false;
         return true;
     }
+
+    /// What of the host, as a person gives it, no list takes; null when it may be registered.
+    pub fn fault(h: *const Host) ?Fault {
+        if (isThisMachine(h.name)) return .reserved_name;
+        if (!validName(h.name)) return .invalid_name;
+        if (!validSshTarget(h.ssh_target)) return .invalid_ssh_target;
+        if (h.remote_data_dir) |d| if (!validRemoteData(d)) return .invalid_remote_data_dir;
+        if (h.remote_ravine_path) |p| if (!validRemoteData(p)) return .invalid_remote_ravine_path;
+        return null;
+    }
 };
+
+pub const Fault = enum { reserved_name, invalid_name, invalid_ssh_target, invalid_remote_data_dir, invalid_remote_ravine_path };
 
 /// A computer as the command line and ssh name it: `api` on this machine, `api.devbox` on the
 /// host `devbox`.
@@ -184,6 +204,9 @@ const File = struct {
 pub const Registry = struct {
     arena: std.heap.ArenaAllocator,
     hosts: std.ArrayList(Host) = .empty,
+    /// Whether these are all the hosts the file names. A list read without some of them is shown and
+    /// never written: what was typed there would be lost.
+    whole: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) Registry {
         return .{ .arena = .init(gpa) };
@@ -193,8 +216,17 @@ pub const Registry = struct {
         self.arena.deinit();
     }
 
-    /// The list of the data directory `data`: empty when no file is there yet.
+    /// The list of the data directory `data`, held to be whole: empty when no file is there yet.
     pub fn load(gpa: std.mem.Allocator, data: []const u8) LoadError!Registry {
+        var self = try read(gpa, data);
+        if (self.whole) return self;
+        self.deinit();
+        return error.Damaged;
+    }
+
+    /// `load`, without the hosts of the file that no list holds: one named twice, or by a word ssh
+    /// would read as more than a host, and those past `hosts_max`.
+    pub fn read(gpa: std.mem.Allocator, data: []const u8) LoadError!Registry {
         var self: Registry = .init(gpa);
         errdefer self.deinit();
         const a = self.arena.allocator();
@@ -207,58 +239,42 @@ pub const Registry = struct {
             error.TooLarge => return error.Damaged,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
         };
-        // Parsed through `std.json.Value` rather than generic struct deserialization so
-        // `libravine_client.a` does not pull in `f128` compiler-rt symbols from `sliceToInt`.
-        const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
-            error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
-            error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
-        };
-        const obj = switch (root) {
-            .object => |o| o,
-            .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
-        };
-        const version = try reqInt(obj, "v");
-        if (version != form) return error.Damaged;
-        const list_val = obj.get("hosts") orelse return error.Damaged;
-        const items = switch (list_val) {
+        const obj = try json.objectOf(a, text);
+        if (try optInt(obj, "v") != form) return error.Damaged;
+        const items = switch (obj.get("hosts") orelse return error.Damaged) {
             .array => |arr| arr.items,
             .null, .bool, .integer, .float, .number_string, .string, .object => return error.Damaged,
         };
-        if (items.len > hosts_max) return error.Damaged;
         for (items) |item| {
-            const h_obj = switch (item) {
-                .object => |o| o,
-                .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+            const h = hostOf(item) catch |err| switch (err) {
+                error.Damaged => {
+                    self.whole = false;
+                    continue;
+                },
             };
-            const h: Host = .{
-                .name = try reqStr(h_obj, "name"),
-                .ssh_target = try reqStr(h_obj, "ssh_target"),
-                .remote_data_dir = try optStr(h_obj, "remote_data_dir"),
-                .remote_ravine_path = try optStr(h_obj, "remote_ravine_path"),
-                .added_at_ns = try reqInt(h_obj, "added_at_ns"),
-                .last_seen_ns = try optInt(h_obj, "last_seen_ns"),
-                // Only shown: a word that does not read is left out, and costs no host.
-                .arch = meta(h_obj, "arch"),
-                .os = meta(h_obj, "os"),
-            };
-            // A host the file names twice, or by a word ssh would read as more than a host, is
-            // none this list holds: nothing of the file is used.
-            if (!h.valid()) return error.Damaged;
-            for (self.hosts.items) |*earlier| {
-                if (std.mem.eql(u8, earlier.name, h.name)) return error.Damaged;
-            }
-            try self.hosts.append(a, h);
+            if (h.fault() == null and self.find(h.name) == null and self.hosts.items.len < hosts_max) {
+                try self.hosts.append(a, h);
+            } else self.whole = false;
         }
         return self;
     }
 
-    fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u8 {
-        const val = obj.get(key) orelse return error.Damaged;
-        return switch (val) {
-            .string => |s| s,
-            .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
+    /// Reads one entry of the file. `added_at_ns` left out is 0, and a word of what the host is
+    /// that does not read is left out: it is only shown, and costs no host.
+    fn hostOf(entry: std.json.Value) error{Damaged}!Host {
+        const obj = switch (entry) {
+            .object => |o| o,
+            .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+        };
+        return .{
+            .name = try json.reqStr(obj, "name"),
+            .ssh_target = try json.reqStr(obj, "ssh_target"),
+            .remote_data_dir = try optStr(obj, "remote_data_dir"),
+            .remote_ravine_path = try optStr(obj, "remote_ravine_path"),
+            .added_at_ns = try optInt(obj, "added_at_ns") orelse 0,
+            .last_seen_ns = try optInt(obj, "last_seen_ns"),
+            .arch = meta(obj, "arch"),
+            .os = meta(obj, "os"),
         };
     }
 
@@ -276,14 +292,6 @@ pub const Registry = struct {
             error.Damaged => return null,
         } orelse return null;
         return if (validMeta(word)) word else null;
-    }
-
-    fn reqInt(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!i64 {
-        const val = obj.get(key) orelse return error.Damaged;
-        return switch (val) {
-            .integer => |n| n,
-            .null, .bool, .float, .number_string, .string, .array, .object => error.Damaged,
-        };
     }
 
     fn optInt(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!?i64 {
@@ -376,6 +384,26 @@ pub const Registry = struct {
         ops.flushDir(dir) catch |err| switch (err) {
             error.WriteFailed => return error.NotFlushed,
         };
+    }
+};
+
+/// A change to the list as the app asks for it, `{"change":"<what>","host":{...}}`: the host is
+/// an entry as the file holds it.
+pub const Change = struct {
+    what: What,
+    host: Host,
+
+    pub const What = enum { check, add, remove, seen, update_path };
+
+    /// The texts of the change are of `arena`. A host seen says when.
+    pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!Change {
+        const obj = try json.objectOf(arena, text);
+        const change: Change = .{
+            .what = std.meta.stringToEnum(What, try json.reqStr(obj, "change")) orelse return error.Damaged,
+            .host = try Registry.hostOf(obj.get("host") orelse return error.Damaged),
+        };
+        if (change.what == .seen and change.host.last_seen_ns == null) return error.Damaged;
+        return change;
     }
 };
 
@@ -610,6 +638,16 @@ test "a file that is no list, or names a host ssh would misread, is refused whol
         const kept = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&file_buf, "{s}/{s}", .{ dir, file_name }), file_max);
         defer testing.allocator.free(kept);
         try testing.expectEqualStrings(text, kept);
+    }
+    // `read` gives those of its hosts that can be reached, and says that they are not all.
+    try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\"},{\"name\":\"My Box\",\"ssh_target\":\"i\"},{\"name\":\"devbox\",\"ssh_target\":\"j\"},7]}");
+    try testing.expectError(error.Damaged, Registry.load(testing.allocator, dir));
+    {
+        var some = try Registry.read(testing.allocator, dir);
+        defer some.deinit();
+        try testing.expect(!some.whole);
+        try testing.expectEqual(@as(usize, 1), some.hosts.items.len);
+        try testing.expectEqualStrings("h", some.hosts.items[0].ssh_target);
     }
     // A field this version does not know is passed over: a later version's file still reads.
     try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"later\":true,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"remote_ravine_path\":\"/home/u/.local/bin/ravine\",\"added_at_ns\":1,\"color\":\"red\"}]}");

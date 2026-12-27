@@ -2391,7 +2391,7 @@ const HostFrames = struct {
     comp_scratch: ?[]u8 = null,
     /// The search of compressed messages as they came: what the decoder steps over reaches the
     /// program too.
-    raw: ?redact.Detector = null,
+    raw: ?*guard.StreamDetectors = null,
     /// When the bytes being read came.
     now: i64 = 0,
     /// How many bytes of `outgoing` the reading map was handed.
@@ -2421,7 +2421,7 @@ const HostFrames = struct {
         f.share.drop();
         if (f.comp_dec) |*d| d.deinit();
         f.comp_dec = null;
-        if (f.raw) |*d| d.deinit(f.gpa);
+        if (f.raw) |d| d.destroy(f.gpa);
         f.raw = null;
     }
 
@@ -2429,7 +2429,7 @@ const HostFrames = struct {
         if (f.comp_scratch == null) f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
         if (f.comp_dec == null) f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
         if (f.set) |set| {
-            if (f.raw == null) f.raw = try redact.Detector.init(f.gpa, set);
+            if (f.raw == null) f.raw = try guard.StreamDetectors.create(f.gpa, set);
         }
     }
 
@@ -2437,7 +2437,7 @@ const HostFrames = struct {
     /// bytes held for it go on.
     fn refuseFound(f: *const HostFrames) error{ValueInCompressedFrame}!void {
         const in_text = if (f.r) |r| r.in_coded else false;
-        const as_sent = if (f.raw) |*d| d.found.count() > 0 else false;
+        const as_sent = if (f.raw) |d| d.found() else false;
         if (in_text or as_sent) return error.ValueInCompressedFrame;
     }
 
@@ -2492,8 +2492,10 @@ const HostFrames = struct {
         if (f.comp_dec) |*d| {
             try d.endMessage(sc, &sink);
         }
+        if (f.raw) |d| d.finish();
         try f.refuseFound();
         if (sink.failed) |err| return err;
+        if (f.raw) |d| d.reset();
         f.comp_active = false;
         f.taken = 0;
         if (f.r) |r| {
@@ -2534,7 +2536,7 @@ const HostFrames = struct {
                 .data => {
                     if (seg.compressed) {
                         try f.emitFraming(b);
-                        if (f.raw) |*d| d.feed(b);
+                        if (f.raw) |d| d.feed(b);
                         const sc = f.comp_scratch orelse return error.BadCoding;
                         var sink: CompSink = .{ .f = f };
                         if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
@@ -2629,11 +2631,56 @@ const HostFrames = struct {
     /// Nothing more comes from the host: what the search held back goes too, but for a message in a
     /// coding that did not end.
     fn finish(f: *HostFrames) FeedError!void {
-        const r = f.r orelse return;
-        r.finish();
+        if (f.raw) |d| d.finish();
+        if (f.r) |r| r.finish();
         try f.refuseFound();
     }
 };
+
+fn hexByte(hi_ch: u8, lo_ch: u8) ?u8 {
+    const hi = std.fmt.charToDigit(hi_ch, 16) catch return null;
+    const lo = std.fmt.charToDigit(lo_ch, 16) catch return null;
+    return hi * 16 + lo;
+}
+
+/// Decodes a query parameter's name (`%XX` escapes and `+` as space) and trims ASCII whitespace
+/// around it, skipping leading and trailing whitespace so padding cannot overflow `buf`.
+fn queryParamName(text: []const u8, buf: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var trimmed: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        var b: u8 = undefined;
+        if (text[i] == '%' and i + 2 < text.len) {
+            if (hexByte(text[i + 1], text[i + 2])) |decoded| {
+                b = decoded;
+                i += 3;
+            } else {
+                b = text[i];
+                i += 1;
+            }
+        } else if (text[i] == '+') {
+            b = ' ';
+            i += 1;
+        } else {
+            b = text[i];
+            i += 1;
+        }
+        if (n == 0 and std.ascii.isWhitespace(b)) continue;
+        if (std.ascii.isWhitespace(b)) {
+            if (n < buf.len) {
+                buf[n] = b;
+                n += 1;
+            }
+            continue;
+        }
+        if (n >= buf.len) return null;
+        buf[n] = b;
+        n += 1;
+        trimmed = n;
+    }
+    return buf[0..trimmed];
+}
 
 /// `text` with its `%XX` escapes decoded, in `buf`. Null when it does not fit.
 fn percentDecoded(text: []const u8, buf: []u8) ?[]const u8 {
@@ -2990,6 +3037,7 @@ const Exchange = struct {
         std.crypto.secureZero(u8, self.out);
         std.crypto.secureZero(u8, self.scratch);
         std.crypto.secureZero(u8, self.cbuf);
+        std.crypto.secureZero(u8, &self.route_path);
         // And these held what hosts sent back, and its decoded copy: a value among it.
         std.crypto.secureZero(u8, self.ubuf);
         std.crypto.secureZero(u8, self.dscratch);
@@ -3018,14 +3066,59 @@ const Exchange = struct {
 
     /// The model format of a request on a model host, when a decoder reads its path. A path on
     /// another read host, such as `/v1/messages` on a general API, is not a model call.
-    fn routeOf(self: *Exchange, path: []const u8) ?model.Route {
+    ///
+    /// Evaluates every triggered `rules.Reading` normalization of `path` (mirroring `rules.zig`)
+    /// instead of matching raw `path` directly, so percent-encoded segments normalize before
+    /// extracting model names and `keep_empty_for_dots` / semicolon-stripping paths cannot slip past
+    /// model inspection. Refuses with `error.AmbiguousRoute` on path-override headers, if any
+    /// triggered reading fails to normalize, or if two readings match different formats or
+    /// incompatible model names (including null vs non-null).
+    fn routeOf(self: *Exchange, path: []const u8, path_overridden: bool) error{AmbiguousRoute}!?model.Route {
         if (!self.isModelHost()) return null;
         const d = self.conn.shared.decoders orelse return null;
-        if (d.route(path)) |route| return route;
-        // The providers read a path before they match it: `/v1//messages` and `/v1/./messages` are
-        // `/v1/messages`, and Google takes a slash after it.
-        const read = rules.normalizePath(path, &self.route_path, .segments) orelse return null;
-        return d.route(std.mem.trimEnd(u8, read, "/"));
+        if (path_overridden) return error.AmbiguousRoute;
+        const differing: rules.Reading.Flags = @bitCast(rules.Reading.triggeredBy(path));
+        var norm_buf: [rules.request_path_max]u8 = undefined;
+        var matched: ?model.Route = null;
+        var saw_unmatched = false;
+        for (0..rules.readings_max) |i| {
+            const flags: rules.Reading.Flags = @intCast(i);
+            if (flags & ~differing != 0) continue;
+            const reading: rules.Reading = @bitCast(flags);
+            const read = rules.normalizePath(path, &norm_buf, reading) orelse return error.AmbiguousRoute;
+            const r = d.route(std.mem.trimEnd(u8, read, "/")) orelse {
+                // `leading_name` treats `//v1/messages` as scheme-relative host `v1` + `/messages`;
+                // an SDK with a trailing-slash base URL legitimately sends `//v1/messages`, and
+                // stripping a leading segment cannot turn a suffix-matched model route into an
+                // unmapped API endpoint like `/v1/batches` or `/v1/threads/runs`.
+                if (!reading.leading_name) saw_unmatched = true;
+                continue;
+            };
+            if (saw_unmatched) return error.AmbiguousRoute;
+            if (matched) |*prev| {
+                if (prev.format != r.format or !std.mem.eql(u8, prev.name, r.name)) {
+                    return error.AmbiguousRoute;
+                }
+                if ((prev.model == null) != (r.model == null)) {
+                    return error.AmbiguousRoute;
+                }
+                if (r.model) |m| {
+                    if (prev.model) |pm| {
+                        if (!std.mem.eql(u8, pm, m)) return error.AmbiguousRoute;
+                    }
+                }
+            } else {
+                var copy = r;
+                if (r.model) |m| {
+                    if (m.len > self.route_path.len) return error.AmbiguousRoute;
+                    @memcpy(self.route_path[0..m.len], m);
+                    copy.model = self.route_path[0..m.len];
+                }
+                matched = copy;
+            }
+        }
+        if (matched != null and saw_unmatched) return error.AmbiguousRoute;
+        return matched;
     }
 
     fn note(self: *Exchange, comptime fmt: []const u8, args: anytype) void {
@@ -3435,9 +3528,19 @@ const Exchange = struct {
         var mode = try self.modeNow();
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
-        const route: ?model.Route = self.routeOf(path);
+        const route_res = self.routeOf(path, request.overrides(head).path);
+        const route_for_refusal: ?model.Route = route_res catch |err| switch (err) {
+            error.AmbiguousRoute => null,
+        };
         var rule_text: policy.RuleText = undefined;
-        var allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        var allowed = self.askRules(head, &request, route_for_refusal, &rule_text) orelse return false;
+        const route: ?model.Route = route_res catch |err| switch (err) {
+            error.AmbiguousRoute => {
+                self.note("\"request-refused\",\"why\":\"ambiguous-model-route\"", .{});
+                self.answer("400 Bad Request", "request path is invalid or matches more than one model route");
+                return false;
+            },
+        };
         // A request the rules let go now, whose host was never reached: reaching it takes as long as
         // its resolver and the host do, so it is decided again after. One held is reached once your
         // yes lets it go, and decided again there (`readyAfterHold`).
@@ -3994,6 +4097,10 @@ const Exchange = struct {
         coding: decode.Coding,
         /// Reads what the coding hides, for as long as it can.
         decoder: ?decode.Decoder = null,
+        /// First content bytes before decoding, to reject ambiguous zlib/raw-DEFLATE polyglots on
+        /// held model requests even when chunked transfer encoding wraps the body.
+        deflate_head: [5]u8 = undefined,
+        deflate_head_len: u8 = 0,
         unread: ?[]const u8 = null,
         content: u64 = 0,
         /// The body was read before it is sent: nothing of it is read again.
@@ -4048,6 +4155,11 @@ const Exchange = struct {
                 .trailer => if (self.detector) |*d| d.feed(bytes),
                 .content => {
                     u.content += bytes.len;
+                    if (u.deflate_head_len < u.deflate_head.len) {
+                        const take = @min(bytes.len, u.deflate_head.len - @as(usize, u.deflate_head_len));
+                        @memcpy(u.deflate_head[u.deflate_head_len..][0..take], bytes[0..take]);
+                        u.deflate_head_len += @intCast(take);
+                    }
                     if (u.unread) |_| {} else if (u.decoder) |*d| {
                         d.feed(bytes, self.dscratch, &tee) catch |err| {
                             u.unread = switch (err) {
@@ -4067,6 +4179,16 @@ const Exchange = struct {
     /// Says what could not be read of a body, and which placeholders it held.
     fn noteBody(self: *Exchange, u: *Upload) void {
         if (u.decoder) |*d| {
+            // Flush any buffered 1-byte deflate prefix before checking stream completion.
+            if (u.unread == null) {
+                var tee: RequestTee = .{ .detector = if (self.detector) |*det| det else null, .body = &self.request_body };
+                d.finish(self.dscratch, &tee) catch |err| {
+                    u.unread = switch (err) {
+                        error.TooLarge => "unpacks-past-the-limit",
+                        else => "not-what-its-coding-says",
+                    };
+                };
+            }
             // A coding that stops before the body does leaves bytes nobody read.
             if (u.unread == null and !d.atEnd()) u.unread = "not-what-its-coding-says";
         }
@@ -4151,6 +4273,15 @@ const Exchange = struct {
             u.rest = u.rest[took.used..];
         }
         rest.* = u.rest;
+        if (hold_to_parse and u.content > 0) switch (coding) {
+            .deflate => if (u.unread == null) {
+                const head_bytes = u.deflate_head[0..u.deflate_head_len];
+                if (head_bytes.len < 2 or !decode.isZlibHeader(head_bytes[0], head_bytes[1]) or decode.isRawDeflateStoredHeader(head_bytes)) {
+                    u.unread = "ambiguous-deflate";
+                }
+            },
+            .identity, .gzip, .zstd, .br, .unknown => {},
+        };
         self.noteBody(&u);
         return .{ .read_whole = u.unread == null, .content = u.content };
     }
@@ -4449,8 +4580,21 @@ const Exchange = struct {
     /// The headers and query parameters a credential sits in, whatever its format. A header's
     /// name is compared with `_` read as `-`, as some servers read it.
     const credential_headers = [_][]const u8{ "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key" };
-    /// `$key` and `oauth_token` are Google's other names for `key` and `access_token`.
-    const credential_params = [_][]const u8{ "key", "$key", "api_key", "apikey", "access_token", "oauth_token", "token" };
+    /// `$key`, `$access_token`, `$oauth_token`, `oauth_token`, `bearer_token` and `auth_token`
+    /// cover Google's and common gateway query parameter names for credentials.
+    const credential_params = [_][]const u8{
+        "key",
+        "$key",
+        "api_key",
+        "apikey",
+        "access_token",
+        "$access_token",
+        "oauth_token",
+        "$oauth_token",
+        "bearer_token",
+        "auth_token",
+        "token",
+    };
     /// Cookies a host behind Cloudflare sets for bot management, which every program sends back:
     /// they sign nobody in.
     const benign_cookies = [_][]const u8{ "__cf_bm", "cf_clearance" };
@@ -4487,9 +4631,9 @@ const Exchange = struct {
         while (params.next()) |param| {
             const eq = std.mem.findScalar(u8, param, '=') orelse param.len;
             var name_buf: [64]u8 = undefined;
-            // A name written with escapes is the name it decodes to; one too long to be a
-            // credential's is none of them.
-            const name = percentDecoded(param[0..eq], &name_buf) orelse continue;
+            // A name written with escapes, `+` spaces or ASCII whitespace padding is normalized
+            // before matching; one too long to be a credential's is none of them.
+            const name = queryParamName(param[0..eq], &name_buf) orelse continue;
             for (credential_params) |p_name| {
                 if (!std.ascii.eqlIgnoreCase(name, p_name)) continue;
                 var value_buf: [512]u8 = undefined;
@@ -4819,6 +4963,11 @@ const Exchange = struct {
             try self.sendProgram(rest.*[0..used]);
             rest.* = rest.*[used..];
         }
+        if (read) if (decoder) |*d| {
+            d.finish(self.dscratch, &told) catch {
+                if (!told.any) reader.not_given += 1;
+            };
+        };
     }
 
     fn isEventStream(content_type: []const u8) bool {
@@ -4994,8 +5143,8 @@ const Exchange = struct {
     };
 
     fn cutFound(self: *Exchange, d: *const guard.SecretDetectors) OneError {
-        self.noteRemovals(&d.det.found, "body");
-        self.noteRemovals(&d.raw.found, "body-as-sent");
+        self.noteRemovals(&d.plain.det.found, "body");
+        self.noteRemovals(&d.raw.det.found, "body-as-sent");
         return self.cut("value-in-a-compressed-reply");
     }
 
@@ -5033,6 +5182,10 @@ const Exchange = struct {
             error.TooLarge => "unpacks-past-the-limit",
             error.BadCoding, error.OutOfMemory => "not-what-its-coding-says",
         });
+        dec.finish(self.dscratch, &search) catch |err| return self.cut(switch (err) {
+            error.TooLarge => "unpacks-past-the-limit",
+            error.BadCoding, error.OutOfMemory => "not-what-its-coding-says",
+        });
         if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
         detectors.feedRaw(wire);
         detectors.finish();
@@ -5059,11 +5212,12 @@ const Exchange = struct {
         var again_dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
         defer again_dec.deinit();
         again_dec.feed(wire, self.dscratch, &rewritten) catch return self.cut("not-what-its-coding-says");
+        again_dec.finish(self.dscratch, &rewritten) catch return self.cut("not-what-its-coding-says");
         red.finish();
         rewritten.take();
         if (rewritten.failed or plain_list.items.len != decoded) return self.cut("held-too-much");
         self.noteRemovals(&red.removals, "body");
-        self.noteRemovals(&detectors.raw.found, "body-as-sent");
+        self.noteRemovals(&detectors.raw.det.found, "body-as-sent");
         const again = stored.encode(gpa, coding, plain_list.items) catch return self.cut("out-of-memory");
         defer gpa.free(again);
         // The head, with the new length in place of the old.
@@ -5081,7 +5235,7 @@ const Exchange = struct {
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
         if (f.r) |r| self.noteRemovals(&r.removals, "websocket");
-        if (f.raw) |*d| self.noteRemovals(&d.found, "websocket-as-sent");
+        if (f.raw) |d| self.noteRemovals(&d.det.found, "websocket-as-sent");
         self.noteRemovals(&f.control_removals, "websocket-control");
         return self.cut(switch (err) {
             error.MaskedByHost => "websocket-frame-masked-by-host",
@@ -13035,4 +13189,141 @@ test "a certificate is taken by a computer whose clock stood still through sleep
             try leaf.verify(issuer, now - hours * 3600);
         }
     }
+}
+
+test "HIGH-2: compressed WebSocket raw-wire guard catches hex, escaped, and UTF-16 secrets" {
+    const gpa = testing.allocator;
+    const secret = "VAL-k-0123456789abcdef";
+    const mask: [secret.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = secret, .mask = &mask }}, .{ .mode = .whole });
+    defer set.deinit(gpa);
+
+    var hex_enc: std.ArrayList(u8) = .empty;
+    defer hex_enc.deinit(gpa);
+    var url_enc: std.ArrayList(u8) = .empty;
+    defer url_enc.deinit(gpa);
+    var json_enc: std.ArrayList(u8) = .empty;
+    defer json_enc.deinit(gpa);
+    var utf16le: std.ArrayList(u8) = .empty;
+    defer utf16le.deinit(gpa);
+    var utf16be: std.ArrayList(u8) = .empty;
+    defer utf16be.deinit(gpa);
+    for (secret) |b| {
+        try hex_enc.print(gpa, "{x:0>2}", .{b});
+        try url_enc.print(gpa, "%{X:0>2}", .{b});
+        try json_enc.print(gpa, "\\u00{x:0>2}", .{b});
+        try utf16le.appendSlice(gpa, &.{ b, 0 });
+        try utf16be.appendSlice(gpa, &.{ 0, b });
+    }
+
+    // With `r = null, set = &set`, ONLY `HostFrames.raw` searches compressed frame wire bytes.
+    for ([_][]const u8{ hex_enc.items, url_enc.items, json_enc.items, utf16le.items, utf16be.items }) |payload| {
+        var frames: HostFrames = .{ .r = null, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+        defer frames.deinit();
+        // Stored raw-deflate block (keeps `payload` verbatim on the wire) inside a permessage-deflate WS frame.
+        var blocks: std.ArrayList(u8) = .empty;
+        defer blocks.deinit(gpa);
+        var hdr: [5]u8 = .{ 0x00, 0, 0, 0, 0 };
+        std.mem.writeInt(u16, hdr[1..3], @intCast(payload.len), .little);
+        std.mem.writeInt(u16, hdr[3..5], ~@as(u16, @intCast(payload.len)), .little);
+        try blocks.appendSlice(gpa, &hdr);
+        try blocks.appendSlice(gpa, payload);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        try ws.writeFrame(&wire, gpa, .binary, true, true, null, blocks.items);
+        const got = frames.feed(wire.items, 1000);
+        if (got) |_| {
+            try testing.expectError(error.ValueInCompressedFrame, frames.finish());
+        } else |err| {
+            try testing.expectEqual(error.ValueInCompressedFrame, err);
+        }
+    }
+}
+
+test "MEDIUM-2: foreignCredential catches bearer_token, $access_token, $oauth_token, auth_token, and whitespace-padded query params" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const cases = [_][]const u8{
+        "GET /v1/models?bearer_token=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?$access_token=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?$oauth_token=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?auth_token=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?%20api_key=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?+key=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        "GET /v1/models?%20%20key+=xyz HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+    };
+    for (cases) |req| {
+        errdefer std.debug.print("MEDIUM-2 failed for: {s}\n", .{req});
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(req, &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+    }
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"foreign-credential\",\"place\":\"query\"") != null);
+}
+
+test "HIGH-2: relayHeldWhole strips hex secret hidden in gzip FCOMMENT" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+
+    const secret = "VAL-k-0123456789abcdef";
+    var hex_secret: [secret.len * 2]u8 = undefined;
+    for (secret, 0..) |b, i| {
+        _ = std.fmt.bufPrint(hex_secret[2 * i ..][0..2], "{x:0>2}", .{b}) catch unreachable;
+    }
+    const clean_gz = try stored.encode(gpa, .gzip, "{\"ok\":true}");
+    defer gpa.free(clean_gz);
+    var gz_comment: std.ArrayList(u8) = .empty;
+    defer gz_comment.deinit(gpa);
+    try gz_comment.appendSlice(gpa, clean_gz[0..10]);
+    gz_comment.items[3] |= 0x10; // FCOMMENT
+    try gz_comment.appendSlice(gpa, &hex_secret);
+    try gz_comment.append(gpa, 0);
+    try gz_comment.appendSlice(gpa, clean_gz[10..]);
+
+    var head_buf: [128]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{gz_comment.items.len});
+    try t.host.write(head);
+    try t.host.write(gz_comment.items);
+    const got = try t.program.message(&buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+    // The rewritten gzip body must NOT contain the hex secret from FCOMMENT.
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, got, &hex_secret));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"reply-rewritten\",\"why\":\"value-in-a-compressed-reply\"") != null);
+}
+
+test "JUDGE LOW-4: HostFrames.finishCompressed flushes pending escaped raw bytes before releasing a live message" {
+    const gpa = testing.allocator;
+    const secret = "VAL-k-0123456789abcdef";
+    const mask: [secret.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = secret, .mask = &mask }}, .{ .mode = .whole });
+    defer set.deinit(gpa);
+    // Trailing semicolon-less HTML numeric entity `&#102` ('f') completes `secret` only when flushed.
+    const payload = "VAL-k-0123456789abcde&#102";
+    var blocks: std.ArrayList(u8) = .empty;
+    defer blocks.deinit(gpa);
+    var hdr: [5]u8 = .{ 0x00, 0, 0, 0, 0 };
+    std.mem.writeInt(u16, hdr[1..3], @intCast(payload.len), .little);
+    std.mem.writeInt(u16, hdr[3..5], ~@as(u16, @intCast(payload.len)), .little);
+    try blocks.appendSlice(gpa, &hdr);
+    try blocks.appendSlice(gpa, payload);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try ws.writeFrame(&wire, gpa, .binary, true, true, null, blocks.items);
+
+    // Must fail on `feed` (during `finishCompressed`), BEFORE connection close / `frames.finish()`!
+    var frames: HostFrames = .{ .r = null, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+    defer frames.deinit();
+    try testing.expectError(error.ValueInCompressedFrame, frames.feed(wire.items, 1000));
+    try testing.expectEqual(@as(usize, 0), frames.outgoing().len);
 }

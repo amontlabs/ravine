@@ -28,6 +28,8 @@
 //! what it could not read.
 
 const std = @import("std");
+const io = @import("io");
+const sys = io.sys;
 
 /// What the user allows beyond the locale, and which computer the connection is for.
 pub const Policy = struct {
@@ -41,6 +43,10 @@ pub const Policy = struct {
     /// connection must run the proxy of that computer on that host. Null for a computer of this
     /// machine, whose proxy names no host.
     host: ?[]const u8 = null,
+    /// Ravine's data directory, when known (`ravine proxy` always passes it): pins
+    /// `UserKnownHostsFile`, `IdentityFile`, and optional `CertificateFile` to the exact
+    /// Ravine-managed paths under this directory.
+    data_dir: ?[]const u8 = null,
 };
 
 /// Why a connection was refused.
@@ -60,10 +66,15 @@ pub const Reason = enum {
     keyboard_login,
     login_methods,
     host_key_checking,
+    local_command,
+    identity_file,
     delegated_credentials,
     identity_agent,
     /// The connection does not run `ravine proxy` of the computer it was started for.
     other_computer,
+    /// `ProxyUseFdpass=yes` on a remote host's proxy (`--host`), which must stay alive to relay and
+    /// reap the hop session instead of passing its descriptor and exiting.
+    proxy_fdpass,
     /// A setting the check needs is not in what ssh printed.
     missing_setting,
 };
@@ -220,11 +231,65 @@ const settings = [_]Setting{
     .{ .key = "kbdinteractiveauthentication", .reason = .keyboard_login, .values = &no },
     .{ .key = "preferredauthentications", .reason = .login_methods, .values = &.{"publickey"} },
     .{ .key = "stricthostkeychecking", .reason = .host_key_checking, .values = &yes },
+    .{ .key = "nohostauthenticationforlocalhost", .reason = .host_key_checking, .values = &no },
+    // Disables host key authentication for ProxyCommand on OpenSSH builds that support it.
+    .{ .key = "nohostauthenticationforproxycommand", .reason = .host_key_checking, .values = &no, .always_printed = false },
     // A command that gives host keys besides those Ravine wrote. Printed only when there is one.
     .{ .key = "knownhostscommand", .reason = .host_key_checking, .values = &.{"none"}, .always_printed = false },
+    .{ .key = "permitlocalcommand", .reason = .local_command, .values = &no },
+    .{ .key = "identitiesonly", .reason = .identity_file, .values = &yes },
+    .{ .key = "pkcs11provider", .reason = .identity_file, .values = &.{"none"}, .always_printed = false },
     .{ .key = "gssapidelegatecredentials", .reason = .delegated_credentials, .values = &no, .with = "gssapiauthentication" },
     .{ .key = "identityagent", .reason = .identity_agent, .values = &.{"none"} },
 };
+
+fn equalsPrefixSuffix(value: []const u8, prefix: []const u8, suffix: []const u8) bool {
+    return value.len == prefix.len + suffix.len and
+        std.mem.startsWith(u8, value, prefix) and
+        std.mem.endsWith(u8, value, suffix);
+}
+
+fn isCleanBasePath(base: []const u8, allow_any_spaces: bool) bool {
+    if (base.len == 0 or base[0] != '/') return false;
+    if (std.mem.indexOf(u8, base, " /") != null or std.mem.indexOf(u8, base, " ~") != null) return false;
+    for (base) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return false;
+    }
+    var parts = std.mem.splitScalar(u8, base[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (!allow_any_spaces and std.mem.indexOfScalar(u8, part, ' ') != null and !std.mem.eql(u8, part, "Application Support")) return false;
+    }
+    return true;
+}
+
+/// Whether `value` is a single Ravine-managed path ending with `suffix` (which begins with `/`).
+/// When `data_dir` is supplied, requires an exact match against `data_dir ++ suffix` or a
+/// canonical match where `realpath(value_base) == realpath(data_dir)` (so macOS `/var` vs
+/// `/private/var` or symlinked data dirs match). Otherwise requires a single clean absolute path
+/// ending with `suffix`, forbidding spaces outside `"Application Support"` so space-separated
+/// multi-path values like `"/tmp/evil foo/computers/.../known_hosts"` cannot sneak past.
+fn matchesManagedPath(value: []const u8, data_dir: ?[]const u8, suffix: []const u8) bool {
+    if (data_dir) |d| {
+        const trimmed = std.mem.trimEnd(u8, d, "/");
+        if (equalsPrefixSuffix(value, trimmed, suffix)) return true;
+        if (value.len <= suffix.len or !std.mem.endsWith(u8, value, suffix)) return false;
+        const base = value[0 .. value.len - suffix.len];
+        if (!isCleanBasePath(base, true)) return false;
+        var data_buf: sys.PathBuf = undefined;
+        const data_z = sys.pathZ(&data_buf, "{s}", .{d}) catch return false;
+        var real_data_buf: [sys.path_max]u8 = undefined;
+        const real_data = std.mem.trimEnd(u8, sys.realpath(data_z, &real_data_buf) catch return false, "/");
+        if (std.mem.eql(u8, base, real_data)) return true;
+        var base_buf: sys.PathBuf = undefined;
+        const base_z = sys.pathZ(&base_buf, "{s}", .{base}) catch return false;
+        var real_base_buf: [sys.path_max]u8 = undefined;
+        const real_base = std.mem.trimEnd(u8, sys.realpath(base_z, &real_base_buf) catch return false, "/");
+        return std.mem.eql(u8, real_base, real_data);
+    }
+    if (value.len <= suffix.len or !std.mem.endsWith(u8, value, suffix)) return false;
+    return isCleanBasePath(value[0 .. value.len - suffix.len], false);
+}
 
 fn among(value: []const u8, values: []const []const u8) bool {
     for (values) |v| {
@@ -253,6 +318,16 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     var escape_char_none = false;
     var escape_char_line: []const u8 = "";
     var proxy_command: ?[]const u8 = null;
+    var fdpass_val: []const u8 = "";
+    var host_key_alias: ?[]const u8 = null;
+    var user_known_hosts_file: ?[]const u8 = null;
+    var global_known_hosts_file: ?[]const u8 = null;
+    var identity_files: usize = 0;
+    var first_identity_file: []const u8 = "";
+    var extra_identity_file: ?[]const u8 = null;
+    var certificate_files: usize = 0;
+    var first_certificate_file: []const u8 = "";
+    var extra_certificate_file: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -273,7 +348,10 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         } else if (same(key, "dynamicforward")) {
             facts.dynamic_forwards +|= 1;
         } else if (same(key, "proxyusefdpass")) {
-            if (among(value, &yes)) facts.fdpass = true;
+            if (among(value, &yes)) {
+                facts.fdpass = true;
+                fdpass_val = value;
+            }
         } else if (same(key, "enableescapecommandline")) {
             if (among(value, &no)) escape_cmd_off = true else escape_cmd = .{ .reason = .escape_commandline, .key = key, .value = value };
         } else if (same(key, "escapechar")) {
@@ -282,6 +360,26 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
             if (same(value, "none")) escape_char_none = true;
         } else if (same(key, "proxycommand")) {
             proxy_command = value;
+        } else if (same(key, "hostkeyalias")) {
+            host_key_alias = value;
+        } else if (same(key, "userknownhostsfile")) {
+            user_known_hosts_file = value;
+        } else if (same(key, "globalknownhostsfile")) {
+            global_known_hosts_file = value;
+        } else if (same(key, "identityfile")) {
+            if (identity_files == 0) {
+                first_identity_file = value;
+            } else if (extra_identity_file == null) {
+                extra_identity_file = value;
+            }
+            identity_files += 1;
+        } else if (same(key, "certificatefile")) {
+            if (certificate_files == 0) {
+                first_certificate_file = value;
+            } else if (extra_certificate_file == null) {
+                extra_certificate_file = value;
+            }
+            certificate_files += 1;
         } else if (same(key, "sendenv")) {
             var it = words(value);
             if (value.len == 0) return refuse(.send_env, key, value);
@@ -312,6 +410,49 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     if (policy.computer) |computer| {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
         if (!runsProxyOf(command, computer, policy.host)) return refuse(.other_computer, "proxycommand", command);
+        if (policy.host != null and facts.fdpass) return refuse(.proxy_fdpass, "proxyusefdpass", fdpass_val);
+
+        var alias_buf: [32]u8 = undefined;
+        const want_alias = std.fmt.bufPrint(&alias_buf, "ravine-{d}", .{computer}) catch return refuse(.host_key_checking, "hostkeyalias", "");
+        const got_alias = host_key_alias orelse return refuse(.host_key_checking, "hostkeyalias", "");
+        if (!std.mem.eql(u8, got_alias, want_alias)) return refuse(.host_key_checking, "hostkeyalias", got_alias);
+
+        var kh_buf: [256]u8 = undefined;
+        var id_buf: [256]u8 = undefined;
+        var cert_buf: [256]u8 = undefined;
+        const kh_suffix = if (policy.host) |h|
+            std.fmt.bufPrint(&kh_buf, "/ssh/remote/{s}/{d}.known_hosts", .{ h, computer }) catch return refuse(.host_key_checking, "userknownhostsfile", "")
+        else
+            std.fmt.bufPrint(&kh_buf, "/computers/c-{x:0>16}/ssh/known_hosts", .{computer}) catch return refuse(.host_key_checking, "userknownhostsfile", "");
+        const id_suffix = if (policy.host != null)
+            "/base/id_ed25519"
+        else
+            std.fmt.bufPrint(&id_buf, "/computers/c-{x:0>16}/ssh/id_ed25519", .{computer}) catch return refuse(.identity_file, "identityfile", "");
+        const cert_suffix: ?[]const u8 = if (policy.host) |h|
+            std.fmt.bufPrint(&cert_buf, "/ssh/remote/{s}/id_ed25519-cert.pub", .{h}) catch return refuse(.identity_file, "certificatefile", "")
+        else
+            null;
+
+        const got_kh = user_known_hosts_file orelse return refuse(.host_key_checking, "userknownhostsfile", "");
+        if (!matchesManagedPath(got_kh, policy.data_dir, kh_suffix)) return refuse(.host_key_checking, "userknownhostsfile", got_kh);
+
+        const got_gkh = global_known_hosts_file orelse return refuse(.host_key_checking, "globalknownhostsfile", "");
+        if (!std.mem.eql(u8, got_gkh, "/dev/null") and !same(got_gkh, "none")) {
+            return refuse(.host_key_checking, "globalknownhostsfile", got_gkh);
+        }
+
+        if (identity_files == 0) return refuse(.identity_file, "identityfile", "");
+        if (!matchesManagedPath(first_identity_file, policy.data_dir, id_suffix)) return refuse(.identity_file, "identityfile", first_identity_file);
+        if (extra_identity_file) |extra| return refuse(.identity_file, "identityfile", extra);
+
+        if (cert_suffix) |cs| {
+            if (certificate_files > 0) {
+                if (!matchesManagedPath(first_certificate_file, policy.data_dir, cs)) return refuse(.identity_file, "certificatefile", first_certificate_file);
+                if (extra_certificate_file) |extra| return refuse(.identity_file, "certificatefile", extra);
+            }
+        } else if (certificate_files > 0) {
+            return refuse(.identity_file, "certificatefile", first_certificate_file);
+        }
     }
     return .{ .allowed = facts };
 }
@@ -333,9 +474,25 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         // An ssh before 9.2 has the command line on and stops at the option that turns it off.
         .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with {s}.", .{ r.key, r.value, if (same(r.key, "escapechar")) "EscapeChar none" else "EnableEscapeCommandline no" }),
         .password_login, .keyboard_login, .login_methods => try w.print("the connection may sign in with a password or a keyboard prompt the computer writes ({s} {s}). Only the key is used: run it without that option.", .{ r.key, r.value }),
-        .host_key_checking => try w.print("the connection does not hold the computer to the host key Ravine wrote ({s} {s}). Run it with {s}.", .{ r.key, r.value, if (same(r.key, "knownhostscommand")) "KnownHostsCommand none" else "StrictHostKeyChecking yes" }),
+        .host_key_checking => try w.print("the connection does not hold the computer to the host key Ravine wrote ({s} {s}). Run it with {s}.", .{ r.key, r.value, if (same(r.key, "knownhostscommand"))
+            "KnownHostsCommand none"
+        else if (same(r.key, "nohostauthenticationforlocalhost"))
+            "NoHostAuthenticationForLocalhost no"
+        else if (same(r.key, "nohostauthenticationforproxycommand"))
+            "NoHostAuthenticationForProxyCommand no"
+        else if (same(r.key, "hostkeyalias"))
+            "the HostKeyAlias Ravine wrote"
+        else if (same(r.key, "userknownhostsfile"))
+            "the UserKnownHostsFile Ravine wrote"
+        else if (same(r.key, "globalknownhostsfile"))
+            "GlobalKnownHostsFile /dev/null"
+        else
+            "StrictHostKeyChecking yes" }),
+        .local_command => try w.print("the connection allows local commands on your Mac ({s} {s}). Run it with PermitLocalCommand no.", .{ r.key, r.value }),
+        .identity_file => try w.print("the connection reaches for other keys or providers of your Mac ({s} {s}). Run it with IdentitiesOnly yes, PKCS11Provider none, and no extra IdentityFile or CertificateFile.", .{ r.key, r.value }),
         .delegated_credentials, .identity_agent => try w.print("the connection reaches for credentials of the Mac ({s} {s}). Run it with GSSAPIDelegateCredentials no and IdentityAgent none.", .{ r.key, r.value }),
         .other_computer => try w.print("the connection runs the proxy of another computer ({s} {s}).", .{ r.key, r.value }),
+        .proxy_fdpass => try w.print("the connection passes its descriptor to a remote host's proxy ({s} {s}), which would leave the hop session unmanaged. Run it with ProxyUseFdpass no.", .{ r.key, r.value }),
         .missing_setting => try w.print("ssh did not print its setting {s} as expected, so the connection is not allowed.", .{r.key}),
     }
 }
@@ -357,6 +514,13 @@ const plain =
     \\kbdinteractiveauthentication no
     \\preferredauthentications publickey
     \\stricthostkeychecking true
+    \\nohostauthenticationforlocalhost no
+    \\permitlocalcommand no
+    \\identitiesonly yes
+    \\hostkeyalias ravine-1
+    \\identityfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/id_ed25519
+    \\userknownhostsfile /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/known_hosts
+    \\globalknownhostsfile /dev/null
     \\gssapiauthentication no
     \\gssapidelegatecredentials no
     \\identityagent none
@@ -494,7 +658,7 @@ test "a setting that is missing, or in a form not known, is never allowed" {
     }
     try expectRefused(.missing_setting, swap("proxyusefdpass yes", "proxyusefdpass maybe"));
     // A setting is read whatever its case and the spaces around it.
-    switch (judge("HostName main\r\n  ForwardAgent   no \nFORWARDX11 no\nforwardx11trusted\tno\nTunnel no\nControlMaster no\nProxyUseFdpass yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPreferredAuthentications PUBLICKEY\nStrictHostKeyChecking yes\nGSSAPIDelegateCredentials no\nIdentityAgent none\nEnableEscapeCommandline no\n", .{})) {
+    switch (judge("HostName main\r\n  ForwardAgent   no \nFORWARDX11 no\nforwardx11trusted\tno\nTunnel no\nControlMaster no\nProxyUseFdpass yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPreferredAuthentications PUBLICKEY\nStrictHostKeyChecking yes\nNoHostAuthenticationForLocalhost no\nPermitLocalCommand no\nIdentitiesOnly yes\nGSSAPIDelegateCredentials no\nIdentityAgent none\nEnableEscapeCommandline no\n", .{})) {
         .allowed => {},
         .refused => return error.TestUnexpectedResult,
     }
@@ -507,7 +671,6 @@ test "a setting that is missing, or in a form not known, is never allowed" {
 
 const testconf = @import("testconf.zig");
 const testdir = @import("io").testdir;
-const sys = @import("io").sys;
 
 /// The output of the last live run, which what it returns points into.
 var live_out: [32768]u8 = undefined;
@@ -1138,6 +1301,44 @@ test "the proxy command must run the proxy of the computer asked for" {
 }
 
 test "the proxy command must run the proxy of the machine the computer is on" {
+    const remote_plain =
+        \\user me
+        \\hostname main.devbox
+        \\controlmaster false
+        \\forwardx11 no
+        \\forwardx11trusted no
+        \\forwardagent no
+        \\tunnel false
+        \\proxyusefdpass no
+        \\passwordauthentication no
+        \\kbdinteractiveauthentication no
+        \\preferredauthentications publickey
+        \\stricthostkeychecking true
+        \\nohostauthenticationforlocalhost no
+        \\permitlocalcommand no
+        \\identitiesonly yes
+        \\hostkeyalias ravine-1
+        \\identityfile /Users/me/Library/Application Support/Ravine/base/id_ed25519
+        \\userknownhostsfile /Users/me/Library/Application Support/Ravine/ssh/remote/devbox/1.known_hosts
+        \\globalknownhostsfile /dev/null
+        \\gssapiauthentication no
+        \\gssapidelegatecredentials no
+        \\identityagent none
+        \\enableescapecommandline no
+        \\escapechar ~
+        \\proxycommand "/usr/local/bin/ravine" proxy 1
+        \\sendenv LANG
+        \\sendenv LC_*
+        \\controlpersist no
+        \\
+    ;
+    const swapRemote = struct {
+        fn go(from: []const u8, to: []const u8) []const u8 {
+            const size = std.mem.replacementSize(u8, remote_plain, from, to);
+            _ = std.mem.replace(u8, remote_plain, from, to, scratch[0..size]);
+            return scratch[0..size];
+        }
+    }.go;
     const line = "proxycommand \"/usr/local/bin/ravine\" proxy 1";
     const on_devbox: Policy = .{ .computer = 1, .host = "devbox" };
     const here: Policy = .{ .computer = 1 };
@@ -1147,13 +1348,13 @@ test "the proxy command must run the proxy of the machine the computer is on" {
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox --data \"/Users/me/Library/Application Support/Ravine\"",
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --allow-env AWS_REGION --host devbox",
     }) |remote_line| {
-        switch (judge(swap(line, remote_line), on_devbox)) {
+        switch (judge(swapRemote(line, remote_line), on_devbox)) {
             .allowed => {},
             .refused => return error.TestUnexpectedResult,
         }
         // It is no entry of computer 1 of this machine, nor of another host's.
         for ([_]Policy{ here, .{ .computer = 1, .host = "mini" }, .{ .computer = 2, .host = "devbox" } }) |other| {
-            switch (judge(swap(line, remote_line), other)) {
+            switch (judge(swapRemote(line, remote_line), other)) {
                 .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
                 .allowed => return error.TestUnexpectedResult,
             }
@@ -1168,7 +1369,7 @@ test "the proxy command must run the proxy of the machine the computer is on" {
         "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host \"devbox\"",
         "proxycommand \"/usr/local/bin/ravine\" --host devbox proxy 1",
     }) |other_line| {
-        switch (judge(swap(line, other_line), on_devbox)) {
+        switch (judge(swapRemote(line, other_line), on_devbox)) {
             .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
             .allowed => return error.TestUnexpectedResult,
         }
@@ -1295,4 +1496,130 @@ test "live: what the user sets for every host keeps no computer from being reach
         // Only on a Mac do the entries turn it off: an ssh on Linux may not know the option.
         .{ .want = if (sys.is_darwin) null else .escape_commandline, .after = "Host *\n  EnableEscapeCommandline yes\n", .args = &.{} },
     });
+}
+
+test "ProxyUseFdpass=yes is refused when policy.host is set and allowed for local computers" {
+    const remote_cmd = "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox";
+    const remote_yes = swap("proxycommand \"/usr/local/bin/ravine\" proxy 1", remote_cmd);
+    const on_devbox: Policy = .{ .computer = 1, .host = "devbox" };
+    switch (judge(remote_yes, on_devbox)) {
+        .refused => |r| try testing.expectEqual(Reason.proxy_fdpass, r.reason),
+        .allowed => return error.TestUnexpectedResult,
+    }
+    // Contrast: local computer (policy.host == null) with ProxyUseFdpass=yes is allowed.
+    switch (judge(plain, .{ .computer = 1 })) {
+        .allowed => |f| try testing.expect(f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
+    // Contrast: outer ProxyJump hop (policy.computer == null) with ProxyUseFdpass=yes is allowed
+    // even if policy.host is still set.
+    switch (judge(plain, .{ .computer = null, .host = "devbox" })) {
+        .allowed => |f| try testing.expect(f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
+}
+
+test "H1: host-key verification bypass options are refused" {
+    try expectLiveParallel(&.{
+        .{ .want = null, .args = &.{} },
+        .{ .want = null, .after = "Host *\n  NoHostAuthenticationForLocalhost yes\n", .args = &.{} },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "NoHostAuthenticationForLocalhost=yes" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "HostKeyAlias=localhost" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/attacker_kh" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/a /tmp/b" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/evil /Users/me/Library/Application Support/Ravine/computers/c-0000000000000001/ssh/known_hosts" } },
+    });
+    if (sys.is_darwin) {
+        try expectLiveParallel(&.{
+            .{ .want = null, .after = "Host *\n  NoHostAuthenticationForProxyCommand yes\n", .args = &.{} },
+            .{ .want = .host_key_checking, .args = &.{ "-o", "NoHostAuthenticationForProxyCommand=yes" } },
+        });
+    }
+    // Synthetic check of NoHostAuthenticationForProxyCommand holds on every OS when printed.
+    try expectRefused(.host_key_checking, with("nohostauthenticationforproxycommand yes\n"));
+    switch (judge(with("nohostauthenticationforproxycommand no\n"), .{ .computer = 1 })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    // Exact data_dir pinning rejects a look-alike path under another directory and accepts real/symlinked data_dir.
+    var td = try testdir.make();
+    defer td.remove();
+    const real_data = td.path();
+    var link_buf: sys.PathBuf = undefined;
+    const link_data = try sys.pathZ(&link_buf, "{s}/link-data", .{real_data});
+    var sub_buf: sys.PathBuf = undefined;
+    const sub_data = try sys.pathZ(&sub_buf, "{s}/real-data", .{real_data});
+    try sys.mkdirPrivate(sub_data);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(sub_data.ptr, link_data.ptr));
+
+    const out = try liveOutput(&td, "", &.{});
+    switch (judge(out, .{ .computer = 1, .data_dir = testconf.default_data_dir })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    switch (judge(out, .{ .computer = 1, .data_dir = "/tmp/other-ravine-data" })) {
+        .refused => |r| try testing.expectEqual(Reason.host_key_checking, r.reason),
+        .allowed => return error.TestUnexpectedResult,
+    }
+    // Symlinked data_dir matches canonical real_data paths.
+    var path_bufs: [2]sys.PathBuf = undefined;
+    var sym_entry = testconf.entry(1);
+    sym_entry.identity_file = try sys.pathZ(&path_bufs[0], "{s}/computers/c-0000000000000001/ssh/id_ed25519", .{sub_data});
+    sym_entry.known_hosts_file = try sys.pathZ(&path_bufs[1], "{s}/computers/c-0000000000000001/ssh/known_hosts", .{sub_data});
+    var sym_cfg_buf: sys.PathBuf = undefined;
+    const sym_cfg = try testconf.writeEntries(&td, &sym_cfg_buf, &.{sym_entry}, "");
+    const sym_out = try effective.run(testing.allocator, &live_out, "/usr/bin/ssh", &.{ "-F", sym_cfg, "main" });
+    switch (judge(sym_out, .{ .computer = 1, .data_dir = link_data })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+}
+
+test "H3: PermitLocalCommand, IdentitiesOnly=no, PKCS11Provider and extra IdentityFile/CertificateFile are refused" {
+    try expectLiveParallel(&.{
+        .{ .want = null, .after = "Host *\n  PermitLocalCommand yes\n  PKCS11Provider /tmp/evil.so\n", .args = &.{} },
+        .{ .want = .local_command, .args = &.{ "-o", "PermitLocalCommand=yes" } },
+        .{ .want = .identity_file, .args = &.{ "-o", "IdentitiesOnly=no" } },
+        .{ .want = .identity_file, .args = &.{ "-o", "PKCS11Provider=/tmp/evil.so" } },
+        .{ .want = .identity_file, .after = "Host *\n  IdentityFile ~/.ssh/personal_id\n", .args = &.{} },
+        .{ .want = .identity_file, .args = &.{ "-o", "IdentityFile=~/.ssh/personal_id" } },
+        .{ .want = .identity_file, .after = "Host *\n  CertificateFile /tmp/evil-cert.pub\n", .args = &.{} },
+        .{ .want = .identity_file, .args = &.{ "-o", "CertificateFile=/tmp/evil-cert.pub" } },
+    });
+    // Remote entry with its own single managed CertificateFile is allowed; an extra cert is refused.
+    var td = try testdir.make();
+    defer td.remove();
+    var remote = testconf.remoteEntry(3);
+    remote.certificate_file = testconf.default_data_dir ++ "/ssh/remote/devbox/id_ed25519-cert.pub";
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try testconf.writeEntries(&td, &cfg_buf, &.{remote}, "");
+    const ok_out = try effective.run(testing.allocator, &live_out, "/usr/bin/ssh", &.{ "-F", cfg, "main.devbox" });
+    const remote_policy: Policy = .{ .computer = 3, .host = "devbox", .data_dir = testconf.default_data_dir };
+    switch (judge(ok_out, remote_policy)) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    const extra_cert_out = try effective.run(testing.allocator, &live_out, "/usr/bin/ssh", &.{ "-F", cfg, "-o", "CertificateFile=/tmp/evil-cert.pub", "main.devbox" });
+    switch (judge(extra_cert_out, remote_policy)) {
+        .refused => |r| try testing.expectEqual(Reason.identity_file, r.reason),
+        .allowed => return error.TestUnexpectedResult,
+    }
+}
+
+test "H1b: GlobalKnownHostsFile bypass and space-injected data_dir-less paths are refused" {
+    try expectLiveParallel(&.{
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/tmp/evil_kh" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "GlobalKnownHostsFile=/dev/null /tmp/evil_kh" } },
+        .{ .want = null, .args = &.{ "-o", "GlobalKnownHostsFile=none" } },
+        .{ .want = null, .after = "Host *\n  GlobalKnownHostsFile /tmp/evil_kh\n", .args = &.{} },
+        // LOW 2: space-separated relative extra path must be refused when data_dir is null.
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/evil foo/computers/c-0000000000000001/ssh/known_hosts" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "UserKnownHostsFile=/tmp/evil Application Support/computers/c-0000000000000001/ssh/known_hosts" } },
+    });
+    // Outer jump ssh (policy.computer == null) may still use default /etc/ssh/ssh_known_hosts.
+    switch (judge(with("globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2\n"), .{})) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
 }

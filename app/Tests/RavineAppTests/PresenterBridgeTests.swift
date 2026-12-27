@@ -1,0 +1,806 @@
+import Foundation
+import Observation
+import RavineTestSupport
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineClient
+
+/// What the views are given by one presenter for every host, from a bridge that is told by the library alone:
+/// with no engine where none is needed, and against engine programs on their own sockets where one is.
+@Suite(.timeLimit(.minutes(2))) @MainActor struct PresenterBridgeTests {
+    // -----------------------------------------------------------------------------------------
+    // The words of the library
+    // -----------------------------------------------------------------------------------------
+
+    /// One action of each kind there is, and a rule and a setup of each shape.
+    static func everyAction() -> [UserAction] {
+        let print = String(repeating: "ab", count: 32)
+        let copyIn = ImportSpec(source: "/Users/me/app", dest: "work/app", includeIgnored: true, includeEnv: false, httpsRemotes: true)
+        return [
+            .setUpComputer(name: "web", networkMode: .limited), .setUpComputerWithCopyIn(name: "web", networkMode: .open, copyIn: copyIn),
+            .importFiles(computer: 3, spec: copyIn), .start(computer: 3), .stop(computer: 3), .pause(computer: 3), .resume(computer: 3),
+            .drop(computer: .max), .setNetworkMode(computer: 3, mode: .closed), .allowHost(computer: 3, host: "pypi.org"),
+            .revokeHost(computer: 3, host: "pypi.org"), .readHost(computer: 3, host: "pypi.org"), .unreadHost(computer: 3, host: "pypi.org"),
+            .addSecret(name: "KEY", allowedHosts: ["a.dev", "b.dev"], value: SecretBytes(copying: [1, 2, 3])),
+            .attachSecret(secret: 5, computer: 3, envVar: "TOKEN"), .detachSecret(secret: 5, computer: 3), .deleteSecret(secret: 5),
+            .createCheckpoint(computer: 3), .createCheckpoint(computer: 3, name: #"before "it" \ é"#),
+            .restoreCheckpoint(computer: 3, checkpoint: 8), .fork(computer: 3, checkpoint: 8, name: "try"), .approveLink(link: 6), .denyLink(link: 6),
+            .openPort(computer: 3, guestPort: 3000, kind: .forward), .openPort(computer: 3, guestPort: 0, kind: .preview), .closePort(port: 9),
+            .grantPorts(computer: 3, first: 3000, last: 3010), .revokePorts(computer: 3, first: 3000, last: 3010),
+            .setAskUnlisted(computer: 3, on: true), .answerAsk(computer: 3, fingerprint: print, line: 2, action: .allowAndAdd, revision: 4),
+            .dismissAsk(computer: 3, fingerprint: print, line: 2), .installExtension(computer: 3, id: "ollama", shownDigest: print),
+            .enableExtension(computer: 3, id: "ollama", shownDigest: print), .disableExtension(computer: 3, id: "ollama"),
+            .removeExtension(id: "ollama"), .grantService(computer: 3, port: 11434, name: "ollama"), .revokeService(computer: 3, port: 11434),
+            .addServiceRule(computer: 3, rule: Rule(
+                id: "no-cloud", action: .deny, host: "", method: "POST", path: "/api", reason: "No cloud.", service: 11434,
+                field: FieldMatch(key: "model", op: .suffix, values: ["-cloud", ":cloud"]))),
+            .addServiceRule(computer: 3, rule: Rule(id: "tools", action: .hold, host: "api.dev", tool: .versionedPrefix("web_"), extension: "x")),
+            .removeServiceRule(computer: 3, id: "no-cloud"),
+        ]
+    }
+
+    /// Every action the app has is a call the library reads whole, and comes back from it as the same action: what
+    /// it acts on, what it is and what is shown of it while it is under way.
+    @Test func everyActionIsACallTheLibraryReads() async throws {
+        #expect(Set(Self.everyAction().map(\.kind)) == Set(UserAction.Kind.allCases), "a kind of action has no call here")
+        // It has no engine: a call it reads is refused as unreachable, and one it does not as no call at all.
+        let p = try PresenterHandle.open(hosts: [.server(name: "far", SSHEndpoint(sshTarget: "-refused"))])
+        for action in Self.everyAction() {
+            let call = action.engineCall
+            do {
+                _ = try p.act(history: String(repeating: "0", count: 32), "call", call, secret: action.secretValue)
+                Issue.record("\(action.kind) was taken by no engine")
+            } catch { #expect(error.code == .engineUnreachable, "\(action.kind): \(call)") }
+            let back = try #require(UserAction(engineCall: call), "\(action.kind)")
+            #expect(back.kind == action.kind && back.key == action.key && back.ghostIntent == action.ghostIntent)
+            #expect(back.engineCall == call)
+        }
+        // The library does refuse what is none.
+        #expect(throws: RavineError.failed(.invalidArgument, message: "invalid_argument")) {
+            try p.act("call", .of("computers", .of("start", .members(["computer": .uint(1), "later": .bool(true)]))))
+        }
+        #expect(UserAction(engineCall: .of("computers", .of("later", .members([:])))) == nil)
+        #expect(UserAction(engineCall: .null) == nil)
+        try await p.close()
+    }
+
+    /// The ends and the phases the library says, as the views look them up.
+    @Test func actionsAreShownAsTheStoreShowsThem() throws {
+        func action(_ id: UInt64, _ of: UserAction, _ rest: [String: JSONValue]) -> JSONValue {
+            .members(["id": .uint(id), "call": of.engineCall].merging(rest) { $1 })
+        }
+        func ended(_ how: String, _ code: Int64 = 0, isPast: Bool = false) -> [String: JSONValue] {
+            ["phase": .string("sending"), "end": .string(how), "code": .int(code), "is_past": .bool(isPast)]
+        }
+        let accepted = JSONValue.of("computer", .members(["op": .uint(70), "computer": .uint(9)]))
+        let said = PresenterActions(.members([
+            "ended": .array([
+                action(1, .start(computer: 1), ended("refused", 16)), action(2, .stop(computer: 1), ended("done")),
+                action(3, .deleteSecret(secret: 4), ended("failed", 34, isPast: true)), action(4, .denyLink(link: 2), ended("unknown")),
+                action(5, .setUpComputer(name: "b", networkMode: .open), ended("done").merging(["phase": .string("accepted"), "accepted": accepted]) { $1 }),
+            ]),
+            "under_way": .array([
+                action(6, .pause(computer: 2), ["phase": .string("sending")]),
+                action(7, .setUpComputer(name: "a", networkMode: .limited), ["phase": .string("accepted"), "op": .uint(70), "accepted": accepted]),
+                action(8, .closePort(port: 5), ["phase": .string("accepted"), "op": .null, "accepted": .of("unchanged"), "guest_port": .uint(3000)]),
+                action(9, .removeServiceRule(computer: 2, id: "r"), ["phase": .string("unknown_outcome"), "host": .string("pypi.org")]),
+            ]),
+        ]))
+        let states = ActionStates(said)
+        #expect(states.underWay.map(\.id.value) == [6, 7, 8, 9])
+        #expect(states[.computer(2)]?.phase == .sending)
+        #expect(states[.newComputer(name: "a")]?.waitingOp == 70)
+        #expect(states[.port(5)]?.intent == .closePort(guestPort: 3000))
+        #expect(states[.serviceRule(computer: 2, id: "r")]?.isUnknown == true)
+        #expect(states[.serviceRule(computer: 2, id: "r")]?.intent == .removeServiceRule(id: "r", host: "pypi.org"))
+        // The last end on a computer, not the one before it; and one that is past, by its number alone.
+        #expect(states.lastEnd(.computer(1))?.id == ActionID(value: 2))
+        #expect(states.lastEnd(.secret(4)) == nil)
+        guard case .ended(let past)? = states[ActionID(value: 3)] else { throw E2EFailure("the end is not known") }
+        #expect(past.end == .failed(.driverFailed))
+        guard case .ended(let refused)? = states[ActionID(value: 1)] else { throw E2EFailure("the end is not known") }
+        #expect(refused.end == .refused(.failed(.invalidState, message: "invalid_state")))
+        #expect(states.lastEnd(.link(2))?.end == .unknown)
+        guard case .done(let done)? = states.lastEnd(.newComputer(name: "b"))?.end else { throw E2EFailure("it is not done") }
+        #expect(done == RavineAcceptedResult(op: 70, computer: 9))
+    }
+
+    @Test func aHostIsSaidToStandAsAStoreIs() throws {
+        func host(_ rest: String) throws -> PresenterHost {
+            try RavineJSON.decodeText(PresenterHost.self, from: Data(#"{"index":0,"is_followed":true,\#(rest)}"#.utf8))
+        }
+        #expect(try host(#""phase":"connecting","reason":"none","code":0"#).connectionState == .disconnected(lastError: nil))
+        #expect(try host(#""phase":"disconnected","reason":"none","code":2"#).connectionState
+            == .disconnected(lastError: .failed(.versionUnsupported, message: "version_unsupported")))
+        #expect(try host(#""phase":"live","reason":"none","code":0"#).connectionState == .live)
+        for (word, reason) in [
+            ("reconnected", ResyncReason.reconnected), ("outcome_unknown", .outcomeUnknown), ("history_changed", .historyMismatch),
+            ("session_evicted", .sessionEvicted),
+        ] { #expect(try host(#""phase":"resyncing","reason":"\#(word)","code":0"#).connectionState == .resyncing(reason: reason)) }
+
+        let shown = try host(#"""
+            "phase":"live","reason":"none","code":0,"recorder_state":"running","recorder_lag":3,"history":"h","secrets":2,"computers":[
+            {"id":1,"name":"a","state":"paused","network_mode":"limited","pause_cause":"disk_full","waiting_links":2,"refused":4,"has_gap":true,
+             "record_code":0,"check":{"is_unchecked":false,"bad_seq":7,"checked_lines":9}},
+            {"id":2,"name":"b","state":"running","network_mode":"open","waiting_links":0,"check":{"is_unchecked":true,"failure":"record_behind"}}]
+            """#)
+        let summary = shown.summary
+        #expect(summary.totalWaitingLinks == 2 && summary.secretCount == 2 && summary.recorderLag == 3)
+        #expect(summary.computers.map(\.hasVerifyFailure) == [true, false])
+        #expect(summary.computers.first?.recentRefusedCount == 4 && summary.computers.first?.pauseCause == .diskFull)
+        // In the words `ComputerFeed` says them.
+        let feed = ComputerFeed(id: 1)
+        feed.settleVerify(.success(RecordVerify(ok: false, checkedLines: 9, firstBadSeq: 7)))
+        #expect(VerifyPin(try #require(shown.computers?[0].check)) == feed.verifyFailure)
+        let unchecked = ComputerFeed(id: 2)
+        unchecked.settleVerify(.failure(.failed(.recordBehind, message: "")))
+        #expect(VerifyPin(try #require(shown.computers?[1].check)) == unchecked.verifyFailure)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // What moves on
+    // -----------------------------------------------------------------------------------------
+
+    /// A bridge that follows nothing it can reach, whose every read is listed.
+    @MainActor private struct Alone {
+        let bridge: PresenterBridge
+        let reads = Reads()
+
+        final class Reads { var all: [PresenterTopics] = [] }
+
+        init() throws {
+            bridge = try PresenterBridge(hosts: [(.local, .local(dataDirectory: "/nonexistent/ravine-bridge"))])
+            bridge.readObserver = { [reads] in reads.all.append($0) }
+        }
+    }
+
+    /// Only what moved on is read again: a view shown reads no fleet, and a host followed no record.
+    @Test func onlyWhatMovedOnIsReadAgain() async throws {
+        let alone = try Alone()
+        let bridge = alone.bridge, reads = alone.reads
+        try await waitUntil("the host is shown out of reach") { bridge.host(.local)?.phase == .disconnected }
+        // It tries again by and by, and says each time how it went.
+        #expect(Set(reads.all) == [.fleet])
+
+        reads.all = []
+        let before = bridge.recordVersion
+        try bridge.show(PresenterView(computer: 1, lens: .network))
+        try await waitUntil("the view moved the record on") { bridge.recordVersion > before }
+        #expect(reads.all.filter { $0 != .fleet } == [.record])
+        #expect(bridge.view.computer == 1 && bridge.shownHost == .local)
+
+        // The same view again is nothing new.
+        reads.all = []
+        try bridge.show(PresenterView(computer: 1, lens: .network))
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(reads.all.allSatisfy { $0 == .fleet })
+
+        // A job moves on what is under way, and nothing that is listed.
+        reads.all = []
+        let hosts = try await bridge.local("hosts_read", ["data_dir": .string("/nonexistent/ravine-bridge")], as: HostsList.self)
+        #expect(hosts.hosts.isEmpty && hosts.whole)
+        #expect(!reads.all.isEmpty && reads.all.allSatisfy { $0 == .actions || $0 == .fleet })
+        #expect(bridge.readError == nil)
+        try await bridge.close()
+    }
+
+    /// A view that read something is drawn again when that moved on, and not when something else did.
+    @Test func aViewIsToldOfWhatItReadAlone() async throws {
+        let bridge = try Alone().bridge
+        try await waitUntil("the host is shown") { !bridge.fleet.hosts.isEmpty }
+        func watched(_ read: () -> Void) -> () -> Bool {
+            final class Told: @unchecked Sendable { var isTold = false }
+            let told = Told()
+            withObservationTracking(read) { told.isTold = true }
+            return { told.isTold }
+        }
+        let ofRecord = watched { _ = try? bridge.feedMeta(computer: 1) }
+        let ofHistory = watched { _ = try? bridge.historyRows(count: 5) }
+        let ofAnswers = watched { _ = try? bridge.kept(.secrets) }
+        let ofActions = watched { _ = bridge.actions[ActionKey.computer(1)] }
+        // A line looked at is another view, and no other answer to any of these but the record's.
+        try bridge.show(PresenterView(computer: 1, selected: 7))
+        try await waitUntil("the view that read the record is told") { ofRecord() }
+        #expect(!ofHistory() && !ofAnswers() && !ofActions())
+        try await bridge.close()
+    }
+
+    @Test func aHostIsFollowedReachedOtherwiseAndLetGoOf() async throws {
+        let bridge = try Alone().bridge
+        let devbox = HostID.remote("devbox")
+        try bridge.follow(devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused")))
+        try await waitUntil("it is followed") { bridge.host(devbox)?.isFollowed == true }
+        #expect(bridge.hosts == [.local, devbox] && bridge.host(devbox)?.name == "devbox")
+        try bridge.show(PresenterView(computer: 4), on: devbox)
+        #expect(bridge.shownHost == devbox)
+
+        // Reached so already, nothing is done; reached otherwise, it is another connection, which shows on.
+        let number = bridge.view.host
+        try bridge.follow(devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused")))
+        #expect(bridge.view.host == number)
+        try bridge.follow(devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused", remoteRavinePath: "/opt/ravine")))
+        #expect(bridge.view.host != number && bridge.view.computer == 4 && bridge.shownHost == devbox)
+        try await waitUntil("the one before is let go of") { bridge.fleet.hosts.first { $0.index == number }?.isFollowed == false }
+
+        try bridge.unfollow(devbox)
+        #expect(bridge.hosts == [.local] && bridge.shownHost == .local && bridge.view.computer == nil)
+        #expect(bridge.host(devbox) == nil)
+        #expect(throws: RavineError.failed(.invalidArgument, message: "devbox is not followed")) { try bridge.show(PresenterView(), on: devbox) }
+        try await bridge.close()
+    }
+
+    /// With no state shown there is no history to hold an action to: none is sent, and its secret is zeros.
+    @Test func nothingIsAskedOfAStateNobodySaw() async throws {
+        let bridge = try Alone().bridge
+        let secret = SecretBytes(copying: Array("TOPSECRET_ALPHA_9999".utf8))
+        #expect(try bridge.act(.addSecret(name: "KEY", allowedHosts: ["a.dev"], value: secret)) == .notStarted(.notConnected))
+        #expect(secret.isWiped && secret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        #expect(try bridge.act(inOrder: [.start(computer: 1)]) == .notStarted(.notConnected))
+        #expect(try bridge.preview(computer: 1, guestPort: 80) == .notStarted(.notConnected))
+        await #expect(throws: RavineError.failed(.engineUnreachable, message: "preview_key")) { try await bridge.previewKey(port: 1) }
+        // A step of a sequence hands over no value, and loses it all the same.
+        let step = SecretBytes(copying: [1, 2, 3])
+        #expect(throws: RavineError.self) { try bridge.act(inOrder: [.addSecret(name: "KEY", allowedHosts: ["a.dev"], value: step)]) }
+        #expect(step.isWiped)
+        try await bridge.close()
+        let late = SecretBytes(copying: [1, 2, 3])
+        #expect(try bridge.act(.addSecret(name: "KEY", allowedHosts: ["a.dev"], value: late), history: String(repeating: "0", count: 32)) == .notStarted(.notConnected))
+        #expect(late.isWiped)
+    }
+
+    /// Whoever waits for a job is told as the bridge closes, before the job ends, and nobody waits after.
+    @Test func aCloseAnswersWhoeverWaitsForAJob() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // The job lasts until `goOn` is there: this stands in for `ssh`.
+        let ssh = folder.appendingPathComponent("ssh"), goOn = folder.appendingPathComponent("go-on")
+        try Data("#!/bin/sh\nwhile [ ! -e '\(goOn.path)' ]; do sleep 0.02; done\nexit 255\n".utf8).write(to: ssh)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
+        defer { try? Data().write(to: goOn) }
+
+        let bridge = try Alone().bridge
+        var said: RavineError??
+        let waits = Task {
+            do {
+                _ = try await bridge.local(
+                    "server_check", ["ssh_target": .string("devbox"), "local_version": .string("1"), "ssh_path": .string(ssh.path)], as: PresenterNoAnswer.self)
+                said = .some(nil)
+            } catch { said = error as? RavineError }
+        }
+        try await waitUntil("the job is under way") { bridge.activity.jobs.contains { $0.state == .underWay } }
+        #expect(said == nil)
+        let closes = Task { try await bridge.close() }
+        try await waitUntil("whoever waits is told") { said != nil }
+        #expect(said == .some(.failed(.handleClosed, message: "the presenter is closed")))
+        #expect(bridge.isClosed)
+        try Data().write(to: goOn)
+        await waits.value
+        try await closes.value
+        await #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed")) {
+            try await bridge.local("hosts_read", [:], as: PresenterNoAnswer.self)
+        }
+    }
+
+    /// A job asked for as a close begins is refused: nothing would ever say that it ended. The close holds the main
+    /// actor until it waits, and what is asked for has it right after.
+    @Test func aJobAskedForAsTheBridgeClosesIsRefused() async throws {
+        for round in 0..<40 {
+            let bridge = try Alone().bridge
+            var said: RavineError??
+            var wasOpen: Bool?
+            // Whatever of the close leaves the main actor comes late, behind all else.
+            let closes = Task(priority: .background) { try await bridge.close() }
+            Task {
+                wasOpen = !bridge.handle.isClosed
+                do {
+                    _ = try await bridge.local("hosts_read", ["data_dir": .string("/nonexistent/ravine-bridge")], as: HostsList.self)
+                    said = .some(nil)
+                } catch { said = error as? RavineError }
+            }
+            try await waitUntil("round \(round) is answered", timeout: .seconds(3)) { said != nil }
+            #expect(said == .some(.failed(.handleClosed, message: "the presenter is closed")))
+            #expect(wasOpen == false, "the presenter still took jobs once its close began")
+            try await closes.value
+        }
+    }
+
+    /// Nothing is done by a bridge that closed, and each function says so: also one that would have nothing to do.
+    @Test func aClosedBridgeRefusesWhateverItIsAsked() async throws {
+        let bridge = try Alone().bridge
+        let config = PresenterHostConfig.local(dataDirectory: "/nonexistent/ravine-bridge")
+        try await bridge.close()
+        let calls: [(String, () throws -> Void)] = [
+            ("show", { try bridge.show(bridge.view) }), ("follow", { try bridge.follow(.local, config) }),
+            ("unfollow", { try bridge.unfollow(.remote("nobody")) }), ("readOlder", { try bridge.readOlder(lines: 1) }),
+            ("readAgain", { try bridge.readAgain() }), ("reconnect", { try bridge.reconnect() }),
+            ("dismissImport", { try bridge.dismissImport(computer: 1) }),
+        ]
+        for (name, call) in calls {
+            #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed"), "\(name)") { try call() }
+        }
+        #expect(bridge.hosts == [.local])
+    }
+
+    /// A host listed twice is followed once, by the first way it is reached: nobody could let go of the other.
+    @Test func aHostListedTwiceIsFollowedOnce() async throws {
+        let devbox = HostID.remote("devbox")
+        let bridge = try PresenterBridge(hosts: [
+            (.local, .local(dataDirectory: "/nonexistent/ravine-bridge")), (.local, .local(dataDirectory: "/nonexistent/ravine-bridge-2")),
+            (devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused"))),
+        ])
+        #expect(try bridge.handle.fleet().hosts.map(\.name) == [nil, "devbox"])
+        try bridge.show(PresenterView(), on: devbox)
+        #expect(bridge.view.host == 1 && bridge.shownHost == devbox)
+        try await bridge.close()
+    }
+
+    /// A host that cannot be let go of is followed still, and can be let go of again.
+    @Test func aHostNotLetGoOfIsFollowedStill() async throws {
+        let bridge = try Alone().bridge
+        // The presenter goes without the bridge: every call of it fails from here on.
+        try await bridge.handle.close()
+        #expect(throws: RavineError.failed(.handleClosed, message: "the presenter is closed")) { try bridge.unfollow(.local) }
+        #expect(bridge.hosts == [.local] && bridge.shownHost == .local)
+        try await bridge.close()
+    }
+
+    /// A host reached otherwise that cannot be shown there is followed as before, by one connection alone.
+    @Test func aHostThatCannotBeShownAnewIsFollowedAsBefore() async throws {
+        let bridge = try Alone().bridge
+        let devbox = HostID.remote("devbox")
+        let otherwise = PresenterHostConfig.server(name: "devbox", SSHEndpoint(sshTarget: "-refused", remoteRavinePath: "/opt/ravine"))
+        try bridge.follow(devbox, .server(name: "devbox", SSHEndpoint(sshTarget: "-refused")))
+        try bridge.show(PresenterView(computer: 4), on: devbox)
+        let number = bridge.view.host
+        let failure = RavineError.failed(.invalidInput, message: "not shown")
+        bridge.beforeShow = { () throws(RavineError) in throw failure }
+        #expect(throws: failure) { try bridge.follow(devbox, otherwise) }
+        #expect(try bridge.handle.fleet().hosts.filter(\.isFollowed).map(\.index) == [0, number])
+        #expect(bridge.shownHost == devbox && bridge.view.host == number)
+
+        // Asked for again, it is reached so.
+        bridge.beforeShow = nil
+        try bridge.follow(devbox, otherwise)
+        #expect(bridge.shownHost == devbox && bridge.view.host != number && bridge.view.computer == 4)
+        #expect(try bridge.handle.fleet().hosts.filter(\.isFollowed).map(\.index) == [0, bridge.view.host])
+        try await bridge.close()
+    }
+
+    /// Why one thing could not be read stands until that one is read, whatever else is read meanwhile.
+    @Test func aReadThatFailedIsSaidUntilItIsReadAgain() async throws {
+        let far = HostID.remote("far")
+        let bridge = try PresenterBridge(hosts: [
+            (far, .server(name: String(repeating: "n", count: 100_000), SSHEndpoint(sshTarget: "-refused"))),
+        ])
+        var saidAt: [PresenterTopics: Int32?] = [:]
+        bridge.readObserver = { [unowned bridge] topic in if saidAt[topic] == nil { saidAt[topic] = .some(bridge.readError?.code?.rawCode) } }
+        // The fleet alone is longer than that, and moved on together with the jobs.
+        bridge.handle.bufferMax = 70_000
+        _ = try bridge.handle.act("local", .members(["op": .string("hosts_read"), "args": .members(["data_dir": .string("/nonexistent/ravine-bridge")])]))
+        try await waitUntil("both are read") { saidAt[.fleet] != nil && saidAt[.actions] != nil }
+        #expect(saidAt[.fleet] == .some(1012) && saidAt[.actions] == .some(1012))
+        #expect(bridge.fleet.hosts.isEmpty)
+
+        bridge.handle.bufferMax = PresenterHandle.bufferMax
+        try bridge.reconnect()
+        try await waitUntil("the fleet is read") { !bridge.fleet.hosts.isEmpty }
+        #expect(bridge.readError == nil)
+        try await bridge.close()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The fleet's
+    // -----------------------------------------------------------------------------------------
+
+    /// The fleet makes its presenter when it is first asked for, has it follow the servers it does, and lets go of
+    /// it with a quit.
+    @Test func theFleetKeepsItsPresenterInStep() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        var made: [[String]] = []
+        let engine = FakeEngine()
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: engine), registry: registry,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) }, cliLinkReader: FleetHarness.noCliLink,
+            presenterFactory: { servers throws(RavineError) in
+                made.append(servers.map(\.name))
+                // No server is reached: `ssh` refuses the address before it looks for any.
+                return try PresenterBridge(
+                    hosts: [(.local, .local(dataDirectory: folder.path))] + servers.map { ($0.id, .server(name: $0.name, SSHEndpoint(sshTarget: "-refused"))) })
+            })
+        #expect(made.isEmpty, "a presenter nobody asked for connects to every host twice")
+        let bridge = try #require(try fleet.presenter())
+        #expect(try fleet.presenter() === bridge)
+        #expect(made == [["devbox"]] && bridge.hosts == [.local, .remote("devbox")])
+
+        try await fleet.removeHost("devbox")
+        #expect(bridge.hosts == [.local])
+        #expect(fleet.presenterErrors.isEmpty)
+
+        // A quit that could not stop the computers closed it, and the person stays: the fleet has another.
+        #expect(await bridge.close(carryingOut: .stopComputersAndQuit, within: .milliseconds(50)) == .failed(UserText.notConnected))
+        let another = try #require(try fleet.presenter())
+        #expect(another !== bridge && !another.isClosed && another.hosts == [.local])
+        #expect(made == [["devbox"], []])
+
+        await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+        #expect(another.isClosed)
+        #expect(try fleet.presenter() == nil, "one is made after the quit")
+        await fleet.closePresenter()
+        // A fleet made with none has none.
+        let without = FleetStore(
+            local: FleetHarness.store(of: engine), registry: nil, transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) },
+            cliLinkReader: FleetHarness.noCliLink)
+        #expect(try without.presenter() == nil)
+    }
+
+    /// A presenter that is closed follows nobody, which is nothing to say of a server: the one made in its place
+    /// follows it, and what was said of the one before goes with that one.
+    @Test func theFleetSaysNothingOfAPresenterThatIsClosed() async throws {
+        let engine = FakeEngine()
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: engine), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) }, cliLinkReader: FleetHarness.noCliLink,
+            presenterFactory: { servers throws(RavineError) in
+                try PresenterBridge(
+                    hosts: [(.local, .local(dataDirectory: "/nonexistent/ravine-bridge"))]
+                        + servers.map { ($0.id, .server(name: $0.name, SSHEndpoint(sshTarget: "-refused"))) })
+            })
+        let first = try #require(try fleet.presenter())
+        try await first.close()
+        try await fleet.addHost(HostEntry(name: "devbox", sshTarget: "me@devbox"))
+        #expect(fleet.presenterErrors.isEmpty)
+        let second = try #require(try fleet.presenter())
+        #expect(second !== first && second.hosts == [.local, .remote("devbox")])
+
+        // One that fails while it is open is said, until another takes its place.
+        try await second.handle.close()
+        try await fleet.addHost(HostEntry(name: "far", sshTarget: "me@far"))
+        #expect(fleet.presenterErrors.keys.sorted() == [.remote("far")])
+        try await second.close()
+        let third = try #require(try fleet.presenter())
+        #expect(third.hosts == [.local, .remote("devbox"), .remote("far")])
+        #expect(fleet.presenterErrors.isEmpty)
+        await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Quitting
+    // -----------------------------------------------------------------------------------------
+
+    /// What a quit does through a presenter is what it does through the store (`QuitPlan.decide`): computers that
+    /// may run are stopped or said not to be, and an engine known to be idle is waited for by nobody.
+    @Test func aQuitOutOfReachEndsAsTheStoresDoes() async throws {
+        func projection(_ states: [ComputerState]) -> RavineProjection {
+            Wire.projection(FakeState(
+                history: Wire.historyHex(1), seq: 1,
+                computers: states.enumerated().map { FakeState.Computer(id: UInt64($0.offset + 1), name: "c\($0.offset)", state: $0.element, networkMode: .limited) }))
+        }
+        let cases: [(QuitPlan, PresenterQuitMode?)] = [
+            (.decide(isLive: false, projection: nil, savedBehavior: .stopComputers), .stopAll),
+            (.decide(isLive: false, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
+            (.decide(isLive: false, projection: projection([.stopped]), savedBehavior: .stopComputers), .stopIdle),
+            (.decide(isLive: false, projection: projection([.running]), savedBehavior: .keepRunning), .stopIdle),
+            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .keepRunning), .detach),
+            (.decide(isLive: true, projection: projection([.stopped]), savedBehavior: .ask), .stopIdle),
+            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .stopComputers), .stopAll),
+            (.decide(isLive: true, projection: projection([.running]), savedBehavior: .ask), nil),
+        ]
+        for (plan, mode) in cases { #expect(plan.presenterQuitMode == mode, "\(plan)") }
+
+        // Both wait for an engine that is away, for as long as they are given, and say the same of it.
+        let store = RavineStore(clientFactory: { () throws(RavineError) in throw .failed(.engineUnreachable, message: "") }, reconnectBackoff: FleetHarness.backoff)
+        store.start()
+        let limit = Duration.milliseconds(200)
+        let ofStore = await QuitStopCoordinator.stopAllComputers(in: store, timeout: limit)
+        await store.stop()
+        let began = ContinuousClock.now
+        let ofBridge = try await Alone().bridge.close(carryingOut: .stopComputersAndQuit, within: limit)
+        #expect(ContinuousClock.now - began >= .milliseconds(190))
+        #expect(ofBridge == ofStore && ofStore == .failed(UserText.notConnected))
+
+        // One known to be idle, or left running, is waited for by neither.
+        for plan in [QuitPlan.quitUnconnected, .keepRunningAndQuit] {
+            #expect(try await Alone().bridge.close(carryingOut: plan, within: .seconds(60)) == .allStopped)
+        }
+        let kept = try Alone().bridge
+        #expect(await kept.close(carryingOut: .prompt(ActiveComputersSummary(projection: projection([.running]))), within: .seconds(1)) == .cancelled)
+        #expect(!kept.isClosed)
+        try await kept.close()
+    }
+
+    /// An engine that answers no more is waited for until the time is over, and that is what is said.
+    @Test func aQuitSaysThatTheTimeIsOver() async throws {
+        try await Engines.run(["": .local]) { on in
+            _ = try await on.done(.setUpComputer(name: "runs", networkMode: .limited))
+            _ = try await on.done(.start(computer: 1))
+            on.engines[""]?.pause()
+            defer { on.engines[""]?.goOn() }
+            #expect(await on.bridge.close(carryingOut: .stopComputersAndQuit, within: .milliseconds(300))
+                == .failed("Timed out waiting for every computer to stop."))
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Against engines, on their sockets
+    // -----------------------------------------------------------------------------------------
+
+    /// Two engines followed by one bridge: what one shows, takes and says is of that one alone.
+    @Test func twoEnginesAreDrivenThroughOnePresenter() async throws {
+        try await Engines.run(["": .local, "devbox": .remote("devbox")]) { on in
+            let bridge = on.bridge, devbox = HostID.remote("devbox")
+            #expect(bridge.host(.local)?.history != bridge.host(devbox)?.history)
+            let here = try await on.done(.setUpComputer(name: "here", networkMode: .limited))
+            #expect(here.computer == 1)
+            // An action of a host that is not the one shown is asked in that host's own history.
+            guard case .started(let there) = try bridge.act(.setUpComputer(name: "there", networkMode: .open), on: devbox) else { throw E2EFailure("not started") }
+            try await waitUntil("both computers are shown") {
+                bridge.host(.local)?.computers?.map(\.name) == ["here"] && bridge.host(devbox)?.computers?.map(\.name) == ["there"]
+                    && bridge.host(devbox)?.computers?.first?.state == .stopped
+            }
+            #expect(bridge.projection?.computers.map(\.name) == ["here"])
+            #expect(bridge.actions[there] == nil, "an action of another host is shown for this one")
+
+            try bridge.show(PresenterView(computer: 1, docks: [.checkpoints(computer: 1)], pollsFleet: true), on: devbox)
+            #expect(bridge.projection?.computers.map(\.name) == ["there"])
+            guard case .ended(let ended)? = bridge.actions[there] else { throw E2EFailure("the action is not shown") }
+            #expect(ended.key == .newComputer(name: "there"))
+            _ = try await on.done(.start(computer: 1))
+            _ = try await on.done(.createCheckpoint(computer: 1, name: "first"))
+            try await waitUntil("the checkpoint is listed") { (try? bridge.kept(.checkpoints(computer: 1)).value?.map(\.label)) == ["first"] }
+            #expect(bridge.host(.local)?.computers?.map(\.state) == [.stopped])
+            #expect(bridge.host(devbox)?.computers?.map(\.state) == [.running])
+
+            // One engine goes, and the other is driven on; it comes back, and shows what it showed.
+            on.engines["devbox"]?.terminate()
+            try await waitUntil("the loss is shown") { if case .disconnected = bridge.host(devbox)?.connectionState { true } else { false } }
+            #expect(try bridge.act(.stop(computer: 1)) == .notStarted(.notConnected))
+            #expect(bridge.projection?.computers.map(\.name) == ["there"], "what was shown goes with the connection")
+            guard case .started = try bridge.act(.start(computer: 1), on: .local) else { throw E2EFailure("not started") }
+            try await waitUntil("the other goes on") { bridge.host(.local)?.computers?.first?.state == .running }
+            try on.start("devbox")
+            try await waitUntil("it is followed again") { bridge.host(devbox)?.connectionState == .live }
+            #expect(bridge.readError == nil)
+        }
+    }
+
+    /// Once the last host is let go of, nothing of it is shown, nor read again as its connection ends; one followed
+    /// after it can be shown.
+    @Test func nothingIsShownOnceTheLastHostIsLetGoOf() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            _ = try await on.done(.setUpComputer(name: "last", networkMode: .limited))
+            #expect(bridge.projection != nil && bridge.activity != .none && bridge.actions != ActionStates())
+            try bridge.unfollow(.local)
+            @MainActor func isNothingShown() -> Bool {
+                bridge.projection == nil && bridge.activity == .none && bridge.actions == ActionStates() && bridge.readError == nil
+            }
+            #expect(isNothingShown())
+            #expect(bridge.hosts.isEmpty && bridge.shownHost == nil && bridge.host(.local) == nil)
+            try await waitUntil("its connection ended") { bridge.fleet.hosts.first?.isFollowed == false }
+            // A job has the actions read again, and the state is as the presenter kept it.
+            _ = try await bridge.local("hosts_read", ["data_dir": .string("/nonexistent/ravine-bridge")], as: HostsList.self)
+            #expect(isNothingShown())
+
+            try bridge.follow(.local, .local(dataDirectory: on.folders[""]!.data))
+            try bridge.show(PresenterView(), on: .local)
+            try await waitUntil("it is shown again") { bridge.projection?.computers.map(\.name) == ["last"] }
+        }
+    }
+
+    /// Everything a window asks of one engine, through the bridge alone: actions, a sequence, a secret, a preview
+    /// and its key, an export, the record, History and what is drawn of it.
+    @Test func aWindowDrivesAnEngineThroughTheBridgeAlone() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            let main = try #require(try await on.done(.setUpComputer(name: "main", networkMode: .limited)).computer)
+            try bridge.show(PresenterView(computer: main, lens: .network, docks: [.secrets, .checkpoints(computer: main)], pollsFleet: true))
+            _ = try await on.done(.start(computer: main))
+
+            let value = SecretBytes(copying: Array("TOPSECRET_ALPHA_9999".utf8))
+            let added = try await on.done(.addSecret(name: "KEY", allowedHosts: ["a.dev"], value: value))
+            #expect(value.isWiped && value.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+            let secret = try #require(added.secret)
+
+            // Three calls in order: the host is allowed, then read, then the secret attached.
+            let attach = try bridge.attach(secret: secret, computer: main, envVar: "TOKEN", allow: true, read: true)
+            guard case .started(let sequence) = attach else { throw E2EFailure("not started: \(attach)") }
+            try await waitUntil("the secret is attached") { bridge.activity.sequences.first { $0.id == sequence.value }?.state == .done }
+            #expect(bridge.activity.sequences.first { $0.id == sequence.value }?.steps == 3)
+            #expect(bridge.projection?.attachments.map(\.envVar) == ["TOKEN"])
+            #expect(bridge.projection?.computer(main)?.hosts == ["a.dev"] && bridge.projection?.computer(main)?.readHosts == ["a.dev"])
+
+            // One action at a time on a computer: the second is told of the first.
+            guard case .started(let pausing) = try bridge.act(.pause(computer: main)) else { throw E2EFailure("not started") }
+            #expect(try bridge.act(.stop(computer: main)) == .notStarted(.alreadyUnderWay(pausing)))
+            try await waitUntil("it is paused") { bridge.projection?.computer(main)?.state == .paused && bridge.actions[ActionKey.computer(main)] == nil }
+            _ = try await on.done(.resume(computer: main))
+
+            // The preview and its key, which leaves nothing where it was read.
+            guard case .started = try bridge.preview(computer: main, guestPort: 3000) else { throw E2EFailure("not started") }
+            try await waitUntil("the preview is open") { bridge.projection?.ports.contains { $0.kind == .preview && $0.state == .open } == true }
+            let port = try #require(bridge.projection?.ports.first { $0.kind == .preview })
+            #expect(try await bridge.previewKey(port: port.id) == .key(try #require(PreviewKeyText(String(repeating: "a", count: 64)))))
+            #expect(bridge.handle.withReadBuffer { !$0.isEmpty && $0.allSatisfy { $0 == 0 } })
+            #expect(!String(describing: bridge.activity).contains("aaaaaaaa"))
+            await #expect(throws: RavineError.failed(.unknownPort, message: "unknown_port")) { try await bridge.previewKey(port: 999) }
+
+            // The receipt that ends at a checkpoint with none before it, exported and drawn.
+            for line in [#"fact model_call {"model":"claude"}"#, #"report agent_note {"text":"needle"}"#] {
+                #expect(try on.engines[""]?.command("record \(main) \(line)") == "ok")
+            }
+            let cp = try #require(try await on.done(.createCheckpoint(computer: main, name: "one")).checkpoint)
+            let export = try await bridge.exportReceipt(.receipt(cp), format: .markdown, includeRecord: true, includeDiffs: false)
+            guard case .inlineText(let text) = export else { throw E2EFailure("the export was written") }
+            #expect(text.contains("claude"))
+            let folder = on.folders[""]!.exports
+            let written = try await bridge.exportReceipt(.receipt(cp), format: .markdown, includeRecord: false, includeDiffs: false, destPath: folder + "/r.md")
+            #expect(written == .written(path: folder + "/r.md") && FileManager.default.fileExists(atPath: folder + "/r.md"))
+            let scope = PresenterView.Scope(ReceiptSpan(endingAt: cp))
+            try bridge.show(PresenterView(computer: main, scope: scope, docks: [.receipt(computer: main, from: nil, to: cp)], pollsFleet: true))
+            try await waitUntil("the receipt is read") { (try? bridge.kept(.receipt(computer: main, from: nil, to: cp)).value?.summary.id) == cp }
+            try await waitUntil("its lines are held") { (try? bridge.receiptAperture(computer: main, scope: scope).counts[.model]) == 1 }
+
+            // A manifest that is none is an answer, and so is one the engine takes.
+            guard case .refused(let refusal) = try await bridge.importExtension(manifest: Data("{}".utf8)) else { throw E2EFailure("it was imported") }
+            #expect(refusal.code == .manifestRefused && !refusal.reason.isEmpty)
+
+            // The record, and History with what takes an entry of it back.
+            let rows = try bridge.recordRows(PresenterRecordWindow(computer: main, filter: .init(search: "needle"), count: 5)).rows
+            #expect(rows.count == 1)
+            _ = try await on.done(.setNetworkMode(computer: main, mode: .open))
+            @MainActor func newest() throws -> PresenterHistoryRow? { try bridge.historyRows(count: 1, computers: [main], categories: [.boundary]).rows.first }
+            // Its time comes with the line of the record that holds it.
+            try await waitUntil("History holds the change") {
+                (try? newest()).flatMap { $0 }.map { $0.title.contains("open") && $0.time != nil } == true
+            }
+            let entry = try #require(try newest())
+            let history = try #require(bridge.projection?.history)
+            #expect(entry.historyCategory == .boundary)
+            let revert = try #require(entry.revertAction(in: history))
+            #expect(revert == HistoryRevertAction(history: history, call: .setNetworkMode(computer: main, mode: .limited)))
+            _ = try await on.done(revert.action, history: revert.history)
+            #expect(bridge.projection?.computer(main)?.networkMode == .limited)
+        }
+    }
+
+    /// An engine rebuilt between what the person saw and what they ask: the numbers name other things there, and
+    /// nothing is done by them.
+    @Test func anActionIsHeldToTheHistoryItWasSeenIn() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            _ = try await on.done(.setUpComputer(name: "seen", networkMode: .limited))
+            let seen = try #require(bridge.projection?.history)
+            // From here on the main actor is held: the bridge shows what it did, as a window does that is not drawn yet.
+            on.engines[""]?.terminate()
+            try on.folders[""]?.wipeData()
+            try on.start("")
+            _ = try bridge.handle.act("reconnect")
+            let deadline = ContinuousClock.now + .seconds(20)
+            while try bridge.handle.projection(host: 0)?.history == seen {
+                guard ContinuousClock.now < deadline else { throw E2EFailure("the new history never came") }
+                usleep(2_000)
+            }
+            guard case .queued = try bridge.handle.act("call", UserAction.setUpComputer(name: "other", networkMode: .open).engineCall) else { throw E2EFailure("not queued") }
+            while try bridge.handle.projection(host: 0)?.computers.first?.state != .stopped {
+                guard ContinuousClock.now < deadline else { throw E2EFailure("the other computer was never made") }
+                usleep(2_000)
+            }
+            #expect(bridge.projection?.history == seen && bridge.projection?.computers.map(\.name) == ["seen"])
+            // Computer 1 is another now.
+            #expect(try bridge.act(.drop(computer: 1)) == .notStarted(.otherHistory))
+            #expect(try bridge.act(inOrder: [.start(computer: 1), .drop(computer: 1)]) == .notStarted(.otherHistory))
+            #expect(try bridge.preview(computer: 1, guestPort: 80) == .notStarted(.otherHistory))
+            await #expect(throws: RavineError.failed(.historyChanged, message: "history_changed")) { try await bridge.previewKey(port: 1) }
+            // Once it is shown, it is asked for in its own.
+            try await waitUntil("the new state is shown") { bridge.projection?.computers.map(\.name) == ["other"] }
+            _ = try await on.done(.start(computer: 1))
+        }
+    }
+
+    /// What the presenter draws of a record is what the app's own reading of the same lines draws.
+    @Test func whatIsDrawnIsWhatTheAppDrewItself() async throws {
+        try await Engines.run(["": .local]) { on in
+            let bridge = on.bridge
+            let main = try #require(try await on.done(.setUpComputer(name: "drawn", networkMode: .limited)).computer)
+            _ = try await on.done(.start(computer: main))
+            for i in 0..<9 {
+                for line in [
+                    #"fact model_call {"model":"claude-\#(i)\u001b"}"#, #"fact tool_call {"tool":"bash"}"#, #"fact file_change {"path":"/a/\#(i)","op":"write"}"#,
+                    #"fact host_reached {"host":"h\#(i).dev","way":"\#(i.isMultiple(of: 2) ? "refused" : "sni")"}"#, #"report agent_note {"text":"x"}"#,
+                ] { #expect(try on.engines[""]?.command("record \(main) \(line)") == "ok") }
+            }
+            let cp = try #require(try await on.done(.createCheckpoint(computer: main)).checkpoint)
+            let scope = PresenterView.Scope(from: nil, to: cp)
+            try bridge.show(PresenterView(computer: main, scope: scope, pollsFleet: true))
+            try await waitUntil("the receipt is cut") { (try? bridge.receiptAperture(computer: main, scope: scope).counts[.report]) == 9 }
+
+            // The same lines, read by the app's own client.
+            try RavineLibrary.ensureInitialized()
+            let client = try LiveRavineClient.open(dataDirectory: on.folders[""]!.data)
+            let entries = try client.recordEntries(RecordQuery(computer: main))
+            client.close()
+            let log = RecordLog(entries: entries)
+            let meta = try bridge.feedMeta(computer: main)
+            #expect(meta.lastSeq == log.lastSeq && meta.lines == log.lines.count && meta.reports == log.heldReportCount)
+
+            var series = GrainSeries()
+            for line in log.lines { series.append(line) }
+            let t0 = try #require(series.firstNs), t1 = try #require(log.lines.last?.timeNs)
+            #expect(meta.firstNs == t0)
+            for (columns, from, to, keepsLater) in [(1, t0, t1, false), (64, t0, t1, false), (7, t0 + (t1 - t0) / 3, t1 - (t1 - t0) / 3, true), (320, t0 - 1_000_000_000, t1, false)] {
+                let drawn = try bridge.grainProject(computer: main, columnCount: columns, t0: from, t1: to, keepsLater: keepsLater)
+                #expect(drawn == series.project(columnCount: columns, t0: from, t1: to, keepsLater: keepsLater), "\(columns) columns")
+            }
+            for later in [0, 60, 121, 299, 301, 4_000] as [Int64] {
+                let now = t1 + later * 1_000_000_000
+                #expect(try bridge.stratumCounts(computer: main, nowNs: now) == StratumProfile(log: log, nowNs: now), "\(later) s later")
+            }
+            let rows = try bridge.recordRows(PresenterRecordWindow(computer: main, count: 200)).rows
+            #expect(rows.map(\.entry) == entries.reversed())
+        }
+    }
+
+    /// Stop Computers and Quit, through the presenter: every computer stops, one that is paused too, and only then
+    /// is the quit over.
+    @Test func aQuitStopsEveryComputerFirst() async throws {
+        try await Engines.run(["": .local]) { on in
+            for name in ["runs", "paused", "stopped"] { _ = try await on.done(.setUpComputer(name: name, networkMode: .limited)) }
+            for computer in [1, 2] as [UInt64] { _ = try await on.done(.start(computer: computer)) }
+            _ = try await on.done(.pause(computer: 2))
+            #expect(await on.bridge.close(carryingOut: .stopComputersAndQuit, within: .seconds(20)) == .allStopped)
+            #expect(on.bridge.isClosed)
+            try RavineLibrary.ensureInitialized()
+            let client = try LiveRavineClient.open(dataDirectory: on.folders[""]!.data)
+            defer { client.close() }
+            #expect(try client.computersList().map(\.state) == [.stopped, .stopped, .stopped])
+        }
+    }
+}
+
+/// Engine programs, each on data of its own, followed by one bridge.
+@MainActor private final class Engines {
+    let bridge: PresenterBridge
+    let folders: [String: E2EFolder]
+    private(set) var engines: [String: EngineProcess] = [:]
+
+    private init(_ hosts: [String: HostID]) throws {
+        folders = try hosts.mapValues { _ in try E2EFolder() }
+        for (name, folder) in folders { engines[name] = try EngineProcess(.mock, dataDirectory: folder.data) }
+        let folders = folders
+        bridge = try PresenterBridge(hosts: hosts.sorted { $0.key < $1.key }.map { ($0.value, .local(dataDirectory: folders[$0.key]!.data)) })
+    }
+
+    static func run(_ hosts: [String: HostID], _ body: (Engines) async throws -> Void) async throws {
+        let on = try Engines(hosts)
+        var failure: (any Error)?
+        do {
+            try await waitUntil("every engine is followed") { hosts.values.allSatisfy { on.bridge.host($0)?.connectionState == .live } && on.bridge.projection != nil }
+            try await body(on)
+        } catch { failure = error }
+        try? await on.bridge.close()
+        for engine in on.engines.values { engine.terminate() }
+        for folder in on.folders.values { try folder.remove() }
+        if let failure { throw failure }
+    }
+
+    func start(_ name: String) throws { engines[name] = try EngineProcess(.mock, dataDirectory: folders[name]!.data) }
+
+    /// Asks the host shown for `action`, and waits until it is shown done.
+    func done(_ action: UserAction, history: String? = nil) async throws -> RavineAcceptedResult {
+        let asked = try bridge.act(action, history: history)
+        guard case .started(let id) = asked else { throw E2EFailure("\(action.kind) was not started: \(asked)") }
+        try await waitUntil("\(action.kind) ended") { if case .ended? = bridge.actions[id] { true } else { false } }
+        guard case .ended(let ended)? = bridge.actions[id], case .done(let accepted) = ended.end else {
+            throw E2EFailure("\(action.kind) ended \(String(describing: bridge.actions[id]))")
+        }
+        return accepted
+    }
+}

@@ -565,7 +565,7 @@ pub const Reading = packed struct(u6) {
     }
 
     /// The flags that can change how `path` reads: the others read it as they do cleared.
-    fn triggeredBy(path: []const u8) Reading {
+    pub fn triggeredBy(path: []const u8) Reading {
         var r: Reading = .{};
         var has_double_slash = false;
         var dots: usize = 0;
@@ -589,14 +589,14 @@ pub const Reading = packed struct(u6) {
         }
         if (path.len >= 2 and path[0] == '/') {
             const code: []const u8 = if (path.len >= 4 and path[1] == '%') path[2..4] else "";
-            r.leading_name = path[1] == '/' or path[1] == '\\' or std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c");
+            r.leading_name = path[1] == '/' or path[1] == '\\' or path[1] == ';' or std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c");
         }
         return r;
     }
 };
 
 /// The number of combinations of `Reading`'s flags.
-const readings_max = 1 << @bitSizeOf(Reading);
+pub const readings_max = 1 << @bitSizeOf(Reading);
 
 /// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
 /// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,
@@ -1785,6 +1785,8 @@ test "an empty segment before .. is read both collapsed and kept, as RFC 3986 an
         "/v1/public/x",
         "//v1/public/a%2Fb;p//../s\\../x",
         "/\\x/v1/admin",
+        "/;p/x/admin",
+        "/;p/x/v1/admin",
     }) |p| {
         var all_bufs: [readings_max][request_path_max]u8 = undefined;
         var all: [readings_max]?[]const u8 = undefined;
@@ -1808,7 +1810,7 @@ test "a path that starts with two slashes is read both whole and without its fir
         .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/admin" },
     };
     const listed_hosts = [_][]const u8{ "x.com", "y.com" };
-    for ([_][]const u8{ "//x/admin/users", "///x/admin/users", "/\\x/admin/users", "/\\/x/admin", "//x\\admin", "//x//admin", "//x/a/../admin", "//u:p@x:80/admin", "//admin", "//x/%61dmin", "/%2Fx/admin" }) |p| {
+    for ([_][]const u8{ "//x/admin/users", "///x/admin/users", "/\\x/admin/users", "/\\/x/admin", "//x\\admin", "//x//admin", "//x/a/../admin", "//u:p@x:80/admin", "//admin", "//x/%61dmin", "/%2Fx/admin", "/;p/x/admin" }) |p| {
         try testing.expectEqual(Action.deny, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).action.?);
         try testing.expectEqual(Action.hold, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "y.com", .method = "GET", .path = p }).action.?);
     }

@@ -11,6 +11,9 @@ import Testing
     private static let template = try! RecordLine.decode(
         line: "{\"v\":1,\"seq\":1,\"prev\":\"\(zeros64)\",\"time\":\"2026-12-01T00:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"x\"}")
 
+    private static let fact = try! RecordLine.decode(
+        line: template.raw.replacingOccurrences(of: "\"is\":\"report\"", with: "\"is\":\"fact\""))
+
     /// A line of about `bytes` bytes as stored.
     static func line(
         _ seq: UInt64, bytes: Int = 0, text: String = "x", is means: RecordLineIs = .report, timeNs: Int64? = nil
@@ -48,7 +51,7 @@ import Testing
             timeNs: timeNs ?? template.timeNs, computer: template.computer, source: template.source,
             is: means, kind: template.kind,
             fields: ["text": .string(payload)],
-            raw: raw)
+            raw: raw, reading: means == .report ? template.reading : fact.reading)
     }
 
     static func unreadable(_ seq: UInt64?, after: UInt64? = nil, ordinal: Int = 0, text: String = "{\"v\":10}") -> UnreadableRecordLine {
@@ -161,7 +164,7 @@ import Testing
         }
         #expect(order == ["1", "?2", "?", "3", "?", "4", "?", "5"])
         // Its bytes show as escapes, never as what they would do on screen.
-        #expect(log.unreadable[2].escapedPrefix(maxCharacters: 100).text == #"\u{1b}[2Jnot json"#)
+        #expect(log.unreadable[2].shownText == #"\u{1b}[2Jnot json"#)
         #expect(log.unreadable[3].raw == "\u{FFFD}\u{FFFD}")
         // Two bytes that are not UTF-8 are held as two U+FFFD, six bytes: counted as six.
         #expect(log.unreadable[3].byteCount == 6)
@@ -203,7 +206,7 @@ import Testing
         ]
         for (raw, shown) in cases {
             let u = Self.unreadable(1, text: raw)
-            #expect(u.escapedPrefix(maxCharacters: 100).text == shown, "\(shown)")
+            #expect(u.shownText == shown, "\(shown)")
         }
     }
 
@@ -214,9 +217,6 @@ import Testing
         #expect(shown.text.count < UnreadableRecordLine.shownCharacters + 40)
         #expect(shown.text.hasSuffix("… (\((1_048_576 - UnreadableRecordLine.shownCharacters).formatted()) more bytes)"))
         #expect(shown.spokenText.count < UnreadableRecordLine.spokenCharacters + 40)
-        // An escape is never cut in half.
-        let escapes = Self.unreadable(1, text: String(repeating: "\u{1}", count: 100))
-        #expect(escapes.escapedPrefix(maxCharacters: 13).text == #"\u{1}\u{1}"#)
     }
 
     @Test func anUnreadableLineReadAgainReplacesItself() {

@@ -127,9 +127,7 @@ public struct ActiveComputersSummary: Equatable, Sendable {
             parts.append("Keep the engine running in the background or wait for it to finish before quitting Ravine.")
         }
         if !settingUp.isEmpty {
-            let setupNames = settingUp.map(\.name).joined(separator: ", ")
-            let verb = settingUp.count == 1 ? "is" : "are"
-            parts.append("\(setupNames) \(verb) still setting up and cannot be stopped until setup finishes.")
+            parts.append(StopAllWords.settingUp(settingUp.map(\.name)))
         }
         return parts.joined(separator: "\n\n")
     }
@@ -336,6 +334,70 @@ public enum StopAllOutcome: Equatable, Sendable {
     case failed(String)
 }
 
+/// Why computers could not all be stopped, whoever stops them.
+private enum StopAllWords {
+    static let lostConnection = "Lost connection to Ravine's engine."
+    static let otherHistory = "Ravine's engine switched to a different history while stopping computers."
+
+    static func settingUp(_ names: [String]) -> String {
+        "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") still setting up and cannot be stopped until setup finishes."
+    }
+}
+
+extension QuitPlan {
+    /// How a presenter closes to carry this out; nil while something is still to be asked. An engine out of reach
+    /// is waited for only to stop computers that may run: `stopAll` reaches for it until the time is over, where
+    /// `stopIdle` lets it be.
+    var presenterQuitMode: PresenterQuitMode? {
+        switch self {
+        case .quitUnconnected, .stopIdleEngineAndQuit: .stopIdle
+        case .keepRunningAndQuit: .detach
+        case .stopComputersAndQuit: .stopAll
+        case .prompt, .confirmStopping: nil
+        }
+    }
+}
+
+extension PresenterBridge {
+    /// Closes as `plan` says, and says what a stop came to, as `QuitStopCoordinator` does. The bridge is closed
+    /// whatever it says: a person who stays has the fleet open another. `cancelled`, with nothing closed, for a
+    /// plan that is still to be asked about.
+    public func close(carryingOut plan: QuitPlan, within limit: Duration) async -> StopAllOutcome {
+        guard let mode = plan.presenterQuitMode else { return .cancelled }
+        let settingUp = computersNow(of: .local).filter { $0.state == .settingUp }.map(\.name)
+        let ms = Self.milliseconds(limit)
+        // The clock the presenter measures its time by, begun before it does.
+        let began = SuspendingClock.now
+        do throws(RavineError) {
+            try await close(quitMode: mode, timeoutMs: ms)
+            return .allStopped
+        } catch {
+            return .failed(Self.whyNotStopped(error, settingUp: settingUp, isTimeOver: SuspendingClock.now - began >= .milliseconds(Int64(ms))))
+        }
+    }
+
+    /// `limit` as the presenter takes it: none for less than none, and the most it takes for more.
+    nonisolated static func milliseconds(_ limit: Duration) -> UInt32 {
+        // No more seconds than that are looked at, whose milliseconds an `Int64` holds.
+        let seconds = min(max(limit.components.seconds, -1), Int64(UInt32.max))
+        return UInt32(clamping: seconds * 1_000 + limit.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// Why a close stopped not everything. The presenter has one code for a computer that is being set up, which it
+    /// finds at once and waits for no longer, and for a time that is over: whether it is tells them apart.
+    /// `settingUp` names those that were being set up as the close began: one that began since is not among them.
+    nonisolated static func whyNotStopped(_ error: RavineError, settingUp: [String], isTimeOver: Bool) -> String {
+        switch error.code {
+        case .engineUnreachable: UserText.notConnected
+        case .historyChanged: StopAllWords.otherHistory
+        case .outcomeUnknown: StopAllWords.lostConnection
+        case .operationUnderWay where isTimeOver: "Timed out waiting for every computer to stop."
+        case .operationUnderWay where !settingUp.isEmpty: StopAllWords.settingUp(settingUp)
+        default: error.userMessage
+        }
+    }
+}
+
 /// Coordinates stopping every active computer through `RavineStore` during "Stop Computers and Quit".
 ///
 /// Reads live `store.projection` on each tick so computers started concurrently (e.g. by CLI) are
@@ -368,10 +430,10 @@ public enum QuitStopCoordinator {
         while true {
             if Task.isCancelled { return .cancelled }
             guard store.connectionState.isLive, let projection = store.projection else {
-                return .failed("Lost connection to Ravine's engine.")
+                return .failed(StopAllWords.lostConnection)
             }
             if projection.history != initialHistory {
-                return .failed("Ravine's engine switched to a different history while stopping computers.")
+                return .failed(StopAllWords.otherHistory)
             }
 
             // Inspect every stop action we submitted so any refusal, failure, or unknown outcome
@@ -397,9 +459,7 @@ public enum QuitStopCoordinator {
             }
 
             if !summary.settingUp.isEmpty {
-                let names = summary.settingUp.map(\.name).joined(separator: ", ")
-                let verb = summary.settingUp.count == 1 ? "is" : "are"
-                return .failed("\(names) \(verb) still setting up and cannot be stopped until setup finishes.")
+                return .failed(StopAllWords.settingUp(summary.settingUp.map(\.name)))
             }
 
             for computer in summary.stoppable
@@ -411,9 +471,9 @@ public enum QuitStopCoordinator {
                 case .notStarted(.alreadyUnderWay(let existingId)):
                     tracked[computer.id] = (computer, existingId, projection.seq)
                 case .notStarted(.notConnected):
-                    return .failed("Lost connection to Ravine's engine.")
+                    return .failed(StopAllWords.lostConnection)
                 case .notStarted(.otherHistory):
-                    return .failed("Ravine's engine switched to a different history while stopping computers.")
+                    return .failed(StopAllWords.otherHistory)
                 case .notStarted(.secretValueInUse), .notStarted(.attachRefused):
                     break
                 }
@@ -467,11 +527,13 @@ public enum QuitWork {
     ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
+        async let presenter: Void = fleet.closePresenter()
         let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
         await store.stop()
         if stopError == nil { await waitForEngineExit() }
         await remoteHosts
         await recipes
+        await presenter
     }
 
     /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
@@ -488,8 +550,10 @@ public enum QuitWork {
     public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
         async let recipes: Void = fleet.stopRecipeRuns()
+        async let presenter: Void = fleet.closePresenter()
         await store.stop()
         await remoteHosts
         await recipes
+        await presenter
     }
 }

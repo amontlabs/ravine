@@ -198,7 +198,7 @@ import Testing
         #expect(SecretRowView.envVar(named: "stripe") == "STRIPE_KEY")
         #expect(SecretRowView.envVar(named: "1password") == "_1PASSWORD_KEY")
         for name in ["", "é", "3d", "a b-c", String(repeating: "x", count: 200)] {
-            #expect(AttachNeeds.validEnvVar(SecretRowView.envVar(named: name)), "\(name)")
+            #expect(TextKind.envVar.takes(SecretRowView.envVar(named: name)), "\(name)")
         }
     }
 }

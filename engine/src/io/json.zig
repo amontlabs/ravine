@@ -279,6 +279,45 @@ fn digits(s: []const u8) ?u64 {
     return n;
 }
 
+/// The JSON object `text` is, in memory of `a`. Read through `std.json.Value` rather than into a struct,
+/// so `libravine_client.a` does not pull in `f128` compiler-rt symbols from `sliceToInt`.
+pub fn objectOf(a: std.mem.Allocator, text: []const u8) error{ Damaged, OutOfMemory }!std.json.ObjectMap {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
+        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
+        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
+    };
+    return switch (root) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => error.Damaged,
+    };
+}
+
+/// The string `obj` must hold under `key`.
+pub fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u8 {
+    const val = obj.get(key) orelse return error.Damaged;
+    return switch (val) {
+        .string => |s| s,
+        .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
+    };
+}
+
+/// The whole number of type `T` that `obj` must hold under `key`.
+pub fn reqInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) error{Damaged}!T {
+    return intOf(T, obj.get(key) orelse return error.Damaged);
+}
+
+/// The whole number of type `T` that `v` must be.
+pub fn intOf(comptime T: type, v: std.json.Value) error{Damaged}!T {
+    return switch (v) {
+        .integer => |n| std.math.cast(T, n) orelse error.Damaged,
+        // One past an `i64`.
+        .number_string => |n| std.fmt.parseInt(T, n, 10) catch error.Damaged,
+        .null, .bool, .float, .string, .array, .object => error.Damaged,
+    };
+}
+
 /// Whether the record line `line` was written of an event of the engine, as the app's
 /// `RecordLine` reads its source: an object whose `engine_event` is the event's number, an
 /// integer of a `u64`, with at most a `history` beside it, written as `writeHistory` writes one:
@@ -318,6 +357,43 @@ fn isHistoryHex(text: []const u8) bool {
         if (!digit and !letter) return false;
     }
     return true;
+}
+
+/// Whether the texts in `line`, which is JSON, read as `typed` somewhere. A space in it is also the way from
+/// one text of a list to the next, as a command's arguments are read: `"npm","install"`. A quote and a
+/// backslash stand behind a backslash there.
+pub fn holdsText(line: []const u8, typed: []const u8) bool {
+    if (std.mem.indexOfAny(u8, typed, " \"\\") == null) return false;
+    return for (0..line.len) |from| {
+        if (typed[0] == ' ' and from >= 3 and
+            std.mem.eql(u8, line[from - 3 .. from], "\",\"") and
+            std.mem.startsWith(u8, line[from..], "\",\"")) continue;
+        var rest = line[from..];
+        for (typed, 0..) |t, i| {
+            if (t == ' ') if (nextText(rest)) |next| {
+                rest = next;
+                continue;
+            };
+            const stored = switch (t) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                else => typed[i..][0..1],
+            };
+            if (!std.ascii.startsWithIgnoreCase(rest, stored)) break;
+            rest = rest[stored.len..];
+        } else break true;
+    } else false;
+}
+
+/// Where the next text of a list starts, when `line` starts where one ends; null when it does not, and when
+/// what comes next is the name of a field. An empty text is passed over, as where a command is shown.
+fn nextText(line: []const u8) ?[]const u8 {
+    var rest = line;
+    while (std.mem.startsWith(u8, rest, "\",\"")) rest = rest[3..];
+    if (rest.len == line.len) return null;
+    var end: usize = 0;
+    while (end < rest.len and rest[end] != '"') end += if (rest[end] == '\\') 2 else 1;
+    return if (std.mem.startsWith(u8, rest[@min(end, rest.len)..], "\":")) null else rest;
 }
 
 test "a source is the engine's only as the app reads one: an event's number and a history of 32 lowercase hex digits, nothing else" {
@@ -446,4 +522,15 @@ test "a string is written as JSON of valid UTF-8 that shows no control or invisi
     const out = try alloc(gpa, api.Label, &label);
     defer gpa.free(out);
     try std.testing.expectEqualStrings("\"x\\u009by\"", out);
+}
+
+test "holdsText matches multiword JSON string arrays, escaped quotes and backslashes, and skips field names" {
+    const line = "{\"argv\":[\"npm\",\"install\",\"\",\"say \\\"hi\\\"\",\"C:\\\\tmp\"],\"op\":\"exec\",\"next\":\"val\"}";
+    try std.testing.expect(holdsText(line, "npm install"));
+    try std.testing.expect(holdsText(line, "NPM Install say \"hi\" c:\\TMP"));
+    try std.testing.expect(holdsText(line, "say \"hi\""));
+    try std.testing.expect(holdsText(line, "C:\\tmp"));
+    try std.testing.expect(!holdsText(line, "npm  install"));
+    try std.testing.expect(!holdsText(line, "exec next"));
+    try std.testing.expect(!holdsText(line, "npm"));
 }

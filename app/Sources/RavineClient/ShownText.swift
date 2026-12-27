@@ -32,13 +32,33 @@ public enum ShownText {
     private static func replaced(_ text: String, _ escape: (UInt32) -> String) -> String {
         var out = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
-            if UnreadableRecordLine.isShown(scalar.value) {
+            if isShown(scalar.value) {
                 out.append(scalar)
             } else {
                 out.append(contentsOf: escape(scalar.value).unicodeScalars)
             }
         }
         return String(out)
+    }
+
+    /// Whether a character is shown as itself: printable ASCII, or one past the C1 controls that is not
+    /// invisible (`isShown` in `engine/src/io/printable.zig`).
+    private static func isShown(_ v: UInt32) -> Bool {
+        if v >= 0x20 && v < 0x7F { return true }
+        return v >= 0xA0 && !isInvisible(v)
+    }
+
+    /// The characters that show nothing, join or turn text around: `isInvisible` in
+    /// `engine/src/io/printable.zig`.
+    private static func isInvisible(_ v: UInt32) -> Bool {
+        switch v {
+        case 0xAD, 0x34F, 0x61C, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F,
+             0x2028...0x202E, 0x2060...0x206F, 0x3164, 0xFE00...0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0...0xFFFB,
+             0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF:
+            true
+        default:
+            false
+        }
     }
 
     /// The blocks of the scripts written from right to left: Hebrew, Arabic, Syriac and those after

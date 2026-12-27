@@ -99,7 +99,9 @@ import Testing
     }
 
     @Test func eachMistakeIsNamedInWords() {
-        #expect(draft(method: "get").problem?.contains("capital letters") == true)
+        for method in ["get", String(repeating: "A", count: 17)] {
+            #expect(draft(method: method).problem == "A method is 1 to 16 capital letters, such as GET or POST.")
+        }
         #expect(draft(path: "api/tags").problem?.contains("starts with /") == true)
         #expect(draft(key: "model").problem?.contains("1 to 8 values") == true)
         #expect(draft(key: "model", values: Array(repeating: "x", count: 9)).problem?.contains("1 to 8 values") == true)
@@ -108,6 +110,18 @@ import Testing
         #expect(draft(key: "model", values: [String(repeating: "x", count: 65)]).problem?.contains("visible characters") == true)
         #expect(draft(values: ["x"]).problem?.contains("Name the field") == true)
         #expect(draft(method: "GET").problem == nil)
+    }
+
+    /// A path the engine takes in no rule is refused before it is sent: one a host may read as another,
+    /// one no request holds, or one too long.
+    @Test func aPathTheEngineRefusesIsNamedInWords() {
+        for path in ["/a/../b", "/a/./b", "/a/%2e%2E/b", "/a%2Fb", "/a%5cb", "/a;b", "/a?b", "/a#b", "/a%zz", "/a\"b", "/a\\b",
+                     "/" + String(repeating: "a", count: 256)] {
+            #expect(draft(path: path).problem != nil && draft(path: path).rule(port: 2000) == nil, "\(path)")
+        }
+        for path in ["/api/tags", "/a..b", "/.well-known/x", "/a%20b", "/" + String(repeating: "a", count: 255)] {
+            #expect(draft(path: path).problem == nil, "\(path)")
+        }
     }
 
     /// The same rule is the same id, so adding it twice is refused as taken; another rule is another id.

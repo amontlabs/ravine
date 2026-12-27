@@ -68,12 +68,32 @@ pub const Error = error{
     TooLarge,
 };
 
+/// Whether `(b0, b1)` is a valid HTTP zlib header (RFC 1950 §2.2): CM=8 (deflate), CINFO<=7
+/// (32 KiB max window), FDICT=0 (no preset dictionary), and `(b0 * 256 + b1) % 31 == 0`.
+pub fn isZlibHeader(b0: u8, b1: u8) bool {
+    return (b0 & 0x0f) == 8 and (b0 >> 4) <= 7 and (b1 & 0x20) == 0 and (@as(u16, b0) * 256 + b1) % 31 == 0;
+}
+
+/// Whether `bytes` starts with a valid raw-DEFLATE non-final stored-block header (RFC 1951 §3.2.4:
+/// `BFINAL=0`, `BTYPE=00` so `b0 & 0x07 == 0`, followed by `LEN` and `NLEN` with `LEN ^ NLEN == 0xffff`).
+/// Because every zlib header has `CM=8` (`b0 & 0x07 == 0`), a stream matching both `isZlibHeader`
+/// and `isRawDeflateStoredHeader` is an ambiguous zlib/raw-DEFLATE polyglot.
+pub fn isRawDeflateStoredHeader(bytes: []const u8) bool {
+    if (bytes.len < 5) return false;
+    if ((bytes[0] & 0x07) != 0) return false;
+    const raw_len = std.mem.readInt(u16, bytes[1..3], .little);
+    const raw_nlen = std.mem.readInt(u16, bytes[3..5], .little);
+    return (raw_len ^ raw_nlen) == 0xffff;
+}
+
 pub const Decoder = struct {
     d: ?*ravine_dec = null,
     coding: Coding,
     /// `deflate` is zlib's format by the standard, and bare deflate from some servers: the first
-    /// byte tells.
+    /// two bytes tell (`isZlibHeader`), buffered here until both arrive.
     sniffed: bool = false,
+    sniff_buf: [2]u8 = undefined,
+    sniff_len: u8 = 0,
     decoded: u64 = 0,
     limit: u64,
 
@@ -105,6 +125,7 @@ pub const Decoder = struct {
     }
 
     pub fn deinit(self: *Decoder) void {
+        std.crypto.secureZero(u8, &self.sniff_buf);
         ravine_dec_free(self.d);
         self.d = null;
     }
@@ -115,11 +136,34 @@ pub const Decoder = struct {
         var input = in;
         if (!self.sniffed) {
             if (input.len == 0) return;
+            if (self.sniff_len == 0 and input.len >= 2) {
+                self.sniffed = true;
+                try self.open(if (isZlibHeader(input[0], input[1])) .zlib else .raw_deflate);
+                return self.step(input, scratch, sink);
+            }
+            const take = @min(input.len, self.sniff_buf.len - @as(usize, self.sniff_len));
+            @memcpy(self.sniff_buf[self.sniff_len..][0..take], input[0..take]);
+            self.sniff_len += @intCast(take);
+            input = input[take..];
+            if (self.sniff_len < 2) return;
             self.sniffed = true;
-            // A zlib header: compression method 8 in the low four bits. Its second byte makes the
-            // pair a multiple of 31, which is checked by zlib itself.
-            try self.open(if (input[0] & 0x0f == 8 and input[0] >> 4 <= 7) .zlib else .raw_deflate);
+            try self.open(if (isZlibHeader(self.sniff_buf[0], self.sniff_buf[1])) .zlib else .raw_deflate);
+            try self.step(self.sniff_buf[0..2], scratch, sink);
+            if (input.len == 0) return;
         }
+        try self.step(input, scratch, sink);
+    }
+
+    /// Flushes a buffered 1-byte `deflate` prefix when the stream ended before two bytes arrived.
+    pub fn finish(self: *Decoder, scratch: []u8, sink: anytype) Error!void {
+        if (self.sniffed or self.sniff_len == 0) return;
+        self.sniffed = true;
+        try self.open(.raw_deflate);
+        try self.step(self.sniff_buf[0..self.sniff_len], scratch, sink);
+    }
+
+    fn step(self: *Decoder, in: []const u8, scratch: []u8, sink: anytype) Error!void {
+        var input = in;
         const d = self.d orelse return error.BadCoding;
         while (true) {
             var used: usize = 0;
@@ -181,6 +225,7 @@ fn decodeAll(coding: Coding, coded: []const u8, rnd: std.Random, limit: u64, out
         try dec.feed(coded[at..][0..n], &scratch, &c);
         at += n;
     }
+    try dec.finish(&scratch, &c);
     if (c.failed) return error.OutOfMemory;
     out.clearRetainingCapacity();
     try out.appendSlice(testing.allocator, c.out.items);
@@ -219,4 +264,38 @@ test "gzip in pieces, two members in a row, a cut stream and a limit" {
     try testing.expectError(error.TooLarge, decodeAll(.gzip, gz, rnd, 10, &out));
     try testing.expectError(error.BadCoding, decodeAll(.gzip, "not gzip at all", rnd, 1 << 20, &out));
     try testing.expectError(error.BadCoding, decodeAll(.gzip, gz ++ "trailing", rnd, 1 << 20, &out));
+}
+
+test "MEDIUM-1: raw-deflate starting with 0x08 or 0x78 non-checksum-31 bytes decodes cleanly and 1-byte EOF is handled" {
+    // Raw-DEFLATE non-final stored block of 5 bytes ("hello") with header byte 0x08 or 0x78
+    // (CM=8, CINFO<=7, but (b0*256+b1)%31 != 0) followed by a final empty stored block.
+    const raw_08 = "\x08\x05\x00\xfa\xffhello\x01\x00\x00\xff\xff";
+    const raw_78 = "\x78\x05\x00\xfa\xffhello\x01\x00\x00\xff\xff";
+    for ([_][]const u8{ raw_08, raw_78 }) |stream| {
+        // Whole and 1-byte-at-a-time must both sniff as raw deflate and decode "hello".
+        for ([_]usize{ stream.len, 1, 2 }) |step| {
+            var dec = try Decoder.init(.deflate, 1 << 20);
+            defer dec.deinit();
+            var c: Collect = .{};
+            defer c.out.deinit(testing.allocator);
+            var scratch: [64]u8 = undefined;
+            var at: usize = 0;
+            while (at < stream.len) : (at += step) {
+                try dec.feed(stream[at..@min(stream.len, at + step)], &scratch, &c);
+            }
+            try testing.expect(!c.failed);
+            try testing.expect(dec.atEnd());
+            try testing.expectEqualStrings("hello", c.out.items);
+        }
+    }
+    // 1-byte truncated stream must never report atEnd().
+    for ([_][]const u8{ "\x08", "\x78" }) |one| {
+        var dec = try Decoder.init(.deflate, 1 << 20);
+        defer dec.deinit();
+        var c: Collect = .{};
+        defer c.out.deinit(testing.allocator);
+        var scratch: [64]u8 = undefined;
+        try dec.feed(one, &scratch, &c);
+        try testing.expect(!dec.atEnd());
+    }
 }

@@ -331,6 +331,9 @@ pub const Written = struct {
     entries: usize,
     /// The hosts whose kept listing did not read: they have no entry until they are asked again.
     unread: usize,
+    /// Remote `<computer>.<host>` aliases excluded because they match a registered server's SSH
+    /// target address in `hosts.json`, which would hijack connections to that server.
+    skipped: usize = 0,
 };
 
 pub const ConfError = config.WriteError;
@@ -339,14 +342,22 @@ pub const ConfError = config.WriteError;
 /// registered hosts, in their order: a block for each computer with a pinned host key, under
 /// `<computer>.<host>`. Each block's proxy is `ravine`, this machine's own program, told the
 /// host and this data directory; its key is this machine's own (`clients.identity_name`), and
-/// its host key the one pinned for that computer. Refused, with nothing written, when a `Host`
+/// its host key the one pinned for that computer. Excludes any alias that matches a registered
+/// server's target address in `{data}/hosts.json`. Refused, with nothing written, when a `Host`
 /// line of the user's settings `user_config` names one of the computers.
 pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const []const u8, ravine: []const u8, user_config: ?[:0]const u8) ConfError!Written {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var registry: ?hosts.Registry = hosts.Registry.read(gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged, error.ReadFailed, error.NameTooLong => null,
+    };
+    defer if (registry) |*reg| reg.deinit();
+    const registered: []const hosts.Host = if (registry) |*reg| reg.hosts.items else &.{};
     var entries: std.ArrayList(config.Entry) = .empty;
     var unread: usize = 0;
+    var skipped: usize = 0;
     const identity = try std.fmt.allocPrint(arena, "{s}/base/{s}", .{ data, clients.identity_name });
     for (host_names) |host| {
         if (!hosts.validName(host)) return error.BadAlias;
@@ -366,9 +377,17 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
         }) |p| try arena.dupe(u8, p) else null;
         for (listed) |e| {
             if (e.key == null) continue;
+            const alias = try std.fmt.allocPrint(arena, "{s}.{s}", .{ e.name, host });
+            const shadows_server = for (registered) |*srv| {
+                if (std.ascii.eqlIgnoreCase(hosts.addressOf(srv.ssh_target), alias)) break true;
+            } else false;
+            if (shadows_server) {
+                skipped += 1;
+                continue;
+            }
             if (entries.items.len == config.entries_max) return error.TooManyEntries;
             try entries.append(arena, .{
-                .alias = try std.fmt.allocPrint(arena, "{s}.{s}", .{ e.name, host }),
+                .alias = alias,
                 .host = host,
                 .user = e.user,
                 .identity_file = identity,
@@ -382,7 +401,7 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
     var dir_buf: sys.PathBuf = undefined;
     const dir = sys.pathZ(&dir_buf, "{s}/ssh", .{data}) catch return error.NameTooLong;
     try config.writeManaged(gpa, dir, conf_name, text, .{ .ravine = ravine, .data_dir = data }, entries.items, user_config);
-    return .{ .entries = entries.items.len, .unread = unread };
+    return .{ .entries = entries.items.len, .unread = unread, .skipped = skipped };
 }
 
 const testing = std.testing;
@@ -690,4 +709,47 @@ test "a host pattern in a file the settings include keeps no computer of a serve
     try sys.writeFileAtomic(dot_ssh, "config", "Host dev*\n  User deploy\n");
     try testing.expectError(error.AliasCollision, writeConf(gpa, data, &.{ "devbox", "mini" }, "/usr/local/bin/ravine", cfg));
     try testing.expectError(error.AliasCollision, include.installRavine(gpa, cfg, data));
+}
+
+test "writeConf excludes computer.server aliases that collide with any registered server ssh_target address" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    const data = td.path();
+
+    // Register two servers: `prod` reaches `me@API.DEVBOX` (case-insensitively matching `api.devbox`),
+    // and `devbox` itself reaches `me@10.0.0.2`.
+    var reg: hosts.Registry = .init(gpa);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@10.0.0.2", .added_at_ns = 1 });
+    try reg.add(.{ .name = "prod", .ssh_target = "me@API.DEVBOX", .added_at_ns = 2 });
+    try reg.save(gpa, data);
+
+    var k1_buf: [hostkey.b64_len]u8 = undefined;
+    const k1 = try testKey(&k1_buf, 11);
+    var k2_buf: [hostkey.b64_len]u8 = undefined;
+    const k2 = try testKey(&k2_buf, 12);
+    var list_buf: [512]u8 = undefined;
+    _ = try keep(gpa, data, "devbox", try std.fmt.bufPrint(&list_buf, form_line ++ "\n3 api ravine {s}\n4 db ravine {s}\n", .{ k1, k2 }));
+
+    const written = try writeConf(gpa, data, &.{ "devbox", "prod" }, "/usr/local/bin/ravine", null);
+    try testing.expectEqual(Written{ .entries = 1, .unread = 0, .skipped = 1 }, written);
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    const conf = try readAll(ssh_dir, conf_name);
+    defer gpa.free(conf);
+    try testing.expect(std.mem.indexOf(u8, conf, "\nHost db.devbox\n") != null);
+    try testing.expect(std.mem.indexOf(u8, conf, "Host api.devbox") == null);
+
+    // Partial hosts.json with one invalid entry still excludes aliases shadowing valid servers.
+    try sys.writeFileAtomic(data, hosts.file_name,
+        \\{"v":1,"hosts":[{"name":"Bad Name","ssh_target":"h","added_at_ns":1},{"name":"devbox","ssh_target":"me@10.0.0.2","added_at_ns":2},{"name":"prod","ssh_target":"me@API.DEVBOX","added_at_ns":3}]}
+    );
+    const partial = try writeConf(gpa, data, &.{ "devbox", "prod" }, "/usr/local/bin/ravine", null);
+    try testing.expectEqual(Written{ .entries = 1, .unread = 0, .skipped = 1 }, partial);
+    const partial_conf = try readAll(ssh_dir, conf_name);
+    defer gpa.free(partial_conf);
+    try testing.expect(std.mem.indexOf(u8, partial_conf, "\nHost db.devbox\n") != null);
+    try testing.expect(std.mem.indexOf(u8, partial_conf, "Host api.devbox") == null);
 }

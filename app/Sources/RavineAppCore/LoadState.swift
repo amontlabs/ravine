@@ -330,12 +330,24 @@ public struct RecordLog: Equatable, Sendable {
     /// Whether `lines` has non-decreasing `timeNs`, maintained incrementally so callers like
     /// `StratumProfile` can stop scanning once past the rolling time window.
     private(set) var timestampsMonotonic = true
-    /// What the record's first `computer_added` line read says of where its computer came from. It
+    /// The record's first `computer_added` line read, and what it says of where its computer came from. It
     /// stays when the line itself was left out to stay within the bounds.
-    private(set) var added: ReceiptCut.AddedLine?
+    private var added: Added?
+    var origin: ComputerOrigin? { added?.origin }
     /// Where the lines of the helper's sources belong, as every line read says: it stays when lines were left
     /// out to stay within the bounds.
     private(set) var places = LinePlaces()
+
+    private struct Added: Equatable, Sendable {
+        let seq: UInt64
+        let origin: ComputerOrigin
+
+        init?(_ line: RecordLine) {
+            guard let origin = line.reading.origin else { return nil }
+            seq = line.seq
+            self.origin = origin
+        }
+    }
 
     public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
         lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.leftOut == rhs.leftOut
@@ -421,10 +433,6 @@ public struct RecordLog: Equatable, Sendable {
         return x.elementsEqual(y)
     }
 
-    private static func saysOrigin(_ line: RecordLine) -> Bool {
-        line.kind == .event(.computerAdded) && line.is == .fact
-    }
-
     @discardableResult
     public mutating func merge(_ new: [RecordLine]) -> Bool {
         merge(entries: new.map(RecordEntry.line))
@@ -440,9 +448,9 @@ public struct RecordLog: Equatable, Sendable {
         guard !new.isEmpty else { return false }
         var addedReplaced = false
         for entry in new {
-            if case .line(let line) = entry, Self.saysOrigin(line) {
+            if case .line(let line) = entry, let new = Added(line) {
                 if let held = added, held.seq < line.seq { continue }
-                added = ReceiptCut.AddedLine(line)
+                added = new
             } else if let seq = entry.seq, seq == added?.seq {
                 added = nil
                 addedReplaced = true
@@ -521,8 +529,8 @@ public struct RecordLog: Equatable, Sendable {
         // A line changed, or one came before others: what the lines held say is read again.
         if changed { places = LinePlaces(lines) }
         // The line that said it is another one now: the first that still does, if any, among those held.
-        if addedReplaced, let line = lines.first(where: Self.saysOrigin), added.map({ line.seq < $0.seq }) ?? true {
-            added = ReceiptCut.AddedLine(line)
+        if addedReplaced, let first = lines.lazy.compactMap(Added.init).first, added.map({ first.seq < $0.seq }) ?? true {
+            added = first
         }
         return changed
     }
@@ -551,6 +559,7 @@ public struct RecordLog: Equatable, Sendable {
         guard count > Self.capacity || byteCount > Self.byteCapacity else { return }
         // The next of each sort to go: every one of that sort before it is gone.
         var nextReport = 0, nextFact = 0, nextUnreadable = 0
+        var lastGap: UInt64?
         while count > Self.capacity || byteCount > Self.byteCapacity {
             while nextReport < lines.count, lines[nextReport].is != .report { nextReport += 1 }
             while nextFact < lines.count, lines[nextFact].is == .report { nextFact += 1 }
@@ -574,6 +583,7 @@ public struct RecordLog: Equatable, Sendable {
             } else {
                 byteCount -= lines[nextFact].raw.utf8.count
                 noteLeftOut(lines[nextFact])
+                if lines[nextFact].reading.shown == .gap { lastGap = lines[nextFact].seq }
                 nextFact += 1
             }
             count -= 1
@@ -582,6 +592,7 @@ public struct RecordLog: Equatable, Sendable {
         let kept = lines[..<reach].enumerated().filter { $0.offset >= ($0.element.is == .report ? nextReport : nextFact) }
         lines.replaceSubrange(..<reach, with: kept.map(\.element))
         unreadable.removeFirst(nextUnreadable)
+        if let lastGap { places.forgetGaps(through: lastGap) }
     }
 
     private mutating func noteLeftOut(_ line: RecordLine) {

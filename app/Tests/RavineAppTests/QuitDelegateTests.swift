@@ -47,7 +47,7 @@ import Testing
                     dataDirectory: "/nonexistent/ravine-quit-delegate", executableDirectory: "/app/MacOS", environment: [:]),
                 openClient: { _ throws(RavineError) in try engine.connect() },
                 spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
-                fileExists: { _ in false }, isExecutable: { _ in false })
+                resolvePlan: { _ in nil })
             let store = FleetHarness.store(of: engine)
             let fleet = FleetStore(
                 local: store, registry: nil, transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) },
