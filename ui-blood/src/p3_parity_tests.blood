@@ -1,0 +1,1438 @@
+/// Comprehensive headless tests for Lane P3: Secrets Dock, Waiting/Health/HostSidebar Chrome,
+/// Spine & ImportLineView, Overview/History enhancements, Servers 4-step Wizard & Grow store,
+/// New Computer auto-open & copyable errors, Jobs refusal & native sheet parity, strict layout
+/// & 4-appearance WCAG contrast lint, and zero-allocation warm frames.
+namespace ravine.p3_parity_tests
+
+priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .Light, .DarkHighContrast, .LightHighContrast]
+priv const HIST_A: str = "000000000000000000000000000000a1"
+priv const HIST_B: str = "000000000000000000000000000000b1"
+priv const HIST_OLD: str = "11111111111111111111111111111111"
+
+priv fn strict_findings<Msg: std.Clone>(scene: ui.Scene<Msg>) -> str {
+    let out = ""
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig.strict()) {
+        let d = scene.slab.v.decl
+        let id = d.id[f.node.to_u64()]
+        let label = spoken(scene, id)
+        out.push("${f.rule.slug()}: $label ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n")
+    }
+    out
+}
+
+priv fn contrast_findings<Msg: std.Clone>(scene: ui.Scene<Msg>, appearance: ravine.theme.Appearance) -> str {
+    let theme: ui.tokens.Theme = if appearance.is_dark() { .Dark } else { .Light }
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut found)
+    let out = ""
+    for f in found {
+        let label = spoken(scene, scene.slab.v.decl.id[f.node.to_u64()])
+        out.push("$label ${f.measured}\n")
+    }
+    out
+}
+
+priv fn spoken<Msg: std.Clone>(scene: ui.Scene<Msg>, node: ui.Id) -> str {
+    let d = scene.slab.v.decl
+    let .Some(ix) = d.find(node) else { return "" }
+    let at = d.text_at[ix.to_u64()].to_u64()
+    std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix.to_u64()].to_u64()])
+}
+
+priv fn rect_of<Msg: std.Clone>(scene: ui.Scene<Msg>, node: ui.Id) -> ui.Rect {
+    scene.rect_of(node) ?? ui.Rect.zero()
+}
+
+priv fn empty_actions() -> ravine.presenter.Actions {
+    ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+}
+
+priv fn empty_history() -> ravine.presenter.HistoryRows {
+    ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+}
+
+priv fn sample_computer(id: u64, name: str, mode: ravine.presenter.NetworkMode) -> ravine.presenter.ComputerRow {
+    ravine.presenter.ComputerRow {
+        id, name: name.clone(), state: .Running, network_mode: mode, last_checkpoint: .Some(3)
+        hosts: ["api.github.com"], read_hosts: ["api.github.com"]
+    }
+}
+
+priv fn sample_fleet_state() -> (ravine.state.State, ravine.presenter.Fleet, Vec<ravine.presenter.Engine>) {
+    let c7 = ravine.presenter.FleetComputer { id: 7, name: "api-refactor", state: .Running, network_mode: .Limited, waiting_links: 1 }
+    let c8 = ravine.presenter.FleetComputer { id: 8, name: "api-refactor-try", state: .Paused, network_mode: .Closed }
+    let c3 = ravine.presenter.FleetComputer { id: 3, name: "docs-site", state: .Stopped, network_mode: .Limited }
+    let h0 = ravine.presenter.FleetHost {
+        index: 0, name: .None, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some(HIST_A.clone()), computers: [c7, c8]
+    }
+    let h1 = ravine.presenter.FleetHost {
+        index: 1, name: .Some("build-box"), is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some(HIST_B.clone()), computers: [c3]
+    }
+    let fleet = ravine.presenter.Fleet { hosts: [h0, h1] }
+    let p0 = ravine.presenter.Projection {
+        history: HIST_A.clone(), seq: 10
+        computers: [sample_computer(7, "api-refactor", .Limited), sample_computer(8, "api-refactor-try", .Closed)]
+        secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+    }
+    let p1 = ravine.presenter.Projection {
+        history: HIST_B.clone(), seq: 4
+        computers: [sample_computer(3, "docs-site", .Limited)]
+        secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+    }
+    let engines: Vec<ravine.presenter.Engine> = [
+        ravine.presenter.Engine { host: 0, projection: p0, actions: empty_actions(), history: empty_history() }
+        ravine.presenter.Engine { host: 1, projection: p1, actions: empty_actions(), history: empty_history() }
+    ]
+    let s = ravine.state.State.new()
+    let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(fleet)))
+    (s, fleet, engines)
+}
+
+// 1. Secrets Dock tests
+
+priv struct SecretsHarness {
+    s: ravine.state.State
+    host: u32 = 0
+    is_host_live: bool = true
+    model: ravine.secrets_dock.SecretsModel
+    computers: Vec<ravine.presenter.ComputerRow>
+    attachments: Vec<ravine.presenter.AttachmentRow>
+    rules: Vec<ravine.presenter.RuleRow>
+    actions: ravine.presenter.Actions
+    drafts: ravine.secrets_dock.Drafts = ravine.secrets_dock.Drafts {}
+    appearance: ravine.theme.Appearance = .Dark
+    events: Vec<ravine.secrets_dock.Event> = []
+}
+
+priv fn SecretsHarness.data(h: SecretsHarness) -> ravine.secrets_dock.SecretsData {
+    ravine.secrets_dock.SecretsData {
+        host: h.host, is_host_live: h.is_host_live, model: h.model, computers: h.computers
+        attachments: h.attachments, rules: h.rules, actions: h.actions, drafts: h.drafts
+        now_ns: 1_000_000_000, viewport_height: 600.0
+    }
+}
+
+priv fn draw_secrets_harness(h: SecretsHarness, mut v: ui.View<ravine.secrets_dock.Event>) {
+    let look = ravine.parts.Look.of(h.appearance)
+    v.stack("root", ui.Box { w: .Fixed(ravine.theme.LAYOUT_DOCK_WIDTH), h: .Fixed(720.0) }) { mut v =>
+        let _ = ravine.secrets_dock.draw_secrets_dock(mut v, h.s, h.data(), look) { move e => e }
+    }
+}
+
+priv fn secrets_sample_extensions() -> Vec<ravine.presenter.ExtensionSummary> {
+    let tpl = ravine.presenter.ExtensionSecretTemplate {
+        template: "Anthropic API key", env_var: "ANTHROPIC_API_KEY"
+        hosts: ["api.anthropic.com"], known_prefix: "sk-ant-"
+    }
+    let grants = ravine.presenter.ExtensionGrants {
+        id: "anthropic", name: "Anthropic", secret_templates: [tpl]
+    }
+    [ravine.presenter.ExtensionSummary {
+        id: "anthropic", origin: .Shipped, name: .Some("Anthropic"), grants: .Some(grants)
+    }]
+}
+
+test "secrets dock: presets, host pills, placeholder, smart env var 63B cap, AttachNeeds closed to_read, ⌘↩ gating, settle reset" {
+    let exts = secrets_sample_extensions()
+    let presets = ravine.secrets_dock.secret_presets(exts)
+    assert presets.len() == 1 && presets[0].env_var == "ANTHROPIC_API_KEY"
+    assert ravine.secrets_dock.preset_detail(presets[0]) == "Read as ANTHROPIC_API_KEY · Begins with sk-ant-"
+    assert ravine.secrets_dock.placeholder_for(0x12ab) == "ravine-secret-00000000000012ab"
+
+    // Smart env var inference + 63-byte cap (no trailing underscore).
+    let atts: Vec<ravine.presenter.AttachmentRow> = [
+        ravine.presenter.AttachmentRow { secret: 1, computer: 1, env_var: "CUSTOM_KEY" }
+        ravine.presenter.AttachmentRow { secret: 1, computer: 2, env_var: "CUSTOM_KEY" }
+        ravine.presenter.AttachmentRow { secret: 1, computer: 3, env_var: "OTHER_KEY" }
+    ]
+    assert ravine.secrets_dock.smart_env_var_hint(1, "Anthropic API key", atts, presets) == "CUSTOM_KEY"
+    assert ravine.secrets_dock.smart_env_var_hint(2, "Anthropic API key", atts, presets) == "ANTHROPIC_API_KEY"
+    assert ravine.secrets_dock.smart_env_var_hint(3, "2fa stripe-token!", atts, presets) == "S_2FA_STRIPE_TOKEN"
+    let long_env = ravine.secrets_dock.env_var_from_name("0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_extra")
+    assert long_env.len() <= 63 && !long_env.ends_with("_")
+
+    // AttachNeeds treats whole-host allow rules as already allowed, NOT method-restricted rules,
+    // and computes to_read even when the computer's network is closed (matching AttachNeeds.swift).
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let rules: Vec<ravine.presenter.RuleRow> = [
+        ravine.presenter.RuleRow { computer: 7, rule: ravine.presenter.Rule { id: "r1", action: .Allow, host: "api.anthropic.com" } }
+        ravine.presenter.RuleRow { computer: 7, rule: ravine.presenter.Rule { id: "r2", action: .Allow, host: "api.openai.com", method: "GET" } }
+    ]
+    let needs = ravine.secrets_dock.attach_needs(comp, ["api.anthropic.com", "api.openai.com"], rules)
+    assert !needs.is_closed
+    assert needs.to_allow == ["api.openai.com"]
+    assert needs.to_read == ["api.anthropic.com", "api.openai.com"]
+
+    let closed_comp = sample_computer(8, "locked", .Closed)
+    let closed_needs = ravine.secrets_dock.attach_needs(closed_comp, ["api.anthropic.com"], [])
+    assert closed_needs.is_closed && closed_needs.to_allow.is_empty() && closed_needs.to_read == ["api.anthropic.com"]
+
+    // Keychain-loss banner singular & plural + remote root disclosure.
+    let s1 = ravine.presenter.SecretSummary { id: 1, name: "Anthropic", allowed_hosts: ["api.anthropic.com"], attached_computers: [7], value_missing: true }
+    let s2 = ravine.presenter.SecretSummary { id: 2, name: "OpenAI", allowed_hosts: ["api.openai.com"], attached_computers: [], value_missing: true }
+    assert ravine.secrets_dock.value_lost_message([s1.clone()]) == "Ravine no longer has the value of Anthropic. Delete it and add it again."
+    assert ravine.secrets_dock.value_lost_message([s1.clone(), s2]) == "Ravine no longer has the value of Anthropic, OpenAI. Delete them and add them again."
+    assert ravine.secrets_dock.root_disclosure_text(.Some("atlas")) == "Root on atlas can read these secrets."
+    assert ravine.secrets_dock.root_disclosure_text(.None) == ""
+
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let (s, _, _) = sample_fleet_state()
+        let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+        let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+        let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+        assert s.dock == .Some(.Secrets { over_boundary: true })
+        let _ = ravine.state.reduce(mut s, .Form(.Some(.AddSecret)))
+        let computers: Vec<ravine.presenter.ComputerRow> = [comp.clone(), closed_comp.clone()]
+        let model = ravine.secrets_dock.build_model([s1.clone()], atts, computers, exts, .Some("atlas"), "api-refactor")
+        let h = SecretsHarness { s, host: 0, model, computers, attachments: atts, rules, actions: empty_actions() }
+
+        // HostInput deduplicates trailing partial token on paste & splits on comma/space.
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .HostInput("API.GitHub.com, api.anthropic.com "))
+        assert h.drafts.host_pills == ["api.github.com", "api.anthropic.com"] && h.drafts.host_input == ""
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .HostInput("api.github.com"))
+        assert h.drafts.host_input == "api.github.com"
+        assert h.drafts.all_hosts() == ["api.github.com", "api.anthropic.com"]
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .HostInput("api.github.com, api.github.com"))
+        assert h.drafts.host_input == "" && h.drafts.host_pills == ["api.github.com", "api.anthropic.com"]
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .PopLastHostPill)
+        assert h.drafts.host_pills == ["api.github.com"]
+
+        // Refuses AddSecret when allowed_hosts is empty (never steals secret well bytes on invalid form).
+        h.drafts.secret_name = "My Key"
+        h.drafts.host_pills = []
+        h.drafts.host_input = ""
+        let pin = ravine.state.Pin.of(h.s, 0)
+        assert h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .AddSecret { pin }).add_secret is .None
+
+        // Preset picks name + hosts + hint.
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .PickPreset(0))
+        assert h.drafts.secret_name == "Anthropic API key" && h.drafts.host_pills == ["api.anthropic.com"]
+        assert !h.drafts.preset_hint.is_empty()
+
+        // Inline attach form validation via MacShellApi.text_check(.EnvVar).
+        let open_res = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .OpenAttach { secret: 1 })
+        assert open_res.msgs.len() == 1 && open_res.msgs[0] is .Form(.Some(.AttachToComputer { secret: 1 }))
+        for m in move open_res.msgs { let _ = ravine.state.reduce(mut h.s, move m) }
+        assert h.drafts.attach_env_var == "CUSTOM_KEY" && h.drafts.attach_env_error == ""
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .AttachEnvVar("not-valid"))
+        assert !h.drafts.attach_env_error.is_empty()
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .AttachEnvVar("GOOD_VAR_1"))
+        assert h.drafts.attach_env_error == ""
+
+        // Drafts.settle resets attach_allows/attach_reads immediately when computer mode or rules change.
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .PickAttachComputer(8))
+        h.drafts.settle(h.s, 0, .Some(HIST_A.clone()), h.model, h.computers, h.attachments, h.rules)
+        h.drafts.attach_allows = true
+        h.drafts.attach_reads = true
+        let changed_computers = h.computers.clone()
+        changed_computers[1].network_mode = .Limited
+        h.drafts.settle(h.s, 0, .Some(HIST_A.clone()), h.model, changed_computers, h.attachments, h.rules)
+        assert !h.drafts.attach_allows && !h.drafts.attach_reads
+        assert h.drafts.attach_needs.to_allow == ["api.anthropic.com"]
+
+        // Drafts.settle clears AddSecret draft on host or history change.
+        h.drafts.secret_name = "Leftover"
+        h.drafts.settle(h.s, 1, .Some(HIST_B.clone()), h.model, changed_computers, h.attachments, h.rules)
+        assert h.drafts.secret_name == "" && h.drafts.host_pills.is_empty()
+
+        // Back-to-boundary button when over_boundary is true.
+        let back = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .BackToBoundary)
+        assert back.msgs.len() == 1 && back.msgs[0] is .ToggleBoundary
+        assert h.model.back_computer_label == "← api-refactor"
+
+        // OpenAdd clears any pending delete confirm.
+        let open_add = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .OpenAdd)
+        assert open_add.msgs.any({ m => m is .Confirm(.None) }) && open_add.msgs.any({ m => m is .Form(.Some(.AddSecret)) })
+
+        // ⌘↩ confirm-delete shortcut: BLOCKED while dock_form or overlay is open, FIRES when both are None.
+        let ask_del = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .AskDelete { pin, secret: 1 })
+        for m in move ask_del.msgs { let _ = ravine.state.reduce(mut h.s, move m) }
+        assert h.s.confirm is .Some(_)
+        // Open an overlay: ⌘↩ MUST NOT fire Confirmed!
+        let _ = ravine.state.reduce(mut h.s, .Toggle(.Servers))
+        assert h.s.overlay is .Some(.Servers)
+        let w = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+        let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
+            mut w, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
+        ) { mut st, move ev, move cmds =>
+            st.events.push(move ev)
+            cmds
+        }
+        assert !h.events.any({ e => e is .State(.Confirmed) })
+
+        // Close overlay (and dock_form is None): now ⌘↩ MUST fire Confirmed when host is live!
+        let _ = ravine.state.reduce(mut h.s, .Toggle(.Servers))
+        let _ = ravine.state.reduce(mut h.s, .Form(.None))
+        h.events = []
+        w.invalidate()
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+        let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
+            mut w, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
+        ) { mut st, move ev, move cmds =>
+            st.events.push(move ev)
+            cmds
+        }
+        assert h.events.any({ e => e is .State(.Confirmed) })
+
+        // Offline host (is_host_live == false): Delete button is DISABLED and ⌘↩ MUST NOT fire Confirmed!
+        h.is_host_live = false
+        h.events = []
+        w.invalidate()
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+        let del_btn = ui.key("root").child("secrets").child("list").child("secret").index(1).child("confirm_delete").child("keys").child("delete").child("action")
+        assert w.a11y.node(del_btn) is .Some(del_ax) && (del_ax.flags & ui.DISABLED) != 0
+        let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
+            mut w, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
+        ) { mut st, move ev, move cmds =>
+            st.events.push(move ev)
+            cmds
+        }
+        assert !h.events.any({ e => e is .State(.Confirmed) })
+    }
+}
+
+test "secrets dock: never silently truncates entered host pills or consent hosts, and preset Clear fits with pixel-exact secret_slot" {
+    let (s, _, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Form(.Some(.AddSecret)))
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let sec = ravine.presenter.SecretSummary {
+        id: 1, name: "MultiHost"
+        allowed_hosts: ["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"]
+        attached_computers: []
+    }
+    let exts = secrets_sample_extensions()
+    let model = ravine.secrets_dock.build_model([sec], [], [comp.clone()], exts, .None, "api-refactor")
+    let drafts = ravine.secrets_dock.Drafts {
+        preset_index: .Some(0)
+        preset_hint: "Read as ANTHROPIC_API_KEY · Begins with sk-ant-"
+        host_pills: ["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"]
+    }
+    let h = SecretsHarness { s, host: 0, model, computers: [comp], attachments: [], rules: [], actions: empty_actions(), drafts }
+    let scene = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    // All 5 entered host pills must be rendered (PILLS_PER_ROW = 2 -> row 2 holds pill 4),
+    // preset Clear button fits cleanly inside the 26pt caption row WITHOUT overlapping choices,
+    // and secret_slot matches pixel-for-pixel.
+    let presets_node = ui.key("root").child("secrets").child("form").child("presets")
+    let clear_rect = rect_of(scene, presets_node.child("caption_row").child("clear"))
+    let choices_rect = rect_of(scene, presets_node.child("choices_wrap"))
+    assert clear_rect.h > 0.0 && choices_rect.h > 0.0 && clear_rect.y + clear_rect.h <= choices_rect.y
+    let pills = ui.key("root").child("secrets").child("form").child("hosts").child("pills_wrap")
+    assert spoken(scene, pills.index(2).index(4).child("host")) == "e.example.com"
+    let slot_rect = rect_of(scene, ui.key("root").child("secrets").child("form").child("value").child("well").child("slot"))
+    assert ravine.secrets_dock.secret_slot(h.s, h.data()) == .Some(slot_rect)
+    assert strict_findings(scene) == ""
+}
+
+// 2. Chrome WaitingStrip + HealthStrip + HostSidebar tests
+
+priv struct ChromeBench {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    engines: Vec<ravine.presenter.Engine>
+    toasts: Vec<str> = []
+    now_ns: i64 = 0
+    awake_ns: u64 = 0
+    utc_offset_s: i64 = 0
+    window_h: f32 = 800.0
+    plain_checks: Vec<ravine.chrome.LinkPlainCheck> = []
+    use_plain_checks: bool = false
+    appearance: ravine.theme.Appearance = .Dark
+}
+
+priv fn ChromeBench.data(cb: ChromeBench) -> ravine.chrome.ChromeData {
+    ravine.chrome.ChromeData {
+        fleet: cb.fleet, engines: cb.engines, ssh_command: "ssh api-refactor", ssh_enabled: true, toasts: cb.toasts
+        now_ns: cb.now_ns, awake_ns: cb.awake_ns, utc_offset_s: cb.utc_offset_s, window_h: cb.window_h
+        link_plain_checks: if cb.use_plain_checks { .Some(cb.plain_checks) } else { .None }
+    }
+}
+
+priv fn draw_chrome_bench(cb: ChromeBench, mut v: ui.View<ravine.chrome.Event>) {
+    let look = ravine.parts.Look.of(cb.appearance)
+    let data = cb.data()
+    let at = ravine.chrome.frame(cb.s, data, ui.Size { w: 1280.0, h: cb.window_h })
+    ravine.chrome.draw_window(mut v, cb.s, data, at, look, { move e => e },
+        { _ => }, { _ => }, { _ => }, { _ => },
+    )
+}
+
+priv fn draw_deck_bench(cb: ChromeBench, mut v: ui.View<ravine.chrome.Event>) {
+    let look = ravine.parts.Look.of(cb.appearance)
+    let data = cb.data()
+    v.stack("root", ui.Box { w: .Fixed(ravine.chrome.DECK_WIDTH), h: .Fixed(640.0) }) { mut v =>
+        ravine.chrome.draw_deck_window(mut v, cb.s, data, look) { move e => e }
+    }
+}
+
+test "chrome WaitingStrip: bidi/invisible hex escape (strip + deck), NO PLAIN HOST full URL, empty query, >6 params, cap, no AllowOnce deadlock" {
+    // Invisible / bidi / C0 / DEL / C1 lowercase-hex escaping (matching ShownText.swift + printable.zig).
+    assert ravine.chrome.escape_shown("a\nb\x7fc") == "a\\x0ab\\x7fc"
+    assert ravine.chrome.escape_shown("a\u{0085}b\u{202e}c\u{200b}d\u{feff}e") == "a\\u{85}b\\u{202e}c\\u{200b}d\\u{feff}e"
+
+    // Plain-host checks (pure & MacShellApi.text_check(.Link)).
+    provide { ravine.presenter.MacShellApi.Fake } {
+        assert ravine.chrome.check_link_plain("https://github.com/login?code=1")
+        assert !ravine.chrome.check_link_plain("https://xn--pypal-4ve.com/login")
+        assert !ravine.chrome.check_link_plain("https://evil@example.com/auth")
+    }
+    assert ravine.chrome.is_plain_link("https://auth.example.com/oauth")
+    assert !ravine.chrome.is_plain_link("https://xn--pypal-4ve.com/auth")
+
+    // Empty query ("https://example.com/?") hides query pill (returns None, never "query · 0 B").
+    assert ravine.chrome.query_byte_len("https://example.com/?") is .None
+    assert ravine.chrome.query_summary("https://example.com/?") is .None
+
+    // Query decoding (%XX and + -> space) + consistent decoded UTF-8 byte length.
+    let url = "https://xn--pypal-4ve.com/oauth?scope=read+write&redirect=http%3A%2F%2F127.0.0.1%3A8080%2Fcb#frag"
+    let .Some(qs) = ravine.chrome.query_summary(url) else { assert false; return }
+    assert qs.decoded == "scope=read write&redirect=http://127.0.0.1:8080/cb"
+    assert qs.byte_length == qs.decoded.len()
+    assert ravine.chrome.query_byte_len(url) == .Some(qs.byte_length)
+    let params = ravine.chrome.query_params(url)
+    assert params.len() == 2 && params[0].key == "scope" && params[0].value == "read write"
+    assert params[1].key == "redirect" && params[1].value == "http://127.0.0.1:8080/cb"
+
+    // Non-plain URL with U+202E bidi override + >6 query params: escaped in draw_link, shows "+2 more",
+    // AND AllowOnce is NOT deadlocked behind Read all because !plain already renders the full URL!
+    let (s, fleet, engines) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let spoofy_url = "https://xn--pypal-4ve.com/\u{202e}evil?a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    engines[0].projection.links.push(ravine.presenter.LinkRow {
+        id: 11, computer: 7, url: spoofy_url.clone(), callback_port: .Some(8080), requested_awake_ns: 10_000_000_000
+    })
+    let cb = ChromeBench {
+        s, fleet, engines
+        now_ns: 1_700_000_000_000_000_000 + 5_000_000_000
+        awake_ns: 15_000_000_000
+        utc_offset_s: 0
+    }
+    let scene = ui.Scene.open<ravine.chrome.Event>(1024, 1280.0, 800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    let link_node = ui.key("window").child("page").child("strips").child("link").index(11)
+    let line = link_node.child("line")
+    assert spoken(scene, line.child("no_plain_host").child("text")) == ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST
+    assert spoken(scene, line.child("callback").child("text")) == "callback :8080"
+    assert spoken(scene, line.child("asked")).starts_with("asked ")
+    assert spoken(scene, link_node.child("whole").child("url")) == ravine.chrome.escape_shown(spoofy_url)
+    assert spoken(scene, link_node.child("whole").child("query_box").child("more_params")) == "+3 more"
+    // AllowOnce is rendered directly on the non-plain auto-expanded link (not deadlocked behind Read all).
+    assert spoken(scene, line.child("keys").child("allow")) == ravine.copy.PORTS_BROWSER
+    assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, ui.key("window").child("page").child("strips")).h
+    assert strict_findings(scene) == ""
+
+    // Non-plain link flood caps auto-expansion at 1/3 window height (links 11..12 expanded, link 13 capped) while matching strips_height.
+    for extra in 12..18u64 {
+        cb.engines[0].projection.links.push(ravine.presenter.LinkRow {
+            id: extra, computer: 7, url: "https://xn--pypal-4ve.com/flood/$extra?x=1&y=2", requested_awake_ns: 10_000_000_000
+        })
+    }
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    let strips_id = ui.key("window").child("page").child("strips")
+    let strips_r = rect_of(scene, strips_id)
+    assert scene.rect_of(strips_id.child("link").index(11).child("whole")) is .Some(_)
+    assert scene.rect_of(strips_id.child("link").index(13).child("whole")) is .None
+    assert strips_r.h < 320.0
+    assert ravine.chrome.strips_height(cb.s, cb.data()) == strips_r.h
+
+    // Menu Bar Deck (`draw_deck_asks`) MUST also escape bidi/control chars in link.url!
+    let deck_scene = ui.Scene.open<ravine.chrome.Event>(1024, ravine.chrome.DECK_WIDTH, 640.0)
+    deck_scene.prefer(.Instant)
+    let _ = deck_scene.step_with(cb, mut shell, ui.OutlineText {}, draw_deck_bench)
+    let deck_link = ui.key("root").child("deck").child("link").index(11)
+    let deck_detail = spoken(deck_scene, deck_link.child("detail"))
+    let deck_detail2 = spoken(deck_scene, deck_link.child("detail2"))
+    let combined_deck = "$deck_detail$deck_detail2"
+    assert combined_deck.contains("\\u{202e}") && !combined_deck.contains("\u{202e}")
+}
+
+test "chrome HealthStrip: ancestor damaged_above, guarded VerifyRecord, ShowDamagedLine pin/seq, Resyncing dedup, unfollowed filter" {
+    let (s, fleet, engines) = sample_fleet_state()
+    // Engine 0 unchecked + recorder Stopped (Stopped must NOT hide unchecked banner!) + OutcomeUnknown action.
+    fleet.hosts[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: true, failure: .Some("io") })
+    fleet.hosts[0].recorder_state = .Some(.Stopped)
+    engines[0].actions.under_way.push(ravine.presenter.ActionRow {
+        id: 50, key: ravine.presenter.ActionKey { what: .Computer, computer: 7 }, call: "{}", phase: .UnknownOutcome
+    })
+    // Host 1 waiting link counts when followed, disappears from others_waiting when unfollowed.
+    engines[1].projection.links.push(ravine.presenter.LinkRow {
+        id: 22, computer: 3, url: "https://auth.example.com/ok", requested_awake_ns: 0
+    })
+    let cb = ChromeBench { s, fleet, engines }
+    let scene = ui.Scene.open<ravine.chrome.Event>(1024, 1280.0, 800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+
+    let strips = ui.key("window").child("page").child("strips")
+    assert spoken(scene, strips.child("unchecked").index(0).child("verify").child("action")) == ravine.copy.HEALTH_TRY_AGAIN
+    assert spoken(scene, strips.child("outcome_unknown").index(0).child("lead")) == ravine.copy.HEALTH_OUTCOME_UNKNOWN
+    assert spoken(scene, strips.child("outcome_unknown").index(0).child("why")).contains("api-refactor")
+    assert spoken(scene, strips.child("outcome_unknown").index(0).child("why")).contains(ravine.copy.HEALTH_OUTCOME_UNKNOWN_DETAIL)
+    assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, strips).h
+
+    // HostSidebar bottom "Servers" button + fleet waiting badge.
+    let hosts_side = ui.key("window").child("page").child("body").child("hosts")
+    assert spoken(scene, hosts_side.child("servers_foot").child("servers").child("action")) == ravine.copy.ONBOARDING_HOSTS_TITLE
+    assert spoken(scene, hosts_side.child("servers_foot").child("waiting").child("text")) == "1 waiting"
+
+    // VerifyRecord succeeds for unchecked engine record, and is REFUSED for a healthy computer (id 8)!
+    let pin = ravine.state.Pin.of(cb.s, 0)
+    let v_msgs = ravine.chrome.Event.VerifyRecord { host: 0, computer: 0, pin }.msgs(cb.s, cb.data())
+    assert v_msgs.len() == 1 && v_msgs[0] is .Act(act) && act.do == .VerifyRecord(ravine.presenter.OfComputer { computer: 0 })
+    assert ravine.chrome.Event.VerifyRecord { host: 0, computer: 8, pin }.msgs(cb.s, cb.data()).is_empty()
+
+    // Resyncing WITHOUT OutcomeUnknown renders `strips.child("offline").index(0)`;
+    // Resyncing WITH OutcomeUnknown suppresses duplicate `offline` row when OutcomeUnknown row is present!
+    cb.fleet.hosts[0].phase = .Resyncing
+    cb.fleet.hosts[0].reason = .Reconnected
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    assert scene.rect_of(strips.child("offline").index(0)) is .Some(_)
+    cb.fleet.hosts[0].reason = .OutcomeUnknown
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    assert scene.rect_of(strips.child("offline").index(0)) is .None
+    assert scene.rect_of(strips.child("outcome_unknown").index(0)) is .Some(_)
+    cb.fleet.hosts[0].phase = .Live
+    cb.fleet.hosts[0].reason = .None
+
+    // Healthy fork (computer 7) with damaged_above = .Some(8):
+    // child is NOT marked computer_broken; ancestor_broken names ancestor 8 and VerifyRecord on healthy child 7 is refused!
+    let _ = ravine.state.reduce(mut cb.s, .Open(.Workspace { host: 0, computer: 7 }))
+    cb.fleet.hosts[0].check = .None
+    cb.fleet.hosts[0].recorder_state = .None
+    cb.engines[0].actions.under_way = []
+    cb.fleet.hosts[0].computers[0].check = .None
+    cb.fleet.hosts[0].computers[0].damaged_above = .Some(8)
+    cb.fleet.hosts[0].computers[1].check = .Some(ravine.presenter.RecordCheck { is_unchecked: false, bad_seq: .Some(0) })
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    assert scene.rect_of(strips.child("computer_broken").index(7)) is .None
+    let anc = strips.child("ancestor_broken").index(8)
+    assert spoken(scene, anc.child("name")).contains("api-refactor-try")
+    assert spoken(scene, anc.child("recheck").child("action")) == ravine.copy.HEALTH_RECHECK
+    let live_pin = ravine.state.Pin.of(cb.s, 0)
+    assert ravine.chrome.Event.VerifyRecord { host: 0, computer: 7, pin: live_pin }.msgs(cb.s, cb.data()).is_empty()
+    assert ravine.chrome.Event.VerifyRecord { host: 0, computer: 8, pin: live_pin }.msgs(cb.s, cb.data()).len() == 1
+    assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, strips).h
+
+    // Active computer damaged with bad_seq renders Show; ShowDamagedLine checks seq > 0 & pin!
+    cb.fleet.hosts[0].computers[0].damaged_above = .None
+    cb.fleet.hosts[0].computers[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: false, bad_seq: .Some(5) })
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    let c_broken = strips.child("computer_broken").index(7)
+    assert spoken(scene, c_broken.child("show").child("action")) == ravine.copy.HEALTH_SHOW
+    let jump_msgs = ravine.chrome.Event.ShowDamagedLine { host: 0, computer: 7, seq: 5, pin: live_pin }.msgs(cb.s, cb.data())
+    assert jump_msgs.any({ m => m is .Select(.Some(sel)) && sel == ravine.state.LineSelection.at(5) })
+    assert jump_msgs.any({ m => m is .Lens(.Record) })
+    assert ravine.chrome.Event.ShowDamagedLine { host: 0, computer: 7, seq: 0, pin: live_pin }.msgs(cb.s, cb.data()).is_empty()
+    let stale_fleet = cb.fleet.clone()
+    stale_fleet.hosts[0].history = .Some(HIST_OLD.clone())
+    let stale_s = ravine.state.State.new()
+    let _ = ravine.state.reduce(mut stale_s, .Fleet(ravine.state.seen(stale_fleet)))
+    let stale_pin = ravine.state.Pin.of(stale_s, 0)
+    assert ravine.chrome.Event.ShowDamagedLine { host: 0, computer: 7, seq: 5, pin: stale_pin }.msgs(cb.s, cb.data()).is_empty()
+
+    // Clear host 0's damaged check so host 1's waiting link is the sole source of `top_waiting`:
+    // followed host 1 shows top-bar `waiting` badge; unfollowed host 1 MUST NOT leak into `others_waiting`!
+    cb.fleet.hosts[0].computers[1].check = .None
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    let top_waiting = ui.key("window").child("page").child("top").child("bar").child("waiting")
+    assert scene.rect_of(top_waiting) is .Some(_)
+    cb.fleet.hosts[1].is_followed = false
+    scene.invalidate()
+    let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
+    assert scene.rect_of(top_waiting) is .None
+    assert strict_findings(scene) == ""
+}
+
+// 3. Spine + Popovers + real api.FilesImported ImportLineView tests
+
+priv struct SpineHarness {
+    s: ravine.state.State
+    host: ravine.presenter.FleetHost
+    computer: ravine.presenter.ComputerRow
+    checkpoints: Vec<ravine.parts.Checkpoint>
+    columns: Vec<ravine.presenter.GrainColumn>
+    ssh_info: Option<ravine.presenter.SshInfo>
+    ssh_link: ravine.spine.SshLinkState
+    selected_span: Option<ravine.spine.SelectedTimeSpan>
+    model: ravine.spine.SpineModel
+    drafts: ravine.spine.Drafts = ravine.spine.Drafts {}
+    appearance: ravine.theme.Appearance = .Dark
+}
+
+priv fn SpineHarness.data(sh: SpineHarness) -> ravine.spine.SpineData {
+    ravine.spine.SpineData {
+        frame: ui.Rect.new(0.0, 40.0, 1280.0, 58.0)
+        host: sh.host.index, host_phase: sh.host.phase, recorder_state: sh.host.recorder_state
+        computer: sh.computer
+        aperture: ravine.parts.Aperture { boundary: .Limited, lifecycle: .Running, counts: [4, 2, 1] }
+        columns: sh.columns, checkpoints: sh.checkpoints
+        scale: .Some((1_000_000_000, 10_000_000_000, 0))
+        selected_line_span: sh.selected_span
+        ssh_info: if sh.ssh_info is .Some(info) { .Some(info) } else { .None }
+        ssh_link: sh.ssh_link, model: sh.model, drafts: sh.drafts
+    }
+}
+
+priv fn draw_spine_harness(sh: SpineHarness, mut v: ui.View<ravine.spine.Event>) {
+    let look = ravine.parts.Look.of(sh.appearance)
+    let data = sh.data()
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(600.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("top", .Fill, .Fixed(40.0))
+            ravine.spine.draw_spine(mut v, sh.s, data, look) { move e => e }
+            ravine.spine.draw_import_line(mut v, data, look) { move e => e }
+        }
+        ravine.spine.draw_spine_popovers(mut v, sh.s, data, look) { move e => e }
+    }
+}
+
+priv fn sample_files_imported_done_json() -> str {
+    "{\"computer\":7,\"op\":99,\"spec\":{\"source\":\"/tmp/repo\",\"dest\":\"repo\",\"include_ignored\":false,\"include_env\":false,\"https_remotes\":false},\"outcome\":{\"kind\":\"done\"},\"summary\":{\"files\":5,\"dirs\":2,\"links\":0,\"bytes\":12800,\"skipped_ignored\":3,\"skipped_env\":1,\"skipped_links_outside\":0,\"skipped_special\":0,\"skipped_unreadable\":0,\"repositories\":1,\"ssh_remotes\":2,\"remotes_rewritten\":1,\"credentials_removed\":2,\"attempts\":1}}"
+}
+
+priv fn sample_files_imported_failed_json(code: str) -> str {
+    "{\"computer\":7,\"op\":100,\"spec\":{\"source\":\"/tmp/repo\",\"dest\":\"repo\",\"include_ignored\":false,\"include_env\":false,\"https_remotes\":false},\"outcome\":{\"kind\":\"failed\",\"data\":\"$code\"},\"summary\":{\"files\":0,\"dirs\":0,\"links\":0,\"bytes\":0,\"skipped_ignored\":0,\"skipped_env\":0,\"skipped_links_outside\":0,\"skipped_special\":0,\"skipped_unreadable\":0,\"repositories\":0,\"ssh_remotes\":0,\"remotes_rewritten\":0,\"credentials_removed\":0,\"attempts\":1}}"
+}
+
+test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle, fork ID/history scoping, Recorder behind NOW" {
+    // Real nested api.FilesImported JSON: done with warnings + decimal kB + ssh_remotes - remotes_rewritten + row.why warning note.
+    let imp_row = ravine.presenter.ImportRow {
+        computer: 7, op: 99, state: .Ended, why: .Some("Folder could not be opened for git inspection")
+        event: sample_files_imported_done_json()
+    }
+    let parsed = ravine.spine.parse_import_row(imp_row)
+    assert !parsed.is_failure && parsed.is_in_place && parsed.has_warnings
+    assert parsed.headline.contains("5 files") && parsed.headline.contains("12.8 kB")
+    assert parsed.left_chips.any({ c => c == "1 env file" })
+    assert parsed.left_chips.any({ c => c == "3 Git-ignored" })
+    assert parsed.note_chips.any({ c => c == "2 credentials removed" })
+    assert parsed.note_chips.any({ c => c == "1 SSH remote" })
+    assert parsed.note_chips.any({ c => c == ravine.copy.IMPORTS_FOLDER_NOT_OPENED })
+
+    // Failure comes from outcome.kind == "failed" + outcome.data (guest_disk_full, destination_exists, source_unreadable).
+    let full_row = ravine.presenter.ImportRow {
+        computer: 7, op: 100, state: .Ended, event: sample_files_imported_failed_json("guest_disk_full")
+    }
+    assert ravine.spine.parse_import_row(full_row).is_failure
+    assert ravine.spine.parse_import_row(full_row).headline.contains("too little room")
+    let exists_row = ravine.presenter.ImportRow {
+        computer: 7, op: 101, state: .Ended, event: sample_files_imported_failed_json("destination_exists")
+    }
+    assert ravine.spine.parse_import_row(exists_row).is_failure
+    assert ravine.spine.parse_import_row(exists_row).headline.contains("already exists")
+    let unreadable_row = ravine.presenter.ImportRow {
+        computer: 7, op: 102, state: .Ended, why: .Some("EACCES")
+        event: sample_files_imported_failed_json("source_unreadable")
+    }
+    assert ravine.spine.parse_import_row(unreadable_row).is_failure
+    assert ravine.spine.parse_import_row(unreadable_row).headline.contains("EACCES")
+    // Malformed / empty JSON must be treated as failure (never "Nothing sent").
+    let bad_row = ravine.presenter.ImportRow { computer: 7, op: 103, state: .Ended, event: "{broken" }
+    assert ravine.spine.parse_import_row(bad_row).is_failure
+
+    // selected_span_of returns None when timestamps lie completely outside [from_ns, to_ns].
+    assert ravine.spine.selected_span_of(500, 900, 1_000, 10_000) is .None
+    assert ravine.spine.selected_span_of(11_000, 12_000, 1_000, 10_000) is .None
+    assert ravine.spine.selected_span_of(4_000_000_000, 4_000_000_000, 1_000_000_000, 10_000_000_000) is .Some(_)
+
+    let (s, fleet, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut s, .Span(.Receipt { from: 1, to: 3 }))
+    fleet.hosts[0].recorder_state = .Some(.Behind)
+    fleet.hosts[0].recorder_lag = .Some(42)
+    // Pre-existing computer with the same name as the future fork ("api-refactor-3", id 50).
+    fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 50, name: "api-refactor-3", state: .Stopped, network_mode: .Limited })
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let cps: Vec<ravine.parts.Checkpoint> = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, is_inherited: true, parent: .None }
+        ravine.parts.Checkpoint { number: 2, at: 0.5, is_inherited: false, parent: .Some(1) }
+        ravine.parts.Checkpoint { number: 3, at: 0.85, is_inherited: false, parent: .Some(2) }
+    ]
+    let cp_rows = [
+        ravine.presenter.CheckpointRow { id: 1, created_at_ns: 2_000, trigger: .Asked, label: .Some("base") }
+        ravine.presenter.CheckpointRow { id: 2, created_at_ns: 5_000, trigger: .Asked, label: .Some("mid"), parent: .Some(1) }
+        ravine.presenter.CheckpointRow { id: 3, created_at_ns: 8_500, trigger: .Asked, label: .Some("ready"), parent: .Some(2) }
+    ]
+    let drafts = ravine.spine.Drafts {}
+    let ssh_info_val = ravine.presenter.SshInfo { ssh_alias: "api-refactor", user: "ravine", config_installed: false, ssh_command: "ssh EVIL-RAW-IGNORED" }
+    let model = ravine.spine.build_model(s, fleet.hosts[0], comp, cps, cp_rows, "parent-box", [imp_row.clone()], .Some(ssh_info_val), .Off, "/Users/me/.local/share/ravine/ssh_config", "/Users/me/.local/share/ravine", drafts)
+    let sel_span = ravine.spine.selected_span_of(4_000_000_000, 4_000_000_000, 1_000_000_000, 10_000_000_000)
+    let sh = SpineHarness {
+        s, host: fleet.hosts[0].clone(), computer: comp.clone(), checkpoints: cps
+        columns: Vec.filled(12, ravine.presenter.GrainColumn { counts: [2, 1, 0, 0, 0] })
+        ssh_info: .Some(ssh_info_val.clone())
+        ssh_link: .Blocked, selected_span: sel_span, model, drafts
+    }
+
+    // EndsButton causal checkpoint picker: PickEnd rejects 0 and inherited checkpoint #1!
+    let pick_zero = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .On, sh.model, .PickEnd(0))
+    assert !pick_zero.msgs.any({ m => m is .Span(_) })
+    let pick_inherited = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .On, sh.model, .PickEnd(1))
+    assert !pick_inherited.msgs.any({ m => m is .Span(_) })
+    let pick_start = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .On, sh.model, .PickStart(2))
+    assert pick_start.msgs.any({ m => m is .Span(.Receipt { from: 2, to: 3 }) })
+    let pick_end = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .On, sh.model, .PickEnd(2))
+    assert pick_end.msgs.any({ m => m is .Span(.Receipt { from: 1, to: 2 }) })
+
+    // Fork failure handling: prior historical fork failure (op 10) does NOT abort a retry;
+    // a new fork failure (op 11) naming the NEW fork's ID (not active_computer!) DOES clear pending tracking!
+    let old_fail = ravine.presenter.FailedRow { op: 10, kind: .Some("fork"), computer: .Some(88), code: 1003, is_waited_for: false }
+    let opened_fork = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [old_fail.clone()], sh.checkpoints, .None, .On, sh.model, .OpenFork { checkpoint: 3 })
+    assert sh.drafts.fork_name == "api-refactor-3"
+    assert opened_fork.msgs.len() == 1 && opened_fork.msgs[0] is .Popover(.Some(.Menu(m))) && m == ravine.spine.MENU_FORK
+    let pin = ravine.state.Pin.of(sh.s, 0)
+    let sub_fork1 = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [old_fail.clone()], sh.checkpoints, .None, .On, sh.model, .SubmitFork { pin })
+    assert sub_fork1.msgs.any({ m => m is .Act(a) && a.do is .Call(.Checkpoints(.Fork(_))) })
+    // Settle with only old_fail (op 10 <= max 10) keeps pending alive and does NOT falsely match pre-existing id 50!
+    sh.drafts.settle(0, .Some(HIST_A.clone()), 7, fleet.hosts[0].computers, [old_fail.clone()])
+    assert sh.drafts.pending_fork_host == .Some(0) && sh.drafts.forked_computer is .None
+    // New fork failure (op 11 > 10) naming NEW fork ID 98 (not active_computer 7) clears pending!
+    let new_fail = ravine.presenter.FailedRow { op: 11, kind: .Some("fork"), computer: .Some(98), code: 1003, is_waited_for: false }
+    sh.drafts.settle(0, .Some(HIST_A.clone()), 7, fleet.hosts[0].computers, [old_fail.clone(), new_fail.clone()])
+    assert sh.drafts.pending_fork_host is .None && sh.drafts.forked_computer is .None
+
+    // Retry fork: SettingUp fork MUST wait until state leaves SettingUp before showing "Open api-refactor-3"!
+    let _ = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [old_fail.clone(), new_fail.clone()], sh.checkpoints, .None, .On, sh.model, .SubmitFork { pin })
+    fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 99, name: "api-refactor-3", state: .SettingUp, network_mode: .Limited })
+    sh.drafts.settle(0, .Some(HIST_A.clone()), 7, fleet.hosts[0].computers, [old_fail.clone(), new_fail.clone()])
+    assert sh.drafts.pending_fork_id == .Some(99) && sh.drafts.forked_computer is .None
+    let last_c = fleet.hosts[0].computers.len() - 1
+    fleet.hosts[0].computers[last_c].state = .Running
+    sh.drafts.settle(0, .Some(HIST_A.clone()), 7, fleet.hosts[0].computers, [old_fail, new_fail])
+    assert sh.drafts.forked_computer == .Some((0, 99, "api-refactor-3"))
+    sh.model = ravine.spine.build_model(sh.s, sh.host, sh.computer, sh.checkpoints, cp_rows, "parent-box", [imp_row.clone()], .Some(ssh_info_val), .Off, "/Users/me/.local/share/ravine/ssh_config", "/Users/me/.local/share/ravine", sh.drafts)
+    assert sh.model.open_fork_label == "Open api-refactor-3"
+    assert sh.model.ssh_command == "ssh -F \"/Users/me/.local/share/ravine/ssh_config\" api-refactor"
+
+    // CopySshCommand copies the safe `-F` command (NEVER raw ssh_info.ssh_command!), and hostile computer/alias names produce "" and copy nothing!
+    let cp_ssh = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .Some(ssh_info_val), .Off, sh.model, .CopySshCommand)
+    assert cp_ssh.msgs.len() == 1 && cp_ssh.msgs[0] is .Copy(c) && c == "ssh -F \"/Users/me/.local/share/ravine/ssh_config\" api-refactor"
+    let hostile_info = ravine.presenter.SshInfo { ssh_alias: "x; touch /tmp/pwned #", user: "ravine", config_installed: true, ssh_command: "ssh x; touch /tmp/pwned #" }
+    let hostile_comp = sample_computer(7, "x; touch /tmp/pwned #", .Limited)
+    let hostile_model = ravine.spine.build_model(sh.s, fleet.hosts[1], hostile_comp, sh.checkpoints, cp_rows, "", [], .Some(hostile_info), .Off, "/Users/me/.local/share/ravine/ssh_config", "/Users/me/.local/share/ravine", sh.drafts)
+    assert hostile_model.ssh_command == ""
+    let cp_hostile = sh.drafts.apply(sh.s, 1, .Some(HIST_A.clone()), hostile_comp, fleet.hosts[1].computers, [], sh.checkpoints, .Some(hostile_info), .Off, hostile_model, .CopySshCommand)
+    assert cp_hostile.msgs.is_empty()
+    // aside.conf local computer routes to aside.conf cleanly, and ssh_link == .On ignores raw ssh_command!
+    let aside_info = ravine.presenter.SshInfo { ssh_alias: "api-refactor", user: "ravine", config_installed: false, ssh_command: "ssh -F \"/Users/me/.local/share/ravine/ssh/aside.conf\" api-refactor" }
+    let aside_model = ravine.spine.build_model(sh.s, sh.host, sh.computer, sh.checkpoints, cp_rows, "", [], .Some(aside_info), .On, "/Users/me/.local/share/ravine/ssh/ravine.conf", "/Users/me/.local/share/ravine", sh.drafts)
+    assert aside_model.ssh_command == "ssh -F \"/Users/me/.local/share/ravine/ssh/aside.conf\" api-refactor"
+    let on_info = ravine.presenter.SshInfo { ssh_alias: "api-refactor", user: "ravine", config_installed: true, ssh_command: "ssh INJECTED_RAW" }
+    let on_model = ravine.spine.build_model(sh.s, sh.host, sh.computer, sh.checkpoints, cp_rows, "", [], .Some(on_info), .On, "/Users/me/.local/share/ravine/ssh/ravine.conf", "/Users/me/.local/share/ravine", sh.drafts)
+    assert on_model.ssh_command == "ssh api-refactor"
+
+    // DismissImport produces Do.DismissImport.
+    let dis = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .On, sh.model, .DismissImport { host: 0, computer: 7 })
+    assert dis.msgs.len() == 1 && dis.msgs[0] is .Act(a) && a.do == .DismissImport(ravine.presenter.OfComputer { computer: 7 })
+
+    // Render Spine + needle + BOTH clickable NOW button AND Recorder behind + Open fork pill + ImportLineView detail + SSH Off single command (no duplicate!).
+    sh.ssh_link = .Off
+    let _ = ravine.state.reduce(mut sh.s, .Popover(.Some(.Menu(ravine.spine.MENU_SSH))))
+    let scene = ui.Scene.open<ravine.spine.Event>(1024, 1280.0, 600.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
+    let bar = ui.key("win").child("page").child("spine_bar")
+    assert spoken(scene, bar.child("left").child("meta").child("ends").child("action")) == "#1 → #3"
+    assert scene.rect_of(bar.child("now_cap").child("live_btn").child("action")) is .Some(_)
+    assert spoken(scene, bar.child("now_cap").child("behind")) == "Recorder behind · 42 events"
+    assert spoken(scene, bar.child("right").child("open_fork").child("action")) == "Open api-refactor-3"
+    assert scene.rect_of(bar.child("bench_wrap").child("needle")) is .Some(_)
+    let imp_node = ui.key("win").child("page").child("import_line")
+    assert spoken(scene, imp_node.child("detail")) == "Folder could not be opened for git inspection"
+    assert spoken(scene, imp_node.child("hide").child("action")) == ravine.copy.IMPORTS_DISMISS
+    let ssh_body = ui.key("win").child("ssh_popover").child("place").child("card").child("body")
+    assert spoken(scene, ssh_body.child("command").child("cmd")) == "ssh -F \"/Users/me/.local/share/ravine/ssh_config\" api-refactor"
+    assert scene.rect_of(ssh_body.child("ssh_setup").child("fallback_cmd")) is .None
+    assert strict_findings(scene) == ""
+
+    // SSH Blocked shows manual Include line too.
+    sh.ssh_link = .Blocked
+    scene.invalidate()
+    let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
+    assert spoken(scene, ssh_body.child("ssh_setup").child("include_box").child("line")) == "Include /Users/me/.local/share/ravine/ssh_config"
+
+    // History change AFTER fork appeared clears "Open api-refactor-3" immediately!
+    let copy_drafts = sh.drafts.clone()
+    copy_drafts.settle(0, .Some(HIST_OLD.clone()), 7, fleet.hosts[0].computers, [])
+    assert copy_drafts.forked_computer is .None
+
+    // Fork disappearing from computers clears "Open api-refactor-3", and switching away clears it too.
+    let drop_drafts = sh.drafts.clone()
+    let without_99 = [c.clone() for c in fleet.hosts[0].computers if c.id != 99]
+    drop_drafts.settle(0, .Some(HIST_A.clone()), 7, without_99, [])
+    assert drop_drafts.forked_computer is .None
+    sh.drafts.settle(0, .Some(HIST_A.clone()), 8, fleet.hosts[0].computers, [])
+    assert sh.drafts.forked_computer is .None
+}
+
+// 4. Overview & History parity tests
+
+priv struct OverviewBench {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    hosts: Vec<ravine.presenter.Engine>
+    lanes: Vec<ravine.parts.Lane>
+    counts: Vec<ravine.presenter.StratumCounts>
+    entries: Vec<ravine.overview.Entry>
+    screen: ravine.overview.Screen = ravine.overview.Screen {}
+    appearance: ravine.theme.Appearance = .Dark
+    events: Vec<ravine.overview.Event> = []
+}
+
+priv fn draw_overview_bench(ob: OverviewBench, mut v: ui.View<ravine.overview.Event>) {
+    let look = ravine.parts.Look.of(ob.appearance)
+    let data = ravine.overview.OverviewData {
+        frame: ui.Rect.new(0.0, 0.0, 1280.0, 760.0), fleet: ob.fleet, hosts: ob.hosts
+        lanes: ob.lanes, counts: ob.counts, from_ns: 0, to_ns: 100_000_000_000
+        history: ob.entries, screen: ob.screen, now_ns: 1_000_000_000
+    }
+    v.stack("root", ui.Box { w: .Fixed(1280.0), h: .Fixed(760.0) }) { mut v =>
+        ravine.overview.draw_overview(mut v, ob.s, data, look) { move e => e }
+        ravine.overview.draw_overview_menus(mut v, ob.s, data, look) { move e => e }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_overview_filters(mut scene: ui.Scene<ravine.overview.Event>, ob: OverviewBench, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    }
+}
+
+test "overview History: multi-host filter, dropped menu persistence, cross-host has_more, uniform divider, RestoreClicked + ⌘↩ gating, zero-alloc pills" {
+    let (s, fleet, engines) = sample_fleet_state()
+    engines[0].history.has_more = true
+    engines[1].history.has_more = true
+    engines[0].history.computer_names.insert("99", "old-a")
+    engines[0].history.computer_names.insert("100", "old-b")
+    let rev_call = ravine.presenter.Call.Network(.RevokeHost(ravine.presenter.HostChange { computer: 7, host: "example.com" }))
+    let rest_call = ravine.presenter.Call.Checkpoints(.Restore(ravine.presenter.Restore { computer: 7, checkpoint: 2 }))
+    engines[0].history.rows = [
+        ravine.presenter.HistoryRow { seq: 10, history: .Some(HIST_A.clone()), time_ns: .Some(50_000_000_000), computer: .Some(7), category: .Boundary, title: "Allowed example.com", revert: .Some(rev_call) }
+        ravine.presenter.HistoryRow { seq: 9, history: .Some(HIST_A.clone()), time_ns: .Some(40_000_000_000), computer: .Some(99), category: .Lifecycle, title: "Dropped old-a" }
+        ravine.presenter.HistoryRow { seq: 8, history: .Some(HIST_A.clone()), time_ns: .Some(35_000_000_000), computer: .Some(7), category: .Checkpoint, title: "Checkpoint #2", revert: .Some(rest_call) }
+        ravine.presenter.HistoryRow { seq: 2, history: .Some(HIST_OLD.clone()), time_ns: .Some(10_000_000_000), computer: .Some(7), category: .Checkpoint, title: "Earlier engine checkpoint" }
+    ]
+    engines[1].history.rows = [
+        ravine.presenter.HistoryRow { seq: 4, history: .Some(HIST_B.clone()), time_ns: .Some(30_000_000_000), computer: .Some(3), category: .Checkpoint, title: "Build box checkpoint" }
+        ravine.presenter.HistoryRow { seq: 1, history: .Some(HIST_OLD.clone()), time_ns: .Some(5_000_000_000), computer: .Some(3), category: .Lifecycle, title: "Earlier build-box event" }
+    ]
+    let entries = ravine.overview.latest_first(engines)
+    let lanes: Vec<ravine.parts.Lane> = [
+        ravine.parts.Lane { name: "api-refactor", from: 0.0, to: 1.0, crest: [0.3, 0.7] }
+        ravine.parts.Lane { name: "api-refactor-try", from: 0.0, to: 1.0, crest: [0.2, 0.4] }
+        ravine.parts.Lane { name: "docs-site", from: 0.0, to: 1.0, crest: [0.1, 0.1] }
+    ]
+    let counts: Vec<ravine.presenter.StratumCounts> = Vec.filled(3, ravine.presenter.StratumCounts {})
+    let ob = OverviewBench { s, fleet, hosts: engines, lanes, counts, entries }
+
+    // Multi-host computer filter pills scoped by (host, id) + cross-host has_more ignores unqueried hosts (count == 0)!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .FilterComputer(ravine.overview.HistoryComputer { host: 0, id: 7 }))
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .FilterComputer(ravine.overview.HistoryComputer { host: 0, id: 99 }))
+    let .HistoryRows(hq0) = ob.screen.history_query(0) else { assert false; return }
+    assert hq0.computers == [7, 99] && hq0.count == 2000
+    let .HistoryRows(hq1) = ob.screen.history_query(1) else { assert false; return }
+    assert hq1.count == 0
+    // When host 0 has_more == false while unqueried host 1 has_more == true, has_more_history MUST be false
+    // AND .LoadMoreHistory MUST NOT grow history_limit!
+    ob.hosts[0].history.has_more = false
+    assert !ob.screen.has_more_history(ob.hosts)
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .LoadMoreHistory)
+    assert ob.screen.history_limit == 2000
+    ob.hosts[0].history.has_more = true
+    assert ob.screen.has_more_history(ob.hosts)
+
+    // In-flight paging guard + wheel wired to history_scroller!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Scroll { dy: 900.0, most: 1000.0, at_ns: 123_456 })
+    assert ob.screen.history_limit == 2500
+    assert ob.screen.history_scroller.last_active_ns == 123_456
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Scroll { dy: 50.0, most: 1000.0, at_ns: 200 })
+    assert ob.screen.history_limit == 2500
+    // Once a new row arrives and settle runs, the in-flight guard clears and LoadMoreHistory steps up to 50,000.
+    ob.hosts[0].history.rows.push(ravine.presenter.HistoryRow { seq: 1, history: .Some(HIST_OLD.clone()), time_ns: .Some(1_000_000_000), computer: .Some(7), category: .Lifecycle, title: "Older" })
+    ob.screen.settle_at(ob.s, ob.fleet, ob.hosts, 1_000_000_000)
+    for _ in 0..120u64 {
+        ob.screen.history_paging_from = .None
+        let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .LoadMoreHistory)
+    }
+    assert ob.screen.history_limit == 50_000
+
+    // Host history change resets history_limit back to 2000!
+    ob.hosts[0].projection.history = HIST_OLD.clone()
+    ob.screen.settle_at(ob.s, ob.fleet, ob.hosts, 1_000_000_000)
+    assert ob.screen.history_limit == 2000 && ob.screen.history_top == 0.0
+    ob.hosts[0].projection.history = HIST_A.clone()
+    ob.screen.settle_at(ob.s, ob.fleet, ob.hosts, 500_000_000)
+
+    // Auto-armed RowStanding 700ms guard using DOWN timestamp for BOTH Revert AND RestoreClicked!
+    ob.hosts[0].history.rows.insert(0, ravine.presenter.HistoryRow {
+        seq: 11, history: .Some(HIST_A.clone()), time_ns: .Some(60_000_000_000), computer: .Some(7), category: .Boundary, title: "Newer shift"
+    })?
+    ob.screen.settle_at(ob.s, ob.fleet, ob.hosts, 1_000_000_000)
+    assert ob.screen.history_standing_since_ns == 1_000_000_000
+    let row0 = ravine.overview.RowId { host: 0, seq: 10, time_ns: .Some(50_000_000_000) }
+    let row_restore = ravine.overview.RowId { host: 0, seq: 8, time_ns: .Some(35_000_000_000) }
+    let pin = ravine.state.Pin.of(ob.s, 0)
+    // Pointer press at 1699ms, release at 1900ms -> blocked because Down was within 700ms!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_699_000_000))
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .Some(1_900_000_000) }).is_empty()
+    // Pointer press at 1700ms -> allowed!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_700_000_000))
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .Some(1_720_000_000) }).len() == 1
+    // Keyboard / VoiceOver (clicked_ns: .None) -> always allowed!
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .None }).len() == 1
+
+    // Open Restore confirmation row and verify RestoreClicked enforces Down-timestamp 700ms guard AND ⌘↩ is gated on no overlay/popover!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row_restore, pin, clicked_ns: .None })
+    assert ob.screen.restoring is .Some(_)
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_699_000_000))
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked(1_900_000_000)).is_empty()
+    assert ob.screen.restoring is .Some(_)
+
+    // Persisted height load/save clamps out-of-range values and rejects NaN / Infinity.
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryHeightChanged(320.0))
+        assert ob.screen.last_persisted_height == .Some(320.0)
+        ob.screen.save_persisted_height()
+        ob.screen.history_height = 200.0
+        ob.screen.load_persisted_height()
+        assert ob.screen.history_height == 320.0
+        let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryHeightChanged(99_999.0))
+        assert ob.screen.history_height <= 1200.0
+        let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryHeightChanged(0.0 / 0.0))
+        assert ob.screen.history_height <= 1200.0 && ob.screen.history_height >= 120.0
+    }
+
+    // ⌘↩ in draw_restoring: BLOCKED while overlay is open, FIRES when overlay & popover are None!
+    ob.entries = ravine.overview.latest_first(ob.hosts)
+    let _ = ravine.state.reduce(mut ob.s, .Toggle(.Servers))
+    let scene = ui.Scene.open<ravine.overview.Event>(1024, 1280.0, 760.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
+        mut scene, mut ob, mut shell, ui.OutlineText {}, draw_overview_bench,
+    ) { mut st, move ev, move cmds =>
+        st.events.push(move ev)
+        cmds
+    }
+    assert !ob.events.any({ e => e is .Restore })
+    let _ = ravine.state.reduce(mut ob.s, .Toggle(.Servers))
+    ob.events = []
+    scene.invalidate()
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
+        mut scene, mut ob, mut shell, ui.OutlineText {}, draw_overview_bench,
+    ) { mut st, move ev, move cmds =>
+        st.events.push(move ev)
+        cmds
+    }
+    assert ob.events.any({ e => e is .Restore })
+    // Press >= 1700ms on RestoreClicked executes and clears restoring.
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_700_000_000))
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked(1_750_000_000)).len() == 1
+    assert ob.screen.restoring is .None
+
+    // Render Overview at rest: Splitter role in VoiceOver tree, uniform 28pt HISTORY_EARLIER divider, dropped strikethrough.
+    scene.invalidate()
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    let grip_id = ui.key("root").child("overview").child("history_bar").child("grip")
+    assert scene.a11y.node(grip_id) is .Some(grip_ax) && grip_ax.role is .Splitter
+    let div_id = ui.key("root").child("overview").child("history").child("list").child("earlier_divider")
+    assert spoken(scene, div_id.child("label")) == ravine.copy.HISTORY_EARLIER
+    assert rect_of(scene, div_id).h == ravine.theme.LAYOUT_ROW_HEIGHT
+    // Dropped computer row (seq 9, index 2 out of 8 entries -> key = 8 - 1 - 2 = 5) shows name + strike paint mark,
+    // and the last post-divider row (index 7 -> key = 0) is mounted at exact 28pt cadence with zero scroll jump!
+    let list_node = ui.key("root").child("overview").child("history").child("list")
+    let dropped_row = list_node.index(5)
+    assert spoken(scene, dropped_row.child("entry").child("line").child("computer").child("shown").child("dropped")) == "old-a"
+    assert scene.rect_of(dropped_row.child("entry").child("line").child("computer").child("strike")) is .Some(_)
+    // Scroll to the bottom of the history list (8 entries + 1 divider = 9 slots * 28pt = 252pt) and verify the very last post-divider row is reachable!
+    ob.screen.history_top = 200.0
+    scene.invalidate()
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    assert scene.rect_of(list_node.index(0)) is .Some(_)
+    ob.screen.history_top = 0.0
+    scene.invalidate()
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    assert strict_findings(scene) == ""
+
+    // Open filter menu: dropped `old-b` (host 0, id 100, absent from rows!) MUST STILL be listed from engine.history.computer_names while `old-a` (99) is selected!
+    let _ = ravine.state.reduce(mut ob.s, .Popover(.Some(.Menu(ravine.overview.MENU_FILTERS))))
+    scene.invalidate()
+    let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    let comp_100 = ui.key("root").child("filters_menu").child("place").child("card").child("computers_scroll").child("comp").index(100)
+    assert spoken(scene, comp_100.child("pick")) == "old-b"
+    assert strict_findings(scene) == ""
+
+    // Warm frame with active live + dropped `history_computers` pills AND open filter menu MUST allocate 0 bytes!
+    for _ in 0..2u64 {
+        scene.invalidate()
+        let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
+    }
+    warm_overview_filters(mut scene, ob, mut shell)
+}
+
+// 5. Servers 4-Step Wizard + New Computer + Jobs parity tests
+
+priv struct ServersHarness {
+    s: ravine.state.State
+    model: ravine.servers_panel.ServersModel
+    drafts: ravine.servers_panel.Drafts = ravine.servers_panel.Drafts {}
+    appearance: ravine.theme.Appearance = .Dark
+}
+
+priv fn draw_servers_harness(sh: ServersHarness, mut v: ui.View<ravine.servers_panel.Event>) {
+    let look = ravine.parts.Look.of(sh.appearance)
+    let data = ravine.servers_panel.ServersData { model: sh.model, drafts: sh.drafts }
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+        ravine.servers_panel.draw_servers_panel(mut v, sh.s, data, look) { move e => e }
+    }
+}
+
+test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_banner, Linux vs non-Linux detail, finish_uninstall, OpenReadyHost" {
+    // POSIX single-quoting preserves UTF-8 (`café`), prevents shell injection, and rejects control chars / unsafe size_token!
+    assert ravine.servers_panel.shell_single_quote("/data/café") == "'/data/café'"
+    assert ravine.servers_panel.shell_single_quote("ops@box's;id") == "'ops@box'\\''s;id'"
+    let safe_grow = ravine.servers_panel.format_grow_command("-oProxyCommand=id", .Some("/opt/bin/ravine'x"), .Some("/data/café;b"), 250)
+    assert safe_grow.starts_with("ssh -t -- '-oProxyCommand=id' ")
+    assert safe_grow.contains("café") && safe_grow.contains("store grow 250")
+    assert ravine.servers_panel.format_grow_command("ops@box\nrm -rf /", .None, .None, 250) == ""
+    assert ravine.servers_panel.format_grow_command_size("ops@box", .None, .None, "50; rm -rf /") == ""
+    assert ravine.servers_panel.format_grow_command_size("ops@box", .None, .None, "SIZE_IN_GIB").contains("store grow SIZE_IN_GIB")
+    assert ravine.servers_panel.parse_grow_gib("00000200") == .Some(200)
+    assert ravine.servers_panel.parse_grow_gib("0") is .None
+
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let s = ravine.state.State.new()
+        let _ = ravine.state.reduce(mut s, .Toggle(.Servers))
+        let srv = ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: 1, name: "build-box", ssh_target: "ops@build-box.internal"
+            remote_data_dir: .Some("/data/ravine"), remote_ravine_path: .Some("/usr/local/bin/ravine")
+            ravine_version: "0.9.0", computers_count: 2, is_linux: true
+        })
+        let mac_srv = ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: 2, name: "mac-studio", ssh_target: "ops@mac-studio.local"
+            ravine_version: "0.9.0", computers_count: 1, is_linux: false
+        })
+        let model = ravine.servers_panel.ServersModel {
+            servers: [srv, mac_srv], ssh_link: .On, cli_link: .On, local_version: "0.9.0"
+        }
+        let sh = ServersHarness { s, model }
+
+        // Step 1: Address -> canonical name inference + StartCheck clears any stale active_job_id!
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
+        sh.drafts.begin_job(999)
+        let _ = sh.drafts.apply(sh.model, .Target("ops@build-box.internal"))
+        assert sh.drafts.inferred_name == "build-box"
+        let check_res = sh.drafts.apply(sh.model, .StartCheck)
+        assert sh.drafts.step == .Check && sh.drafts.active_job_id is .None
+        assert check_res.command is .Some(.StartCheck { version, name, .. }) && name == "build-box" && !version.is_empty()
+
+        // Step 2: Check -> PlanReady with collapsible Checked & Files.
+        sh.drafts.begin_job(41)
+        assert sh.drafts.finish_check(41, .PlanReady {
+            local_version: "0.9.0", platform: "linux-x86_64", kvm_ok: true, cow_ok: true, linger_ok: true
+            lib_dir: "~/.local/lib/ravine", bin_link: "~/.local/bin/ravine", service_unit: "~/.config/systemd/user/ravine.service"
+        })
+        let _ = sh.drafts.apply(sh.model, .ToggleChecked)
+        let _ = sh.drafts.apply(sh.model, .ToggleFiles)
+
+        // Step 3: Install -> 3-phase InstallStep progress + Cancel ignores stale completion.
+        let _ = sh.drafts.apply(sh.model, .StartInstall)
+        assert sh.drafts.step == .Install
+        sh.drafts.begin_job(42)
+        sh.drafts.update_job_progress(ravine.presenter.JobRow {
+            id: 42, what: .Local, state: .UnderWay, code: 0, progress: .Some("runtime"), sent: .Some(5 * 1024 * 1024), total: .Some(10 * 1024 * 1024)
+        })
+        assert sh.drafts.install_progress.step == .Runtime && sh.drafts.install_progress.fraction > 0.55
+        sh.drafts.update_job_progress(ravine.presenter.JobRow {
+            id: 42, what: .Local, state: .UnderWay, code: 0, progress: .Some("service")
+        })
+        assert sh.drafts.install_progress.step == .Service && sh.drafts.install_progress.fraction == 0.95
+        let cancel_res = sh.drafts.apply(sh.model, .CancelWizard)
+        assert cancel_res.command == .Some(.CancelActiveJob(42))
+        assert !sh.drafts.finish_install_ready(42, 2, "build-box")
+        assert sh.drafts.step == .Address
+
+        // Step 4: Ready + OpenReadyHost carries open_host = .Some(2).
+        sh.drafts.begin_job(43)
+        assert sh.drafts.finish_install_ready(43, 2, "build-box")
+        assert sh.drafts.step == .Ready && sh.drafts.open_host_label == "Open build-box"
+        let open_res = sh.drafts.apply(sh.model, .OpenReadyHost)
+        assert open_res.open_host == .Some(2) && open_res.msgs.any({ m => m is .Open(.Overview) })
+
+        // Detail page: Real Grow store GiB input + finish_uninstall clears uninstalling_host.
+        let _ = sh.drafts.apply(sh.model, .OpenDetail(1))
+        let _ = sh.drafts.apply(sh.model, .ToggleGrow)
+        let _ = sh.drafts.apply(sh.model, .GrowSize("0"))
+        assert !sh.drafts.grow_error.is_empty() && sh.drafts.grow_command == ""
+        let _ = sh.drafts.apply(sh.model, .GrowSize("512"))
+        assert sh.drafts.grow_error == ""
+        assert sh.drafts.grow_command.contains("store grow 512") && !sh.drafts.grow_command.contains("SIZE_IN_GIB")
+        let cp = sh.drafts.apply(sh.model, .CopyGrowCommand)
+        assert cp.msgs.len() == 1 && cp.msgs[0] is .Copy(cmd) && cmd == sh.drafts.grow_command
+        let _ = sh.drafts.apply(sh.model, .UninstallAndRemove(1))
+        assert sh.drafts.uninstalling_host == .Some(1)
+        sh.drafts.finish_uninstall(1, false, "SSH uninstall refused")
+        assert sh.drafts.uninstalling_host is .None && sh.drafts.error_banner == "SSH uninstall refused"
+
+        // Linux server 1 detail: shows error_banner, grow_toggle, AND confirm_remove uninstall button!
+        let _ = sh.drafts.apply(sh.model, .AskRemove)
+        let scene = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, 800.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        let card = ui.key("win").child("servers_panel").child("middle").child("card")
+        assert spoken(scene, card.child("error_banner").child("text")) == "SSH uninstall refused"
+        assert scene.rect_of(card.child("grow_section").child("actions").child("grow_toggle")) is .Some(_)
+        assert scene.rect_of(card.child("confirm_remove").child("keys").child("uninstall")) is .Some(_)
+        assert strict_findings(scene) == ""
+
+        // Non-Linux server 2 detail: hides grow_toggle AND confirm_remove uninstall button AND clears Server 1's error_banner!
+        let _ = sh.drafts.apply(sh.model, .OpenDetail(2))
+        assert sh.drafts.error_banner == ""
+        let _ = sh.drafts.apply(sh.model, .AskRemove)
+        scene.invalidate()
+        let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        assert scene.rect_of(card.child("error_banner")) is .None
+        assert scene.rect_of(card.child("grow_section").child("actions").child("grow_toggle")) is .None
+        assert scene.rect_of(card.child("confirm_remove").child("keys").child("uninstall")) is .None
+        assert strict_findings(scene) == ""
+        // Retrying uninstall on Server 1 also clears any prior error_banner!
+        let _ = sh.drafts.apply(sh.model, .OpenDetail(1))
+        let _ = sh.drafts.apply(sh.model, .UninstallAndRemove(1))
+        sh.drafts.finish_uninstall(1, false, "First try failed")
+        assert sh.drafts.error_banner == "First try failed"
+        let _ = sh.drafts.apply(sh.model, .UninstallAndRemove(1))
+        assert sh.drafts.error_banner == ""
+    }
+}
+
+priv struct NewCompHarness {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    recipes: Vec<ravine.new_computer_panel.RecipeItem>
+    recipe_failure: str = ""
+    image_label: str = ""
+    image_fraction: f32 = 0.0
+    drafts: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
+    appearance: ravine.theme.Appearance = .Dark
+}
+
+priv fn NewCompHarness.data(nh: NewCompHarness) -> ravine.new_computer_panel.NewComputerData {
+    ravine.new_computer_panel.NewComputerData {
+        fleet: nh.fleet, recipes: nh.recipes
+        recipes_error: "", earlier_recipes_notice: ""
+        recipe_failure: nh.recipe_failure
+        image_label: nh.image_label, image_fraction: nh.image_fraction
+        drafts: nh.drafts
+    }
+}
+
+priv fn draw_new_comp_harness(nh: NewCompHarness, mut v: ui.View<ravine.new_computer_panel.Event>) {
+    let look = ravine.parts.Look.of(nh.appearance)
+    let data = nh.data()
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+        ravine.new_computer_panel.draw_new_computer_panel(mut v, nh.s, data, look) { move e => e }
+    }
+}
+
+test "new computer panel: dest control-byte check, CopyIn waits until copy finishes, Recipe confirms before clearing, recipe #4+ visible" {
+    let (s, fleet, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Toggle(.NewComputer))
+    let recipes: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem { name: "rust-dev", summary: "Linux · 2 packages", packages_text: "rustc, cargo" }
+        ravine.new_computer_panel.RecipeItem { name: "node-dev", summary: "Linux · 1 package", packages_text: "nodejs" }
+        ravine.new_computer_panel.RecipeItem { name: "py-dev", summary: "Linux · 1 package", packages_text: "python3" }
+        ravine.new_computer_panel.RecipeItem { name: "go-dev", summary: "Linux · 1 package", packages_text: "go" }
+    ]
+    let nh = NewCompHarness {
+        s, fleet, recipes, recipe_failure: "exit 1: package foo not found"
+        image_label: "Preparing Linux image", image_fraction: 0.6
+    }
+    let pin = ravine.state.Pin.of(nh.s, 0)
+
+    // dest_problem rejects ASCII control bytes BEFORE trimming.
+    assert ravine.new_computer_panel.dest_problem("") == ravine.copy.IMPORTS_DEST_EMPTY
+    assert ravine.new_computer_panel.dest_problem("/abs") == ravine.copy.IMPORTS_DEST_ABSOLUTE
+    assert ravine.new_computer_panel.dest_problem(".ravine/foo") == ravine.copy.IMPORTS_DEST_RESERVED
+    assert ravine.new_computer_panel.dest_problem("work\napp") == ravine.copy.IMPORTS_DEST_BAD_NAME
+    assert ravine.new_computer_panel.dest_problem("\twork") == ravine.copy.IMPORTS_DEST_BAD_NAME
+    assert ravine.new_computer_panel.dest_problem("work\x7fapp") == ravine.copy.IMPORTS_DEST_BAD_NAME
+    assert ravine.new_computer_panel.dest_problem("work/app") == ""
+
+    // Blank path auto-open.
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Name("fresh-blank"))
+    let blank_sub = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin })
+    assert blank_sub.msgs.any({ m => m is .Act(a) && a.do is .Call(.Computers(.Setup(_))) })
+    assert nh.drafts.pending_source == .Blank && nh.drafts.pending_open_name == "fresh-blank"
+    nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 55, name: "fresh-blank", state: .SettingUp, network_mode: .Limited })
+    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 55))
+    assert nh.drafts.pending_open_host is .None
+
+    // Copy-in auto-open WAITS while SettingUp or Copying, then opens once Running + copy ended!
+    nh.drafts.copy_source = "/Users/me/project"
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .CopyDest("project"))
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Name("copy-box"))
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin })
+    assert nh.drafts.pending_source == .CopyIn
+    nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 56, name: "copy-box", state: .SettingUp, network_mode: .Limited })
+    assert nh.drafts.resolve_auto_open(nh.fleet, []) is .None
+    let last_ix = nh.fleet.hosts[0].computers.len() - 1
+    nh.fleet.hosts[0].computers[last_ix].state = .Running
+    let copying = [ravine.presenter.ImportRow { computer: 56, op: 1, state: .Copying }]
+    assert nh.drafts.resolve_auto_open(nh.fleet, copying) is .None
+    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 56))
+
+    // Recipe path: keeps form intact until confirm_recipe_started; note_recipe_failed clears pending!
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Recipe(.Some(0)))
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Name("rust-box"))
+    let rec_sub = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin })
+    assert rec_sub.command is .Some(.RunRecipe { recipe: "rust-dev", name: "rust-box", .. })
+    assert nh.drafts.name == "rust-box" && nh.drafts.pending_open_host is .None
+    nh.drafts.confirm_recipe_started(0, "rust-box", .Some(HIST_A.clone()), nh.fleet)
+    assert nh.drafts.name == "" && nh.drafts.pending_source == .Recipe && nh.drafts.pending_open_host == .Some(0)
+    // Calling note_recipe_failed clears pending recipe state immediately.
+    nh.drafts.note_recipe_failed()
+    assert nh.drafts.pending_open_host is .None && nh.drafts.pending_open_name == ""
+    // Re-arm and confirm auto-open resolves when rust-box arrives.
+    nh.drafts.confirm_recipe_started(0, "rust-box", .Some(HIST_A.clone()), nh.fleet)
+    nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 57, name: "rust-box", state: .Running, network_mode: .Limited })
+    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 57))
+
+    // Render copyable recipe failure AND 4th recipe ("go-dev") in second wrapped row!
+    let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    let rec_box = ui.key("win").child("new_computer").child("middle").child("card").child("recipes")
+    assert spoken(scene, rec_box.child("recipe_failure").child("text")) == "exit 1: package foo not found"
+    assert spoken(scene, rec_box.child("choices_wrap").index(1).index(3).child("r").child("action")) == "go-dev"
+    assert strict_findings(scene) == ""
+}
+
+test "jobs parity: server_check local_version wire key, refusals, native sheet parent_window, picked_file resign/catch_up" {
+    // CRITICAL wire key check matching engine/src/client/c.zig:3004: "local_version", NEVER "version"!
+    let check_json = ravine.app.server_check_args_json("ops@build-box", .Some("/data/ravine"), .Some("0.9.0"))
+    assert check_json.contains("\"local_version\":\"0.9.0\"")
+    assert !check_json.contains("\"version\":")
+    assert check_json.contains("\"ssh_target\":\"ops@build-box\"")
+    assert check_json.contains("\"remote_data_dir\":\"/data/ravine\"")
+
+    // Exact refusal wording matching HostRegistry.swift + invalid_remote_ravine_path.
+    let remote = ravine.app.server_refusal_message("computer_remote", "srv", "ops@worker-1")
+    assert remote == "worker-1 is a computer of a registered server, and ssh would reach it instead of the server. Give the server's full name or its IP address."
+    let here = ravine.app.server_refusal_message("computer_here", "srv", "ops@local-box")
+    assert here == "local-box is a computer of this Mac, and ssh would reach it instead of the server. Give the server's full name or its IP address."
+    let dom = ravine.app.server_refusal_message("domain_ending", "com", "ops@example.net")
+    assert dom == "Domains end in .com: ssh alice.com would reach the server's computer alice, not the domain. Give the server another name, such as com-box."
+    let bad_path = ravine.app.server_refusal_message("invalid_remote_ravine_path", "srv", "ops@srv")
+    assert bad_path == "This ravine path cannot be used. Give a whole path."
+
+    // Native macOS sheet parent handle on both Open and Save options.
+    let open_opts = ravine.app.open_sheet_options(777, ui.desktop.OpenFileOptions { can_choose_directories: true })
+    assert open_opts.parent == 777
+    let save_opts = ravine.app.save_sheet_options(777, .Markdown, 1, 3)
+    assert save_opts.parent == 777 && save_opts.default_name == .Some("receipt-1-3.md")
+
+    // Grow command GiB substitution vs SIZE_IN_GIB placeholder on server entry.
+    let grow = ravine.app.grow_command_for_gib("ops@srv", .None, .None, 350)
+    assert grow.contains("store grow 350") && !grow.contains("SIZE_IN_GIB")
+    let placeholder_grow = ravine.app.grow_command_placeholder("ops@srv", .None, .None)
+    assert placeholder_grow.contains("store grow SIZE_IN_GIB")
+
+    // Empty kept_data_dir / remote_ravine_path normalizes to .None across BOTH entry & response fields!
+    assert ravine.app.non_empty_opt(.Some("")) is .None
+    assert ravine.app.non_empty_opt(.None) is .None
+    assert ravine.app.non_empty_opt(.Some("/srv/ravine")) == .Some("/srv/ravine")
+    assert ravine.app.merge_server_paths(.Some(""), .Some(""), .Some(""), .Some("")) == (.None, .None)
+    assert ravine.app.merge_server_paths(.None, .Some("/data/k"), .Some("/old/r"), .Some("")) == (.Some("/data/k"), .Some("/old/r"))
+    assert ravine.app.merge_server_paths(.Some("/entry/d"), .Some("/resp/d"), .Some("/old/r"), .Some("/new/r")) == (.Some("/entry/d"), .Some("/new/r"))
+
+    // picked_file AND cancelled export_file both call secret_resign + catch_up; CheckServer clears stale active_server_job_id!
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let app = ravine.app.App.new()
+        app.window = 42
+        let picked = ravine.app.picked_file(mut app, ui.desktop.OpenFileOptions { can_choose_directories: true })
+        assert picked is .None
+        assert app.host_ns > 0
+        let calls = ravine.presenter.MacShellApi.FakeControl.calls()
+        assert calls.any({ c => c == "secret_resign" })
+
+        let (exp_s, fleet, _) = sample_fleet_state()
+        let exp_pin = ravine.state.Pin.of(exp_s, 0)
+        let exp_app = ravine.app.App.new()
+        exp_app.window = 42
+        ravine.app.export_file(mut exp_app, .Markdown, exp_pin, 0, 7, 1, 3)
+        assert exp_app.host_ns > 0
+
+        // CheckServer clears any stale active_server_job_id before asking the presenter.
+        app.links.active_server_job_id = .Some(777)
+        app.panel.target = "ops@build-box"
+        ravine.app.ask_local(mut app, .CheckServer)
+        assert app.links.active_server_job_id != .Some(777)
+
+        assert ravine.app.note_local_engine_answered(fleet)
+        let disconnected_s = ravine.state.State.new()
+        assert !disconnected_s.is_connected
+        let _ = ravine.app.stop_unconnected_if_needed(disconnected_s)
+        let connected_s = ravine.state.State.new()
+        connected_s.is_connected = true
+        assert !ravine.app.stop_unconnected_if_needed(connected_s)
+        let calls2 = ravine.presenter.MacShellApi.FakeControl.calls()
+        assert calls2.any({ c => c == "engine_answered" })
+        assert calls2.any({ c => c == "stop_unconnected_engine" })
+    }
+}
+
+// 6. Strict layout lint + WCAG contrast across ALL 4 appearances + zero-alloc warm frames
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_secrets(mut scene: ui.Scene<ravine.secrets_dock.Event>, h: SecretsHarness, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_spine(mut scene: ui.Scene<ravine.spine.Event>, sh: SpineHarness, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_servers(mut scene: ui.Scene<ravine.servers_panel.Event>, sh: ServersHarness, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_new_computer(mut scene: ui.Scene<ravine.new_computer_panel.Event>, nh: NewCompHarness, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    }
+}
+
+test "all new Lane P3 surfaces pass strict layout lint and contrast in all 4 appearances, and allocate nothing on warm frames" {
+    let (s0, fleet, _) = sample_fleet_state()
+    let exts = secrets_sample_extensions()
+    let s1 = ravine.presenter.SecretSummary { id: 1, name: "Anthropic", allowed_hosts: ["api.anthropic.com"], attached_computers: [7], value_missing: true }
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let atts: Vec<ravine.presenter.AttachmentRow> = [ravine.presenter.AttachmentRow { secret: 1, computer: 7, env_var: "ANTHROPIC_API_KEY" }]
+    let sec_s = s0.clone()
+    let _ = ravine.state.reduce(mut sec_s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut sec_s, .ToggleBoundary)
+    let _ = ravine.state.reduce(mut sec_s, .ToggleSecrets)
+    let sec_model = ravine.secrets_dock.build_model([s1], atts, [comp.clone()], exts, .Some("atlas"), "api-refactor")
+
+    let spine_s = s0.clone()
+    let _ = ravine.state.reduce(mut spine_s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut spine_s, .Span(.Receipt { from: 1, to: 3 }))
+    let cps: Vec<ravine.parts.Checkpoint> = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, is_inherited: false, parent: .None }
+        ravine.parts.Checkpoint { number: 3, at: 0.8, is_inherited: false, parent: .Some(1) }
+    ]
+    let imp_row = ravine.presenter.ImportRow {
+        computer: 7, op: 1, state: .Ended
+        event: sample_files_imported_done_json()
+    }
+    let spine_drafts = ravine.spine.Drafts {}
+    let warm_ssh_info = ravine.presenter.SshInfo { ssh_alias: "api-refactor", user: "ravine", config_installed: true, ssh_command: "ssh api-refactor" }
+    let spine_model = ravine.spine.build_model(spine_s, fleet.hosts[0], comp, cps, [], "", [imp_row], .Some(warm_ssh_info), .On, "/tmp/ssh_conf", "/tmp/ravine", spine_drafts)
+
+    let srv_s = s0.clone()
+    let _ = ravine.state.reduce(mut srv_s, .Toggle(.Servers))
+    let srv = ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+        host: 1, name: "build-box", ssh_target: "ops@build-box", ravine_version: "0.9.0", computers_count: 2
+    })
+    let srv_model = ravine.servers_panel.ServersModel { servers: [srv], ssh_link: .On, cli_link: .On, local_version: "0.9.0" }
+
+    let nc_s = s0.clone()
+    let _ = ravine.state.reduce(mut nc_s, .Toggle(.NewComputer))
+    let recipes: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem { name: "rust-dev", summary: "Linux · 2 packages", packages_text: "rustc, cargo" }
+    ]
+
+    for appearance in APPEARANCES {
+        let sec_h = SecretsHarness { s: sec_s.clone(), host: 0, model: sec_model.clone(), computers: [comp.clone()], attachments: atts.clone(), rules: [], actions: empty_actions(), appearance }
+        let sec_scene = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+        sec_scene.prefer(.Instant)
+        let shell1 = ui.FakeShell {}
+        let _ = sec_scene.step_with(sec_h, mut shell1, ui.OutlineText {}, draw_secrets_harness)
+        assert strict_findings(sec_scene) == ""
+        assert contrast_findings(sec_scene, appearance) == ""
+
+        let sp_h = SpineHarness {
+            s: spine_s.clone(), host: fleet.hosts[0].clone(), computer: comp.clone(), checkpoints: cps.clone()
+            columns: Vec.filled(8, ravine.presenter.GrainColumn { counts: [1, 1, 0, 0, 0] })
+            ssh_info: .Some(ravine.presenter.SshInfo { ssh_alias: "api-refactor", user: "ravine", config_installed: true, ssh_command: "ssh api-refactor" })
+            ssh_link: .On, selected_span: .Some(ravine.spine.SelectedTimeSpan { start_at: 0.4, end_at: 0.4 })
+            model: spine_model.clone(), drafts: spine_drafts.clone(), appearance
+        }
+        let sp_scene = ui.Scene.open<ravine.spine.Event>(1024, 1280.0, 600.0)
+        sp_scene.prefer(.Instant)
+        let shell2 = ui.FakeShell {}
+        let _ = sp_scene.step_with(sp_h, mut shell2, ui.OutlineText {}, draw_spine_harness)
+        assert strict_findings(sp_scene) == ""
+        assert contrast_findings(sp_scene, appearance) == ""
+
+        let srv_h = ServersHarness { s: srv_s.clone(), model: srv_model.clone(), appearance }
+        let srv_scene = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, 800.0)
+        srv_scene.prefer(.Instant)
+        let shell3 = ui.FakeShell {}
+        let _ = srv_scene.step_with(srv_h, mut shell3, ui.OutlineText {}, draw_servers_harness)
+        assert strict_findings(srv_scene) == ""
+        assert contrast_findings(srv_scene, appearance) == ""
+
+        let nc_h = NewCompHarness {
+            s: nc_s.clone(), fleet: fleet.clone(), recipes: recipes.clone()
+            recipe_failure: "exit 1: failed", appearance
+        }
+        let nc_scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
+        nc_scene.prefer(.Instant)
+        let shell4 = ui.FakeShell {}
+        let _ = nc_scene.step_with(nc_h, mut shell4, ui.OutlineText {}, draw_new_comp_harness)
+        assert strict_findings(nc_scene) == ""
+        assert contrast_findings(nc_scene, appearance) == ""
+
+        if appearance == .Dark {
+            for _ in 0..2u64 {
+                sec_scene.invalidate(); let _ = sec_scene.step_with(sec_h, mut shell1, ui.OutlineText {}, draw_secrets_harness)
+                sp_scene.invalidate(); let _ = sp_scene.step_with(sp_h, mut shell2, ui.OutlineText {}, draw_spine_harness)
+                srv_scene.invalidate(); let _ = srv_scene.step_with(srv_h, mut shell3, ui.OutlineText {}, draw_servers_harness)
+                nc_scene.invalidate(); let _ = nc_scene.step_with(nc_h, mut shell4, ui.OutlineText {}, draw_new_comp_harness)
+            }
+            warm_secrets(mut sec_scene, sec_h, mut shell1)
+            warm_spine(mut sp_scene, sp_h, mut shell2)
+            warm_servers(mut srv_scene, srv_h, mut shell3)
+            warm_new_computer(mut nc_scene, nc_h, mut shell4)
+        }
+    }
+}

@@ -58,6 +58,8 @@ pub struct OverviewData {
     pub screen: view Screen
     /// What the chamber of the card pointed at holds, once it was read.
     pub preview_chamber: Option<view ravine.workspace.Chamber> = .None
+    /// Monotonic frame timestamp in nanoseconds for overlay scroller fade timing.
+    pub now_ns: u64 = 0
 }
 
 priv fn OverviewData.state_of(data: OverviewData, host: u32) -> Option<view ravine.presenter.Engine> {
@@ -211,7 +213,6 @@ priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [ravine.pre
     let (ask, said, revision, pin, clicked_ns) = (answer.ask, answer.action, answer.revision, answer.pin, answer.clicked_ns)
     for engine in hosts {
         if engine.host != ask.host { continue }
-        // A yes is given to what the menu drew whole, and to nothing longer.
         if said is .AllowOnce | .AllowAndAdd {
             let is_whole = false
             for line in engine.projection.ask_lines { if line.computer == ask.id && line.line == ask.line && line.reads_whole() { is_whole = true } }
@@ -222,6 +223,13 @@ priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [ravine.pre
         return .Some(.Answer { surface: .CardMenu, ask, action, clicked_ns })
     }
     .None
+}
+
+/// Host-scoped computer selector for multi-host History filtering.
+@derive(Copy, Eq, Show)
+pub struct HistoryComputer {
+    pub host: u32
+    pub id: u64
 }
 
 /// What the person did on Overview.
@@ -240,13 +248,21 @@ pub enum Event {
     /// The line `seq` of a computer's record, where it stops holding, is looked at in its workspace.
     ShowLine { host: u32, computer: u64, seq: u64 }
     /// The wheel moved over the rows of History, of which `most` points are out of sight.
-    Scroll { dy: f32, most: f32 }
+    Scroll { dy: f32, most: f32, at_ns: u64 = 0 }
+    /// Overlay scroller interaction on History.
+    HistoryScroller(ui.kit.ScrollerEvent)
+    /// Requests the next History page (`+500`, up to `50,000`).
+    LoadMoreHistory
     Fold
     /// History's bar was taken, then dragged `up` points from there: it can be `most` points tall.
     Take
     Drag { up: f32, most: f32 }
+    /// Emitted when a History splitter drag ends so the caller can persist the height via `MacShellApi.set_history_height`.
+    HistoryHeightChanged(f32)
     Search(str)
     Filter(ravine.presenter.HistoryCategory)
+    /// Toggles filtering History to a specific `(host, computer_id)` (multi-select).
+    FilterComputer(HistoryComputer)
     ClearFilters
     /// A line of History was picked, or let go of.
     Pick(RowId)
@@ -254,9 +270,15 @@ pub enum Event {
     SelectHistory(RowId)
     /// Opens the picked History line's computer (or checkpoint receipt) via Enter.
     OpenPicked
-    /// Takes back what a line of History did, asking first when that is a restore.
-    Revert { row: RowId, pin: ravine.state.Pin }
+    /// Records the `.Down` timestamp of a pointer press on a History action button for the 700ms guard.
+    HistoryPressed(u64)
+    /// Takes back what a line of History did, asking first when that is a restore. Clicks carry `clicked_ns` for the 700ms guard.
+    Revert { row: RowId, pin: ravine.state.Pin, clicked_ns: Option<u64> = .None }
+    /// Records that History rows shifted at `at_ns`, arming the 700ms `RowStanding` guard.
+    HistoryMoved(u64)
     Restore
+    /// Pointer confirmation of an inline Restore prompt carrying the click timestamp for the 700ms guard.
+    RestoreClicked(u64)
     Name(Naming)
     Named(str)
     Fork
@@ -308,6 +330,21 @@ pub enum ApertureHover {
     Closing { host: u32, computer: u64, y: f32, since_ns: u64 }
 }
 
+/// The initial, step, and maximum number of History lines asked per host.
+pub const HISTORY_INITIAL: u32 = 2000
+pub const HISTORY_PAGE_STEP: u32 = 500
+pub const HISTORY_MAX: u32 = 50_000
+priv const HISTORY_MAX_HEIGHT: f32 = 1200.0
+
+/// Cached dropped-computer identity synced from `engine.history.computer_names` during `settle`
+/// so filter menus, active filter pills, and dropped History rows allocate nothing on warm frames.
+@derive(Eq, Show)
+pub struct DroppedComputerName {
+    pub host: u32
+    pub id: u64
+    pub name: str
+}
+
 /// What Overview keeps from one frame to the next.
 pub struct Screen {
     pub mode: Mode = .Timeline
@@ -321,17 +358,74 @@ pub struct Screen {
     /// How far the rows of History are scrolled, in points.
     pub history_top: f32 = 0.0
     pub history_height: f32 = 260.0
+    /// Last finalized height from a splitter drag, ready for `MacShellApi.set_history_height`.
+    pub last_persisted_height: Option<f32> = .None
     pub is_folded: bool = false
     /// How tall History was when its bar was taken.
     pub taken: f32 = 0.0
     pub search: str = ""
     /// The categories listed, in `HistoryCategory`'s order: all when none is on.
     pub categories: [bool; 5] = [false; 5]
+    /// Host-scoped multi-select computer filter passed into `HistoryQuery.computers`.
+    pub history_computers: Vec<HistoryComputer> = []
+    /// Current History page limit (`2000`, stepping by `+500` up to `50,000`).
+    pub history_limit: u32 = HISTORY_INITIAL
+    /// Total History rows at the time a page step was requested (prevents multi-page flick bursts).
+    pub history_paging_from: Option<u64> = .None
+    /// Overlay scroller state for History.
+    pub history_scroller: ui.kit.ScrollerState = ui.kit.ScrollerState.new()
+    /// Timestamp when History rows last shifted (`RowStanding` 700ms anti-misclick guard).
+    pub history_standing_since_ns: u64 = 0
+    pub history_guard_armed: bool = false
+    /// Timestamp captured at pointer `.Down` on a History action button.
+    pub history_down_ns: Option<u64> = .None
+    /// Snapshot of top History rows and host histories used by `settle` to auto-arm the guard & reset paging.
+    pub history_top_sig: Vec<RowId> = []
+    pub history_host_histories: Vec<(u32, str)> = []
+    /// Dropped computers cached from `engine.history.computer_names` (synced on `settle`, zero-alloc on draw).
+    pub history_dropped_names: Vec<DroppedComputerName> = []
     pub restoring: Option<Restoring> = .None
     pub naming: Option<Naming> = .None
     pub preview: ApertureHover = .Idle
     /// The line read in the chamber that is open.
     pub reading: Option<u64> = .None
+}
+
+priv fn clamp_persisted_height(h: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(h) { return std.num.clamp<f32>(fallback, HISTORY_MIN, HISTORY_MAX_HEIGHT) }
+    std.num.clamp<f32>(h, HISTORY_MIN, HISTORY_MAX_HEIGHT)
+}
+
+/// Loads the persisted History split height from macOS defaults via `MacShellApi.history_height`.
+pub fn Screen.load_persisted_height(mut screen: Screen) needs { ravine.presenter.MacShellApi } {
+    let raw = ravine.presenter.MacShellApi.history_height(screen.history_height)
+    screen.history_height = clamp_persisted_height(raw, screen.history_height)
+}
+
+/// Saves the current History split height to macOS defaults via `MacShellApi.set_history_height`.
+pub fn Screen.save_persisted_height(screen: Screen) needs { ravine.presenter.MacShellApi } {
+    ravine.presenter.MacShellApi.set_history_height(clamp_persisted_height(screen.history_height, 260.0))
+}
+
+/// Arms the 700ms `RowStanding` guard after History rows shift.
+pub fn Screen.note_history_moved(mut screen: Screen, at_ns: u64) {
+    screen.history_standing_since_ns = at_ns
+    screen.history_guard_armed = true
+    screen.history_down_ns = .None
+}
+
+/// Whether History action buttons accept a pointer press at `at_ns` (after standing still >= 700ms).
+pub fn Screen.history_takes_click(screen: Screen, at_ns: u64) -> bool {
+    !screen.history_guard_armed || at_ns.saturating_sub(screen.history_standing_since_ns) >= ravine.state.STANDING_NS
+}
+
+priv fn Screen.asks_host_history(screen: Screen, host: u32) -> bool {
+    screen.history_computers.is_empty() || screen.history_computers.any { hc => hc.host == host }
+}
+
+/// Whether any queried host (`count > 0`) reports more History entries beyond `screen.history_limit`.
+pub fn Screen.has_more_history(screen: Screen, hosts: [ravine.presenter.Engine]) -> bool {
+    screen.history_limit < HISTORY_MAX && hosts.any { h => screen.asks_host_history(h.host) && h.history.has_more }
 }
 
 /// The computer whose chamber opens, is open or goes: what it holds is read before it shows.
@@ -369,12 +463,9 @@ priv const CATEGORIES: [(ravine.presenter.HistoryCategory, str); 5] = [
     (.Checkpoint, "Checkpoint"), (.Fork, "Fork"), (.Restore, "Restore"), (.Boundary, "Boundary"), (.Lifecycle, "Lifecycle"),
 ]
 
-/// The most lines of one host's History that are asked for.
-priv const HISTORY_ASKED: u32 = 2000
-
-/// How many categories are picked.
+/// How many categories and computers are picked.
 priv fn Screen.filters(screen: Screen) -> u64 {
-    let on: u64 = 0
+    let on: u64 = screen.history_computers.len()
     for is_on in screen.categories { if is_on { on += 1 } }
     on
 }
@@ -383,8 +474,13 @@ pub fn Screen.is_filtered(screen: Screen) -> bool { screen.filters() > 0 || !scr
 
 /// The read of `host`'s History that `ravine.presenter.Engine.history` answers.
 pub fn Screen.history_query(screen: Screen, host: u32) -> ravine.presenter.Query {
+    let host_comps: Vec<u64> = [c.id for c in screen.history_computers if c.host == host]
+    let count: u32 = if !screen.history_computers.is_empty() && host_comps.is_empty() { 0 } else { screen.history_limit }
     .HistoryRows(ravine.presenter.HistoryQuery {
-        host, count: HISTORY_ASKED, search: screen.search.trim()
+        host
+        count
+        computers: host_comps
+        search: screen.search.trim()
         categories: [CATEGORIES[i].0 for i in 0..CATEGORIES.len() if screen.categories[i]]
     })
 }
@@ -413,10 +509,82 @@ pub fn Screen.escape(mut screen: Screen) -> bool {
     false
 }
 
-/// Keeps the screen true to the engines: call it when a state or a History was read again. What was asked
-/// about in a history its host has left is let go of, and so is a line picked that History holds no more. The chamber
-/// beside an aperture goes with its card, and with whatever else comes over it.
+priv fn top_history_sig(hosts: [ravine.presenter.Engine]) -> Vec<RowId> {
+    let entries = latest_first(hosts)
+    let limit = std.num.min(entries.len(), 8)
+    let out: Vec<RowId> = []
+    for i in 0..limit {
+        let state = hosts[entries[i].host]
+        let r = state.history.rows[entries[i].row]
+        out.push(RowId { host: state.host, seq: r.seq, time_ns: r.time_ns })
+    }
+    out
+}
+
+priv fn parse_u64_ascii(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20 { return .None }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if value > (u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Rebuilds the cached dropped-computer list directly from `engine.history.computer_names`
+/// (never from already-filtered History rows, so picking one dropped computer keeps all others visible).
+pub fn Screen.sync_dropped_names(mut screen: Screen, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine]) {
+    let out: Vec<DroppedComputerName> = []
+    for h in fleet.hosts {
+        let .Some(eng) = ravine.presenter.engine_of(hosts, h.index) else { continue }
+        for k in eng.history.computer_names.keys() {
+            let .Some(cid) = parse_u64_ascii(k) else { continue }
+            if h.computers.any({ c => c.id == cid }) { continue }
+            let .Some(name) = eng.history.computer_names.get_view(k) else { continue }
+            if name.is_empty() { continue }
+            out.push(DroppedComputerName { host: h.index, id: cid, name: name.to_owned() })
+        }
+    }
+    // Insertion sort by (host, id) for deterministic menu order without extra allocations.
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let cur = out[j]
+            let in_order = prev.host < cur.host || (prev.host == cur.host && prev.id <= cur.id)
+            if in_order { break }
+            out.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    screen.history_dropped_names = out
+}
+
+priv fn computer_known_on_host(fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine], hc: HistoryComputer) -> bool {
+    for h in fleet.hosts {
+        if h.index == hc.host && h.computers.any({ c => c.id == hc.id }) { return true }
+    }
+    for e in hosts {
+        if e.host == hc.host {
+            if e.projection.computer(hc.id) is .Some(_) { return true }
+            if e.history.computer_names.get_view("${hc.id}") is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// Keeps the screen true to the engines: call it when a state or a History was read again.
+/// Automatically tracks History shifts for the 700ms guard, clears in-flight paging once a page lands,
+/// resets paging on host history change, and prunes vanished computer filters.
 pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine]) {
+    screen.settle_at(s, fleet, hosts, 0)
+}
+
+/// Like `Screen.settle`, stamping `now_ns` onto the 700ms `RowStanding` guard when History rows shift.
+pub fn Screen.settle_at(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine], now_ns: u64) {
     let is_stale = screen.naming is .Some(naming) && naming.pin != ravine.state.Pin.of(s, naming.host)
     if is_stale { screen.naming = .None }
     let is_past = screen.restoring is .Some(asked) && (asked.offer.pin != ravine.state.Pin.of(s, asked.offer.host) || row_of(hosts, asked.row) is .None)
@@ -431,10 +599,44 @@ pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, fleet: ravine.pr
         let is_covered = s.place != .Overview || screen.mode == .History || s.popover is .Some(_) || s.overlay is .Some(_)
         if is_covered || find(fleet, hosts, { lane, _, _ => lane == span.lane }) is .None { screen.sweep = .None }
     }
+    // Reset History paging when any host changes engine history.
+    let next_histories: Vec<(u32, str)> = [(h.host, h.projection.history.clone()) for h in hosts]
+    if !screen.history_host_histories.is_empty() && next_histories != screen.history_host_histories {
+        screen.history_limit = HISTORY_INITIAL
+        screen.history_top = 0.0
+        screen.history_paging_from = .None
+    }
+    screen.history_host_histories = next_histories
+    // Clear in-flight paging guard once more rows arrive or no host has more.
+    if screen.history_paging_from is .Some(prev_total) {
+        if total_history_rows(hosts) > prev_total || !screen.has_more_history(hosts) {
+            screen.history_paging_from = .None
+        }
+    }
+    // Sync dropped-computer lookup table from `engine.history.computer_names`.
+    screen.sync_dropped_names(fleet, hosts)
+    // Prune vanished computer filters.
+    if !screen.history_computers.is_empty() {
+        screen.history_computers = [hc for hc in screen.history_computers if computer_known_on_host(fleet, hosts, hc)]
+    }
+    // Auto-arm 700ms RowStanding guard whenever top History rows shift after initial population.
+    let next_sig = top_history_sig(hosts)
+    if !screen.history_top_sig.is_empty() && next_sig != screen.history_top_sig {
+        screen.note_history_moved(now_ns)
+    }
+    screen.history_top_sig = next_sig
 }
 
 /// The messages of one that goes to `ravine.state.reduce`, or of none.
 priv fn one(move msg: Option<ravine.state.Msg>) -> Vec<ravine.state.Msg> { if move msg is .Some(found) { [found] } else { [] } }
+
+priv fn maybe_step_history_page(mut screen: Screen, hosts: [ravine.presenter.Engine], most: f32) {
+    if screen.history_paging_from is .Some(_) { return }
+    if most > 0.0 && screen.history_top >= most - 120.0 && screen.has_more_history(hosts) {
+        screen.history_paging_from = .Some(total_history_rows(hosts))
+        screen.history_limit = std.num.min(screen.history_limit + HISTORY_PAGE_STEP, HISTORY_MAX)
+    }
+}
 
 /// Takes `event` into the screen, and gives back what is left of it for `ravine.state.reduce`, in order. What
 /// a menu starts closes the menu.
@@ -474,8 +676,24 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             .Open(.Workspace { host, computer }), .Span(.Live), .Lens(.Record)
             .Filter(ravine.presenter.Filter {}), .Select(.Some(ravine.state.LineSelection.at(seq)))
         ]
-        .Scroll { dy, most } => if std.f32.is_finite(dy) {
+        .Scroll { dy, most, at_ns } => if std.f32.is_finite(dy) {
             screen.history_top = std.num.clamp<f32>(screen.history_top + dy, 0.0, std.num.max<f32>(most, 0.0))
+            screen.history_scroller.on_scroll(at_ns)
+            maybe_step_history_page(mut screen, hosts, most)
+        }
+        .HistoryScroller(ev) => {
+            if screen.history_scroller.apply(ev) is .Some(y) {
+                screen.history_top = ui.nonneg_f32(y)
+                let total_h = total_history_rows(hosts).to_f32() * ravine.theme.LAYOUT_ROW_HEIGHT
+                let most = ui.nonneg_f32(total_h - screen.history_height)
+                maybe_step_history_page(mut screen, hosts, most)
+            }
+        }
+        .LoadMoreHistory => {
+            if screen.history_paging_from is .None && screen.has_more_history(hosts) {
+                screen.history_paging_from = .Some(total_history_rows(hosts))
+                screen.history_limit = std.num.min(screen.history_limit + HISTORY_PAGE_STEP, HISTORY_MAX)
+            }
         }
         .Fold => { screen.is_folded = !screen.is_folded }
         .Take => { screen.taken = if screen.is_folded { 0.0 } else { screen.history_height } }
@@ -483,12 +701,38 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             screen.is_folded = screen.taken + up < HISTORY_MIN / 2.0
             screen.history_height = std.num.clamp<f32>(screen.taken + up, HISTORY_MIN, std.num.max<f32>(most, HISTORY_MIN))
         }
-        .Search(text) => { screen.search = text; screen.history_top = 0.0 }
+        .HistoryHeightChanged(height) => {
+            if std.f32.is_finite(height) {
+                let clamped = clamp_persisted_height(height, screen.history_height)
+                screen.history_height = clamped
+                screen.last_persisted_height = .Some(clamped)
+            }
+        }
+        .Search(text) => { screen.search = text; screen.history_top = 0.0; screen.history_limit = HISTORY_INITIAL; screen.history_paging_from = .None }
         .Filter(category) => {
             for i in 0..CATEGORIES.len() { if CATEGORIES[i].0 == category { screen.categories[i] = !screen.categories[i] } }
             screen.history_top = 0.0
+            screen.history_limit = HISTORY_INITIAL
+            screen.history_paging_from = .None
         }
-        .ClearFilters => { screen.search = ""; screen.categories = [false; 5]; screen.history_top = 0.0 }
+        .FilterComputer(hc) => {
+            if screen.history_computers.contains(hc) {
+                screen.history_computers = [c for c in screen.history_computers if c != hc]
+            } else {
+                screen.history_computers.push(hc)
+            }
+            screen.history_top = 0.0
+            screen.history_limit = HISTORY_INITIAL
+            screen.history_paging_from = .None
+        }
+        .ClearFilters => {
+            screen.search = ""
+            screen.categories = [false; 5]
+            screen.history_computers = []
+            screen.history_top = 0.0
+            screen.history_limit = HISTORY_INITIAL
+            screen.history_paging_from = .None
+        }
         .Pick(row) => { screen.picked = if screen.picked == .Some(row) { .None } else { .Some(row) } }
         .SelectHistory(row) => { screen.picked = .Some(row) }
         .OpenPicked => {
@@ -502,7 +746,13 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             }
             return [.Open(.Workspace { host: id.host, computer })]
         }
-        .Revert { row, pin } => {
+        .HistoryPressed(at_ns) => { screen.history_down_ns = .Some(at_ns) }
+        .Revert { row, pin, clicked_ns } => {
+            let down = std.mem.take(mut screen.history_down_ns)
+            if clicked_ns is .Some(up_ns) {
+                let press_ns = down ?? up_ns
+                if !screen.history_takes_click(press_ns) { return [] }
+            }
             let .Some(found) = row_of(hosts, row) else { return [] }
             let .Some(call) = found.revert else { return [] }
             let offer = ravine.state.Offer { host: row.host, pin, do: .Call(call.clone()) }
@@ -510,7 +760,15 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             let name = name_of(hosts, row.host, to.computer) ?? "computer #${to.computer}"
             screen.restoring = .Some(Restoring { row, question: "Restore $name to #${to.checkpoint}?", offer })
         }
+        .HistoryMoved(at_ns) => { screen.note_history_moved(at_ns) }
         .Restore => {
+            let .Some(asked) = std.mem.take(mut screen.restoring) else { return [] }
+            return one(asked.offer.act(s))
+        }
+        .RestoreClicked(up_ns) => {
+            let down = std.mem.take(mut screen.history_down_ns)
+            let press_ns = down ?? up_ns
+            if !screen.history_takes_click(press_ns) { return [] }
             let .Some(asked) = std.mem.take(mut screen.restoring) else { return [] }
             return one(asked.offer.act(s))
         }
@@ -564,6 +822,12 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
         }
     }
     []
+}
+
+priv fn total_history_rows(hosts: [ravine.presenter.Engine]) -> u64 {
+    let total: u64 = 0
+    for h in hosts { total += h.history.rows.len() }
+    total
 }
 
 priv fn name_of(hosts: [ravine.presenter.Engine], host: u32, computer: u64) -> Option<str> {
@@ -658,6 +922,7 @@ priv fn spoken_state(host: ravine.presenter.FleetHost, computer: ravine.presente
 priv const HEADER: f32 = ravine.theme.LAYOUT_LENSBAR_HEIGHT
 priv const AXIS: f32 = 20.0
 priv const HISTORY_BAR: f32 = 32.0
+priv const PILLS_BAR: f32 = 28.0
 /// The rows of History are at least this tall together, and leave the lanes as much.
 priv const HISTORY_MIN: f32 = 120.0
 priv const LANE: f32 = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
@@ -667,8 +932,9 @@ pub const MENU_FILTERS: u64 = 1
 /// How tall the rows of History are in a screen `height` tall, and the most they can be dragged to.
 priv fn history_rows(data: OverviewData) -> (f32, f32) {
     let height = data.frame.h
-    let most = height - HEADER - AXIS - HISTORY_BAR - HISTORY_MIN
-    if data.screen.mode == .History { return (ui.nonneg_f32(height - HEADER - HISTORY_BAR), most) }
+    let pills_h: f32 = if data.screen.history_computers.is_empty() { 0.0 } else { PILLS_BAR }
+    let most = height - HEADER - AXIS - HISTORY_BAR - pills_h - HISTORY_MIN
+    if data.screen.mode == .History { return (ui.nonneg_f32(height - HEADER - HISTORY_BAR - pills_h), most) }
     if data.screen.is_folded { return (0.0, most) }
     (std.num.clamp<f32>(data.screen.history_height, HISTORY_MIN, std.num.max<f32>(most, HISTORY_MIN)), most)
 }
@@ -688,12 +954,15 @@ pub fn draw_overview<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State,
         draw_header(mut v, data, width, look, send)
         if !is_whole { draw_lanes(mut v, s, data, width, look, send) }
         draw_history_bar(mut v, s, data, width, most, look, send)
+        if !data.screen.history_computers.is_empty() {
+            draw_computer_filter_pills(mut v, data, look, send)
+        }
         if rows > 0.0 { draw_history(mut v, s, data, ui.Size { w: width, h: rows }, is_whole, look, send) }
     }
 }
 
-/// What hangs from Overview, over the whole window: the menu of History's filters, and the menu of a card. Draw
-/// it in a stack that fills the window, after everything that is under it.
+/// What hangs from Overview, over the whole window: the menu of History's filters, the menu of a card,
+/// aperture preview chamber, and hover tooltips. Draw it in a stack that fills the window, after everything under it.
 pub fn draw_overview_menus<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if s.place != .Overview || data.lanes.is_empty() { return }
     match s.popover {
@@ -701,8 +970,39 @@ pub fn draw_overview_menus<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.
         .Some(.Aperture { host, computer }) => if spot_of(data.fleet, data.hosts, host, computer) is .Some(spot) && data.screen.mode != .History {
             draw_card_menu(mut v, s, data, spot, look, send)
         }
-        .None => if s.overlay is .None && data.screen.mode != .History { draw_preview(mut v, data, look, send) }
+        .None => if s.overlay is .None {
+            if data.screen.mode != .History { draw_preview(mut v, data, look, send) }
+            if data.screen.preview == .Idle { draw_overview_tooltip(mut v, data, look) }
+        }
         _ => {}
+    }
+}
+
+priv fn overview_tip_at<Msg>(mut v: ui.View<Msg>, root: ui.Id, data: OverviewData) -> str {
+    let hbar = root.child("history_bar").child("bar")
+    if v.hover_within(hbar.child("fold")) {
+        return if data.screen.is_folded { "Show History" } else { "Hide History" }
+    }
+    if v.hover_within(hbar.child("filters")) { return "Filter History" }
+    if v.hover_within(hbar.child("load_older")) { return "Load older History entries" }
+    let cards = root.child("lanes").child("all").child("cards")
+    for i in 0..data.lanes.len() {
+        let card = cards.index(i)
+        if v.hover_within(card.child("actions").child("more")) { return "Computer actions" }
+    }
+    ""
+}
+
+priv fn draw_overview_tooltip<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look) {
+    let scope = v.scope_id()
+    let direct = overview_tip_at(mut v, scope.child("overview"), data)
+    let words = if !direct.is_empty() {
+        direct
+    } else {
+        overview_tip_at(mut v, scope.child("page").child("body").child("stage").child("overview"), data)
+    }
+    if !words.is_empty() {
+        ravine.parts.floating_tooltip(mut v, "overview_tip", words, ui.Insets.all(10.0), .End, .End, look)
     }
 }
 
@@ -745,14 +1045,15 @@ priv fn draw_inside<Msg>(mut v: ui.View<Msg>, data: OverviewData, spot: Spot, lo
     let (word, count) = (v.style(ui.Style { color: .Some(look.palette.ink2), font }), v.style(ui.Style {
         color: .Some(look.palette.ink), font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.mono_face, .Right)
     }))
-    let title = v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face) })
-    // Until its lines are read, the chamber says what the card's aperture was drawn from.
+    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
     let none: [ravine.parts.Particle; 0] = []
     let (counts, marks): (ravine.presenter.StratumCounts, [ravine.parts.Particle]) = match data.preview_chamber {
         .Some(chamber) => (chamber.counts, chamber.marks)
         .None => (data.counts[spot.lane], none)
     }
-    v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => ravine.parts.cut_text(mut v, "name", computer.name, PREVIEW_WIDTH - 28.0, title) }
+    v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        ravine.parts.text_line(mut v, "name", computer.name, title_font, look.palette.ink, .End)
+    }
     v.row("inside", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.all(6.0) }) { mut v =>
         ravine.parts.aperture_chamber_96(mut v, "particles", computer.name, ravine.parts.aperture_of(host, computer, counts), marks, counts.overflow, data.screen.reading, look) { did =>
             send(.ApertureRead(did))
@@ -786,11 +1087,11 @@ priv const STRATUM_ROW: f32 = 24.0
 
 /// Before the first computer: what to do next, and nothing else.
 priv fn draw_welcome<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let title = v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.aligned(ravine.theme.FONT_SIZE_DISPLAY, look.label_face, .Center) })
+    let title_font = ui.Font.aligned(ravine.theme.FONT_SIZE_DISPLAY, look.label_face, .Center)
     let is_read = !data.fleet.hosts.is_empty() && data.fleet.hosts.all { host => host.history is .Some(_) || !host.is_followed }
     v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
         ravine.parts.aperture_stratum_32(mut v, "mark", ravine.geometry.APERTURE_SIZES_SPINE_CAP, ravine.parts.Aperture { boundary: .Closed, lifecycle: .Stopped }, look)
-        v.text("title", if is_read { "No computers yet" } else { "Reading Ravine's state" }, title)
+        ravine.parts.heading(mut v, "title", if is_read { "No computers yet" } else { "Reading Ravine's state" }, 1, title_font, look.palette.ink, .End)
         if is_read { ravine.parts.optical_button_id(mut v, "new", "New computer", .Primary, .Ready, "ravine.overview.newComputer", send(.App(.Toggle(.NewComputer))), look) }
     }
 }
@@ -806,27 +1107,131 @@ priv fn draw_header<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, lo
         }
         v.landmark("ravine.overview.mode", "Overview mode")
         let (computers, servers) = (data.lanes.len(), 0u64)
-        // The host with no name is this Mac.
         for host in data.fleet.hosts { if host.name is .Some(_) { servers += 1 } }
         v.text("computers", if computers == 1 { "1 computer" } else { "$computers computers" }, quiet)
         if servers > 0 { v.text("servers", if servers == 1 { "1 server" } else { "$servers servers" }, quiet) }
     }
 }
 
+priv fn filter_computers_rows_count(data: OverviewData) -> (u64, u64) {
+    let multi_host = data.fleet.hosts.len() > 1
+    let items: u64 = 0
+    let headers: u64 = 0
+    for h in data.fleet.hosts {
+        let host_items = h.computers.len()
+        for d in data.screen.history_dropped_names {
+            if d.host == h.index { host_items += 1 }
+        }
+        if host_items > 0 {
+            items += host_items
+            if multi_host { headers += 1 }
+        }
+    }
+    (items, headers)
+}
+
 priv fn draw_filters<Msg: std.Clone>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let (rows, _) = history_rows(data)
     let bar_bottom = if data.screen.mode == .History { data.frame.y + HEADER + HISTORY_BAR } else { data.frame.bottom() - rows }
-    let menu_h: f32 = 196.0
-    let y = std.num.clamp<f32>(bar_bottom + 2.0, data.frame.y + HEADER + 2.0, std.num.max<f32>(data.frame.bottom() - menu_h, data.frame.y + HEADER + 2.0))
-    let at = ui.Rect.new(data.frame.right() - 200.0 - 8.0, y, 200.0, 0.0)
+    let (comp_count, host_headers) = filter_computers_rows_count(data)
+    let total_comp_h = comp_count.to_f32() * 27.0 + host_headers.to_f32() * 22.0
+    let scroll_h: f32 = if comp_count == 0 { 0.0 } else { std.num.min<f32>(total_comp_h, 135.0) }
+    let menu_h: f32 = 196.0 + (if comp_count == 0 { 0.0 } else { 44.0 + scroll_h })
+    let min_y = data.frame.y + HEADER + 2.0
+    let max_y = std.num.max<f32>(data.frame.bottom() - menu_h - 8.0, min_y)
+    let y = std.num.clamp<f32>(bar_bottom + 2.0, min_y, max_y)
+    let at = ui.Rect.new(data.frame.right() - 216.0 - 8.0, y, 216.0, 0.0)
+    let multi_host = data.fleet.hosts.len() > 1
     ravine.parts.popover(mut v, "filters_menu", "Filter History", at, send(.App(.Popover(.None))), look) { mut v =>
         for i in 0..CATEGORIES.len() {
             let state: ravine.parts.RowState = if data.screen.categories[i] { .Picked } else { .Ready }
             ravine.parts.menu_row(mut v, CATEGORIES[i].1, CATEGORIES[i].1, state, send(.Filter(CATEGORIES[i].0)), look)
         }
+        if comp_count > 0 {
+            ravine.parts.menu_rule(mut v, "computers_rule", look)
+            ravine.parts.menu_title(mut v, "computers_title", "Computers", look)
+            v.scroll("computers_scroll", ui.Box { h: .Fixed(scroll_h) }) { mut v =>
+                for h in data.fleet.hosts {
+                    let has_live = !h.computers.is_empty()
+                    let has_dropped = data.screen.history_dropped_names.any { d => d.host == h.index }
+                    if !has_live && !has_dropped { continue }
+                    if multi_host {
+                        let htitle: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                        v.row_at("host", h.index.to_u64(), ui.Box {}) { mut v =>
+                            ravine.parts.menu_title(mut v, "title", htitle, look)
+                        }
+                    }
+                    for c in h.computers {
+                        let hc = HistoryComputer { host: h.index, id: c.id }
+                        let picked = data.screen.history_computers.contains(hc)
+                        let state: ravine.parts.RowState = if picked { .Picked } else { .Ready }
+                        let fmsg = send(.FilterComputer(hc))
+                        v.row_at("comp", (hc.host.to_u64() << 32) | hc.id, ui.Box {}) { mut v =>
+                            ravine.parts.menu_row(mut v, "pick", c.name, state, move fmsg, look)
+                        }
+                    }
+                    for d in data.screen.history_dropped_names {
+                        if d.host != h.index { continue }
+                        let hc = HistoryComputer { host: d.host, id: d.id }
+                        let picked = data.screen.history_computers.contains(hc)
+                        let state: ravine.parts.RowState = if picked { .Picked } else { .Ready }
+                        let fmsg = send(.FilterComputer(hc))
+                        v.row_at("comp", (hc.host.to_u64() << 32) | hc.id, ui.Box {}) { mut v =>
+                            ravine.parts.menu_row(mut v, "pick", d.name, state, move fmsg, look)
+                        }
+                    }
+                }
+            }
+        }
         ravine.parts.menu_rule(mut v, "rule", look)
         let state: ravine.parts.RowState = if data.screen.is_filtered() { .Ready } else { .Disabled }
         ravine.parts.menu_row(mut v, "clear", "Clear filters", state, send(.ClearFilters), look)
+    }
+}
+
+priv fn live_computer_name(fleet: ravine.presenter.Fleet, hc: HistoryComputer) -> Option<view str> {
+    for h in fleet.hosts {
+        if h.index != hc.host { continue }
+        for c in h.computers { if c.id == hc.id { return .Some(c.name) } }
+    }
+    .None
+}
+
+priv fn dropped_computer_name(dropped: [DroppedComputerName], host: u32, id: u64) -> Option<view str> {
+    for d in dropped {
+        if d.host == host && d.id == id { return .Some(d.name) }
+    }
+    .None
+}
+
+priv fn draw_computer_filter_pills<Msg>(mut v: ui.View<Msg>, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let pill_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face)
+    v.row("computer_filters", ui.Box {
+        h: .Fixed(PILLS_BAR), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0)
+        style: v.style(ui.Style { bg: .Some(p.e1) })
+    }) { mut v =>
+        ravine.parts.small_caps_label(mut v, "label", "Computers", look)
+        for i in 0..data.screen.history_computers.len() {
+            let hc = data.screen.history_computers[i]
+            let cname: view str = match live_computer_name(data.fleet, hc) {
+                .Some(n) => n
+                .None => dropped_computer_name(data.screen.history_dropped_names, hc.host, hc.id) ?? "computer"
+            }
+            let rm_msg = send(.FilterComputer(hc))
+            v.row_at("pill", (hc.host.to_u64() << 32) | hc.id, ui.Box {
+                w: .Hug, h: .Fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }
+                style: v.style(ui.Style { bg: .Some(p.e2), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e2) })
+            }) { mut v =>
+                v.text("name", cname, v.style(ui.Style { color: .Some(p.ink), font: pill_font }))
+                v.button_box("remove", "×", .Fixed(16.0), .Fixed(16.0), v.style(ui.Style {
+                    bg: .None, hover_bg: .Some(p.e3), color: .Some(p.ink2)
+                    radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.zero()
+                    font: ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.label_face, .Center)
+                }), move rm_msg)
+                v.describe(0u8, cname)
+            }
+        }
     }
 }
 
@@ -839,7 +1244,6 @@ priv fn rail_of(s: ravine.state.State) -> f32 {
 priv fn draw_lanes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let rail = rail_of(s)
     draw_axis(mut v, data, rail, width, look)
-    // The lanes take what the header, the axis and History leave, whatever the window is resized to.
     v.scroll("lanes", ui.Box { h: .Fill }) { mut v =>
         v.row("all", ui.Box { h: .Fixed(data.lanes.len().to_f32() * LANE) }) { mut v =>
             v.col("cards", ui.Box { w: .Fixed(rail), h: .Fill }) { mut v =>
@@ -903,7 +1307,7 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
     let is_previewed = data.screen.preview_target() == .Some((host.index, computer.id))
     let held: ravine.parts.Held = if is_open { .Open } else if is_previewed || data.screen.lit is .Some(lit) && lit.lane == lane { .On } else { .Off }
     let ink = if computer.state == .Stopped { look.palette.ink3 } else { look.palette.ink }
-    let name = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face) })
+    let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
     let is_named = data.screen.naming is .Some(naming) && naming.host == host.index && naming.computer == computer.id
     let held_bg = if look.appearance.is_dark() { look.palette.e3 } else { look.palette.e4 }
     let lit = v.style(ui.Style { bg: .Some(if held != .Off { held_bg } else { look.palette.e1 }) })
@@ -918,8 +1322,9 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
         v.stack("face", ui.Box { h: .Fixed(LANE - 1.0) }) { mut v =>
             if !is_named {
                 ravine.parts.pick_area(mut v, computer.name, spoken_state(host, computer), held, send(.App(.Open(.Workspace { host: host.index, computer: computer.id }))), look)
+                v.first_click(.Acts)
             }
-            v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: if is_named { 10.0 } else { 12.0 } } }) { mut v =>
+            v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: if is_named { 10.0 } else { 12.0 }, right: 4.0 } }) { mut v =>
                 if is_named {
                     ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE, aperture, look)
                     draw_naming(mut v, data, rail - 54.0 - 8.0, look, send)
@@ -927,7 +1332,7 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
                 }
                 v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                     v.decorative()
-                    ravine.parts.cut_text(mut v, "name", computer.name, rail - 54.0 - 40.0, name)
+                    ravine.parts.text_line(mut v, "name", computer.name, name_font, ink, .End)
                     draw_alerts(mut v, host, computer, alerts_of(data, host, computer), rail - 54.0 - 40.0, look)
                 }
             }
@@ -935,12 +1340,11 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
         if !is_named {
             let (on, id) = (host.index, computer.id)
             v.stack("actions", ui.Box { w: .Fixed(34.0), h: .Fixed(26.0) }) { mut v =>
-                // VoiceOver reads what the key is for, then whose it is.
                 v.button_box("more", "More actions", .Fill, .Fill, v.style(ui.Style {
                     font: ravine.parts.unseen_font(), pad: ui.Insets.zero(), ..ravine.parts.flat_style(.Off, look)
                 }), send(.Menu { host: on, computer: id, y: data.frame.y + HEADER + AXIS + LANE }))
+                v.first_click(.Acts)
                 v.describe(if is_open { ui.EXPANDED } else { 0u8 }, computer.name)
-                // The lanes scroll, so only the button knows where it ends: `rect` is in the window's points.
                 v.on_input { move e => match e.kind {
                     .Down { button: .Left, .. } => .Take
                     .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
@@ -965,14 +1369,13 @@ priv fn draw_aperture<Msg>(
     let is_waited = is_previewed && data.screen.preview is .Opening { .. } | .Open { .. }
     let is_pinned = is_previewed && data.screen.preview is .Open { pinned: true, .. }
     v.stack("aperture", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
-        // Pressed by VoiceOver it has no event to say where it stands: it is where it is while the lanes are not scrolled.
         let y = data.frame.y + HEADER + AXIS + lane.to_f32() * LANE + (LANE - size) / 2.0
         v.button_box("action", "Recent lines", .Fill, .Fill, v.style(ui.Style {
             bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), radius: size / 2.0, font: ravine.parts.unseen_font()
         }), send(.AperturePin { host, computer: id, y }))
+        v.first_click(.Acts)
         v.describe(if is_pinned { ui.EXPANDED } else { 0u8 }, computer.name)
         v.on_input { move e => match e.kind {
-            // Only what changes something is told: the pointer moves on the aperture many times a second.
             .Move if !is_waited => .Send(send(.ApertureEnter { host, computer: id, y: e.rect.y, at_ns: e.time_ns }))
             .Leave if is_waited && !is_pinned => .Send(send(.ApertureLeave { at_ns: e.time_ns }))
             .Down { button: .Left, .. } => .Take
@@ -1056,7 +1459,6 @@ priv fn draw_card_menu<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.Stat
         }
         if shown > 0 { ravine.parts.menu_rule(mut v, "asks_rule", look) }
         let row: Option<view ravine.presenter.ComputerRow> = if state is .Some(state) { state.projection.computer(id) } else { .None }
-        // One operation at a time: the engine would refuse another.
         let is_busy = state is .Some(state) && state.actions.is_under_way(.Computer, id, 0)
         let is_free = host.phase == .Live && row is .Some(row) && row.op is .None && !is_busy
         let ready: ravine.parts.RowState = if is_free { .Ready } else { .Disabled }
@@ -1081,7 +1483,6 @@ priv fn draw_card_menu<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.Stat
             }
             .None => ravine.parts.menu_row(mut v, "fork", "Fork…", .Disabled, send(.App(.Popover(.None))), look)
         }
-        // The line where its own record stops holding, when the check named one.
         if computer.check is .Some(check) && check.bad_seq is .Some(seq) && seq > 0 {
             ravine.parts.menu_rule(mut v, "damage_rule", look)
             ravine.parts.menu_row(mut v, "damaged", "Show the damaged line", .Ready, send(.ShowLine { host: host.index, computer: id, seq }), look)
@@ -1096,19 +1497,20 @@ priv fn draw_ask<Msg>(mut v: ui.View<Msg>, state: ravine.presenter.Engine, line:
     let ask = ravine.state.AskKey { host: host.index, kind: .Line, id: line.computer, line: line.line }
     let font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let (words, quiet) = (v.style(ui.Style { color: .Some(look.palette.ink), font }), v.style(ui.Style { color: .Some(look.palette.ink2), font }))
-    // A tool, a service or a rule that the request turns on is part of what is allowed: it is read where there is room for it.
     let is_whole = line.reads_whole() && line.tool.is_empty() && line.rule.is_empty() && !line.is_service_call()
     let revision = state.projection.ask_revision(line)
     let is_busy = state.actions.is_under_way(.AskLine, line.computer, line.line.to_u64())
     v.col_ix(line.line.to_u64(), ui.Box { gap: 1.0 }) { mut v =>
         v.row("request", ui.Box { gap: 6.0, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
             v.text("method", if line.is_connection() { ravine.copy.ASKS_CONNECTION } else { line.method }, quiet)
-            if is_whole { v.text_box("host", line.host, .Fill, .Hug, words) } else { ravine.parts.cut_text(mut v, "host", line.host, CARD_MENU_WIDTH - 110.0, words) }
+            if is_whole { v.text_box("host", line.host, .Fill, .Hug, words) }
+            else { ravine.parts.text_line(mut v, "host", line.host, font, look.palette.ink, .End) }
             if line.port != 0 && line.port != 443 { v.text("port", "${line.port}", quiet) }
         }
         if !line.path.is_empty() {
             v.row("target", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 3.0 } }) { mut v =>
-                if is_whole { v.text_box("path", line.path, .Fill, .Hug, quiet) } else { ravine.parts.cut_text(mut v, "path", line.path, CARD_MENU_WIDTH - 28.0, quiet) }
+                if is_whole { v.text_box("path", line.path, .Fill, .Hug, quiet) }
+                else { ravine.parts.text_line(mut v, "path", line.path, font, look.palette.ink2, .End) }
             }
         }
         if is_busy {
@@ -1137,20 +1539,33 @@ priv fn draw_ask<Msg>(mut v: ui.View<Msg>, state: ravine.presenter.Engine, line:
 // History
 
 /// History's own bar. Taken anywhere but on its controls, it is dragged to make room for the lanes or the rows.
+/// Marked `Role.Splitter` for VoiceOver `AXSplitter`, emitting `HistoryHeightChanged` on drag end.
 priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, width: f32, most: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let count = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face) })
     let is_whole = data.screen.mode == .History
+    let taken = data.screen.taken
     v.stack("history_bar", ui.Box { h: .Fixed(HISTORY_BAR) }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, width, 1.0), look)
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, HISTORY_BAR - 1.0, width, 1.0), look)
         if !is_whole {
             v.rect("grip", ui.Box.fill())
+            v.role(.Splitter)
+            v.describe(0u8, "History divider")
+            v.identify("ravine.overview.history.splitter")
             v.on_drag { e => match e.kind {
                 .Start => .Some(send(.Take))
                 .Move => .Some(send(.Drag { up: 0.0 - e.dy, most }))
-                .End | .Cancel => .None
+                .End => {
+                    let next_raw = taken - e.dy
+                    if e.dy.abs() >= 1.0 && next_raw >= HISTORY_MIN / 2.0 {
+                        let final_h = std.num.clamp<f32>(next_raw, HISTORY_MIN, std.num.max<f32>(most, HISTORY_MIN))
+                        .Some(send(.HistoryHeightChanged(final_h)))
+                    } else {
+                        .None
+                    }
+                }
+                .Cancel => .None
             } }
-            v.decorative()
         }
         v.row("bar", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             if !is_whole {
@@ -1160,6 +1575,9 @@ priv fn draw_history_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: 
             v.text("count", ravine.parts.grouped(data.history.len()), count)
             if (data.hosts.any { state => state.history.is_partial }) {
                 ravine.parts.optical_badge(mut v, "partial", "May be incomplete", .Waiting, look)
+            }
+            if data.screen.has_more_history(data.hosts) {
+                ravine.parts.flat_button(mut v, "load_older", ravine.copy.HEALTH_LOAD_OLDER, .Off, send(.LoadMoreHistory), look)
             }
             v.space()
             ravine.parts.text_input_id(mut v, "search", "Search History", data.screen.search, 220.0, "ravine.overview.history.search", .None, .None, look) { move text => send(.Search(text)) }
@@ -1185,6 +1603,13 @@ priv fn entry_row_id(data: OverviewData, i: u64) -> RowId {
     RowId { host: state.host, seq: row.seq, time_ns: row.time_ns }
 }
 
+priv fn is_current_history(state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow) -> bool {
+    match row.history {
+        .None => true
+        .Some(h) => h == state.projection.history
+    }
+}
+
 /// The rows of History. Alone on the screen they take all the room it has, and under the lanes the height
 /// they were dragged to.
 priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, size: ui.Size, is_whole: bool, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -1206,18 +1631,39 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
         return
     }
     let row = ravine.theme.LAYOUT_ROW_HEIGHT
-    let y = std.num.clamp<f32>(data.screen.history_top, 0.0, std.num.max<f32>(count.to_f32() * row - size.h, 0.0))
+    let first_earlier: Option<u64> = for i in 0..count {
+        let state = data.hosts[data.history[i].host]
+        let hrow = state.history.rows[data.history[i].row]
+        if !is_current_history(state, hrow) { break .Some(i) }
+    } else { .None }
+    let total_rows = count + (if first_earlier is .Some(_) { 1 } else { 0 })
+    let content_h = total_rows.to_f32() * row
+    let y = std.num.clamp<f32>(data.screen.history_top, 0.0, std.num.max<f32>(content_h - size.h, 0.0))
     let top = (y / row).to_u64()
-    let at = s.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, count)
-    v.col("history", ui.Box { h: tall }) { mut v =>
+    let at = s.list_at(ravine.state.Rows { top, within: y - top.to_f32() * row, inspector: false }, total_rows)
+    v.stack("history", ui.Box { h: tall }) { mut v =>
         v.landmark("ravine.overview.history", "History")
         v.list("list", ui.Box.fill(), at) { mut v =>
-            for i in at.first..at.end {
-                let state = data.hosts[data.history[i].host]
-                // Counted from the oldest, a row keeps its key while others come over it.
-                draw_entry(mut v, s, data, state, state.history.rows[data.history[i].row], i, count, size.w, inks, look, send)
+            for slot in at.first..at.end {
+                if first_earlier is .Some(div_at) {
+                    if slot == div_at {
+                        draw_earlier_divider(mut v, look)
+                        continue
+                    }
+                    let entry_ix = if slot > div_at { slot - 1 } else { slot }
+                    let state = data.hosts[data.history[entry_ix].host]
+                    let hrow = state.history.rows[data.history[entry_ix].row]
+                    draw_entry(mut v, s, data, state, hrow, entry_ix, count, inks, look, send)
+                } else {
+                    let state = data.hosts[data.history[slot].host]
+                    let hrow = state.history.rows[data.history[slot].row]
+                    draw_entry(mut v, s, data, state, hrow, slot, count, inks, look, send)
+                }
             }
         }
+        ravine.parts.scroller(
+            mut v, "scroller", data.screen.history_scroller, y, size.h, content_h, data.now_ns, look,
+        ) { ev => send(.HistoryScroller(ev)) }
         if is_whole && s.overlay is .None && s.popover is .None && data.screen.restoring is .None && data.screen.naming is .None {
             let cur: Option<u64> = .None
             if data.screen.picked is .Some(picked) {
@@ -1229,28 +1675,42 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
             v.key(.Up, ui.Mods {}, send(.SelectHistory(entry_row_id(data, up_ix))))
         }
         v.on_input { move e => match e.kind {
-            .Wheel { dy, .. } => .Send(send(.Scroll { dy, most: count.to_f32() * row - e.rect.h }))
+            .Wheel { dy, .. } => .Send(send(.Scroll { dy, most: content_h - e.rect.h, at_ns: e.time_ns }))
             _ => .Pass
         } }
     }
 }
 
-priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow, i: u64, count: u64, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_earlier_divider<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) {
+    let p = look.palette
+    v.row("earlier_divider", ui.Box {
+        h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0)
+        style: v.style(ui.Style { bg: .Some(p.e2) })
+    }) { mut v =>
+        v.text("label", ravine.copy.HISTORY_EARLIER, ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+    }
+}
+
+priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow, i: u64, count: u64, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
     let key = count - 1 - i
     let id = RowId { host: state.host, seq: row.seq, time_ns: row.time_ns }
     let is_picked = data.screen.picked == .Some(id)
     let restoring = data.screen.restoring is .Some(asked) && asked.row == id
     let is_reached = data.fleet.hosts.any { host => host.index == state.host && host.phase == .Live }
     let revert = if is_reached && row.revert is .Some(call) { if call is .Checkpoints(.Restore(_)) { "Restore…" } else { "Undo" } } else { "" }
-    let side: f32 = if revert.is_empty() { 0.0 } else { ravine.parts.button_width(mut v, revert, look) + 8.0 }
-    let lit = v.style(ui.Style { bg: .Some(if is_picked { look.palette.e2 } else { look.palette.e1 }) })
+    let lit = v.style(ui.Style { bg: .Some(if is_picked { p.e2 } else { p.e1 }) })
+    let small = ravine.theme.FONT_SIZE_SMALL
+    let name_font = ui.Font.sized(small, look.label_face)
+    let title_font = ui.Font.sized(small, look.text_face)
     v.row_ix(key, ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center, style: lit }) { mut v =>
         if restoring {
-            draw_restoring(mut v, data, width, inks, look, send)
+            draw_restoring(mut v, s, data, look, send)
             return
         }
         v.stack("entry", ui.Box { h: .Fill }) { mut v =>
             ravine.parts.pick_area(mut v, row.title, "", if is_picked { .On } else { .Off }, send(.Pick(id)), look)
+            v.first_click(.Acts)
             if is_picked {
                 v.on_key(.Down, ui.Mods {}, send(.SelectHistory(entry_row_id(data, std.num.min(i + 1, count - 1)))))
                 v.on_key(.Up, ui.Mods {}, send(.SelectHistory(entry_row_id(data, i.saturating_sub(1)))))
@@ -1259,15 +1719,63 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
             v.row("line", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.decorative()
                 v.text_box("time", if row.time_ns is .Some(ns) { ravine.parts.clock(ns, data.utc_offset_s) } else { "Recent" }, .Fixed(64.0), .Fixed(16.0), inks.time)
-                let name: view str = if row.computer is .Some(of) && state.projection.computer(of) is .Some(computer) { computer.name } else { "" }
-                ravine.parts.cut_text(mut v, "computer", name, 112.0, inks.name)
+                draw_entry_computer(mut v, data.screen.history_dropped_names, state, row, name_font, p)
                 v.text_box("category", CATEGORIES[category_ix(row.category)].1, .Fixed(74.0), .Fixed(16.0), inks.quiet)
-                ravine.parts.cut_text(mut v, "title", row.title, width - side - 304.0, inks.title)
+                ravine.parts.text_line(mut v, "title", row.title, title_font, p.ink, .End)
             }
         }
-        if side > 0.0 {
-            ravine.parts.flat_button_described(mut v, "revert", revert, .Off, row.title, send(.Revert { row: id, pin: ravine.state.Pin.of(s, state.host) }), look)
+        if !revert.is_empty() {
+            let pin = ravine.state.Pin.of(s, state.host)
+            let rw = ravine.parts.button_width(mut v, revert, look)
+            v.stack("revert", ui.Box { w: .Fixed(rw), h: .Fixed(26.0) }) { mut v =>
+                v.button_box("action", revert, .Fill, .Fill, v.style(ravine.parts.flat_style(.Off, look)), send(.Revert { row: id, pin, clicked_ns: .None }))
+                v.describe(0u8, row.title)
+                v.on_input { move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(send(.HistoryPressed(e.time_ns)))
+                    .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                        .Send(send(.Revert { row: id, pin, clicked_ns: .Some(e.time_ns) }))
+                    } else { .Take }
+                    _ => .Pass
+                } }
+            }
             v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
+        }
+    }
+}
+
+priv fn draw_entry_computer<Msg>(mut v: ui.View<Msg>, dropped: [DroppedComputerName], state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow, name_font: ui.Font, p: ravine.theme.Palette) {
+    let .Some(of) = row.computer else {
+        v.spacer("computer", .Fixed(112.0), .Fixed(16.0))
+        return
+    }
+    if state.projection.computer(of) is .Some(computer) {
+        v.row("computer", ui.Box { w: .Fixed(112.0), h: .Fixed(16.0), align: .Center }) { mut v =>
+            ravine.parts.text_line(mut v, "name", computer.name, name_font, p.ink, .End)
+        }
+        return
+    }
+    // Dropped computer: dimmed ink3 with strikethrough line (zero-alloc via cached `dropped`).
+    let dropped_name: view str = match dropped_computer_name(dropped, state.host, of) {
+        .Some(n) => n
+        .None => if dropped.is_empty() && !state.history.computer_names.is_empty() {
+            match state.history.computer_names.get_view("$of") {
+                .Some(n) => n
+                .None => ""
+            }
+        } else { "" }
+    }
+    if dropped_name.is_empty() {
+        v.spacer("computer", .Fixed(112.0), .Fixed(16.0))
+        return
+    }
+    let strike_w = std.num.min<f32>(std.f32.ceil(v.measure_text(dropped_name, name_font)), 112.0)
+    v.stack("computer", ui.Box { w: .Fixed(112.0), h: .Fixed(16.0) }) { mut v =>
+        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            ravine.parts.text_line(mut v, "dropped", dropped_name, name_font, p.ink3, .End)
+        }
+        v.stack("strike", ui.Box { w: .Fixed(strike_w), h: .Fixed(16.0) }) { mut v =>
+            v.decorative()
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 8.0, strike_w, 1.0), fill: p.ink3 })
         }
     }
 }
@@ -1277,15 +1785,28 @@ priv fn category_ix(category: ravine.presenter.HistoryCategory) -> u64 {
 }
 
 /// The question of a restore, on the line that asks it, and what a yes costs.
-priv fn draw_restoring<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, inks: RowInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_restoring<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: OverviewData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let small = ravine.theme.FONT_SIZE_SMALL
+    let name_font = ui.Font.sized(small, look.label_face)
+    let quiet_font = ui.Font.sized(small, look.text_face)
     v.row("restoring", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        let half = (width - 200.0) / 2.0
-        if data.screen.restoring is .Some(asked) { ravine.parts.cut_text(mut v, "question", asked.question, std.num.min<f32>(half, 240.0), inks.name) }
-        ravine.parts.cut_text(mut v, "cost", ravine.copy.CONSEQUENCES_RESTORE, width - 200.0 - std.num.min<f32>(half, 240.0), inks.quiet)
-        v.space()
+        if data.screen.restoring is .Some(asked) {
+            ravine.parts.text_line(mut v, "question", asked.question, name_font, p.ink, .End)
+        }
+        ravine.parts.text_line(mut v, "cost", ravine.copy.CONSEQUENCES_RESTORE, quiet_font, p.ink3, .End)
         ravine.parts.flat_button(mut v, "keep", "Cancel", .Off, send(.LetGo), look)
         ravine.parts.optical_button(mut v, "restore", "Restore", .Primary, .Ready, send(.Restore), look)
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(send(.HistoryPressed(e.time_ns)))
+            .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                .Send(send(.RestoreClicked(e.time_ns)))
+            } else { .Take }
+            _ => .Pass
+        } }
     }
-    v.key(.Enter, ui.Mods { cmd: true }, send(.Restore))
+    if s.overlay is .None && s.popover is .None {
+        v.key(.Enter, ui.Mods { cmd: true }, send(.Restore))
+    }
     if data.screen.preview == .Idle { v.key(.Escape, ui.Mods {}, send(.LetGo)) }
 }

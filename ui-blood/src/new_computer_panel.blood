@@ -1,0 +1,534 @@
+/// New Computer creation overlay: name, server selector, network mode, recipes with copyable
+/// error diagnostics, local Mac Copy-in folder options with destination validation, base image
+/// progress bar, and unified auto-open tracking across Blank, Copy-in, and Recipe creation paths.
+namespace ravine.new_computer_panel
+
+/// Which creation path submitted the pending computer for auto-open tracking.
+@derive(Copy, Eq, Show)
+pub enum SourceKind { Blank, CopyIn, Recipe }
+
+/// One registered recipe summarized for the New Computer picker.
+@derive(Eq, Show)
+pub struct RecipeItem {
+    pub name: str
+    pub system: str = ""
+    pub summary: str = ""
+    pub packages_text: str = "None"
+    pub hosts_text: str = "None"
+    pub secrets_text: str = "None"
+}
+
+/// Optional base-image preparation progress shown while the local engine fetches/unpacks Linux.
+@derive(Eq, Show)
+pub struct ImageProgress {
+    pub label: str
+    pub fraction: f32
+}
+
+/// Validates a Copy-in destination path relative to the computer's home directory (`~/`).
+/// Rejects ASCII control characters before trimming and returns canonical `ravine.copy.IMPORTS_DEST_*` copy.
+pub fn dest_problem(raw: str) -> str {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20 || b == 0x7f { return ravine.copy.IMPORTS_DEST_BAD_NAME }
+    }
+    let dest = raw.trim()
+    if dest.is_empty() { return ravine.copy.IMPORTS_DEST_EMPTY }
+    if dest.starts_with("/") { return ravine.copy.IMPORTS_DEST_ABSOLUTE }
+    if dest.len() > 255 { return ravine.copy.IMPORTS_DEST_TOO_LONG }
+    let start: u64 = 0
+    let pos: u64 = 0
+    let first = true
+    while pos <= dest.len() {
+        if pos == dest.len() || dest.byte(pos) == '/' {
+            let part = dest[start..pos]
+            if part.is_empty() || part == "." || part == ".." || part.starts_with("-") {
+                return ravine.copy.IMPORTS_DEST_BAD_NAME
+            }
+            if first && part == ".ravine" {
+                return ravine.copy.IMPORTS_DEST_RESERVED
+            }
+            first = false
+            start = pos + 1
+        }
+        pos += 1
+    }
+    ""
+}
+
+/// Validates a Copy-in destination path via both local rules and `MacShellApi.text_check(.GuestPath, ...)`.
+pub fn validate_dest(raw: str) -> str needs { ravine.presenter.MacShellApi } {
+    let local = dest_problem(raw)
+    if !local.is_empty() { return local }
+    match ravine.presenter.MacShellApi.text_check(.GuestPath, raw.trim()) {
+        .Ok(_) => ""
+        .Err(reason) => reason
+    }
+}
+
+/// Mutable form drafts and auto-open tracker owned by the New Computer panel.
+pub struct Drafts {
+    pub name: str = ""
+    pub server: u32 = 0
+    pub mode: ravine.presenter.NetworkMode = .Limited
+    pub recipe: Option<u64> = .None
+    pub copy_source: str = ""
+    pub copy_dest: str = ""
+    pub copy_dest_edited: bool = false
+    pub copy_dest_error: str = ""
+    pub copy_ignored: bool = false
+    pub copy_env: bool = false
+    pub copy_https: bool = false
+    /// Auto-open tracker shared across Blank, Copy-in, and Recipe paths.
+    pub pending_open_host: Option<u32> = .None
+    pub pending_open_name: str = ""
+    pub pending_open_history: Option<str> = .None
+    pub pending_source: SourceKind = .Blank
+    pub pending_existing_ids: Vec<u64> = []
+}
+
+/// Clears only the form fields while keeping any in-flight auto-open tracking intact.
+pub fn Drafts.clear_form(mut d: Drafts) {
+    d.name = ""
+    d.recipe = .None
+    d.copy_source = ""
+    d.copy_dest = ""
+    d.copy_dest_edited = false
+    d.copy_dest_error = ""
+    d.copy_ignored = false
+    d.copy_env = false
+    d.copy_https = false
+}
+
+/// Clears pending auto-open tracking.
+pub fn Drafts.clear_pending(mut d: Drafts) {
+    d.pending_open_host = .None
+    d.pending_open_name = ""
+    d.pending_open_history = .None
+    d.pending_existing_ids = []
+}
+
+/// Records the submitted computer so `resolve_auto_open` opens its workspace once the engine lists it.
+pub fn Drafts.track_auto_open(
+    mut d: Drafts,
+    host: u32,
+    name: str,
+    history: Option<str>,
+    source: SourceKind,
+    fleet: ravine.presenter.Fleet,
+) {
+    let existing: Vec<u64> = []
+    for h in fleet.hosts {
+        if h.index == host {
+            for c in h.computers { existing.push(c.id) }
+            break
+        }
+    }
+    d.pending_open_host = .Some(host)
+    d.pending_open_name = name.clone()
+    d.pending_open_history = history.clone()
+    d.pending_source = source
+    d.pending_existing_ids = existing
+}
+
+/// Confirms that a Recipe launch succeeded: arms auto-open tracking and clears the form fields.
+pub fn Drafts.confirm_recipe_started(
+    mut d: Drafts,
+    host: u32,
+    name: str,
+    history: Option<str>,
+    fleet: ravine.presenter.Fleet,
+) {
+    d.track_auto_open(host, name, history, .Recipe, fleet)
+    d.clear_form()
+}
+
+/// Clears Recipe auto-open tracking when the launched recipe fails before creating a computer.
+pub fn Drafts.note_recipe_failed(mut d: Drafts) {
+    if d.pending_source == .Recipe { d.clear_pending() }
+}
+
+/// Resolves auto-open against the latest `fleet` and host `imports`. Returns `.Some((host, computer_id))`
+/// once the newly created computer appears (waiting for `.CopyIn` copy to leave `.SettingUp`/`.Copying`),
+/// and clears tracking if the host disappears or changes history.
+pub fn Drafts.resolve_auto_open(
+    mut d: Drafts,
+    fleet: ravine.presenter.Fleet,
+    imports: [ravine.presenter.ImportRow],
+) -> Option<(u32, u64)> {
+    let host = d.pending_open_host?
+    if d.pending_open_name.is_empty() { return .None }
+    let expected_history = d.pending_open_history.clone()
+    for h in fleet.hosts {
+        if h.index != host { continue }
+        if !h.is_followed || (expected_history is .Some(expected) && h.history != .Some(expected)) {
+            d.clear_pending()
+            return .None
+        }
+        for c in h.computers {
+            if c.name == d.pending_open_name && !d.pending_existing_ids.contains(c.id) {
+                if d.pending_source == .CopyIn {
+                    let still_copying = c.state == .SettingUp
+                        || imports.any({ imp => imp.computer == c.id && imp.state == .Copying })
+                    if still_copying { return .None }
+                }
+                d.clear_pending()
+                return .Some((host, c.id))
+            }
+        }
+        return .None
+    }
+    // Target host disappeared from fleet.
+    d.clear_pending()
+    .None
+}
+
+/// What `draw_new_computer_panel` reads for one frame.
+pub struct NewComputerData {
+    pub fleet: view ravine.presenter.Fleet
+    pub recipes: [RecipeItem]
+    pub recipes_error: view str
+    pub earlier_recipes_notice: view str
+    pub recipe_failure: view str
+    pub recipe_busy: bool = false
+    pub image_label: view str
+    pub image_fraction: f32 = 0.0
+    pub drafts: view Drafts
+}
+
+/// Local side effects requested by the New Computer panel.
+@derive(Eq, Show)
+pub enum LocalCommand {
+    ChooseCopyIn
+    RunRecipe { recipe: str, server: str, name: str, mode: ravine.presenter.NetworkMode }
+}
+
+/// Events emitted by `draw_new_computer_panel`.
+pub enum Event {
+    Close
+    Name(str)
+    Server(u32)
+    Mode(ravine.presenter.NetworkMode)
+    Recipe(Option<u64>)
+    ChooseCopyIn
+    ClearCopyIn
+    CopyDest(str)
+    ToggleIgnored
+    ToggleEnv
+    ToggleHttps
+    Submit { pin: ravine.state.Pin }
+}
+
+/// Result of `Drafts.apply`.
+pub struct Applied {
+    pub msgs: Vec<ravine.state.Msg> = []
+    pub command: Option<LocalCommand> = .None
+}
+
+priv fn host_is_local(fleet: ravine.presenter.Fleet, host: u32) -> bool {
+    fleet.hosts.any { h => h.index == host && h.name is .None }
+}
+
+priv fn host_is_live(fleet: ravine.presenter.Fleet, host: u32) -> bool {
+    fleet.hosts.any { h => h.index == host && h.is_followed && h.phase == .Live }
+}
+
+priv fn host_name_of(fleet: ravine.presenter.Fleet, host: u32) -> str {
+    for h in fleet.hosts {
+        if h.index == host { return if h.name is .Some(n) { n.clone() } else { "" } }
+    }
+    ""
+}
+
+/// Applies `event` to `drafts`, handling Blank, Copy-in, and Recipe creation paths and tracking auto-open.
+pub fn Drafts.apply(
+    mut d: Drafts,
+    s: ravine.state.State,
+    fleet: ravine.presenter.Fleet,
+    recipes: [RecipeItem],
+    recipe_busy: bool,
+    move event: Event,
+) -> Applied {
+    match move event {
+        .Close => Applied { msgs: [.Escape] }
+        .Name(text) => { d.name = text; Applied {} }
+        .Server(host) => {
+            d.server = host
+            if !host_is_local(fleet, host) {
+                d.copy_source = ""
+                d.copy_dest = ""
+                d.copy_dest_edited = false
+                d.copy_dest_error = ""
+            }
+            Applied {}
+        }
+        .Mode(mode) => { d.mode = mode; Applied {} }
+        .Recipe(ix) => {
+            d.recipe = ix
+            if ix is .Some(_) {
+                d.copy_source = ""
+                d.copy_dest = ""
+                d.copy_dest_edited = false
+                d.copy_dest_error = ""
+            }
+            Applied {}
+        }
+        .ChooseCopyIn => Applied { command: .Some(.ChooseCopyIn) }
+        .ClearCopyIn => {
+            d.copy_source = ""
+            d.copy_dest = ""
+            d.copy_dest_edited = false
+            d.copy_dest_error = ""
+            Applied {}
+        }
+        .CopyDest(text) => {
+            d.copy_dest = text.clone()
+            d.copy_dest_edited = true
+            d.copy_dest_error = if d.copy_source.is_empty() { "" } else { dest_problem(text) }
+            Applied {}
+        }
+        .ToggleIgnored => { d.copy_ignored = !d.copy_ignored; Applied {} }
+        .ToggleEnv => { d.copy_env = !d.copy_env; Applied {} }
+        .ToggleHttps => { d.copy_https = !d.copy_https; Applied {} }
+        .Submit { pin } => {
+            let name = d.name.trim()
+            if name.is_empty() || !host_is_live(fleet, d.server) { return Applied {} }
+            let history: Option<str> = if s.histories.get_view(d.server) is .Some(h) { .Some(h.to_owned()) } else { .None }
+            if d.recipe is .Some(ix) && ix < recipes.len() {
+                if recipe_busy { return Applied {} }
+                let recipe = recipes[ix].name.clone()
+                let server = host_name_of(fleet, d.server)
+                let mode = d.mode
+                // Caller invokes `confirm_recipe_started` once `MacShellApi.run_recipe` succeeds so a failed launch keeps the draft intact.
+                return Applied {
+                    command: .Some(.RunRecipe { recipe, server, name, mode })
+                }
+            }
+            let copy_in: Option<ravine.presenter.ImportSpec> = if !d.copy_source.is_empty() && host_is_local(fleet, d.server) {
+                let err = dest_problem(d.copy_dest)
+                d.copy_dest_error = err.clone()
+                if !err.is_empty() { return Applied {} }
+                .Some(ravine.presenter.ImportSpec {
+                    source: d.copy_source.clone()
+                    dest: d.copy_dest.trim()
+                    include_ignored: d.copy_ignored
+                    include_env: d.copy_env
+                    https_remotes: d.copy_https
+                })
+            } else {
+                .None
+            }
+            let source: SourceKind = if copy_in is .Some(_) { .CopyIn } else { .Blank }
+            let setup = ravine.presenter.Setup { name: name.clone(), network_mode: d.mode, copy_in }
+            let .Some(action) = pin.action(s, d.server, .Call(.Computers(.Setup(setup)))) else { return Applied {} }
+            d.track_auto_open(d.server, name, history, source, fleet)
+            d.clear_form()
+            Applied { msgs: [.Escape, .Act(action)] }
+        }
+    }
+}
+
+// Drawing
+
+priv const PANEL_W: f32 = 500.0
+
+priv fn mode_summary(mode: ravine.presenter.NetworkMode) -> str {
+    match mode {
+        .Closed => "Reaches no hosts on the network."
+        .Limited => "Reaches only hosts you allow."
+        .Open => "Reaches any host on the network."
+    }
+}
+
+priv fn can_submit(data: NewComputerData) -> bool {
+    let d = data.drafts
+    if d.name.trim().is_empty() || !host_is_live(data.fleet, d.server) { return false }
+    if d.recipe is .Some(_) { return !data.recipe_busy }
+    if !d.copy_source.is_empty() && host_is_local(data.fleet, d.server) {
+        return d.copy_dest_error.is_empty() && !d.copy_dest.trim().is_empty()
+    }
+    true
+}
+
+/// Draws the New Computer overlay when `s.overlay == .Some(.NewComputer)`.
+pub fn draw_new_computer_panel<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    s: ravine.state.State,
+    data: NewComputerData,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) {
+    if s.overlay != .Some(.NewComputer) { return }
+    let p = look.palette
+    let pin = ravine.state.Pin.of(s, data.drafts.server)
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+    let mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let followed: u64 = 0
+    for h in data.fleet.hosts { if h.is_followed { followed += 1 } }
+    let is_local = host_is_local(data.fleet, data.drafts.server)
+
+    ravine.parts.floating(mut v, "new_computer", "New computer", PANEL_W, look, send(.Close)) { mut v =>
+        v.landmark("ravine.panel.newComputer", "New computer")
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            ravine.parts.heading(mut v, "title", "New computer", 2, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), p.ink, .End)
+            ravine.parts.close_button_id(mut v, "close", "Close", "ravine.panel.newComputer.close", send(.Close), look)
+        }
+        ravine.parts.field_id(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look, "ravine.panel.newComputer.nameField") { move text =>
+            send(.Name(text))
+        }
+        if followed > 1 {
+            v.col("server_pick", ui.Box { gap: 4.0 }) { mut v =>
+                ravine.parts.small_caps_label(mut v, "label", "Server", look)
+                v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
+                    for h in data.fleet.hosts {
+                        if !h.is_followed { continue }
+                        let hname: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                        let st: ravine.parts.ButtonState = if h.phase == .Live { .Ready } else { .Disabled }
+                        v.row_at("h", h.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
+                            ravine.parts.optical_choice(mut v, "pick", hname, data.drafts.server == h.index, st, send(.Server(h.index)), look)
+                        }
+                    }
+                }
+            }
+        }
+        v.col("network", ui.Box { gap: 4.0 }) { mut v =>
+            ravine.parts.small_caps_label(mut v, "label", "Network", look)
+            let on_ix: u64 = match data.drafts.mode { .Closed => 0, .Limited => 1, .Open => 2 }
+            ravine.parts.optical_segments(mut v, "mode", ["Closed", "Limited", "Open"], on_ix, .None, look) { i =>
+                let next: ravine.presenter.NetworkMode = if i == 0 { .Closed } else if i == 1 { .Limited } else { .Open }
+                send(.Mode(next))
+            }
+            v.text_box("why", mode_summary(data.drafts.mode), .Fill, .Hug, quiet)
+        }
+        // Recipe picker + details + copyable errors.
+        if !data.recipes.is_empty() || !data.recipes_error.is_empty() || !data.recipe_failure.is_empty() || !data.earlier_recipes_notice.is_empty() {
+            v.col("recipes", ui.Box { gap: 6.0 }) { mut v =>
+                ravine.parts.small_caps_label(mut v, "label", "Recipe", look)
+                if !data.recipes.is_empty() {
+                    v.col("choices_wrap", ui.Box { gap: 6.0 }) { mut v =>
+                        let per_row: u64 = 3
+                        let total_items = 1 + data.recipes.len()
+                        let row_count = (total_items + per_row - 1) / per_row
+                        for r in 0..row_count {
+                            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                                let first_slot = r * per_row
+                                let end_slot = std.num.min(first_slot + per_row, total_items)
+                                for slot in first_slot..end_slot {
+                                    if slot == 0 {
+                                        ravine.parts.optical_choice(mut v, "blank", "Blank computer", data.drafts.recipe is .None, .Ready, send(.Recipe(.None)), look)
+                                    } else {
+                                        let i = slot - 1
+                                        let rmsg = send(.Recipe(.Some(i)))
+                                        v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                                            ravine.parts.optical_choice(mut v, "r", data.recipes[i].name, data.drafts.recipe == .Some(i), .Ready, move rmsg, look)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if data.drafts.recipe is .Some(ix) && ix < data.recipes.len() {
+                        let rec = data.recipes[ix]
+                        v.col("detail", ui.Box {
+                            gap: 4.0, pad: ui.Insets.all(8.0)
+                            style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
+                        }) { mut v =>
+                            if !rec.summary.is_empty() {
+                                ravine.parts.text_line(mut v, "sum", rec.summary, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face), p.ink, .End)
+                            }
+                            v.row("pkgs", ui.Box { gap: 6.0 }) { mut v =>
+                                v.text("k", "Packages", quiet)
+                                ravine.parts.text_line(mut v, "v", rec.packages_text, mono, p.ink2, .End)
+                            }
+                            v.row("hosts", ui.Box { gap: 6.0 }) { mut v =>
+                                v.text("k", "Hosts", quiet)
+                                ravine.parts.text_line(mut v, "v", rec.hosts_text, mono, p.ink2, .End)
+                            }
+                            v.row("secrets", ui.Box { gap: 6.0 }) { mut v =>
+                                v.text("k", "Secrets", quiet)
+                                ravine.parts.text_line(mut v, "v", rec.secrets_text, mono, p.ink2, .End)
+                            }
+                        }
+                    }
+                }
+                if !data.earlier_recipes_notice.is_empty() {
+                    v.text_box("earlier", data.earlier_recipes_notice, .Fill, .Hug, quiet)
+                }
+                if !data.recipes_error.is_empty() {
+                    v.row("read_err", ui.Box {
+                        pad: ui.Insets.all(8.0)
+                        style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                    }) { mut v =>
+                        ravine.parts.copyable(mut v, "text", data.recipes_error, mono, p.ink, look, .Fill, .None)
+                    }
+                }
+                if !data.recipe_failure.is_empty() {
+                    v.row("recipe_failure", ui.Box {
+                        pad: ui.Insets.all(8.0)
+                        style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                    }) { mut v =>
+                        v.landmark("ravine.panel.newComputer.recipeFailure", "Recipe error")
+                        ravine.parts.copyable(mut v, "text", data.recipe_failure, mono, p.ink, look, .Fill, .None)
+                    }
+                }
+            }
+        }
+        // Copy-in section (local Mac only when Blank computer selected).
+        if data.drafts.recipe is .None {
+            v.col("copy_in", ui.Box { gap: 6.0 }) { mut v =>
+                ravine.parts.small_caps_label(mut v, "label", ravine.copy.IMPORTS_COPY_IN, look)
+                if !is_local {
+                    v.text_box("remote", ravine.copy.IMPORTS_ON_SERVER, .Fill, .Hug, quiet)
+                } else if data.drafts.copy_source.is_empty() {
+                    v.row("pick_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        ravine.parts.optical_button_id(
+                            mut v, "choose", ravine.copy.IMPORTS_CHOOSE, .Raised, .Ready,
+                            "ravine.panel.newComputer.chooseCopyIn", send(.ChooseCopyIn), look,
+                        )
+                        v.text_box("why", ravine.copy.IMPORTS_CHOOSE_WHY, .Fill, .Hug, quiet)
+                    }
+                } else {
+                    v.row("source_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        ravine.parts.copyable(mut v, "src", data.drafts.copy_source, mono, p.ink, look, .Fill, .End)
+                        ravine.parts.optical_button(mut v, "change", ravine.copy.IMPORTS_CHANGE, .Raised, .Ready, send(.ChooseCopyIn), look)
+                        ravine.parts.flat_button(mut v, "remove", ravine.copy.IMPORTS_REMOVE, .Off, send(.ClearCopyIn), look)
+                    }
+                    ravine.parts.field_id(
+                        mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest,
+                        look, "ravine.panel.newComputer.copyDestField",
+                    ) { move text => send(.CopyDest(text)) }
+                    if !data.drafts.copy_dest_error.is_empty() {
+                        v.text_box("dest_err", data.drafts.copy_dest_error, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                    }
+                    v.row("opts", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        ravine.parts.optical_check(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, data.drafts.copy_ignored, send(.ToggleIgnored), look)
+                        ravine.parts.optical_check(mut v, "env", ravine.copy.IMPORTS_ENV, data.drafts.copy_env, send(.ToggleEnv), look)
+                        ravine.parts.optical_check(mut v, "https", ravine.copy.IMPORTS_HTTPS, data.drafts.copy_https, send(.ToggleHttps), look)
+                    }
+                }
+            }
+        }
+        // Base image preparation progress bar.
+        if !data.image_label.is_empty() {
+            let bar_w = PANEL_W - 32.0
+            let fill_w = std.num.max<f32>(bar_w * ui.clamp01(data.image_fraction), 4.0)
+            v.col("image", ui.Box { gap: 4.0 }) { mut v =>
+                ravine.parts.text_line(mut v, "label", data.image_label, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink2, .End)
+                v.stack("bar", ui.Box { h: .Fixed(6.0) }) { mut v =>
+                    v.role(.Progress)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 6.0), fill: p.e0, radius: 3.0 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 6.0), fill: p.clay, radius: 3.0 })
+                }
+            }
+        }
+        v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.Close), look)
+            let state: ravine.parts.ButtonState = if data.recipe_busy { .InFlight }
+                else if can_submit(data) { .Ready } else { .Disabled }
+            ravine.parts.optical_button_id(
+                mut v, "create", "Create", .Primary, state,
+                "ravine.panel.newComputer.submit", send(.Submit { pin }), look,
+            )
+        }
+    }
+}

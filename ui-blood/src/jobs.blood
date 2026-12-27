@@ -44,6 +44,8 @@ pub struct Links {
     /// What the check of a server found, or why a step failed.
     pub says: str = ""
     pub uninstalling: Option<u32> = .None
+    /// Active Add Server Check/Install/Register job id so cancelling ignores any stale completion.
+    pub active_server_job_id: Option<u64> = .None
     priv servers: Vec<Server> = []
     priv waited: Vec<Waited> = []
     /// The server the last check was of, which is the one that is added, and whether it runs this release already.
@@ -114,7 +116,21 @@ priv struct Edited { error: Option<str> = .None }
 priv struct NameArgs { data_dir: str, host_name: str, ravine_path: str }
 
 @derive(std.Json)
-priv struct ServerArgs { ssh_target: str, remote_data_dir: Option<str> = .None }
+priv struct ServerArgs {
+    ssh_target: str
+    remote_data_dir: Option<str> = .None
+    @std.Json(omit_empty: true)
+    local_version: Option<str> = .None
+}
+
+/// Encodes `server_check` local-job args JSON with exact engine key names (`engine/src/client/c.zig`).
+pub fn server_check_args_json(ssh_target: str, remote_data_dir: Option<str>, local_version: Option<str>) -> str {
+    std.json.encode(ServerArgs {
+        ssh_target: ssh_target.clone()
+        remote_data_dir: remote_data_dir.clone()
+        local_version: local_version.clone()
+    })
+}
 
 @derive(std.Json)
 priv struct InstallArgs { ssh_target: str, remote_data_dir: Option<str> = .None, bundle_dir: str }
@@ -128,20 +144,53 @@ priv struct ServerCheck {
 @derive(std.Json)
 priv struct ServerDone { outcome: str, detail: Option<str> = .None, remote_ravine_path: Option<str> = .None, kept_data_dir: Option<str> = .None }
 
-/// Asks for the job `op`, whose answer is taken as `what` says once it comes.
-priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose) -> bool needs { Outside } {
+/// Asks for the job `op`, returning its presenter job id once started.
+priv fn ask_job_id<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose) -> Option<u64> needs { Outside } {
     let action = ravine.presenter.Action { do: .Local(ravine.presenter.LocalJob { op: op.clone(), args: std.json.encode(args) }) }
     let none: [u8; 0] = []
     match try ravine.presenter.act(action, mut none) {
         .Ok(id) => {
             app.links.waited.push(Waited { id, what })
-            true
+            .Some(id)
         }
         .Err(error) => {
             say(mut app, refusal(error.code))
-            false
+            .None
         }
     }
+}
+
+/// Asks for the job `op`, whose answer is taken as `what` says once it comes.
+priv fn ask_job<T: std.Json>(mut app: App, op: str, args: T, move what: Purpose) -> bool needs { Outside } {
+    ask_job_id(mut app, op, args, move what) is .Some(_)
+}
+
+/// Cancels any active Add Server check/install/register job so stale completions are ignored.
+pub fn cancel_server_job(mut app: App) {
+    app.links.active_server_job_id = .None
+    app.links.adding = .Idle
+    app.links.says = ""
+    app.links.checked = .None
+}
+
+/// Notes that the local Mac engine answered so an unconnected-engine handle is no longer tracked.
+pub fn note_local_engine_answered(fleet: ravine.presenter.Fleet) -> bool needs { ravine.presenter.MacShellApi } {
+    if fleet.hosts.any({ h => h.name is .None && h.phase == .Live }) {
+        ravine.presenter.MacShellApi.engine_answered()
+        return true
+    }
+    false
+}
+
+/// Stops an app-launched local engine on Quit if it never answered any connection.
+pub fn stop_unconnected_if_needed(s: ravine.state.State) -> bool needs { ravine.presenter.MacShellApi } {
+    if !s.is_connected { ravine.presenter.MacShellApi.stop_unconnected_engine() } else { false }
+}
+
+/// Marks a local recipe setup run finished and notifies state (`Msg.RecipeEnded`).
+pub fn note_recipe_ended(mut app: App) needs { Outside } {
+    app.recipe_busy = false
+    tell(mut app, .RecipeEnded)
 }
 
 /// Canonical `Contents/Helpers/ravine` next to `Contents/MacOS` (`app.programs`), with no `..` segments
@@ -178,7 +227,7 @@ priv fn ask_mac(mut app: App) needs { Outside } {
 }
 
 /// What a panel leaves to the window.
-priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
+pub fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
     match local {
         .Ssh(is_on) => {
             let data = app.data_args()
@@ -190,7 +239,12 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
         }
         .CheckServer => {
             let entry = typed_server(app.panel)
-            if ask_job(mut app, "server_check", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Check) {
+            let ver = ravine.servers_panel.local_app_version()
+            let local_version: Option<str> = if ver.is_empty() { .None } else { .Some(ver) }
+            let args = ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), local_version }
+            app.links.active_server_job_id = .None
+            if ask_job_id(mut app, "server_check", args, .Check) is .Some(id) {
+                app.links.active_server_job_id = .Some(id)
                 app.links.adding = .Checking
                 app.links.says = ""
                 app.links.checked = .Some(entry)
@@ -199,12 +253,19 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
         .AddServer => {
             let .Some(entry) = app.links.checked else { return }
             let entry = entry.clone()
+            app.links.active_server_job_id = .None
             if app.links.is_installed {
-                if register(mut app, move entry) { app.links.adding = .Installing }
+                if register(mut app, move entry) is .Some(id) {
+                    app.links.active_server_job_id = .Some(id)
+                    app.links.adding = .Installing
+                }
                 return
             }
             let args = InstallArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
-            if ask_job(mut app, "server_install", args, .Install { entry }) { app.links.adding = .Installing }
+            if ask_job_id(mut app, "server_install", args, .Install { entry }) is .Some(id) {
+                app.links.active_server_job_id = .Some(id)
+                app.links.adding = .Installing
+            }
         }
         .Update(host) => {
             let .Some(entry) = server_of(app.links, host) else { return }
@@ -221,12 +282,13 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
         }
         .Grow(host) => {
             let .Some(entry) = server_of(app.links, host) else { return }
-            copy(mut app, grow_command(entry))
-            say(mut app, "${ravine.copy.ONBOARDING_GROW_STORE_WHY} ${grow_command(entry)}")
+            let cmd = grow_command(entry)
+            copy(mut app, cmd)
+            say(mut app, "${ravine.copy.ONBOARDING_GROW_STORE_WHY} $cmd")
         }
         .ChooseCopyIn => {
             let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
-            if picked_file(options) is .Some(path) {
+            if picked_file(mut app, move options) is .Some(path) {
                 app.panel.copy_source = path.clone()
                 if !app.panel.copy_dest_edited || app.panel.copy_dest.is_empty() {
                     app.panel.copy_dest = std.path.file_name(path) ?? ""
@@ -256,13 +318,14 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             let ravine_path = helpers_ravine_path(app.programs)
             if ravine.presenter.MacShellApi.run_recipe(ravine_path, app.data, recipe, server, name, mode) {
                 app.recipe_busy = true
+                tell(mut app, .RecipeStarted)
             } else {
                 say(mut app, "The ravine command could not be started.")
             }
         }
         .ChooseSource => {
             let options = ui.desktop.OpenFileOptions { can_choose_directories: true, prompt: .Some(ravine.copy.IMPORTS_CHOOSE) }
-            if picked_file(options) is .Some(path) {
+            if picked_file(mut app, move options) is .Some(path) {
                 app.panel.source = path.clone()
                 if !app.panel.dest_edited || app.panel.dest.is_empty() {
                     app.panel.dest = std.path.file_name(path) ?? ""
@@ -272,7 +335,7 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
         }
         .ImportExtension => {
             let options = ui.desktop.OpenFileOptions { allowed_extensions: ["json"], prompt: .Some(ravine.copy.IMPORTS_SUBMIT) }
-            let .Some(path) = picked_file(options) else { return }
+            let .Some(path) = picked_file(mut app, move options) else { return }
             let text: Option<str> = try std.sys.Fs.read_text(path)
             let .Some(manifest) = text else { return say(mut app, "Ravine cannot read this file.") }
             tell(mut app, .Act(ravine.presenter.Action { host: app.host(), do: .ImportExtension(ravine.presenter.Manifest { manifest }) }))
@@ -280,27 +343,45 @@ priv fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
     }
 }
 
-/// The file or folder the person picks in the Mac's own panel. None when they pick none.
-priv fn picked_file(options: ui.desktop.OpenFileOptions) -> Option<str> needs { ui.desktop.Host } {
-    let .Some(paths) = (try ui.desktop.Host.open_files(options)).ok() ?? .None else { return .None }
-    if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
+/// Attaches the parent window handle so an open panel presents as a native macOS sheet.
+pub fn open_sheet_options(window: u64, move options: ui.desktop.OpenFileOptions) -> ui.desktop.OpenFileOptions {
+    ui.desktop.OpenFileOptions { parent: window, ..move options }
 }
 
-/// Has the person pick the file a receipt goes to in the Mac's own panel, and the engine write it there whole. It
-/// goes to none when they pick none, or when the engine was rebuilt while the panel stood: `pin` is the history the
-/// receipt was shown in.
-priv fn export_file(mut app: App, format: ravine.presenter.ExportFormat, pin: ravine.state.Pin, host: u32, computer: u64, from: u64, to: u64) needs { Outside } {
-    // The field of a secret is the Mac's own, and would keep the keyboard from the panel.
-    ravine.presenter.MacShellApi.secret_resign(app.window)
+/// Builds sheet-attached save options for exporting a receipt in `format`.
+pub fn save_sheet_options(window: u64, format: ravine.presenter.ExportFormat, from: u64, to: u64) -> ui.desktop.SaveFileOptions {
     let base = if from == 0 { "receipt-$to" } else { "receipt-$from-$to" }
     let (name, title, extensions): (str, str, Vec<str>) = match format {
         .Markdown => ("$base.md", "Export receipt as Markdown", ["md"])
         .Jsonl => ("$base.jsonl", "Export receipt as JSONL", ["jsonl"])
         .Bundle => (base, "Export receipt bundle", [])
     }
-    let options = ui.desktop.SaveFileOptions { title: .Some(title), prompt: .Some("Export"), default_name: .Some(name), allowed_extensions: extensions }
-    let .Some(path) = (try ui.desktop.Host.save_file(options)).ok() ?? .None else { return }
+    ui.desktop.SaveFileOptions {
+        title: .Some(title), prompt: .Some("Export"), default_name: .Some(name)
+        allowed_extensions: extensions, parent: window
+    }
+}
+
+/// The file or folder the person picks in the Mac's own sheet panel. Resigns any native secret field
+/// beforehand and catches up clock and presenter state afterward, matching `export_file`.
+pub fn picked_file(mut app: App, move options: ui.desktop.OpenFileOptions) -> Option<str> needs { Outside } {
+    ravine.presenter.MacShellApi.secret_resign(app.window)
+    let sheet = open_sheet_options(app.window, move options)
+    let picked = (try ui.desktop.Host.open_files(sheet)).ok() ?? .None
     catch_up(mut app)
+    let .Some(paths) = picked else { return .None }
+    if paths.is_empty() { .None } else { .Some(paths[0].clone()) }
+}
+
+/// Has the person pick the file a receipt goes to in the Mac's own sheet panel, and the engine write it there whole.
+/// It goes to none when they pick none, or when the engine was rebuilt while the panel stood: `pin` is the history
+/// the receipt was shown in.
+pub fn export_file(mut app: App, format: ravine.presenter.ExportFormat, pin: ravine.state.Pin, host: u32, computer: u64, from: u64, to: u64) needs { Outside } {
+    ravine.presenter.MacShellApi.secret_resign(app.window)
+    let options = save_sheet_options(app.window, format, from, to)
+    let picked = (try ui.desktop.Host.save_file(options)).ok() ?? .None
+    catch_up(mut app)
+    let .Some(path) = picked else { return }
     let target = ravine.presenter.ReceiptTarget.of(computer, from, to)
     let whole = ravine.presenter.ReceiptExport { target, format, include_record: true, include_diffs: true, dest_path: .Some(path) }
     if pin.action(app.s, host, .ExportReceipt(whole)) is .Some(action) { tell(mut app, .Act(action)) }
@@ -317,12 +398,21 @@ priv fn catch_up(mut app: App) needs { Outside } {
 
 priv fn App.bundle_dir(app: App) -> str { "${app.resources}/linux_x86_64" }
 
-/// The server typed, by the first label of its address when it was given no name.
-priv fn typed_server(drafts: ravine.panels.Drafts) -> HostEntry {
+/// The server typed, using `MacShellApi.hosts_infer_name` when no explicit name was given.
+priv fn typed_server(drafts: ravine.panels.Drafts) -> HostEntry needs { ravine.presenter.MacShellApi } {
     let (target, label, folder) = (drafts.target.trim(), drafts.label.trim(), drafts.folder.trim())
-    let address = target.split("@")
-    let host = address[address.len() - 1].clone()
-    let name = if label.is_empty() { host.split(".")[0].clone() } else { label }
+    let name = if !label.is_empty() {
+        label
+    } else {
+        let inferred = ravine.presenter.MacShellApi.hosts_infer_name(target)
+        if !inferred.is_empty() {
+            inferred
+        } else {
+            let address = target.split("@")
+            let host = address[address.len() - 1].clone()
+            host.split(".")[0].clone()
+        }
+    }
     HostEntry { name, ssh_target: target, remote_data_dir: if folder.is_empty() { .None } else { .Some(folder) } }
 }
 
@@ -331,17 +421,29 @@ priv fn server_of(links: Links, host: u32) -> Option<HostEntry> {
     .None
 }
 
-/// The command that makes the store of a server larger, which asks for root there: Ravine runs none.
+/// Formats the `store grow` SSH command substituting `gib` (never literal `SIZE_IN_GIB`).
+pub fn grow_command_for_gib(ssh_target: str, remote_ravine_path: Option<str>, remote_data_dir: Option<str>, gib: u64) -> str {
+    ravine.servers_panel.format_grow_command(ssh_target, remote_ravine_path, remote_data_dir, gib)
+}
+
+/// The command that makes the store of a server larger, keeping the `SIZE_IN_GIB` placeholder when no size was typed.
 priv fn grow_command(entry: HostEntry) -> str {
-    let ravine = if entry.remote_ravine_path is .Some(path) { path.clone() } else { "$$HOME/.local/bin/ravine" }
-    let data = if entry.remote_data_dir is .Some(path) { path.clone() } else { "$$HOME/.local/share/ravine" }
-    "ssh -t ${entry.ssh_target} 'sudo \"$ravine\" store grow SIZE_IN_GIB --data \"$data\"'"
+    ravine.servers_panel.format_grow_command_size(entry.ssh_target, entry.remote_ravine_path, entry.remote_data_dir, "SIZE_IN_GIB")
+}
+
+/// Formats the default `store grow SIZE_IN_GIB` SSH command when no explicit size has been entered yet.
+pub fn grow_command_placeholder(ssh_target: str, remote_ravine_path: Option<str>, remote_data_dir: Option<str>) -> str {
+    grow_command(HostEntry {
+        name: "", ssh_target: ssh_target.clone()
+        remote_data_dir: remote_data_dir.clone()
+        remote_ravine_path: remote_ravine_path.clone()
+    })
 }
 
 /// Adds a server to the list of this Mac, and follows it once it is there.
-priv fn register(mut app: App, move entry: HostEntry) -> bool needs { Outside } {
+priv fn register(mut app: App, move entry: HostEntry) -> Option<u64> needs { Outside } {
     let args = EditArgs { data_dir: app.data.clone(), change: HostEdit { change: "add", host: entry.clone() } }
-    ask_job(mut app, "hosts_change", args, .Register { entry })
+    ask_job_id(mut app, "hosts_change", args, .Register { entry })
 }
 
 /// Follows a server of the list: its number is the action's.
@@ -383,7 +485,6 @@ priv fn follow_up(mut app: App, action: ravine.presenter.Action, id: u64) needs 
 
 /// Takes the answers of the jobs that ended.
 priv fn finish_jobs(mut app: App) needs { Outside } {
-    // A job of this Mac is told with those of any host: the first is always there.
     let .Some(actions) = got<ravine.presenter.Actions>(.Actions(ravine.presenter.OfHost {}), mut app.scratch) else { return }
     let ended: Vec<u64> = [job.id for job in actions.jobs if job.state == .Ended]
     for engine in app.engines { for job in engine.actions.jobs { if job.state == .Ended && !ended.contains(job.id) { ended.push(job.id) } } }
@@ -400,10 +501,10 @@ priv fn finish_jobs(mut app: App) needs { Outside } {
             .PreviewKey { of } => open_preview(mut app, move of, id)
             what => {
                 let .Some(answer) = got<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id }), mut app.scratch) else {
-                    finish(mut app, move what, ravine.presenter.PROTOCOL_VIOLATION, "")
+                    finish(mut app, id, move what, ravine.presenter.PROTOCOL_VIOLATION, "")
                     continue
                 }
-                finish(mut app, move what, answer.job.code, answer.result)
+                finish(mut app, id, move what, answer.job.code, answer.result)
             }
         }
     }
@@ -450,7 +551,7 @@ priv fn earlier_ravine_notice(names: [str]) -> str {
     "$head and ${names[names.len() - 1]} were registered by an earlier Ravine. Their text is kept: run ravine recipe list in Terminal to see how to register them again."
 }
 
-priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs { Outside } {
+priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result: str) needs { Outside } {
     match move what {
         .SshLink => if answered<SshState>(code, result) is .Some(found) {
             app.links.ssh = if found.state == "first" { .On } else if found.is_symlink { .Blocked } else { .Off }
@@ -489,16 +590,35 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
             app.recipes_error = "Recipes could not be read."
             if app.s.overlay == .Some(.NewComputer) { app.pending_announcements.push(app.recipes_error.clone()) }
         }
-        .Check => finish_check(mut app, answered<ServerCheck>(code, result))
+        .Check => {
+            if app.links.active_server_job_id != .Some(job_id) { return }
+            app.links.active_server_job_id = .None
+            finish_check(mut app, answered<ServerCheck>(code, result))
+        }
         .Install { entry } => {
+            if app.links.active_server_job_id != .Some(job_id) { return }
+            app.links.active_server_job_id = .None
             let .Some(done) = answered<ServerDone>(code, result) else { return fail_server(mut app, refusal(code)) }
             if done.outcome != "ok" { return fail_server(mut app, if done.detail is .Some(detail) { detail.clone() } else { "Ravine could not be installed there." }) }
-            let next = HostEntry { remote_ravine_path: done.remote_ravine_path.clone(), ..move entry }
-            if !register(mut app, move next) { app.links.adding = .Idle }
+            let (kept_data, ravine_path) = merge_server_paths(
+                entry.remote_data_dir, done.kept_data_dir, entry.remote_ravine_path, done.remote_ravine_path,
+            )
+            let next = HostEntry {
+                remote_data_dir: kept_data
+                remote_ravine_path: ravine_path
+                ..move entry
+            }
+            if register(mut app, move next) is .Some(reg_id) {
+                app.links.active_server_job_id = .Some(reg_id)
+            } else {
+                app.links.adding = .Idle
+            }
         }
         .Register { entry } => {
+            if app.links.active_server_job_id != .Some(job_id) { return }
+            app.links.active_server_job_id = .None
             let .Some(done) = answered<Edited>(code, result) else { return fail_server(mut app, refusal(code)) }
-            if done.error is .Some(why) { return fail_server(mut app, not_registered(why)) }
+            if done.error is .Some(why) { return fail_server(mut app, server_refusal_message(why, entry.name, entry.ssh_target)) }
             let args = NameArgs { data_dir: app.data.clone(), host_name: entry.name.clone(), ravine_path: app.cli_args().app_ravine_path }
             let _ = ask_job(mut app, "host_sync_ssh", args, .Forgotten)
             follow_server(mut app, move entry)
@@ -540,6 +660,35 @@ priv fn finish(mut app: App, move what: Purpose, code: i32, result: str) needs {
     }
 }
 
+/// Normalizes `.Some("")` to `.None`, preserving non-empty values so empty defaults from
+/// `server_install` / `server_check` are never written into `hosts.json`.
+pub fn non_empty_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Merges optional `remote_data_dir` and `remote_ravine_path` from an existing `HostEntry` and a
+/// `server_check`/`server_install` response, normalizing empty `""` defaults to `.None` so
+/// `hosts_change` never rejects default-dir servers with `invalid_remote_data_dir`.
+pub fn merge_server_paths(
+    entry_data: Option<str>,
+    resp_data: Option<str>,
+    entry_ravine: Option<str>,
+    resp_ravine: Option<str>,
+) -> (Option<str>, Option<str>) {
+    let data: Option<str> = match non_empty_opt(entry_data) {
+        .Some(d) => .Some(d)
+        .None => non_empty_opt(resp_data)
+    }
+    let ravine_path: Option<str> = match non_empty_opt(resp_ravine) {
+        .Some(p) => .Some(p)
+        .None => non_empty_opt(entry_ravine)
+    }
+    (data, ravine_path)
+}
+
 /// What the check of a server found, and whether it can be added.
 priv fn finish_check(mut app: App, found: Option<ServerCheck>) {
     let .Some(check) = found else { return fail_server(mut app, "The check could not run.") }
@@ -555,8 +704,10 @@ priv fn finish_check(mut app: App, found: Option<ServerCheck>) {
     }
     if !is_ready { return fail_server(mut app, says) }
     if app.links.checked is .Some(entry) {
-        let kept = if entry.remote_data_dir is .Some(_) { entry.remote_data_dir.clone() } else { check.kept_data_dir.clone() }
-        app.links.checked = .Some(HostEntry { remote_data_dir: kept, remote_ravine_path: check.installed_ravine_path.clone(), ..entry.clone() })
+        let (kept, ravine_path) = merge_server_paths(
+            entry.remote_data_dir, check.kept_data_dir, entry.remote_ravine_path, check.installed_ravine_path,
+        )
+        app.links.checked = .Some(HostEntry { remote_data_dir: kept, remote_ravine_path: ravine_path, ..entry.clone() })
     }
     app.links.is_installed = is_installed
     app.links.adding = .Checked
@@ -570,14 +721,26 @@ priv fn fail_server(mut app: App, says: str) {
     if app.s.overlay == .Some(.Servers) { app.pending_announcements.push(says.clone()) }
 }
 
-/// Why a server is not taken in the list, from the tag `ravine_hosts_change` answers.
-priv fn not_registered(why: str) -> str {
+priv fn ssh_target_host(ssh_target: str) -> str {
+    let trimmed = ssh_target.trim()
+    let after_at: u64 = 0
+    for i in 0..trimmed.len() { if trimmed.byte(i) == '@' { after_at = i + 1 } }
+    trimmed[after_at..].clone()
+}
+
+/// Canonical refusal copy for `hosts_change`, matching `HostRegistry.swift` including
+/// `computer_remote`, `computer_here`, and `domain_ending`.
+pub fn server_refusal_message(why: str, name: str, ssh_target: str) -> str {
+    let address = ssh_target_host(ssh_target)
     match why {
         "duplicate" => "A server with this name is already there. Choose another name."
-        "reserved_name" | "invalid_name" | "domain_ending" => "This name cannot be a server's. Choose another."
-        "computer_here" => "This address is the name of a computer of this Mac. Give the server's own."
+        "reserved_name" | "invalid_name" => "This name cannot be a server's. Choose another."
+        "domain_ending" => std.text.replace(ravine.copy.ONBOARDING_REFUSE_DOMAIN_ENDING, "{name}", name)
+        "computer_here" => std.text.replace(ravine.copy.ONBOARDING_REFUSE_COMPUTER_HERE, "{address}", address)
+        "computer_remote" => std.text.replace(ravine.copy.ONBOARDING_REFUSE_COMPUTER_REMOTE, "{address}", address)
         "invalid_ssh_target" => "This address cannot be reached over SSH. Use one such as you@example.com."
         "invalid_remote_data_dir" => "This data folder cannot be used. Give a whole path."
+        "invalid_remote_ravine_path" => "This ravine path cannot be used. Give a whole path."
         "full" => "Ravine follows as many servers as it can. Remove one first."
         _ => "The list of servers could not be written."
     }
@@ -647,8 +810,6 @@ priv fn follow_previews(mut app: App) needs { Outside } {
             .Err(error) => say(mut app, refusal(error.code))
         }
     }
-    // Drain & drop any in-flight PreviewKey whose host was unfollowed or rebuilt (still-running jobs
-    // return `.Waiting` from `open_preview` and stay tracked until they end so their key is consumed & wiped).
     let waited = std.mem.take(mut app.links.waited)
     let (stale, keep): (Vec<Waited>, Vec<Waited>) = ([], [])
     for job in move waited {
@@ -676,7 +837,6 @@ priv fn hold_previews(mut app: App) needs { Outside } {
             } else { .None }
         } else { .None }
         let .Some(now) = ports else {
-            // Its proxy is gone, and every request with it.
             ravine.presenter.MacShellApi.preview_close(preview.id)
             continue
         }
@@ -707,7 +867,6 @@ priv fn open_preview(mut app: App, move of: PreviewAsk, job: u64) needs { Outsid
     let key = match try ravine.secret.SecretBytes.from_preview_key(job, mut app.scratch) {
         .Ok(.Key(held)) => held
         .Ok(.Waiting) => {
-            // Keep waiting even if `!current`: presenter still holds the in-flight job and will populate its key on end.
             app.links.waited.push(Waited { id: job, what: .PreviewKey { of } })
             return
         }
