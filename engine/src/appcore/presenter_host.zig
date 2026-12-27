@@ -341,22 +341,31 @@ pub const Host = struct {
     // The worker
     // -------------------------------------------------------------------------------------------
 
+    pub fn isStopping(h: *Host) bool {
+        h.p.mu.lock();
+        defer h.p.mu.unlock();
+        return h.is_stopping;
+    }
+
     pub fn work(h: *Host) void {
         const to = h.engine.?;
         while (true) {
+            if (h.isStopping()) break;
             const wait_ms = h.step();
-            h.p.mu.lock();
-            const is_stopping = h.is_stopping;
-            h.p.mu.unlock();
-            if (is_stopping) break;
+            if (h.isStopping()) break;
             if (wait_ms > 0) h.kick.wait(if (h.isLive()) to.vtable.waitFd(to.ctx) else null, wait_ms);
         }
         to.vtable.disconnect(to.ctx);
-        h.enter(.disconnected, .none, @backingInt(Code.handle_closed));
         h.p.mu.lock();
         defer h.p.mu.unlock();
+        h.phase = .disconnected;
+        h.reason = .none;
+        h.code = @backingInt(Code.handle_closed);
+        h.refuseUnsent();
+        h.drainUnderWay();
+        h.p.wipeEndedPreviewKeysForHost(h.index, .handle_closed);
         h.letGo();
-        for ([_]presenter.Topic{ .record, .history, .aux }) |topic| h.p.bump(topic);
+        for ([_]presenter.Topic{ .fleet, .actions, .record, .history, .aux }) |topic| h.p.bump(topic);
     }
 
     /// Does the next thing there is to do, one wait on the engine at most. How long to wait before the next,
@@ -373,12 +382,15 @@ pub const Host = struct {
     }
 
     fn tryStep(h: *Host) Failure!u31 {
+        if (h.isStopping()) return idle_ms;
         const now = try h.p.options.clock.now();
         if (!h.isLive()) return h.connect(now);
         try h.applyView();
         try h.follow(now);
         if (!h.isLive()) return 0;
+        if (h.isStopping()) return idle_ms;
         if (try h.carryOut(now)) return 0;
+        if (h.isStopping()) return idle_ms;
         for (0..lanes.all.len) |_| {
             const lane = lanes.all[h.lane];
             h.lane = (h.lane + 1) % lanes.all.len;
@@ -427,6 +439,10 @@ pub const Host = struct {
             .live => {},
             .disconnected, .connecting, .resyncing => h.refuseUnsent(),
         }
+        switch (reason) {
+            .history_changed => h.p.wipeEndedPreviewKeysForHost(h.index, .history_changed),
+            .none, .reconnected, .outcome_unknown, .session_evicted => {},
+        }
         h.p.bump(.fleet);
     }
 
@@ -442,6 +458,11 @@ pub const Host = struct {
                 .accepted, .unknown_outcome => i += 1,
             }
         }
+    }
+
+    /// Ends every remaining action under way whose outcome can no longer be learned. With the lock held.
+    fn drainUnderWay(h: *Host) void {
+        while (h.actions.under_way.items.len > 0) h.finish(h.actions.under_way.items[0], .unknown);
     }
 
     fn connect(h: *Host, now: Now) Failure!u31 {
@@ -694,8 +715,9 @@ pub const Host = struct {
     /// things. With the lock held.
     fn forgetHistory(h: *Host, view: *const Projection) void {
         const gpa = h.p.gpa;
-        while (h.actions.under_way.items.len > 0) h.finish(h.actions.under_way.items[0], .unknown);
+        h.drainUnderWay();
         h.p.refuseJobs(&h.jobs, .history_changed);
+        h.p.wipeEndedPreviewKeysForHost(h.index, .history_changed);
         h.actions.age(view, true);
         for (h.records.values()) |held| {
             held.feed.clear(gpa);
