@@ -82,6 +82,16 @@ pub fn keyAt(b: []const u8, at: usize) bool {
     return run.from - header <= mark_max;
 }
 
+/// Whether an end line of a private key is at `at`.
+pub fn endAt(b: []const u8, at: usize) bool {
+    return markerEnd(b, at, end_marker) != null;
+}
+
+/// End of a private key's header or end line starting at `at`, or null when none starts there.
+pub fn markerSpanEnd(b: []const u8, at: usize) ?usize {
+    return markerEnd(b, at, begin_marker) orelse markerEnd(b, at, end_marker);
+}
+
 /// What a marker says of the bytes around it when nothing uses them, as a page of a database that
 /// was freed.
 pub const Sign = union(enum) {

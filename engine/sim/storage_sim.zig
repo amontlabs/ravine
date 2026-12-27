@@ -1163,8 +1163,9 @@ const Rows = struct {
     /// The log `src` as the scrub's rule leaves it, into `out`, which holds it with every token
     /// overwritten. A power cut may have left a part of a new log over the rest of the one before:
     /// a log whose head does not hold is no log, and stays so. Else its one commit, when both its
-    /// frames hold, is made again from its rows; every other frame keeps the head it has and loses
-    /// its page, and the sums of the frames that held go over what they hold now.
+    /// frames hold, is made again from its rows; any other held frame keeps its head and loses its
+    /// page, the sums of held frames go over what they hold now, and the unsealed tail past the
+    /// last held frame is zeroed whole.
     fn cleanLog(out: *[bs]u8, src: *const [bs]u8) void {
         var sum: [2]u32 = @splat(0);
         add(&sum, src[0..24]);
@@ -1181,15 +1182,15 @@ const Rows = struct {
         const pages_clean = [_]Page{ table(commit, true), further(2, commit, true) };
         sum = @splat(0);
         add(&sum, src[0..24]);
-        for (0..4) |k| {
+        for (0..held) |k| {
             const at = out[32 + k * frame ..][0..frame];
             at[0..24].* = src[32 + k * frame ..][0..24].*;
             if (held >= 2 and k < 2) at[24..].* = pages_clean[k] else @memset(at[24..], 0);
-            if (k >= held) continue;
             add(&sum, at[0..8]);
             add(&sum, at[24..]);
             for (sum, 0..) |v, j| put(at, 16 + 4 * j, u32, v);
         }
+        @memset(out[32 + held * frame ..], 0);
     }
 
     fn isSum(sum: *const [2]u32, bytes: *const [8]u8) bool {

@@ -17,7 +17,7 @@ pub const token_min = 12;
 pub const prefix_max = 64;
 /// The longest prefix that packed bytes hold by chance: four given bytes come once in 4 GiB, six
 /// once in 256 TiB.
-const chance_max = 5;
+pub const chance_max = 5;
 /// From how many characters after its prefix a token keeps it. With fewer, a text split the token
 /// and holds the rest elsewhere: nothing but the loss of its prefix breaks that one.
 const stars_min = 8;
@@ -263,6 +263,17 @@ pub fn wideChar(bytes: []const u8) usize {
     return if (len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[0..len])) len else 0;
 }
 
+/// End of a long (or long-prefix) token of prefix `t` starting at `i`, skipping already-starred
+/// tokens; when `allow_word` is true, also skips benign words (`isWord`) and long random base64
+/// (`isInRandom`).
+pub fn tokenLongEnd(bytes: []const u8, i: usize, t: []const u8, allow_word: bool) ?usize {
+    if (isStarred(bytes[i + t.len ..])) return null;
+    const end = runEnd(bytes, i + t.len, token_span_max);
+    if (t.len <= chance_max and end - i < token_min) return null;
+    if (allow_word and (isWord(bytes, i, t) or isInRandom(bytes, i, t))) return null;
+    return end;
+}
+
 /// Whether a token starts in `bytes[0..starts]` whose characters are enough by themselves, whatever
 /// lies around them. It is what is looked for in fields that the kernel reads as numbers: a prefix
 /// alone comes there by chance.
@@ -272,7 +283,7 @@ pub fn holdsLong(bytes: []const u8, starts: usize, tokens: []const []const u8) b
         // Each turn looks at one place the prefix is at, past the last.
         while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
             if (i >= starts) break;
-            if (runEnd(bytes, i + t.len, token_span_max) - i >= token_min) return true;
+            if (tokenLongEnd(bytes, i, t, false) != null) return true;
         }
     }
     return false;

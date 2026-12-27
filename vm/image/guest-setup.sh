@@ -30,7 +30,8 @@ if [ -n "$short" ]; then
 fi
 # Clear inherited user crontabs and disable user systemd timers so parent schedules never run in a fork.
 rm -f /var/spool/cron/crontabs/* 2>/dev/null || true
-rm -f /home/*/.config/systemd/user/timers.target.wants/*.timer /root/.config/systemd/user/timers.target.wants/*.timer 2>/dev/null || true
+find /home/ -mindepth 6 -maxdepth 6 -path '*/.config/systemd/user/timers.target.wants/*.timer' \( -type f -o -type l \) -delete 2>/dev/null || true
+find /root/.config/systemd/user/timers.target.wants -mindepth 1 -maxdepth 1 -name '*.timer' \( -type f -o -type l \) -delete 2>/dev/null || true
 # The Mac pins the key it reads at the first SSH session, for good. A token on the disk always has its
 # key there, and both are there before sshd starts: a power cut never has the fork make another.
 sync
@@ -1215,15 +1216,48 @@ chmod 644 /etc/profile.d/ravine.sh
 # Debian's default ~/.bashrc returns early when non-interactive. Prepend /etc/profile.d/ravine.sh
 # before that guard so `ssh <computer> '<cmd>'` sees live attached secret placeholders too.
 for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
-  if [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
-    {
-      printf '[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n'
-      cat "$rc"
-    } > "${rc}.ravine"
-    chmod --reference="$rc" "${rc}.ravine"
-    chown --reference="$rc" "${rc}.ravine"
-    mv "${rc}.ravine" "$rc"
-  fi
+  python3 -c '
+import errno, os, stat, sys
+dst = sys.argv[1]
+parent = os.path.dirname(dst)
+base = os.path.basename(dst)
+try:
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError as e:
+    if e.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+        sys.exit(0)
+    raise
+try:
+    try:
+        fd = os.open(base, os.O_RDWR | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            sys.exit(0)
+        raise
+finally:
+    os.close(dir_fd)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        sys.exit(0)
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if b"/etc/profile.d/ravine.sh" in data:
+        sys.exit(0)
+    out = b"[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n" + data
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    view = memoryview(out)
+    while view:
+        view = view[os.write(fd, view):]
+finally:
+    os.close(fd)
+' "$rc"
 done
 
 systemctl daemon-reload

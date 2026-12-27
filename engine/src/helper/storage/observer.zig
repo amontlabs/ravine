@@ -8223,3 +8223,31 @@ test "a fork restored before its first start says once that nobody followed the 
         try testing.expectEqual(@as(usize, 1), said);
     }
 }
+
+test "HIGH-1: forged EXT4_INLINE_DATA_FL triggers explicit observer gap instead of silent blindness" {
+    var r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // Create a file and a directory, then forge EXT4_INLINE_DATA_FL on each.
+    try r.makeFile(15, "hidden", 30);
+    const file_raw = image.inodeBytes(r.logical, 15);
+    std.mem.writeInt(u32, file_raw[32..36], ext4.le32(file_raw, 32) | ext4.inline_flag, .little);
+    try image.makeDir(r.logical, 16, 31, image.root_ino, image.root_block, "hdir");
+    const dir_raw = image.inodeBytes(r.logical, 16);
+    std.mem.writeInt(u32, dir_raw[32..36], ext4.le32(dir_raw, 32) | ext4.inline_flag, .little);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(15), image.inodeBlock(16), image.root_block, image.bbitmap_block, image.ibitmap_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var saw_file_gap = false;
+    var saw_dir_gap = false;
+    for (r.rec.events.items) |ev| switch (ev) {
+        .gap => |g| {
+            if (g.ino == 15 and g.reason == .structure) saw_file_gap = true;
+            if (g.ino == 16 and g.reason == .structure) saw_dir_gap = true;
+        },
+        .fact, .commit => {},
+    };
+    try testing.expect(saw_file_gap);
+    try testing.expect(saw_dir_gap);
+}

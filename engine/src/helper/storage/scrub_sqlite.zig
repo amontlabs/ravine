@@ -30,6 +30,7 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const files = @import("scrub_files.zig");
+const names = @import("scrub_names.zig");
 const pem = @import("scrub_pem.zig");
 const token_forms = @import("scrub_tokens.zig");
 
@@ -238,6 +239,8 @@ pub const Room = struct {
     head: [64 * block_size]u8 = undefined,
     /// The page whose cells are read.
     page: [page_max]u8 = undefined,
+    /// Per-byte flags for post-scrub row verification (bit 0: non-text, bit 1: column end).
+    row_flags: [Text.cap]u8 = undefined,
     /// A planted fault: the checksums of a log stay as they were.
     unsealed: bool = false,
 
@@ -757,6 +760,7 @@ const Row = struct {
     /// starts.
     left: usize,
     next: u32,
+    look: bool = false,
     pages: usize = 0,
     page_at: u64 = 0,
 
@@ -783,6 +787,15 @@ const Row = struct {
         try r.s.room.cache.read(im.file, im.at, &number);
         // The number of another page: one of a tree starts with a greater byte.
         if (u32At(&number, 0) >= pages_max) return false;
+        if (r.look) {
+            const clen = @min(v.usable, number_size + 512);
+            var cbuf: [number_size + 512]u8 = undefined;
+            try r.s.room.cache.read(im.file, im.at, cbuf[0..clen]);
+            names.refuseOver(cbuf[0..clen], number_size, r.s.tokens) catch {
+                r.s.plain = true;
+                return false;
+            };
+        }
         v.seen.set(p);
         r.write = v.owns(p);
         if (r.write) r.s.use(im);
@@ -831,6 +844,8 @@ const Scrub = struct {
     /// A secret was found, and one of them was a private key.
     found: bool = false,
     key: bool = false,
+    /// A secret was found in non-text SQLite metadata/columns: fall back to the plain rule.
+    plain: bool = false,
 
     /// Whether a pass reads what may hold a secret, or empties what nothing uses.
     const Pass = enum {
@@ -895,15 +910,40 @@ const Scrub = struct {
             .journal => |j| try Journal.nameAt(s.room, j.file) == j.file.size,
         } else false;
 
+        if (s.group.journal) |f| {
+            if (!try s.journalTrailerAndHeadersOk(f)) return false;
+        }
+        if (s.log) |*l| {
+            if (!try s.logHeadersOk(l)) {
+                s.log = null;
+                return false;
+            }
+        }
         var shares = false;
         if (apart) |*v| {
             try s.values(v, .look);
+            if (s.plain) {
+                try s.room.cache.flush();
+                return false;
+            }
             shares = !half and s.isLeft(v);
             if (shares) try s.shared(v, .look);
+            if (s.plain) {
+                try s.room.cache.flush();
+                return false;
+            }
         }
         if (half) if (s.group.database) |db| db.used.unsetAll();
         try s.values(&live, .look);
+        if (s.plain) {
+            try s.room.cache.flush();
+            return false;
+        }
         try s.rest(&live, alone, .look);
+        if (s.plain) {
+            try s.room.cache.flush();
+            return false;
+        }
         // A piece of a key, with neither its header nor its end line, looks like nothing.
         if (s.key) {
             if (apart) |*v| if (!half) {
@@ -998,10 +1038,75 @@ const Scrub = struct {
         return im.file.used.isSet(@intCast(im.at / s.page));
     }
 
+    /// Checks a rollback journal's master-journal trailer (`name .. f.size`) and every held
+    /// journal header for embedded tokens or PEM private keys; returns false to fall back to `.plain`.
+    fn journalTrailerAndHeadersOk(s: *Scrub, f: *File) Error!bool {
+        const file_end = f.count * block_size;
+        const name = try Journal.nameAt(s.room, f);
+        if (name < f.size) {
+            const from: u64 = if (s.journal) |*j| j.after else 0;
+            const scan_from = if (name > from) @max(from, name -| pem.look) else name -| pem.look;
+            const scan_to = @min(file_end, f.size + pem.look);
+            const len: usize = @intCast(scan_to - scan_from);
+            if (len > s.room.page.len) return false;
+            const buf = s.room.page[0..len];
+            try s.room.cache.read(f, scan_from, buf);
+            const name_off: usize = @intCast(name - scan_from);
+            const starts: usize = @intCast(f.size - scan_from);
+            const trailer_len = starts - name_off;
+            var saved: [block_size + 20]u8 = undefined;
+            if (trailer_len > saved.len) return false;
+            if (names.holdsKey(buf[name_off..starts], s.tokens)) return false;
+            names.refuseOver(buf[name_off..len], trailer_len, s.tokens) catch return false;
+            @memcpy(saved[0..trailer_len], buf[name_off..starts]);
+            _ = files.scrubWindow(buf, 0, len, s.tokens, &.{});
+            if (!std.mem.eql(u8, saved[0..trailer_len], buf[name_off..starts])) return false;
+        }
+        if (s.journal) |*j| {
+            var hbuf: [Journal.head_size + 512]u8 = undefined;
+            const h0_len: usize = @intCast(@min(file_end, hbuf.len));
+            try s.room.cache.read(f, 0, hbuf[0..h0_len]);
+            names.refuseOver(hbuf[0..h0_len], @min(h0_len, Journal.head_size), s.tokens) catch return false;
+            var walk: Journal.Walk = .{ .j = j };
+            var n: u64 = 0;
+            while (n < j.held) switch (try walk.next(s.room) orelse break) {
+                .head => |at| {
+                    const hlen: usize = @intCast(@min(file_end - at, hbuf.len));
+                    try s.room.cache.read(f, at, hbuf[0..hlen]);
+                    names.refuseOver(hbuf[0..hlen], @min(hlen, Journal.head_size), s.tokens) catch return false;
+                },
+                .image => {
+                    n += 1;
+                },
+            };
+        }
+        return true;
+    }
+
+    /// Checks the 32-byte WAL header and every held frame's 24-byte `frame_head` for tokens,
+    /// PEM private keys, or forged out-of-range page numbers; returns false to fall back to `.plain`.
+    fn logHeadersOk(s: *Scrub, l: *const Log) Error!bool {
+        const f = l.file;
+        const file_end = f.count * block_size;
+        var buf: [Log.head_size + 512]u8 = undefined;
+        const hlen: usize = @intCast(@min(file_end, buf.len));
+        try s.room.cache.read(f, 0, buf[0..hlen]);
+        names.refuseOver(buf[0..hlen], @min(hlen, Log.head_size), s.tokens) catch return false;
+        for (0..@intCast(l.held)) |k| {
+            const at = l.at(k);
+            const flen: usize = @intCast(@min(file_end - at, Log.frame_head + 512));
+            try s.room.cache.read(f, at, buf[0..flen]);
+            if (flen >= 4 and u32At(buf[0..4], 0) >= pages_max) return false;
+            names.refuseOver(buf[0..flen], @min(flen, Log.frame_head), s.tokens) catch return false;
+        }
+        return true;
+    }
+
     /// Goes over every row that `v` holds, and the free space of its pages.
     fn values(s: *Scrub, v: *View, pass: Pass) Error!void {
         v.seen.unsetAll();
         for (1..@as(usize, v.top) + 1) |n| {
+            if (s.plain) return;
             const p: u32 = @intCast(n);
             if (v.owns(p)) try s.leaf(v, p, pass);
         }
@@ -1021,6 +1126,7 @@ const Scrub = struct {
     /// differ of a long row, so one may go on in pages of `v` alone. `values` went over those before.
     fn shared(s: *Scrub, v: *View, pass: Pass) Error!void {
         for (1..@as(usize, v.top) + 1) |n| {
+            if (s.plain) return;
             const p: u32 = @intCast(n);
             if (!v.owns(p)) try s.leaf(v, p, pass);
         }
@@ -1028,7 +1134,7 @@ const Scrub = struct {
 
     /// Goes over the rows of page `p`, and over its free space when it is a page of `v` alone.
     fn leaf(s: *Scrub, v: *View, p: u32, pass: Pass) Error!void {
-        if (v.isMap(p) or v.free.isSet(p) or v.seen.isSet(p)) return;
+        if (s.plain or v.isMap(p) or v.free.isSet(p) or v.seen.isSet(p)) return;
         const im = v.image(p) orelse return;
         var kind: [1]u8 = undefined;
         try s.room.cache.read(im.file, im.at + @as(u64, if (p == 1) header_size else 0), &kind);
@@ -1038,11 +1144,186 @@ const Scrub = struct {
         const tree = Tree.parse(bytes, p == 1, &v.taken) orelse return;
         const owned = v.owns(p);
         if (owned) s.use(im);
+        if (pass.looks()) {
+            const header_end = tree.numbers + 2 * tree.cells;
+            names.refuseOver(bytes, header_end, s.tokens) catch {
+                s.plain = true;
+                return;
+            };
+            if (tree.kind == 5) {
+                names.refuseOver(bytes, bytes.len, s.tokens) catch {
+                    s.plain = true;
+                    return;
+                };
+            }
+        }
         for (0..tree.cells) |i| {
+            if (s.plain) return;
             const c = tree.cell(i) orelse continue;
             if (c.row.size > 0 and (owned or c.row.local < c.row.size)) try s.row(v, im, &c.row, owned, pass);
+            if (s.plain) return;
+            if (pass.looks() and c.row.size > 0 and c.row.at > c.from) {
+                var cbuf: [512]u8 = undefined;
+                const clen = @min(cbuf.len, c.to - c.from);
+                try s.room.cache.read(im.file, im.at + c.from, cbuf[0..clen]);
+                names.refuseOver(cbuf[0..clen], @min(clen, c.row.at - c.from), s.tokens) catch {
+                    s.plain = true;
+                    return;
+                };
+            }
         }
-        if (owned) try s.gaps(v, im, &tree, pass);
+        if (owned and !s.plain) {
+            try s.gaps(v, im, &tree, pass);
+            if (pass.looks() and !s.plain) {
+                try s.extension(v, im, pass);
+                try s.checkLeafPage(v, im, &tree);
+            }
+        }
+    }
+
+    const flag_nontext: u8 = 1;
+    const flag_col_end: u8 = 2;
+
+    const SpanChecker = struct {
+        s: *Scrub,
+        len: usize = 0,
+        scanned: usize = 0,
+
+        fn flush(ck: *@This(), all: bool) void {
+            if (ck.len == 0 or ck.s.plain) {
+                if (all) {
+                    ck.len = 0;
+                    ck.scanned = 0;
+                }
+                return;
+            }
+            const win = ck.s.room.text.bytes[0..ck.len];
+            const flags = ck.s.room.row_flags[0..ck.len];
+            const done = if (all) ck.len else ck.len -| Text.look;
+            if (done > ck.scanned) {
+                const first = files.scanFirst(win, ck.scanned, done, ck.s.tokens);
+                if (first.tok) |tok_at| {
+                    for (ck.s.tokens) |t| {
+                        var pos = tok_at;
+                        while (std.mem.indexOfPos(u8, win, pos, t)) |i| : (pos = i + 1) {
+                            if (i >= done) break;
+                            if (flags[i] & flag_nontext != 0) {
+                                if (token_forms.tokenLongEnd(win, i, t, false) != null) {
+                                    ck.s.plain = true;
+                                    return;
+                                }
+                            } else if (token_forms.tokenLongEnd(win, i, t, true)) |end| {
+                                const crosses = for (i..end) |k| {
+                                    if (flags[k] & flag_nontext != 0) break true;
+                                    if (k + 1 < end and flags[k] & flag_col_end != 0) break true;
+                                } else false;
+                                if (crosses) {
+                                    ck.s.plain = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (first.pem) |pem_at| {
+                    var pos = pem_at;
+                    while (std.mem.indexOfPos(u8, win, pos, "-----")) |i| : (pos = i + 1) {
+                        if (i >= done) break;
+                        if (flags[i] & flag_nontext != 0) {
+                            if (pem.keyAt(win, i) or pem.endAt(win, i)) {
+                                ck.s.plain = true;
+                                return;
+                            }
+                        } else if (pem.markerSpanEnd(win, i)) |end| {
+                            const crosses = for (i..end) |k| {
+                                if (flags[k] & flag_nontext != 0) break true;
+                                if (k + 1 < end and flags[k] & flag_col_end != 0) break true;
+                            } else false;
+                            if (crosses) {
+                                ck.s.plain = true;
+                                return;
+                            }
+                        }
+                    }
+                    if (pem.erase(win, pem_at, done, &.{}).changed) {
+                        ck.s.plain = true;
+                        return;
+                    }
+                }
+            }
+            if (all) {
+                ck.len = 0;
+                ck.scanned = 0;
+                return;
+            }
+            const from = done -| Text.look;
+            std.mem.copyForwards(u8, ck.s.room.text.bytes[0 .. ck.len - from], win[from..ck.len]);
+            std.mem.copyForwards(u8, ck.s.room.row_flags[0 .. ck.len - from], flags[from..ck.len]);
+            ck.len -= from;
+            ck.scanned = done - from;
+        }
+
+        fn reserve(ck: *@This(), need: usize) void {
+            if (ck.len + need > Text.cap) ck.flush(false);
+            if (ck.len + need > Text.cap) ck.flush(true);
+        }
+    };
+
+    /// Re-reads the post-scrub `0..s.page` of an owned B-tree page and checks every metadata run
+    /// (page header, cell headers, overflow pointers, 4-byte freeblock headers) and every cell /
+    /// gap / `v.usable` boundary for surviving tokens or PEM private keys.
+    fn checkLeafPage(s: *Scrub, v: *const View, im: Image, tree: *const Tree) Error!void {
+        if (s.plain) return;
+        defer s.room.text.clear();
+        const buf = s.room.text.bytes[0..s.page];
+        const flags = s.room.row_flags[0..s.page];
+        try s.room.cache.read(im.file, im.at, buf);
+        @memset(flags, 0);
+        const header_end = tree.numbers + 2 * tree.cells;
+        @memset(flags[0..header_end], flag_nontext);
+        if (header_end > 0) flags[header_end - 1] |= flag_col_end;
+        for (0..tree.cells) |i| {
+            const c = tree.cell(i) orelse continue;
+            if (c.from > 0) flags[c.from - 1] |= flag_col_end;
+            if (c.row.size == 0) {
+                @memset(flags[c.from..c.to], flag_nontext);
+            } else {
+                @memset(flags[c.from..c.row.at], flag_nontext);
+                if (c.row.at > 0) flags[c.row.at - 1] |= flag_col_end;
+                const over_from = c.row.at + c.row.local;
+                if (over_from < c.to) {
+                    if (over_from > 0) flags[over_from - 1] |= flag_col_end;
+                    @memset(flags[over_from..c.to], flag_nontext);
+                }
+            }
+            if (c.to > 0) flags[c.to - 1] |= flag_col_end;
+        }
+        const len = tree.bytes.len;
+        const will_zero = s.found and s.key;
+        var freed: usize = u16At(tree.bytes, tree.head + 1);
+        var at: usize = 0;
+        while (nextBit(&v.taken, at, false)) |start| {
+            const to = nextBit(&v.taken, start, true) orelse len;
+            var from = start;
+            while (freed != 0 and freed < to) {
+                const next: usize = if (freed + 4 <= len) u16At(tree.bytes, freed) else 0;
+                if (freed >= from) {
+                    if (will_zero and freed > from) @memset(buf[from..freed], 0);
+                    if (freed > from) flags[freed - 1] |= flag_col_end;
+                    const fb_end = @min(to, freed + 4);
+                    @memset(flags[freed..fb_end], flag_nontext);
+                    if (fb_end > 0) flags[fb_end - 1] |= flag_col_end;
+                    from = fb_end;
+                }
+                freed = if (next > freed) next else 0;
+            }
+            if (will_zero and to > from) @memset(buf[from..to], 0);
+            if (to > from) flags[to - 1] |= flag_col_end;
+            at = to;
+        }
+        if (v.usable > 0 and v.usable < s.page) flags[v.usable - 1] |= flag_col_end;
+        var ck: SpanChecker = .{ .s = s, .len = s.page };
+        ck.flush(true);
     }
 
     /// Goes over the values of the row of `cell`, on the page held, whose image is `own` and which is
@@ -1058,8 +1339,10 @@ const Scrub = struct {
             .held = s.room.page[cell.at..][0..cell.local],
             .left = cell.size - cell.local,
             .next = cell.next,
+            .look = pass.looks(),
         };
         const head = try s.header(&r, cell.size) orelse {
+            if (s.plain) return;
             // SQLite cannot read this row: its part on this page is one text, and each further page
             // is one by itself, as a page that nothing leads to.
             try s.leaveOut(v, cell.next, r.pages);
@@ -1068,17 +1351,210 @@ const Scrub = struct {
         };
         var at = head.columns;
         var end: u64 = head.len;
+        var stopped = false;
         while (at < head.len) {
-            const t = varint(s.room.head[0..head.len], at) orelse return;
+            const t = varint(s.room.head[0..head.len], at) orelse {
+                stopped = true;
+                break;
+            };
             at = t.end;
             const n = columnLen(t.value);
-            if (!try s.column(&r, n, t.value >= 12 and pass.looks())) return;
+            if (!try s.column(&r, n, t.value >= 12 and pass.looks())) {
+                stopped = true;
+                break;
+            }
             end += n;
         }
         // What the row holds past its last value.
-        if (!try s.column(&r, cell.size - end, pass.looks())) return;
+        if (!stopped and !try s.column(&r, cell.size - end, pass.looks())) stopped = true;
+        if (s.plain) return;
+        if (pass.looks()) {
+            try s.checkRow(v, own, cell, owned, head.len, head.columns, r.pages);
+            if (s.plain) return;
+        }
         // What the last page of a long row held before.
-        if (r.pages > 0 and r.write) try s.loose(v, r.file, r.at, r.page_at + v.usable - r.at, pass);
+        if (!stopped and r.pages > 0 and r.write) {
+            try s.loose(v, r.file, r.at, r.page_at + v.usable - r.at, pass);
+            if (pass.looks() and !s.plain and !(s.found and s.key) and r.at > r.page_at + number_size and r.at < r.page_at + v.usable) {
+                const boundary: usize = @intCast(r.at - r.page_at);
+                const before = @min(boundary, @max(token_forms.prefix_max, pem.marker_max));
+                const after = @min(@as(usize, v.usable) - boundary, token_forms.token_span_max);
+                var seam: [@max(token_forms.prefix_max, pem.marker_max) + token_forms.token_span_max]u8 = undefined;
+                try s.room.cache.read(r.file, r.at - before, seam[0 .. before + after]);
+                names.refuseCross(seam[0 .. before + after], 0, before, s.tokens) catch {
+                    s.plain = true;
+                    return;
+                };
+            }
+        }
+    }
+
+    /// Re-reads the post-scrub record header and columns of `cell` (walking the exact `r_pages`
+    /// overflow pages already verified by `s.row`) and checks for tokens or PEM private keys in
+    /// non-text columns/headers or straddling column boundaries. Sets `s.plain = true` if found.
+    fn checkRow(s: *Scrub, v: *const View, own: Image, cell: *const Cell, owned: bool, head_len: usize, head_cols: usize, r_pages: usize) Error!void {
+        const Reader = struct {
+            s: *Scrub,
+            v: *const View,
+            file: *File,
+            at: u64,
+            write: bool,
+            here: usize,
+            left: usize,
+            next: u32,
+            pages_left: usize,
+
+            fn readInto(rr: *@This(), out: []u8, any_unwritten: *bool) Error!bool {
+                var got: usize = 0;
+                while (got < out.len) {
+                    if (rr.here == 0) {
+                        if (rr.left == 0 or rr.pages_left == 0) return false;
+                        const p = rr.next;
+                        const im = rr.v.image(p) orelse return false;
+                        var num: [number_size]u8 = undefined;
+                        try rr.s.room.cache.read(im.file, im.at, &num);
+                        rr.pages_left -= 1;
+                        rr.file = im.file;
+                        rr.at = im.at + number_size;
+                        rr.write = rr.v.owns(p);
+                        rr.here = @min(rr.left, rr.v.usable - number_size);
+                        rr.left -= rr.here;
+                        rr.next = u32At(&num, 0);
+                    }
+                    const take = @min(out.len - got, rr.here);
+                    try rr.s.room.cache.read(rr.file, rr.at, out[got..][0..take]);
+                    if (!rr.write) any_unwritten.* = true;
+                    rr.at += take;
+                    rr.here -= take;
+                    got += take;
+                }
+                return true;
+            }
+
+            fn skip(rr: *@This(), count: u64) Error!bool {
+                var rem = count;
+                while (rem > 0) {
+                    if (rr.here == 0) {
+                        if (rr.left == 0 or rr.pages_left == 0) return false;
+                        const p = rr.next;
+                        const im = rr.v.image(p) orelse return false;
+                        var num: [number_size]u8 = undefined;
+                        try rr.s.room.cache.read(im.file, im.at, &num);
+                        rr.pages_left -= 1;
+                        rr.file = im.file;
+                        rr.at = im.at + number_size;
+                        rr.write = rr.v.owns(p);
+                        rr.here = @min(rr.left, rr.v.usable - number_size);
+                        rr.left -= rr.here;
+                        rr.next = u32At(&num, 0);
+                    }
+                    const take: usize = @intCast(@min(rem, rr.here));
+                    rr.at += take;
+                    rr.here -= take;
+                    rem -= take;
+                }
+                return true;
+            }
+
+            fn feedText(rr: *@This(), ck: *SpanChecker, n: u64) Error!bool {
+                const sc = rr.s;
+                if (n <= 2 * Text.look) {
+                    const len: usize = @intCast(n);
+                    ck.reserve(len);
+                    if (sc.plain) return true;
+                    const col_start = ck.len;
+                    var unwritten = false;
+                    if (!try rr.readInto(sc.room.text.bytes[col_start..][0..len], &unwritten)) return false;
+                    if (unwritten) _ = files.scrubWindow(sc.room.text.bytes[col_start..][0..len], 0, len, sc.tokens, &.{});
+                    @memset(sc.room.row_flags[col_start..][0..len], 0);
+                    sc.room.row_flags[col_start + len - 1] = flag_col_end;
+                    ck.len += len;
+                    return true;
+                }
+                // Only the first and last `Text.look` bytes of a huge text column can interact
+                // with neighbouring columns or non-text spans.
+                ck.reserve(Text.look);
+                if (sc.plain) return true;
+                const lead_start = ck.len;
+                var unwritten = false;
+                if (!try rr.readInto(sc.room.text.bytes[lead_start..][0..Text.look], &unwritten)) return false;
+                if (unwritten) _ = files.scrubWindow(sc.room.text.bytes[lead_start..][0..Text.look], 0, Text.look, sc.tokens, &.{});
+                @memset(sc.room.row_flags[lead_start..][0..Text.look], 0);
+                ck.len += Text.look;
+                ck.flush(true);
+                if (sc.plain) return true;
+                if (!try rr.skip(n - 2 * Text.look)) return false;
+                var tail_unwritten = false;
+                if (!try rr.readInto(sc.room.text.bytes[0..Text.look], &tail_unwritten)) return false;
+                if (tail_unwritten) _ = files.scrubWindow(sc.room.text.bytes[0..Text.look], 0, Text.look, sc.tokens, &.{});
+                @memset(sc.room.row_flags[0..Text.look], 0);
+                sc.room.row_flags[Text.look - 1] = flag_col_end;
+                ck.len = Text.look;
+                return true;
+            }
+        };
+
+        var rr: Reader = .{
+            .s = s,
+            .v = v,
+            .file = own.file,
+            .at = own.at + cell.at,
+            .write = owned,
+            .here = cell.local,
+            .left = cell.size - cell.local,
+            .next = cell.next,
+            .pages_left = r_pages,
+        };
+        var ck: SpanChecker = .{ .s = s };
+        defer s.room.text.clear();
+
+        if (!try rr.skip(head_len)) return;
+        // Record header bytes (non-text).
+        var h_off: usize = 0;
+        while (h_off < head_len and !s.plain) {
+            const take = @min(head_len - h_off, Text.cap - Text.look);
+            ck.reserve(take);
+            if (s.plain) return;
+            @memcpy(s.room.text.bytes[ck.len..][0..take], s.room.head[h_off..][0..take]);
+            @memset(s.room.row_flags[ck.len..][0..take], flag_nontext);
+            h_off += take;
+            if (h_off == head_len and take > 0) s.room.row_flags[ck.len + take - 1] |= flag_col_end;
+            ck.len += take;
+        }
+
+        var at = head_cols;
+        var body_end: u64 = head_len;
+        var eof = false;
+        while (at < head_len and !s.plain) {
+            const t = varint(s.room.head[0..head_len], at) orelse {
+                eof = true;
+                break;
+            };
+            at = t.end;
+            const n = columnLen(t.value);
+            body_end += n;
+            if (n == 0) continue;
+            if (t.value < 12) {
+                const len: usize = @intCast(n);
+                ck.reserve(len);
+                if (s.plain) return;
+                var unwritten = false;
+                if (!try rr.readInto(s.room.text.bytes[ck.len..][0..len], &unwritten)) {
+                    eof = true;
+                    break;
+                }
+                @memset(s.room.row_flags[ck.len..][0..len], flag_nontext);
+                s.room.row_flags[ck.len + len - 1] |= flag_col_end;
+                ck.len += len;
+            } else if (!try rr.feedText(&ck, n)) {
+                eof = true;
+                break;
+            }
+        }
+        if (!eof and !s.plain and cell.size > body_end) {
+            _ = try rr.feedText(&ck, cell.size - body_end);
+        }
+        ck.flush(true);
     }
 
     /// Reads the header of row `r` of `size` bytes: how long it is, and where the types of its columns
@@ -1192,18 +1668,19 @@ const Scrub = struct {
             if (pass.looks()) try s.piece(f, 0, f.count * block_size);
             return;
         };
-        for (0..@intCast(l.frames)) |k| {
+        for (0..@intCast(l.held)) |k| {
+            if (s.plain) return;
             var number: [number_size]u8 = undefined;
             try s.room.cache.read(f, l.at(k), &number);
             try s.stood(live, .{ .file = f, .at = l.at(k) + Log.frame_head }, u32At(&number, 0), pass);
         }
-        const end = l.at(l.frames);
+        const end = l.at(l.held);
         try s.loose(live, f, end, f.count * block_size - end, pass);
     }
 
     fn restOfJournal(s: *Scrub, f: *File, live: *const View, pass: Pass) Error!void {
         const name = try Journal.nameAt(s.room, f);
-        var from: u64 = Journal.head_size;
+        var from: u64 = if (s.journal != null) Journal.head_size else 0;
         if (s.journal) |*j| {
             var walk: Journal.Walk = .{ .j = j };
             var n: u64 = 0;
@@ -1247,11 +1724,29 @@ const Scrub = struct {
     /// Goes over the bytes at the end of `im`, a page that `v` read, which SQLite leaves to an
     /// extension.
     fn extension(s: *Scrub, v: *const View, im: Image, pass: Pass) Error!void {
-        if (pass.looks()) try s.piece(im.file, im.at + v.usable, s.page - v.usable);
+        if (!pass.looks() or s.page <= v.usable) return;
+        try s.piece(im.file, im.at + v.usable, s.page - v.usable);
+        if (s.plain) return;
+        const before = @min(@as(usize, v.usable), @max(token_forms.prefix_max, pem.marker_max));
+        const after = @min(@as(usize, s.page - v.usable), token_forms.token_span_max);
+        var seam: [@max(token_forms.prefix_max, pem.marker_max) + token_forms.token_span_max]u8 = undefined;
+        try s.room.cache.read(im.file, im.at + v.usable - before, seam[0 .. before + after]);
+        names.refuseCross(seam[0 .. before + after], 0, before, s.tokens) catch {
+            s.plain = true;
+            return;
+        };
     }
 
     /// Goes over the page image `im` of state `v`, which no reader gets, past its first `numbers` bytes.
     fn unused(s: *Scrub, v: *const View, im: Image, numbers: u32, pass: Pass) Error!void {
+        if (pass.looks() and numbers > 0) {
+            const check_len: usize = @intCast(@min(@as(u64, s.page), @as(u64, numbers) + 512));
+            try s.room.cache.read(im.file, im.at, s.room.page[0..check_len]);
+            names.refuseOver(s.room.page[0..check_len], numbers, s.tokens) catch {
+                s.plain = true;
+                return;
+            };
+        }
         if (pass.looks() and !s.key) {
             var start: [number_size + rest_max]u8 = undefined;
             try s.room.cache.read(im.file, im.at, &start);

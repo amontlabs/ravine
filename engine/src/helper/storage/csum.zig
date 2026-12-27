@@ -107,7 +107,10 @@ pub const Index = struct { first: usize, used: usize, end: usize };
 /// Null when the block holds none.
 pub fn indexOf(block: []const u8) ?Index {
     const rec = std.mem.readInt(u16, block[4..6], .little);
-    const first: usize = if (rec == block.len) 8 else root: {
+    const first: usize = if (rec == block.len) node: {
+        if (le32(block, 0) != 0 or block[6] != 0 or block[7] != 0) return null;
+        break :node 8;
+    } else root: {
         const second = std.mem.readInt(u16, block[16..18], .little);
         if (rec != 12 or second != block.len - 12 or le32(block, 24) != 0 or block[29] != 8) return null;
         break :root 32;
